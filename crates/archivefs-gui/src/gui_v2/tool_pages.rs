@@ -32,6 +32,8 @@ pub(super) struct ToolPagesState {
     pub arcade_shelf: arcade_shelf::State,
     pub vita3k_titles: vita3k_titles::State,
     pub openrct2: openrct2::State,
+    pub unknown_games: super::unknown_identify::State,
+    pub unknown_games_inventory: super::unknown_identify::InventoryCache,
 }
 
 impl ToolPagesState {
@@ -50,6 +52,8 @@ impl ToolPagesState {
             arcade_shelf: Default::default(),
             vita3k_titles: Default::default(),
             openrct2: Default::default(),
+            unknown_games: Default::default(),
+            unknown_games_inventory: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
             patch_package_preview: Default::default(),
@@ -136,6 +140,7 @@ impl App {
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
             ToolPage::Vita3kTitles => self.vita3k_titles_page(ui),
             ToolPage::FolderCheck => self.folder_check_page(ui),
+            ToolPage::UnknownGames => self.unknown_games_page(ui),
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::ViewHistory => {
                 use super::view_history_page::{Request, show};

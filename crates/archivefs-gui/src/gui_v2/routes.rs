@@ -787,10 +787,11 @@ pub(super) enum ToolPage {
     Vita3kTitles,
     OpenRct2,
     FolderCheck,
+    UnknownGames,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -812,6 +813,7 @@ impl ToolPage {
         Self::Vita3kTitles,
         Self::OpenRct2,
         Self::FolderCheck,
+        Self::UnknownGames,
     ];
 
     pub fn title(self) -> &'static str {
@@ -837,6 +839,7 @@ impl ToolPage {
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
             Self::FolderCheck => "Organise my games",
+            Self::UnknownGames => "Identify unknown games",
         }
     }
 
@@ -893,6 +896,9 @@ impl ToolPage {
             Self::FolderCheck => {
                 "Identify every game by its content, then move games in the wrong system folder (or with no known system) after one preview and approval. Undo puts them back."
             }
+            Self::UnknownGames => {
+                "List games EmuWiz cannot yet name, and optionally ask Hasheous what they are by SHA-1. Proposals only; nothing is changed."
+            }
         }
     }
 
@@ -919,6 +925,7 @@ impl ToolPage {
             Self::Vita3kTitles => Section::Games,
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
+            Self::UnknownGames => Section::Games,
         }
     }
 
@@ -944,6 +951,7 @@ impl ToolPage {
             Self::Vita3kTitles => "Games & collection",
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
+            Self::UnknownGames => "Games & collection",
         }
     }
 }
