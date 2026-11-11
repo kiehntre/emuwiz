@@ -541,6 +541,23 @@ fn an_nes_file_whose_header_does_not_validate_gets_no_second_lookup() {
 }
 
 #[test]
+fn only_a_loose_nes_file_is_offered_the_rom_data_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, _) = nes_rom(false);
+    let mut games = Vec::new();
+    for (id, name) in [(1, "cart.nes"), (2, "disk.fds"), (3, "cart.zip")] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        games.push(on_disk(id, Some("NES"), &path));
+    }
+    let offered: Vec<(i64, bool)> = inventory(&games)
+        .iter()
+        .map(|row| (row.archive_id, row.nes_file.is_some()))
+        .collect();
+    assert_eq!(offered, vec![(1, true), (2, false), (3, false)]);
+}
+
+#[test]
 fn a_file_that_changed_since_the_scan_is_not_read_or_sent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("changed.gb");
