@@ -184,14 +184,13 @@ fn unreadable_reason(game: &Game, basis: &Availability) -> Option<&'static str> 
 /// header itself is checked only when the lookup runs.
 fn nes_file(game: &Game) -> Option<ScannedFile> {
     let path = &game.archive.absolute_path;
-    // A container (ZIP) can list NES among its platforms; only a loose
-    // file's own bytes carry the header read here.
-    let container = path
+    // Only an iNES-style `.nes` file carries the header read here: a ZIP,
+    // or a Famicom Disk System image (also an NES extension), does not.
+    let ines_file = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
-        || hasheous_check::unsupported_format(path).is_some();
-    if container || !extension_fits_kind(path, HeaderNormalizationKind::INes16) || game.attention {
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nes"));
+    if !ines_file || !extension_fits_kind(path, HeaderNormalizationKind::INes16) || game.attention {
         return None;
     }
     Some(ScannedFile {
