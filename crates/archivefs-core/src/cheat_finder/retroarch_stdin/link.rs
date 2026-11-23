@@ -8,8 +8,10 @@
 //! counted as noise with a small sample kept, so a chatty core cannot grow
 //! memory. A line longer than [`MAX_LINE`] is discarded and counted. The
 //! queue itself holds at most [`QUEUE_LIMIT`] lines; when it is full the
-//! reader still drains, and drops (and counts) further reply-like lines,
-//! so a reply lost that way surfaces as a timeout, never as a wrong reply.
+//! reader still drains, and drops (and counts) further reply-like lines.
+//! Status replies carry no request identity, so after a drop a later reply
+//! could be taken for the lost one: the first dropped line therefore breaks
+//! the link, and every call after it fails.
 //!
 //! Strictness: a reply is matched against the one request it answers. A
 //! malformed reply, a reply of the wrong kind or for the wrong address, a
@@ -18,6 +20,7 @@
 //! and every call fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -54,6 +57,9 @@ enum Event {
     Closed,
 }
 
+/// Why the link breaks after a reply line was dropped.
+pub const DROPPED_REPLY: &str = "a reply line was dropped because the reply queue was full, so later replies can no longer be matched to their requests";
+
 fn record_noise(noise: &Mutex<Noise>, line: Option<&str>, overlong: bool) {
     let Ok(mut n) = noise.lock() else { return };
     match line {
@@ -68,10 +74,14 @@ fn record_noise(noise: &Mutex<Noise>, line: Option<&str>, overlong: bool) {
     }
 }
 
-fn reader_thread(stdout: impl Read + Send + 'static) -> (Receiver<Event>, Arc<Mutex<Noise>>) {
+type Reader = (Receiver<Event>, Arc<Mutex<Noise>>, Arc<AtomicBool>);
+
+fn reader_thread(stdout: impl Read + Send + 'static) -> Reader {
     let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
     let noise = Arc::new(Mutex::new(Noise::default()));
     let noise_out = Arc::clone(&noise);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_out = Arc::clone(&dropped);
     thread::spawn(move || {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut pending: Vec<u8> = Vec::new();
@@ -88,7 +98,7 @@ fn reader_thread(stdout: impl Read + Send + 'static) -> (Receiver<Event>, Arc<Mu
                         discarding = false;
                     } else {
                         let line = std::mem::take(&mut pending);
-                        deliver(&tx, &noise, line);
+                        deliver(&tx, &noise, &dropped, line);
                     }
                     continue;
                 }
@@ -105,29 +115,31 @@ fn reader_thread(stdout: impl Read + Send + 'static) -> (Receiver<Event>, Arc<Mu
                 // RetroArch ends a contentless status without a newline.
                 if pending == CONTENTLESS.as_bytes() {
                     pending.clear();
-                    queue(&tx, &noise, CONTENTLESS.to_string());
+                    queue(&tx, &noise, &dropped, CONTENTLESS.to_string());
                 }
             }
         }
         // The pipe is closed, so blocking here cannot stall RetroArch.
         let _ = tx.send(Event::Closed);
     });
-    (rx, noise_out)
+    (rx, noise_out, dropped_out)
 }
 
-/// Never blocks: a full queue drops the line and counts it.
-fn queue(tx: &SyncSender<Event>, noise: &Mutex<Noise>, line: String) {
-    if let Err(TrySendError::Full(_)) = tx.try_send(Event::Line(line))
-        && let Ok(mut n) = noise.lock()
-    {
-        n.dropped += 1;
+/// Never blocks: a full queue drops the line, counts it, and marks the
+/// link broken (see [`DROPPED_REPLY`]).
+fn queue(tx: &SyncSender<Event>, noise: &Mutex<Noise>, dropped: &AtomicBool, line: String) {
+    if let Err(TrySendError::Full(_)) = tx.try_send(Event::Line(line)) {
+        dropped.store(true, Ordering::SeqCst);
+        if let Ok(mut n) = noise.lock() {
+            n.dropped += 1;
+        }
     }
 }
 
-fn deliver(tx: &SyncSender<Event>, noise: &Mutex<Noise>, line: Vec<u8>) {
+fn deliver(tx: &SyncSender<Event>, noise: &Mutex<Noise>, dropped: &AtomicBool, line: Vec<u8>) {
     match String::from_utf8(line) {
         Ok(text) if looks_like_reply(&text) || parse_version(&text).is_some() => {
-            queue(tx, noise, text);
+            queue(tx, noise, dropped, text);
         }
         Ok(text) => record_noise(noise, Some(&text), false),
         Err(_) => record_noise(noise, None, false),
@@ -138,17 +150,19 @@ pub struct Link {
     writer: Box<dyn Write + Send>,
     events: Receiver<Event>,
     noise: Arc<Mutex<Noise>>,
+    dropped: Arc<AtomicBool>,
     broken: Option<String>,
 }
 
 impl Link {
     /// Starts the stdout reader at once.
     pub fn new(writer: impl Write + Send + 'static, stdout: impl Read + Send + 'static) -> Self {
-        let (events, noise) = reader_thread(stdout);
+        let (events, noise, dropped) = reader_thread(stdout);
         Self {
             writer: Box::new(writer),
             events,
             noise,
+            dropped,
             broken: None,
         }
     }
@@ -162,7 +176,10 @@ impl Link {
         self.broken.as_deref()
     }
 
-    fn check(&self) -> Result<(), BackendError> {
+    fn check(&mut self) -> Result<(), BackendError> {
+        if self.broken.is_none() && self.dropped.load(Ordering::SeqCst) {
+            self.broken = Some(DROPPED_REPLY.to_string());
+        }
         match &self.broken {
             Some(why) => Err(BackendError::Protocol(format!(
                 "the command channel is no longer trusted: {why}"
@@ -205,7 +222,10 @@ impl Link {
     ) -> Result<String, BackendError> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(remaining) {
+            let event = self.events.recv_timeout(remaining);
+            // A drop may have happened while waiting, before this line.
+            self.check()?;
+            match event {
                 Ok(Event::Line(line)) if !looks_like_reply(&line) => on_version(line),
                 Ok(Event::Line(line)) => return Ok(line),
                 Ok(Event::Closed) | Err(RecvTimeoutError::Disconnected) => {

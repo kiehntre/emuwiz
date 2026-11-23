@@ -221,6 +221,33 @@ fn malformed_reply_breaks_the_link() {
 }
 
 #[test]
+fn a_dropped_reply_line_breaks_the_link() {
+    // More status replies than the queue holds arrive before anyone reads.
+    // Status replies carry no request identity, so after a drop no reply
+    // may be trusted: every call fails, none returns a shifted reply.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut link = Link::new(std::io::sink(), reader);
+    let writer_thread = std::thread::spawn(move || {
+        for i in 0..super::link::QUEUE_LIMIT + 8 {
+            writeln!(writer, "GET_STATUS PAUSED zx_spectrum,frogger,crc32={i:x}").unwrap();
+        }
+        writer
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while link.noise().dropped == 0 {
+        assert!(Instant::now() < deadline, "the reader never dropped a line");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let err = link.expect_status(Duration::from_secs(1)).unwrap_err();
+    assert!(err.to_string().contains("reply line was dropped"), "{err}");
+    assert_eq!(link.broken(), Some(super::link::DROPPED_REPLY));
+    // Still broken: queued replies are never handed out afterwards.
+    assert!(link.expect_status(Duration::from_secs(1)).is_err());
+    assert!(link.send(&[Request::GetStatus]).is_err());
+    drop(writer_thread.join().unwrap());
+}
+
+#[test]
 fn reader_drains_continuously_and_drops_overlong_lines() {
     // Several MiB of noise and one overlong line, written before anyone
     // reads replies: the writer must never block, and the reply after it
@@ -1356,6 +1383,27 @@ fn a_bus_socket_path_that_does_not_fit_is_refused() {
 }
 
 #[test]
+fn a_runtime_dir_with_unsafe_characters_is_refused_clearly() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    for name in [
+        "run dir", "run+dir", "run~dir", "run@dir", "run,dir", "run=dir",
+    ] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = create_runtime_folder(&dir).unwrap_err();
+        assert!(err.contains("D-Bus address cannot carry"), "{name}: {err}");
+        assert!(err.contains("Set XDG_RUNTIME_DIR"), "{name}: {err}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "{name}: nothing created"
+        );
+    }
+}
+
+#[test]
 fn an_unsafe_runtime_dir_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     assert!(check_runtime_dir(Path::new("relative/run")).is_err());
@@ -1512,6 +1560,8 @@ fn generated_config_keeps_everything_in_scratch_and_off_the_network() {
         "netplay_use_mitm_server",
         "core_info_cache_enable",
         "rewind_enable",
+        "run_ahead_enabled",
+        "preemptive_frames_enable",
         "quick_menu_show_save_load_state",
         "quick_menu_show_cheats",
         "content_show_netplay",
@@ -1650,6 +1700,10 @@ fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
             "netplay_nat_traversal = \"true\"\n",
             "network_cmd_enable = \"true\"\n",
             "quit_press_twice = \"true\"\n",
+            "run_ahead_enabled = \"true\"\n",
+            "preemptive_frames_enable = \"true\"\n",
+            "input_runahead_toggle = \"f9\"\n",
+            "input_preempt_toggle_btn = \"7\"\n",
             "input_load_state = \"f4\"\n",
             "input_frame_advance = \"k\"\n",
             "content_history_path = \"/real/history.lpl\"\n",
@@ -1670,6 +1724,12 @@ fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
         "netplay_nat_traversal = \"false\"",
         "network_cmd_enable = \"false\"",
         "quit_press_twice = \"false\"",
+        "run_ahead_enabled = \"false\"",
+        "preemptive_frames_enable = \"false\"",
+        "input_runahead_toggle = \"nul\"",
+        "input_runahead_toggle_btn = \"nul\"",
+        "input_preempt_toggle = \"nul\"",
+        "input_preempt_toggle_btn = \"nul\"",
         "input_load_state = \"nul\"",
         "input_frame_advance = \"nul\"",
     ] {
@@ -1687,6 +1747,33 @@ fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
         text.contains("video_driver = \"gl\""),
         "other seed settings kept"
     );
+}
+
+#[test]
+fn multi_file_games_are_refused_with_a_clear_message() {
+    for name in [
+        "game.cue", "Game.M3U", "disc.gdi", "disc.ccd", "disc.toc", "disc.mds",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("s");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        std::fs::write(root.path().join(name), b"FILE \"track1.bin\" BINARY\n").unwrap();
+        launch.content = root.path().join(name);
+        let err = super::session::prepare(&launch).unwrap_err().to_string();
+        assert!(err.contains("multi-file game"), "{name}: {err}");
+        assert!(err.contains("Stage D"), "{name}: {err}");
+        assert!(
+            !scratch.join("content").exists(),
+            "{name}: nothing set up or copied"
+        );
+    }
+    // A single-file game with a similar name is not refused.
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let launch = test_launch(root.path(), &scratch, None);
+    assert!(super::session::prepare(&launch).is_ok());
 }
 
 #[test]

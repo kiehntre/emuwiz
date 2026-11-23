@@ -7,7 +7,11 @@
 //!   RetroArch's defaults) and anything a core writes under HOME land there.
 //! - The game and any firmware files are *copied* into `scratch/content`
 //!   and `scratch/system`; RetroArch only ever opens the copies. The
-//!   originals are only read, once, by the copy.
+//!   originals are only read, once, by the copy. Each file is copied by its
+//!   base name alone, so a game made of several files (a `.cue` sheet and
+//!   its `.bin` tracks, an `.m3u` playlist, ...) is refused with a clear
+//!   message ([`MULTI_FILE_EXTENSIONS`]); support for those is Stage D
+//!   work, as are firmware files a core expects in a subfolder.
 //! - Every directory and history/favourites path RetroArch writes is set to
 //!   scratch by the generated config, which overrides the seed.
 //!
@@ -186,12 +190,37 @@ const SUBDIRS: [&str; 15] = [
     "downloads",
 ];
 
+/// Game formats that name other files, which the single-file copy cannot
+/// bring along. Compared without regard to case.
+pub const MULTI_FILE_EXTENSIONS: [&str; 6] = ["cue", "m3u", "gdi", "ccd", "toc", "mds"];
+
+/// Refuses a game whose file lists other files (see [`MULTI_FILE_EXTENSIONS`]).
+fn refuse_multi_file(content: &Path) -> Result<(), FinderStartError> {
+    let ext = content
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext {
+        Some(ext) if MULTI_FILE_EXTENSIONS.contains(&ext.as_str()) => {
+            Err(FinderStartError::Scratch(format!(
+                "{} is a multi-file game (a .{ext} file lists other files). The finder copies \
+                 one file into its scratch folder, so it cannot run this game yet. Choose a \
+                 single-file game instead (for example .tzx, .tap, .z80 or .sna for the \
+                 Spectrum, .gb or .gbc for the Game Boy). Multi-file games are planned for \
+                 Stage D.",
+                content.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Most bytes copied into scratch (game plus firmware) for one session.
 pub const COPY_LIMIT: u64 = 1024 * 1024 * 1024;
 
 /// Hotkeys that could move or change the game behind the adapter's count.
 /// Each is unbound for keyboard, joypad button, axis and mouse.
-const UNBOUND_HOTKEYS: [&str; 20] = [
+const UNBOUND_HOTKEYS: [&str; 22] = [
     "pause_toggle",
     "frame_advance",
     "load_state",
@@ -212,6 +241,10 @@ const UNBOUND_HOTKEYS: [&str; 20] = [
     "netplay_game_watch",
     "netplay_ping_toggle",
     "netplay_player_chat",
+    // Run-ahead and preemptive frames run hidden frames with in-memory
+    // save/restore, so reads would show a state ahead of the counted frame.
+    "runahead_toggle",
+    "preempt_toggle",
 ];
 
 /// Quick Menu entries hidden for the same reason.
@@ -272,6 +305,9 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("netplay_use_mitm_server", "\"false\"".into()),
         ("core_info_cache_enable", "\"false\"".into()),
         ("rewind_enable", "\"false\"".into()),
+        // Hidden frames with in-memory save/restore: never under the finder.
+        ("run_ahead_enabled", "\"false\"".into()),
+        ("preemptive_frames_enable", "\"false\"".into()),
         // Hide the Netplay main-menu entry and the Network settings page.
         ("content_show_netplay", "\"false\"".into()),
         ("settings_show_network", "\"false\"".into()),
@@ -433,6 +469,8 @@ pub fn prepare(
     launch: &FinderLaunch,
 ) -> Result<(PathBuf, Vec<OsString>, SeedOutcome), FinderStartError> {
     check_scratch(&launch.scratch)?;
+    // Before anything is created in scratch.
+    refuse_multi_file(&launch.content)?;
     for sub in SUBDIRS {
         fs::create_dir(launch.scratch.join(sub))
             .map_err(|e| FinderStartError::Scratch(format!("{sub}: {e}")))?;

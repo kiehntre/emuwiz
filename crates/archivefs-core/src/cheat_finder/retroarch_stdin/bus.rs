@@ -90,8 +90,31 @@ pub struct Removed {
     pub folder: bool,
 }
 
-/// `XDG_RUNTIME_DIR` must be absolute, a real directory, ours, and 0700-like.
+/// Whether `byte` may stand unescaped in a D-Bus address value: letters,
+/// digits and `- _ / .` (libdbus also allows `\` and `*`; both are refused
+/// here too, to keep paths plain).
+fn address_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'/' | b'.')
+}
+
+/// `XDG_RUNTIME_DIR` must be absolute, a plain path a D-Bus address can
+/// carry, a real directory, ours, and 0700-like.
 pub fn check_runtime_dir(runtime: &Path) -> Result<(), String> {
+    if let Some(bad) = runtime
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .find(|b| !address_safe(**b))
+    {
+        return Err(format!(
+            "XDG_RUNTIME_DIR {} contains {:?}, which a D-Bus address cannot carry as it is. \
+             The finder's bus socket must live under a folder whose path uses only letters, \
+             digits, '-', '_', '.' and '/'. Set XDG_RUNTIME_DIR to such a folder (normally \
+             /run/user/<your uid>).",
+            runtime.display(),
+            char::from(*bad)
+        ));
+    }
     if !runtime.is_absolute() {
         return Err(format!(
             "XDG_RUNTIME_DIR {} is not absolute",
@@ -330,7 +353,8 @@ impl PrivateBus {
         })
     }
 
-    /// `unix:path=<scratch>/bus/s`: the only bus address RetroArch gets.
+    /// `unix:path=$XDG_RUNTIME_DIR/ewz-<8 hex>/s`: the only bus address
+    /// RetroArch gets.
     pub fn address(&self) -> &str {
         &self.address
     }
