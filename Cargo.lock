@@ -229,6 +229,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "archivefs-memscan"
+version = "0.10.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
