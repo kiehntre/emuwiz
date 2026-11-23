@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::backend::{BackendError, ContentIdentity, MemoryBackend};
+use crate::backend::{BackendError, ContentIdentity, FrameCount, MemoryBackend};
 use crate::progress::{Cancellation, ProgressSink};
 use crate::read_loop::{ReadError, ReadOptions, read_range};
 use crate::region::{Region, RegionId};
@@ -92,7 +92,7 @@ pub struct Snapshot {
     identity: ContentIdentity,
     regions: Vec<RegionSnapshot>,
     total_bytes: u64,
-    frame: Option<u64>,
+    frame: Option<FrameCount>,
 }
 
 impl Snapshot {
@@ -100,8 +100,8 @@ impl Snapshot {
         &self.identity
     }
 
-    /// The backend's frame counter when the snapshot was taken, if reported.
-    pub fn frame(&self) -> Option<u64> {
+    /// The backend's frame number when the snapshot was taken, if known.
+    pub fn frame(&self) -> Option<FrameCount> {
         self.frame
     }
 
@@ -282,7 +282,8 @@ pub fn take_snapshot(
         identity: expected.clone(),
         regions: out,
         total_bytes: needed,
-        frame: frame_after.or(frame_before),
+        // Only a number seen both before and after the read is kept.
+        frame: frame_before.and(frame_after),
     })
 }
 

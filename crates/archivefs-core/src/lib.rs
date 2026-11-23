@@ -64,6 +64,7 @@ pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
 pub mod bios_projection;
 pub mod catalogue_health;
+pub mod cheat_finder;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.

@@ -62,7 +62,7 @@ fn not_paused_after_pause_is_caught() {
         fn read(&mut self, a: u64, n: usize) -> Result<ReadReply, BackendError> {
             self.0.read(a, n)
         }
-        fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
+        fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
             self.0.frame_count()
         }
         fn is_paused(&mut self) -> Result<bool, BackendError> {
@@ -158,7 +158,7 @@ fn bytes_past_the_end_are_caught() {
                 bytes: vec![0],
             }))
         }
-        fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
+        fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
             self.0.frame_count()
         }
         fn is_paused(&mut self) -> Result<bool, BackendError> {
@@ -203,7 +203,7 @@ fn identity_mismatch_and_snapshot_while_running_are_caught() {
         fn read(&mut self, a: u64, n: usize) -> Result<ReadReply, BackendError> {
             self.inner.read(a, n)
         }
-        fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
+        fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
             self.inner.frame_count()
         }
         // Claims to be paused all the time, so the "running" snapshot succeeds.
@@ -251,7 +251,7 @@ fn probe_failure_is_reported() {
         fn read(&mut self, _: u64, _: usize) -> Result<ReadReply, BackendError> {
             Err(BackendError::NotRunning)
         }
-        fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
+        fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
             Err(BackendError::NotRunning)
         }
         fn is_paused(&mut self) -> Result<bool, BackendError> {

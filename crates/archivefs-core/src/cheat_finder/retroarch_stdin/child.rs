@@ -1,0 +1,260 @@
+//! The finder's own RetroArch child: started here, driven over its stdin and
+//! stdout, and stopped here. Shared launch code (`launch::process_spawn`,
+//! the #534 Force close path) is neither used nor changed: its spawn paths
+//! all disconnect stdin and stdout, which this session needs.
+//!
+//! **Local stop, for independent review.** [`FinderChild::stop`] sends
+//! `QUIT` over stdin and waits; if the child is still running it sends ONE
+//! `SIGTERM` to this child and waits again. Nothing else, ever: no SIGKILL,
+//! no second signal, no process group, no PID lookup. The signal goes to
+//! `Child::id()` only while the child is unreaped (`try_wait` has just
+//! returned `None` and only this struct can reap it), so the number cannot
+//! have been reused by another process. Automatic stopping is acceptable
+//! here because a finder session only ever uses scratch saves and states;
+//! a forced close is logged and reported with [`FORCE_CLOSED_NOTICE`].
+//!
+//! **Flagged for the reviewer:**
+//! - The one `unsafe` block: `libc::kill(pid, SIGTERM)` in [`FinderChild::stop`].
+//! - Known gap: unlike the shared launch spawn, descriptors are not closed
+//!   with `close_range` before exec (that would need an `unsafe` `pre_exec`).
+//!   The child inherits only what this process holds without close-on-exec;
+//!   the standard library opens its own descriptors close-on-exec.
+//!
+//! Timeouts: [`QUIT_WAIT`] and [`TERM_WAIT`]. The spike saw RetroArch 1.21.0
+//! ignore `QUIT` on stdin for more than 7 s, so waiting longer for `QUIT`
+//! mostly delays the SIGTERM.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Shown to the user whenever the finder had to force its session closed.
+pub const FORCE_CLOSED_NOTICE: &str = "Finder session force-closed, scratch data discarded.";
+
+/// How long to wait for RetroArch to exit after `QUIT`.
+pub const QUIT_WAIT: Duration = Duration::from_secs(4);
+/// How long to wait after the one SIGTERM.
+pub const TERM_WAIT: Duration = Duration::from_secs(3);
+
+/// Bound on the standard error kept for diagnostics.
+const STDERR_LIMIT: usize = 64 * 1024;
+
+/// How the session's RetroArch ended.
+#[derive(Debug)]
+pub enum StopOutcome {
+    /// It had already exited before the stop began.
+    AlreadyExited(ExitStatus),
+    /// It exited after `QUIT`.
+    ClosedOnQuit(ExitStatus),
+    /// It ignored `QUIT` and exited after the one SIGTERM.
+    ForceClosed(ExitStatus),
+    /// Still running after `QUIT` and the one SIGTERM. Nothing more is sent.
+    StillRunning { pid: u32 },
+    /// The stop could not be carried out (for example, waiting failed).
+    Failed(String),
+}
+
+impl StopOutcome {
+    /// The sentence for the user, when one is needed.
+    pub fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::ForceClosed(_) => Some(FORCE_CLOSED_NOTICE),
+            Self::StillRunning { .. } => Some(
+                "The finder's RetroArch did not close. Close its window yourself; its scratch data is discarded.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Environment variable names that are never passed to the child.
+fn is_proxy_variable(name: &OsStr) -> bool {
+    name.to_str()
+        .map(|n| n.to_ascii_lowercase().ends_with("_proxy"))
+        .unwrap_or(true)
+}
+
+pub struct FinderChild {
+    child: Child,
+    sigterm_sent: bool,
+    stopped: bool,
+    stderr: Option<thread::JoinHandle<Vec<u8>>>,
+}
+
+impl FinderChild {
+    /// Starts `program` (an absolute path) with `args`, an EMPTY environment
+    /// plus `environment` minus any `*_proxy` variable, piped stdin and
+    /// stdout, and standard error drained (bounded) on a thread.
+    pub fn spawn(
+        program: &Path,
+        args: &[OsString],
+        environment: &[(OsString, OsString)],
+    ) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
+        if !program.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the finder's program path must be absolute",
+            ));
+        }
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .envs(
+                environment
+                    .iter()
+                    .filter(|(k, _)| !is_proxy_variable(k))
+                    .cloned(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            // Cannot happen with piped stdio; never leave it running undriven.
+            let mut finder = Self {
+                child,
+                sigterm_sent: false,
+                stopped: false,
+                stderr: None,
+            };
+            let _ = finder.stop(None, Duration::ZERO, Duration::from_secs(5));
+            return Err(std::io::Error::other("the child's pipes were not created"));
+        };
+        let stderr = thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut kept = Vec::new();
+            let _ = (&mut stderr)
+                .take(STDERR_LIMIT as u64)
+                .read_to_end(&mut kept);
+            // Keep draining so the child never blocks on a full pipe.
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            kept
+        });
+        Ok((
+            Self {
+                child,
+                sigterm_sent: false,
+                stopped: false,
+                stderr: Some(stderr),
+            },
+            stdin,
+            stdout,
+        ))
+    }
+
+    /// Diagnostic only.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// `QUIT` (if `stdin` is given), wait up to `quit_wait`; then, if still
+    /// running, ONE SIGTERM to this child and wait up to `term_wait`.
+    pub fn stop(
+        &mut self,
+        stdin: Option<&mut ChildStdin>,
+        quit_wait: Duration,
+        term_wait: Duration,
+    ) -> StopOutcome {
+        self.stopped = true;
+        match self.child.try_wait() {
+            Ok(Some(status)) => return StopOutcome::AlreadyExited(status),
+            Ok(None) => {}
+            Err(e) => return StopOutcome::Failed(format!("cannot observe the child: {e}")),
+        }
+        if let Some(stdin) = stdin {
+            let _ = stdin.write_all(b"QUIT\n").and_then(|()| stdin.flush());
+        }
+        match self.wait_up_to(quit_wait) {
+            Ok(Some(status)) => return StopOutcome::ClosedOnQuit(status),
+            Ok(None) => {}
+            Err(e) => return StopOutcome::Failed(e),
+        }
+        if !self.sigterm_sent {
+            // Re-check immediately before signalling: `None` here means the
+            // child is not reaped, so its number still names this child.
+            match self.child.try_wait() {
+                Ok(Some(status)) => return StopOutcome::ClosedOnQuit(status),
+                Ok(None) => {}
+                Err(e) => return StopOutcome::Failed(format!("cannot observe the child: {e}")),
+            }
+            let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+                return StopOutcome::Failed("child process number out of range".into());
+            };
+            if pid <= 0 {
+                return StopOutcome::Failed(
+                    "refusing to signal a non-positive process number".into(),
+                );
+            }
+            log::warn!(
+                "cheat finder: RetroArch ignored QUIT; sending one SIGTERM to its own child {pid}"
+            );
+            // SAFETY: plain kill(2) on a positive PID of our own unreaped
+            // child (never 0 or negative, so never a group).
+            let sent = unsafe { libc::kill(pid, libc::SIGTERM) };
+            self.sigterm_sent = true;
+            if sent != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return StopOutcome::Failed(format!("SIGTERM failed: {error}"));
+                }
+            }
+        }
+        match self.wait_up_to(term_wait) {
+            Ok(Some(status)) => {
+                log::warn!("cheat finder: {FORCE_CLOSED_NOTICE}");
+                StopOutcome::ForceClosed(status)
+            }
+            Ok(None) => {
+                log::warn!(
+                    "cheat finder: RetroArch still running after QUIT and one SIGTERM; nothing more is sent"
+                );
+                StopOutcome::StillRunning {
+                    pid: self.child.id(),
+                }
+            }
+            Err(e) => StopOutcome::Failed(e),
+        }
+    }
+
+    /// What the child wrote to standard error (bounded), once it has exited.
+    /// Call only after [`Self::stop`] reported an exit; otherwise it
+    /// returns at once with nothing.
+    pub fn take_stderr(&mut self) -> Vec<u8> {
+        match (self.child.try_wait(), self.stderr.take()) {
+            (Ok(Some(_)), Some(handle)) => handle.join().unwrap_or_default(),
+            (_, handle) => {
+                self.stderr = handle;
+                Vec::new()
+            }
+        }
+    }
+
+    fn wait_up_to(&mut self, limit: Duration) -> Result<Option<ExitStatus>, String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => return Ok(None),
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(format!("cannot observe the child: {e}")),
+            }
+        }
+    }
+}
+
+impl Drop for FinderChild {
+    /// A session that was never stopped is stopped the same way (no QUIT
+    /// channel is left by now, so it is the one SIGTERM).
+    fn drop(&mut self) {
+        if !self.stopped {
+            let outcome = self.stop(None, Duration::ZERO, Duration::from_secs(5));
+            log::info!("cheat finder: session dropped without stop: {outcome:?}");
+        }
+    }
+}

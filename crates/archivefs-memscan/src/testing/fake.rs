@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 
-use crate::backend::{BackendError, BackendReport, ContentIdentity, MemoryBackend, ReadReply};
+use crate::backend::{
+    BackendError, BackendReport, ContentIdentity, FrameBasis, FrameCount, MemoryBackend, ReadReply,
+};
 use crate::capability::{Capabilities, CapabilityStatus};
 use crate::region::{ByteOrder, Region, RegionId};
 
@@ -46,6 +48,8 @@ pub struct FakeBackend {
     capabilities: Capabilities,
     block_size: u64,
     report_frames: bool,
+    frame_basis: FrameBasis,
+    frame_epoch: u32,
     torn_reads: bool,
     pause_honoured: bool,
     paused: bool,
@@ -76,6 +80,8 @@ impl FakeBackend {
             capabilities,
             block_size: 2048,
             report_frames: true,
+            frame_basis: FrameBasis::Reported,
+            frame_epoch: 0,
             torn_reads: false,
             pause_honoured: true,
             paused: false,
@@ -119,6 +125,12 @@ impl FakeBackend {
         self
     }
 
+    /// The basis reported with frame numbers (default: emulator-reported).
+    pub fn with_frame_basis(mut self, basis: FrameBasis) -> Self {
+        self.frame_basis = basis;
+        self
+    }
+
     /// While running, a frame passes in the middle of every read.
     pub fn with_torn_reads(mut self, on: bool) -> Self {
         self.torn_reads = on;
@@ -155,6 +167,11 @@ impl FakeBackend {
         for _ in 0..n {
             self.step_frame();
         }
+    }
+
+    /// Starts a new frame-count epoch (as an adapter does after losing count).
+    pub fn set_frame_epoch(&mut self, epoch: u32) {
+        self.frame_epoch = epoch;
     }
 
     pub fn inject_fault(&mut self, fault: Fault) {
@@ -301,8 +318,12 @@ impl MemoryBackend for FakeBackend {
         Ok(ReadReply { echoed_addr, bytes })
     }
 
-    fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
-        Ok(self.report_frames.then_some(self.frame))
+    fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
+        Ok(self.report_frames.then_some(FrameCount {
+            value: self.frame,
+            basis: self.frame_basis,
+            epoch: self.frame_epoch,
+        }))
     }
 
     fn is_paused(&mut self) -> Result<bool, BackendError> {

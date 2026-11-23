@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Cheat Finder: emulator-agnostic, read-only memory scan engine (no I/O, no
+# dependencies of its own). Adapters in crate::cheat_finder implement its
+# MemoryBackend trait.
+archivefs-memscan = { path = "../archivefs-memscan" }
 ring = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 # Library Views manifests (crates::library_views): a per-view JSON record

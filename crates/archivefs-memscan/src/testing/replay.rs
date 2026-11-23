@@ -23,7 +23,9 @@
 
 use std::fmt;
 
-use crate::backend::{BackendError, BackendReport, ContentIdentity, MemoryBackend, ReadReply};
+use crate::backend::{
+    BackendError, BackendReport, ContentIdentity, FrameBasis, FrameCount, MemoryBackend, ReadReply,
+};
 use crate::capability::{Capabilities, CapabilityStatus};
 use crate::region::{ByteOrder, Region, RegionId};
 
@@ -307,8 +309,12 @@ impl MemoryBackend for ReplayBackend {
         })
     }
 
-    fn frame_count(&mut self) -> Result<Option<u64>, BackendError> {
-        Ok(Some(self.frame))
+    fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
+        Ok(Some(FrameCount {
+            value: self.frame,
+            basis: FrameBasis::Reported,
+            epoch: 0,
+        }))
     }
 
     fn is_paused(&mut self) -> Result<bool, BackendError> {

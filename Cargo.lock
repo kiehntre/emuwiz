@@ -165,6 +165,7 @@ version = "0.10.0"
 dependencies = [
  "affs-read",
  "archivefs-core",
+ "archivefs-memscan",
  "caseless",
  "chd",
  "codebreaker",

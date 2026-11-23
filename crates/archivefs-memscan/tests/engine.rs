@@ -484,7 +484,14 @@ fn snapshot_records_frame_only_when_reported() {
     let mut b = fake64k();
     b.advance_frames(5);
     b.pause().unwrap();
-    assert_eq!(snap(&mut b).frame(), Some(5));
+    assert_eq!(
+        snap(&mut b).frame(),
+        Some(FrameCount {
+            value: 5,
+            basis: FrameBasis::Reported,
+            epoch: 0,
+        })
+    );
     let mut quiet = fake64k().with_frame_reporting(false);
     quiet.pause().unwrap();
     assert_eq!(snap(&mut quiet).frame(), None);
@@ -1108,6 +1115,83 @@ fn differential_removes_noise_and_finds_the_action() {
     );
     assert_eq!(r.after_noise, 0x10000 - 1);
     assert_eq!(r.frames_per_interval, 4);
+    assert_eq!(r.interval_evidence, IntervalEvidence::Verified);
+    assert_eq!(r.interval_evidence.label(), "verified");
+}
+
+#[test]
+fn frame_counts_from_different_epochs_are_not_compared() {
+    let mut b = aab_fake();
+    b.set_bytes(0x8000, &[3]);
+    b.pause().unwrap();
+    let a1 = snap(&mut b);
+    b.advance_frames(2);
+    let a2 = snap(&mut b);
+    b.advance_frames(2);
+    b.set_frame_epoch(1);
+    b.set_bytes(0x8000, &[2]);
+    let bb = snap(&mut b);
+    let run = |stated| {
+        differential(
+            AabSnapshots {
+                a1: &a1,
+                a2: &a2,
+                b: &bb,
+                stated,
+            },
+            &spec(ValueType::U8),
+            &Narrow::Decreased,
+            &limits(),
+            &none(),
+        )
+    };
+    assert_eq!(
+        run(None).unwrap_err(),
+        DifferentialError::FrameIntervalsUnknown
+    );
+    let stated = run(Some(FrameIntervals {
+        a1_to_a2: 2,
+        a2_to_b: 2,
+    }))
+    .unwrap();
+    assert_eq!(stated.interval_evidence, IntervalEvidence::StatedUnverified);
+}
+
+#[test]
+fn counted_unverified_frames_give_stated_unverified_intervals() {
+    let mut b = aab_fake().with_frame_basis(FrameBasis::CountedUnverified);
+    let (a1, a2, bb) = aab_snaps(&mut b, 2, 2);
+    let r = differential(
+        AabSnapshots {
+            a1: &a1,
+            a2: &a2,
+            b: &bb,
+            stated: None,
+        },
+        &spec(ValueType::U8),
+        &Narrow::Decreased,
+        &limits(),
+        &none(),
+    )
+    .unwrap();
+    assert_eq!(r.interval_evidence, IntervalEvidence::StatedUnverified);
+    assert_eq!(r.interval_evidence.label(), "stated, unverified");
+    let mut v = aab_fake().with_frame_basis(FrameBasis::CountedVerified);
+    let (a1, a2, bb) = aab_snaps(&mut v, 2, 2);
+    let r = differential(
+        AabSnapshots {
+            a1: &a1,
+            a2: &a2,
+            b: &bb,
+            stated: None,
+        },
+        &spec(ValueType::U8),
+        &Narrow::Decreased,
+        &limits(),
+        &none(),
+    )
+    .unwrap();
+    assert_eq!(r.interval_evidence, IntervalEvidence::Verified);
 }
 
 #[test]
@@ -1190,6 +1274,7 @@ fn differential_without_frame_counts_needs_stated_intervals() {
         a2_to_b: 2,
     }))
     .unwrap();
+    assert_eq!(ok.interval_evidence, IntervalEvidence::StatedUnverified);
     assert_eq!(addrs(&ok.candidates), [0x8000]);
     assert_eq!(
         run(Some(FrameIntervals {

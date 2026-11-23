@@ -38,10 +38,14 @@ mod value;
 
 pub mod testing;
 
-pub use backend::{BackendError, BackendReport, ContentIdentity, MemoryBackend, ReadReply};
+pub use backend::{
+    BackendError, BackendReport, ContentIdentity, FrameBasis, FrameCount, MemoryBackend, ReadReply,
+};
 pub use candidates::{Candidate, CandidateError, CandidateLimits, CandidateSet};
 pub use capability::{Capabilities, CapabilityStatus};
-pub use differential::{AabResult, AabSnapshots, DifferentialError, FrameIntervals, differential};
+pub use differential::{
+    AabResult, AabSnapshots, DifferentialError, FrameIntervals, IntervalEvidence, differential,
+};
 pub use progress::{Cancellation, NoProgress, Progress, ProgressSink};
 pub use rank::{RankHints, RankReason, RankedCandidate, rank};
 pub use read_loop::{

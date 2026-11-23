@@ -186,9 +186,10 @@ pub fn run_contract(backend: &mut dyn MemoryBackend, options: &ReadOptions) -> C
     let advance = match backend.frame_count() {
         Ok(Some(before)) => match backend.frame_advance() {
             Ok(()) => match (backend.frame_count(), backend.is_paused()) {
-                (Ok(Some(after)), Ok(true)) => ok_if(after == before + 1, || {
-                    format!("frame went from {before} to {after}")
-                }),
+                (Ok(Some(after)), Ok(true)) => ok_if(
+                    after.value == before.value + 1 && after.epoch == before.epoch,
+                    || format!("frame went from {} to {}", before.value, after.value),
+                ),
                 (Ok(_), Ok(false)) => Err("not paused after frame_advance".into()),
                 (Ok(None), _) => Err("frame count disappeared".into()),
                 (Err(e), _) | (_, Err(e)) => Err(e.to_string()),

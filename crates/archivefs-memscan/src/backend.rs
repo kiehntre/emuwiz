@@ -25,6 +25,37 @@ pub struct BackendReport {
     pub identity: ContentIdentity,
 }
 
+/// Where a frame count came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameBasis {
+    /// The emulator itself reported the number.
+    Reported,
+    /// The adapter counted the single frames it stepped, and a verified
+    /// in-game counter moved by exactly that many.
+    CountedVerified,
+    /// The adapter counted the single frames it stepped; nothing confirmed it.
+    CountedUnverified,
+}
+
+impl FrameBasis {
+    pub const fn is_verified(self) -> bool {
+        !matches!(self, Self::CountedUnverified)
+    }
+}
+
+/// A frame number and its basis.
+///
+/// Numbers are comparable only within one `epoch`. An adapter that counts
+/// frames itself starts a new epoch whenever it loses count (for example
+/// after the game was resumed and ran freely); an emulator-reported
+/// counter keeps one epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameCount {
+    pub value: u64,
+    pub basis: FrameBasis,
+    pub epoch: u32,
+}
+
 /// One reply to a read request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadReply {
@@ -83,9 +114,10 @@ pub trait MemoryBackend {
     /// Callers must use [`crate::read_range`], which verifies every reply.
     fn read(&mut self, addr: u64, max_len: usize) -> Result<ReadReply, BackendError>;
 
-    /// The emulator's frame counter, when the backend can report one.
-    /// `Ok(None)` means "not reported", never "zero".
-    fn frame_count(&mut self) -> Result<Option<u64>, BackendError>;
+    /// A frame number, when the backend can give one, and its basis.
+    /// `Ok(None)` means "not known", never "zero". Values are comparable only
+    /// while the backend keeps giving `Some`.
+    fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError>;
 
     fn is_paused(&mut self) -> Result<bool, BackendError>;
     fn pause(&mut self) -> Result<(), BackendError>;

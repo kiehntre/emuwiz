@@ -24,6 +24,32 @@ pub struct AabSnapshots<'a> {
     pub stated: Option<FrameIntervals>,
 }
 
+/// How far the frame intervals can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntervalEvidence {
+    /// All three snapshots carry frame numbers that the emulator reported,
+    /// or that the adapter counted and an in-game counter confirmed.
+    Verified,
+    /// Stated by the caller, or counted by the adapter without confirmation.
+    /// The engine checked only that the two intervals are equal.
+    StatedUnverified,
+}
+
+impl IntervalEvidence {
+    /// Results built on unverified intervals carry lower confidence and must
+    /// show [`Self::label`]. The differential still runs on them.
+    pub const fn is_lower_confidence(self) -> bool {
+        matches!(self, Self::StatedUnverified)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::StatedUnverified => "stated, unverified",
+        }
+    }
+}
+
 /// The result of one A/A/B pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AabResult {
@@ -34,6 +60,7 @@ pub struct AabResult {
     pub after_noise: u64,
     /// The interval used for both steps, in frames.
     pub frames_per_interval: u64,
+    pub interval_evidence: IntervalEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +124,27 @@ fn resolve_intervals(
     a2: &Snapshot,
     b: &Snapshot,
     stated: Option<FrameIntervals>,
-) -> Result<u64, DifferentialError> {
-    let measured = match (a1.frame(), a2.frame(), b.frame()) {
+) -> Result<(u64, IntervalEvidence), DifferentialError> {
+    let frames = (a1.frame(), a2.frame(), b.frame());
+    let counted_verified = match frames {
+        (Some(x), Some(y), Some(z)) => {
+            x.basis.is_verified() && y.basis.is_verified() && z.basis.is_verified()
+        }
+        _ => false,
+    };
+    // Numbers from different epochs are not comparable: treat as unknown.
+    let same_epoch =
+        matches!(frames, (Some(x), Some(y), Some(z)) if x.epoch == y.epoch && y.epoch == z.epoch);
+    let frames = if same_epoch {
+        frames
+    } else {
+        (None, None, None)
+    };
+    let measured = match (
+        frames.0.map(|f| f.value),
+        frames.1.map(|f| f.value),
+        frames.2.map(|f| f.value),
+    ) {
         (Some(f1), Some(f2), Some(fb)) => {
             if f2 < f1 || fb < f2 {
                 return Err(DifferentialError::FramesOutOfOrder {
@@ -113,6 +159,11 @@ fn resolve_intervals(
             })
         }
         _ => None,
+    };
+    let evidence = if measured.is_some() && counted_verified {
+        IntervalEvidence::Verified
+    } else {
+        IntervalEvidence::StatedUnverified
     };
     let intervals = match (measured, stated) {
         (Some(m), Some(s)) if m != s => {
@@ -131,7 +182,7 @@ fn resolve_intervals(
     if intervals.a1_to_a2 == 0 {
         return Err(DifferentialError::FrameIntervalZero);
     }
-    Ok(intervals.a1_to_a2)
+    Ok((intervals.a1_to_a2, evidence))
 }
 
 /// A/A/B differential.
@@ -147,7 +198,8 @@ fn resolve_intervals(
 /// baseline is valid. The intervals come from the snapshots' frame counts
 /// when the backend reports them; otherwise the caller must state them in
 /// `snapshots.stated`. If both exist they must agree. Mismatched, zero, unknown or
-/// backwards intervals are refused.
+/// backwards intervals are refused. The result says whether the interval is
+/// [`IntervalEvidence::Verified`] or only "stated, unverified".
 ///
 /// Phase 1 takes A1 and A2 without reloading a state.
 pub fn differential(
@@ -158,7 +210,7 @@ pub fn differential(
     cancel: &Cancellation,
 ) -> Result<AabResult, DifferentialError> {
     let AabSnapshots { a1, a2, b, stated } = snapshots;
-    let frames_per_interval = resolve_intervals(a1, a2, b, stated)?;
+    let (frames_per_interval, interval_evidence) = resolve_intervals(a1, a2, b, stated)?;
     let all = initial_scan(a1, spec, &InitialScan::Unknown, limits, cancel)?;
     let quiet = narrow(&all, a1, a2, &Narrow::Unchanged, limits, cancel)?;
     let after_noise = quiet.len();
@@ -167,6 +219,7 @@ pub fn differential(
         noise_excluded: all.len() - after_noise,
         after_noise,
         frames_per_interval,
+        interval_evidence,
         candidates,
     })
 }
