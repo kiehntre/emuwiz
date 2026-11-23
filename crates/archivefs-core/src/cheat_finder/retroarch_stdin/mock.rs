@@ -23,6 +23,13 @@ pub struct MockFaults {
     pub contentless: bool,
     /// Ignore `QUIT`.
     pub ignore_quit: bool,
+    /// RetroArch's `quit_press_twice` (default on): a `QUIT` edge quits only
+    /// if another came within 3 s. The finder's config turns it off.
+    pub quit_press_twice: bool,
+    /// A second per-frame byte counter (to test "lowest address wins").
+    pub second_counter: Option<u32>,
+    /// After this many steps, every read is refused ("no data").
+    pub refuse_reads_after_steps: Option<u64>,
     /// Print a banner line without a newline before each status reply.
     pub glue_noise: bool,
     /// The game never updates `FRAMES` (interrupts off / ROM routine replaced).
@@ -49,6 +56,8 @@ pub struct MockRetroArch {
     faults: MockFaults,
     pass: u64,
     steps: u64,
+    old_quit: bool,
+    last_quit: Option<std::time::Instant>,
 }
 
 pub struct MockHandle {
@@ -78,6 +87,8 @@ impl MockRetroArch {
             faults: MockFaults::default(),
             pass: 0,
             steps: 0,
+            old_quit: false,
+            last_quit: None,
         }
     }
 
@@ -120,6 +131,11 @@ impl MockRetroArch {
         {
             *b = b.wrapping_add(game_ticks);
         }
+        if let Some(addr) = self.faults.second_counter
+            && let Some(b) = self.byte_mut(addr)
+        {
+            *b = b.wrapping_add(1);
+        }
         if self.faults.frozen_frames {
             return;
         }
@@ -150,6 +166,14 @@ impl MockRetroArch {
             out.push_str(" -1 no descriptor for address\n");
             return out;
         };
+        if self
+            .faults
+            .refuse_reads_after_steps
+            .is_some_and(|n| self.steps > n)
+        {
+            out.push_str(" -1 no data for descriptor\n");
+            return out;
+        }
         let off = (addr - start) as usize;
         let mut take = (n as usize).min(bytes.len() - off);
         if self.faults.short_by_one && take > 1 {
@@ -194,6 +218,7 @@ impl MockRetroArch {
             }
             let mut pause_pressed = false;
             let mut advance_pressed = false;
+            let mut quit_pressed = false;
             while let Some(i) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
@@ -213,7 +238,10 @@ impl MockRetroArch {
                         advance_pressed = true;
                         None
                     }
-                    "QUIT" if !self.faults.ignore_quit => return self.frames,
+                    "QUIT" => {
+                        quit_pressed = true;
+                        None
+                    }
                     l if l.starts_with("READ_CORE_MEMORY ") => {
                         let mut parts = l[17..].split(' ');
                         let addr = u32::from_str_radix(parts.next().unwrap_or(""), 16);
@@ -240,6 +268,20 @@ impl MockRetroArch {
                 }
             }
             let _ = out.flush();
+            // Like RetroArch's quit hotkey: an edge, and with
+            // quit_press_twice a second edge within 3 s.
+            let quit_trigger = quit_pressed && !self.old_quit;
+            self.old_quit = quit_pressed;
+            if quit_trigger && !self.faults.ignore_quit {
+                let now = std::time::Instant::now();
+                let twice = self
+                    .last_quit
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3));
+                if !self.faults.quit_press_twice || twice {
+                    return self.frames;
+                }
+                self.last_quit = Some(now);
+            }
             let pause_trigger = pause_pressed && !self.old_pause;
             let advance_trigger = advance_pressed && !self.old_advance;
             self.old_pause = pause_pressed;

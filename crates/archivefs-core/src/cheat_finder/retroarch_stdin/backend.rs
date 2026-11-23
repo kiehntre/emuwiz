@@ -8,11 +8,24 @@
 //!   refusal inside the map, or bytes outside it is an error.
 //! - **Nothing is assumed about the regions.** Kind, bank, domain and byte
 //!   order are `NotReported`; per-core profiles (Stage D) may fill them.
-//! - **Pause and frame steps.** `PAUSE_TOGGLE` and `FRAMEADVANCE` act only on
-//!   a key-press edge, and a command line and the frame it triggers are
-//!   handled in one main-loop pass. So each is sent with a `GET_STATUS`, and
-//!   a second `GET_STATUS` is awaited before anything else: it is read in a
-//!   later pass, after the frame ran and the "key" was released.
+//! - **Reads are capped.** No request asks for more than
+//!   [`StdinOptions::request_cap`], itself at most [`MAX_REQUEST`]: RetroArch
+//!   sizes its reply buffer from the requested length before clamping it,
+//!   and a longer reply would not fit one stdout line ([`MAX_LINE`]).
+//! - **Pause and frame steps.** `PAUSE_TOGGLE` and `FRAMEADVANCE` set a
+//!   "key" bit that RetroArch acts on only on an edge (set now, clear on the
+//!   previous poll), and every input poll clears the bit. RetroArch 1.21.0
+//!   polls stdin at the end of its state check while paused, acts on the
+//!   bits in the next loop iteration, and the stepped frame's own input
+//!   poll reads whatever is queued next. So each command is sent with a
+//!   `GET_STATUS`, and a second `GET_STATUS` is awaited before anything
+//!   else; that second reply is answered by the stepped frame's input poll.
+//!   The next request is then served only after the frame has finished
+//!   **if the core polls input once per frame**. That is a per-core fact
+//!   ([`InputPolling`]); a core that polls several times per frame could
+//!   have a read served mid-frame, or a command bit cleared by a second
+//!   poll. Without [`InputPolling::OncePerFrameObserved`] no count is
+//!   [`FrameBasis::CountedVerified`].
 //! - **Frame numbers.** The status reply has no frame number, so the
 //!   adapter counts the single frames it steps. A count starts (new epoch)
 //!   whenever the adapter pauses the game, and stops when the game resumes.
@@ -27,8 +40,16 @@
 //!     [`FrameBasis::CountedUnverified`] and intervals are "stated, unverified".
 //!   - **Contradicted**: a *trusted profile* witness (one that moved exactly
 //!     once per step [`TRUST_AFTER`] times in a row) moved, but not by one.
-//!     The step is refused and the count ends. A witness found by the search
-//!     never contradicts: disagreement only makes it Unverified.
+//!     The step is refused, the count ends, and that witness is rejected for
+//!     the rest of the session ([`WitnessState::Rejected`]): later steps are
+//!     Unverified. A witness found by the search never contradicts:
+//!     disagreement only makes it Unverified.
+//!
+//!   A verified count is also re-checked whenever it is read and before
+//!   each step: the trusted witness must still equal its value at the start
+//!   of the count plus the steps counted. If anything moved the game in
+//!   between (the generated config unbinds the hotkeys that could), the
+//!   count ends. Any error after `FRAMEADVANCE` was sent ends the count too.
 //!
 //!   A search candidate must go up by exactly one on every single step and
 //!   stay unchanged across two paused snapshots with no step between them.
@@ -46,7 +67,7 @@ use archivefs_memscan::{
     ValueType,
 };
 
-use super::link::{Link, Noise};
+use super::link::{Link, MAX_LINE, Noise};
 use super::protocol::{ContentStatus, MAX_ADDRESS, MemoryReply, Request, Status};
 
 /// A counter in game memory expected to move by one each frame.
@@ -65,6 +86,22 @@ impl FrameWitness {
         width: 2,
         order: ByteOrder::Little,
     };
+}
+
+/// Largest read request: its reply (3 characters per byte plus a header of
+/// at most 64) must fit one [`MAX_LINE`] stdout line.
+pub const MAX_REQUEST: usize = (MAX_LINE - 64) / 3;
+
+/// How often the core reads input in one `retro_run` (see the module docs).
+/// A per-core profile fact; never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPolling {
+    /// Not measured for this core: counts are never verified.
+    Unknown,
+    /// Observed once per frame for this core. Fuse 48K only so far: in the
+    /// live sandbox runs every one of its single steps moved `FRAMES` by
+    /// exactly one and snapshots were never torn (indirect evidence).
+    OncePerFrameObserved,
 }
 
 /// Consecutive exact ticks before a witness is trusted (and can contradict).
@@ -89,13 +126,21 @@ pub enum WitnessState {
         witness: FrameWitness,
         source: WitnessSource,
     },
+    /// It contradicted a step. Never read or trusted again this session.
+    Rejected {
+        witness: FrameWitness,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnverifiedReason {
     NoWitness,
     WitnessFrozen,
-    WitnessIrregular { moved: u64 },
+    WitnessIrregular {
+        moved: u64,
+    },
+    /// The witness was rejected after a contradiction.
+    WitnessRejected,
 }
 
 /// The verdict on one frame step. A contradicted step is an error instead.
@@ -151,7 +196,10 @@ pub struct StdinOptions {
     pub frame_witness: Option<FrameWitness>,
     /// Search for a witness when the profile has none or it does not tick.
     pub witness_search: Option<WitnessSearch>,
+    /// Largest read request, 1..=[`MAX_REQUEST`].
     pub request_cap: usize,
+    /// A per-core profile fact; see [`InputPolling`].
+    pub input_polling: InputPolling,
     /// The core as the caller knows it (RetroArch does not report it here).
     pub core_label: String,
 }
@@ -165,6 +213,7 @@ impl StdinOptions {
             frame_witness: None,
             witness_search: Some(WitnessSearch::DEFAULT),
             request_cap: REQUEST_CAP_STDIN,
+            input_polling: InputPolling::Unknown,
             core_label: core_label.into(),
         }
     }
@@ -177,6 +226,8 @@ struct FrameState {
     live: bool,
     /// Every step in this epoch was Verified.
     verified: bool,
+    /// The trusted witness's value when this count started.
+    witness_base: Option<u64>,
 }
 
 pub struct RetroArchStdinBackend {
@@ -207,6 +258,12 @@ impl RetroArchStdinBackend {
             return Err(BackendError::Refused(
                 "request size and discovery step must be at least 1".into(),
             ));
+        }
+        if options.request_cap > MAX_REQUEST {
+            return Err(BackendError::Refused(format!(
+                "request size {} is above the largest safe request ({MAX_REQUEST})",
+                options.request_cap
+            )));
         }
         link.send(&[Request::GetStatus])?;
         let first = match link.expect_status(options.startup_timeout)? {
@@ -243,6 +300,7 @@ impl RetroArchStdinBackend {
                 value: 0,
                 live: false,
                 verified: false,
+                witness_base: None,
             },
             witness: WitnessState::None,
             last_step: None,
@@ -271,7 +329,7 @@ impl RetroArchStdinBackend {
             backend.capabilities.frame_advance = CapabilityStatus::Measured;
         }
         // Setup steps are not part of any count the caller uses.
-        backend.start_count();
+        backend.start_count()?;
         Ok(backend)
     }
 
@@ -405,9 +463,16 @@ impl RetroArchStdinBackend {
         &self.segments
     }
 
-    /// Asks RetroArch to quit (best effort). Stopping the process is the
-    /// session's job.
-    pub(super) fn send_quit(&mut self) {
+    /// Asks RetroArch to quit twice, on separate main-loop passes (best
+    /// effort, also on a broken link), in case `quit_press_twice` is on.
+    /// Stopping the process is the session's job.
+    pub(super) fn send_quit_twice(&mut self) {
+        self.link.send_quit();
+        // Like an edge command: two status round trips so the second QUIT
+        // is a new key press. Errors are expected once RetroArch has quit.
+        let _ = self.link.send(&[Request::GetStatus]);
+        let _ = self.link.expect_status(self.timeout());
+        let _ = self.status();
         self.link.send_quit();
     }
 
@@ -573,20 +638,72 @@ impl RetroArchStdinBackend {
             .ok_or_else(|| BackendError::Protocol("witness could not be decoded".into()))
     }
 
-    fn start_count(&mut self) {
+    fn trusted_witness(&self) -> Option<FrameWitness> {
+        match self.witness {
+            WitnessState::Trusted { witness, .. } => Some(witness),
+            _ => None,
+        }
+    }
+
+    fn start_count(&mut self) -> Result<(), BackendError> {
+        // Only a trusted witness, on a core known to poll input once per
+        // frame, can make a fresh count verified.
+        let trusted = self
+            .trusted_witness()
+            .filter(|_| self.options.input_polling == InputPolling::OncePerFrameObserved);
+        let base = match trusted {
+            Some(w) => {
+                self.frames.live = false;
+                Some(self.read_witness(w)?)
+            }
+            None => None,
+        };
         self.frames = FrameState {
             epoch: self.frames.epoch + 1,
             value: 0,
             live: true,
-            // Only a trusted witness can make a fresh count verified.
-            verified: matches!(self.witness, WitnessState::Trusted { .. }),
+            verified: base.is_some(),
+            witness_base: base,
         };
+        Ok(())
+    }
+
+    /// For a verified count: does the trusted witness still equal its value
+    /// at the start of the count plus the steps counted? If not (or it can
+    /// not be read), the count ends.
+    fn recheck_count(&mut self) -> Result<(), BackendError> {
+        if !(self.frames.live && self.frames.verified) {
+            return Ok(());
+        }
+        let (Some(w), Some(base)) = (self.trusted_witness(), self.frames.witness_base) else {
+            self.frames.verified = false;
+            return Ok(());
+        };
+        let now = match self.read_witness(w) {
+            Ok(v) => v,
+            Err(e) => {
+                self.frames.live = false;
+                return Err(e);
+            }
+        };
+        let mask = width_mask(w.width);
+        if now.wrapping_sub(base) & mask != self.frames.value & mask {
+            log::warn!(
+                "cheat finder: the game moved outside the finder's steps (witness at {:#x}); the frame count ends",
+                w.address
+            );
+            self.frames.live = false;
+        }
+        Ok(())
     }
 
     /// Judges one step from the witness's movement and updates its trust.
     fn judge_step(&mut self, moved: Option<u64>) -> Result<StepVerdict, BackendError> {
         let (witness, source, exact, trusted) = match self.witness {
             WitnessState::None => return Ok(StepVerdict::Unverified(UnverifiedReason::NoWitness)),
+            WitnessState::Rejected { .. } => {
+                return Ok(StepVerdict::Unverified(UnverifiedReason::WitnessRejected));
+            }
             WitnessState::Candidate {
                 witness,
                 source,
@@ -620,7 +737,8 @@ impl RetroArchStdinBackend {
                 Ok(StepVerdict::Unverified(UnverifiedReason::WitnessFrozen))
             }
             moved if trusted && source == WitnessSource::Profile => {
-                demote(self);
+                // Sticky: this witness is never trusted again this session.
+                self.witness = WitnessState::Rejected { witness };
                 Err(BackendError::Protocol(format!(
                     "contradicted: one frame step moved the trusted witness at {:#x} by {moved}",
                     witness.address
@@ -633,6 +751,38 @@ impl RetroArchStdinBackend {
                 ))
             }
         }
+    }
+}
+
+impl RetroArchStdinBackend {
+    /// Sends `FRAMEADVANCE` and judges the step. The caller ends the count
+    /// on any error, since the frame may have run.
+    fn step_and_judge(
+        &mut self,
+        witness: Option<FrameWitness>,
+        before: Option<u64>,
+    ) -> Result<StepVerdict, BackendError> {
+        if !self.edge_command(Request::FrameAdvance)?.paused {
+            return Err(BackendError::Protocol(
+                "FRAMEADVANCE left the game running".into(),
+            ));
+        }
+        let moved = match (witness, before) {
+            (Some(w), Some(before)) => {
+                let after = self.read_witness(w)?;
+                Some(after.wrapping_sub(before) & width_mask(w.width))
+            }
+            _ => None,
+        };
+        self.judge_step(moved)
+    }
+}
+
+fn width_mask(width: usize) -> u64 {
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * width)) - 1
     }
 }
 
@@ -661,6 +811,12 @@ impl MemoryBackend for RetroArchStdinBackend {
             return Err(BackendError::Refused(
                 "a read must ask for at least 1 byte".into(),
             ));
+        }
+        if max_len > self.options.request_cap {
+            return Err(BackendError::Refused(format!(
+                "a read of {max_len} bytes is above the request cap ({})",
+                self.options.request_cap
+            )));
         }
         let len = u32::try_from(max_len).unwrap_or(u32::MAX);
         let segment_end = self.segment_end(addr);
@@ -694,6 +850,7 @@ impl MemoryBackend for RetroArchStdinBackend {
     }
 
     fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
+        self.recheck_count()?;
         let basis = if self.frames.verified {
             FrameBasis::CountedVerified
         } else {
@@ -717,7 +874,7 @@ impl MemoryBackend for RetroArchStdinBackend {
     fn pause(&mut self) -> Result<(), BackendError> {
         if self.status()?.paused {
             if !self.frames.live {
-                self.start_count();
+                self.start_count()?;
             }
             return Ok(());
         }
@@ -726,8 +883,7 @@ impl MemoryBackend for RetroArchStdinBackend {
                 "PAUSE_TOGGLE did not pause the game".into(),
             ));
         }
-        self.start_count();
-        Ok(())
+        self.start_count()
     }
 
     fn resume(&mut self) -> Result<(), BackendError> {
@@ -750,38 +906,22 @@ impl MemoryBackend for RetroArchStdinBackend {
                 "pause the game before stepping a frame".into(),
             ));
         }
+        // A count the game moved away from ends here; a new one starts.
+        self.recheck_count()?;
         if !self.frames.live {
-            self.start_count();
+            self.start_count()?;
         }
         let witness = match self.witness {
-            WitnessState::None => None,
+            WitnessState::None | WitnessState::Rejected { .. } => None,
             WitnessState::Candidate { witness, .. } | WitnessState::Trusted { witness, .. } => {
                 Some(witness)
             }
         };
         let before = witness.map(|w| self.read_witness(w)).transpose()?;
-        if !self.edge_command(Request::FrameAdvance)?.paused {
-            self.frames.live = false;
-            return Err(BackendError::Protocol(
-                "FRAMEADVANCE left the game running".into(),
-            ));
-        }
-        let moved = match (witness, before) {
-            (Some(w), Some(before)) => {
-                let after = self.read_witness(w)?;
-                let mask = if w.width >= 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (8 * w.width)) - 1
-                };
-                Some(after.wrapping_sub(before) & mask)
-            }
-            _ => None,
-        };
-        let verdict = match self.judge_step(moved) {
+        // From here the frame may have run: any error ends the count.
+        let verdict = match self.step_and_judge(witness, before) {
             Ok(v) => v,
             Err(e) => {
-                // Contradicted: the count can no longer be trusted at all.
                 self.frames.live = false;
                 return Err(e);
             }

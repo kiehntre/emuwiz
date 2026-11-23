@@ -1,16 +1,42 @@
 //! A finder session: the finder's own RetroArch child, its scratch
 //! configuration, the stdin command channel, and the safe stop.
 //!
-//! Everything RetroArch may write goes under the session's scratch folder:
-//! saves, save states, config, core options, logs, screenshots, cheats,
-//! caches. The user's real `retroarch.cfg` is at most *read* to seed
-//! controls and video settings ([`read_seed_config`]); it is never written.
-//! No save state is created or loaded by the finder.
+//! **Containment.** Everything RetroArch or the core may write is under the
+//! session's scratch folder:
+//! - `HOME` is always `scratch/home`, so `~` paths (from the seed or from
+//!   RetroArch's defaults) and anything a core writes under HOME land there.
+//! - The game and any firmware files are *copied* into `scratch/content`
+//!   and `scratch/system`; RetroArch only ever opens the copies. The
+//!   originals are only read, once, by the copy.
+//! - Every directory and history/favourites path RetroArch writes is set to
+//!   scratch by the generated config, which overrides the seed.
 //!
-//! The child starts with an empty environment plus exactly the variables
-//! in [`FinderEnvironment`]. Proxy variables can not be passed at all, and
-//! the generated config turns off every RetroArch network feature; the
-//! command channel itself is stdin/stdout only.
+//! The user's real `retroarch.cfg` is at most *read* to seed controls and
+//! video settings ([`read_seed_config`]); it is never written, and its
+//! credentials ([`is_credential_key`]) are never copied. No save state is
+//! created or loaded by the finder, and the hotkeys and menu entries that
+//! would pause, step, rewind, reset, load or save states or apply cheats
+//! are unbound or hidden, so the user cannot move the game behind the
+//! adapter's frame count.
+//!
+//! **D-Bus.** Each session starts its own private session bus
+//! ([`super::bus`]) and RetroArch gets only that address in
+//! `DBUS_SESSION_BUS_ADDRESS`; its socket is in a short per-session folder
+//! under `XDG_RUNTIME_DIR`, not in the scratch root. RetroArch is not given the user's real
+//! session bus address; the real socket remains reachable by path outside
+//! a sandbox.
+//!
+//! **Network.** The child starts with an empty environment plus exactly the
+//! variables in [`FinderEnvironment`] (no proxy variables). The generated
+//! config turns off the network features RetroArch 1.21.0 has a setting
+//! for (command port, remote, netplay announce/NAT/relay, achievements,
+//! cloud sync, AI service, Discord, online updater, thumbnail downloads)
+//! and unbinds the netplay hotkeys. Netplay itself has no off switch: the
+//! Netplay main-menu entry (`content_show_netplay`) and the Network
+//! settings page (`settings_show_network`) are hidden instead. Whether any
+//! other menu path still reaches netplay was not checked (the menu source
+//! was not reviewed); a sandbox network namespace removes the route
+//! entirely. The command channel itself is stdin/stdout only.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -21,38 +47,42 @@ use std::time::Duration;
 use crate::launch::cheat_runtime_retroarch::{SeedOutcome, compose_base_config, read_seed_config};
 
 use super::backend::{RetroArchStdinBackend, StdinOptions};
+use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 
-/// The only environment the child gets. Nothing is inherited.
+/// The only environment the child gets. Nothing is inherited. `HOME` and
+/// `DBUS_SESSION_BUS_ADDRESS` are not fields: they are always the session's
+/// `scratch/home` and its private bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinderEnvironment {
     pub display: Option<OsString>,
     pub wayland_display: Option<OsString>,
     pub xdg_runtime_dir: Option<OsString>,
-    /// Should be a scratch folder: RetroArch and cores may write under HOME.
-    pub home: OsString,
     pub path: OsString,
 }
 
 impl FinderEnvironment {
     /// The variable names this type can ever set.
-    pub const NAMES: [&'static str; 5] = [
+    pub const NAMES: [&'static str; 6] = [
         "DISPLAY",
         "WAYLAND_DISPLAY",
         "XDG_RUNTIME_DIR",
         "HOME",
         "PATH",
+        "DBUS_SESSION_BUS_ADDRESS",
     ];
 
-    /// Exactly these pairs, in this order; absent optional values are left out.
-    pub fn pairs(&self) -> Vec<(OsString, OsString)> {
+    /// Exactly these pairs, in this order; absent optional values are left
+    /// out. `home` is the session's scratch home, `bus` its private bus.
+    pub fn pairs(&self, home: &Path, bus: &str) -> Vec<(OsString, OsString)> {
         let values = [
             self.display.clone(),
             self.wayland_display.clone(),
             self.xdg_runtime_dir.clone(),
-            Some(self.home.clone()),
+            Some(home.as_os_str().to_owned()),
             Some(self.path.clone()),
+            Some(OsString::from(bus)),
         ];
         Self::NAMES
             .iter()
@@ -65,27 +95,41 @@ impl FinderEnvironment {
 #[derive(Debug, Clone)]
 pub struct FinderLaunch {
     /// Absolute path of the program to start: RetroArch itself, or a
-    /// sandbox launcher whose `program_args` end with RetroArch's path.
+    /// sandbox launcher whose `program_args` end with RetroArch's path (then
+    /// "never SIGKILL" holds only for the launcher; see [`super::child`]).
     pub program: PathBuf,
     pub program_args: Vec<OsString>,
     pub core: PathBuf,
-    /// A copy of the game, never a library file.
+    /// The game file. Only read, to copy it into `scratch/content`.
     pub content: PathBuf,
     /// Real config, read only, to seed settings. `None`: RetroArch defaults.
     pub seed_config: Option<PathBuf>,
-    /// Firmware folder. `None`: an empty scratch folder.
-    pub system_directory: Option<PathBuf>,
+    /// Firmware files, each only read, to copy into `scratch/system`.
+    pub firmware: Vec<PathBuf>,
     /// An existing, empty, real (not linked) directory owned by this session.
     pub scratch: PathBuf,
     pub environment: FinderEnvironment,
     pub options: StdinOptions,
     pub quit_wait: Duration,
     pub term_wait: Duration,
+    /// Absolute path of `dbus-daemon` for the private bus.
+    pub dbus_daemon: PathBuf,
 }
 
 impl FinderLaunch {
     pub const DEFAULT_QUIT_WAIT: Duration = QUIT_WAIT;
     pub const DEFAULT_TERM_WAIT: Duration = TERM_WAIT;
+    pub const DEFAULT_DBUS_DAEMON: &'static str = DBUS_DAEMON;
+}
+
+/// How a session ended: RetroArch, then its private bus.
+#[derive(Debug)]
+pub struct SessionStop {
+    pub retroarch: StopOutcome,
+    /// The daemon is always stopped with its one SIGTERM, so `ForceClosed`
+    /// is the normal outcome here; it is not shown to the user.
+    pub bus: StopOutcome,
+    pub stderr: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -93,6 +137,8 @@ pub enum FinderStartError {
     Scratch(String),
     Config(String),
     Spawn(std::io::Error),
+    /// The private bus could not be started.
+    Bus(String),
     /// RetroArch started but the session could not be set up; it was stopped.
     Connect {
         error: archivefs_memscan::BackendError,
@@ -107,15 +153,13 @@ impl fmt::Display for FinderStartError {
             Self::Scratch(m) => write!(f, "scratch folder: {m}"),
             Self::Config(m) => write!(f, "finder config: {m}"),
             Self::Spawn(e) => write!(f, "could not start RetroArch: {e}"),
+            Self::Bus(m) => write!(f, "private D-Bus: {m}"),
             Self::Connect { error, stop, .. } => {
                 write!(
                     f,
-                    "RetroArch did not set up a finder session: {error} ({stop:?})"
-                )?;
-                if let Some(notice) = stop.notice() {
-                    write!(f, " {notice}")?;
-                }
-                Ok(())
+                    "RetroArch did not set up a finder session: {error} ({stop:?}) {}",
+                    stop.notice()
+                )
             }
         }
     }
@@ -124,7 +168,7 @@ impl fmt::Display for FinderStartError {
 impl std::error::Error for FinderStartError {}
 
 /// Folders created under the scratch root.
-const SUBDIRS: [&str; 12] = [
+const SUBDIRS: [&str; 15] = [
     "saves",
     "states",
     "system",
@@ -137,7 +181,72 @@ const SUBDIRS: [&str; 12] = [
     "playlists",
     "thumbnails",
     "home",
+    "content",
+    "recordings",
+    "downloads",
 ];
+
+/// Most bytes copied into scratch (game plus firmware) for one session.
+pub const COPY_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Hotkeys that could move or change the game behind the adapter's count.
+/// Each is unbound for keyboard, joypad button, axis and mouse.
+const UNBOUND_HOTKEYS: [&str; 20] = [
+    "pause_toggle",
+    "frame_advance",
+    "load_state",
+    "save_state",
+    "rewind",
+    "reset",
+    "toggle_fast_forward",
+    "hold_fast_forward",
+    "toggle_slowmotion",
+    "hold_slowmotion",
+    "play_replay",
+    "record_replay",
+    "halt_replay",
+    "cheat_toggle",
+    "cheat_index_plus",
+    "cheat_index_minus",
+    "netplay_host_toggle",
+    "netplay_game_watch",
+    "netplay_ping_toggle",
+    "netplay_player_chat",
+];
+
+/// Quick Menu entries hidden for the same reason.
+const HIDDEN_MENU_ENTRIES: [&str; 8] = [
+    "quick_menu_show_save_load_state",
+    "quick_menu_show_undo_save_load_state",
+    "quick_menu_show_savestate_submenu",
+    "quick_menu_show_cheats",
+    "quick_menu_show_replay",
+    "quick_menu_show_restart_content",
+    "quick_menu_show_start_recording",
+    "quick_menu_show_start_streaming",
+];
+
+/// Seed keys that hold credentials or account details. They are dropped
+/// from the seed before it is composed, so they never reach scratch.
+pub fn is_credential_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cheevos_username" | "cheevos_password" | "cheevos_token"
+    ) || key.starts_with("webdav_")
+        || key.ends_with("_stream_key")
+        || key.ends_with("_password")
+}
+
+/// The seed without credential lines.
+fn strip_credentials(seed: &str) -> String {
+    seed.lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| !is_credential_key(key.trim()))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
 
 fn quoted(path: &Path) -> Result<String, String> {
     let text = path
@@ -152,8 +261,20 @@ fn quoted(path: &Path) -> Result<String, String> {
 /// The keys the finder owns. Written last, so they override the seed.
 pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String> {
     let dir = |name: &str| quoted(&scratch.join(name));
-    let mut lines = vec![
+    let lines = vec![
         ("config_save_on_exit", "\"false\"".to_string()),
+        // One stdin QUIT must be enough (default needs two within 3 s).
+        ("quit_press_twice", "\"false\"".into()),
+        ("cloud_sync_enable", "\"false\"".into()),
+        ("ai_service_enable", "\"false\"".into()),
+        ("menu_show_online_updater", "\"false\"".into()),
+        ("netplay_nat_traversal", "\"false\"".into()),
+        ("netplay_use_mitm_server", "\"false\"".into()),
+        ("core_info_cache_enable", "\"false\"".into()),
+        ("rewind_enable", "\"false\"".into()),
+        // Hide the Netplay main-menu entry and the Network settings page.
+        ("content_show_netplay", "\"false\"".into()),
+        ("settings_show_network", "\"false\"".into()),
         ("stdin_cmd_enable", "\"true\"".into()),
         ("network_cmd_enable", "\"false\"".into()),
         ("network_remote_enable", "\"false\"".into()),
@@ -195,8 +316,42 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("screenshot_directory", dir("screenshots")?),
         ("playlist_directory", dir("playlists")?),
         ("thumbnails_directory", dir("thumbnails")?),
+        ("core_assets_directory", dir("downloads")?),
+        ("runtime_log_directory", dir("logs")?),
+        ("recording_output_directory", dir("recordings")?),
+        ("recording_config_directory", dir("config")?),
+        (
+            "content_favorites_path",
+            quoted(&scratch.join("playlists/content_favorites.lpl"))?,
+        ),
+        (
+            "content_history_path",
+            quoted(&scratch.join("playlists/content_history.lpl"))?,
+        ),
+        (
+            "content_image_history_path",
+            quoted(&scratch.join("playlists/content_image_history.lpl"))?,
+        ),
+        (
+            "content_music_history_path",
+            quoted(&scratch.join("playlists/content_music_history.lpl"))?,
+        ),
+        (
+            "content_video_history_path",
+            quoted(&scratch.join("playlists/content_video_history.lpl"))?,
+        ),
     ];
-    lines.sort_by_key(|(k, _)| *k);
+    let mut lines: Vec<(String, String)> =
+        lines.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    for hotkey in UNBOUND_HOTKEYS {
+        for suffix in ["", "_btn", "_axis", "_mbtn"] {
+            lines.push((format!("input_{hotkey}{suffix}"), "\"nul\"".into()));
+        }
+    }
+    for entry in HIDDEN_MENU_ENTRIES {
+        lines.push((entry.to_string(), "\"false\"".into()));
+    }
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(lines
         .into_iter()
         .map(|(k, v)| format!("{k} = {v}\n"))
@@ -211,6 +366,39 @@ fn seed_grabs_stdin(seed: &str) -> bool {
             k.trim() == "input_driver" && v.trim().trim_matches('"') == "linuxraw"
         })
     })
+}
+
+/// Copies `source` (only read) to `dir/<its file name>`; refuses non-files,
+/// two sources with one name, and anything past the session's copy budget.
+fn copy_in(source: &Path, dir: &Path, budget: &mut u64) -> Result<PathBuf, FinderStartError> {
+    let meta = fs::metadata(source)
+        .map_err(|e| FinderStartError::Scratch(format!("{}: {e}", source.display())))?;
+    if !meta.is_file() {
+        return Err(FinderStartError::Scratch(format!(
+            "{} is not a file",
+            source.display()
+        )));
+    }
+    if meta.len() > *budget {
+        return Err(FinderStartError::Scratch(format!(
+            "copying {} would pass the {COPY_LIMIT} byte limit",
+            source.display()
+        )));
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| FinderStartError::Scratch(format!("{} has no name", source.display())))?;
+    let target = dir.join(name);
+    if target.exists() {
+        return Err(FinderStartError::Scratch(format!(
+            "two files named {} would share one scratch copy",
+            target.display()
+        )));
+    }
+    let copied = fs::copy(source, &target)
+        .map_err(|e| FinderStartError::Scratch(format!("copy {}: {e}", source.display())))?;
+    *budget = budget.saturating_sub(copied);
+    Ok(target)
 }
 
 fn check_scratch(scratch: &Path) -> Result<(), FinderStartError> {
@@ -249,20 +437,27 @@ pub fn prepare(
         fs::create_dir(launch.scratch.join(sub))
             .map_err(|e| FinderStartError::Scratch(format!("{sub}: {e}")))?;
     }
+    let mut budget = COPY_LIMIT;
+    let content = copy_in(
+        &launch.content,
+        &launch.scratch.join("content"),
+        &mut budget,
+    )?;
+    for file in &launch.firmware {
+        copy_in(file, &launch.scratch.join("system"), &mut budget)?;
+    }
     let (seed, outcome) = match &launch.seed_config {
         Some(path) => read_seed_config(path),
         None => (None, SeedOutcome::NoRealConfig),
     };
+    let seed = seed.map(|s| strip_credentials(&s));
     if seed.as_deref().is_some_and(seed_grabs_stdin) {
         return Err(FinderStartError::Config(
             "the seeded input driver (linuxraw) takes stdin; the finder cannot talk to RetroArch"
                 .into(),
         ));
     }
-    let system = launch
-        .system_directory
-        .clone()
-        .unwrap_or_else(|| launch.scratch.join("system"));
+    let system = launch.scratch.join("system");
     let generated = generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
     let (text, _) = compose_base_config(seed.as_deref(), &generated);
     let config = launch.scratch.join("config/retroarch.cfg");
@@ -273,13 +468,15 @@ pub fn prepare(
         config.clone().into_os_string(),
         OsString::from("-L"),
         launch.core.clone().into_os_string(),
-        launch.content.clone().into_os_string(),
+        content.into_os_string(),
     ]);
     Ok((config, args, outcome))
 }
 
 pub struct FinderSession {
+    // Field order is drop order: RetroArch is stopped before its bus.
     child: FinderChild,
+    bus: Option<PrivateBus>,
     backend: RetroArchStdinBackend,
     quit_wait: Duration,
     term_wait: Duration,
@@ -289,13 +486,37 @@ pub struct FinderSession {
 impl FinderSession {
     pub fn start(launch: FinderLaunch) -> Result<Self, FinderStartError> {
         let (_config, args, seed) = prepare(&launch)?;
-        let (mut child, stdin, stdout) =
-            FinderChild::spawn(&launch.program, &args, &launch.environment.pairs())
-                .map_err(FinderStartError::Spawn)?;
+        let runtime = launch
+            .environment
+            .xdg_runtime_dir
+            .as_deref()
+            .map(Path::new)
+            .ok_or_else(|| {
+                FinderStartError::Bus(
+                    "XDG_RUNTIME_DIR is not set, so the finder has no short, private folder for \
+                     its D-Bus socket and cannot start RetroArch safely. Start the finder from a \
+                     normal desktop login (where XDG_RUNTIME_DIR is /run/user/<your uid>), or set \
+                     XDG_RUNTIME_DIR to a folder you own with mode 0700."
+                        .into(),
+                )
+            })?;
+        let bus = PrivateBus::start(&launch.dbus_daemon, &launch.scratch, runtime)
+            .map_err(FinderStartError::Bus)?;
+        let env = launch
+            .environment
+            .pairs(&launch.scratch.join("home"), bus.address());
+        let (mut child, stdin, stdout) = match FinderChild::spawn(&launch.program, &args, &env) {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                let _ = bus.stop();
+                return Err(FinderStartError::Spawn(e));
+            }
+        };
         let link = Link::new(stdin, stdout);
         match RetroArchStdinBackend::connect(link, launch.options) {
             Ok(backend) => Ok(Self {
                 child,
+                bus: Some(bus),
                 backend,
                 quit_wait: launch.quit_wait,
                 term_wait: launch.term_wait,
@@ -305,6 +526,8 @@ impl FinderSession {
                 // The link (and its stdin) is gone; stop without QUIT.
                 let stop = child.stop(None, Duration::ZERO, launch.term_wait);
                 let stderr = child.take_stderr();
+                let bus_stop = bus.stop();
+                log::info!("cheat finder: private bus stopped: {bus_stop:?}");
                 Err(FinderStartError::Connect {
                     error,
                     stop,
@@ -326,15 +549,33 @@ impl FinderSession {
         self.child.pid()
     }
 
-    /// `QUIT`, then at most one SIGTERM to this session's own child.
-    /// A forced close carries [`StopOutcome::notice`] for the user.
-    pub fn stop(mut self) -> (StopOutcome, Vec<u8>) {
-        self.backend.send_quit();
+    /// The private bus's address, as RetroArch got it.
+    pub fn bus_address(&self) -> Option<&str> {
+        self.bus.as_ref().map(PrivateBus::address)
+    }
+
+    /// `QUIT` (twice, on separate main-loop passes, in case the setting is
+    /// ignored), then at most one SIGTERM to this session's own child.
+    /// Every outcome carries [`StopOutcome::notice`] for the user.
+    /// Then the private bus gets its one SIGTERM.
+    pub fn stop(mut self) -> SessionStop {
+        self.backend.send_quit_twice();
         let outcome = self.child.stop(None, self.quit_wait, self.term_wait);
-        if let Some(notice) = outcome.notice() {
-            log::warn!("cheat finder: {notice}");
+        if outcome.notice() == super::child::CLOSED_NOTICE {
+            log::info!("cheat finder: {}", outcome.notice());
+        } else {
+            log::warn!("cheat finder: {} ({outcome:?})", outcome.notice());
         }
         let stderr = self.child.take_stderr();
-        (outcome, stderr)
+        let bus = match self.bus.take() {
+            Some(bus) => bus.stop(),
+            None => StopOutcome::Failed("no private bus".into()),
+        };
+        log::info!("cheat finder: private bus stopped: {bus:?}");
+        SessionStop {
+            retroarch: outcome,
+            bus,
+            stderr,
+        }
     }
 }

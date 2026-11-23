@@ -9,7 +9,15 @@ use super::backend::{
     DiscoveryPlan, FrameWitness, RetroArchStdinBackend, StdinOptions, StepVerdict,
     UnverifiedReason, WitnessSource, WitnessState,
 };
-use super::child::{FORCE_CLOSED_NOTICE, FinderChild, StopOutcome};
+use super::backend::{InputPolling, MAX_REQUEST};
+use super::bus::{
+    MAX_SOCKET_PATH, PrivateBus, RUNTIME_PREFIX, Removed, bus_address, bus_config,
+    check_runtime_dir, create_runtime_folder, prepare_bus,
+};
+use super::child::{
+    CLOSED_NOTICE, FORCE_CLOSED_NOTICE, FinderChild, NOT_CLOSED_NOTICE,
+    STOPPED_UNEXPECTEDLY_NOTICE, StopOutcome,
+};
 use super::link::Link;
 use super::mock::{MockFaults, MockHandle, MockRetroArch};
 use super::protocol::*;
@@ -183,6 +191,7 @@ fn link_timeout_and_close_break_it() {
         link.expect_status(Duration::from_millis(50)),
         Err(BackendError::Timeout)
     );
+    assert!(link.broken().is_some(), "a timeout breaks the link");
     drop(w);
     let (mut closed, w2) = scripted_link(b"");
     drop(w2);
@@ -250,6 +259,8 @@ fn reader_drains_continuously_and_drops_overlong_lines() {
 fn options() -> StdinOptions {
     let mut o = StdinOptions::new("fuse (mock)", DiscoveryPlan::SIXTY_FOUR_K);
     o.startup_timeout = Duration::from_secs(5);
+    // The mock reads commands once per pass and never inside a frame.
+    o.input_polling = InputPolling::OncePerFrameObserved;
     o
 }
 
@@ -497,6 +508,152 @@ fn a_trusted_witness_that_disagrees_contradicts_and_is_refused() {
         "{err:?}"
     );
     assert_eq!(b.frame_count().unwrap(), None, "the count ends");
+    // Sticky: the witness stays rejected for the rest of the session.
+    assert!(matches!(b.witness(), WitnessState::Rejected { .. }));
+    for _ in 0..(super::TRUST_AFTER * 3) {
+        b.frame_advance().unwrap();
+        assert_eq!(
+            b.last_step(),
+            Some(StepVerdict::Unverified(UnverifiedReason::WitnessRejected))
+        );
+    }
+    assert!(matches!(b.witness(), WitnessState::Rejected { .. }));
+    assert_eq!(
+        b.frame_count().unwrap().unwrap().basis,
+        FrameBasis::CountedUnverified
+    );
+}
+
+#[test]
+fn a_count_the_game_moved_away_from_ends() {
+    // Something outside the adapter (a hotkey, say) steps the game.
+    let (mut b, h) = connect(
+        MockRetroArch::spectrum(),
+        Some(FrameWitness::SPECTRUM_FRAMES),
+    )
+    .unwrap();
+    b.frame_advance().unwrap();
+    let before = b.frame_count().unwrap().unwrap();
+    assert_eq!(before.basis, FrameBasis::CountedVerified);
+    let mut outside = h.stdin.try_clone().unwrap();
+    outside.write_all(b"FRAMEADVANCE\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(b.frame_count().unwrap(), None, "the moved count ends");
+    // The next step starts a fresh, verified count.
+    b.frame_advance().unwrap();
+    let next = b.frame_count().unwrap().unwrap();
+    assert_eq!((next.value, next.basis), (1, FrameBasis::CountedVerified));
+    assert!(next.epoch > before.epoch);
+}
+
+#[test]
+fn an_error_after_a_step_ends_the_count() {
+    // Reads inside the map are refused after the setup steps, so the
+    // witness read after the next FRAMEADVANCE fails.
+    let faults = MockFaults {
+        refuse_reads_after_steps: Some(3),
+        ..MockFaults::default()
+    };
+    let (mut b, _h) = connect(
+        MockRetroArch::spectrum().with_faults(faults),
+        Some(FrameWitness::SPECTRUM_FRAMES),
+    )
+    .unwrap();
+    assert!(b.frame_advance().is_err());
+    assert_eq!(b.frame_count().unwrap(), None);
+}
+
+#[test]
+fn unknown_input_polling_never_verifies() {
+    let mut handle = MockRetroArch::spectrum().start();
+    let stdin = handle.stdin.try_clone().unwrap();
+    let stdout = std::mem::replace(&mut handle.stdout, std::io::pipe().unwrap().0);
+    let mut o = options();
+    o.input_polling = InputPolling::Unknown;
+    o.frame_witness = Some(FrameWitness::SPECTRUM_FRAMES);
+    o.witness_search = None;
+    let mut b = RetroArchStdinBackend::connect(Link::new(stdin, stdout), o).unwrap();
+    b.frame_advance().unwrap();
+    assert_eq!(b.last_step(), Some(StepVerdict::Verified));
+    assert_eq!(
+        b.frame_count().unwrap().unwrap().basis,
+        FrameBasis::CountedUnverified
+    );
+}
+
+#[test]
+fn request_size_is_capped() {
+    let mut handle = MockRetroArch::spectrum().start();
+    let stdin = handle.stdin.try_clone().unwrap();
+    let stdout = std::mem::replace(&mut handle.stdout, std::io::pipe().unwrap().0);
+    let mut o = options();
+    o.request_cap = MAX_REQUEST + 1;
+    let err = RetroArchStdinBackend::connect(Link::new(stdin, stdout), o)
+        .err()
+        .unwrap();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(MAX_REQUEST, 87_360);
+    let (mut b, _h) = connect(MockRetroArch::spectrum(), None).unwrap();
+    let cap = options().request_cap;
+    assert!(matches!(b.read(0, cap + 1), Err(BackendError::Refused(_))));
+    assert!(matches!(
+        b.read(0, usize::MAX),
+        Err(BackendError::Refused(_))
+    ));
+    assert!(b.read(0, cap).is_ok());
+}
+
+#[test]
+fn quit_works_with_quit_press_twice_on() {
+    let faults = MockFaults {
+        quit_press_twice: true,
+        ..MockFaults::default()
+    };
+    let (mut b, h) = connect(MockRetroArch::spectrum().with_faults(faults), None).unwrap();
+    // One QUIT is ignored with the setting on ...
+    let mut outside = h.stdin.try_clone().unwrap();
+    outside.write_all(b"QUIT\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!h.thread.is_finished());
+    // ... wait out the 3 s window would be slow; the session's double QUIT
+    // (a fresh edge within 3 s) ends it at once.
+    b.send_quit_twice();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.thread.is_finished() {
+        assert!(Instant::now() < deadline, "the mock did not quit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn one_quit_is_enough_with_the_finder_config() {
+    // MockFaults::default() is quit_press_twice off, as the finder sets it.
+    let (_b, h) = connect(MockRetroArch::spectrum(), None).unwrap();
+    let mut outside = h.stdin.try_clone().unwrap();
+    outside.write_all(b"QUIT\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.thread.is_finished() {
+        assert!(Instant::now() < deadline, "the mock did not quit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn witness_search_takes_the_lowest_address() {
+    let faults = MockFaults {
+        frozen_frames: true,
+        game_counter: Some(0x9123),
+        second_counter: Some(0x8000),
+        ..MockFaults::default()
+    };
+    let (b, _h) = connect_searching(MockRetroArch::spectrum().with_faults(faults), None).unwrap();
+    match b.witness() {
+        WitnessState::Trusted {
+            witness,
+            source: WitnessSource::FoundByScan,
+        } => assert_eq!(witness.address, 0x8000),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -850,7 +1007,62 @@ fn stop_closes_on_quit() {
         matches!(outcome, StopOutcome::ClosedOnQuit(s) if s.success()),
         "{outcome:?}"
     );
-    assert_eq!(outcome.notice(), None);
+    assert_eq!(outcome.notice(), CLOSED_NOTICE);
+}
+
+/// Waits (up to 5 s) until `child` has exited but is not yet reaped, so
+/// `stop` sees it as `AlreadyExited` without racing a fixed sleep.
+fn wait_until_exited(child: &FinderChild) {
+    let stat = format!("/proc/{}/stat", child.pid());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let text = std::fs::read_to_string(&stat).unwrap_or_default();
+        // The state follows the ")" that closes the command name.
+        if text
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("child {} did not exit within 5 s", child.pid());
+}
+
+#[test]
+fn only_exit_code_zero_is_a_clean_close() {
+    // Exited by itself with a non-zero code.
+    let (mut child, _stdin, _out) = sh("exit 3");
+    wait_until_exited(&child);
+    let o = child.stop(None, Duration::ZERO, Duration::ZERO);
+    assert!(matches!(o, StopOutcome::AlreadyExited(_)), "{o:?}");
+    assert_eq!(o.notice(), STOPPED_UNEXPECTEDLY_NOTICE);
+    // Ended by a signal (the shell aborts itself, like a crash).
+    let (mut child, _stdin, _out) = sh("kill -ABRT $$");
+    wait_until_exited(&child);
+    let o = child.stop(None, Duration::ZERO, Duration::ZERO);
+    assert!(
+        matches!(o, StopOutcome::AlreadyExited(s) if s.code().is_none()),
+        "{o:?}"
+    );
+    assert_eq!(o.notice(), STOPPED_UNEXPECTEDLY_NOTICE);
+    // Exited on QUIT, but with a non-zero code.
+    let (mut child, mut stdin, _out) = sh("read line; exit 9");
+    let o = child.stop(
+        Some(&mut stdin),
+        Duration::from_secs(5),
+        Duration::from_secs(3),
+    );
+    assert!(
+        matches!(o, StopOutcome::ClosedOnQuit(s) if s.code() == Some(9)),
+        "{o:?}"
+    );
+    assert_eq!(o.notice(), STOPPED_UNEXPECTEDLY_NOTICE);
+    // Exit code 0 by itself is clean.
+    let (mut child, _stdin, _out) = sh("exit 0");
+    wait_until_exited(&child);
+    let o = child.stop(None, Duration::ZERO, Duration::ZERO);
+    assert_eq!(o.notice(), CLOSED_NOTICE);
 }
 
 #[test]
@@ -866,14 +1078,26 @@ fn stop_sends_one_sigterm_when_quit_is_ignored() {
         matches!(outcome, StopOutcome::ForceClosed(_)),
         "{outcome:?}"
     );
-    assert_eq!(outcome.notice(), Some(FORCE_CLOSED_NOTICE));
+    assert_eq!(outcome.notice(), FORCE_CLOSED_NOTICE);
     assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
 fn stop_never_sends_more_than_one_signal() {
-    // Ignores QUIT and SIGTERM; ends only when its stdin closes.
-    let (mut child, mut stdin, _out) = sh("trap '' TERM; while read line; do :; done");
+    // bash: every SIGTERM it receives is written to stderr as "T"; it
+    // survives them and ends only when its stdin closes. A second SIGTERM
+    // would show as a second "T".
+    let (mut child, mut stdin, _out) = FinderChild::spawn(
+        Path::new("/bin/bash"),
+        &[
+            OsString::from("-c"),
+            OsString::from(
+                "trap 'echo T >&2' TERM; while :; do read -t 0.1 line; [ $? -eq 1 ] && exit 0; done",
+            ),
+        ],
+        &[(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+    )
+    .unwrap();
     let outcome = child.stop(
         Some(&mut stdin),
         Duration::from_millis(200),
@@ -883,9 +1107,9 @@ fn stop_never_sends_more_than_one_signal() {
         matches!(outcome, StopOutcome::StillRunning { .. }),
         "{outcome:?}"
     );
-    assert!(outcome.notice().unwrap().contains("did not close"));
+    assert_eq!(outcome.notice(), NOT_CLOSED_NOTICE);
     // A second stop sends nothing more and still reports it running.
-    let again = child.stop(None, Duration::ZERO, Duration::from_millis(200));
+    let again = child.stop(None, Duration::ZERO, Duration::from_millis(500));
     assert!(
         matches!(again, StopOutcome::StillRunning { .. }),
         "{again:?}"
@@ -902,6 +1126,34 @@ fn stop_never_sends_more_than_one_signal() {
             "the test child did not exit on EOF"
         );
     }
+    let stderr = String::from_utf8(child.take_stderr()).unwrap();
+    assert_eq!(
+        stderr.lines().filter(|l| *l == "T").count(),
+        1,
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn inherited_descriptors_are_closed_at_exec() {
+    // A descriptor this process holds without close-on-exec.
+    let (reader, writer) = std::io::pipe().unwrap();
+    use std::os::fd::AsRawFd;
+    let fd = writer.as_raw_fd();
+    // SAFETY: clearing FD_CLOEXEC on a descriptor this test owns.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    let (mut child, mut stdin, mut out) = sh(&format!(
+        "if [ -e /proc/self/fd/{fd} ]; then echo LEAKED; else echo CLOSED; fi; read x"
+    ));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut out), &mut line).unwrap();
+    let _ = child.stop(
+        Some(&mut stdin),
+        Duration::from_secs(5),
+        Duration::from_secs(3),
+    );
+    drop((reader, writer));
+    assert_eq!(line.trim(), "CLOSED");
 }
 
 #[test]
@@ -978,18 +1230,30 @@ fn relative_program_is_refused() {
 // ---------------- session config and environment ----------------
 
 #[test]
-fn environment_is_exactly_the_five_names() {
+fn environment_is_exactly_the_six_names() {
     let env = FinderEnvironment {
         display: Some(":77".into()),
         wayland_display: None,
         xdg_runtime_dir: Some("/run/user/1000".into()),
-        home: "/scratch/home".into(),
         path: "/usr/bin:/bin".into(),
     };
-    let names: Vec<OsString> = env.pairs().into_iter().map(|(k, _)| k).collect();
+    let pairs = env.pairs(Path::new("/scratch/s1/home"), "unix:path=/scratch/s1/bus/s");
+    let names: Vec<OsString> = pairs.iter().map(|(k, _)| k.clone()).collect();
     assert_eq!(
         names,
-        ["DISPLAY", "XDG_RUNTIME_DIR", "HOME", "PATH"].map(OsString::from)
+        [
+            "DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "HOME",
+            "PATH",
+            "DBUS_SESSION_BUS_ADDRESS"
+        ]
+        .map(OsString::from)
+    );
+    assert_eq!(pairs[2].1, "/scratch/s1/home", "HOME is always scratch");
+    assert_eq!(
+        pairs[4].1, "unix:path=/scratch/s1/bus/s",
+        "only the private bus"
     );
     assert_eq!(
         FinderEnvironment::NAMES,
@@ -998,8 +1262,215 @@ fn environment_is_exactly_the_five_names() {
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
             "HOME",
-            "PATH"
+            "PATH",
+            "DBUS_SESSION_BUS_ADDRESS"
         ]
+    );
+}
+
+#[test]
+fn bus_config_listens_only_on_our_socket_and_activates_nothing() {
+    let socket = Path::new("/scratch/s1/bus/s");
+    let text = bus_config(socket).unwrap();
+    assert_eq!(text.matches("<listen>").count(), 1);
+    assert!(text.contains("<listen>unix:path=/scratch/s1/bus/s</listen>"));
+    assert!(text.contains("<auth>EXTERNAL</auth>"));
+    assert!(text.contains(r#"<allow receive_sender="*"/>"#));
+    assert!(!text.contains("eavesdrop"));
+    for absent in [
+        "servicedir",
+        "standard_session_servicedirs",
+        "include",
+        "<user>",
+        "tcp:",
+    ] {
+        assert!(!text.contains(absent), "{absent}");
+    }
+    assert_eq!(bus_address(socket), "unix:path=/scratch/s1/bus/s");
+    for bad in ["/s/a,b", "/s/a;b", "/s/a=b", "/s/<x>", "/s/a&b"] {
+        assert!(bus_config(Path::new(bad)).is_err(), "{bad}");
+    }
+}
+
+/// A private 0700 folder standing in for `XDG_RUNTIME_DIR`.
+fn runtime_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[test]
+fn the_bus_socket_is_short_even_when_the_scratch_path_is_long() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = runtime_dir();
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s".repeat(200));
+    std::fs::create_dir(&scratch).unwrap();
+    let (config, folder) = prepare_bus(&scratch, runtime.path()).unwrap();
+    assert!(config.starts_with(&scratch), "config stays in scratch");
+    assert_eq!(folder.dir.parent(), Some(runtime.path()));
+    assert_eq!(folder.socket, folder.dir.join("s"));
+    assert!(folder.socket.as_os_str().len() <= MAX_SOCKET_PATH);
+    let name = folder.dir.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with(RUNTIME_PREFIX) && name.len() == RUNTIME_PREFIX.len() + 8);
+    assert!(
+        name[RUNTIME_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    );
+    let mode = std::fs::metadata(&folder.dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&format!(
+        "<listen>unix:path={}</listen>",
+        folder.socket.display()
+    )));
+    // A second session gets its own folder.
+    let scratch2 = root.path().join("second");
+    std::fs::create_dir(&scratch2).unwrap();
+    let (_, second) = prepare_bus(&scratch2, runtime.path()).unwrap();
+    assert_ne!(second.dir, folder.dir);
+    // A prepare that fails (its scratch is missing) removes only its own
+    // new folder: the two earlier ones stay.
+    assert!(prepare_bus(&root.path().join("missing"), runtime.path()).is_err());
+    assert_eq!(std::fs::read_dir(runtime.path()).unwrap().count(), 2);
+    assert!(folder.dir.exists() && second.dir.exists());
+}
+
+#[test]
+fn a_bus_socket_path_that_does_not_fit_is_refused() {
+    assert_eq!(MAX_SOCKET_PATH, 99, "libdbus's limit, not the kernel's 107");
+    let root = tempfile::tempdir().unwrap();
+    let long = root.path().join("a".repeat(MAX_SOCKET_PATH));
+    std::fs::create_dir(&long).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = create_runtime_folder(&long).unwrap_err();
+    assert!(err.contains("at most 99"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(&long).unwrap().count(),
+        0,
+        "nothing is created"
+    );
+}
+
+#[test]
+fn an_unsafe_runtime_dir_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    assert!(check_runtime_dir(Path::new("relative/run")).is_err());
+    let open = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        check_runtime_dir(open.path())
+            .unwrap_err()
+            .contains("group or others")
+    );
+    let real = runtime_dir();
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    assert!(
+        check_runtime_dir(&link)
+            .unwrap_err()
+            .contains("not a real directory")
+    );
+    assert!(check_runtime_dir(real.path()).is_ok());
+}
+
+#[test]
+fn cleanup_removes_only_our_own_socket_and_folder() {
+    let runtime = runtime_dir();
+    let neighbour = runtime.path().join("someone-else");
+    std::fs::create_dir(&neighbour).unwrap();
+    std::fs::write(neighbour.join("keep"), b"x").unwrap();
+    std::fs::write(runtime.path().join("bus"), b"not ours").unwrap();
+
+    // Normal case: our socket and our empty folder go; nothing else.
+    let folder = create_runtime_folder(runtime.path()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&folder.socket).unwrap();
+    assert_eq!(
+        folder.remove(),
+        Removed {
+            socket: true,
+            folder: true
+        }
+    );
+    drop(listener);
+    assert!(!folder.dir.exists());
+    assert!(neighbour.join("keep").exists() && runtime.path().join("bus").exists());
+
+    // Something else in our folder: socket removed, the rest and the folder stay.
+    let folder = create_runtime_folder(runtime.path()).unwrap();
+    let _l = std::os::unix::net::UnixListener::bind(&folder.socket).unwrap();
+    std::fs::write(folder.dir.join("foreign"), b"x").unwrap();
+    assert_eq!(
+        folder.remove(),
+        Removed {
+            socket: true,
+            folder: false
+        }
+    );
+    assert!(folder.dir.join("foreign").exists());
+
+    // `s` is not a socket: it is not removed.
+    let folder = create_runtime_folder(runtime.path()).unwrap();
+    std::fs::write(&folder.socket, b"regular file").unwrap();
+    assert_eq!(
+        folder.remove(),
+        Removed {
+            socket: false,
+            folder: false
+        }
+    );
+    assert!(folder.socket.exists());
+
+    // The folder was replaced by another one with the same name: untouched.
+    let folder = create_runtime_folder(runtime.path()).unwrap();
+    std::fs::remove_dir(&folder.dir).unwrap();
+    std::fs::create_dir(&folder.dir).unwrap();
+    let _l = std::os::unix::net::UnixListener::bind(&folder.socket).unwrap();
+    assert_eq!(
+        folder.remove(),
+        Removed {
+            socket: false,
+            folder: false
+        }
+    );
+    assert!(folder.socket.exists());
+    assert!(neighbour.join("keep").exists());
+}
+
+/// Starts a real `dbus-daemon` (our own child), stops it with one SIGTERM
+/// and checks the cleanup. `EMUWIZ_FINDER_BUS_DIR` stands in for
+/// `XDG_RUNTIME_DIR` (a 0700 folder in the sandbox's private `/tmp`).
+#[test]
+#[ignore = "starts dbus-daemon; run in the sandbox with EMUWIZ_FINDER_BUS_DIR"]
+fn private_bus_starts_listens_and_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime =
+        PathBuf::from(std::env::var_os("EMUWIZ_FINDER_BUS_DIR").expect("EMUWIZ_FINDER_BUS_DIR"));
+    let scratch = tempfile::tempdir().unwrap();
+    let bus =
+        PrivateBus::start(Path::new(super::bus::DBUS_DAEMON), scratch.path(), &runtime).unwrap();
+    let dir = bus.folder().to_path_buf();
+    let socket = dir.join("s");
+    assert_eq!(dir.parent(), Some(runtime.as_path()));
+    assert_eq!(bus.address(), bus_address(&socket));
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    let outcome = bus.stop();
+    eprintln!("BUS stop: {outcome:?}");
+    assert!(
+        matches!(outcome, StopOutcome::ForceClosed(_)),
+        "{outcome:?}"
+    );
+    assert!(!dir.exists(), "our socket folder is removed after stop");
+    assert_eq!(
+        std::fs::read_dir(&runtime).unwrap().count(),
+        0,
+        "nothing else touched or left"
     );
 }
 
@@ -1021,8 +1492,46 @@ fn generated_config_keeps_everything_in_scratch_and_off_the_network() {
         "cheat_database_path",
         "cache_directory",
         "core_options_path",
+        "core_assets_directory",
+        "runtime_log_directory",
+        "recording_output_directory",
+        "content_favorites_path",
+        "content_history_path",
+        "content_image_history_path",
+        "content_music_history_path",
+        "content_video_history_path",
     ] {
         assert!(value(key).starts_with("\"/scratch/s1/"), "{key}");
+    }
+    for key in [
+        "quit_press_twice",
+        "cloud_sync_enable",
+        "ai_service_enable",
+        "menu_show_online_updater",
+        "netplay_nat_traversal",
+        "netplay_use_mitm_server",
+        "core_info_cache_enable",
+        "rewind_enable",
+        "quick_menu_show_save_load_state",
+        "quick_menu_show_cheats",
+        "content_show_netplay",
+        "settings_show_network",
+    ] {
+        assert_eq!(value(key), "\"false\"", "{key}");
+    }
+    for key in [
+        "input_pause_toggle",
+        "input_frame_advance",
+        "input_frame_advance_btn",
+        "input_load_state",
+        "input_load_state_axis",
+        "input_save_state_mbtn",
+        "input_rewind",
+        "input_reset",
+        "input_cheat_toggle",
+        "input_netplay_host_toggle",
+    ] {
+        assert_eq!(value(key), "\"nul\"", "{key}");
     }
     for key in [
         "network_cmd_enable",
@@ -1050,26 +1559,20 @@ fn session_prepare_seeds_overrides_and_refuses_reuse() {
     std::fs::create_dir(&scratch).unwrap();
     let seed = root.path().join("seed.cfg");
     std::fs::write(&seed, "video_driver = \"gl\"\nsavestate_directory = \"/real/states\"\nnetwork_cmd_enable = \"true\"\n").unwrap();
-    let launch = super::session::FinderLaunch {
-        program: PathBuf::from("/usr/bin/retroarch"),
-        program_args: vec![],
-        core: PathBuf::from("/cores/fuse_libretro.so"),
-        content: root.path().join("frogger.tzx"),
-        seed_config: Some(seed.clone()),
-        system_directory: None,
-        scratch: scratch.clone(),
-        environment: FinderEnvironment {
-            display: None,
-            wayland_display: None,
-            xdg_runtime_dir: None,
-            home: "/h".into(),
-            path: "/usr/bin".into(),
-        },
-        options: options(),
-        quit_wait: Duration::from_secs(4),
-        term_wait: Duration::from_secs(3),
-    };
+    let launch = test_launch(root.path(), &scratch, Some(seed.clone()));
     let (config, args, _) = super::session::prepare(&launch).unwrap();
+    // RetroArch gets the scratch copy of the game, never the original.
+    let copy = PathBuf::from(&args[4]);
+    assert_eq!(copy, scratch.join("content/frogger.tzx"));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"game bytes");
+    assert_eq!(
+        std::fs::read(scratch.join("system/48.rom")).unwrap(),
+        b"rom bytes"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("frogger.tzx")).unwrap(),
+        b"game bytes"
+    );
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("video_driver = \"gl\""));
     assert!(!text.contains("/real/states"));
@@ -1099,11 +1602,119 @@ fn session_prepare_seeds_overrides_and_refuses_reuse() {
     ));
 }
 
+fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::session::FinderLaunch {
+    std::fs::write(root.join("frogger.tzx"), b"game bytes").unwrap();
+    std::fs::write(root.join("48.rom"), b"rom bytes").unwrap();
+    super::session::FinderLaunch {
+        program: PathBuf::from("/usr/bin/retroarch"),
+        program_args: vec![],
+        core: PathBuf::from("/cores/fuse_libretro.so"),
+        content: root.join("frogger.tzx"),
+        seed_config: seed,
+        firmware: vec![root.join("48.rom")],
+        scratch: scratch.to_path_buf(),
+        environment: FinderEnvironment {
+            display: None,
+            wayland_display: None,
+            xdg_runtime_dir: None,
+            path: "/usr/bin".into(),
+        },
+        options: options(),
+        quit_wait: Duration::from_secs(4),
+        term_wait: Duration::from_secs(3),
+        dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
+    }
+}
+
+#[test]
+fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let seed = root.path().join("seed.cfg");
+    std::fs::write(
+        &seed,
+        concat!(
+            "cloud_sync_enable = \"true\"\n",
+            "cloud_sync_driver = \"webdav\"\n",
+            "webdav_url = \"https://dav.invalid/\"\n",
+            "webdav_username = \"someone\"\n",
+            "webdav_password = \"SECRET-webdav\"\n",
+            "cheevos_username = \"someone\"\n",
+            "cheevos_password = \"SECRET-cheevos\"\n",
+            "cheevos_token = \"SECRET-token\"\n",
+            "twitch_stream_key = \"SECRET-stream\"\n",
+            "netplay_password = \"SECRET-netplay\"\n",
+            "kiosk_mode_password = \"SECRET-kiosk\"\n",
+            "ai_service_enable = \"true\"\n",
+            "netplay_nat_traversal = \"true\"\n",
+            "network_cmd_enable = \"true\"\n",
+            "quit_press_twice = \"true\"\n",
+            "input_load_state = \"f4\"\n",
+            "input_frame_advance = \"k\"\n",
+            "content_history_path = \"/real/history.lpl\"\n",
+            "system_directory = \"/real/bios\"\n",
+            "video_driver = \"gl\"\n",
+        ),
+    )
+    .unwrap();
+    let launch = test_launch(root.path(), &scratch, Some(seed));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+    assert!(!text.contains("someone"), "{text}");
+    assert!(!text.contains("/real/"), "{text}");
+    for forced in [
+        "cloud_sync_enable = \"false\"",
+        "ai_service_enable = \"false\"",
+        "netplay_nat_traversal = \"false\"",
+        "network_cmd_enable = \"false\"",
+        "quit_press_twice = \"false\"",
+        "input_load_state = \"nul\"",
+        "input_frame_advance = \"nul\"",
+    ] {
+        assert!(text.contains(forced), "{forced}");
+        let key = forced.split(' ').next().unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with(&format!("{key} ")))
+                .count(),
+            1,
+            "{key} appears once"
+        );
+    }
+    assert!(
+        text.contains("video_driver = \"gl\""),
+        "other seed settings kept"
+    );
+}
+
+#[test]
+fn only_real_files_are_copied_in() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.content = root.path().to_path_buf();
+    assert!(matches!(
+        super::session::prepare(&launch),
+        Err(super::session::FinderStartError::Scratch(_))
+    ));
+    let s2 = root.path().join("s2");
+    std::fs::create_dir(&s2).unwrap();
+    let mut launch = test_launch(root.path(), &s2, None);
+    launch.content = root.path().join("missing.tzx");
+    assert!(matches!(
+        super::session::prepare(&launch),
+        Err(super::session::FinderStartError::Scratch(_))
+    ));
+}
+
 // ---------------- live, in the spike sandbox (ignored) ----------------
 
 /// Runs only when `EMUWIZ_FINDER_LIVE_SPEC` names a spec file (key=value
-/// lines: program, arg (repeatable), core, content, scratch, seed, system,
-/// display, xdg_runtime_dir, home, path). Prints a report.
+/// lines: program, arg (repeatable), core, content, scratch, seed,
+/// firmware (repeatable), display, xdg_runtime_dir, path). Prints a report.
 #[test]
 #[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
 fn live_fuse_session() {
@@ -1121,30 +1732,36 @@ fn live_fuse_session() {
         .collect();
     let mut opts = StdinOptions::new("fuse_libretro", DiscoveryPlan::SIXTY_FOUR_K);
     opts.frame_witness = Some(FrameWitness::SPECTRUM_FRAMES);
+    opts.input_polling = InputPolling::OncePerFrameObserved;
+    let firmware: Vec<PathBuf> = spec
+        .lines()
+        .filter_map(|l| l.strip_prefix("firmware="))
+        .map(PathBuf::from)
+        .collect();
     let launch = super::session::FinderLaunch {
         program: PathBuf::from(get("program").unwrap()),
         program_args: args,
         core: PathBuf::from(get("core").unwrap()),
         content: PathBuf::from(get("content").unwrap()),
         seed_config: get("seed").map(PathBuf::from),
-        system_directory: get("system").map(PathBuf::from),
+        firmware,
         scratch: PathBuf::from(get("scratch").unwrap()),
         environment: FinderEnvironment {
             display: get("display").map(OsString::from),
             wayland_display: None,
             xdg_runtime_dir: get("xdg_runtime_dir").map(OsString::from),
-            home: get("home").unwrap().into(),
             path: get("path").unwrap().into(),
         },
         options: opts,
         quit_wait: super::QUIT_WAIT,
         term_wait: super::TERM_WAIT,
+        dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
     };
     eprintln!(
         "LIVE env names: {:?}",
         launch
             .environment
-            .pairs()
+            .pairs(&launch.scratch.join("home"), "(private bus)")
             .iter()
             .map(|(k, _)| k.clone())
             .collect::<Vec<_>>()
@@ -1239,11 +1856,21 @@ fn live_fuse_session() {
     let found: Vec<u64> = set.iter().map(|c| c.address).collect();
     eprintln!("LIVE snapshot took {snap_time:?}; unknown-value scan survivors: {found:x?}");
     eprintln!("LIVE noise: {:?}", b.noise());
-    let (stop, stderr) = session.stop();
+    let bus = session.bus_address().unwrap_or_default().to_string();
+    eprintln!("LIVE private bus: {bus}");
+    let stop = session.stop();
     eprintln!(
-        "LIVE stop: {stop:?} notice {:?}; stderr {} bytes",
-        stop.notice(),
-        stderr.len()
+        "LIVE stop: {:?} notice {:?}; bus {:?}; stderr {} bytes",
+        stop.retroarch,
+        stop.retroarch.notice(),
+        stop.bus,
+        stop.stderr.len()
+    );
+    assert_eq!(stop.retroarch.notice(), CLOSED_NOTICE);
+    assert!(
+        matches!(stop.bus, StopOutcome::ForceClosed(_)),
+        "{:?}",
+        stop.bus
     );
     assert!(contract.passed(), "{:?}", contract.failures());
     assert_eq!(f1, f0.wrapping_add(20));

@@ -6,13 +6,16 @@
 //! - [`backend`]: the [`MemoryBackend`](archivefs_memscan::MemoryBackend) implementation:
 //!   discovery, exact-length reads, pause, counted and checked frame steps.
 //! - [`child`]: the finder's own RetroArch child and its local safe stop
-//!   (QUIT, then one SIGTERM to this child only).
+//!   (QUIT, then one SIGTERM to this child only; see there for the one case,
+//!   a sandbox launcher, where the kernel then SIGKILLs RetroArch).
+//! - [`bus`]: the session's own private D-Bus session bus (`dbus-daemon`).
 //! - [`session`]: scratch config, exact environment, start and stop.
 //!
 //! No UDP or network port is used; no memory is written; no save state is
 //! saved or loaded.
 
 pub mod backend;
+pub mod bus;
 pub mod child;
 pub mod link;
 pub mod protocol;
@@ -24,8 +27,14 @@ mod mock;
 mod tests;
 
 pub use backend::{
-    DiscoveryPlan, FrameWitness, RetroArchStdinBackend, StdinOptions, StepVerdict, TRUST_AFTER,
-    UnverifiedReason, WitnessSearch, WitnessSource, WitnessState,
+    DiscoveryPlan, FrameWitness, InputPolling, MAX_REQUEST, RetroArchStdinBackend, StdinOptions,
+    StepVerdict, TRUST_AFTER, UnverifiedReason, WitnessSearch, WitnessSource, WitnessState,
 };
-pub use child::{FORCE_CLOSED_NOTICE, FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
-pub use session::{FinderEnvironment, FinderLaunch, FinderSession, FinderStartError};
+pub use child::{
+    CLOSED_NOTICE, FORCE_CLOSED_NOTICE, FinderChild, NOT_CLOSED_NOTICE, QUIT_WAIT,
+    STOPPED_UNEXPECTEDLY_NOTICE, StopOutcome, TERM_WAIT,
+};
+pub use session::{
+    COPY_LIMIT, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SessionStop,
+    is_credential_key,
+};

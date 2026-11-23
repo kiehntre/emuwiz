@@ -6,7 +6,10 @@
 //! block on a full pipe. Only lines that look like replies (or a bare
 //! version number) are queued; everything else (core banners, log text) is
 //! counted as noise with a small sample kept, so a chatty core cannot grow
-//! memory. A line longer than [`MAX_LINE`] is discarded and counted.
+//! memory. A line longer than [`MAX_LINE`] is discarded and counted. The
+//! queue itself holds at most [`QUEUE_LIMIT`] lines; when it is full the
+//! reader still drains, and drops (and counts) further reply-like lines,
+//! so a reply lost that way surfaces as a timeout, never as a wrong reply.
 //!
 //! Strictness: a reply is matched against the one request it answers. A
 //! malformed reply, a reply of the wrong kind or for the wrong address, a
@@ -15,7 +18,7 @@
 //! and every call fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +34,8 @@ use super::protocol::{
 /// request (65,521 bytes at 3 characters each) plus its header, with room.
 pub const MAX_LINE: usize = 256 * 1024;
 const NOISE_SAMPLE: usize = 16;
+/// Reply-like lines queued and not yet read.
+pub const QUEUE_LIMIT: usize = 1024;
 
 /// What was on stdout that was not a reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +43,8 @@ pub struct Noise {
     pub lines: u64,
     pub overlong: u64,
     pub unreadable: u64,
+    /// Reply-like lines dropped because the queue was full.
+    pub dropped: u64,
     /// The first few noise lines, clipped.
     pub sample: Vec<String>,
 }
@@ -62,7 +69,7 @@ fn record_noise(noise: &Mutex<Noise>, line: Option<&str>, overlong: bool) {
 }
 
 fn reader_thread(stdout: impl Read + Send + 'static) -> (Receiver<Event>, Arc<Mutex<Noise>>) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
     let noise = Arc::new(Mutex::new(Noise::default()));
     let noise_out = Arc::clone(&noise);
     thread::spawn(move || {
@@ -98,19 +105,29 @@ fn reader_thread(stdout: impl Read + Send + 'static) -> (Receiver<Event>, Arc<Mu
                 // RetroArch ends a contentless status without a newline.
                 if pending == CONTENTLESS.as_bytes() {
                     pending.clear();
-                    let _ = tx.send(Event::Line(CONTENTLESS.to_string()));
+                    queue(&tx, &noise, CONTENTLESS.to_string());
                 }
             }
         }
+        // The pipe is closed, so blocking here cannot stall RetroArch.
         let _ = tx.send(Event::Closed);
     });
     (rx, noise_out)
 }
 
-fn deliver(tx: &mpsc::Sender<Event>, noise: &Mutex<Noise>, line: Vec<u8>) {
+/// Never blocks: a full queue drops the line and counts it.
+fn queue(tx: &SyncSender<Event>, noise: &Mutex<Noise>, line: String) {
+    if let Err(TrySendError::Full(_)) = tx.try_send(Event::Line(line))
+        && let Ok(mut n) = noise.lock()
+    {
+        n.dropped += 1;
+    }
+}
+
+fn deliver(tx: &SyncSender<Event>, noise: &Mutex<Noise>, line: Vec<u8>) {
     match String::from_utf8(line) {
         Ok(text) if looks_like_reply(&text) || parse_version(&text).is_some() => {
-            let _ = tx.send(Event::Line(text));
+            queue(tx, noise, text);
         }
         Ok(text) => record_noise(noise, Some(&text), false),
         Err(_) => record_noise(noise, None, false),

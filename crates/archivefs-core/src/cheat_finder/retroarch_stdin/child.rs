@@ -13,16 +13,23 @@
 //! here because a finder session only ever uses scratch saves and states;
 //! a forced close is logged and reported with [`FORCE_CLOSED_NOTICE`].
 //!
-//! **Flagged for the reviewer:**
-//! - The one `unsafe` block: `libc::kill(pid, SIGTERM)` in [`FinderChild::stop`].
-//! - Known gap: unlike the shared launch spawn, descriptors are not closed
-//!   with `close_range` before exec (that would need an `unsafe` `pre_exec`).
-//!   The child inherits only what this process holds without close-on-exec;
-//!   the standard library opens its own descriptors close-on-exec.
+//! **"Never SIGKILL" holds only when `program` is RetroArch itself.** If it
+//! is a sandbox launcher (bwrap with `--die-with-parent` or a PID
+//! namespace), the one SIGTERM goes to the launcher, and the kernel then
+//! ends RetroArch with SIGKILL when the launcher exits. The finder itself
+//! still sends exactly one SIGTERM and nothing else.
 //!
-//! Timeouts: [`QUIT_WAIT`] and [`TERM_WAIT`]. The spike saw RetroArch 1.21.0
-//! ignore `QUIT` on stdin for more than 7 s, so waiting longer for `QUIT`
-//! mostly delays the SIGTERM.
+//! **Unsafe code, for the reviewer:**
+//! - `libc::kill(pid, SIGTERM)` in [`FinderChild::stop`] (see its comment).
+//!   Follow-up: pidfd ownership, as the shared launch spawn uses.
+//! - A `pre_exec` hook that marks descriptors 3 and up close-on-exec with
+//!   `close_range(CLOSE_RANGE_CLOEXEC)`, the same step as the shared launch
+//!   spawn (`launch::process_spawn`, not changed). Standard I/O is already
+//!   in place when it runs, so only inherited extras are closed.
+//!
+//! Timeouts: [`QUIT_WAIT`] and [`TERM_WAIT`]. RetroArch ignores a single
+//! stdin `QUIT` while `quit_press_twice` is on (its default); the session
+//! config turns that off and the session also sends a second `QUIT`.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -31,8 +38,19 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Shown to the user whenever the finder had to force its session closed.
-pub const FORCE_CLOSED_NOTICE: &str = "Finder session force-closed, scratch data discarded.";
+// The three stop notices (owner wording, 2026-11-23).
+/// Shown when the finder's RetroArch closed by itself or on `QUIT`.
+pub const CLOSED_NOTICE: &str =
+    "Finder session closed. Scratch data discarded; your real saves were not touched.";
+/// Shown whenever the finder had to force its session closed.
+pub const FORCE_CLOSED_NOTICE: &str = "The finder had to be force-closed. Scratch data was discarded. Your real saves were not touched.";
+/// Shown when RetroArch exited by itself, or after `QUIT`, with a non-zero
+/// exit code or because of a signal (a crash, for example).
+pub const STOPPED_UNEXPECTEDLY_NOTICE: &str = "The finder stopped unexpectedly. Scratch data was discarded. Your real saves were not touched.";
+/// Shown when RetroArch is still running after `QUIT` and the one SIGTERM,
+/// or when the stop could not be carried out.
+pub const NOT_CLOSED_NOTICE: &str =
+    "The finder is still running. Please close its window yourself.";
 
 /// How long to wait for RetroArch to exit after `QUIT`.
 pub const QUIT_WAIT: Duration = Duration::from_secs(4);
@@ -58,14 +76,14 @@ pub enum StopOutcome {
 }
 
 impl StopOutcome {
-    /// The sentence for the user, when one is needed.
-    pub fn notice(&self) -> Option<&'static str> {
+    /// The sentence for the user. Every outcome has one.
+    pub fn notice(&self) -> &'static str {
         match self {
-            Self::ForceClosed(_) => Some(FORCE_CLOSED_NOTICE),
-            Self::StillRunning { .. } => Some(
-                "The finder's RetroArch did not close. Close its window yourself; its scratch data is discarded.",
-            ),
-            _ => None,
+            // Clean only with exit code 0; any other code or a signal is not.
+            Self::AlreadyExited(s) | Self::ClosedOnQuit(s) if s.success() => CLOSED_NOTICE,
+            Self::AlreadyExited(_) | Self::ClosedOnQuit(_) => STOPPED_UNEXPECTEDLY_NOTICE,
+            Self::ForceClosed(_) => FORCE_CLOSED_NOTICE,
+            Self::StillRunning { .. } | Self::Failed(_) => NOT_CLOSED_NOTICE,
         }
     }
 }
@@ -87,8 +105,10 @@ pub struct FinderChild {
 impl FinderChild {
     /// Starts `program` (an absolute path) with `args`, an EMPTY environment
     /// plus `environment` minus any `*_proxy` variable, piped stdin and
-    /// stdout, and standard error drained (bounded) on a thread.
-    pub fn spawn(
+    /// stdout, and standard error drained (bounded) on a thread. Inherited
+    /// descriptors from 3 up are closed at exec. Callers pass the session's
+    /// five-name environment ([`super::FinderEnvironment`]).
+    pub(super) fn spawn(
         program: &Path,
         args: &[OsString],
         environment: &[(OsString, OsString)],
@@ -112,6 +132,25 @@ impl FinderChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: close_range is one async-signal-safe syscall, run in
+            // the child after fork and after standard I/O is set up. It only
+            // marks descriptors 3.. close-on-exec. Mirrors the shared launch
+            // spawn (launch::process_spawn), which is not changed.
+            unsafe {
+                command.pre_exec(|| {
+                    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+                    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command.spawn()?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -191,9 +230,7 @@ impl FinderChild {
                     "refusing to signal a non-positive process number".into(),
                 );
             }
-            log::warn!(
-                "cheat finder: RetroArch ignored QUIT; sending one SIGTERM to its own child {pid}"
-            );
+            log::warn!("cheat finder: child {pid} has not exited; sending it one SIGTERM");
             // SAFETY: plain kill(2) on a positive PID of our own unreaped
             // child (never 0 or negative, so never a group).
             let sent = unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -206,13 +243,10 @@ impl FinderChild {
             }
         }
         match self.wait_up_to(term_wait) {
-            Ok(Some(status)) => {
-                log::warn!("cheat finder: {FORCE_CLOSED_NOTICE}");
-                StopOutcome::ForceClosed(status)
-            }
+            Ok(Some(status)) => StopOutcome::ForceClosed(status),
             Ok(None) => {
                 log::warn!(
-                    "cheat finder: RetroArch still running after QUIT and one SIGTERM; nothing more is sent"
+                    "cheat finder: child still running after one SIGTERM; nothing more is sent"
                 );
                 StopOutcome::StillRunning {
                     pid: self.child.id(),
