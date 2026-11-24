@@ -231,25 +231,33 @@ fn measured(m: Measured) -> &'static str {
     }
 }
 
+fn byte_order_text(p: &Profile) -> String {
+    match p.byte_order {
+        (_, Basis::NotMeasured) => "not measured".to_string(),
+        (o, _) => format!("{o:?}").to_lowercase(),
+    }
+}
+
+/// One profile for `profiles --json`. `support` is the plain status
+/// (as before); `not_working_yet` is its own field.
+fn profile_json(p: &Profile) -> serde_json::Value {
+    serde_json::json!({
+        "event": "profile", "id": p.id, "title": p.title, "core": p.core_file,
+        "support": p.support.word(), "not_working_yet": p.not_working_yet,
+        "byte_order": byte_order_text(p),
+        "read": measured(p.capabilities.read),
+        "pause": measured(p.capabilities.pause),
+        "frame_advance": measured(p.capabilities.frame_advance),
+        "refusal": p.find_refusal, "notes": p.notes,
+    })
+}
+
 fn profiles_out(json: bool) {
     for p in profiles::PROFILES {
         let support = p.status_label();
-        let order = match p.byte_order {
-            (_, Basis::NotMeasured) => "not measured".to_string(),
-            (o, _) => format!("{o:?}").to_lowercase(),
-        };
+        let order = byte_order_text(p);
         if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "profile", "id": p.id, "title": p.title, "core": p.core_file,
-                    "support": support, "byte_order": order,
-                    "read": measured(p.capabilities.read),
-                    "pause": measured(p.capabilities.pause),
-                    "frame_advance": measured(p.capabilities.frame_advance),
-                    "refusal": p.find_refusal, "notes": p.notes,
-                })
-            );
+            println!("{}", profile_json(p));
         } else {
             println!("{} — {} [{support}]", p.id, p.title);
             println!(
@@ -522,6 +530,20 @@ mod tests {
             p(&["profiles", "--json"]),
             Ok(Parsed::Profiles { json: true })
         );
+    }
+
+    #[test]
+    fn profiles_json_keeps_the_plain_status_and_says_not_working_yet_apart() {
+        let by = |id| profile_json(profiles::by_id(id).unwrap());
+        let mgba = by("game-boy-mgba");
+        assert_eq!(mgba["support"], "probe only");
+        assert_eq!(mgba["not_working_yet"], true);
+        let spectrum = by("spectrum-48k-fuse");
+        assert_eq!(spectrum["support"], "supported");
+        assert_eq!(spectrum["not_working_yet"], false);
+        for p in profiles::PROFILES {
+            assert_eq!(profile_json(p)["support"], p.support.word(), "{}", p.id);
+        }
     }
 
     #[test]

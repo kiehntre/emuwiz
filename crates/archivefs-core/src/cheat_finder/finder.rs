@@ -13,6 +13,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use archivefs_memscan::{
@@ -445,8 +446,16 @@ pub fn frames_reply(
 pub const KEPT_ROUND_SNAPSHOTS: usize = 64;
 /// How many bytes of round snapshots are kept in total. Past either limit
 /// the oldest snapshots are dropped and their values show as unknown, so a
-/// long search, or a core with a big memory map, stays bounded. The search
-/// itself never needs them: it keeps its own last two snapshots.
+/// long search, or a core with a big memory map, stays bounded.
+///
+/// The search itself needs three snapshots: the last check, the one before
+/// it, and the one Undo would go back to. They are shared with the newest
+/// three rounds, not copied. A snapshot is at most memscan's
+/// `DEFAULT_SNAPSHOT_LIMIT` (64 MiB), so at least four rounds always fit,
+/// and between answers the whole search holds at most this many snapshot
+/// bytes (256 MiB). While an answer or a new start is being worked out, its
+/// new snapshot is held on top of that (at most 320 MiB). Candidate sets are
+/// not counted here; each is bounded by memscan's `CandidateLimits`.
 pub const KEPT_ROUND_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The start of a search, or one answer, and what it left.
@@ -456,7 +465,8 @@ struct Round {
     answer: Option<Compare>,
     command: String,
     survivors: u64,
-    snapshot: Option<Snapshot>,
+    /// Shared with `Search::last`/`previous`/the undo point, never copied.
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 /// What the last answer replaced, so it can be taken back once. The
@@ -464,7 +474,7 @@ struct Round {
 #[derive(Debug, Clone)]
 struct UndoPoint {
     set: CandidateSet,
-    previous: Option<Snapshot>,
+    previous: Option<Arc<Snapshot>>,
 }
 
 /// The search state of one run. Independent of the transport, so it is
@@ -474,29 +484,14 @@ pub struct Search {
     identity: ContentIdentity,
     order: Option<ByteOrder>,
     set: Option<CandidateSet>,
-    previous: Option<Snapshot>,
-    last: Option<Snapshot>,
+    previous: Option<Arc<Snapshot>>,
+    last: Option<Arc<Snapshot>>,
     blind: bool,
     /// Round 0 is the start; one more per answer.
     rounds: Vec<Round>,
     undo: Option<UndoPoint>,
     /// [`KEPT_ROUND_SNAPSHOT_BYTES`]; smaller in tests.
     round_bytes_limit: u64,
-}
-
-/// An integer value as `i128`; `None` for floats.
-fn whole(v: Value) -> Option<i128> {
-    Some(match v {
-        Value::U8(x) => x.into(),
-        Value::I8(x) => x.into(),
-        Value::U16(x) => x.into(),
-        Value::I16(x) => x.into(),
-        Value::U32(x) => x.into(),
-        Value::I32(x) => x.into(),
-        Value::U64(x) => x.into(),
-        Value::I64(x) => x.into(),
-        Value::F32(_) | Value::F64(_) => return None,
-    })
 }
 
 fn engine_error(e: impl std::fmt::Debug) -> String {
@@ -554,8 +549,13 @@ impl Search {
                 continue;
             }
             any = true;
-            let before = history.get(i - 1).copied().flatten().and_then(whole);
-            let after = history.get(i).copied().flatten().and_then(whole);
+            // The same integer reading memscan's own DecreasedBy uses.
+            let before = history
+                .get(i - 1)
+                .copied()
+                .flatten()
+                .and_then(|v| v.as_i128());
+            let after = history.get(i).copied().flatten().and_then(|v| v.as_i128());
             match (before, after) {
                 (Some(b), Some(a)) if b - a == 1 => {}
                 _ => return false,
@@ -700,11 +700,15 @@ impl Search {
             Start::Exact(v) => format!("start {} exact {}", type_name(ty), value_text(v)),
         };
         let survivors = set.len();
-        self.set = Some(set);
-        self.previous = None;
-        self.last = Some(snapshot.clone());
+        // The new search replaces the old one only now that it has started:
+        // a failed start leaves the old search as it was. The old rounds,
+        // undo point and snapshots go before the new snapshot is kept.
         self.rounds.clear();
         self.undo = None;
+        self.previous = None;
+        self.set = Some(set);
+        let snapshot = Arc::new(snapshot);
+        self.last = Some(Arc::clone(&snapshot));
         self.push_round(Round {
             answer: None,
             command: what.clone(),
@@ -749,7 +753,8 @@ impl Search {
             set: replaced,
             previous: self.previous.take(),
         });
-        self.previous = self.last.replace(current.clone());
+        let current = Arc::new(current);
+        self.previous = self.last.replace(Arc::clone(&current));
         self.push_round(Round {
             answer: Some(compare),
             command: what.clone(),
@@ -830,14 +835,14 @@ impl Search {
                 .unwrap_or("memory");
             let known = bank_known(region);
             all_banks_known &= known;
-            let now = Self::value_in(self.last.as_ref(), region, c.address, &spec);
-            let before = Self::value_in(self.previous.as_ref(), region, c.address, &spec);
+            let now = Self::value_in(self.last.as_deref(), region, c.address, &spec);
+            let before = Self::value_in(self.previous.as_deref(), region, c.address, &spec);
             // Only for the places shown here (at most `limit`), read from the
             // kept round snapshots; never worked out for the whole set.
             let history: Vec<Option<Value>> = self
                 .rounds
                 .iter()
-                .map(|r| Self::value_in(r.snapshot.as_ref(), region, c.address, &spec))
+                .map(|r| Self::value_in(r.snapshot.as_deref(), region, c.address, &spec))
                 .collect();
             let down_by_one = self.down_by_one_each_time(&history);
             let history_text = if command == "list" && history.len() > 1 {
@@ -1516,6 +1521,114 @@ mod tests {
     }
 
     #[test]
+    fn undo_after_two_answers_takes_back_only_the_second() {
+        let (p, mut fake, mut s) = lives_search();
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        fake.set_bytes(0x8000, &[2, 1]);
+        let first = step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        fake.set_bytes(0x8000, &[1, 0]);
+        step_on(&mut s, p, &mut fake, "decreased-by 1").unwrap();
+        let undo = step_on(&mut s, p, &mut fake, "undo").unwrap();
+        assert_eq!(undo.json["undone"], "decreased-by 1");
+        assert_eq!(undo.json["round"], 1);
+        assert_eq!(undo.json["survivors"], first.json["survivors"]);
+        assert_eq!(undo.json["undo_available"], false);
+        let rounds: Vec<_> = undo.json["rounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["command"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(rounds, ["start u8 unknown", "decreased"]);
+        // "now" and "was" are the first answer's check and the start, two
+        // levels back, exactly as they were before the second answer.
+        let lives = &undo.json["candidates"][0];
+        assert_eq!(lives["address"], "0x8000");
+        assert_eq!(lives["value"], 2);
+        assert_eq!(lives["previous"], 3);
+        assert_eq!(lives["history"], json!([3, 2]));
+        assert_eq!(lives, &first.json["candidates"][0]);
+    }
+
+    #[test]
+    fn a_new_start_cannot_be_undone_into_the_old_search() {
+        let (p, mut fake, mut s) = lives_search();
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        fake.set_bytes(0x8000, &[2, 1]);
+        step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        let again = step_on(&mut s, p, &mut fake, "start u8 exact 2").unwrap();
+        assert_eq!(again.json["undo_available"], false);
+        assert!(
+            step_on(&mut s, p, &mut fake, "undo")
+                .unwrap_err()
+                .contains("Nothing to take back")
+        );
+        let list = step_on(&mut s, p, &mut fake, "list 1000").unwrap();
+        assert_eq!(list.json["rounds"].as_array().unwrap().len(), 1);
+        assert_eq!(list.json["rounds"][0]["command"], "start u8 exact 2");
+        let lives = &list.json["candidates"][0];
+        assert_eq!(lives["address"], "0x8000");
+        assert_eq!(lives["value"], 2);
+        assert!(lives["previous"].is_null());
+        assert_eq!(lives["history"], json!([2]));
+    }
+
+    /// Snapshot bytes the whole search holds, each shared snapshot once.
+    fn held_snapshot_bytes(s: &Search) -> u64 {
+        let mut seen: Vec<*const Snapshot> = Vec::new();
+        let all = s
+            .rounds
+            .iter()
+            .filter_map(|r| r.snapshot.as_ref())
+            .chain(s.last.as_ref())
+            .chain(s.previous.as_ref())
+            .chain(s.undo.as_ref().and_then(|u| u.previous.as_ref()));
+        let mut bytes = 0;
+        for snap in all {
+            if !seen.contains(&Arc::as_ptr(snap)) {
+                seen.push(Arc::as_ptr(snap));
+                bytes += snap.total_bytes();
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_worst_case_of_largest_snapshots_stays_within_the_byte_limit() {
+        // The real worst case is 64 MiB snapshots (memscan's largest)
+        // against 256 MiB: exactly four. The rule depends only on that
+        // ratio, so it is proved here at the same ratio with this fake's
+        // 48 KiB snapshots instead of allocating 320 MiB in a test.
+        assert_eq!(
+            KEPT_ROUND_SNAPSHOT_BYTES,
+            4 * archivefs_memscan::DEFAULT_SNAPSHOT_LIMIT
+        );
+        let (p, mut fake, mut s) = lives_search();
+        let size = 0xC000;
+        s.round_bytes_limit = 4 * size;
+        fake.set_bytes(0x8000, &[200]);
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        assert_eq!(s.last.as_ref().unwrap().total_bytes(), size);
+        let mut value = 200u8;
+        for step in 0..12 {
+            value -= 1;
+            fake.set_bytes(0x8000, &[value]);
+            let line = if step == 5 { "undo" } else { "decreased" };
+            step_on(&mut s, p, &mut fake, line).unwrap();
+            let kept = s.rounds.iter().filter(|r| r.snapshot.is_some()).count();
+            assert!(kept <= 4, "{kept} kept after step {step}");
+            let held = held_snapshot_bytes(&s);
+            assert!(held <= 4 * size, "{held} bytes held after step {step}");
+            // last, previous and the undo point are shared with rounds.
+            let newest = s.rounds.last().unwrap().snapshot.as_ref().unwrap();
+            assert!(Arc::ptr_eq(newest, s.last.as_ref().unwrap()));
+        }
+        // A new start drops everything from the old search.
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        assert_eq!(held_snapshot_bytes(&s), size);
+    }
+
+    #[test]
     fn only_a_bounded_number_of_round_snapshots_is_kept() {
         let (p, mut fake, mut s) = lives_search();
         step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
@@ -1588,7 +1701,8 @@ mod tests {
         assert_eq!(list.json.to_string().matches("\"history\"").count(), 3);
         // The round list carries counts only, no values.
         for round in list.json["rounds"].as_array().unwrap() {
-            let keys: Vec<_> = round.as_object().unwrap().keys().cloned().collect();
+            let mut keys: Vec<_> = round.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
             assert_eq!(keys, ["command", "round", "survivors"]);
         }
     }

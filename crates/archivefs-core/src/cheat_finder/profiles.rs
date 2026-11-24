@@ -601,15 +601,27 @@ pub fn is_game_boy_cartridge(head: &[u8]) -> bool {
     head.get(0x104..0x134) == Some(&GAME_BOY_HEADER_LOGO[..])
 }
 
+impl Support {
+    /// The status itself, in plain words.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::PartlyUsable => "partly usable",
+            Self::ProbeOnly => "probe only",
+            Self::NotSupported => "not supported",
+        }
+    }
+}
+
 impl Profile {
-    /// The support status in plain words, as people should see it.
+    /// The support status in plain words, as people should see it:
+    /// "not working yet" when [`Profile::not_working_yet`] is set,
+    /// otherwise [`Support::word`].
     pub fn status_label(&self) -> &'static str {
-        match self.support {
-            _ if self.not_working_yet => "not working yet",
-            Support::Supported => "supported",
-            Support::PartlyUsable => "partly usable",
-            Support::ProbeOnly => "probe only",
-            Support::NotSupported => "not supported",
+        if self.not_working_yet {
+            "not working yet"
+        } else {
+            self.support.word()
         }
     }
 
