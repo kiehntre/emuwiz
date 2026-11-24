@@ -454,8 +454,12 @@ pub const KEPT_ROUND_SNAPSHOTS: usize = 64;
 /// `DEFAULT_SNAPSHOT_LIMIT` (64 MiB), so at least four rounds always fit,
 /// and between answers the whole search holds at most this many snapshot
 /// bytes (256 MiB). While an answer or a new start is being worked out, its
-/// new snapshot is held on top of that (at most 320 MiB). Candidate sets are
-/// not counted here; each is bounded by memscan's `CandidateLimits`.
+/// new snapshot is held on top of that (320 MiB). For a moment while
+/// memscan takes that snapshot, one memory area is held twice: memscan reads
+/// the area into one buffer and then copies it into the snapshot's chunks,
+/// and an area is at most the snapshot limit too. So the short peak is at
+/// most about 384 MiB (256 + 64 + 64). Candidate sets are not counted here;
+/// each is bounded by memscan's `CandidateLimits`.
 pub const KEPT_ROUND_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The start of a search, or one answer, and what it left.
@@ -1619,9 +1623,31 @@ mod tests {
             assert!(kept <= 4, "{kept} kept after step {step}");
             let held = held_snapshot_bytes(&s);
             assert!(held <= 4 * size, "{held} bytes held after step {step}");
-            // last, previous and the undo point are shared with rounds.
-            let newest = s.rounds.last().unwrap().snapshot.as_ref().unwrap();
-            assert!(Arc::ptr_eq(newest, s.last.as_ref().unwrap()));
+            // All three saved snapshots are the newest three rounds' own,
+            // shared, never copies: last is the newest round's, previous
+            // the one before, and the undo point's the one before that.
+            let n = s.rounds.len();
+            let round = |back: usize| {
+                s.rounds[n - 1 - back]
+                    .snapshot
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("round {} lost its snapshot", n - 1 - back))
+            };
+            assert!(
+                Arc::ptr_eq(s.last.as_ref().unwrap(), round(0)),
+                "last, step {step}"
+            );
+            let previous = s.previous.as_ref().expect("previous after an answer");
+            assert!(Arc::ptr_eq(previous, round(1)), "previous, step {step}");
+            match s.undo.as_ref() {
+                Some(undo) => match undo.previous.as_ref() {
+                    Some(back) => assert!(Arc::ptr_eq(back, round(2)), "undo, step {step}"),
+                    // Only the first answer's undo point has nothing before.
+                    None => assert_eq!(n, 2, "step {step}"),
+                },
+                // Undo was used at step 5 and nothing since.
+                None => assert_eq!(step, 5),
+            }
         }
         // A new start drops everything from the old search.
         step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
