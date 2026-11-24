@@ -16,8 +16,13 @@
 //!   scratch by the generated config, which overrides the seed.
 //!
 //! The user's real `retroarch.cfg` is at most *read* to seed controls and
-//! video settings ([`read_seed_config`]); it is never written, and its
-//! credentials ([`is_credential_key`]) are never copied. No save state is
+//! video settings ([`read_seed_config`]); it is never written. Only the
+//! settings on [`is_seed_key`]'s allowlist, with plain values, are carried
+//! over ([`allowlisted_seed`]); every other line, including credentials
+//! ([`is_credential_key`]), any path and any setting RetroArch adds later,
+//! is dropped. It is read once ([`read_seed_once`]): the SHA-256 is of the
+//! same bytes that are parsed. It is hashed again after RetroArch has
+//! stopped ([`SeedCheck`]), and a change is reported. No save state is
 //! created or loaded by the finder, and the hotkeys and menu entries that
 //! would pause, step, rewind, reset, load or save states or apply cheats
 //! are unbound or hidden, so the user cannot move the game behind the
@@ -45,10 +50,12 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::launch::cheat_runtime_retroarch::{SeedOutcome, compose_base_config, read_seed_config};
+use crate::launch::cheat_runtime_retroarch::{SeedOutcome, compose_base_config};
 
 use super::backend::{RetroArchStdinBackend, StdinOptions};
 use super::bus::{DBUS_DAEMON, PrivateBus};
@@ -211,6 +218,178 @@ pub struct SessionStop {
     /// is the normal outcome here; it is not shown to the user.
     pub bus: StopOutcome,
     pub stderr: Vec<u8>,
+    /// The real config's hash, before the session and after RetroArch
+    /// stopped.
+    pub seed: SeedCheck,
+}
+
+/// Whether the real config (the seed) is unchanged after a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedCheck {
+    /// No seed config was given.
+    NoSeed,
+    /// Same SHA-256 (or still absent) before and after.
+    Unchanged,
+    /// The file changed while the finder ran. The finder never writes it,
+    /// so something else did; this is reported, never "repaired".
+    Changed,
+    /// One of the two checks could not read it.
+    Unreadable(String),
+}
+
+impl SeedCheck {
+    /// A sentence for the closing notice, or nothing when all is well.
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            Self::NoSeed | Self::Unchanged => None,
+            Self::Changed => Some(
+                "Your real RetroArch settings file changed while the finder ran. The finder \
+                 only reads it, so another program changed it."
+                    .into(),
+            ),
+            Self::Unreadable(why) => Some(format!(
+                "Your real RetroArch settings file could not be checked after the finder ran \
+                 ({why})."
+            )),
+        }
+    }
+}
+
+/// Largest real config used as a seed (the shared launch code's limit).
+pub const SEED_LIMIT: u64 = 256 * 1024;
+
+/// The real config, read once.
+#[derive(Debug, Clone)]
+pub struct SeedRead {
+    /// Its text, when it can be used as a seed.
+    pub text: Option<String>,
+    pub outcome: SeedOutcome,
+    /// The SHA-256 of exactly the bytes read (`Ok(None)`: no file), for
+    /// [`SeedCheck`]; `None` when no seed config was given.
+    pub hash: Option<Result<Option<[u8; 32]>, String>>,
+}
+
+fn open_seed(path: &Path) -> std::io::Result<fs::File> {
+    // No-follow and non-blocking: a link is refused, a pipe is not waited on.
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Reads the real config once, without following a link or changing it,
+/// and hashes the same bytes that are parsed, so the two cannot disagree.
+/// The same files are refused as by the shared launch code: a link, a
+/// non-regular file, one larger than [`SEED_LIMIT`], or one that is not
+/// text.
+pub fn read_seed_once(path: Option<&Path>) -> SeedRead {
+    use sha2::{Digest, Sha256};
+    let Some(path) = path else {
+        return SeedRead {
+            text: None,
+            outcome: SeedOutcome::NoRealConfig,
+            hash: None,
+        };
+    };
+    let unusable = |why: String, hash: Result<Option<[u8; 32]>, String>| SeedRead {
+        text: None,
+        outcome: SeedOutcome::Unusable { why },
+        hash: Some(hash),
+    };
+    let file = match open_seed(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SeedRead {
+                text: None,
+                outcome: SeedOutcome::NoRealConfig,
+                hash: Some(Ok(None)),
+            };
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            let why = "real config is a symbolic link, which is not followed here";
+            return unusable(why.into(), Err(why.into()));
+        }
+        Err(e) => {
+            let why = format!("cannot inspect real config: {e}");
+            return unusable(why.clone(), Err(why));
+        }
+    };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            let why = "real config is not a regular file";
+            return unusable(why.into(), Err(why.into()));
+        }
+        Err(e) => {
+            let why = format!("cannot inspect real config: {e}");
+            return unusable(why.clone(), Err(why));
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take(SEED_LIMIT + 1).read_to_end(&mut bytes) {
+        let why = format!("real config could not be read: {e}");
+        return unusable(why.clone(), Err(why));
+    }
+    if bytes.len() as u64 > SEED_LIMIT {
+        let why = "real config is larger than the seeding limit";
+        return unusable(why.into(), Err(why.into()));
+    }
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    match String::from_utf8(bytes) {
+        Ok(text) => SeedRead {
+            text: Some(text),
+            outcome: SeedOutcome::Seeded { lines: 0 },
+            hash: Some(Ok(Some(hash))),
+        },
+        Err(_) => unusable(
+            "real config could not be read as text".into(),
+            Ok(Some(hash)),
+        ),
+    }
+}
+
+/// The SHA-256 of the real config now (after a session), read the same
+/// way as [`read_seed_once`]. `None` when there is no file.
+pub fn seed_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = match open_seed(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
+pub(super) fn seed_check(
+    path: Option<&Path>,
+    before: &Option<Result<Option<[u8; 32]>, String>>,
+) -> SeedCheck {
+    let (Some(path), Some(before)) = (path, before) else {
+        return SeedCheck::NoSeed;
+    };
+    // Both sides borrowed, so the error arm binds one type (&String).
+    match (before, &seed_fingerprint(path)) {
+        (Ok(a), Ok(b)) if a == b => SeedCheck::Unchanged,
+        (Ok(_), Ok(_)) => SeedCheck::Changed,
+        (Err(e), _) | (_, Err(e)) => SeedCheck::Unreadable(e.clone()),
+    }
 }
 
 #[derive(Debug)]
@@ -347,15 +526,131 @@ pub fn is_credential_key(key: &str) -> bool {
         || key.ends_with("_password")
 }
 
-/// The seed without credential lines.
-fn strip_credentials(seed: &str) -> String {
-    seed.lines()
-        .filter(|line| {
-            line.split_once('=')
-                .is_none_or(|(key, _)| !is_credential_key(key.trim()))
-        })
-        .map(|line| format!("{line}\n"))
-        .collect()
+/// Seed settings that may come from the real config (owner, G0): the video
+/// driver and window size, the audio driver, the input drivers and
+/// controller autoconfiguration. With [`SEED_PLAYER_KEYS`] this is the whole
+/// allowlist. Fullscreen and the monitor are not on it: the finder always
+/// runs windowed, so the wizard window stays reachable (owner, G2).
+pub const SEED_KEYS: [&str; 9] = [
+    "video_driver",
+    "video_context_driver",
+    "video_fullscreen_x",
+    "video_fullscreen_y",
+    "video_scale",
+    "audio_driver",
+    "input_driver",
+    "input_joypad_driver",
+    "input_autodetect_enable",
+];
+
+/// Controller settings for players 1 to [`SEED_PLAYERS`]: the pad each
+/// player uses and the game buttons and sticks. Hotkeys are not player
+/// settings, so none can come from the seed (the finder unbinds them).
+pub const SEED_PLAYER_KEYS: [&str; 26] = [
+    "joypad_index",
+    "analog_dpad_mode",
+    "b",
+    "y",
+    "select",
+    "start",
+    "up",
+    "down",
+    "left",
+    "right",
+    "a",
+    "x",
+    "l",
+    "r",
+    "l2",
+    "r2",
+    "l3",
+    "r3",
+    "l_x_plus",
+    "l_x_minus",
+    "l_y_plus",
+    "l_y_minus",
+    "r_x_plus",
+    "r_x_minus",
+    "r_y_plus",
+    "r_y_minus",
+];
+
+pub const SEED_PLAYERS: u32 = 4;
+
+/// The suffixes a button may carry: key, pad button, pad axis, mouse.
+const BIND_SUFFIXES: [&str; 4] = ["", "_btn", "_axis", "_mbtn"];
+
+/// True only for a setting on the seed allowlist.
+pub fn is_seed_key(key: &str) -> bool {
+    if SEED_KEYS.contains(&key) {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("input_player") else {
+        return false;
+    };
+    let Some((player, setting)) = rest.split_once('_') else {
+        return false;
+    };
+    let player_ok = player
+        .parse::<u32>()
+        .is_ok_and(|p| (1..=SEED_PLAYERS).contains(&p) && player == p.to_string());
+    player_ok
+        && (setting == "joypad_index"
+            || setting == "analog_dpad_mode"
+            || SEED_PLAYER_KEYS[2..].iter().any(|button| {
+                BIND_SUFFIXES
+                    .iter()
+                    .any(|suffix| setting == format!("{button}{suffix}"))
+            }))
+}
+
+/// A plain seed value: quoted, short, and only letters, digits and
+/// `_ + - .` (driver names, numbers, key names, pad binds such as
+/// `h0up` or `+1`). Never a path, a URL or a list.
+fn is_plain_seed_value(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return false;
+    };
+    inner.len() <= 32
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.'))
+}
+
+/// How the seed was filtered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeedFilter {
+    pub kept: usize,
+    pub dropped: usize,
+}
+
+/// Only the allowlisted settings with plain values, one line each (the
+/// last one wins, as in RetroArch), sorted. Everything else is dropped.
+pub fn allowlisted_seed(seed: &str) -> (String, SeedFilter) {
+    let mut kept = std::collections::BTreeMap::new();
+    let mut filter = SeedFilter::default();
+    for line in seed.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            filter.dropped += 1;
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if is_seed_key(key) && !is_credential_key(key) && is_plain_seed_value(value) {
+            kept.insert(key.to_string(), value.to_string());
+        } else {
+            filter.dropped += 1;
+        }
+    }
+    filter.kept = kept.len();
+    let text = kept
+        .into_iter()
+        .map(|(key, value)| format!("{key} = {value}\n"))
+        .collect();
+    (text, filter)
 }
 
 fn quoted(path: &Path) -> Result<String, String> {
@@ -392,6 +687,12 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("content_show_netplay", "\"false\"".into()),
         ("settings_show_network", "\"false\"".into()),
         ("stdin_cmd_enable", "\"true\"".into()),
+        // Always windowed, so the wizard window stays reachable (owner, G2).
+        ("video_fullscreen", "\"false\"".into()),
+        ("video_windowed_fullscreen", "\"false\"".into()),
+        // Owner (G0): Automatic Game Focus on, in this scratch config only,
+        // so the keyboard reaches the game; the Scroll Lock hint stays.
+        ("input_auto_game_focus", "\"1\"".into()),
         ("network_cmd_enable", "\"false\"".into()),
         ("network_remote_enable", "\"false\"".into()),
         ("netplay_public_announce", "\"false\"".into()),
@@ -548,6 +849,14 @@ fn check_scratch(scratch: &Path) -> Result<(), FinderStartError> {
 pub fn prepare(
     launch: &FinderLaunch,
 ) -> Result<(PathBuf, Vec<OsString>, SeedOutcome), FinderStartError> {
+    prepare_seeded(launch, read_seed_once(launch.seed_config.as_deref()))
+}
+
+/// [`prepare`] with the real config already read once.
+fn prepare_seeded(
+    launch: &FinderLaunch,
+    seed_read: SeedRead,
+) -> Result<(PathBuf, Vec<OsString>, SeedOutcome), FinderStartError> {
     check_scratch(&launch.scratch)?;
     // Before anything is created in scratch.
     refuse_multi_file(&launch.content)?;
@@ -564,11 +873,20 @@ pub fn prepare(
     for file in &launch.firmware {
         copy_in(file, &launch.scratch.join("system"), &mut budget)?;
     }
-    let (seed, outcome) = match &launch.seed_config {
-        Some(path) => read_seed_config(path),
-        None => (None, SeedOutcome::NoRealConfig),
-    };
-    let seed = seed.map(|s| strip_credentials(&s));
+    let SeedRead {
+        text: seed,
+        outcome,
+        ..
+    } = seed_read;
+    let seed = seed.map(|s| {
+        let (text, filter) = allowlisted_seed(&s);
+        log::info!(
+            "cheat finder: seed settings kept {} (allowlist), dropped {}",
+            filter.kept,
+            filter.dropped
+        );
+        text
+    });
     if seed.as_deref().is_some_and(seed_grabs_stdin) {
         return Err(FinderStartError::Config(
             "the seeded input driver (linuxraw) takes stdin; the finder cannot talk to RetroArch"
@@ -577,7 +895,11 @@ pub fn prepare(
     }
     let system = launch.scratch.join("system");
     let generated = generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
-    let (text, _) = compose_base_config(seed.as_deref(), &generated);
+    let (text, kept) = compose_base_config(seed.as_deref(), &generated);
+    let outcome = match outcome {
+        SeedOutcome::Seeded { .. } => SeedOutcome::Seeded { lines: kept },
+        other => other,
+    };
     let config = launch.scratch.join("config/retroarch.cfg");
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
     let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
@@ -611,11 +933,17 @@ pub struct FinderSession {
     quit_wait: Duration,
     term_wait: Duration,
     seed: SeedOutcome,
+    seed_path: Option<PathBuf>,
+    /// The seed's SHA-256 before the session started.
+    seed_before: Option<Result<Option<[u8; 32]>, String>>,
 }
 
 impl FinderSession {
     pub fn start(launch: FinderLaunch) -> Result<Self, FinderStartError> {
-        let (_config, args, seed) = prepare(&launch)?;
+        // Read once, before anything runs: the hash is of what is parsed.
+        let seed_read = read_seed_once(launch.seed_config.as_deref());
+        let seed_before = seed_read.hash.clone();
+        let (_config, args, seed) = prepare_seeded(&launch, seed_read)?;
         let runtime = launch
             .environment
             .xdg_runtime_dir
@@ -651,6 +979,8 @@ impl FinderSession {
                 quit_wait: launch.quit_wait,
                 term_wait: launch.term_wait,
                 seed,
+                seed_path: launch.seed_config.clone(),
+                seed_before,
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT.
@@ -712,10 +1042,16 @@ impl FinderSession {
             None => StopOutcome::Failed("no private bus".into()),
         };
         log::info!("cheat finder: private bus stopped: {bus:?}");
+        // After RetroArch has stopped (or could not be stopped).
+        let seed = seed_check(self.seed_path.as_deref(), &self.seed_before);
+        if let Some(notice) = seed.notice() {
+            log::warn!("cheat finder: {notice}");
+        }
         SessionStop {
             retroarch: outcome,
             bus,
             stderr,
+            seed,
         }
     }
 }

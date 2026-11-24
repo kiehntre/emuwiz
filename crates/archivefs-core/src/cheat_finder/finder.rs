@@ -28,8 +28,8 @@ use serde_json::{Value as Json, json};
 use super::profiles::{Area, Basis, Profile, core_stem};
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
-    CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SessionStop,
-    StdinOptions, StopOutcome, WitnessState,
+    CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SeedCheck,
+    SessionStop, StdinOptions, StopOutcome, WitnessState,
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
@@ -1072,10 +1072,23 @@ fn finish(stop: &SessionStop, scratch: ScratchFolder) -> Reply {
             reason: "the session may still be running".into(),
         }
     };
-    let text = closing_notice(&stop.retroarch, &discard);
+    let mut text = closing_notice(&stop.retroarch, &discard);
+    if let Some(seed) = stop.seed.notice() {
+        text = format!("{text} {seed}");
+    }
     let removed = matches!(discard, Discard::Removed { .. });
+    let seed_unchanged = match stop.seed {
+        SeedCheck::NoSeed => Json::Null,
+        SeedCheck::Unchanged => Json::Bool(true),
+        SeedCheck::Changed | SeedCheck::Unreadable(_) => Json::Bool(false),
+    };
     Reply {
-        json: json!({"event": "closed", "notice": text, "scratch_removed": removed}),
+        json: json!({
+            "event": "closed",
+            "notice": text,
+            "scratch_removed": removed,
+            "seed_unchanged": seed_unchanged,
+        }),
         text,
     }
 }

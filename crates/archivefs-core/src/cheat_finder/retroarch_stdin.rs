@@ -36,5 +36,7 @@ pub use child::{
 };
 pub use session::{
     COPY_LIMIT, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
-    FuseMachine, SessionStop, core_options_text, is_credential_key,
+    FuseMachine, SEED_KEYS, SEED_LIMIT, SEED_PLAYER_KEYS, SEED_PLAYERS, SeedCheck, SeedFilter,
+    SeedRead, SessionStop, allowlisted_seed, core_options_text, is_credential_key, is_seed_key,
+    read_seed_once, seed_fingerprint,
 };

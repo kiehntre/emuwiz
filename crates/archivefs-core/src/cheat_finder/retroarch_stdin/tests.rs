@@ -22,7 +22,9 @@ use super::link::Link;
 use super::mock::{MockFaults, MockHandle, MockRetroArch};
 use super::protocol::*;
 use super::session::{
-    CoreOption, FinderEnvironment, FuseMachine, core_options_text, generated_config,
+    CoreOption, FinderEnvironment, FuseMachine, SEED_KEYS, SEED_PLAYER_KEYS, SEED_PLAYERS,
+    SeedCheck, core_options_text, generated_config, is_credential_key, is_seed_key, read_seed_once,
+    seed_fingerprint,
 };
 
 // ---------------- protocol ----------------
@@ -1750,6 +1752,327 @@ fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
         text.contains("video_driver = \"gl\""),
         "other seed settings kept"
     );
+}
+
+#[test]
+fn only_allowlisted_seed_settings_with_plain_values_are_carried_over() {
+    let seed = concat!(
+        "# a comment\n",
+        "video_driver = \"vulkan\"\n",
+        "video_driver = \"gl\"\n",
+        "video_fullscreen = \"true\"\n",
+        "audio_driver = \"pipewire\"\n",
+        "input_driver = \"x\"\n",
+        "input_joypad_driver = \"udev\"\n",
+        "input_player1_a = \"x\"\n",
+        "input_player1_a_btn = \"0\"\n",
+        "input_player2_up_btn = \"h0up\"\n",
+        "input_player1_l_x_plus_axis = \"+0\"\n",
+        "input_player4_joypad_index = \"3\"\n",
+        // Not on the allowlist, or not a plain value:
+        "input_player5_a = \"x\"\n",
+        "input_player01_a = \"x\"\n",
+        "input_player1_turbo = \"t\"\n",
+        "input_player1_a_mbtn_extra = \"1\"\n",
+        "input_menu_toggle = \"f1\"\n",
+        "input_save_state = \"f2\"\n",
+        "audio_device = \"hw:0\"\n",
+        "video_shader = \"/real/shader.slangp\"\n",
+        "video_scale = \"/etc/passwd\"\n",
+        "video_monitor_index = \"0 1\"\n",
+        "video_fullscreen_x = 1920\n",
+        "savestate_auto_load = \"true\"\n",
+        "libretro_directory = \"/real/cores\"\n",
+        "cheevos_password = \"SECRET\"\n",
+        "network_cmd_enable = \"true\"\n",
+        "#include \"/real/other.cfg\"\n",
+        "not a setting\n",
+    );
+    let (text, filter) = super::session::allowlisted_seed(seed);
+    assert_eq!(
+        text,
+        concat!(
+            "audio_driver = \"pipewire\"\n",
+            "input_driver = \"x\"\n",
+            "input_joypad_driver = \"udev\"\n",
+            "input_player1_a = \"x\"\n",
+            "input_player1_a_btn = \"0\"\n",
+            "input_player1_l_x_plus_axis = \"+0\"\n",
+            "input_player2_up_btn = \"h0up\"\n",
+            "input_player4_joypad_index = \"3\"\n",
+            "video_driver = \"gl\"\n",
+        )
+    );
+    assert_eq!(filter.kept, 9);
+    assert_eq!(filter.dropped, 17);
+}
+
+#[test]
+fn no_allowlisted_seed_key_is_a_credential_or_a_key_the_finder_owns() {
+    let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+    let owned: Vec<&str> = generated
+        .lines()
+        .filter_map(|l| l.split_once(" = ").map(|(k, _)| k))
+        .collect();
+    let mut keys: Vec<String> = SEED_KEYS.iter().map(|k| k.to_string()).collect();
+    for player in 1..=SEED_PLAYERS {
+        for setting in SEED_PLAYER_KEYS {
+            for suffix in ["", "_btn", "_axis", "_mbtn"] {
+                keys.push(format!("input_player{player}_{setting}{suffix}"));
+            }
+        }
+    }
+    let allowed: Vec<&String> = keys.iter().filter(|k| is_seed_key(k)).collect();
+    assert!(allowed.len() > SEED_KEYS.len());
+    for key in allowed {
+        assert!(!is_credential_key(key), "{key}");
+        assert!(!owned.contains(&key.as_str()), "{key} is the finder's own");
+        for word in [
+            "save", "state", "cheat", "record", "path", "dir", "net", "url",
+        ] {
+            assert!(!key.contains(word), "{key} mentions {word}");
+        }
+    }
+}
+
+#[test]
+fn the_finder_always_runs_windowed_whatever_the_seed_says() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let seed = root.path().join("seed.cfg");
+    std::fs::write(
+        &seed,
+        concat!(
+            "video_fullscreen = \"true\"\n",
+            "video_windowed_fullscreen = \"true\"\n",
+            "video_monitor_index = \"1\"\n",
+            "video_driver = \"gl\"\n",
+        ),
+    )
+    .unwrap();
+    let launch = test_launch(root.path(), &scratch, Some(seed));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    for (key, value) in [
+        ("video_fullscreen", "\"false\""),
+        ("video_windowed_fullscreen", "\"false\""),
+    ] {
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with(&format!("{key} ")))
+            .collect();
+        assert_eq!(lines, [format!("{key} = {value}")], "{key}");
+    }
+    assert!(!text.contains("video_monitor_index"), "{text}");
+    assert!(text.contains("video_driver = \"gl\""));
+    for key in [
+        "video_fullscreen",
+        "video_windowed_fullscreen",
+        "video_monitor_index",
+    ] {
+        assert!(!is_seed_key(key), "{key}");
+    }
+}
+
+#[test]
+fn no_seed_line_can_override_a_setting_the_finder_forces() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let generated = generated_config(&scratch, &scratch.join("system")).unwrap();
+    let forced: Vec<(&str, &str)> = generated
+        .lines()
+        .filter_map(|l| l.split_once(" = "))
+        .collect();
+    // Every forced key with a plain value (so only the key decides), plus
+    // settings in each forced area that the finder leaves at RetroArch's
+    // default: hotkeys, quit, saves, states, network, cheats, recording.
+    let mut seed: String = forced
+        .iter()
+        .map(|(k, _)| format!("{k} = \"1\"\n"))
+        .collect();
+    for key in [
+        "input_exit_emulator",
+        "input_exit_emulator_btn",
+        "input_menu_toggle",
+        "input_enable_hotkey",
+        "input_state_slot_increase",
+        "input_recording_toggle",
+        "input_streaming_toggle",
+        "input_netplay_fade_chat_toggle",
+        "quit_on_close_content",
+        "savestate_thumbnail_enable",
+        "savestate_max_keep",
+        "savefile_compression",
+        "sort_savefiles_enable",
+        "network_buildbot_auto_extract_archive",
+        "netplay_mode",
+        "netplay_ip_port",
+        "cheevos_hardcore_mode_enable",
+        "cheat_apply_after_toggle",
+        "video_record",
+        "streaming_mode",
+        "record_config",
+        "libretro_directory",
+        "libretro_info_path",
+        "rgui_browser_directory",
+    ] {
+        seed.push_str(&format!("{key} = \"1\"\n"));
+    }
+    let (kept, filter) = super::session::allowlisted_seed(&seed);
+    assert_eq!(kept, "", "nothing forced or nearby comes from the seed");
+    assert_eq!(filter.kept, 0);
+    let path = root.path().join("seed.cfg");
+    std::fs::write(&path, &seed).unwrap();
+    let launch = test_launch(root.path(), &scratch, Some(path));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    for (key, value) in forced {
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.split_once(" = ").is_some_and(|(k, _)| k == key))
+            .collect();
+        assert_eq!(lines, [format!("{key} = {value}")], "{key}");
+    }
+}
+
+#[test]
+fn the_seed_is_read_once_and_its_hash_is_of_the_bytes_parsed() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let seed = root.path().join("retroarch.cfg");
+    let body = "video_driver = \"gl\"\ninput_player1_a = \"x\"\n";
+    std::fs::write(&seed, body).unwrap();
+    let read = read_seed_once(Some(&seed));
+    assert_eq!(read.text.as_deref(), Some(body));
+    let parsed: [u8; 32] = Sha256::digest(read.text.as_ref().unwrap().as_bytes()).into();
+    assert_eq!(read.hash, Some(Ok(Some(parsed))));
+    assert_eq!(seed_fingerprint(&seed), Ok(Some(parsed)));
+
+    assert!(read_seed_once(None).hash.is_none());
+    let missing = read_seed_once(Some(&root.path().join("none.cfg")));
+    assert_eq!(
+        missing.outcome,
+        crate::launch::cheat_runtime_retroarch::SeedOutcome::NoRealConfig
+    );
+    assert_eq!(missing.hash, Some(Ok(None)));
+
+    let link = root.path().join("link.cfg");
+    std::os::unix::fs::symlink(&seed, &link).unwrap();
+    let linked = read_seed_once(Some(&link));
+    assert!(linked.text.is_none());
+    assert!(matches!(linked.hash, Some(Err(_))));
+
+    let binary = root.path().join("binary.cfg");
+    std::fs::write(&binary, [0xff, 0xfe, b'\n']).unwrap();
+    let not_text = read_seed_once(Some(&binary));
+    assert!(not_text.text.is_none());
+    assert!(matches!(not_text.hash, Some(Ok(Some(_)))));
+
+    let big = root.path().join("big.cfg");
+    std::fs::write(&big, vec![b'#'; super::session::SEED_LIMIT as usize + 1]).unwrap();
+    let too_big = read_seed_once(Some(&big));
+    assert!(too_big.text.is_none());
+    assert!(matches!(too_big.hash, Some(Err(_))));
+    assert!(read_seed_once(Some(root.path())).text.is_none());
+    // Nothing was changed by reading.
+    assert_eq!(std::fs::read_to_string(&seed).unwrap(), body);
+}
+
+#[test]
+fn the_generated_config_turns_automatic_game_focus_on() {
+    let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+    assert!(generated.contains("input_auto_game_focus = \"1\"\n"));
+}
+
+#[test]
+fn the_seed_hash_is_read_without_following_links_or_changing_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = root.path().join("retroarch.cfg");
+    std::fs::write(&seed, "video_driver = \"gl\"\n").unwrap();
+    let before = std::fs::metadata(&seed).unwrap().modified().unwrap();
+    let a = seed_fingerprint(&seed).unwrap().unwrap();
+    assert_eq!(seed_fingerprint(&seed).unwrap(), Some(a));
+    assert_eq!(std::fs::read(&seed).unwrap(), b"video_driver = \"gl\"\n");
+    assert_eq!(
+        std::fs::metadata(&seed).unwrap().modified().unwrap(),
+        before
+    );
+    assert_eq!(seed_fingerprint(&root.path().join("none.cfg")), Ok(None));
+    let link = root.path().join("link.cfg");
+    std::os::unix::fs::symlink(&seed, &link).unwrap();
+    assert!(seed_fingerprint(&link).is_err());
+    assert!(seed_fingerprint(root.path()).is_err());
+    std::fs::write(&seed, "video_driver = \"vulkan\"\n").unwrap();
+    assert_ne!(seed_fingerprint(&seed).unwrap(), Some(a));
+}
+
+#[test]
+fn a_changed_or_unreadable_seed_is_reported_after_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = root.path().join("retroarch.cfg");
+    std::fs::write(&seed, "a = \"1\"\n").unwrap();
+    let before = Some(seed_fingerprint(&seed));
+    assert_eq!(super::session::seed_check(None, &None), SeedCheck::NoSeed);
+    assert_eq!(
+        super::session::seed_check(Some(&seed), &before),
+        SeedCheck::Unchanged
+    );
+    std::fs::write(&seed, "a = \"2\"\n").unwrap();
+    let changed = super::session::seed_check(Some(&seed), &before);
+    assert_eq!(changed, SeedCheck::Changed);
+    assert!(
+        changed
+            .notice()
+            .unwrap()
+            .contains("changed while the finder ran")
+    );
+    std::fs::remove_file(&seed).unwrap();
+    assert_eq!(
+        super::session::seed_check(Some(&seed), &before),
+        SeedCheck::Changed
+    );
+    let missing = Some(Ok(None));
+    assert_eq!(
+        super::session::seed_check(Some(&seed), &missing),
+        SeedCheck::Unchanged
+    );
+    let unreadable = Some(Err("denied".to_string()));
+    assert!(matches!(
+        super::session::seed_check(Some(&seed), &unreadable),
+        SeedCheck::Unreadable(_)
+    ));
+    assert_eq!(SeedCheck::Unchanged.notice(), None);
+}
+
+#[test]
+fn prepare_writes_only_allowlisted_seed_lines_and_leaves_the_seed_as_it_was() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let seed = root.path().join("seed.cfg");
+    let original = concat!(
+        "video_driver = \"gl\"\n",
+        "input_player1_a = \"x\"\n",
+        "menu_driver = \"ozone\"\n",
+        "video_shader_enable = \"true\"\n",
+        "fps_show = \"true\"\n",
+    );
+    std::fs::write(&seed, original).unwrap();
+    let before = seed_fingerprint(&seed).unwrap();
+    let launch = test_launch(root.path(), &scratch, Some(seed.clone()));
+    let (config, _, outcome) = super::session::prepare(&launch).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let (seeded, generated) = text.split_once("# --- generated").unwrap();
+    assert_eq!(seeded, "input_player1_a = \"x\"\nvideo_driver = \"gl\"\n");
+    assert!(!generated.contains("ozone") && !generated.contains("fps_show"));
+    assert_eq!(
+        outcome,
+        crate::launch::cheat_runtime_retroarch::SeedOutcome::Seeded { lines: 2 }
+    );
+    assert_eq!(seed_fingerprint(&seed).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(&seed).unwrap(), original);
 }
 
 #[test]
