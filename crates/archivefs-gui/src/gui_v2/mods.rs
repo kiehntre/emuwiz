@@ -61,6 +61,17 @@ pub(super) struct ModsPageState {
 const FINDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ModsPageState {
+    /// Test only: puts a finder session into the slot, as G3's page will.
+    #[cfg(test)]
+    pub(super) fn set_finder_for_test(&mut self, finder: FinderLane) {
+        self.finder = Some(finder);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_finder(&self) -> bool {
+        self.finder.is_some()
+    }
+
     /// EmuWiz is closing: close the finder session, if any, through its
     /// normal quit path and wait for it, so RetroArch never outlives the
     /// app unreported. Anything kept is logged, never deleted here.

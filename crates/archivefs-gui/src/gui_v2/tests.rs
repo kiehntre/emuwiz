@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "tests/cheat_finder_exit.rs"]
+mod cheat_finder_exit;
 #[path = "tests/database_recovery.rs"]
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
