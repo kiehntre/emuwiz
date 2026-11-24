@@ -79,26 +79,50 @@ fn last_lines(bytes: &[u8], max_lines: usize) -> String {
 /// The last lines of RetroArch's standard error and of each log file in
 /// the session's `scratch/logs` folder, read before scratch is discarded.
 /// Only regular files directly in `logs/` are read, opened without
-/// following links or blocking, and only their last 256 KiB.
+/// following links or blocking, and only their last 256 KiB. `logs` itself
+/// is opened once without following a link, and the files are listed and
+/// opened relative to that open folder, so a `logs` replaced by a link (or
+/// swapped while it is read) never leads outside scratch.
 pub fn retroarch_output_tail(scratch: &Path, stderr: &[u8], max_lines: usize) -> String {
+    use std::ffi::CString;
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     let mut out = String::new();
     let err = last_lines(stderr, max_lines);
     if !err.is_empty() {
         let _ = write!(out, "--- RetroArch standard error (last lines):\n{err}\n");
     }
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(scratch.join("logs"))
-        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
-    logs.sort();
-    for path in logs {
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&path)
-        else {
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(scratch.join("logs"));
+    // Listed through the open folder itself (/proc/self/fd names the opened
+    // folder, not the path), so the names come from the folder checked above.
+    let mut names: Vec<std::ffi::OsString> = match &dir {
+        Ok(dir) => std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .map(|d| d.filter_map(|e| e.ok().map(|e| e.file_name())).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    for name in names {
+        let (Ok(dir), Ok(c_name)) = (&dir, CString::new(name.as_bytes())) else {
             continue;
+        };
+        // SAFETY: openat gets a valid open folder fd and a NUL-terminated
+        // name; an fd >= 0 it returns is new, and only this File owns it.
+        let mut file = unsafe {
+            let fd = libc::openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                continue;
+            }
+            std::fs::File::from_raw_fd(fd)
         };
         let Ok(meta) = file.metadata() else { continue };
         if !meta.is_file() {
@@ -114,10 +138,7 @@ pub fn retroarch_output_tail(scratch: &Path, stderr: &[u8], max_lines: usize) ->
         {
             continue;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = name.to_string_lossy();
         let _ = write!(
             out,
             "--- RetroArch log {name} (last lines):\n{}\n",
@@ -1855,6 +1876,20 @@ mod tests {
         assert!(!t.contains("SECRET"), "a link is never followed: {t}");
         let empty = tempfile::tempdir().unwrap();
         assert!(retroarch_output_tail(empty.path(), b"", 3).contains("no output"));
+    }
+
+    #[test]
+    fn output_tail_never_follows_a_logs_folder_replaced_by_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("id_key"), "SECRET outside scratch\n").unwrap();
+        let scratch = root.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::os::unix::fs::symlink(&outside, scratch.join("logs")).unwrap();
+        let t = retroarch_output_tail(&scratch, b"", 3);
+        assert!(!t.contains("SECRET") && !t.contains("id_key"), "{t}");
+        assert!(t.contains("no output"), "{t}");
     }
 
     #[test]
