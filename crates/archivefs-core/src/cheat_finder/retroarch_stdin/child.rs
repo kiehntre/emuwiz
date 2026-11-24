@@ -187,6 +187,13 @@ impl FinderChild {
         ))
     }
 
+    /// True once the child has exited by itself (or cannot be observed, so
+    /// that the caller closes it the normal way and reports what happened).
+    /// Only reads its exit status; nothing is sent to it.
+    pub fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Diagnostic only.
     pub fn pid(&self) -> u32 {
         self.child.id()

@@ -684,6 +684,16 @@ impl FinderSession {
         self.bus.as_ref().map(PrivateBus::address)
     }
 
+    /// The private bus's socket folder, while there is one.
+    pub fn bus_folder(&self) -> Option<&Path> {
+        self.bus.as_ref().map(PrivateBus::folder)
+    }
+
+    /// True once RetroArch has exited by itself. Sends nothing.
+    pub fn child_exited(&mut self) -> bool {
+        self.child.has_exited()
+    }
+
     /// `QUIT` (twice, on separate main-loop passes, in case the setting is
     /// ignored), then at most one SIGTERM to this session's own child.
     /// Every outcome carries [`StopOutcome::notice`] for the user.

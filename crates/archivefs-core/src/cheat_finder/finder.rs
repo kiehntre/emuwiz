@@ -1210,6 +1210,20 @@ impl FinderRun {
         self.search.run(&mut b, cmd)
     }
 
+    /// The folders this run owns while it runs (its session folder and its
+    /// private bus folder), so a leftover report never lists them.
+    pub fn owned_paths(&self) -> Vec<PathBuf> {
+        let mut owned = vec![self.scratch.folder().to_path_buf()];
+        owned.extend(self.session.bus_folder().map(Path::to_path_buf));
+        owned
+    }
+
+    /// True once RetroArch has exited by itself (for example, the game
+    /// window was closed). Only reads its exit status; nothing is sent.
+    pub fn child_exited(&mut self) -> bool {
+        self.session.child_exited()
+    }
+
     /// Stops RetroArch and its bus, then discards scratch if both stopped.
     pub fn close(self) -> Reply {
         let stop = self.session.stop();

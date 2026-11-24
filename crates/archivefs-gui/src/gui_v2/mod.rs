@@ -2648,6 +2648,11 @@ fn resize_needs_repaint(previous: Option<egui::Vec2>, now: egui::Vec2) -> bool {
 pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 
 impl eframe::App for App {
+    /// Closing EmuWiz closes a running Cheat Finder session first.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.mods.shutdown_finder();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
         let mut reload_library = false;

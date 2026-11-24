@@ -9,6 +9,7 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+use archivefs_core::cheat_finder::lane::{self, FinderLane};
 use archivefs_core::mod_history::{ModHistory, ModReceiptSummary};
 use eframe::egui;
 
@@ -50,9 +51,37 @@ pub(super) struct ModsPageState {
     history_loaded: bool,
     history_worker: Option<Receiver<Result<ModHistory, String>>>,
     activity_id: Option<u64>,
+    /// The Cheat Finder session, while one runs (the page itself is G3).
+    finder: Option<FinderLane>,
 }
 
+/// How long closing EmuWiz waits for a finder session to close: the
+/// finder's own quit and one-SIGTERM waits, plus time for a request that
+/// is still being answered.
+const FINDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ModsPageState {
+    /// EmuWiz is closing: close the finder session, if any, through its
+    /// normal quit path and wait for it, so RetroArch never outlives the
+    /// app unreported. Anything kept is logged, never deleted here.
+    pub(super) fn shutdown_finder(&mut self) {
+        let Some(finder) = self.finder.take() else {
+            return;
+        };
+        match finder.shutdown(lane::close_wait() + FINDER_EXIT_WAIT) {
+            Some(closing) if closing.json["scratch_removed"] == true => {
+                log::info!("cheat finder closed with EmuWiz: {}", closing.text);
+            }
+            Some(closing) => {
+                log::warn!("cheat finder closed with EmuWiz: {}", closing.text);
+            }
+            None => log::warn!(
+                "cheat finder: still closing when EmuWiz exited; its scratch folder is kept \
+                 and will be reported as left over"
+            ),
+        }
+    }
+
     pub(super) fn poll(&mut self) -> bool {
         let local_changed = self.local.poll() | self.discovery.poll();
         let Some(worker) = &self.history_worker else {
