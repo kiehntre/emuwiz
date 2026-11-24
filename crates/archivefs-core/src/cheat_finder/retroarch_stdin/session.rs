@@ -118,6 +118,83 @@ pub struct FinderLaunch {
     pub term_wait: Duration,
     /// Absolute path of `dbus-daemon` for the private bus.
     pub dbus_daemon: PathBuf,
+    /// Core options written to the scratch core-options file. Only
+    /// [`CoreOption`] values exist, so nothing outside the allowlist can be
+    /// set; each option name may appear once.
+    pub core_options: Vec<CoreOption>,
+}
+
+/// The Spectrum model the Fuse core emulates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuseMachine {
+    Spectrum48K,
+    Spectrum128K,
+}
+
+impl FuseMachine {
+    pub const ALL: [Self; 2] = [Self::Spectrum48K, Self::Spectrum128K];
+
+    /// The core's own value text (from `fuse_libretro.so`).
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::Spectrum48K => "Spectrum 48K",
+            Self::Spectrum128K => "Spectrum 128K",
+        }
+    }
+}
+
+/// A core option the finder may set. This is the whole allowlist: one
+/// option name, each with a fixed list of values. There is no free text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreOption {
+    FuseMachine(FuseMachine),
+}
+
+impl CoreOption {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FuseMachine(_) => "fuse_machine",
+        }
+    }
+
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::FuseMachine(m) => m.value(),
+        }
+    }
+
+    /// The option for an exact `name` and `value` from the allowlist.
+    /// Anything else (another name, another value, different case or
+    /// spacing) is refused.
+    pub fn from_pair(name: &str, value: &str) -> Result<Self, String> {
+        match name {
+            "fuse_machine" => FuseMachine::ALL
+                .into_iter()
+                .find(|m| m.value() == value)
+                .map(Self::FuseMachine)
+                .ok_or_else(|| {
+                    format!(
+                        "core option fuse_machine cannot be {value:?}; allowed: {}",
+                        FuseMachine::ALL.map(FuseMachine::value).join(", ")
+                    )
+                }),
+            _ => Err(format!(
+                "core option {name:?} is not one the finder may set (allowed: fuse_machine)"
+            )),
+        }
+    }
+}
+
+/// The scratch core-options file: one line per option, names unique.
+pub fn core_options_text(options: &[CoreOption]) -> Result<String, String> {
+    let mut text = String::new();
+    for (i, option) in options.iter().enumerate() {
+        if options[..i].iter().any(|o| o.name() == option.name()) {
+            return Err(format!("core option {} is given twice", option.name()));
+        }
+        text.push_str(&format!("{} = \"{}\"\n", option.name(), option.value()));
+    }
+    Ok(text)
 }
 
 impl FinderLaunch {
@@ -305,6 +382,9 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("netplay_use_mitm_server", "\"false\"".into()),
         ("core_info_cache_enable", "\"false\"".into()),
         ("rewind_enable", "\"false\"".into()),
+        // Use core_options_path (scratch) for core options; with this off,
+        // RetroArch reads and writes per-core option files instead.
+        ("global_core_options", "\"true\"".into()),
         // Hidden frames with in-memory save/restore: never under the finder.
         ("run_ahead_enabled", "\"false\"".into()),
         ("preemptive_frames_enable", "\"false\"".into()),
@@ -500,6 +580,18 @@ pub fn prepare(
     let (text, _) = compose_base_config(seed.as_deref(), &generated);
     let config = launch.scratch.join("config/retroarch.cfg");
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
+    let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
+    if !options.is_empty() {
+        let path = launch
+            .scratch
+            .join("core-options/retroarch-core-options.cfg");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, options.as_bytes()))
+            .map_err(|e| FinderStartError::Config(format!("{}: {e}", path.display())))?;
+    }
     let mut args = launch.program_args.clone();
     args.extend([
         OsString::from("--config"),

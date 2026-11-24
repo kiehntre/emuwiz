@@ -21,7 +21,9 @@ use super::child::{
 use super::link::Link;
 use super::mock::{MockFaults, MockHandle, MockRetroArch};
 use super::protocol::*;
-use super::session::{FinderEnvironment, generated_config};
+use super::session::{
+    CoreOption, FinderEnvironment, FuseMachine, core_options_text, generated_config,
+};
 
 // ---------------- protocol ----------------
 
@@ -1673,6 +1675,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         quit_wait: Duration::from_secs(4),
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
+        core_options: vec![],
     }
 }
 
@@ -1746,6 +1749,91 @@ fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
     assert!(
         text.contains("video_driver = \"gl\""),
         "other seed settings kept"
+    );
+}
+
+#[test]
+fn only_allowlisted_core_options_with_fixed_values_are_accepted() {
+    assert_eq!(
+        CoreOption::from_pair("fuse_machine", "Spectrum 48K"),
+        Ok(CoreOption::FuseMachine(FuseMachine::Spectrum48K))
+    );
+    assert_eq!(
+        CoreOption::from_pair("fuse_machine", "Spectrum 128K"),
+        Ok(CoreOption::FuseMachine(FuseMachine::Spectrum128K))
+    );
+    for (name, value) in [
+        // Values the core has, but that are not on the list.
+        ("fuse_machine", "Spectrum 128Ke"),
+        ("fuse_machine", "Spectrum 48K (NTSC)"),
+        // Case, spacing, empty, injection.
+        ("fuse_machine", "spectrum 128k"),
+        ("fuse_machine", " Spectrum 48K"),
+        ("fuse_machine", ""),
+        (
+            "fuse_machine",
+            "Spectrum 48K\"\nnetwork_cmd_enable = \"true",
+        ),
+        // Names that are not on the list.
+        ("Fuse_Machine", "Spectrum 48K"),
+        ("fuse_machine ", "Spectrum 48K"),
+        ("gambatte_gb_colorization", "auto"),
+        ("core_options_path", "/real"),
+        ("", ""),
+    ] {
+        assert!(
+            CoreOption::from_pair(name, value).is_err(),
+            "{name:?}={value:?}"
+        );
+    }
+}
+
+#[test]
+fn core_options_are_written_to_scratch_once_each() {
+    let both = [
+        CoreOption::FuseMachine(FuseMachine::Spectrum48K),
+        CoreOption::FuseMachine(FuseMachine::Spectrum128K),
+    ];
+    assert!(core_options_text(&both).unwrap_err().contains("twice"));
+    assert_eq!(core_options_text(&[]).unwrap(), "");
+
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let seed = root.path().join("seed.cfg");
+    std::fs::write(
+        &seed,
+        "global_core_options = \"false\"\ncore_options_path = \"/real/opts.cfg\"\n",
+    )
+    .unwrap();
+    let mut launch = test_launch(root.path(), &scratch, Some(seed));
+    launch.core_options = vec![CoreOption::FuseMachine(FuseMachine::Spectrum128K)];
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    let opts = scratch.join("core-options/retroarch-core-options.cfg");
+    assert_eq!(
+        std::fs::read_to_string(&opts).unwrap(),
+        "fuse_machine = \"Spectrum 128K\"\n"
+    );
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(
+        text.contains("global_core_options = \"true\""),
+        "forced over the seed"
+    );
+    assert!(
+        !text.contains("/real/"),
+        "the seed's options path is not used"
+    );
+
+    // Two of one name: refused before the file is written.
+    let scratch2 = root.path().join("s2");
+    std::fs::create_dir(&scratch2).unwrap();
+    let mut launch = test_launch(root.path(), &scratch2, None);
+    launch.core_options = both.to_vec();
+    assert!(super::session::prepare(&launch).is_err());
+    assert!(
+        !scratch2
+            .join("core-options/retroarch-core-options.cfg")
+            .exists()
     );
 }
 
@@ -1843,6 +1931,7 @@ fn live_fuse_session() {
         quit_wait: super::QUIT_WAIT,
         term_wait: super::TERM_WAIT,
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
+        core_options: vec![CoreOption::FuseMachine(FuseMachine::Spectrum48K)],
     };
     eprintln!(
         "LIVE env names: {:?}",

@@ -35,6 +35,6 @@ pub use child::{
     STOPPED_UNEXPECTEDLY_NOTICE, StopOutcome, TERM_WAIT,
 };
 pub use session::{
-    COPY_LIMIT, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SessionStop,
-    is_credential_key,
+    COPY_LIMIT, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
+    FuseMachine, SessionStop, core_options_text, is_credential_key,
 };

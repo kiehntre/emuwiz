@@ -84,6 +84,7 @@ use archivefs_core::{
 use serde::Serialize;
 
 mod bsfree;
+mod cheat_finder;
 mod cheat_reconcile;
 mod cheat_source;
 mod cheatbase;
@@ -174,7 +175,10 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// asked to do: deleting, clearing and switching change only its own
 /// `launch-diagnostics` folder, so starting it never opens the Undo seal
 /// store, the writer registry in the data directory or the library database.
-/// `memory-cards` likewise: it reads memory cards and creates only new files
+/// `cheat-finder` likewise: it reads a running game's memory in its own
+/// scratch session (a copy of the game, settings and saves) and writes only
+/// that session folder, which it removes again; it never opens the library
+/// database. `memory-cards` likewise: it reads memory cards and creates only new files
 /// (backups, exported saves, new cards); it never opens the library database
 /// and never writes a rename journal or seal. `recovery` likewise: it reads a
 /// game file and creates or removes only its own prepared copies.
@@ -193,6 +197,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "launch-history"
             | "saves"
             | "memory-cards"
+            | "cheat-finder"
             | "recovery"
             | "continuity"
             | "emulators"
@@ -348,6 +353,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
+        "cheat-finder" => cheat_finder::run(args.collect())?,
         "recovery" => recovery::run(args.collect())?,
         "continuity" => continuity::run(args.collect())?,
         "media-set" => media_set::run(args)?,
@@ -7572,6 +7578,7 @@ mod tests {
             &["inspect", "/x"],
             &["saves", "list"],
             &["memory-cards", "import", "/card", "/save", "/new"],
+            &["cheat-finder", "find", "--profile", "spectrum-48k-fuse"],
             &["recovery", "prepare", "/game.zip", "--system", "AmigaCD32"],
             &["continuity", "snapshot", "0123abcd"],
             &["history", "--json"],
