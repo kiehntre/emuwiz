@@ -6,7 +6,6 @@
 //! prints help.
 
 use std::env;
-use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -344,12 +343,7 @@ pub fn run(args: Vec<String>) -> Outcome {
     real_file(&retroarch, "RetroArch")?;
     real_file(&core, "core")?;
     let parent = scratch_parent(parent, default_scratch_parent)?;
-    let environment = FinderEnvironment {
-        display: env::var_os("DISPLAY"),
-        wayland_display: env::var_os("WAYLAND_DISPLAY"),
-        xdg_runtime_dir: env::var_os("XDG_RUNTIME_DIR"),
-        path: env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/games:/usr/bin:/bin")),
-    };
+    let environment = FinderEnvironment::from_process();
     let mut run = match FinderRun::start(FinderArgs {
         profile,
         mode,

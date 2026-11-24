@@ -68,6 +68,10 @@ use super::link::Link;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinderEnvironment {
     pub display: Option<OsString>,
+    /// The X cookie file. `HOME` is scratch, so without it X clients look
+    /// for `scratch/home/.Xauthority` and cannot open the display. Passed
+    /// through only as an absolute path; RetroArch only reads it.
+    pub xauthority: Option<OsString>,
     pub wayland_display: Option<OsString>,
     pub xdg_runtime_dir: Option<OsString>,
     pub path: OsString,
@@ -75,8 +79,9 @@ pub struct FinderEnvironment {
 
 impl FinderEnvironment {
     /// The variable names this type can ever set.
-    pub const NAMES: [&'static str; 6] = [
+    pub const NAMES: [&'static str; 7] = [
         "DISPLAY",
+        "XAUTHORITY",
         "WAYLAND_DISPLAY",
         "XDG_RUNTIME_DIR",
         "HOME",
@@ -89,6 +94,9 @@ impl FinderEnvironment {
     pub fn pairs(&self, home: &Path, bus: &str) -> Vec<(OsString, OsString)> {
         let values = [
             self.display.clone(),
+            self.xauthority
+                .clone()
+                .filter(|x| Path::new(x).is_absolute()),
             self.wayland_display.clone(),
             self.xdg_runtime_dir.clone(),
             Some(home.as_os_str().to_owned()),
@@ -100,6 +108,19 @@ impl FinderEnvironment {
             .zip(values)
             .filter_map(|(name, value)| value.map(|v| (OsString::from(name), v)))
             .collect()
+    }
+
+    /// The display variables of this process (and `PATH`, with a plain
+    /// default). Nothing else is taken from the caller's environment.
+    pub fn from_process() -> Self {
+        Self {
+            display: std::env::var_os("DISPLAY"),
+            xauthority: std::env::var_os("XAUTHORITY"),
+            wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
+            path: std::env::var_os("PATH")
+                .unwrap_or_else(|| OsString::from("/usr/games:/usr/bin:/bin")),
+        }
     }
 }
 

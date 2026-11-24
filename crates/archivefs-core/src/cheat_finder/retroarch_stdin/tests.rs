@@ -1261,9 +1261,39 @@ fn relative_program_is_refused() {
 // ---------------- session config and environment ----------------
 
 #[test]
-fn environment_is_exactly_the_six_names() {
+fn xauthority_is_passed_through_only_as_an_absolute_path() {
+    let mut env = FinderEnvironment {
+        display: Some(":0".into()),
+        xauthority: Some("/run/user/1000/.mutter-Xwaylandauth.ABC123".into()),
+        wayland_display: Some("wayland-0".into()),
+        xdg_runtime_dir: Some("/run/user/1000".into()),
+        path: "/usr/bin".into(),
+    };
+    let pairs = env.pairs(Path::new("/scratch/s1/home"), "unix:path=/b/s");
+    assert_eq!(
+        pairs[..2],
+        [
+            (OsString::from("DISPLAY"), OsString::from(":0")),
+            (
+                OsString::from("XAUTHORITY"),
+                OsString::from("/run/user/1000/.mutter-Xwaylandauth.ABC123")
+            ),
+        ]
+    );
+    // A relative cookie path would be looked up inside scratch: dropped.
+    env.xauthority = Some(".Xauthority".into());
+    let pairs = env.pairs(Path::new("/scratch/s1/home"), "unix:path=/b/s");
+    assert!(pairs.iter().all(|(k, _)| k != "XAUTHORITY"));
+    env.xauthority = None;
+    let pairs = env.pairs(Path::new("/scratch/s1/home"), "unix:path=/b/s");
+    assert!(pairs.iter().all(|(k, _)| k != "XAUTHORITY"));
+}
+
+#[test]
+fn environment_is_exactly_the_seven_names() {
     let env = FinderEnvironment {
         display: Some(":77".into()),
+        xauthority: None,
         wayland_display: None,
         xdg_runtime_dir: Some("/run/user/1000".into()),
         path: "/usr/bin:/bin".into(),
@@ -1290,6 +1320,7 @@ fn environment_is_exactly_the_six_names() {
         FinderEnvironment::NAMES,
         [
             "DISPLAY",
+            "XAUTHORITY",
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
             "HOME",
@@ -1669,6 +1700,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         scratch: scratch.to_path_buf(),
         environment: FinderEnvironment {
             display: None,
+            xauthority: None,
             wayland_display: None,
             xdg_runtime_dir: None,
             path: "/usr/bin".into(),
@@ -2246,6 +2278,7 @@ fn live_fuse_session() {
         scratch: PathBuf::from(get("scratch").unwrap()),
         environment: FinderEnvironment {
             display: get("display").map(OsString::from),
+            xauthority: get("xauthority").map(OsString::from),
             wayland_display: None,
             xdg_runtime_dir: get("xdg_runtime_dir").map(OsString::from),
             path: get("path").unwrap().into(),

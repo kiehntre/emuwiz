@@ -1789,6 +1789,7 @@ mod tests {
             scratch_parent: parent.path().to_path_buf(),
             environment: FinderEnvironment {
                 display: None,
+                xauthority: None,
                 wayland_display: None,
                 xdg_runtime_dir: None,
                 path: "/usr/bin".into(),
