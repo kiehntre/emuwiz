@@ -24,7 +24,7 @@ use archivefs_memscan::{
 };
 use serde_json::{Value as Json, json};
 
-use super::profiles::{Area, Basis, Profile};
+use super::profiles::{Area, Basis, Profile, core_stem};
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
     CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SessionStop,
@@ -142,6 +142,21 @@ pub fn refusal(profile: &Profile, mode: Mode) -> Option<&'static str> {
     profile.start_refusal().or(match mode {
         Mode::Find => profile.search_refusal(),
         Mode::Probe => None,
+    })
+}
+
+/// Refusal when the core to be launched is not the profile's own core. A
+/// profile is matched by the launched core file only, never by the system
+/// name, so a mismatch is refused before anything starts.
+pub fn core_refusal(profile: &Profile, core: &Path) -> Option<String> {
+    (core_stem(core) != Some(profile.core_file)).then(|| {
+        format!(
+            "The {} profile is for the {} core, but the core to be launched is {}. Nothing \
+             was started.",
+            profile.title,
+            profile.core_file,
+            core.display()
+        )
     })
 }
 
@@ -426,6 +441,32 @@ pub fn frames_reply(
     }
 }
 
+/// How many rounds keep their memory snapshot for the value history.
+pub const KEPT_ROUND_SNAPSHOTS: usize = 64;
+/// How many bytes of round snapshots are kept in total. Past either limit
+/// the oldest snapshots are dropped and their values show as unknown, so a
+/// long search, or a core with a big memory map, stays bounded. The search
+/// itself never needs them: it keeps its own last two snapshots.
+pub const KEPT_ROUND_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The start of a search, or one answer, and what it left.
+#[derive(Debug, Clone)]
+struct Round {
+    /// `None` for the start.
+    answer: Option<Compare>,
+    command: String,
+    survivors: u64,
+    snapshot: Option<Snapshot>,
+}
+
+/// What the last answer replaced, so it can be taken back once. The
+/// snapshot it compared from is `Search::previous` after the answer.
+#[derive(Debug, Clone)]
+struct UndoPoint {
+    set: CandidateSet,
+    previous: Option<Snapshot>,
+}
+
 /// The search state of one run. Independent of the transport, so it is
 /// tested against the engine's fake backend.
 pub struct Search {
@@ -436,6 +477,26 @@ pub struct Search {
     previous: Option<Snapshot>,
     last: Option<Snapshot>,
     blind: bool,
+    /// Round 0 is the start; one more per answer.
+    rounds: Vec<Round>,
+    undo: Option<UndoPoint>,
+    /// [`KEPT_ROUND_SNAPSHOT_BYTES`]; smaller in tests.
+    round_bytes_limit: u64,
+}
+
+/// An integer value as `i128`; `None` for floats.
+fn whole(v: Value) -> Option<i128> {
+    Some(match v {
+        Value::U8(x) => x.into(),
+        Value::I8(x) => x.into(),
+        Value::U16(x) => x.into(),
+        Value::I16(x) => x.into(),
+        Value::U32(x) => x.into(),
+        Value::I32(x) => x.into(),
+        Value::U64(x) => x.into(),
+        Value::I64(x) => x.into(),
+        Value::F32(_) | Value::F64(_) => return None,
+    })
 }
 
 fn engine_error(e: impl std::fmt::Debug) -> String {
@@ -452,7 +513,55 @@ impl Search {
             previous: None,
             last: None,
             blind,
+            rounds: Vec::new(),
+            undo: None,
+            round_bytes_limit: KEPT_ROUND_SNAPSHOT_BYTES,
         }
+    }
+
+    /// Adds a round, then drops the oldest round snapshots until at most
+    /// [`KEPT_ROUND_SNAPSHOTS`] are kept and they hold at most
+    /// `round_bytes_limit` bytes together (a single snapshot bigger than
+    /// that is not kept at all).
+    fn push_round(&mut self, round: Round) {
+        self.rounds.push(round);
+        let (mut count, mut bytes) = self
+            .rounds
+            .iter()
+            .filter_map(|r| r.snapshot.as_ref())
+            .fold((0usize, 0u64), |(c, b), s| (c + 1, b + s.total_bytes()));
+        for r in self.rounds.iter_mut() {
+            if count <= KEPT_ROUND_SNAPSHOTS && bytes <= self.round_bytes_limit {
+                break;
+            }
+            if let Some(dropped) = r.snapshot.take() {
+                count -= 1;
+                bytes -= dropped.total_bytes();
+            }
+        }
+    }
+
+    /// True when every "went down" answer took this place down by exactly
+    /// one, and there was at least one such answer. Unknown values (a
+    /// dropped snapshot, a float) never count as a match.
+    fn down_by_one_each_time(&self, history: &[Option<Value>]) -> bool {
+        let mut any = false;
+        for (i, round) in self.rounds.iter().enumerate().skip(1) {
+            if !matches!(
+                round.answer,
+                Some(Compare::Decreased | Compare::DecreasedBy(_))
+            ) {
+                continue;
+            }
+            any = true;
+            let before = history.get(i - 1).copied().flatten().and_then(whole);
+            let after = history.get(i).copied().flatten().and_then(whole);
+            match (before, after) {
+                (Some(b), Some(a)) if b - a == 1 => {}
+                _ => return false,
+            }
+        }
+        any
     }
 
     fn ensure_paused(b: &mut dyn MemoryBackend) -> Result<(), String> {
@@ -544,6 +653,7 @@ impl Search {
             Command::Start { ty, start } => self.start(b, ty, start),
             Command::Compare(compare) => self.compare(b, compare),
             Command::List(limit) => self.list(b, limit),
+            Command::Undo => self.undo(b),
         }
     }
 
@@ -589,9 +699,18 @@ impl Search {
             Start::Unknown => format!("start {} unknown", type_name(ty)),
             Start::Exact(v) => format!("start {} exact {}", type_name(ty), value_text(v)),
         };
+        let survivors = set.len();
         self.set = Some(set);
         self.previous = None;
-        self.last = Some(snapshot);
+        self.last = Some(snapshot.clone());
+        self.rounds.clear();
+        self.undo = None;
+        self.push_round(Round {
+            answer: None,
+            command: what.clone(),
+            survivors,
+            snapshot: Some(snapshot),
+        });
         Ok(self.scan_reply(b, &what))
     }
 
@@ -624,9 +743,45 @@ impl Search {
             &Cancellation::new(),
         )
         .map_err(engine_error)?;
-        self.set = Some(next);
-        self.previous = self.last.replace(current);
+        let survivors = next.len();
+        let replaced = self.set.replace(next).expect("checked above");
+        self.undo = Some(UndoPoint {
+            set: replaced,
+            previous: self.previous.take(),
+        });
+        self.previous = self.last.replace(current.clone());
+        self.push_round(Round {
+            answer: Some(compare),
+            command: what.clone(),
+            survivors,
+            snapshot: Some(current),
+        });
         Ok(self.scan_reply(b, &what))
+    }
+
+    /// Takes back the last answer: the places, the snapshot the next answer
+    /// is compared with, and the round list are as they were before it.
+    /// The game is not touched. Only one answer can be taken back.
+    fn undo(&mut self, b: &mut dyn MemoryBackend) -> Result<Reply, String> {
+        if self.set.is_none() {
+            return Err("start a search first (for example: start u8 unknown)".into());
+        }
+        let Some(point) = self.undo.take() else {
+            return Err("Nothing to take back: only your last answer can be undone, once.".into());
+        };
+        let undone = self.rounds.pop().expect("an answer has its round");
+        self.last = self.previous.take();
+        self.previous = point.previous;
+        self.set = Some(point.set);
+        let mut reply = self.scan_reply(b, "undo");
+        reply.text = format!(
+            "Took back your last answer ({}). Your next answer is compared with the check \
+             before it. {}",
+            undone.command, reply.text
+        );
+        reply.json["event"] = json!("undo");
+        reply.json["undone"] = json!(undone.command);
+        Ok(reply)
     }
 
     fn list(&mut self, b: &mut dyn MemoryBackend, limit: usize) -> Result<Reply, String> {
@@ -677,9 +832,34 @@ impl Search {
             all_banks_known &= known;
             let now = Self::value_in(self.last.as_ref(), region, c.address, &spec);
             let before = Self::value_in(self.previous.as_ref(), region, c.address, &spec);
+            // Only for the places shown here (at most `limit`), read from the
+            // kept round snapshots; never worked out for the whole set.
+            let history: Vec<Option<Value>> = self
+                .rounds
+                .iter()
+                .map(|r| Self::value_in(r.snapshot.as_ref(), region, c.address, &spec))
+                .collect();
+            let down_by_one = self.down_by_one_each_time(&history);
+            let history_text = if command == "list" && history.len() > 1 {
+                let values: Vec<String> = history
+                    .iter()
+                    .map(|v| v.map(value_text).unwrap_or_else(|| "?".into()))
+                    .collect();
+                format!(
+                    "; each round {}{}",
+                    values.join(" -> "),
+                    if down_by_one {
+                        " (went down by exactly 1 each time)"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 lines,
-                "  {:#06x} ({}, {}){}: now {}{}",
+                "  {:#06x} ({}, {}){}: now {}{}{}",
                 c.address,
                 plural(spec.value_type.width() as u64, "byte", "bytes"),
                 area,
@@ -688,6 +868,7 @@ impl Search {
                 before
                     .map(|v| format!(", was {}", value_text(v)))
                     .unwrap_or_default(),
+                history_text,
             );
             shown.push(json!({
                 "address": format!("{:#06x}", c.address),
@@ -697,6 +878,11 @@ impl Search {
                 "type": type_name(spec.value_type),
                 "value": now.map(value_json).unwrap_or(Json::Null),
                 "previous": before.map(value_json).unwrap_or(Json::Null),
+                "history": history
+                    .iter()
+                    .map(|v| v.map(value_json).unwrap_or(Json::Null))
+                    .collect::<Vec<_>>(),
+                "down_by_one_each_time": down_by_one,
             }));
         }
         let frames = frames_reply(b.frame_count().ok().flatten(), None, self.blind);
@@ -741,6 +927,18 @@ impl Search {
                 "bank_known": survivors > 0 && all_banks_known,
                 "frames": frames.json,
                 "profile": self.profile.id,
+                "round": self.rounds.len().saturating_sub(1),
+                "rounds": self
+                    .rounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| json!({
+                        "round": i,
+                        "command": r.command,
+                        "survivors": r.survivors,
+                    }))
+                    .collect::<Vec<_>>(),
+                "undo_available": self.undo.is_some(),
             }),
         }
     }
@@ -900,6 +1098,9 @@ impl FinderRun {
         };
         if let Some(r) = refusal(args.profile, args.mode) {
             return Err(fail(r.to_string()));
+        }
+        if let Some(r) = core_refusal(args.profile, &args.core) {
+            return Err(fail(r));
         }
         let core_options = core_options(args.profile).map_err(fail)?;
         let scratch = ScratchFolder::create(&args.scratch_parent)
@@ -1178,6 +1379,267 @@ mod tests {
         assert_eq!(r.json["blind"], true);
     }
 
+    /// Runs one command on `fake` as it is now (the test changes memory
+    /// between commands, as the game would).
+    fn step_on(
+        search: &mut Search,
+        profile: &'static Profile,
+        fake: &mut FakeBackend,
+        line: &str,
+    ) -> Result<Reply, String> {
+        let regions = apply_profile(profile, fake).unwrap();
+        let mut b = ProfiledBackend::new(fake, &regions);
+        // One line at a time, as the CLI reads them; these searches are u8.
+        let cmd = crate::cheat_finder::script::parse_line(line, Some(ValueType::U8))
+            .unwrap()
+            .unwrap();
+        search.run(&mut b, &cmd)
+    }
+
+    fn lives_search() -> (&'static Profile, FakeBackend, Search) {
+        let p = by_id("spectrum-48k-fuse").unwrap();
+        let mut fake = spectrum_fake();
+        fake.set_bytes(0x8000, &[3, 3]);
+        let identity = fake.identity().unwrap();
+        (p, fake, Search::new(p, identity, false))
+    }
+
+    #[test]
+    fn each_round_is_recorded_and_a_drop_of_exactly_one_is_marked() {
+        let (p, mut fake, mut s) = lives_search();
+        let start = step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        assert_eq!(start.json["round"], 0);
+        assert_eq!(start.json["rounds"][0]["survivors"], 0xC000);
+        assert_eq!(start.json["undo_available"], false);
+        fake.set_bytes(0x8000, &[2, 1]);
+        step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        fake.set_bytes(0x8000, &[1, 0]);
+        step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        let list = step_on(&mut s, p, &mut fake, "list 1000").unwrap();
+        assert_eq!(list.json["survivors"], 2);
+        assert_eq!(list.json["round"], 2);
+        let rounds: Vec<_> = list.json["rounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["command"].as_str().unwrap().to_string(),
+                    r["survivors"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rounds,
+            [
+                ("start u8 unknown".to_string(), json!(0xC000)),
+                ("decreased".to_string(), json!(2)),
+                ("decreased".to_string(), json!(2)),
+            ]
+        );
+        let lives = &list.json["candidates"][0];
+        assert_eq!(lives["address"], "0x8000");
+        assert_eq!(lives["history"], json!([3, 2, 1]));
+        assert_eq!(lives["down_by_one_each_time"], true);
+        let other = &list.json["candidates"][1];
+        assert_eq!(other["history"], json!([3, 1, 0]));
+        assert_eq!(other["down_by_one_each_time"], false);
+        assert!(
+            list.text
+                .contains("each round 3 -> 2 -> 1 (went down by exactly 1 each time)"),
+            "{}",
+            list.text
+        );
+        assert!(
+            list.text.contains("each round 3 -> 1 -> 0"),
+            "{}",
+            list.text
+        );
+        assert!(!list.text.contains("3 -> 1 -> 0 (went"), "{}", list.text);
+    }
+
+    #[test]
+    fn decreased_by_one_keeps_only_a_drop_of_exactly_one() {
+        let (p, mut fake, mut s) = lives_search();
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        fake.set_bytes(0x8000, &[2, 1]);
+        let r = step_on(&mut s, p, &mut fake, "decreased-by 1").unwrap();
+        assert_eq!(r.json["survivors"], 1);
+        assert_eq!(r.json["candidates"][0]["address"], "0x8000");
+        assert_eq!(r.json["candidates"][0]["down_by_one_each_time"], true);
+    }
+
+    #[test]
+    fn undo_takes_back_one_answer_and_compares_from_the_check_before_it() {
+        let (p, mut fake, mut s) = lives_search();
+        assert!(
+            step_on(&mut s, p, &mut fake, "undo")
+                .unwrap_err()
+                .contains("start")
+        );
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        assert!(
+            step_on(&mut s, p, &mut fake, "undo")
+                .unwrap_err()
+                .contains("Nothing to take back")
+        );
+        fake.set_bytes(0x8000, &[2, 3]);
+        // A wrong answer: the lives went down, but "same" is given.
+        let wrong = step_on(&mut s, p, &mut fake, "same").unwrap();
+        let wrong_left = wrong.json["survivors"].as_u64().unwrap();
+        assert_eq!(wrong_left, 0xC000 - 1);
+        assert_eq!(wrong.json["undo_available"], true);
+        let undo = step_on(&mut s, p, &mut fake, "undo").unwrap();
+        assert_eq!(undo.json["event"], "undo");
+        assert_eq!(undo.json["undone"], "same");
+        assert_eq!(undo.json["survivors"], 0xC000);
+        assert_eq!(undo.json["round"], 0);
+        assert_eq!(undo.json["undo_available"], false);
+        assert!(
+            undo.text.starts_with("Took back your last answer (same)."),
+            "{}",
+            undo.text
+        );
+        // Only once.
+        assert!(
+            step_on(&mut s, p, &mut fake, "undo")
+                .unwrap_err()
+                .contains("Nothing to take back")
+        );
+        // The next answer compares with the start (3), not the undone check.
+        fake.set_bytes(0x8000, &[1, 3]);
+        let next = step_on(&mut s, p, &mut fake, "decreased-by 2").unwrap();
+        assert_eq!(next.json["survivors"], 1);
+        assert_eq!(next.json["candidates"][0]["address"], "0x8000");
+        assert_eq!(next.json["candidates"][0]["history"], json!([3, 1]));
+        assert_eq!(next.json["rounds"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_a_bounded_number_of_round_snapshots_is_kept() {
+        let (p, mut fake, mut s) = lives_search();
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        for _ in 0..KEPT_ROUND_SNAPSHOTS + 5 {
+            step_on(&mut s, p, &mut fake, "same").unwrap();
+        }
+        assert_eq!(s.rounds.len(), KEPT_ROUND_SNAPSHOTS + 6);
+        let kept = s.rounds.iter().filter(|r| r.snapshot.is_some()).count();
+        assert_eq!(kept, KEPT_ROUND_SNAPSHOTS);
+        assert!(s.rounds[0].snapshot.is_none() && s.rounds.last().unwrap().snapshot.is_some());
+        let list = step_on(&mut s, p, &mut fake, "list 1").unwrap();
+        let history = list.json["candidates"][0]["history"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(history[0].is_null() && !history.last().unwrap().is_null());
+    }
+
+    #[test]
+    fn round_snapshots_are_bounded_by_total_bytes_too() {
+        let (p, mut fake, mut s) = lives_search();
+        // The fake's searched map is 48 KiB per snapshot: room for two.
+        s.round_bytes_limit = 100 * 1024;
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        for v in [2u8, 1] {
+            fake.set_bytes(0x8000, &[v]);
+            step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        }
+        let kept: Vec<bool> = s.rounds.iter().map(|r| r.snapshot.is_some()).collect();
+        assert_eq!(kept, [false, true, true]);
+        let bytes: u64 = s
+            .rounds
+            .iter()
+            .filter_map(|r| r.snapshot.as_ref())
+            .map(|x| x.total_bytes())
+            .sum();
+        assert!(bytes <= 100 * 1024, "{bytes}");
+        let list = step_on(&mut s, p, &mut fake, "list 1").unwrap();
+        assert_eq!(list.json["candidates"][0]["address"], "0x8000");
+        assert_eq!(list.json["candidates"][0]["history"], json!([null, 2, 1]));
+        // Unknown values never count as "down by exactly 1 each time".
+        assert_eq!(list.json["candidates"][0]["down_by_one_each_time"], false);
+    }
+
+    #[test]
+    fn a_snapshot_bigger_than_the_byte_limit_is_not_kept_and_the_search_still_works() {
+        let (p, mut fake, mut s) = lives_search();
+        s.round_bytes_limit = 16 * 1024;
+        step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        fake.set_bytes(0x8000, &[2]);
+        let r = step_on(&mut s, p, &mut fake, "decreased").unwrap();
+        assert!(s.rounds.iter().all(|r| r.snapshot.is_none()));
+        assert_eq!(r.json["survivors"], 1);
+        assert_eq!(r.json["candidates"][0]["value"], 2);
+        assert_eq!(r.json["candidates"][0]["previous"], 3);
+        assert_eq!(r.json["candidates"][0]["history"], json!([null, null]));
+        assert_eq!(r.json["rounds"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn value_history_is_given_only_for_the_places_shown() {
+        let (p, mut fake, mut s) = lives_search();
+        let start = step_on(&mut s, p, &mut fake, "start u8 unknown").unwrap();
+        assert_eq!(start.json["survivors"], 0xC000);
+        assert_eq!(start.json["candidates"].as_array().unwrap().len(), 5);
+        assert_eq!(start.json.to_string().matches("\"history\"").count(), 5);
+        let same = step_on(&mut s, p, &mut fake, "same").unwrap();
+        assert_eq!(same.json.to_string().matches("\"history\"").count(), 5);
+        let list = step_on(&mut s, p, &mut fake, "list 3").unwrap();
+        assert_eq!(list.json.to_string().matches("\"history\"").count(), 3);
+        // The round list carries counts only, no values.
+        for round in list.json["rounds"].as_array().unwrap() {
+            let keys: Vec<_> = round.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(keys, ["command", "round", "survivors"]);
+        }
+    }
+
+    #[test]
+    fn a_profile_is_refused_for_any_other_core() {
+        let spectrum = by_id("spectrum-48k-fuse").unwrap();
+        let lib = "/usr/lib/x86_64-linux-gnu/libretro";
+        assert!(core_refusal(spectrum, Path::new(&format!("{lib}/fuse_libretro.so"))).is_none());
+        for other in [
+            format!("{lib}/gambatte_libretro.so"),
+            "ZX Spectrum".to_string(),
+            String::new(),
+        ] {
+            let r = core_refusal(spectrum, Path::new(&other)).unwrap();
+            assert!(
+                r.contains("fuse_libretro") && r.contains("Nothing was started"),
+                "{r}"
+            );
+        }
+        // FinderRun::start refuses it before any scratch folder is made.
+        let parent = tempfile::tempdir().unwrap();
+        let err = FinderRun::start(FinderArgs {
+            profile: spectrum,
+            mode: Mode::Find,
+            retroarch: PathBuf::from("/nonexistent/retroarch"),
+            core: PathBuf::from(format!("{lib}/gambatte_libretro.so")),
+            content: PathBuf::from("/nonexistent/game.z80"),
+            seed_config: None,
+            firmware: Vec::new(),
+            scratch_parent: parent.path().to_path_buf(),
+            environment: FinderEnvironment {
+                display: None,
+                wayland_display: None,
+                xdg_runtime_dir: None,
+                path: "/usr/bin".into(),
+            },
+            blind: false,
+            diagnostics: false,
+        })
+        .err()
+        .unwrap();
+        assert!(
+            err.reason.contains("gambatte_libretro.so"),
+            "{}",
+            err.reason
+        );
+        assert!(err.closing.is_none());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn refusals_come_before_anything_starts() {
         let amiga = by_id("amiga-puae").unwrap();
@@ -1186,6 +1648,16 @@ mod tests {
         let st = by_id("atari-st-hatari").unwrap();
         assert!(refusal(st, Mode::Probe).is_some());
         assert!(refusal(by_id("spectrum-48k-fuse").unwrap(), Mode::Find).is_none());
+    }
+
+    #[test]
+    fn mgba_may_be_probed_but_never_searched() {
+        let mgba = by_id("game-boy-mgba").unwrap();
+        assert!(mgba.not_working_yet);
+        assert_eq!(mgba.status_label(), "not working yet");
+        assert!(refusal(mgba, Mode::Probe).is_none());
+        let r = refusal(mgba, Mode::Find).unwrap();
+        assert!(r.contains("not working with the finder yet"), "{r}");
     }
 
     #[test]

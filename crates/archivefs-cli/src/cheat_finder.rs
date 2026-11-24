@@ -13,7 +13,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{FinderArgs, FinderRun, Mode, Reply};
-use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile, Support};
+use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 
@@ -233,12 +233,7 @@ fn measured(m: Measured) -> &'static str {
 
 fn profiles_out(json: bool) {
     for p in profiles::PROFILES {
-        let support = match p.support {
-            Support::Supported => "supported",
-            Support::PartlyUsable => "partly usable",
-            Support::ProbeOnly => "probe only",
-            Support::NotSupported => "not supported",
-        };
+        let support = p.status_label();
         let order = match p.byte_order {
             (_, Basis::NotMeasured) => "not measured".to_string(),
             (o, _) => format!("{o:?}").to_lowercase(),

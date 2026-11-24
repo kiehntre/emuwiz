@@ -20,6 +20,8 @@
 //! - `Source`: from the machine's documented memory map, not measured;
 //! - `NotMeasured`: unknown; nothing may depend on it.
 
+use std::path::Path;
+
 use archivefs_memscan::{BankIdentity, ByteOrder, MemoryDomain, MemoryKind};
 
 use super::retroarch_stdin::{DiscoveryPlan, FrameWitness, InputPolling};
@@ -117,6 +119,12 @@ pub struct Profile {
     pub support: Support,
     /// Shown when `find` (or everything, for `NotSupported`) is refused.
     pub find_refusal: Option<&'static str>,
+    /// A real test showed this core does not work with the finder yet.
+    /// Searching is then refused (`ProbeOnly` or `NotSupported`), and people
+    /// are told "not working yet" (see [`Profile::status_label`]). The CLI
+    /// probe stays allowed under `ProbeOnly`, for investigation only; the
+    /// GUI offers neither search nor probe for such a profile.
+    pub not_working_yet: bool,
     pub discovery: DiscoveryPlan,
     /// Ranges that must be present, `(start, len)`. Empty for a core that
     /// exposes no memory.
@@ -158,6 +166,21 @@ const GAME_BOY_LOGO: ByteCheck = ByteCheck {
     what: "Nintendo logo in the cartridge header",
     basis: Basis::Spike,
 };
+
+/// The whole Nintendo logo in a Game Boy cartridge header (0x0104-0x0133),
+/// the same in Game Boy and Game Boy Color games; checked against five
+/// Game Boy game copies on 2026-11-24. A Game Boy Advance game has its own
+/// logo elsewhere, so it never matches.
+const GAME_BOY_HEADER_LOGO: [u8; 48] = [
+    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+    0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+    0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+];
+
+/// Why the mgba profile is refused (F-mgba-stdin).
+const MGBA_NOT_WORKING: &str = "The mgba core is not working with the finder yet: in a real \
+     test it answered none of the commands sent to RetroArch, so nothing could be read. For a \
+     Game Boy or Game Boy Color game, the gambatte core can be used instead.";
 
 const GAME_BOY_COMMON_AREAS: [Area; 5] = [
     Area {
@@ -233,6 +256,7 @@ pub const PROFILES: &[Profile] = &[
         core_options: &[("fuse_machine", "Spectrum 48K")],
         support: Support::Supported,
         find_refusal: None,
+        not_working_yet: false,
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[(0x0000, 0x1_0000)],
         optional_map: &[],
@@ -287,6 +311,7 @@ pub const PROFILES: &[Profile] = &[
         core_options: &[("fuse_machine", "Spectrum 128K")],
         support: Support::PartlyUsable,
         find_refusal: None,
+        not_working_yet: false,
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[(0x0000, 0x1_0000)],
         // The 128K ROM start was not measured; no check until it is.
@@ -353,6 +378,7 @@ pub const PROFILES: &[Profile] = &[
         core_options: &[],
         support: Support::PartlyUsable,
         find_refusal: None,
+        not_working_yet: false,
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[(0x0000, 0xA000), (0xC000, 0x2000)],
         optional_map: &[GAME_BOY_CART_RAM],
@@ -385,8 +411,10 @@ pub const PROFILES: &[Profile] = &[
         title: "Game Boy (mgba core, fuller map)",
         core_file: "mgba_libretro",
         core_options: &[],
-        support: Support::PartlyUsable,
-        find_refusal: None,
+        // Probe stays allowed so F-mgba-stdin can still be investigated.
+        support: Support::ProbeOnly,
+        find_refusal: Some(MGBA_NOT_WORKING),
+        not_working_yet: true,
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[
             (0x0000, 0xA000),
@@ -465,6 +493,7 @@ pub const PROFILES: &[Profile] = &[
              under the finder (the test game's screen stayed black), so results could not \
              be trusted. You can still use \"probe\" to see what memory the core exposes.",
         ),
+        not_working_yet: false,
         discovery: DiscoveryPlan {
             end: 0x100_0000,
             step: 0x1000,
@@ -506,6 +535,7 @@ pub const PROFILES: &[Profile] = &[
             "Atari ST games are not supported: the Hatari core gives RetroArch no memory \
              map, so there is nothing the finder can read.",
         ),
+        not_working_yet: false,
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[],
         optional_map: &[],
@@ -529,7 +559,73 @@ pub fn by_id(id: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.id == id)
 }
 
+/// The core library's file stem, e.g. `fuse_libretro` for
+/// `/usr/lib/x86_64-linux-gnu/libretro/fuse_libretro.so`.
+pub fn core_stem(core: &Path) -> Option<&str> {
+    core.file_stem()?.to_str()
+}
+
+/// The profiles for one launched core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreProfiles {
+    /// The finder has no profile for this core.
+    NoProfile,
+    /// Exactly one profile.
+    One(&'static Profile),
+    /// Several profiles share this core (the Fuse core has a 48K and a
+    /// 128K profile). None is picked here: the caller must let the person
+    /// choose, or decide from evidence it states.
+    Ambiguous(Vec<&'static Profile>),
+}
+
+/// The profiles for the core that will be launched, chosen by the core file
+/// only, never by the system or platform name. Never silently picks one
+/// when several match.
+pub fn for_core(core: &Path) -> CoreProfiles {
+    let matches: Vec<&'static Profile> = match core_stem(core) {
+        Some(stem) => PROFILES.iter().filter(|p| p.core_file == stem).collect(),
+        None => Vec::new(),
+    };
+    match matches.as_slice() {
+        [] => CoreProfiles::NoProfile,
+        [one] => CoreProfiles::One(one),
+        _ => CoreProfiles::Ambiguous(matches),
+    }
+}
+
+/// True when `head` (the first bytes of the game file, at least 0x134)
+/// carries the Game Boy cartridge logo. Game Boy and Game Boy Color games
+/// do; Game Boy Advance games and anything packed (for example a ZIP) do
+/// not, so they are never offered another core.
+pub fn is_game_boy_cartridge(head: &[u8]) -> bool {
+    head.get(0x104..0x134) == Some(&GAME_BOY_HEADER_LOGO[..])
+}
+
 impl Profile {
+    /// The support status in plain words, as people should see it.
+    pub fn status_label(&self) -> &'static str {
+        match self.support {
+            _ if self.not_working_yet => "not working yet",
+            Support::Supported => "supported",
+            Support::PartlyUsable => "partly usable",
+            Support::ProbeOnly => "probe only",
+            Support::NotSupported => "not supported",
+        }
+    }
+
+    /// Another profile to offer when this one is not working yet, only for
+    /// a game it suits: gambatte for an mgba Game Boy or Game Boy Color
+    /// cartridge, judged by the file's own header (`head`), never by its
+    /// name or system. Whether the gambatte core is installed is for the
+    /// caller to check.
+    pub fn alternative_for(&self, head: &[u8]) -> Option<&'static Profile> {
+        if self.not_working_yet && self.id == "game-boy-mgba" && is_game_boy_cartridge(head) {
+            by_id("game-boy-gambatte")
+        } else {
+            None
+        }
+    }
+
     /// The area holding `address`, if any.
     pub fn area_at(&self, address: u64) -> Option<&Area> {
         self.areas
@@ -687,6 +783,115 @@ mod tests {
             by_id("atari-st-hatari").unwrap().support,
             Support::NotSupported
         );
+        assert_eq!(by_id("game-boy-mgba").unwrap().support, Support::ProbeOnly);
+    }
+
+    #[test]
+    fn not_working_yet_is_only_said_of_a_refused_profile() {
+        for p in PROFILES {
+            if p.not_working_yet {
+                assert!(
+                    matches!(p.support, Support::ProbeOnly | Support::NotSupported),
+                    "{}",
+                    p.id
+                );
+                assert!(p.search_refusal().is_some(), "{}", p.id);
+                assert_eq!(p.status_label(), "not working yet", "{}", p.id);
+            }
+        }
+        let labels: Vec<_> = PROFILES.iter().map(|p| (p.id, p.status_label())).collect();
+        assert_eq!(
+            labels,
+            [
+                ("spectrum-48k-fuse", "supported"),
+                ("spectrum-128k-fuse", "partly usable"),
+                ("game-boy-gambatte", "partly usable"),
+                ("game-boy-mgba", "not working yet"),
+                ("amiga-puae", "probe only"),
+                ("atari-st-hatari", "not supported"),
+            ]
+        );
+    }
+
+    #[test]
+    fn profiles_are_found_by_the_launched_core_file_only() {
+        let find = |core: &str| for_core(Path::new(core));
+        let one = |core: &str| match find(core) {
+            CoreProfiles::One(p) => p.id,
+            other => panic!("{core}: {other:?}"),
+        };
+        assert_eq!(one("/elsewhere/gambatte_libretro.so"), "game-boy-gambatte");
+        assert_eq!(one("mgba_libretro.so"), "game-boy-mgba");
+        assert_eq!(one("/x/puae_libretro.so"), "amiga-puae");
+        // A system or platform name is not a core.
+        for name in [
+            "ZX Spectrum",
+            "Game Boy",
+            "game_boy_advance",
+            "spectrum-48k-fuse",
+            "/usr/lib/x86_64-linux-gnu/libretro/snes9x_libretro.so",
+            "",
+        ] {
+            assert_eq!(find(name), CoreProfiles::NoProfile, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_core_with_two_profiles_is_ambiguous_and_none_is_picked() {
+        match for_core(Path::new(
+            "/usr/lib/x86_64-linux-gnu/libretro/fuse_libretro.so",
+        )) {
+            CoreProfiles::Ambiguous(all) => {
+                let ids: Vec<_> = all.iter().map(|p| p.id).collect();
+                assert_eq!(ids, ["spectrum-48k-fuse", "spectrum-128k-fuse"]);
+            }
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+        // Every core with more than one profile is reported as ambiguous.
+        for p in PROFILES {
+            let n = PROFILES
+                .iter()
+                .filter(|q| q.core_file == p.core_file)
+                .count();
+            let path = format!("/x/{}.so", p.core_file);
+            assert_eq!(
+                matches!(for_core(Path::new(&path)), CoreProfiles::Ambiguous(_)),
+                n > 1,
+                "{}",
+                p.id
+            );
+        }
+    }
+
+    fn cartridge_head(logo: &[u8]) -> Vec<u8> {
+        let mut head = vec![0u8; 0x150];
+        head[0x104..0x104 + logo.len()].copy_from_slice(logo);
+        head
+    }
+
+    #[test]
+    fn gambatte_is_offered_only_for_a_game_boy_cartridge_on_mgba() {
+        let mgba = by_id("game-boy-mgba").unwrap();
+        let gb = cartridge_head(&GAME_BOY_HEADER_LOGO);
+        assert_eq!(mgba.alternative_for(&gb).unwrap().id, "game-boy-gambatte");
+        // A Game Boy Color game has the same logo (its colour flag is at 0x143).
+        let mut gbc = gb.clone();
+        gbc[0x143] = 0xC0;
+        assert_eq!(mgba.alternative_for(&gbc).unwrap().id, "game-boy-gambatte");
+        // Game Boy Advance (logo elsewhere), a ZIP, a short or damaged file.
+        let mut gba = vec![0u8; 0x150];
+        gba[0x04..0x08].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
+        let mut zip = vec![0u8; 0x150];
+        zip[..4].copy_from_slice(b"PK\x03\x04");
+        let mut damaged = gb.clone();
+        damaged[0x133] ^= 0xFF;
+        for head in [gba, zip, gb[..0x133].to_vec(), damaged, Vec::new()] {
+            assert!(mgba.alternative_for(&head).is_none());
+        }
+        // Only a profile that is not working yet offers another one.
+        for p in PROFILES.iter().filter(|p| !p.not_working_yet) {
+            assert!(p.alternative_for(&gb).is_none(), "{}", p.id);
+        }
     }
 
     #[test]

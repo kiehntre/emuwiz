@@ -50,6 +50,9 @@ pub enum Command {
     Pause,
     Step(u32),
     List(usize),
+    /// Take back the last answer (one only): the places, and the snapshot
+    /// the next answer is compared with, are as they were before it.
+    Undo,
     Help,
     Quit,
 }
@@ -107,6 +110,7 @@ Commands (the game is paused whenever memory is read):
   pause                     pause the game
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
+  undo                      take back your last answer (one only)
   help                      show this
   quit                      close the finder
 Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
@@ -178,6 +182,7 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
         "play" | "resume" => return no_args("play", Command::Play),
         "pause" => return no_args("pause", Command::Pause),
         "help" | "?" => return no_args("help", Command::Help),
+        "undo" => return no_args("undo", Command::Undo),
         "quit" | "exit" => return no_args("quit", Command::Quit),
         "increased-by" => Command::Compare(Compare::IncreasedBy(compare_value(
             "increased-by",
@@ -393,6 +398,7 @@ mod tests {
         assert_eq!(one("list", None), Command::List(DEFAULT_LIST));
         assert_eq!(one("list 5", None), Command::List(5));
         assert_eq!(one("help", None), Command::Help);
+        assert_eq!(one("undo", None), Command::Undo);
         assert_eq!(one("quit", None), Command::Quit);
         assert_eq!(parse_line("   # only a comment", None), Ok(None));
         assert_eq!(parse_line("", None), Ok(None));
