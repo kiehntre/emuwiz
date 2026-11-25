@@ -1879,6 +1879,18 @@ mod tests {
     }
 
     #[test]
+    fn output_tail_still_reads_a_real_file_in_a_normal_logs_folder() {
+        let scratch = tempfile::tempdir().unwrap();
+        let logs = scratch.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("retroarch.log"), "core loaded\nunloaded\n").unwrap();
+        let t = retroarch_output_tail(scratch.path(), b"", 3);
+        assert!(t.contains("RetroArch log retroarch.log"), "{t}");
+        assert!(t.contains("core loaded\nunloaded"), "{t}");
+        assert!(!t.contains("no output"), "{t}");
+    }
+
+    #[test]
     fn output_tail_never_follows_a_logs_folder_replaced_by_a_link() {
         let root = tempfile::tempdir().unwrap();
         let outside = root.path().join("outside");
