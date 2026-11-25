@@ -182,6 +182,59 @@ pub fn core_refusal(profile: &Profile, core: &Path) -> Option<String> {
     })
 }
 
+/// The core RetroArch will load: `core` with every link followed. The real
+/// file must be a regular file named as the profile's own core,
+/// `<core>.so` or a versioned `<core>.so.<digits>(.<digits>)*`, so a link named after
+/// one core that points at another core is refused. The resolved path is
+/// the one launched, so the file checked is the file loaded. (A swap of
+/// that file between this check and RetroArch's load is not prevented; the
+/// system cores folder is root-owned.)
+pub fn resolve_core(profile: &Profile, core: &Path) -> Result<PathBuf, String> {
+    if let Some(r) = core_refusal(profile, core) {
+        return Err(r);
+    }
+    let refuse = |what: String| {
+        format!(
+            "The {} profile is for the {} core, but {} {what}. Nothing was started.",
+            profile.title,
+            profile.core_file,
+            core.display()
+        )
+    };
+    let real = std::fs::canonicalize(core).map_err(|e| match std::fs::read_link(core) {
+        Ok(target) => refuse(format!(
+            "points to {}, which does not exist ({e})",
+            target.display()
+        )),
+        Err(_) => refuse(format!("cannot be found ({e})")),
+    })?;
+    let points = |what: &str| refuse(format!("points to {}, {what}", real.display()));
+    match std::fs::metadata(&real) {
+        Ok(m) if m.is_file() => {}
+        _ => return Err(points("which is not a regular file")),
+    }
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !is_core_file_name(name, profile.core_file) {
+        return Err(points("which is a different core"));
+    }
+    Ok(real)
+}
+
+/// `<core_file>.so` or `<core_file>.so.<digits>(.<digits>)*`, nothing else.
+fn is_core_file_name(name: &str, core_file: &str) -> bool {
+    match name
+        .strip_prefix(core_file)
+        .and_then(|rest| rest.strip_prefix(".so"))
+    {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('.').is_some_and(|v| {
+            v.split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        }),
+        None => false,
+    }
+}
+
 /// The adapter options for this profile. `blind` removes the profile's
 /// frame counter and the counter search.
 pub fn stdin_options(profile: &Profile, blind: bool) -> StdinOptions {
@@ -1142,16 +1195,14 @@ impl FinderRun {
         if let Some(r) = refusal(args.profile, args.mode) {
             return Err(fail(r.to_string()));
         }
-        if let Some(r) = core_refusal(args.profile, &args.core) {
-            return Err(fail(r));
-        }
+        let core = resolve_core(args.profile, &args.core).map_err(fail)?;
         let core_options = core_options(args.profile).map_err(fail)?;
         let scratch = ScratchFolder::create(&args.scratch_parent)
             .map_err(|e| fail(format!("scratch folder: {e}")))?;
         let launch = FinderLaunch {
             program: args.retroarch.clone(),
             program_args: Vec::new(),
-            core: args.core.clone(),
+            core,
             content: args.content.clone(),
             seed_config: args.seed_config.clone(),
             firmware: args.firmware.clone(),
@@ -1902,6 +1953,100 @@ mod tests {
         let t = retroarch_output_tail(&scratch, b"", 3);
         assert!(!t.contains("SECRET") && !t.contains("id_key"), "{t}");
         assert!(t.contains("no output"), "{t}");
+    }
+
+    /// A folder with a regular `gambatte_libretro.so` and `fuse_libretro.so.1`.
+    fn cores_folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gambatte_libretro.so"), b"other core").unwrap();
+        std::fs::write(dir.path().join("fuse_libretro.so.1"), b"fuse core").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_core_link_to_another_core_is_refused_and_both_paths_are_named() {
+        let spectrum = by_id("spectrum-48k-fuse").unwrap();
+        let dir = cores_folder();
+        let given = dir.path().join("fuse_libretro.so");
+        let other = dir.path().join("gambatte_libretro.so");
+        std::os::unix::fs::symlink(&other, &given).unwrap();
+        let r = resolve_core(spectrum, &given).unwrap_err();
+        let real = std::fs::canonicalize(&other).unwrap();
+        assert!(r.contains(&given.display().to_string()), "{r}");
+        assert!(r.contains(&real.display().to_string()), "{r}");
+        assert!(
+            r.contains("a different core") && r.contains("Nothing was started"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_core_link_to_a_versioned_file_of_the_same_core_is_launched_resolved() {
+        let spectrum = by_id("spectrum-48k-fuse").unwrap();
+        let dir = cores_folder();
+        let given = dir.path().join("fuse_libretro.so");
+        std::os::unix::fs::symlink("fuse_libretro.so.1", &given).unwrap();
+        let real = resolve_core(spectrum, &given).unwrap();
+        assert_eq!(
+            real,
+            std::fs::canonicalize(dir.path().join("fuse_libretro.so.1")).unwrap()
+        );
+        for name in [
+            "fuse_libretro.so",
+            "fuse_libretro.so.1",
+            "fuse_libretro.so.12",
+            "fuse_libretro.so.1.2.3",
+        ] {
+            assert!(is_core_file_name(name, "fuse_libretro"), "{name}");
+        }
+        for name in [
+            "fuse_libretro.so.",
+            "fuse_libretro.so.1.",
+            "fuse_libretro.so..1",
+            "fuse_libretro.so.1..2",
+            "fuse_libretro.so.1a",
+            "fuse_libretro.sox",
+            "fuse_libretro_old.so",
+            "xfuse_libretro.so.1",
+        ] {
+            assert!(!is_core_file_name(name, "fuse_libretro"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_regular_core_file_is_accepted_as_its_real_path() {
+        let spectrum = by_id("spectrum-48k-fuse").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("fuse_libretro.so");
+        std::fs::write(&given, b"fuse core").unwrap();
+        assert_eq!(
+            resolve_core(spectrum, &given).unwrap(),
+            std::fs::canonicalize(&given).unwrap()
+        );
+        // A folder with the core's name is not a core.
+        let folder = tempfile::tempdir().unwrap();
+        let fake = folder.path().join("fuse_libretro.so");
+        std::fs::create_dir(&fake).unwrap();
+        assert!(
+            resolve_core(spectrum, &fake)
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+    }
+
+    #[test]
+    fn a_broken_core_link_is_refused_and_names_its_target() {
+        let spectrum = by_id("spectrum-48k-fuse").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("fuse_libretro.so");
+        let missing = dir.path().join("fuse_libretro.so.9");
+        std::os::unix::fs::symlink(&missing, &given).unwrap();
+        let r = resolve_core(spectrum, &given).unwrap_err();
+        assert!(r.contains(&given.display().to_string()), "{r}");
+        assert!(
+            r.contains(&missing.display().to_string()) && r.contains("does not exist"),
+            "{r}"
+        );
     }
 
     #[test]
