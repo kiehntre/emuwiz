@@ -83,6 +83,29 @@ fn closing_emuwiz_closes_the_finder_session_once_and_clears_its_slot() {
 }
 
 #[test]
+fn closing_emuwiz_after_the_session_ended_says_so_and_closes_nothing_more() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let closed = Arc::new(AtomicUsize::new(0));
+    let mut lane = running_lane(&closed);
+    lane.close();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !lane.ended() {
+        lane.poll();
+        assert!(Instant::now() < deadline, "the fake session did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.mods.set_finder_for_test(lane);
+
+    let said = app.mods.shutdown_finder().unwrap();
+
+    assert!(said.contains("had already closed"), "{said}");
+    assert!(!said.contains("still closing"), "{said}");
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert!(!app.mods.has_finder());
+}
+
+#[test]
 fn closing_emuwiz_without_a_finder_session_does_nothing() {
     let context = egui::Context::default();
     let mut app = fixture(&context);

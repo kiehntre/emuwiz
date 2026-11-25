@@ -21,6 +21,8 @@ struct Behaviour {
     panics: bool,
     /// `close` panics.
     close_panics: bool,
+    /// `child_exited` panics (outside `run`).
+    exited_panics: bool,
     /// `run` waits this long before answering.
     slow: Option<Duration>,
 }
@@ -93,6 +95,9 @@ impl LaneSession for Fake {
         }))
     }
     fn child_exited(&mut self) -> bool {
+        if self.how.exited_panics {
+            panic!("fake exit check failure");
+        }
         self.exited.load(Ordering::SeqCst)
     }
     fn close(self) -> Reply {
@@ -442,8 +447,65 @@ fn shutdown_waits_for_a_running_request_then_closes() {
 }
 
 #[test]
-fn close_wait_covers_quit_and_the_one_sigterm() {
-    assert!(close_wait() > FinderLaunch::DEFAULT_QUIT_WAIT + FinderLaunch::DEFAULT_TERM_WAIT);
+fn close_wait_covers_both_quits_the_sigterm_and_the_bus() {
+    assert!(
+        close_wait()
+            > 2 * DEFAULT_REPLY_TIMEOUT
+                + FinderLaunch::DEFAULT_QUIT_WAIT
+                + FinderLaunch::DEFAULT_TERM_WAIT
+                + BUS_TERM_WAIT
+    );
+}
+
+#[test]
+fn a_panic_outside_run_still_closes_the_session_once() {
+    let (mut lane, seen, _) = lane_with(
+        31,
+        Behaviour {
+            exited_panics: true,
+            ..Behaviour::default()
+        },
+    );
+    // The first idle check panics: the lane ends as failed, closed once.
+    let why = loop {
+        if let LaneEvent::Ended { why, .. } = next(&mut lane) {
+            break why;
+        }
+    };
+    assert_eq!(why, EndReason::Failed);
+    assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
+    assert!(lane.ended() && !lane.busy());
+}
+
+#[test]
+fn a_lane_whose_thread_is_gone_without_a_word_ends_as_failed() {
+    let (events_tx, events) = mpsc::channel();
+    drop(events_tx);
+    let mut lane = FinderLane {
+        session: 7,
+        next_request: 1,
+        waiting: None,
+        last_round: None,
+        started: true,
+        ended: false,
+        to_worker: None,
+        events,
+        stale: 0,
+    };
+    let got = lane.poll();
+    assert!(
+        matches!(
+            got.as_slice(),
+            [LaneEvent::Ended {
+                session: 7,
+                why: EndReason::Failed,
+                ..
+            }]
+        ),
+        "{got:?}"
+    );
+    assert!(lane.ended() && !lane.busy());
+    assert!(lane.poll().is_empty());
 }
 
 fn real(dir: &tempfile::TempDir) -> PathBuf {

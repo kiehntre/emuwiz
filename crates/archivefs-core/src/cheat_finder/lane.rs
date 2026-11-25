@@ -20,7 +20,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,8 @@ use serde_json::json;
 
 use super::finder::{FinderArgs, FinderRun, Reply, StartFailure};
 use super::retroarch_stdin::FinderLaunch;
-use super::retroarch_stdin::bus::RUNTIME_PREFIX;
+use super::retroarch_stdin::backend::DEFAULT_REPLY_TIMEOUT;
+use super::retroarch_stdin::bus::{BUS_TERM_WAIT, RUNTIME_PREFIX};
 use super::scratch_cleanup::{MARKER, SESSION_PREFIX};
 use super::script::Command;
 
@@ -36,10 +37,16 @@ use super::script::Command;
 /// Only the child's exit status is looked at; nothing is sent to it.
 pub const IDLE_CHECK: Duration = Duration::from_millis(500);
 
-/// How long a close may take: the finder's `QUIT` wait, its one SIGTERM
-/// wait, and a margin for the bus and the scratch folder.
+/// How long a close may take when RetroArch hangs: the two status round
+/// trips between the two `QUIT`s, the finder's `QUIT` wait, its one SIGTERM
+/// wait, the private bus's one SIGTERM wait, and a margin for the scratch
+/// folder (4 + 4 + 3 + 3 + 1 = 15 s).
 pub fn close_wait() -> Duration {
-    FinderLaunch::DEFAULT_QUIT_WAIT + FinderLaunch::DEFAULT_TERM_WAIT + Duration::from_secs(3)
+    2 * DEFAULT_REPLY_TIMEOUT
+        + FinderLaunch::DEFAULT_QUIT_WAIT
+        + FinderLaunch::DEFAULT_TERM_WAIT
+        + BUS_TERM_WAIT
+        + Duration::from_secs(1)
 }
 
 /// What a lane runs. [`FinderRun`] in use; a fake in tests.
@@ -247,10 +254,32 @@ impl FinderLane {
         }
     }
 
-    /// The events that arrived, with stale ones removed.
+    /// The events that arrived, with stale ones removed. If the lane's
+    /// thread is gone without having said how the session ended, the lane
+    /// ends here as failed, so a page never stays busy.
     pub fn poll(&mut self) -> Vec<LaneEvent> {
         let mut out = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
+        loop {
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.ended {
+                        break;
+                    }
+                    let text = "The finder stopped unexpectedly. Its scratch folder may still \
+                                be there and will be reported as left over."
+                        .to_string();
+                    LaneEvent::Ended {
+                        session: self.session,
+                        why: EndReason::Failed,
+                        closing: Reply {
+                            json: json!({"event": "closed", "notice": text}),
+                            text,
+                        },
+                    }
+                }
+            };
             if let Some(event) = self.accept(event) {
                 out.push(event);
             }
@@ -379,7 +408,8 @@ fn worker<S, F>(
     let send = |event: LaneEvent| {
         // The caller may be gone; the session is still closed below.
         let _ = events.send(event);
-        wake();
+        // A failing wake must not keep the session from being closed.
+        let _ = catch_unwind(AssertUnwindSafe(&wake));
     };
     let mut run = match catch_unwind(AssertUnwindSafe(starter)) {
         Ok(Ok(run)) => run,
@@ -399,44 +429,49 @@ fn worker<S, F>(
             return;
         }
     };
-    send(LaneEvent::Started {
-        session,
-        reply: run.started(),
-        owned: run.owned_paths(),
-    });
-    let why = loop {
-        match msgs.recv_timeout(IDLE_CHECK) {
-            Ok(Msg::Run { request, cmd }) => {
-                match catch_unwind(AssertUnwindSafe(|| run.run(&cmd))) {
-                    Ok(result) => send(LaneEvent::Answer {
-                        session,
-                        request,
-                        result,
-                    }),
-                    Err(_) => {
-                        send(LaneEvent::Answer {
+    // Everything between start and close is guarded, not only `run`, so a
+    // panic anywhere here still ends in the one close below.
+    let guarded = catch_unwind(AssertUnwindSafe(|| {
+        send(LaneEvent::Started {
+            session,
+            reply: run.started(),
+            owned: run.owned_paths(),
+        });
+        loop {
+            match msgs.recv_timeout(IDLE_CHECK) {
+                Ok(Msg::Run { request, cmd }) => {
+                    match catch_unwind(AssertUnwindSafe(|| run.run(&cmd))) {
+                        Ok(result) => send(LaneEvent::Answer {
                             session,
                             request,
-                            result: Err("The finder stopped unexpectedly; the game is being \
+                            result,
+                        }),
+                        Err(_) => {
+                            send(LaneEvent::Answer {
+                                session,
+                                request,
+                                result: Err("The finder stopped unexpectedly; the game is being \
                                          closed."
-                                .into()),
-                        });
-                        break EndReason::Failed;
+                                    .into()),
+                            });
+                            break EndReason::Failed;
+                        }
+                    }
+                    if run.child_exited() {
+                        break EndReason::ChildExited;
                     }
                 }
-                if run.child_exited() {
-                    break EndReason::ChildExited;
+                Ok(Msg::Close) => break EndReason::Asked,
+                Err(RecvTimeoutError::Timeout) => {
+                    if run.child_exited() {
+                        break EndReason::ChildExited;
+                    }
                 }
+                Err(RecvTimeoutError::Disconnected) => break EndReason::CallerGone,
             }
-            Ok(Msg::Close) => break EndReason::Asked,
-            Err(RecvTimeoutError::Timeout) => {
-                if run.child_exited() {
-                    break EndReason::ChildExited;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break EndReason::CallerGone,
         }
-    };
+    }));
+    let why = guarded.unwrap_or(EndReason::Failed);
     let closing = catch_unwind(AssertUnwindSafe(|| run.close())).unwrap_or_else(|_| {
         let text = "The finder stopped unexpectedly while closing. Its scratch folder may \
                     still be there; nothing was deleted."

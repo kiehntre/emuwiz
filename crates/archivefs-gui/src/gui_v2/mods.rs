@@ -75,22 +75,34 @@ impl ModsPageState {
     /// EmuWiz is closing: close the finder session, if any, through its
     /// normal quit path and wait for it, so RetroArch never outlives the
     /// app unreported. Anything kept is logged, never deleted here.
-    pub(super) fn shutdown_finder(&mut self) {
-        let Some(finder) = self.finder.take() else {
-            return;
-        };
-        match finder.shutdown(lane::close_wait() + FINDER_EXIT_WAIT) {
+    /// Returns the line it logged (`None` when there was no session).
+    pub(super) fn shutdown_finder(&mut self) -> Option<String> {
+        let finder = self.finder.take()?;
+        if finder.ended() {
+            let text = "cheat finder: its session had already closed before EmuWiz exited";
+            log::info!("{text}");
+            return Some(text.to_string());
+        }
+        let text = match finder.shutdown(lane::close_wait() + FINDER_EXIT_WAIT) {
             Some(closing) if closing.json["scratch_removed"] == true => {
-                log::info!("cheat finder closed with EmuWiz: {}", closing.text);
+                let text = format!("cheat finder closed with EmuWiz: {}", closing.text);
+                log::info!("{text}");
+                text
             }
             Some(closing) => {
-                log::warn!("cheat finder closed with EmuWiz: {}", closing.text);
+                let text = format!("cheat finder closed with EmuWiz: {}", closing.text);
+                log::warn!("{text}");
+                text
             }
-            None => log::warn!(
-                "cheat finder: still closing when EmuWiz exited; its scratch folder is kept \
-                 and will be reported as left over"
-            ),
-        }
+            None => {
+                let text = "cheat finder: still closing when EmuWiz exited; its scratch folder \
+                            is kept and will be reported as left over"
+                    .to_string();
+                log::warn!("{text}");
+                text
+            }
+        };
+        Some(text)
     }
 
     pub(super) fn poll(&mut self) -> bool {

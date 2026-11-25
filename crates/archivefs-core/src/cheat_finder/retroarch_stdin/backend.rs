@@ -186,6 +186,9 @@ impl DiscoveryPlan {
     };
 }
 
+/// How long one status round trip may take once content runs.
+pub const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdinOptions {
     pub reply_timeout: Duration,
@@ -207,7 +210,7 @@ pub struct StdinOptions {
 impl StdinOptions {
     pub fn new(core_label: impl Into<String>, discovery: DiscoveryPlan) -> Self {
         Self {
-            reply_timeout: Duration::from_secs(2),
+            reply_timeout: DEFAULT_REPLY_TIMEOUT,
             startup_timeout: Duration::from_secs(30),
             discovery,
             frame_witness: None,
