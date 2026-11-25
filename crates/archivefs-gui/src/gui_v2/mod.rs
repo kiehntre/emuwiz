@@ -16,6 +16,7 @@ mod big_picture;
 mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
+mod cheat_finder_page;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -495,6 +496,9 @@ pub(super) struct App {
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
     mods: ModsPageState,
+    /// Where the person wanted to go while a Cheat Finder game runs: asked
+    /// first ("Close the game window?").
+    finder_leave: Option<FinderLeave>,
     native_workflows: Option<native_workflows::NativeWorkflows>,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
@@ -642,6 +646,7 @@ impl App {
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),
+            finder_leave: None,
             native_workflows: None,
             environment: None,
             environment_job: None,
@@ -871,6 +876,7 @@ impl App {
         // entry; point them at the current copy.
         let before = self.router.current.game();
         self.router.remap_games(|id| self.library.resolve(id));
+        self.mods.remap_finder_game(|id| self.library.resolve(id));
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
@@ -1106,6 +1112,10 @@ impl App {
         self.index_job = Some(id);
     }
     fn go(&mut self, route: Route) {
+        if self.leaving_running_finder(&route) {
+            self.finder_leave = Some(FinderLeave::Go(route));
+            return;
+        }
         if route == Route::MameWorkflow {
             self.organisation.view = organisation::OrganisationView::MameNormalizer;
         }
@@ -1189,6 +1199,8 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
+        // A held "Close the game window?" belongs to the page just left.
+        self.finder_leave = None;
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
@@ -1213,9 +1225,88 @@ impl App {
             self.simple.all_tools = false;
             return;
         }
+        if self.leaving_running_finder(&Route::Home) {
+            self.finder_leave = Some(FinderLeave::Back);
+            return;
+        }
         self.router.back();
         self.navigation_changed();
     }
+    /// Reads the Cheat Finder session's events (every frame) and gives a
+    /// closing report to the Activity entry waiting for it, a kept folder
+    /// as needing attention.
+    fn poll_finder_and_report(&mut self) {
+        let Some(end) = self.mods.poll_finder() else {
+            return;
+        };
+        let error = end.kept.then(|| end.summary.clone());
+        match end.job {
+            Some(job) => self.activity.finish(job, end.summary, error),
+            // A kept folder always reaches Activity, however the session
+            // was stopped and wherever the person is.
+            None if end.kept => {
+                let route = end
+                    .game
+                    .map_or(Route::Section(Section::Mods), Route::CheatFinder);
+                let job = self
+                    .activity
+                    .queue("Cheat Finder: temporary folder kept", route, false);
+                self.activity.start(job);
+                self.activity.finish(job, end.summary, error);
+            }
+            None => {}
+        }
+    }
+
+    /// A finished platform check opens its results, unless that would leave
+    /// a running Cheat Finder game without asking: the results then wait on
+    /// the Check page.
+    fn show_check_results(&mut self) {
+        let check = Route::Section(Section::Check);
+        if !self.leaving_running_finder(&check) {
+            self.router.current = check;
+        }
+    }
+
+    /// True when this navigation would leave the Cheat Finder page while
+    /// its game runs, so the person is asked first.
+    fn leaving_running_finder(&self, to: &Route) -> bool {
+        matches!(self.router.current, Route::CheatFinder(_))
+            && !matches!(to, Route::CheatFinder(_))
+            && self.mods.finder_running()
+            && !self.mods.finder_stopping()
+    }
+
+    /// The answer to "Close the game window?". `close`: the game is closed
+    /// through the finder's normal quit path and the navigation goes on;
+    /// otherwise the person stays.
+    fn answer_finder_leave(&mut self, close: bool) {
+        let Some(leave) = self.finder_leave.take() else {
+            return;
+        };
+        if !close {
+            return;
+        }
+        // The closing report goes to the Activity list, since the page is
+        // left before it arrives.
+        if let Some(game) = self.mods.finder_game() {
+            let job = self.activity.queue(
+                "Closing the Cheat Finder game",
+                Route::CheatFinder(game),
+                false,
+            );
+            self.activity.start(job);
+            self.mods.set_finder_close_job(job);
+        }
+        self.mods.stop_finder();
+        // The session is now closing (it stays in the slot until it has),
+        // so the guard does not ask again.
+        match leave {
+            FinderLeave::Go(route) => self.go(route),
+            FinderLeave::Back => self.back(),
+        }
+    }
+
     /// What Blue writes to `gui-v2.json`: the live state, not a default.
     fn saved_preferences(&self) -> Preferences {
         Preferences {
@@ -2195,7 +2286,7 @@ impl App {
                                             == Some(result.platform.as_str())
                                     {
                                         self.verification = Some(result);
-                                        self.router.current = Route::Section(Section::Check);
+                                        self.show_check_results();
                                     }
                                 }
                                 Payload::Duplicates(report) => {
@@ -2644,6 +2735,13 @@ fn resize_needs_repaint(previous: Option<egui::Vec2>, now: egui::Vec2) -> bool {
     previous.is_some_and(|previous| (previous - now).abs().max_elem() > 0.5)
 }
 
+/// A navigation held back while a Cheat Finder game runs.
+#[derive(Debug, Clone, PartialEq)]
+enum FinderLeave {
+    Go(Route),
+    Back,
+}
+
 /// The grouped artwork entry's title once no pictures are loading.
 pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 
@@ -2655,6 +2753,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        // Every frame, whatever page is open, so a session's end is always
+        // read and its slot emptied.
+        self.poll_finder_and_report();
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

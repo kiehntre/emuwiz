@@ -95,6 +95,75 @@ fn is_proxy_variable(name: &OsStr) -> bool {
         .unwrap_or(true)
 }
 
+/// A start that failed. `stop` says how the child was stopped when it had
+/// already been started (a failure after the process existed); `None` means
+/// no process was started.
+#[derive(Debug)]
+pub struct SpawnError {
+    pub error: std::io::Error,
+    pub stop: Option<StopOutcome>,
+}
+
+impl SpawnError {
+    fn not_started(error: std::io::Error) -> Self {
+        Self { error, stop: None }
+    }
+
+    /// True when the child was started and is not confirmed stopped (same
+    /// rule as the finder's `stopped`): whatever it may use must be kept.
+    pub fn may_still_run(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| {
+            !matches!(
+                stop,
+                StopOutcome::AlreadyExited(_)
+                    | StopOutcome::ClosedOnQuit(_)
+                    | StopOutcome::ForceClosed(_)
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.stop {
+            None => write!(f, "{}", self.error),
+            Some(stop) => write!(f, "{} (it was stopped: {stop:?})", self.error),
+        }
+    }
+}
+
+// Test-only seam: when set on the calling thread, starting the reader for
+// the child's standard error fails as if the system could not create a
+// thread. Thread-local, so tests running in parallel never see it.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_STDERR_READER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Starts the bounded reader for the child's standard error. Never panics:
+/// a thread that cannot be created is returned as an error.
+fn start_stderr_reader(
+    stderr: std::process::ChildStderr,
+) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
+    #[cfg(test)]
+    if FAIL_STDERR_READER.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("test: no thread could be created"));
+    }
+    thread::Builder::new()
+        .name("cheat-finder-stderr".into())
+        .spawn(move || {
+            let mut stderr = stderr;
+            let mut kept = Vec::new();
+            let _ = (&mut stderr)
+                .take(STDERR_LIMIT as u64)
+                .read_to_end(&mut kept);
+            // Keep draining so the child never blocks on a full pipe.
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            kept
+        })
+}
+
 pub struct FinderChild {
     child: Child,
     sigterm_sent: bool,
@@ -112,12 +181,12 @@ impl FinderChild {
         program: &Path,
         args: &[OsString],
         environment: &[(OsString, OsString)],
-    ) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
+    ) -> Result<(Self, ChildStdin, ChildStdout), SpawnError> {
         if !program.is_absolute() {
-            return Err(std::io::Error::new(
+            return Err(SpawnError::not_started(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "the finder's program path must be absolute",
-            ));
+            )));
         }
         let mut command = Command::new(program);
         command
@@ -151,40 +220,48 @@ impl FinderChild {
                 });
             }
         }
-        let mut child = command.spawn()?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            // Cannot happen with piped stdio; never leave it running undriven.
-            let mut finder = Self {
-                child,
-                sigterm_sent: false,
-                stopped: false,
-                stderr: None,
-            };
-            let _ = finder.stop(None, Duration::ZERO, Duration::from_secs(5));
-            return Err(std::io::Error::other("the child's pipes were not created"));
+        let child = command.spawn().map_err(SpawnError::not_started)?;
+        // The process exists from here: it is wrapped at once, so every
+        // failure below stops it (and a panic stops it through Drop).
+        let mut finder = Self {
+            child,
+            sigterm_sent: false,
+            stopped: false,
+            stderr: None,
         };
-        let stderr = thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut kept = Vec::new();
-            let _ = (&mut stderr)
-                .take(STDERR_LIMIT as u64)
-                .read_to_end(&mut kept);
-            // Keep draining so the child never blocks on a full pipe.
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            kept
-        });
-        Ok((
-            Self {
-                child,
-                sigterm_sent: false,
-                stopped: false,
-                stderr: Some(stderr),
-            },
-            stdin,
-            stdout,
-        ))
+        let (Some(stdin), Some(stdout), Some(stderr)) = (
+            finder.child.stdin.take(),
+            finder.child.stdout.take(),
+            finder.child.stderr.take(),
+        ) else {
+            // Cannot happen with piped stdio; never leave it running undriven.
+            return Err(finder.stop_after_failed_spawn(std::io::Error::other(
+                "the child's pipes were not created",
+            )));
+        };
+        match start_stderr_reader(stderr) {
+            Ok(reader) => finder.stderr = Some(reader),
+            Err(e) => {
+                drop((stdin, stdout));
+                return Err(
+                    finder.stop_after_failed_spawn(std::io::Error::other(format!(
+                        "could not start the reader for its error output: {e}"
+                    ))),
+                );
+            }
+        }
+        Ok((finder, stdin, stdout))
+    }
+
+    /// The child was started but its start could not be finished: stop it
+    /// (no QUIT channel exists yet, so the one SIGTERM) and say how.
+    fn stop_after_failed_spawn(mut self, error: std::io::Error) -> SpawnError {
+        let stop = self.stop(None, Duration::ZERO, Duration::from_secs(5));
+        log::warn!("cheat finder: a started child was stopped after its start failed: {stop:?}");
+        SpawnError {
+            error,
+            stop: Some(stop),
+        }
     }
 
     /// True once the child has exited by itself (or cannot be observed, so

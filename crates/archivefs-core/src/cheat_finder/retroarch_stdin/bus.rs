@@ -318,6 +318,15 @@ impl PrivateBus {
         let (mut child, _stdin, stdout) = match FinderChild::spawn(daemon, &args, &[]) {
             Ok(spawned) => spawned,
             Err(e) => {
+                // Remove the folder only when no daemon can still be using it.
+                if e.may_still_run() {
+                    return Err(format!(
+                        "could not start {}: {e}; the bus may still be running, so its folder {} \
+                         is kept",
+                        daemon.display(),
+                        folder.dir.display()
+                    ));
+                }
                 folder.remove();
                 return Err(format!("could not start {}: {e}", daemon.display()));
             }

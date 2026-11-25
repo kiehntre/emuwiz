@@ -417,7 +417,12 @@ pub(super) fn seed_check(
 pub enum FinderStartError {
     Scratch(String),
     Config(String),
-    Spawn(std::io::Error),
+    /// RetroArch could not be started; `bus` is how the private bus
+    /// (already running) was stopped.
+    Spawn {
+        error: super::SpawnError,
+        bus: StopOutcome,
+    },
     /// The private bus could not be started.
     Bus(String),
     /// RetroArch started but the session could not be set up; it was stopped.
@@ -425,6 +430,8 @@ pub enum FinderStartError {
         error: archivefs_memscan::BackendError,
         stop: StopOutcome,
         stderr: Vec<u8>,
+        /// How the private bus was stopped.
+        bus: StopOutcome,
     },
 }
 
@@ -433,7 +440,7 @@ impl fmt::Display for FinderStartError {
         match self {
             Self::Scratch(m) => write!(f, "scratch folder: {m}"),
             Self::Config(m) => write!(f, "finder config: {m}"),
-            Self::Spawn(e) => write!(f, "could not start RetroArch: {e}"),
+            Self::Spawn { error, .. } => write!(f, "could not start RetroArch: {error}"),
             Self::Bus(m) => write!(f, "private D-Bus: {m}"),
             Self::Connect { error, stop, .. } => {
                 write!(
@@ -986,9 +993,10 @@ impl FinderSession {
             .pairs(&launch.scratch.join("home"), bus.address());
         let (mut child, stdin, stdout) = match FinderChild::spawn(&launch.program, &args, &env) {
             Ok(spawned) => spawned,
-            Err(e) => {
-                let _ = bus.stop();
-                return Err(FinderStartError::Spawn(e));
+            Err(error) => {
+                let bus = bus.stop();
+                log::info!("cheat finder: private bus stopped: {bus:?}");
+                return Err(FinderStartError::Spawn { error, bus });
             }
         };
         let link = Link::new(stdin, stdout);
@@ -1013,6 +1021,7 @@ impl FinderSession {
                     error,
                     stop,
                     stderr,
+                    bus: bus_stop,
                 })
             }
         }

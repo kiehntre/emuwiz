@@ -65,6 +65,62 @@ pub struct FinderArgs {
     pub diagnostics: bool,
 }
 
+/// `$XDG_CACHE_HOME/emuwiz/cheat-finder` (absolute values only), else
+/// `$HOME/.cache/emuwiz/cheat-finder`.
+pub fn default_scratch_parent() -> Result<PathBuf, String> {
+    let base = match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
+        Some(p) if p.is_absolute() => p,
+        _ => match std::env::var_os("HOME").map(PathBuf::from) {
+            Some(h) if h.is_absolute() => h.join(".cache"),
+            _ => return Err("neither XDG_CACHE_HOME nor HOME is an absolute path".into()),
+        },
+    };
+    Ok(base.join("emuwiz").join("cheat-finder"))
+}
+
+/// The folder the session folder goes in.
+///
+/// - Given with `--scratch-parent`: used exactly as given, never created and
+///   never resolved, so the cleanup's strict real-path check refuses a path
+///   that runs through a link.
+/// - The default: created (0700) if missing, resolved once to its real path,
+///   and required to be a directory owned by this user. A home or cache
+///   folder that is itself a link therefore still works, and only the
+///   resolved path is used from here on.
+pub fn scratch_parent(
+    given: Option<PathBuf>,
+    default: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = given {
+        return Ok(p);
+    }
+    let path = default()?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let real = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_dir() || std::os::unix::fs::MetadataExt::uid(&meta) != me {
+        return Err(format!(
+            "{} is not a folder owned by this user, so the finder will not use it",
+            real.display()
+        ));
+    }
+    if real != path {
+        log::info!(
+            "cheat finder: scratch parent {} resolved to {}",
+            path.display(),
+            real.display()
+        );
+    }
+    Ok(real)
+}
+
 /// Most lines kept from each RetroArch output source.
 pub const OUTPUT_TAIL_LINES: usize = 40;
 /// Most bytes read from the end of each log file.
@@ -1134,6 +1190,43 @@ pub fn closing_notice(retroarch: &StopOutcome, discard: &Discard) -> String {
     }
 }
 
+/// True when part of a failed start may still be running, so its scratch
+/// folder must be kept: RetroArch or the private bus not confirmed stopped,
+/// or a bus that failed to start (as at close, both must be confirmed
+/// stopped before anything is discarded).
+fn start_may_still_run(e: &FinderStartError) -> bool {
+    match e {
+        FinderStartError::Connect { stop, bus, .. } => !stopped(stop) || !stopped(bus),
+        FinderStartError::Spawn { error, bus } => error.may_still_run() || !stopped(bus),
+        FinderStartError::Bus(_) => true,
+        FinderStartError::Scratch(_) | FinderStartError::Config(_) => false,
+    }
+}
+
+/// The closing reply of a start that failed after its scratch folder was
+/// made. `scratch_removed` is true only when the folder is gone.
+fn start_failure_closing(discard: Discard) -> Reply {
+    let removed = matches!(discard, Discard::Removed { .. });
+    let text = match discard {
+        Discard::Removed { .. } => {
+            "Scratch data was discarded. Your real saves were not touched.".to_string()
+        }
+        Discard::Kept { folder, reason } => format!(
+            "Scratch data was kept in {} ({reason}). Your real saves were not touched.",
+            folder.display()
+        ),
+        Discard::PartlyRemoved { folder, reason, .. } => format!(
+            "Scratch data was only partly removed from {} ({reason}). Your real saves were not \
+             touched.",
+            folder.display()
+        ),
+    };
+    Reply {
+        json: json!({"event": "closed", "notice": text, "scratch_removed": removed}),
+        text,
+    }
+}
+
 fn finish(stop: &SessionStop, scratch: ScratchFolder) -> Reply {
     let discard = if stopped(&stop.retroarch) && stopped(&stop.bus) {
         scratch.discard()
@@ -1225,35 +1318,25 @@ impl FinderRun {
                     };
                     retroarch_output_tail(&scratch.scratch(), stderr, OUTPUT_TAIL_LINES)
                 });
-                // Discard only when nothing of the session can still be running.
-                let discard = match &e {
-                    FinderStartError::Connect { stop, .. } if !stopped(stop) => None,
-                    FinderStartError::Bus(_) => None,
-                    _ => Some(scratch.discard()),
-                };
-                let closing = discard.map(|d| {
-                    let text = match d {
-                        Discard::Removed { .. } => {
-                            "Scratch data was discarded. Your real saves were not touched.".to_string()
-                        }
-                        Discard::Kept { folder, reason } => format!(
-                            "Scratch data was kept in {} ({reason}). Your real saves were not touched.",
-                            folder.display()
-                        ),
-                        Discard::PartlyRemoved { folder, reason, .. } => format!(
-                            "Scratch data was only partly removed from {} ({reason}). Your real \
-                             saves were not touched.",
-                            folder.display()
-                        ),
-                    };
-                    Reply {
-                        json: json!({"event": "closed", "notice": text}),
-                        text,
+                // Discard only when nothing of the session can still be
+                // running; otherwise keep the folder and say where it is.
+                let discard = if start_may_still_run(&e) {
+                    let folder = scratch.folder().to_path_buf();
+                    log::warn!(
+                        "cheat finder: scratch folder kept after a failed start, the session \
+                         may still be running"
+                    );
+                    drop(scratch);
+                    Discard::Kept {
+                        folder,
+                        reason: "the session may still be running".into(),
                     }
-                });
+                } else {
+                    scratch.discard()
+                };
                 return Err(StartFailure {
                     reason: e.to_string(),
-                    closing,
+                    closing: Some(start_failure_closing(discard)),
                     diagnostics,
                 });
             }
@@ -1327,6 +1410,82 @@ mod tests {
     use archivefs_memscan::testing::{FakeBackend, FrameCounter};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    #[test]
+    fn a_failed_start_keeps_the_folder_unless_retroarch_and_the_bus_are_both_stopped() {
+        let gone = || StopOutcome::AlreadyExited(ExitStatus::from_raw(0));
+        let running = || StopOutcome::StillRunning { pid: 1 };
+        let spawn = |bus| FinderStartError::Spawn {
+            error: super::super::retroarch_stdin::SpawnError {
+                error: std::io::Error::other("no such file"),
+                stop: None,
+            },
+            bus,
+        };
+        // RetroArch was started, then its start failed and it was stopped.
+        let started = |stop, bus| FinderStartError::Spawn {
+            error: super::super::retroarch_stdin::SpawnError {
+                error: std::io::Error::other("no reader thread"),
+                stop: Some(stop),
+            },
+            bus,
+        };
+        assert!(!start_may_still_run(&spawn(gone())));
+        assert!(start_may_still_run(&spawn(running())));
+        assert!(start_may_still_run(&spawn(StopOutcome::Failed(
+            "wait".into()
+        ))));
+        assert!(!start_may_still_run(&started(gone(), gone())));
+        assert!(start_may_still_run(&started(running(), gone())));
+        assert!(start_may_still_run(&started(
+            StopOutcome::Failed("wait".into()),
+            gone()
+        )));
+        assert!(start_may_still_run(&started(gone(), running())));
+        let connect = |stop, bus| FinderStartError::Connect {
+            error: archivefs_memscan::BackendError::Timeout,
+            stop,
+            stderr: Vec::new(),
+            bus,
+        };
+        assert!(!start_may_still_run(&connect(gone(), gone())));
+        assert!(start_may_still_run(&connect(gone(), running())));
+        assert!(start_may_still_run(&connect(running(), gone())));
+        assert!(start_may_still_run(&connect(
+            gone(),
+            StopOutcome::Failed("wait".into())
+        )));
+        assert!(start_may_still_run(&connect(
+            StopOutcome::Failed("wait".into()),
+            gone()
+        )));
+        assert!(start_may_still_run(&FinderStartError::Bus("x".into())));
+        assert!(!start_may_still_run(&FinderStartError::Config("x".into())));
+    }
+
+    #[test]
+    fn a_failed_start_says_removed_only_when_the_folder_is_gone() {
+        let removed = start_failure_closing(Discard::Removed {
+            files: 1,
+            dirs: 1,
+            links: 0,
+            bytes: 1,
+        });
+        assert_eq!(removed.json["scratch_removed"], true);
+        let kept = start_failure_closing(Discard::Kept {
+            folder: PathBuf::from("/s/session-1"),
+            reason: "the session may still be running".into(),
+        });
+        assert_eq!(kept.json["scratch_removed"], false);
+        assert!(kept.text.contains("kept in /s/session-1"), "{}", kept.text);
+        let partly = start_failure_closing(Discard::PartlyRemoved {
+            folder: PathBuf::from("/s/session-2"),
+            reason: "a file could not be removed".into(),
+            remaining: None,
+        });
+        assert_eq!(partly.json["scratch_removed"], false);
+        assert!(partly.text.contains("/s/session-2"), "{}", partly.text);
+    }
 
     fn spectrum_fake() -> FakeBackend {
         let mut ram = vec![0u8; 0x1_0000];

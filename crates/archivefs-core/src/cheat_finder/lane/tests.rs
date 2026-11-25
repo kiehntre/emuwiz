@@ -209,6 +209,120 @@ fn a_session_starts_answers_and_closes_the_normal_way() {
 }
 
 #[test]
+fn a_send_after_close_is_refused_and_never_ends_the_lane() {
+    let (mut lane, seen, _) = lane_with(
+        7,
+        Behaviour {
+            slow: Some(Duration::from_millis(300)),
+            ..Behaviour::default()
+        },
+    );
+    started(&mut lane);
+    // A request is out when Stop is pressed.
+    lane.send(Command::List(5)).unwrap();
+    lane.close();
+    assert_eq!(lane.send(Command::List(5)), Err(Refused::Closing));
+    assert!(!lane.ended());
+    // The answer already on its way still arrives; the lane is not ended
+    // by it, and still sends nothing.
+    assert!(matches!(next(&mut lane), LaneEvent::Answer { .. }));
+    assert!(!lane.ended());
+    assert_eq!(lane.send(Command::List(5)), Err(Refused::Closing));
+    // Only the reported end ends it, after the close has run once.
+    let LaneEvent::Ended { why, .. } = next(&mut lane) else {
+        panic!("expected Ended");
+    };
+    assert_eq!(why, EndReason::Asked);
+    assert!(lane.ended());
+    assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.commands.lock().unwrap().len(), 1);
+    assert_eq!(lane.send(Command::List(5)), Err(Refused::Ended));
+}
+
+#[test]
+fn closing_while_it_starts_refuses_sends_until_the_reported_end() {
+    let (mut lane, seen, _) = lane_with(7, Behaviour::default());
+    lane.close();
+    assert_eq!(lane.send(start_search()), Err(Refused::Closing));
+    assert!(!lane.ended());
+    loop {
+        match next(&mut lane) {
+            LaneEvent::Started { .. } => assert!(!lane.ended()),
+            LaneEvent::Ended { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(lane.ended());
+    wait_closed(&seen, 1);
+}
+
+#[test]
+fn a_lane_whose_thread_could_not_start_reports_a_failed_start() {
+    let (events_tx, events) = mpsc::channel();
+    let (to_worker, _msgs) = mpsc::channel();
+    let mut lane = FinderLane {
+        session: 7,
+        next_request: 1,
+        waiting: None,
+        last_round: None,
+        started: false,
+        ended: false,
+        to_worker: Some(to_worker),
+        events,
+        stale: 0,
+    };
+    lane.not_spawned(&events_tx);
+    drop(events_tx);
+    // Not ended until the report is read; nothing can be sent.
+    assert!(!lane.ended());
+    assert_eq!(lane.send(start_search()), Err(Refused::Closing));
+    let got = lane.poll();
+    assert!(
+        matches!(
+            got.as_slice(),
+            [LaneEvent::StartFailed { session: 7, failure }] if failure.closing.is_none()
+        ),
+        "{got:?}"
+    );
+    assert!(lane.ended());
+    assert!(lane.poll().is_empty());
+}
+
+#[test]
+fn a_send_to_a_gone_thread_is_refused_and_poll_reports_the_end() {
+    let (events_tx, events) = mpsc::channel::<LaneEvent>();
+    let (to_worker, msgs) = mpsc::channel();
+    drop(msgs);
+    drop(events_tx);
+    let mut lane = FinderLane {
+        session: 7,
+        next_request: 1,
+        waiting: None,
+        last_round: None,
+        started: true,
+        ended: false,
+        to_worker: Some(to_worker),
+        events,
+        stale: 0,
+    };
+    assert_eq!(lane.send(Command::List(5)), Err(Refused::Ended));
+    // The send does not end the lane; only the reported end does.
+    assert!(!lane.ended());
+    let got = lane.poll();
+    assert!(
+        matches!(
+            got.as_slice(),
+            [LaneEvent::Ended {
+                why: EndReason::Failed,
+                ..
+            }]
+        ),
+        "{got:?}"
+    );
+    assert!(lane.ended());
+}
+
+#[test]
 fn one_request_at_a_time_and_quit_is_not_a_request() {
     let (mut lane, _, _) = lane_with(
         7,
@@ -397,6 +511,23 @@ fn a_failure_while_closing_says_nothing_was_deleted() {
         "{}",
         closing.text
     );
+}
+
+#[test]
+fn a_crash_during_start_is_reported_as_kept_never_as_nothing_started() {
+    let mut lane = FinderLane::start_with(
+        7,
+        || -> Result<Fake, StartFailure> { panic!("crash while starting") },
+        || {},
+    );
+    let LaneEvent::StartFailed { failure, .. } = next(&mut lane) else {
+        panic!("expected StartFailed");
+    };
+    let closing = failure.closing.expect("a closing note");
+    assert_eq!(closing.json["scratch_removed"], false);
+    assert_eq!(closing.text, STARTER_PANIC_NOTICE);
+    assert!(closing.text.contains("may still be running"));
+    assert!(lane.ended());
 }
 
 #[test]

@@ -6,12 +6,12 @@
 //! prints help.
 
 use std::env;
-use std::fs::DirBuilder;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use archivefs_core::cheat_finder::finder::{FinderArgs, FinderRun, Mode, Reply};
+use archivefs_core::cheat_finder::finder::{
+    FinderArgs, FinderRun, Mode, Reply, default_scratch_parent, scratch_parent,
+};
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
@@ -150,61 +150,6 @@ fn absolute(value: &str) -> PathBuf {
     } else {
         env::current_dir().map(|d| d.join(&path)).unwrap_or(path)
     }
-}
-
-/// `$XDG_CACHE_HOME/emuwiz/cheat-finder` (absolute values only), else
-/// `$HOME/.cache/emuwiz/cheat-finder`.
-fn default_scratch_parent() -> Result<PathBuf, String> {
-    let base = match env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
-        Some(p) if p.is_absolute() => p,
-        _ => match env::var_os("HOME").map(PathBuf::from) {
-            Some(h) if h.is_absolute() => h.join(".cache"),
-            _ => return Err("neither XDG_CACHE_HOME nor HOME is an absolute path".into()),
-        },
-    };
-    Ok(base.join("emuwiz").join("cheat-finder"))
-}
-
-/// The folder the session folder goes in.
-///
-/// - Given with `--scratch-parent`: used exactly as given, never created and
-///   never resolved, so the cleanup's strict real-path check refuses a path
-///   that runs through a link.
-/// - The default: created (0700) if missing, resolved once to its real path,
-///   and required to be a directory owned by this user. A home or cache
-///   folder that is itself a link therefore still works, and only the
-///   resolved path is used from here on.
-fn scratch_parent(
-    given: Option<PathBuf>,
-    default: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = given {
-        return Ok(p);
-    }
-    let path = default()?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let real = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = std::fs::symlink_metadata(&real).map_err(|e| format!("{}: {e}", real.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
-    if !meta.is_dir() || std::os::unix::fs::MetadataExt::uid(&meta) != me {
-        return Err(format!(
-            "{} is not a folder owned by this user, so the finder will not use it",
-            real.display()
-        ));
-    }
-    if real != path {
-        log::info!(
-            "cheat finder: scratch parent {} resolved to {}",
-            path.display(),
-            real.display()
-        );
-    }
-    Ok(real)
 }
 
 fn real_file(path: &Path, what: &str) -> Result<(), String> {

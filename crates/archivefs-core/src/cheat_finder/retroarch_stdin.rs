@@ -32,7 +32,7 @@ pub use backend::{
 };
 pub use child::{
     CLOSED_NOTICE, FORCE_CLOSED_NOTICE, FinderChild, NOT_CLOSED_NOTICE, QUIT_WAIT,
-    STOPPED_UNEXPECTEDLY_NOTICE, StopOutcome, TERM_WAIT,
+    STOPPED_UNEXPECTEDLY_NOTICE, SpawnError, StopOutcome, TERM_WAIT,
 };
 pub use session::{
     COPY_LIMIT, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,

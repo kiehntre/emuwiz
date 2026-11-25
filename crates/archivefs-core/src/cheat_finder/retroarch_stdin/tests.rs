@@ -1255,7 +1255,78 @@ fn child_gets_exactly_the_given_environment_and_never_a_proxy() {
 #[test]
 fn relative_program_is_refused() {
     let err = FinderChild::spawn(Path::new("sh"), &[], &[]).err().unwrap();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(err.error.kind(), std::io::ErrorKind::InvalidInput);
+    // Nothing was started, so nothing can still run.
+    assert!(err.stop.is_none() && !err.may_still_run());
+}
+
+/// Sets the test-only seam for this thread only, and always clears it.
+fn with_no_stderr_thread<T>(f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            super::child::FAIL_STDERR_READER.with(|fail| fail.set(false));
+        }
+    }
+    super::child::FAIL_STDERR_READER.with(|fail| fail.set(true));
+    let _clear = Clear;
+    f()
+}
+
+#[test]
+fn a_failure_after_the_child_started_stops_it_and_reports_how() {
+    // The process starts, then the reader thread "cannot be created": the
+    // child is stopped (no QUIT channel yet, so the one SIGTERM) and the
+    // error says how, so the caller can decide whether to keep its folder.
+    let err = with_no_stderr_thread(|| {
+        FinderChild::spawn(
+            Path::new("/bin/sh"),
+            &[OsString::from("-c"), OsString::from("exec sleep 30")],
+            &[(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+        )
+        .err()
+        .unwrap()
+    });
+    assert!(
+        err.error
+            .to_string()
+            .contains("reader for its error output"),
+        "{err}"
+    );
+    assert!(
+        matches!(
+            err.stop,
+            Some(StopOutcome::ForceClosed(_) | StopOutcome::AlreadyExited(_))
+        ),
+        "{err}"
+    );
+    assert!(!err.may_still_run());
+    // The seam is gone again: a normal start works.
+    let (mut child, _stdin, _out) = FinderChild::spawn(
+        Path::new("/bin/sh"),
+        &[OsString::from("-c"), OsString::from("exit 0")],
+        &[],
+    )
+    .unwrap();
+    let stop = child.stop(None, Duration::ZERO, Duration::from_secs(5));
+    assert!(
+        !matches!(stop, StopOutcome::StillRunning { .. }),
+        "{stop:?}"
+    );
+}
+
+#[test]
+fn a_started_child_not_confirmed_stopped_may_still_run() {
+    let err = super::SpawnError {
+        error: std::io::Error::other("x"),
+        stop: Some(StopOutcome::StillRunning { pid: 1 }),
+    };
+    assert!(err.may_still_run());
+    let err = super::SpawnError {
+        error: std::io::Error::other("x"),
+        stop: Some(StopOutcome::Failed("wait".into())),
+    };
+    assert!(err.may_still_run());
 }
 
 // ---------------- session config and environment ----------------

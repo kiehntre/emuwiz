@@ -141,6 +141,8 @@ pub enum Refused {
     Ended,
     /// `quit` is not a request: use [`FinderLane::close`].
     UseClose,
+    /// Close was asked; the session's end follows. Nothing more is sent.
+    Closing,
 }
 
 enum Msg {
@@ -161,6 +163,10 @@ pub struct FinderLane {
     stale: u64,
 }
 
+/// The closing note of a start that panicked.
+pub const STARTER_PANIC_NOTICE: &str = "The game may still be running; its temporary folder, if \
+     one was made, is kept. Your real saves were not touched.";
+
 impl FinderLane {
     /// Starts a finder session on a new thread. `session` is the caller's
     /// number for it (a new one for every start); `wake` is called after
@@ -177,6 +183,7 @@ impl FinderLane {
     {
         let (to_worker, msgs) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
+        let failed_tx = events_tx.clone();
         let spawned = thread::Builder::new()
             .name("cheat-finder-lane".into())
             .spawn(move || worker(session, starter, msgs, events_tx, wake));
@@ -192,12 +199,25 @@ impl FinderLane {
             stale: 0,
         };
         if let Err(e) = spawned {
-            // Nothing was started: the starter never ran.
-            lane.ended = true;
-            lane.to_worker = None;
             log::warn!("cheat finder: could not start its worker thread: {e}");
+            lane.not_spawned(&failed_tx);
         }
         lane
+    }
+
+    /// The worker thread could not be started, so the starter never ran:
+    /// the lane reports that as a failed start (nothing started, nothing to
+    /// close), and ends only when that report is read, like any other end.
+    fn not_spawned(&mut self, events: &Sender<LaneEvent>) {
+        self.to_worker = None;
+        let _ = events.send(LaneEvent::StartFailed {
+            session: self.session,
+            failure: StartFailure {
+                reason: "The finder could not start its worker; nothing was started.".into(),
+                closing: None,
+                diagnostics: None,
+            },
+        });
     }
 
     pub fn session(&self) -> u64 {
@@ -226,6 +246,11 @@ impl FinderLane {
         if cmd == Command::Quit {
             return Err(Refused::UseClose);
         }
+        let Some(to_worker) = self.to_worker.as_ref() else {
+            // Close was asked. Only the end the lane's thread reports may
+            // end the lane, so its close is never cut short.
+            return Err(Refused::Closing);
+        };
         if !self.started {
             return Err(Refused::Starting);
         }
@@ -233,12 +258,9 @@ impl FinderLane {
             return Err(Refused::Busy);
         }
         let request = self.next_request;
-        let sent = self
-            .to_worker
-            .as_ref()
-            .is_some_and(|tx| tx.send(Msg::Run { request, cmd }).is_ok());
-        if !sent {
-            self.ended = true;
+        if to_worker.send(Msg::Run { request, cmd }).is_err() {
+            // The thread is gone: `poll` reports how it ended (or that it
+            // ended without a word); only that ends the lane.
             return Err(Refused::Ended);
         }
         self.next_request += 1;
@@ -418,11 +440,22 @@ fn worker<S, F>(
             return;
         }
         Err(_) => {
+            // How far the start got is unknown: the game may have started
+            // and a temporary folder may exist. Reported as kept, never as
+            // "nothing started".
+            let text = STARTER_PANIC_NOTICE.to_string();
             send(LaneEvent::StartFailed {
                 session,
                 failure: StartFailure {
                     reason: "The finder stopped unexpectedly while starting.".into(),
-                    closing: None,
+                    closing: Some(Reply {
+                        json: json!({
+                            "event": "closed",
+                            "notice": text,
+                            "scratch_removed": false,
+                        }),
+                        text,
+                    }),
                     diagnostics: None,
                 },
             });

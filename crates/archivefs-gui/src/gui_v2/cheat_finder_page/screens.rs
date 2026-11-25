@@ -1,0 +1,419 @@
+//! The Cheat Finder screens (design note section 2): one big button per
+//! screen, the rounds table always under it, the candidates near the end,
+//! advanced details collapsed. Drawing only: every click becomes an
+//! [`Action`] for the page, and the finder slot does the rest.
+
+use eframe::egui::{self, RichText};
+
+use super::launch::{finder_args, game_head};
+use super::{
+    Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, LEAVE_QUESTION,
+    LIKELY_MATCH, LookingFor, NONE_LEFT, Scratch, Screen, UNDO_NOTE, thousands,
+};
+use crate::gui_v2::App;
+use crate::gui_v2::pages::primary;
+use crate::gui_v2::routes::Route;
+
+impl App {
+    /// `Route::CheatFinder(game)`.
+    pub(in crate::gui_v2) fn cheat_finder(&mut self, ui: &mut egui::Ui, game_id: i64) {
+        // First, so a pending "Close the game window?" is always shown and
+        // leaving can never be locked.
+        self.finder_leave_dialog(ui);
+        let Some(title) = self.library.game(game_id).map(|g| g.title.clone()) else {
+            ui.label("This game is no longer in the current library.");
+            if self.mods.finder_game() == Some(game_id) && !self.mods.finder_stopping() {
+                ui.label("Its Cheat Finder game window is still open.");
+                if primary(ui, "Close the game") {
+                    self.mods.stop_finder();
+                }
+            }
+            return;
+        };
+        if let Some(other) = self.mods.finder_game().filter(|g| *g != game_id) {
+            self.finder_running_elsewhere(ui, other);
+            return;
+        }
+        let kept = self.mods.finder_page().is_some_and(|p| p.game == game_id);
+        if !kept {
+            // Once per opening, read only.
+            let availability = match self.finder_launch(ui.ctx(), game_id) {
+                Ok(paths) => Availability::for_launch(&paths.core, &game_head(&paths.content)),
+                Err(why) => Availability::CannotLaunch(why),
+            };
+            if let Err(other) = self.mods.open_finder_page(game_id, || availability) {
+                self.finder_running_elsewhere(ui, other);
+                return;
+            }
+        }
+        ui.heading(format!("Find a value: {title}"));
+        let Some(page) = self.mods.finder_page() else {
+            return;
+        };
+        let action = page_ui(ui, page);
+        if let Some(action) = action {
+            self.finder_act(ui.ctx(), game_id, action);
+        }
+    }
+
+    fn finder_act(&mut self, ctx: &egui::Context, game_id: i64, action: Action) {
+        if action == Action::StartAgain && !self.mods.finder_running() {
+            // Check the launch again: the person may have fixed something.
+            self.mods.forget_finder_page();
+            return;
+        }
+        // Only a start needs the launch paths; read them fresh then.
+        let paths = matches!(action, Action::Start).then(|| self.finder_launch(ctx, game_id));
+        let repaint = ctx.clone();
+        self.mods.finder_act(
+            action,
+            move |profile, mode| match paths {
+                Some(Ok(paths)) => finder_args(&paths, profile, mode),
+                Some(Err(why)) => Err(why),
+                None => Err("EmuWiz has not checked how this game launches.".into()),
+            },
+            move || repaint.request_repaint(),
+        );
+    }
+
+    fn finder_running_elsewhere(&mut self, ui: &mut egui::Ui, other: i64) {
+        let name = self
+            .library
+            .game(other)
+            .map(|g| g.title.clone())
+            .unwrap_or_else(|| "another game".into());
+        ui.label(format!(
+            "Cheat Finder is running for {name}. Only one game can be searched at a time."
+        ));
+        ui.horizontal(|ui| {
+            if primary(ui, "Open it") {
+                self.go(Route::CheatFinder(other));
+            }
+            if ui.button("Stop it").clicked() {
+                self.mods.stop_finder();
+            }
+        });
+    }
+
+    /// "Close the game window?" while leaving the page with the game open.
+    fn finder_leave_dialog(&mut self, ui: &mut egui::Ui) {
+        if self.finder_leave.is_none() {
+            return;
+        }
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("cheat_finder_leave")).show(ui.ctx(), |ui| {
+            ui.label(LEAVE_QUESTION);
+            ui.horizontal(|ui| {
+                if primary(ui, "Close the game") {
+                    answer = Some(true);
+                }
+                if ui.button("Stay").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(close) = answer {
+            self.answer_finder_leave(close);
+        }
+    }
+}
+
+/// The page body. Returns the click, if any.
+fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
+    let mut action = None;
+    let mut click = |a: Action| action = Some(a);
+    if let Some(error) = &page.error {
+        ui.colored_label(ui.visuals().warn_fg_color, error);
+    }
+    match &page.screen {
+        Screen::Before => before(ui, page, &mut click),
+        Screen::Starting if page.closing => {}
+        Screen::Starting => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Starting the game and checking that frames can be counted…");
+            });
+            stop_link(ui, page, &mut click);
+        }
+        Screen::Setup => setup(ui, page, &mut click),
+        Screen::Playing => {
+            ui.strong("Keep playing");
+            ui.label(
+                "When something happens (or doesn't), wait until the game is back to normal \
+                 (for example, your new ship is on screen), then press the button.",
+            );
+            ui.label(GAME_FOCUS_HINT);
+            if !page.waiting && primary(ui, "Pause and answer") {
+                click(Action::PauseAndAnswer);
+            }
+            stop_link(ui, page, &mut click);
+        }
+        Screen::Answer => {
+            ui.strong("What happened since the last check?");
+            ui.label(GAME_FOCUS_HINT);
+            if !page.waiting {
+                ui.horizontal_wrapped(|ui| {
+                    for (text, answer) in [
+                        ("It went down", Answer::WentDown),
+                        ("It went down by exactly 1", Answer::WentDownByOne),
+                        ("Nothing changed", Answer::NothingChanged),
+                        ("It went up", Answer::WentUp),
+                    ] {
+                        if primary(ui, text) {
+                            click(Action::Answer(answer));
+                        }
+                    }
+                });
+                if ui.button("I'm not sure: skip this one").clicked() {
+                    click(Action::Skip);
+                }
+            }
+            stop_link(ui, page, &mut click);
+        }
+        Screen::Result => {
+            if page.undone {
+                ui.label(UNDO_NOTE);
+            } else if let Some(line) = &page.result_line {
+                ui.strong(line);
+            }
+            if page.places == Some(0) {
+                ui.label(NONE_LEFT);
+            }
+            ui.label(GAME_FOCUS_HINT);
+            if !page.waiting && primary(ui, "Keep playing") {
+                click(Action::KeepPlaying);
+            }
+            stop_link(ui, page, &mut click);
+        }
+        Screen::Probed(report) => {
+            ui.label(report);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Closing the game…");
+            });
+        }
+        Screen::Closed {
+            notice,
+            scratch,
+            probe,
+        } => {
+            if let Some(report) = probe {
+                ui.label(report);
+            }
+            // Only the engine's own words say whether the game stopped.
+            ui.strong(match scratch {
+                Scratch::Removed => {
+                    "The game window was closed and the temporary copy was removed. Your real \
+                     saves were not touched."
+                }
+                Scratch::Kept => "The temporary folder was kept (see below).",
+                Scratch::NothingStarted => "The game did not start.",
+            });
+            ui.label(notice);
+            if primary(ui, "Start again") {
+                click(Action::StartAgain);
+            }
+        }
+    }
+    if page.closing && !matches!(page.screen, Screen::Probed(_)) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Closing the game…");
+        });
+    } else if page.waiting && !matches!(page.screen, Screen::Starting | Screen::Probed(_)) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working…");
+        });
+    }
+    rounds(ui, page, &mut click);
+    candidates(ui, page, &mut click);
+    advanced(ui, page);
+    action
+}
+
+fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    match &page.availability {
+        Availability::Search {
+            profile,
+            limits,
+            other,
+        } => {
+            ui.label(format!("{} · {}", profile.title, profile.status_label()));
+            if let Some(limits) = limits {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Works, with limits: {limits}"),
+                );
+            }
+            if let Some(other) = other
+                && ui.link(format!("Use {} instead", other.title)).clicked()
+            {
+                click(Action::UseOtherProfile);
+            }
+            ui.label(
+                "A separate game window will open. It uses a temporary copy: your real saves \
+                 and settings are not used or changed. Nothing is changed in the game; this \
+                 only looks.",
+            );
+            if !page.waiting && primary(ui, "Start the game") {
+                click(Action::Start);
+            }
+        }
+        Availability::ProbeOnly { profile } => {
+            ui.label(format!(
+                "{}: probe only. Searching is not available for this system yet.",
+                profile.title
+            ));
+            if !page.waiting && primary(ui, "Check that EmuWiz can read this game's memory") {
+                click(Action::Start);
+            }
+        }
+        Availability::NotWorkingYet {
+            profile,
+            alternative,
+        } => {
+            ui.label(format!(
+                "{}: not working yet. A real test got no answer from this core, so the finder \
+                 offers no search and no memory check for it.",
+                profile.title
+            ));
+            if let Some((alt, _)) = alternative
+                && primary(ui, &format!("Use {} instead", alt.title))
+            {
+                click(Action::UseAlternative);
+            }
+        }
+        Availability::NotSupported { profile, reason } => {
+            ui.label(format!("{}: not supported. {reason}", profile.title));
+        }
+        Availability::NoProfile => {
+            ui.label("Cheat Finder can't search this system yet.");
+        }
+        Availability::CannotLaunch(why) => {
+            ui.label(why);
+            if ui.button("Check again").clicked() {
+                click(Action::StartAgain);
+            }
+        }
+    }
+}
+
+fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    ui.strong("The game is running. Set it up.");
+    ui.label("1. Click the game window.");
+    ui.label(format!("2. {GAME_FOCUS_HINT}"));
+    ui.label("3. Start playing until you can see the thing you want to find.");
+    ui.colored_label(
+        ui.visuals().warn_fg_color,
+        "Don't use RetroArch's reset or fast-forward keys while searching.",
+    );
+    ui.label("What are you looking for?");
+    let mut looking = page.looking_for;
+    ui.radio_value(
+        &mut looking,
+        LookingFor::Pictures,
+        "Pictures (like ships or hearts), or I'm not sure",
+    );
+    ui.radio_value(&mut looking, LookingFor::Number, "A number I can see");
+    if looking != page.looking_for {
+        click(Action::LookFor(looking));
+    }
+    if page.looking_for == LookingFor::Number {
+        let mut number = page.number.clone();
+        ui.horizontal(|ui| {
+            ui.label("The number now:");
+            if ui.text_edit_singleline(&mut number).changed() {
+                click(Action::SetNumber(number.clone()));
+            }
+        });
+    }
+    if !page.waiting && primary(ui, "I'm playing. Take the first snapshot.") {
+        click(Action::FirstSnapshot);
+    }
+    stop_link(ui, page, click);
+}
+
+/// Hidden once Stop was pressed: the game is closing.
+fn stop_link(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    if !page.closing && ui.link("Stop").clicked() {
+        click(Action::Close);
+    }
+}
+
+/// The rounds table, always under the button once a search runs.
+fn rounds(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    if page.rounds.is_empty() {
+        return;
+    }
+    ui.separator();
+    egui::Grid::new(("cheat_finder_rounds", page.game))
+        .striped(true)
+        .show(ui, |ui| {
+            ui.strong("Round");
+            ui.strong("Your answer");
+            ui.strong("Places left");
+            ui.end_row();
+            for row in &page.rounds {
+                ui.label(row.round.to_string());
+                ui.label(&row.answer);
+                ui.label(thousands(row.places));
+                ui.end_row();
+            }
+        });
+    if page.undo_available
+        && !page.waiting
+        && matches!(page.screen, Screen::Result | Screen::Answer)
+        && ui.link("Undo my last answer").clicked()
+    {
+        click(Action::Undo);
+    }
+}
+
+/// The candidates, at or below [`CANDIDATES_AT`] places.
+fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    let Some(places) = page.places else {
+        return;
+    };
+    if places == 0 || places > CANDIDATES_AT || page.candidates.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.strong(format!(
+        "The last {}",
+        if places == 1 {
+            "place".to_string()
+        } else {
+            format!("{places} places")
+        }
+    ));
+    for c in &page.candidates {
+        ui.horizontal(|ui| {
+            ui.monospace(format!("{}: {}", c.address, c.history.join(" → ")));
+            if c.down_by_one_each_time {
+                ui.strong(RichText::new("went down by exactly 1 each time"));
+            }
+            if !c.bank_known {
+                ui.weak("memory bank not known");
+            }
+        });
+    }
+    ui.label("Games often store pictures as \"what you see + 1\" or \"minus 1\".");
+    ui.label(LIKELY_MATCH);
+    if page.running() && !page.waiting && primary(ui, "Finish and close the game") {
+        click(Action::Close);
+    }
+}
+
+/// Advanced details, collapsed: what the finder said when it started.
+fn advanced(ui: &mut egui::Ui, page: &FinderPage) {
+    let Some(details) = &page.details else {
+        return;
+    };
+    egui::CollapsingHeader::new("Advanced details")
+        .id_salt(("cheat_finder_details", page.game))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.monospace(details);
+        });
+}

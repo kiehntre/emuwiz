@@ -1,0 +1,722 @@
+//! The Cheat Finder page for one game: its state machine (this file, no
+//! window) and its screens (`screens.rs`).
+//!
+//! The page never talks to RetroArch. It turns a click into at most one
+//! [`Effect`] (start a session, send one command, close), and an event from
+//! the session's lane into the next screen. The finder slot that owns the
+//! session is in `mods.rs` (Tier A): one session at a time, always closed
+//! through the finder's normal quit path.
+//!
+//! Read only: the finder only looks at memory. Nothing is written to the
+//! game, its saves or its settings.
+
+use std::path::{Path, PathBuf};
+
+use archivefs_core::cheat_finder::finder::{Mode, Reply};
+use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
+use archivefs_core::cheat_finder::profiles::{self, CoreProfiles, Profile, Support};
+use archivefs_core::cheat_finder::script::{Command, parse_line};
+use serde_json::Value as Json;
+
+#[path = "cheat_finder_page/launch.rs"]
+pub(super) mod launch;
+#[path = "cheat_finder_page/screens.rs"]
+pub(super) mod screens;
+#[cfg(test)]
+#[path = "cheat_finder_page/tests.rs"]
+mod tests;
+
+/// The candidates screen opens at or below this many places.
+pub(super) const CANDIDATES_AT: u64 = 20;
+
+/// Shown after "Undo my last answer" (owner, G3 note).
+pub(super) const UNDO_NOTE: &str = "Your last answer was taken back. Your next answer covers \
+                                    everything since the check before it.";
+
+/// Shown on the candidates screen.
+pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. Proving it \
+                                       needs the later \"change a value\" stage.";
+
+/// Shown when no place is left.
+pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually one answer came \
+                                    too early. Undo the last answer, or start again.";
+
+/// Always on the setup screen, also with automatic Game Focus (G0 decision).
+pub(super) const GAME_FOCUS_HINT: &str = "Press Scroll Lock so all keys reach the game \
+                                          (RetroArch shows \"Game focus on\").";
+
+/// Asked before leaving the page while the game runs.
+pub(super) const LEAVE_QUESTION: &str =
+    "Close the game window? (Your progress in this search will be lost.)";
+
+/// What the launch check found for this game, read only (nothing started).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LaunchPaths {
+    pub retroarch: PathBuf,
+    pub core: PathBuf,
+    pub content: PathBuf,
+    /// The user's RetroArch config, used read-only as the seed.
+    pub seed_config: Option<PathBuf>,
+}
+
+/// What the page may offer for this game, decided by the launched core
+/// only, never by the system name. Never better than the profile says.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Availability {
+    /// Supported or partly usable: the search. `limits` is the yellow note
+    /// for partly usable; `other` is the 128K profile when the core is
+    /// shared (Fuse), offered as "use 128K instead".
+    Search {
+        profile: &'static Profile,
+        limits: Option<String>,
+        other: Option<&'static Profile>,
+    },
+    /// Only the memory check, no search.
+    ProbeOnly { profile: &'static Profile },
+    /// A real test showed this core does not work yet: no search and no
+    /// probe. `alternative` is another core this game suits (gambatte),
+    /// when it is installed next to this one.
+    NotWorkingYet {
+        profile: &'static Profile,
+        alternative: Option<(&'static Profile, PathBuf)>,
+    },
+    /// Refused before anything starts.
+    NotSupported {
+        profile: &'static Profile,
+        reason: String,
+    },
+    /// No finder profile for the launched core.
+    NoProfile,
+    /// The launch check could not say how this game starts.
+    CannotLaunch(String),
+}
+
+impl Availability {
+    /// From the launched core. `head` is the start of the game file, read
+    /// only to decide whether another core suits it.
+    pub(super) fn for_launch(core: &Path, head: &[u8]) -> Self {
+        match profiles::for_core(core) {
+            CoreProfiles::NoProfile => Self::NoProfile,
+            CoreProfiles::One(p) => Self::for_profile(p, core, head, None),
+            // Fuse: 48K first, with a link to 128K (owner rule).
+            CoreProfiles::Ambiguous(list) => {
+                let first = list
+                    .iter()
+                    .copied()
+                    .find(|p| p.id.contains("48k"))
+                    .unwrap_or(list[0]);
+                let other = list.iter().copied().find(|p| p.id != first.id);
+                Self::for_profile(first, core, head, other)
+            }
+        }
+    }
+
+    /// The person chose this profile's core instead (gambatte for an mgba
+    /// game). Only a profile that may search is offered.
+    fn chosen(p: &'static Profile) -> Self {
+        Self::Search {
+            profile: p,
+            limits: (p.support == Support::PartlyUsable).then(|| limits(p)),
+            other: None,
+        }
+    }
+
+    fn for_profile(
+        p: &'static Profile,
+        core: &Path,
+        head: &[u8],
+        other: Option<&'static Profile>,
+    ) -> Self {
+        if p.not_working_yet {
+            let alternative = p.alternative_for(head).and_then(|alt| {
+                let path = core.with_file_name(format!("{}.so", alt.core_file));
+                path.is_file().then_some((alt, path))
+            });
+            return Self::NotWorkingYet {
+                profile: p,
+                alternative,
+            };
+        }
+        match p.support {
+            Support::Supported => Self::Search {
+                profile: p,
+                limits: None,
+                other,
+            },
+            Support::PartlyUsable => Self::Search {
+                profile: p,
+                limits: Some(limits(p)),
+                other,
+            },
+            Support::ProbeOnly => Self::ProbeOnly { profile: p },
+            Support::NotSupported => Self::NotSupported {
+                profile: p,
+                reason: p
+                    .find_refusal
+                    .unwrap_or("This core cannot be used by the finder.")
+                    .into(),
+            },
+        }
+    }
+}
+
+/// The profile's limits in plain words, for the yellow "Works, with
+/// limits" note.
+fn limits(p: &Profile) -> String {
+    if p.notes.is_empty() {
+        "some checks are not measured.".into()
+    } else {
+        p.notes.join(" ")
+    }
+}
+
+/// What the person is looking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LookingFor {
+    /// A number on screen: the search starts with `exact N`.
+    Number,
+    /// Pictures (ships, hearts) or not sure: the search starts `unknown`.
+    Pictures,
+}
+
+/// The person's answer after "Pause and answer".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    WentDown,
+    WentDownByOne,
+    NothingChanged,
+    WentUp,
+}
+
+impl Answer {
+    fn command_word(self) -> &'static str {
+        match self {
+            Self::WentDown => "decreased",
+            Self::WentDownByOne => "decreased-by 1",
+            Self::NothingChanged => "same",
+            Self::WentUp => "increased",
+        }
+    }
+}
+
+/// A click on the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Action {
+    /// "Start the game" (search), or "Check that EmuWiz can read this
+    /// game's memory" (probe only).
+    Start,
+    /// "use 128K instead" (or back to 48K).
+    UseOtherProfile,
+    /// "Use <gambatte> instead" for a core that is not working yet.
+    UseAlternative,
+    LookFor(LookingFor),
+    SetNumber(String),
+    /// "I'm playing. Take the first snapshot."
+    FirstSnapshot,
+    /// "Pause and answer".
+    PauseAndAnswer,
+    Answer(Answer),
+    /// "I'm not sure: skip this one": resume with no scan.
+    Skip,
+    /// "Keep playing".
+    KeepPlaying,
+    Undo,
+    /// "Finish and close the game", or "Stop".
+    Close,
+    /// "Start again" after the session closed.
+    StartAgain,
+}
+
+/// What the page asks the finder slot to do; at most one per click or
+/// event.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Effect {
+    Start {
+        profile: &'static Profile,
+        mode: Mode,
+    },
+    Send(Command),
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Screen {
+    /// 1. Before you start.
+    Before,
+    /// 2. Starting…
+    Starting,
+    /// 3. The game is running. Set it up.
+    Setup,
+    /// 4. Keep playing.
+    Playing,
+    /// 5. What happened since the last check? (paused)
+    Answer,
+    /// The result of an answer, still paused: "Keep playing".
+    Result,
+    /// The probe's report (probe only), closing afterwards.
+    Probed(String),
+    /// 8. Closed. `probe` keeps the probe's report on screen.
+    Closed {
+        notice: String,
+        scratch: Scratch,
+        probe: Option<String>,
+    },
+}
+
+/// What became of the session's temporary folder, as the engine said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scratch {
+    /// The engine reported it removed (`scratch_removed` true).
+    Removed,
+    /// Kept, or the engine did not say it was removed: never shown as
+    /// removed.
+    Kept,
+    /// The start failed before any folder was made.
+    NothingStarted,
+}
+
+impl Scratch {
+    fn from_closing(closing: &Reply) -> Self {
+        if closing.json["scratch_removed"] == true {
+            Self::Removed
+        } else {
+            Self::Kept
+        }
+    }
+}
+
+/// One row of the rounds table, as the finder reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RoundRow {
+    pub round: u64,
+    pub answer: String,
+    pub places: u64,
+}
+
+/// One candidate place, as the finder reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CandidateRow {
+    pub address: String,
+    /// Its value after every round it was seen in, `?` when unknown.
+    pub history: Vec<String>,
+    pub down_by_one_each_time: bool,
+    pub bank_known: bool,
+}
+
+/// The page for one game.
+#[derive(Debug)]
+pub(super) struct FinderPage {
+    pub game: i64,
+    pub availability: Availability,
+    /// The profile the next start uses (48K or 128K for Fuse).
+    pub profile: Option<&'static Profile>,
+    pub screen: Screen,
+    /// The session this page drives; events of any other are ignored.
+    pub session: Option<u64>,
+    pub mode: Mode,
+    pub looking_for: LookingFor,
+    pub number: String,
+    /// The command that started this search; its value type is used to
+    /// read "went down by exactly 1".
+    search: Option<Command>,
+    /// True while a request is out; the buttons wait for its reply.
+    pub waiting: bool,
+    /// Stop was asked: every reply still on its way is ignored, and only
+    /// the session's end changes the screen.
+    pub closing: bool,
+    pub rounds: Vec<RoundRow>,
+    pub places: Option<u64>,
+    pub result_line: Option<String>,
+    pub candidates: Vec<CandidateRow>,
+    pub undo_available: bool,
+    /// Set after an undo, until the next answer.
+    pub undone: bool,
+    pub error: Option<String>,
+    /// The start reply (limits, frame counting) for the advanced details.
+    pub details: Option<String>,
+    /// The last command sent, so its reply is read correctly.
+    sent: Option<Command>,
+}
+
+impl FinderPage {
+    pub(super) fn new(game: i64, availability: Availability) -> Self {
+        let profile = match &availability {
+            Availability::Search { profile, .. } | Availability::ProbeOnly { profile } => {
+                Some(*profile)
+            }
+            _ => None,
+        };
+        let mode = match availability {
+            Availability::ProbeOnly { .. } => Mode::Probe,
+            _ => Mode::Find,
+        };
+        Self {
+            game,
+            availability,
+            profile,
+            screen: Screen::Before,
+            session: None,
+            mode,
+            looking_for: LookingFor::Pictures,
+            number: String::new(),
+            search: None,
+            waiting: false,
+            closing: false,
+            rounds: Vec::new(),
+            places: None,
+            result_line: None,
+            candidates: Vec::new(),
+            undo_available: false,
+            undone: false,
+            error: None,
+            details: None,
+            sent: None,
+        }
+    }
+
+    /// The game window is open (from start until the session closed).
+    pub(super) fn running(&self) -> bool {
+        !matches!(self.screen, Screen::Before | Screen::Closed { .. })
+    }
+
+    /// Stop was asked for this page's session (here or elsewhere): from now
+    /// on only its end changes the screen.
+    pub(super) fn stopping(&mut self) {
+        if self.running() {
+            self.waiting = true;
+            self.closing = true;
+        }
+    }
+
+    /// The slot accepted a start for `session`.
+    pub(super) fn started_as(&mut self, session: u64) {
+        self.session = Some(session);
+        self.screen = Screen::Starting;
+        self.waiting = true;
+    }
+
+    /// The slot refused a start or a command: shown, nothing else changes.
+    pub(super) fn refused(&mut self, why: impl Into<String>) {
+        if self.closing {
+            // Still closing: keep waiting for the end.
+            return;
+        }
+        self.waiting = false;
+        self.sent = None;
+        if self.screen == Screen::Starting {
+            self.screen = Screen::Before;
+            self.session = None;
+        }
+        self.error = Some(why.into());
+    }
+
+    /// A click. Returns what the slot must do, if anything.
+    pub(super) fn act(&mut self, action: Action) -> Option<Effect> {
+        if self.waiting && !matches!(action, Action::Close) {
+            return None;
+        }
+        self.error = None;
+        match (action, &self.screen) {
+            (Action::UseOtherProfile, Screen::Before) => {
+                if let Availability::Search { profile, other, .. } = &mut self.availability
+                    && let Some(o) = other.take()
+                {
+                    *other = Some(*profile);
+                    *profile = o;
+                    self.profile = Some(o);
+                }
+                None
+            }
+            (Action::UseAlternative, Screen::Before) => {
+                if let Availability::NotWorkingYet {
+                    alternative: Some((alt, _)),
+                    ..
+                } = &self.availability
+                {
+                    let alt = *alt;
+                    self.availability = Availability::chosen(alt);
+                    self.profile = Some(alt);
+                    self.mode = Mode::Find;
+                }
+                None
+            }
+            (Action::LookFor(l), Screen::Setup | Screen::Before) => {
+                self.looking_for = l;
+                None
+            }
+            (Action::SetNumber(n), _) => {
+                self.number = n;
+                None
+            }
+            (Action::Start, Screen::Before) => {
+                let profile = self.profile?;
+                Some(Effect::Start {
+                    profile,
+                    mode: self.mode,
+                })
+            }
+            (Action::StartAgain, Screen::Closed { .. }) => {
+                let availability = self.availability.clone();
+                *self = Self::new(self.game, availability);
+                None
+            }
+            (Action::FirstSnapshot, Screen::Setup) => {
+                let line = match self.looking_for {
+                    LookingFor::Pictures => "start u8 unknown".to_string(),
+                    LookingFor::Number => match self.number.trim().parse::<u32>() {
+                        Ok(n) if n <= 255 => format!("start u8 exact {n}"),
+                        Ok(n) if n <= 65_535 => format!("start u16 exact {n}"),
+                        _ => {
+                            self.error =
+                                Some("Type the number you can see, from 0 to 65535.".into());
+                            return None;
+                        }
+                    },
+                };
+                let effect = self.command(&line);
+                if let Some(Effect::Send(cmd)) = effect {
+                    self.search = Some(cmd);
+                }
+                effect
+            }
+            (Action::PauseAndAnswer, Screen::Playing) => self.command("pause"),
+            (Action::Answer(a), Screen::Answer) => self.command(a.command_word()),
+            (Action::Skip, Screen::Answer) => self.command("play"),
+            (Action::KeepPlaying, Screen::Result) => self.command("play"),
+            (Action::Undo, Screen::Result | Screen::Answer) if self.undo_available => {
+                self.command("undo")
+            }
+            (Action::Close, _) if self.running() => {
+                self.stopping();
+                Some(Effect::Close)
+            }
+            _ => None,
+        }
+    }
+
+    /// One finder command through the finder's own parser.
+    fn command(&mut self, line: &str) -> Option<Effect> {
+        let ty = match self.search {
+            Some(Command::Start { ty, .. }) => Some(ty),
+            _ => None,
+        };
+        match parse_line(line, ty) {
+            Ok(Some(cmd)) => {
+                self.waiting = true;
+                self.sent = Some(cmd);
+                Some(Effect::Send(cmd))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.error = Some(format!("{e:?}"));
+                None
+            }
+        }
+    }
+
+    /// An event from the lane. Returns a follow-up, if any (after the first
+    /// snapshot the game resumes by itself).
+    pub(super) fn on_event(&mut self, event: LaneEvent) -> Option<Effect> {
+        if Some(event.session()) != self.session {
+            // Another (older) session: never enters this search.
+            return None;
+        }
+        if self.closing && matches!(event, LaneEvent::Started { .. } | LaneEvent::Answer { .. }) {
+            // A late reply after Stop: never brings a button back.
+            return None;
+        }
+        match event {
+            LaneEvent::Started { reply, .. } => {
+                self.waiting = false;
+                self.details = Some(reply.text.clone());
+                if self.mode == Mode::Probe {
+                    self.screen = Screen::Probed(reply.text);
+                    self.waiting = true;
+                    self.closing = true;
+                    return Some(Effect::Close);
+                }
+                self.screen = Screen::Setup;
+                None
+            }
+            LaneEvent::StartFailed { failure, .. } => {
+                self.waiting = false;
+                self.closing = false;
+                let mut notice = failure.reason;
+                let scratch = match &failure.closing {
+                    Some(closing) => {
+                        notice.push('\n');
+                        notice.push_str(&closing.text);
+                        Scratch::from_closing(closing)
+                    }
+                    None => Scratch::NothingStarted,
+                };
+                self.screen = Screen::Closed {
+                    notice,
+                    scratch,
+                    probe: None,
+                };
+                None
+            }
+            LaneEvent::Answer { result, .. } => {
+                self.waiting = false;
+                let sent = self.sent.take();
+                match result {
+                    Err(e) => {
+                        self.error = Some(e);
+                        None
+                    }
+                    Ok(reply) => self.on_reply(sent, &reply),
+                }
+            }
+            LaneEvent::Ended { why, closing, .. } => {
+                self.waiting = false;
+                self.closing = false;
+                let mut notice = String::new();
+                if why == EndReason::ChildExited {
+                    notice.push_str("The game window was closed. ");
+                }
+                notice.push_str(&closing.text);
+                let probe = match &self.screen {
+                    Screen::Probed(report) => Some(report.clone()),
+                    _ => None,
+                };
+                self.screen = Screen::Closed {
+                    notice,
+                    scratch: Scratch::from_closing(&closing),
+                    probe,
+                };
+                None
+            }
+        }
+    }
+
+    fn on_reply(&mut self, sent: Option<Command>, reply: &Reply) -> Option<Effect> {
+        match sent {
+            Some(Command::Start { .. }) => {
+                self.read_scan(reply);
+                self.screen = Screen::Playing;
+                // The snapshot paused the game: let it run again.
+                self.command("play")
+            }
+            Some(Command::Pause) => {
+                self.screen = Screen::Answer;
+                None
+            }
+            Some(Command::Play) => {
+                self.screen = Screen::Playing;
+                self.result_line = None;
+                None
+            }
+            Some(Command::Compare(_)) => {
+                let before = self.places;
+                self.read_scan(reply);
+                self.undone = false;
+                self.result_line = self.places.map(|n| match before {
+                    Some(b) => format!("{} left (was {})", places(n), thousands(b)),
+                    None => format!("{} left", places(n)),
+                });
+                self.screen = Screen::Result;
+                None
+            }
+            Some(Command::Undo) => {
+                self.read_scan(reply);
+                self.undone = true;
+                self.result_line = None;
+                self.screen = Screen::Result;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Rounds, places and candidates exactly as the finder reported them.
+    fn read_scan(&mut self, reply: &Reply) {
+        let json = &reply.json;
+        self.places = json["survivors"].as_u64();
+        self.undo_available = json["undo_available"] == true;
+        self.rounds = json["rounds"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| RoundRow {
+                        round: r["round"].as_u64().unwrap_or(0),
+                        answer: answer_words(r["command"].as_str().unwrap_or("")),
+                        places: r["survivors"].as_u64().unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.candidates = match self.places {
+            Some(n) if n <= CANDIDATES_AT => candidates(&json["candidates"]),
+            _ => Vec::new(),
+        };
+    }
+}
+
+fn candidates(json: &Json) -> Vec<CandidateRow> {
+    let mut rows: Vec<CandidateRow> = json
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|c| CandidateRow {
+                    address: c["address"].as_str().unwrap_or("?").to_string(),
+                    history: c["history"]
+                        .as_array()
+                        .map(|h| {
+                            h.iter()
+                                .map(|v| match v {
+                                    Json::Null => "?".to_string(),
+                                    v => v.to_string(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    down_by_one_each_time: c["down_by_one_each_time"] == true,
+                    bank_known: c["bank_known"] != false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // "Went down by exactly 1 each time" first; otherwise the finder's order.
+    rows.sort_by_key(|r| !r.down_by_one_each_time);
+    rows
+}
+
+/// The person's answer in their words, from the finder's command text.
+fn answer_words(command: &str) -> String {
+    let c = command.trim();
+    if c.starts_with("start") {
+        "First snapshot".into()
+    } else if c.starts_with("decreased-by") {
+        "Went down by exactly 1".into()
+    } else if c.starts_with("decreased") {
+        "Went down".into()
+    } else if c.starts_with("increased") {
+        "Went up".into()
+    } else if c.starts_with("same") || c.starts_with("unchanged") {
+        "Nothing changed".into()
+    } else {
+        c.to_string()
+    }
+}
+
+fn places(n: u64) -> String {
+    if n == 1 {
+        "1 place".into()
+    } else {
+        format!("{} places", thousands(n))
+    }
+}
+
+/// 48769 -> "48,769".
+pub(super) fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}

@@ -1007,6 +1007,10 @@ pub(super) enum Route {
         section: Section,
         game: i64,
     },
+    /// The Cheat Finder for one game ("Find a value myself"). Never saved
+    /// as a place to reopen: [`migrate_route`] turns it back into the
+    /// game's Mods & Cheats page, so reopening EmuWiz never starts a game.
+    CheatFinder(i64),
 }
 
 impl Route {
@@ -1017,6 +1021,7 @@ impl Route {
             Self::MameWorkflow => Section::Mame,
             Self::TosecInventory => Section::Dat,
             Self::Section(section) | Self::Task { section, .. } => *section,
+            Self::CheatFinder(_) => Section::Mods,
             Self::Game(_) => Section::Games,
             Self::ReviewIdentity(_) => Section::Check,
             Self::QuickRename => Section::Dat,
@@ -1032,6 +1037,7 @@ impl Route {
             Self::Game(id)
             | Self::ReviewIdentity(id)
             | Self::GameCheck(id)
+            | Self::CheatFinder(id)
             | Self::Task { game: id, .. } => Some(*id),
             _ => None,
         }
@@ -1044,6 +1050,7 @@ impl Route {
             Self::Game(_) => Self::Game(new),
             Self::ReviewIdentity(_) => Self::ReviewIdentity(new),
             Self::GameCheck(_) => Self::GameCheck(new),
+            Self::CheatFinder(_) => Self::CheatFinder(new),
             Self::Task { section, .. } => Self::Task {
                 section: *section,
                 game: new,
@@ -1065,6 +1072,14 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
     }
     if matches!(route, Route::QuickRename) {
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
+    }
+    if matches!(route, Route::CheatFinder(_)) {
+        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Cheats".to_string()];
+        if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
+            labels.push(game_title.to_string());
+        }
+        labels.push("Find a value".to_string());
+        return labels;
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];
@@ -1173,10 +1188,14 @@ mod tests {
 /// Migrate routes written by the pre-retirement shell.  `Advanced` used to
 /// be the normal DAT page; it now intentionally names the specialist escape.
 pub(super) fn migrate_route(route: Route) -> Route {
-    if route == Route::Section(Section::Advanced) {
-        Route::Section(Section::Dat)
-    } else {
-        route
+    match route {
+        Route::Section(Section::Advanced) => Route::Section(Section::Dat),
+        // Reopening EmuWiz never starts a game: back to Mods & Cheats.
+        Route::CheatFinder(game) => Route::Task {
+            section: Section::Mods,
+            game,
+        },
+        route => route,
     }
 }
 
