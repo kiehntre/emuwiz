@@ -7,8 +7,8 @@ use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head};
 use super::{
-    Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, LEAVE_QUESTION,
-    LIKELY_MATCH, LookingFor, NONE_LEFT, Scratch, Screen, UNDO_NOTE, thousands,
+    Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, GameState,
+    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, Scratch, Screen, UNDO_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -138,6 +138,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         Screen::Setup => setup(ui, page, &mut click),
         Screen::Playing => {
             ui.strong("Keep playing");
+            game_controls(ui, page, &mut click);
             ui.label(
                 "When something happens (or doesn't), wait until the game is back to normal \
                  (for example, your new ship is on screen), then press the button.",
@@ -150,6 +151,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         }
         Screen::Answer => {
             ui.strong("What happened since the last check?");
+            ui.label(page.game_line());
             ui.label(GAME_FOCUS_HINT);
             if !page.waiting {
                 ui.horizontal_wrapped(|ui| {
@@ -171,6 +173,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             stop_link(ui, page, &mut click);
         }
         Screen::Result => {
+            ui.label(page.game_line());
             if page.undone {
                 ui.label(UNDO_NOTE);
             } else if let Some(line) = &page.result_line {
@@ -300,8 +303,26 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
     }
 }
 
+/// The confirmed game state and, when nothing is on its way, Pause game /
+/// Resume game (both when the state is not known). Setup and Playing only.
+fn game_controls(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(page.game_line());
+        if page.waiting {
+            return;
+        }
+        if page.game_state != GameState::Paused && ui.button("Pause game").clicked() {
+            click(Action::PauseGame);
+        }
+        if page.game_state != GameState::Running && ui.button("Resume game").clicked() {
+            click(Action::ResumeGame);
+        }
+    });
+}
+
 fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
-    ui.strong("The game is running. Set it up.");
+    ui.strong("Set up the search.");
+    game_controls(ui, page, click);
     ui.label("1. Click the game window.");
     ui.label(format!("2. {GAME_FOCUS_HINT}"));
     ui.label("3. Start playing until you can see the thing you want to find.");

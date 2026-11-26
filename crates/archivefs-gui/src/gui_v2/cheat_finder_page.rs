@@ -199,6 +199,16 @@ impl Answer {
     }
 }
 
+/// The game's pause state as the finder last confirmed it. Only a reply
+/// that succeeded sets `Running` or `Paused`; anything else is `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GameState {
+    /// Not confirmed: before the session started, or a command failed.
+    Unknown,
+    Running,
+    Paused,
+}
+
 /// A click on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
@@ -215,6 +225,10 @@ pub(super) enum Action {
     FirstSnapshot,
     /// "Pause and answer".
     PauseAndAnswer,
+    /// "Pause game" (Setup and Playing): pauses, the screen stays.
+    PauseGame,
+    /// "Resume game" (Setup and Playing): resumes, the screen stays.
+    ResumeGame,
     Answer(Answer),
     /// "I'm not sure: skip this one": resume with no scan.
     Skip,
@@ -336,6 +350,11 @@ pub(super) struct FinderPage {
     pub details: Option<String>,
     /// The last command sent, so its reply is read correctly.
     sent: Option<Command>,
+    /// The game's confirmed pause state (see [`GameState`]).
+    pub game_state: GameState,
+    /// The `pause` or `play` on its way came from Pause game / Resume game
+    /// (or the resume after the start): its reply keeps the screen.
+    toggling: bool,
 }
 
 impl FinderPage {
@@ -371,6 +390,8 @@ impl FinderPage {
             error: None,
             details: None,
             sent: None,
+            game_state: GameState::Unknown,
+            toggling: false,
         }
     }
 
@@ -480,6 +501,18 @@ impl FinderPage {
                 effect
             }
             (Action::PauseAndAnswer, Screen::Playing) => self.command("pause"),
+            // Only on Setup and Playing: Answer and Result keep the game
+            // paused so the snapshot stays valid ("Keep playing" resumes).
+            (Action::PauseGame, Screen::Setup | Screen::Playing)
+                if self.game_state != GameState::Paused =>
+            {
+                self.toggle("pause")
+            }
+            (Action::ResumeGame, Screen::Setup | Screen::Playing)
+                if self.game_state != GameState::Running =>
+            {
+                self.toggle("play")
+            }
             (Action::Answer(a), Screen::Answer) => self.command(a.command_word()),
             (Action::Skip, Screen::Answer) => self.command("play"),
             (Action::KeepPlaying, Screen::Result) => self.command("play"),
@@ -491,6 +524,41 @@ impl FinderPage {
                 Some(Effect::Close)
             }
             _ => None,
+        }
+    }
+
+    /// `pause` or `play` whose reply keeps the screen.
+    fn toggle(&mut self, line: &str) -> Option<Effect> {
+        let effect = self.command(line);
+        self.toggling = effect.is_some();
+        effect
+    }
+
+    /// The game line for the live screens: what is on its way, else the
+    /// last confirmed state. Never claims a state before its reply.
+    pub(super) fn game_line(&self) -> String {
+        if self.closing {
+            return "Game: closing…".into();
+        }
+        if self.waiting {
+            return match self.sent {
+                Some(Command::Pause) => "Game: pausing…".into(),
+                Some(Command::Play) => "Game: resuming…".into(),
+                _ => "Game: the finder is taking a snapshot (it pauses the game)…".into(),
+            };
+        }
+        match (self.game_state, &self.screen) {
+            (GameState::Running, _) => "Game: running".into(),
+            (GameState::Paused, Screen::Answer) => "Game: paused by Cheat Finder. It stays \
+                paused until you answer, so the snapshot stays valid."
+                .into(),
+            (GameState::Paused, Screen::Result) => "Game: paused by Cheat Finder. It stays \
+                paused until you press Keep playing."
+                .into(),
+            (GameState::Paused, _) => "Game: paused by Cheat Finder".into(),
+            (GameState::Unknown, _) => {
+                "Game: not known (the last command did not confirm it)".into()
+            }
         }
     }
 
@@ -521,8 +589,11 @@ impl FinderPage {
             // Another (older) session: never enters this search.
             return None;
         }
-        if self.closing && matches!(event, LaneEvent::Started { .. } | LaneEvent::Answer { .. }) {
-            // A late reply after Stop: never brings a button back.
+        if (self.closing || matches!(self.screen, Screen::Closed { .. }))
+            && matches!(event, LaneEvent::Started { .. } | LaneEvent::Answer { .. })
+        {
+            // A late reply after Stop, Back or the end: never brings a
+            // button (or the session) back.
             return None;
         }
         match event {
@@ -535,8 +606,11 @@ impl FinderPage {
                     self.closing = true;
                     return Some(Effect::Close);
                 }
+                // The start leaves the game paused (the adapter measured
+                // pausing); resume it so Setup is what it says.
+                self.game_state = GameState::Paused;
                 self.screen = Screen::Setup;
-                None
+                self.toggle("play")
             }
             LaneEvent::StartFailed { failure, .. } => {
                 self.waiting = false;
@@ -567,12 +641,18 @@ impl FinderPage {
             LaneEvent::Answer { result, .. } => {
                 self.waiting = false;
                 let sent = self.sent.take();
+                let toggling = std::mem::take(&mut self.toggling);
                 match result {
                     Err(e) => {
-                        self.error = Some(e);
+                        // Not confirmed: never report a state it may not be in.
+                        self.game_state = GameState::Unknown;
+                        self.error = Some(format!(
+                            "{e} The game's state is not known; use Pause game or \
+                             Resume game to try again."
+                        ));
                         None
                     }
-                    Ok(reply) => self.on_reply(sent, &reply),
+                    Ok(reply) => self.on_reply(sent, toggling, &reply),
                 }
             }
             LaneEvent::Ended { why, closing, .. } => {
@@ -597,24 +677,33 @@ impl FinderPage {
         }
     }
 
-    fn on_reply(&mut self, sent: Option<Command>, reply: &Reply) -> Option<Effect> {
+    fn on_reply(&mut self, sent: Option<Command>, toggling: bool, reply: &Reply) -> Option<Effect> {
         match sent {
             Some(Command::Start { .. }) => {
                 self.read_scan(reply);
-                self.screen = Screen::Playing;
                 // The snapshot paused the game: let it run again.
+                self.game_state = GameState::Paused;
+                self.screen = Screen::Playing;
                 self.command("play")
             }
             Some(Command::Pause) => {
-                self.screen = Screen::Answer;
+                self.game_state = GameState::Paused;
+                if !toggling {
+                    self.screen = Screen::Answer;
+                }
                 None
             }
             Some(Command::Play) => {
-                self.screen = Screen::Playing;
-                self.result_line = None;
+                self.game_state = GameState::Running;
+                if !toggling {
+                    self.screen = Screen::Playing;
+                    self.result_line = None;
+                }
                 None
             }
             Some(Command::Compare(_)) => {
+                // A compare runs paused and leaves the game paused.
+                self.game_state = GameState::Paused;
                 let before = self.places;
                 self.read_scan(reply);
                 self.undone = false;
@@ -626,6 +715,7 @@ impl FinderPage {
                 None
             }
             Some(Command::Undo) => {
+                self.game_state = GameState::Paused;
                 self.read_scan(reply);
                 self.undone = true;
                 self.result_line = None;
