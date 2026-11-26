@@ -738,3 +738,59 @@ fn late_pause_or_resume_replies_never_revive_the_session() {
     assert_eq!(page.act(Action::ResumeGame), None);
     assert_eq!(page.act(Action::PauseGame), None);
 }
+
+/// Undo never touches the game, so it never turns "not known" into
+/// "paused" (a failed Keep playing, then Undo).
+#[test]
+fn undo_after_a_failed_resume_never_claims_paused() {
+    let mut page = playing();
+    page.act(Action::PauseAndAnswer);
+    page.on_event(answer(3, ok("pause")));
+    page.act(Action::Answer(Answer::WentDown));
+    page.on_event(answer(
+        3,
+        scan(
+            1,
+            9,
+            &[("start u8 unknown", 48_769), ("decreased", 9)],
+            json!([]),
+        ),
+    ));
+    assert_eq!(page.screen, Screen::Result);
+    assert_eq!(
+        page.act(Action::KeepPlaying),
+        Some(Effect::Send(Command::Play))
+    );
+    page.on_event(failed(3, "PAUSE_TOGGLE did not resume the game."));
+    assert_eq!(page.game_state, GameState::Unknown);
+    assert_eq!(page.act(Action::Undo), Some(Effect::Send(Command::Undo)));
+    page.on_event(answer(
+        3,
+        scan(0, 48_769, &[("start u8 unknown", 48_769)], json!([])),
+    ));
+    assert_eq!(page.screen, Screen::Result);
+    assert_eq!(page.game_state, GameState::Unknown);
+    assert!(
+        page.game_line().starts_with("Game: not known"),
+        "{}",
+        page.game_line()
+    );
+}
+
+/// A refused Pause game / Resume game leaves nothing behind: the next
+/// "Pause and answer" still opens the question.
+#[test]
+fn a_refused_toggle_does_not_change_the_next_pause_and_answer() {
+    let mut page = playing();
+    assert_eq!(
+        page.act(Action::PauseGame),
+        Some(Effect::Send(Command::Pause))
+    );
+    page.refused("The finder is busy.");
+    assert_eq!(
+        page.act(Action::PauseAndAnswer),
+        Some(Effect::Send(Command::Pause))
+    );
+    page.on_event(answer(3, ok("pause")));
+    assert_eq!(page.screen, Screen::Answer);
+}

@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::*;
 use crate::gui_v2::activity::visible_jobs;
-use crate::gui_v2::cheat_finder_page::{Action, Availability, Scratch, Screen};
+use crate::gui_v2::cheat_finder_page::{Action, Availability, GameState, Scratch, Screen};
 
 #[derive(Default)]
 struct Seen {
@@ -271,16 +271,22 @@ fn stop_while_a_request_is_out_keeps_the_slot_until_the_session_has_ended() {
     let mut app = fixture(&context);
     let seen = Arc::new(Seen::default());
     start(&mut app, &seen);
+    // Setup, with the automatic resume after the start answered (the fake
+    // answers every request), so the first snapshot can be sent.
     poll_until(&mut app, |app| {
-        app.mods
-            .finder_page()
-            .is_some_and(|p| p.screen == Screen::Setup)
+        app.mods.finder_page().is_some_and(|p| {
+            p.screen == Screen::Setup && !p.waiting && p.game_state == GameState::Running
+        })
     });
     let no_start = |_: &'static archivefs_core::cheat_finder::profiles::Profile, _| {
         Err::<archivefs_core::cheat_finder::finder::FinderArgs, String>("no start".into())
     };
     // The first snapshot is out (200 ms) when Stop is pressed.
     app.mods.finder_act(Action::FirstSnapshot, no_start, || {});
+    assert!(
+        app.mods.finder_page().unwrap().waiting,
+        "the snapshot was sent"
+    );
     app.mods.finder_act(Action::Close, no_start, || {});
     let page = app.mods.finder_page().unwrap();
     assert!(page.closing && page.waiting);
@@ -300,8 +306,8 @@ fn stop_while_a_request_is_out_keeps_the_slot_until_the_session_has_ended() {
     }
     assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
     // The snapshot really was out (its answer arrived late and was ignored:
-    // no round reached the page).
-    assert_eq!(seen.ran.load(Ordering::SeqCst), 1);
+    // no round reached the page). Two requests: the resume, then it.
+    assert_eq!(seen.ran.load(Ordering::SeqCst), 2);
     let page = app.mods.finder_page().unwrap();
     assert!(page.rounds.is_empty());
     assert!(
@@ -378,12 +384,18 @@ fn close_the_game_on_leaving_while_a_request_is_out_keeps_the_page_closing() {
     let seen = Arc::new(Seen::default());
     app.router.go(Route::CheatFinder(GAME));
     start(&mut app, &seen);
+    // Setup, with the automatic resume after the start answered (the fake
+    // answers every request), so the first snapshot can be sent.
     poll_until(&mut app, |app| {
-        app.mods
-            .finder_page()
-            .is_some_and(|p| p.screen == Screen::Setup)
+        app.mods.finder_page().is_some_and(|p| {
+            p.screen == Screen::Setup && !p.waiting && p.game_state == GameState::Running
+        })
     });
     app.mods.finder_act(Action::FirstSnapshot, no_start, || {});
+    assert!(
+        app.mods.finder_page().unwrap().waiting,
+        "the snapshot was sent"
+    );
     app.go(Route::Section(Section::Home));
     app.answer_finder_leave(true);
     let page = app.mods.finder_page().unwrap();
@@ -400,7 +412,8 @@ fn close_the_game_on_leaving_while_a_request_is_out_keeps_the_page_closing() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(seen.ran.load(Ordering::SeqCst), 1);
+    // The resume after the start, then the snapshot.
+    assert_eq!(seen.ran.load(Ordering::SeqCst), 2);
     assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
     assert!(app.mods.finder_page().unwrap().error.is_none());
 }

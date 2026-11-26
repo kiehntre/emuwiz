@@ -424,6 +424,7 @@ impl FinderPage {
         }
         self.waiting = false;
         self.sent = None;
+        self.toggling = false;
         if self.screen == Screen::Starting {
             self.screen = Screen::Before;
             self.session = None;
@@ -715,7 +716,8 @@ impl FinderPage {
                 None
             }
             Some(Command::Undo) => {
-                self.game_state = GameState::Paused;
+                // Undo does not touch the game: the state stays as it was
+                // confirmed (never "paused" after a failed resume).
                 self.read_scan(reply);
                 self.undone = true;
                 self.result_line = None;
