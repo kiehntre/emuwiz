@@ -320,12 +320,47 @@ fn a_failed_start_shows_why_and_the_closing_note() {
             reason: "The core could not be loaded.".into(),
             closing: Some(ok("Scratch data discarded.")),
             diagnostics: None,
+            kept_log: None,
         },
     });
     let Screen::Closed { notice, .. } = &page.screen else {
         panic!("{:?}", page.screen);
     };
     assert!(notice.contains("could not be loaded") && notice.contains("discarded"));
+}
+
+/// Practical acceptance 2026-11-26: the GUI kept none of RetroArch's
+/// output. A failed start shows it under Advanced details (selectable
+/// text) and says where it was kept on disk.
+#[test]
+fn a_failed_start_shows_retroarchs_output_and_where_it_was_kept() {
+    let mut page = spectrum_page();
+    page.act(Action::Start);
+    page.started_as(4);
+    page.on_event(LaneEvent::StartFailed {
+        session: 4,
+        failure: StartFailure {
+            reason: "RetroArch did not set up a finder session: it crashed.".into(),
+            closing: Some(ok(
+                "Scratch data was discarded. RetroArch's output was kept in /k/session-1.log.",
+            )),
+            diagnostics: Some("--- RetroArch standard error (last lines):\nGameMode ERROR".into()),
+            kept_log: Some(Box::new(Ok(PathBuf::from("/k/session-1.log")))),
+        },
+    });
+    let details = page.details.as_deref().unwrap_or_default();
+    assert!(
+        details.starts_with("What RetroArch reported before it stopped:")
+            && details.contains("GameMode ERROR"),
+        "{details}"
+    );
+    let Screen::Closed { notice, .. } = &page.screen else {
+        panic!("{:?}", page.screen);
+    };
+    assert!(notice.contains("kept in /k/session-1.log"), "{notice}");
+    // Start again forgets the old output.
+    page.act(Action::StartAgain);
+    assert!(page.details.is_none());
 }
 
 #[test]
@@ -446,6 +481,7 @@ fn a_failed_start_says_removed_only_when_the_engine_said_so() {
                 reason: "no".into(),
                 closing,
                 diagnostics: None,
+                kept_log: None,
             },
         });
         match page.screen {

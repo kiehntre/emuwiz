@@ -5,6 +5,7 @@
 //! changes a user setting. Results are stage 1 ("address found, not tested").
 
 pub mod finder;
+pub mod kept_log;
 pub mod lane;
 pub mod profiles;
 pub mod retroarch_stdin;

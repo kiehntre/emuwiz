@@ -25,11 +25,12 @@ use archivefs_memscan::{
 };
 use serde_json::{Value as Json, json};
 
+use super::kept_log::{self, KEPT_LOG_LINES};
 use super::profiles::{Area, Basis, Profile, core_stem};
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
-    CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError, SeedCheck,
-    SessionStop, StdinOptions, StopOutcome, WitnessState,
+    CLOSED_NOTICE, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
+    SeedCheck, SessionStop, StdinOptions, StopOutcome, WitnessState,
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
@@ -60,9 +61,14 @@ pub struct FinderArgs {
     /// Diagnostic: no profile frame counter and no counter search, so frame
     /// steps are never verified. Off by default.
     pub blind: bool,
-    /// Diagnostic: on a start failure, keep the tail of RetroArch's output
-    /// (see [`retroarch_output_tail`]). The CLI sets it only with `--debug`.
+    /// On a start failure, return the tail of RetroArch's output (see
+    /// [`retroarch_output_tail`]) for display. The CLI sets it only with
+    /// `--debug`; the GUI always.
     pub diagnostics: bool,
+    /// Where RetroArch's output is kept when a session fails
+    /// ([`kept_log`]); `Err`: why there is no such folder (reported, never
+    /// silently skipped).
+    pub kept_logs: Result<PathBuf, String>,
 }
 
 /// `$XDG_CACHE_HOME/emuwiz/cheat-finder` (absolute values only), else
@@ -126,10 +132,16 @@ pub const OUTPUT_TAIL_LINES: usize = 40;
 /// Most bytes read from the end of each log file.
 const OUTPUT_TAIL_BYTES: u64 = 256 * 1024;
 
+/// Most log files read from `scratch/logs` (each at most 256 KiB), so the
+/// tail is bounded in memory too.
+pub const OUTPUT_TAIL_FILES: usize = 8;
+
 fn last_lines(bytes: &[u8], max_lines: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+    // Shown on screen and kept on disk: never a line that may hold a
+    // credential.
+    kept_log::redact_credentials(&lines[lines.len().saturating_sub(max_lines)..].join("\n"))
 }
 
 /// The last lines of RetroArch's standard error and of each log file in
@@ -163,6 +175,14 @@ pub fn retroarch_output_tail(scratch: &Path, stderr: &[u8], max_lines: usize) ->
         Err(_) => Vec::new(),
     };
     names.sort();
+    if names.len() > OUTPUT_TAIL_FILES {
+        let _ = writeln!(
+            out,
+            "--- {} more log files were not read (at most {OUTPUT_TAIL_FILES})",
+            names.len() - OUTPUT_TAIL_FILES
+        );
+        names.truncate(OUTPUT_TAIL_FILES);
+    }
     for name in names {
         let (Ok(dir), Ok(c_name)) = (&dir, CString::new(name.as_bytes())) else {
             continue;
@@ -1153,10 +1173,7 @@ fn size_text(bytes: u64) -> String {
 /// True when nothing of the session is still running, so its scratch
 /// folder may be discarded.
 pub fn stopped(outcome: &StopOutcome) -> bool {
-    matches!(
-        outcome,
-        StopOutcome::AlreadyExited(_) | StopOutcome::ClosedOnQuit(_) | StopOutcome::ForceClosed(_)
-    )
+    outcome.exited()
 }
 
 /// The closing sentence: the adapter's notice when the scratch folder was
@@ -1178,6 +1195,9 @@ pub fn closing_notice(retroarch: &StopOutcome, discard: &Discard) -> String {
                     "The finder stopped unexpectedly."
                 }
                 StopOutcome::ForceClosed(_) => "The finder had to be force-closed.",
+                StopOutcome::Crashed { .. } => {
+                    "RetroArch crashed by itself; the finder did not close it."
+                }
                 StopOutcome::StillRunning { .. } | StopOutcome::Failed(_) => {
                     "The finder is still running. Please close its window yourself."
                 }
@@ -1199,7 +1219,10 @@ fn start_may_still_run(e: &FinderStartError) -> bool {
         FinderStartError::Connect { stop, bus, .. } => !stopped(stop) || !stopped(bus),
         FinderStartError::Spawn { error, bus } => error.may_still_run() || !stopped(bus),
         FinderStartError::Bus(_) => true,
-        FinderStartError::Scratch(_) | FinderStartError::Config(_) => false,
+        // Refused before anything was started.
+        FinderStartError::Scratch(_)
+        | FinderStartError::Config(_)
+        | FinderStartError::CoreInfo(_) => false,
     }
 }
 
@@ -1267,6 +1290,51 @@ pub struct FinderRun {
     regions: Vec<Region>,
     search: Search,
     pub started: Reply,
+    kept_logs: Result<PathBuf, String>,
+}
+
+/// Keeps RetroArch's output (its standard error and every log in
+/// `scratch/logs`, bounded) before the scratch folder is discarded.
+fn keep_output(
+    dir: &Result<PathBuf, String>,
+    scratch: &ScratchFolder,
+    reason: &str,
+    stderr: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = dir
+        .as_ref()
+        .map_err(|e| format!("there is no folder for kept logs ({e})"))?;
+    let name = scratch
+        .folder()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("the session folder has no name")?;
+    let text = format!(
+        "EmuWiz Cheat Finder: RetroArch output from a failed session\nsession: {name}\n\
+         reason: {reason}\n\n{}\n",
+        retroarch_output_tail(&scratch.scratch(), stderr, KEPT_LOG_LINES)
+    );
+    let kept = kept_log::keep(dir, name, &text);
+    match &kept {
+        Ok(path) => log::info!("cheat finder: RetroArch output kept in {}", path.display()),
+        Err(why) => log::warn!("cheat finder: RetroArch output not kept: {why}"),
+    }
+    kept
+}
+
+/// Adds the kept-log sentence (and its JSON fields) to a closing reply.
+fn with_kept_log(mut reply: Reply, kept: Option<&Result<PathBuf, String>>) -> Reply {
+    if let Some(kept) = kept {
+        reply.text = format!("{} {}", reply.text, kept_log::notice(kept));
+        if let Some(map) = reply.json.as_object_mut() {
+            map.insert("notice".into(), Json::String(reply.text.clone()));
+            match kept {
+                Ok(path) => map.insert("kept_log".into(), json!(path.display().to_string())),
+                Err(why) => map.insert("kept_log_error".into(), json!(why)),
+            };
+        }
+    }
+    reply
 }
 
 /// Why a run did not start, with what happened to its scratch folder.
@@ -1276,6 +1344,10 @@ pub struct StartFailure {
     pub closing: Option<Reply>,
     /// RetroArch's last output, only when [`FinderArgs::diagnostics`] is on.
     pub diagnostics: Option<String>,
+    /// Where RetroArch's output was kept, or why it was not; `None` when
+    /// RetroArch was never started (nothing to keep). Boxed to keep the
+    /// error type small.
+    pub kept_log: Option<Box<Result<PathBuf, String>>>,
 }
 
 impl FinderRun {
@@ -1284,6 +1356,7 @@ impl FinderRun {
             reason,
             closing: None,
             diagnostics: None,
+            kept_log: None,
         };
         if let Some(r) = refusal(args.profile, args.mode) {
             return Err(fail(r.to_string()));
@@ -1310,14 +1383,22 @@ impl FinderRun {
         let mut session = match FinderSession::start(launch) {
             Ok(s) => s,
             Err(e) => {
-                // Read before the scratch folder (and its logs) is discarded.
-                let diagnostics = args.diagnostics.then(|| {
-                    let stderr = match &e {
-                        FinderStartError::Connect { stderr, .. } => stderr.as_slice(),
-                        _ => &[],
-                    };
-                    retroarch_output_tail(&scratch.scratch(), stderr, OUTPUT_TAIL_LINES)
-                });
+                // Read and kept before the scratch folder (and its logs) is
+                // discarded. Only when RetroArch was started: before that
+                // there is no output.
+                let stderr = match &e {
+                    FinderStartError::Connect { stderr, .. } => stderr.as_slice(),
+                    _ => &[],
+                };
+                let diagnostics = args
+                    .diagnostics
+                    .then(|| retroarch_output_tail(&scratch.scratch(), stderr, OUTPUT_TAIL_LINES));
+                let started = matches!(
+                    e,
+                    FinderStartError::Connect { .. } | FinderStartError::Spawn { .. }
+                );
+                let kept_log =
+                    started.then(|| keep_output(&args.kept_logs, &scratch, &e.to_string(), stderr));
                 // Discard only when nothing of the session can still be
                 // running; otherwise keep the folder and say where it is.
                 let discard = if start_may_still_run(&e) {
@@ -1336,8 +1417,12 @@ impl FinderRun {
                 };
                 return Err(StartFailure {
                     reason: e.to_string(),
-                    closing: Some(start_failure_closing(discard)),
+                    closing: Some(with_kept_log(
+                        start_failure_closing(discard),
+                        kept_log.as_ref(),
+                    )),
                     diagnostics,
+                    kept_log: kept_log.map(Box::new),
                 });
             }
         };
@@ -1350,10 +1435,13 @@ impl FinderRun {
                 let diagnostics = args.diagnostics.then(|| {
                     retroarch_output_tail(&scratch.scratch(), &stop.stderr, OUTPUT_TAIL_LINES)
                 });
+                let kept = keep_output(&args.kept_logs, &scratch, &reason, &stop.stderr);
+                let closing = with_kept_log(finish(&stop, scratch), Some(&kept));
                 return Err(StartFailure {
                     reason,
-                    closing: Some(finish(&stop, scratch)),
+                    closing: Some(closing),
                     diagnostics,
+                    kept_log: Some(Box::new(kept)),
                 });
             }
         };
@@ -1370,6 +1458,7 @@ impl FinderRun {
             regions,
             search,
             started,
+            kept_logs: args.kept_logs.clone(),
         })
     }
 
@@ -1393,9 +1482,20 @@ impl FinderRun {
     }
 
     /// Stops RetroArch and its bus, then discards scratch if both stopped.
+    /// Unless RetroArch closed cleanly (exit code 0), its output is kept
+    /// first ([`kept_log`]).
     pub fn close(self) -> Reply {
         let stop = self.session.stop();
-        finish(&stop, self.scratch)
+        let clean = stop.retroarch.notice() == CLOSED_NOTICE;
+        let kept = (!clean).then(|| {
+            keep_output(
+                &self.kept_logs,
+                &self.scratch,
+                &stop.retroarch.describe(),
+                &stop.stderr,
+            )
+        });
+        with_kept_log(finish(&stop, self.scratch), kept.as_ref())
     }
 }
 
@@ -2027,6 +2127,7 @@ mod tests {
             },
             blind: false,
             diagnostics: false,
+            kept_logs: Err("not used by this test".into()),
         })
         .err()
         .unwrap();
@@ -2086,6 +2187,27 @@ mod tests {
         assert!(!t.contains("SECRET"), "a link is never followed: {t}");
         let empty = tempfile::tempdir().unwrap();
         assert!(retroarch_output_tail(empty.path(), b"", 3).contains("no output"));
+    }
+
+    #[test]
+    fn output_tail_reads_a_bounded_number_of_files_and_hides_credentials() {
+        let scratch = tempfile::tempdir().unwrap();
+        let logs = scratch.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        for i in 0..OUTPUT_TAIL_FILES + 3 {
+            std::fs::write(logs.join(format!("log{i:02}.log")), format!("file {i}\n")).unwrap();
+        }
+        let t = retroarch_output_tail(scratch.path(), b"user token=abc123\n", 3);
+        assert!(t.contains("3 more log files were not read"), "{t}");
+        assert_eq!(
+            t.matches("--- RetroArch log ").count(),
+            OUTPUT_TAIL_FILES,
+            "{t}"
+        );
+        assert!(
+            !t.contains("abc123") && t.contains(kept_log::REDACTED_LINE),
+            "{t}"
+        );
     }
 
     #[test]
@@ -2238,5 +2360,71 @@ mod tests {
         assert!(t.contains("only partly removed from /s/session-1"), "{t}");
         assert!(!stopped(&StopOutcome::StillRunning { pid: 1 }));
         assert!(stopped(&StopOutcome::ForceClosed(ExitStatus::from_raw(15))));
+        // A crash has ended: its folder may be discarded (after its output
+        // is kept), and the closing says it crashed by itself.
+        let segv = StopOutcome::Crashed {
+            status: ExitStatus::from_raw(139),
+            after_sigterm: false,
+        };
+        assert!(stopped(&segv));
+        assert!(closing_notice(&segv, &kept).starts_with("RetroArch crashed by itself"));
+    }
+
+    /// Practical acceptance 2026-11-26: the crash's logs were lost with the
+    /// scratch folder. They are kept first, and survive the discard.
+    #[test]
+    fn retroarch_output_is_kept_before_scratch_is_discarded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = std::fs::canonicalize(parent.path()).unwrap();
+        let scratch = ScratchFolder::create(&parent).unwrap();
+        let logs = scratch.scratch().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("retroarch.log"), "[INFO] [Core]: loaded\n").unwrap();
+        let kept_dir = tempfile::tempdir().unwrap();
+        let dir = Ok(kept_dir.path().join("cheat-finder-logs"));
+        let kept = keep_output(&dir, &scratch, "it crashed", b"GameMode ERROR: x\n");
+        let path = kept.clone().unwrap();
+        assert!(matches!(scratch.discard(), Discard::Removed { .. }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        for part in [
+            "reason: it crashed",
+            "GameMode ERROR: x",
+            "[INFO] [Core]: loaded",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // The closing says where, in its text and its JSON.
+        let reply = with_kept_log(
+            start_failure_closing(Discard::Kept {
+                folder: "/s/session-1".into(),
+                reason: "r".into(),
+            }),
+            Some(&kept),
+        );
+        assert!(
+            reply.text.contains("RetroArch's output was kept in"),
+            "{}",
+            reply.text
+        );
+        assert_eq!(reply.json["kept_log"], json!(path.display().to_string()));
+        assert_eq!(reply.json["notice"], json!(reply.text));
+    }
+
+    /// A log that cannot be kept is said plainly, never skipped silently.
+    #[test]
+    fn a_log_that_cannot_be_kept_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = std::fs::canonicalize(parent.path()).unwrap();
+        let scratch = ScratchFolder::create(&parent).unwrap();
+        let kept = keep_output(&Err("HOME is not set".into()), &scratch, "r", b"");
+        let err = kept.clone().unwrap_err();
+        assert!(err.contains("HOME is not set"), "{err}");
+        let reply = with_kept_log(start_failure_closing(scratch.discard()), Some(&kept));
+        assert!(reply.text.contains("could not be kept"), "{}", reply.text);
+        assert!(reply.json["kept_log_error"].is_string());
     }
 }

@@ -486,6 +486,7 @@ fn a_failed_start_through_the_slot_ends_the_page_and_empties_the_slot() {
                         reason: "The core could not be loaded.".into(),
                         closing: None,
                         diagnostics: None,
+                        kept_log: None,
                     })
                 },
                 || {},

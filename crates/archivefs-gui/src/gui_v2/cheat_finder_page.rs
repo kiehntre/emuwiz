@@ -541,6 +541,13 @@ impl FinderPage {
             LaneEvent::StartFailed { failure, .. } => {
                 self.waiting = false;
                 self.closing = false;
+                // RetroArch's last output, under "Advanced details" (where
+                // it can be selected and copied); also kept on disk.
+                if let Some(output) = &failure.diagnostics {
+                    self.details = Some(format!(
+                        "What RetroArch reported before it stopped:\n{output}"
+                    ));
+                }
                 let mut notice = failure.reason;
                 let scratch = match &failure.closing {
                     Some(closing) => {

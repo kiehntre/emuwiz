@@ -33,6 +33,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
@@ -45,8 +46,11 @@ pub const CLOSED_NOTICE: &str =
 /// Shown whenever the finder had to force its session closed.
 pub const FORCE_CLOSED_NOTICE: &str = "The finder had to be force-closed. Scratch data was discarded. Your real saves were not touched.";
 /// Shown when RetroArch exited by itself, or after `QUIT`, with a non-zero
-/// exit code or because of a signal (a crash, for example).
+/// exit code or because of a signal that is not a crash.
 pub const STOPPED_UNEXPECTEDLY_NOTICE: &str = "The finder stopped unexpectedly. Scratch data was discarded. Your real saves were not touched.";
+/// Shown when RetroArch ended on a crash signal (see [`CRASH_SIGNALS`]):
+/// it crashed by itself; the finder did not stop it.
+pub const CRASHED_NOTICE: &str = "RetroArch crashed by itself; the finder did not close it. Scratch data was discarded. Your real saves were not touched.";
 /// Shown when RetroArch is still running after `QUIT` and the one SIGTERM,
 /// or when the stop could not be carried out.
 pub const NOT_CLOSED_NOTICE: &str =
@@ -69,6 +73,14 @@ pub enum StopOutcome {
     ClosedOnQuit(ExitStatus),
     /// It ignored `QUIT` and exited after the one SIGTERM.
     ForceClosed(ExitStatus),
+    /// It ended on a crash signal ([`CRASH_SIGNALS`]), at any point of the
+    /// stop. `after_sigterm`: the finder had already sent its one SIGTERM
+    /// (a crash signal is still the process's own fault, never the
+    /// finder's request, which is SIGTERM only).
+    Crashed {
+        status: ExitStatus,
+        after_sigterm: bool,
+    },
     /// Still running after `QUIT` and the one SIGTERM. Nothing more is sent.
     StillRunning { pid: u32 },
     /// The stop could not be carried out (for example, waiting failed).
@@ -83,8 +95,103 @@ impl StopOutcome {
             Self::AlreadyExited(s) | Self::ClosedOnQuit(s) if s.success() => CLOSED_NOTICE,
             Self::AlreadyExited(_) | Self::ClosedOnQuit(_) => STOPPED_UNEXPECTEDLY_NOTICE,
             Self::ForceClosed(_) => FORCE_CLOSED_NOTICE,
+            Self::Crashed { .. } => CRASHED_NOTICE,
             Self::StillRunning { .. } | Self::Failed(_) => NOT_CLOSED_NOTICE,
         }
+    }
+
+    /// True once the process has certainly ended (any exit status).
+    pub fn exited(&self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyExited(_)
+                | Self::ClosedOnQuit(_)
+                | Self::ForceClosed(_)
+                | Self::Crashed { .. }
+        )
+    }
+
+    /// A plain description for people and logs (never the Rust form).
+    pub fn describe(&self) -> String {
+        fn status_text(s: &ExitStatus) -> String {
+            match (s.code(), s.signal()) {
+                (Some(code), _) => format!("exit code {code}"),
+                (None, Some(sig)) => format!("signal {sig} ({})", signal_name(sig)),
+                _ => "unknown exit status".into(),
+            }
+        }
+        match self {
+            Self::AlreadyExited(s) => format!("RetroArch had already ended ({})", status_text(s)),
+            Self::ClosedOnQuit(s) => format!("RetroArch closed when asked ({})", status_text(s)),
+            Self::ForceClosed(s) => format!(
+                "RetroArch ignored the request to close and was stopped with one SIGTERM ({})",
+                status_text(s)
+            ),
+            Self::Crashed {
+                status,
+                after_sigterm,
+            } => format!(
+                "RetroArch crashed by itself with {}{}",
+                status_text(status),
+                if *after_sigterm {
+                    "; the finder had sent one SIGTERM, but a crash signal is not caused by it"
+                } else {
+                    "; the finder had not asked it to stop"
+                }
+            ),
+            Self::StillRunning { pid } => {
+                format!("RetroArch (process {pid}) is still running; nothing more was sent")
+            }
+            Self::Failed(m) => format!("the finder could not stop RetroArch: {m}"),
+        }
+    }
+
+    /// Re-labels an ended process whose status is a crash signal.
+    fn classified(self, after_sigterm: bool) -> Self {
+        match self {
+            Self::AlreadyExited(status)
+            | Self::ClosedOnQuit(status)
+            | Self::ForceClosed(status)
+                if is_crash(&status) =>
+            {
+                Self::Crashed {
+                    status,
+                    after_sigterm,
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// Signals that mean the process faulted or aborted by itself. The finder
+/// only ever sends SIGTERM, so none of these is its request.
+pub const CRASH_SIGNALS: [libc::c_int; 7] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+    libc::SIGSYS,
+];
+
+fn is_crash(status: &ExitStatus) -> bool {
+    status.signal().is_some_and(|s| CRASH_SIGNALS.contains(&s))
+}
+
+fn signal_name(sig: libc::c_int) -> &'static str {
+    match sig {
+        libc::SIGSEGV => "segmentation fault",
+        libc::SIGBUS => "bus error",
+        libc::SIGILL => "illegal instruction",
+        libc::SIGFPE => "arithmetic fault",
+        libc::SIGABRT => "aborted",
+        libc::SIGTRAP => "trap",
+        libc::SIGSYS => "bad system call",
+        libc::SIGTERM => "terminated",
+        libc::SIGKILL => "killed",
+        _ => "other signal",
     }
 }
 
@@ -112,14 +219,7 @@ impl SpawnError {
     /// True when the child was started and is not confirmed stopped (same
     /// rule as the finder's `stopped`): whatever it may use must be kept.
     pub fn may_still_run(&self) -> bool {
-        self.stop.as_ref().is_some_and(|stop| {
-            !matches!(
-                stop,
-                StopOutcome::AlreadyExited(_)
-                    | StopOutcome::ClosedOnQuit(_)
-                    | StopOutcome::ForceClosed(_)
-            )
-        })
+        self.stop.as_ref().is_some_and(|stop| !stop.exited())
     }
 }
 
@@ -127,7 +227,7 @@ impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.stop {
             None => write!(f, "{}", self.error),
-            Some(stop) => write!(f, "{} (it was stopped: {stop:?})", self.error),
+            Some(stop) => write!(f, "{} ({})", self.error, stop.describe()),
         }
     }
 }
@@ -278,7 +378,20 @@ impl FinderChild {
 
     /// `QUIT` (if `stdin` is given), wait up to `quit_wait`; then, if still
     /// running, ONE SIGTERM to this child and wait up to `term_wait`.
+    ///
+    /// An end on a crash signal is reported as [`StopOutcome::Crashed`]
+    /// whichever step saw it.
     pub fn stop(
+        &mut self,
+        stdin: Option<&mut ChildStdin>,
+        quit_wait: Duration,
+        term_wait: Duration,
+    ) -> StopOutcome {
+        let outcome = self.stop_steps(stdin, quit_wait, term_wait);
+        outcome.classified(self.sigterm_sent)
+    }
+
+    fn stop_steps(
         &mut self,
         stdin: Option<&mut ChildStdin>,
         quit_wait: Duration,

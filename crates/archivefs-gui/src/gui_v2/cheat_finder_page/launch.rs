@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use archivefs_core::cheat_finder::finder::{
     FinderArgs, Mode, default_scratch_parent, scratch_parent,
 };
+use archivefs_core::cheat_finder::kept_log::default_kept_logs_dir;
 use archivefs_core::cheat_finder::profiles::Profile;
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
@@ -127,7 +128,9 @@ pub(in crate::gui_v2) fn finder_args(
         scratch_parent: scratch_parent(None, default_scratch_parent)?,
         environment: FinderEnvironment::from_process(),
         blind: false,
-        diagnostics: false,
+        // A failed start shows RetroArch's last output (Advanced details).
+        diagnostics: true,
+        kept_logs: default_kept_logs_dir(),
     })
 }
 

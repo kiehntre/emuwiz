@@ -539,6 +539,7 @@ fn a_start_failure_ends_the_lane_without_closing_anything() {
                 reason: "no core".into(),
                 closing: None,
                 diagnostics: None,
+                kept_log: None,
             })
         },
         || {},

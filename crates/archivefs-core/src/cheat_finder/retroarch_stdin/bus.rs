@@ -410,8 +410,5 @@ impl Drop for PrivateBus {
 }
 
 fn exited(outcome: &StopOutcome) -> bool {
-    matches!(
-        outcome,
-        StopOutcome::AlreadyExited(_) | StopOutcome::ClosedOnQuit(_) | StopOutcome::ForceClosed(_)
-    )
+    outcome.exited()
 }

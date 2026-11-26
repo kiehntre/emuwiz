@@ -216,6 +216,7 @@ impl FinderLane {
                 reason: "The finder could not start its worker; nothing was started.".into(),
                 closing: None,
                 diagnostics: None,
+                kept_log: None,
             },
         });
     }
@@ -457,6 +458,7 @@ fn worker<S, F>(
                         text,
                     }),
                     diagnostics: None,
+                    kept_log: None,
                 },
             });
             return;

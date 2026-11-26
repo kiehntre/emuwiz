@@ -425,6 +425,10 @@ pub enum FinderStartError {
     },
     /// The private bus could not be started.
     Bus(String),
+    /// The launched core's RetroArch core information was not found or
+    /// cannot be used ([`resolve_core_info`]). Found before anything is
+    /// created or started.
+    CoreInfo(String),
     /// RetroArch started but the session could not be set up; it was stopped.
     Connect {
         error: archivefs_memscan::BackendError,
@@ -442,10 +446,12 @@ impl fmt::Display for FinderStartError {
             Self::Config(m) => write!(f, "finder config: {m}"),
             Self::Spawn { error, .. } => write!(f, "could not start RetroArch: {error}"),
             Self::Bus(m) => write!(f, "private D-Bus: {m}"),
+            Self::CoreInfo(m) => write!(f, "{m}"),
             Self::Connect { error, stop, .. } => {
                 write!(
                     f,
-                    "RetroArch did not set up a finder session: {error} ({stop:?}) {}",
+                    "RetroArch did not set up a finder session: {error}. {}. {}",
+                    stop.describe(),
                     stop.notice()
                 )
             }
@@ -691,6 +697,195 @@ fn quoted(path: &Path) -> Result<String, String> {
     Ok(format!("\"{text}\""))
 }
 
+/// Where RetroArch looks for core information files when nothing more
+/// specific is found, in this order (Debian/Ubuntu, Arch and Fedora
+/// packages; local builds).
+pub const SYSTEM_CORE_INFO_DIRS: [&str; 2] =
+    ["/usr/share/libretro/info", "/usr/local/share/libretro/info"];
+
+/// Most bytes read from a core information file.
+const CORE_INFO_LIMIT: u64 = 64 * 1024;
+
+/// The folders RetroArch is given so that it knows the launched core.
+///
+/// RetroArch 1.21.0 answers `GET_STATUS` from its list of known cores,
+/// built from `libretro_directory` (core files) and `libretro_info_path`
+/// (their `.info` files). When the launched core is not in that list it
+/// crashes (SIGSEGV, NULL read) on the finder's first `GET_STATUS`
+/// (practical acceptance, 2026-11-26: both keys are needed; either alone
+/// still crashes). Both folders are only read: `core_info_cache_enable`
+/// stays off, so no cache file is written into them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreInfo {
+    /// The launched core's own folder.
+    pub cores_dir: PathBuf,
+    /// A folder holding `<core stem>.info` with a non-empty `systemid`.
+    pub info_dir: PathBuf,
+}
+
+/// The seed's own `libretro_info_path`, when it is an absolute path or
+/// starts with `~/` and `home` is known. Read from the raw seed text, so
+/// the allowlist does not need to pass it.
+fn seed_info_path(seed: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    let value = seed?
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == "libretro_info_path")
+        .map(|(_, v)| v.trim().trim_matches('"').to_string())
+        .next_back()?;
+    if let Some(rest) = value.strip_prefix("~/") {
+        return home.filter(|h| h.is_absolute()).map(|h| h.join(rest));
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+/// The `<prefix>/share/libretro/info` folder that matches a core folder
+/// `<prefix>/lib[64]/[<triplet>/]libretro`.
+fn info_dir_for_layout(cores_dir: &Path) -> Option<PathBuf> {
+    if cores_dir.file_name()? != "libretro" {
+        return None;
+    }
+    let mut up = cores_dir.parent()?;
+    if !matches!(up.file_name()?.to_str()?, "lib" | "lib64") {
+        up = up.parent()?;
+        if !matches!(up.file_name()?.to_str()?, "lib" | "lib64") {
+            return None;
+        }
+    }
+    Some(up.parent()?.join("share/libretro/info"))
+}
+
+/// `Ok(())` when `dir/<stem>.info` is a regular file of at most 64 KiB
+/// with a non-empty `systemid`; otherwise why not.
+fn check_info_file(dir: &Path, stem: &str) -> Result<(), String> {
+    let path = dir.join(format!("{stem}.info"));
+    // Non-blocking, so a pipe in its place is never waited on.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > CORE_INFO_LIMIT {
+        return Err(format!("{} is larger than 64 KiB", path.display()));
+    }
+    let mut text = String::new();
+    file.take(CORE_INFO_LIMIT)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let has_system_id = text.lines().any(|l| {
+        l.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == "systemid" && !v.trim().trim_matches('"').trim().is_empty()
+        })
+    });
+    if has_system_id {
+        Ok(())
+    } else {
+        Err(format!("{} has no systemid", path.display()))
+    }
+}
+
+/// Finds the launched core's information file. Tried in order, first
+/// usable one wins:
+/// 1. the seed's own `libretro_info_path` (the user's RetroArch setting);
+/// 2. the core's own folder (portable and Online Updater layouts);
+/// 3. `<prefix>/share/libretro/info` for a core in `<prefix>/lib…/libretro`;
+/// 4. each of `system_dirs`.
+///
+/// Only reads. A refusal names every folder tried and what to do.
+pub fn resolve_core_info_in(
+    core: &Path,
+    seed: Option<&str>,
+    home: Option<&Path>,
+    system_dirs: &[&Path],
+) -> Result<CoreInfo, String> {
+    let name = core
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (Some(cores_dir), Some(stem)) = (
+        core.parent().filter(|p| p.is_absolute()),
+        core.file_stem().and_then(|s| s.to_str()),
+    ) else {
+        return Err(format!(
+            "The core {} is not an absolute path to a core file. Nothing was started.",
+            core.display()
+        ));
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(seed_info_path(seed, home));
+    candidates.push(cores_dir.to_path_buf());
+    candidates.extend(info_dir_for_layout(cores_dir));
+    candidates.extend(system_dirs.iter().map(|d| d.to_path_buf()));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut tried: Vec<String> = Vec::new();
+    for dir in candidates {
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        match check_info_file(&dir, stem) {
+            Ok(()) => {
+                return Ok(CoreInfo {
+                    cores_dir: cores_dir.to_path_buf(),
+                    info_dir: dir,
+                });
+            }
+            Err(why) => tried.push(format!("{}: {why}", dir.display())),
+        }
+    }
+    Err(format!(
+        "The finder cannot start {name}: RetroArch's core information file {stem}.info was not \
+         found. RetroArch needs it to report on the running game, and without it RetroArch \
+         crashes when the finder connects. Install your system's libretro core-info package \
+         (on Debian and Ubuntu: libretro-core-info), or set RetroArch's Core Info directory \
+         (Settings > Directory) to the folder that has {stem}.info, then try again. Nothing was \
+         started. Looked in: {}.",
+        tried.join("; ")
+    ))
+}
+
+/// [`resolve_core_info_in`] with [`SYSTEM_CORE_INFO_DIRS`].
+pub fn resolve_core_info(
+    core: &Path,
+    seed: Option<&str>,
+    home: Option<&Path>,
+) -> Result<CoreInfo, String> {
+    let system: Vec<&Path> = SYSTEM_CORE_INFO_DIRS.iter().map(Path::new).collect();
+    resolve_core_info_in(core, seed, home, &system)
+}
+
+/// The config lines for [`CoreInfo`]. Written with the finder's own keys.
+pub fn core_info_config(info: &CoreInfo) -> Result<String, String> {
+    // RetroArch reads these folders as given; a trailing slash as it writes.
+    let slash = |p: &Path| -> Result<String, String> {
+        // Only an absolute path with no control characters is written.
+        if !p.is_absolute() || p.to_string_lossy().chars().any(char::is_control) {
+            return Err(format!(
+                "{} cannot be written into a config value",
+                p.display()
+            ));
+        }
+        let q = quoted(p)?;
+        Ok(if q.ends_with("/\"") {
+            q
+        } else {
+            format!("{}/\"", &q[..q.len() - 1])
+        })
+    };
+    Ok(format!(
+        "libretro_directory = {}\nlibretro_info_path = {}\n",
+        slash(&info.cores_dir)?,
+        slash(&info.info_dir)?
+    ))
+}
+
 /// The keys the finder owns. Written last, so they override the seed.
 pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String> {
     let dir = |name: &str| quoted(&scratch.join(name));
@@ -746,6 +941,9 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("content_runtime_log", "\"false\"".into()),
         ("content_runtime_log_aggregate", "\"false\"".into()),
         ("log_to_file", "\"true\"".into()),
+        // RetroArch's own log is written only with this on; it is kept as
+        // a diagnostic when a session fails (see the finder).
+        ("log_verbosity", "\"true\"".into()),
         ("savefile_directory", dir("saves")?),
         ("savestate_directory", dir("states")?),
         ("system_directory", quoted(system)?),
@@ -888,6 +1086,14 @@ fn prepare_seeded(
     check_scratch(&launch.scratch)?;
     // Before anything is created in scratch.
     refuse_multi_file(&launch.content)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let core_info = resolve_core_info(&launch.core, seed_read.text.as_deref(), home.as_deref())
+        .map_err(FinderStartError::CoreInfo)?;
+    log::info!(
+        "cheat finder: core folder {}, core info folder {}",
+        core_info.cores_dir.display(),
+        core_info.info_dir.display()
+    );
     for sub in SUBDIRS {
         fs::create_dir(launch.scratch.join(sub))
             .map_err(|e| FinderStartError::Scratch(format!("{sub}: {e}")))?;
@@ -922,7 +1128,9 @@ fn prepare_seeded(
         ));
     }
     let system = launch.scratch.join("system");
-    let generated = generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
+    let mut generated =
+        generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
+    generated.push_str(&core_info_config(&core_info).map_err(FinderStartError::Config)?);
     let (text, kept) = compose_base_config(seed.as_deref(), &generated);
     let outcome = match outcome {
         SeedOutcome::Seeded { .. } => SeedOutcome::Seeded { lines: kept },
@@ -1012,8 +1220,11 @@ impl FinderSession {
                 seed_before,
             }),
             Err(error) => {
-                // The link (and its stdin) is gone; stop without QUIT.
-                let stop = child.stop(None, Duration::ZERO, launch.term_wait);
+                // The link (and its stdin) is gone; stop without QUIT. Wait
+                // `quit_wait` first: a RetroArch whose output closed is
+                // usually already ending (a crash still writing its core
+                // dump), and must not get the finder's SIGTERM.
+                let stop = child.stop(None, launch.quit_wait, launch.term_wait);
                 let stderr = child.take_stderr();
                 let bus_stop = bus.stop();
                 log::info!("cheat finder: private bus stopped: {bus_stop:?}");

@@ -302,6 +302,8 @@ pub fn run(args: Vec<String>) -> Outcome {
         blind,
         // RetroArch's last output on a start failure: only with --debug.
         diagnostics: log::log_enabled!(log::Level::Debug),
+        // Kept on disk whenever a session fails (the closing says where).
+        kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
     }) {
         Ok(r) => r,
         Err(f) => {

@@ -202,9 +202,10 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             }
             // Only the engine's own words say whether the game stopped.
             ui.strong(match scratch {
+                // Whether the window was closed, or RetroArch crashed, is in
+                // the notice below (the engine's own words).
                 Scratch::Removed => {
-                    "The game window was closed and the temporary copy was removed. Your real \
-                     saves were not touched."
+                    "The temporary copy was removed. Your real saves were not touched."
                 }
                 Scratch::Kept => "The temporary folder was kept (see below).",
                 Scratch::NothingStarted => "The game did not start.",

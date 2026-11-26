@@ -15,7 +15,7 @@ use super::bus::{
     check_runtime_dir, create_runtime_folder, prepare_bus,
 };
 use super::child::{
-    CLOSED_NOTICE, FORCE_CLOSED_NOTICE, FinderChild, NOT_CLOSED_NOTICE,
+    CLOSED_NOTICE, CRASHED_NOTICE, FORCE_CLOSED_NOTICE, FinderChild, NOT_CLOSED_NOTICE,
     STOPPED_UNEXPECTEDLY_NOTICE, StopOutcome,
 };
 use super::link::Link;
@@ -24,7 +24,7 @@ use super::protocol::*;
 use super::session::{
     CoreOption, FinderEnvironment, FuseMachine, SEED_KEYS, SEED_PLAYER_KEYS, SEED_PLAYERS,
     SeedCheck, core_options_text, generated_config, is_credential_key, is_seed_key, read_seed_once,
-    seed_fingerprint,
+    resolve_core_info_in, seed_fingerprint,
 };
 
 // ---------------- protocol ----------------
@@ -1068,15 +1068,16 @@ fn only_exit_code_zero_is_a_clean_close() {
     let o = child.stop(None, Duration::ZERO, Duration::ZERO);
     assert!(matches!(o, StopOutcome::AlreadyExited(_)), "{o:?}");
     assert_eq!(o.notice(), STOPPED_UNEXPECTEDLY_NOTICE);
-    // Ended by a signal (the shell aborts itself, like a crash).
+    // Ended by a crash signal (the shell aborts itself): a crash, never
+    // a clean close (see the crash tests below).
     let (mut child, _stdin, _out) = sh("kill -ABRT $$");
     wait_until_exited(&child);
     let o = child.stop(None, Duration::ZERO, Duration::ZERO);
     assert!(
-        matches!(o, StopOutcome::AlreadyExited(s) if s.code().is_none()),
+        matches!(o, StopOutcome::Crashed { status, after_sigterm: false } if status.code().is_none()),
         "{o:?}"
     );
-    assert_eq!(o.notice(), STOPPED_UNEXPECTEDLY_NOTICE);
+    assert_eq!(o.notice(), CRASHED_NOTICE);
     // Exited on QUIT, but with a non-zero code.
     let (mut child, mut stdin, _out) = sh("read line; exit 9");
     let o = child.stop(
@@ -1094,6 +1095,88 @@ fn only_exit_code_zero_is_a_clean_close() {
     wait_until_exited(&child);
     let o = child.stop(None, Duration::ZERO, Duration::ZERO);
     assert_eq!(o.notice(), CLOSED_NOTICE);
+}
+
+/// Practical acceptance 2026-11-26: RetroArch died of SIGSEGV by itself and
+/// was reported as `ForceClosed`. An independent SIGSEGV is `Crashed`.
+#[test]
+fn an_independent_sigsegv_is_a_crash_not_a_force_close() {
+    let (mut child, _stdin, _out) = sh("kill -SEGV $$");
+    wait_until_exited(&child);
+    let o = child.stop(None, Duration::ZERO, Duration::ZERO);
+    assert!(
+        matches!(
+            o,
+            StopOutcome::Crashed {
+                after_sigterm: false,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
+    assert_eq!(o.notice(), CRASHED_NOTICE);
+    let text = o.describe();
+    assert!(
+        text.contains("signal 11 (segmentation fault)") && text.contains("had not asked"),
+        "{text}"
+    );
+    assert!(o.exited());
+}
+
+/// The failed-connect path: output closed, then a crash while the finder
+/// waits. The wait lets it end by itself, so no SIGTERM is sent at all.
+#[test]
+fn a_crash_after_output_closed_is_waited_for_and_gets_no_sigterm() {
+    let (mut child, _stdin, _out) = sh("exec 1>&-; sleep 0.2; kill -SEGV $$");
+    let o = child.stop(None, Duration::from_secs(4), Duration::from_secs(3));
+    assert!(
+        matches!(
+            o,
+            StopOutcome::Crashed {
+                after_sigterm: false,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
+}
+
+/// A crash signal after the finder's one SIGTERM is still the process's
+/// own crash (the finder sends SIGTERM only), and says the SIGTERM was sent.
+#[test]
+fn a_crash_signal_after_the_one_sigterm_is_still_a_crash() {
+    // "ready" is printed only once the TERM trap is set, so the one SIGTERM
+    // can never arrive before it (that race ended the shell with SIGTERM:
+    // correctly ForceClosed, but not what this test checks).
+    let (mut child, _stdin, out) =
+        sh("trap 'trap - SEGV; kill -SEGV $$' TERM; echo ready; while :; do sleep 0.05; done");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
+        let _ = tx.send(line);
+    });
+    let ready = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(line) => line,
+        Err(e) => {
+            // Stop our own child (one SIGTERM, never SIGKILL) before failing.
+            let stopped = child.stop(None, Duration::ZERO, Duration::from_secs(3));
+            panic!("the shell did not set its trap within 5 s ({e}); stopped: {stopped:?}");
+        }
+    };
+    assert_eq!(ready, "ready\n");
+    let o = child.stop(None, Duration::ZERO, Duration::from_secs(3));
+    assert!(
+        matches!(
+            o,
+            StopOutcome::Crashed {
+                after_sigterm: true,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
+    assert!(o.describe().contains("one SIGTERM"), "{}", o.describe());
 }
 
 #[test]
@@ -1734,7 +1817,10 @@ fn session_prepare_seeds_overrides_and_refuses_reuse() {
     assert!(!text.contains("/real/states"));
     assert!(!text.contains("network_cmd_enable = \"true\""));
     assert_eq!(args[0], "--config");
-    assert_eq!(args[3], "/cores/fuse_libretro.so");
+    assert_eq!(
+        PathBuf::from(&args[3]),
+        root.path().join("cores/fuse_libretro.so")
+    );
     // The seed was only read.
     assert!(
         std::fs::read_to_string(&seed)
@@ -1758,13 +1844,27 @@ fn session_prepare_seeds_overrides_and_refuses_reuse() {
     ));
 }
 
+/// A core folder `<root>/cores` with `fuse_libretro.so` and its `.info`
+/// (portable layout), so the tests never depend on the host's packages.
+fn fake_core(root: &Path) -> PathBuf {
+    let cores = root.join("cores");
+    std::fs::create_dir_all(&cores).unwrap();
+    std::fs::write(cores.join("fuse_libretro.so"), b"core").unwrap();
+    std::fs::write(
+        cores.join("fuse_libretro.info"),
+        "corename = \"Fuse\"\nsystemid = \"zx_spectrum\"\n",
+    )
+    .unwrap();
+    cores.join("fuse_libretro.so")
+}
+
 fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::session::FinderLaunch {
     std::fs::write(root.join("frogger.tzx"), b"game bytes").unwrap();
     std::fs::write(root.join("48.rom"), b"rom bytes").unwrap();
     super::session::FinderLaunch {
         program: PathBuf::from("/usr/bin/retroarch"),
         program_args: vec![],
-        core: PathBuf::from("/cores/fuse_libretro.so"),
+        core: fake_core(root),
         content: root.join("frogger.tzx"),
         seed_config: seed,
         firmware: vec![root.join("48.rom")],
@@ -2479,4 +2579,170 @@ fn live_fuse_session() {
     assert_eq!(f1, f0.wrapping_add(20));
     assert_eq!(c1.value, c0.value + 20);
     assert!(found.contains(&0x5C78), "{found:x?}");
+}
+
+// ---------------- core information (practical acceptance 2026-11-26) ----------------
+
+fn info_file(dir: &Path, text: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("fuse_libretro.info"), text).unwrap();
+}
+
+const INFO: &str = "systemid = \"zx_spectrum\"\n";
+
+/// The confirmed trigger: without both `libretro_directory` and
+/// `libretro_info_path` RetroArch 1.21.0 crashes on the first GET_STATUS.
+/// The generated config always has both, for the launched core, whatever
+/// the seed's allowlist drops; and RetroArch's own log is switched on.
+#[test]
+fn the_config_always_names_the_launched_cores_folder_and_its_core_info() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let seed = root.path().join("seed.cfg");
+    std::fs::write(
+        &seed,
+        "libretro_directory = \"/elsewhere/cores/\"\nvideo_driver = \"gl\"\n",
+    )
+    .unwrap();
+    let launch = test_launch(root.path(), &scratch, Some(seed));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    let text = std::fs::read_to_string(config).unwrap();
+    let value = |key: &str| {
+        let found: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(&format!("{key} = ")))
+            .collect();
+        assert_eq!(found.len(), 1, "{key} once: {text}");
+        found[0].to_string()
+    };
+    let cores = format!("\"{}/\"", root.path().join("cores").display());
+    assert_eq!(value("libretro_directory"), cores);
+    assert_eq!(value("libretro_info_path"), cores);
+    assert_eq!(value("log_verbosity"), "\"true\"");
+    // Nothing is ever written into the core folders.
+    assert_eq!(value("core_info_cache_enable"), "\"false\"");
+}
+
+#[test]
+fn unsafe_core_folder_values_are_never_written() {
+    use super::session::{CoreInfo, core_info_config};
+    let good = CoreInfo {
+        cores_dir: PathBuf::from("/usr/lib/libretro"),
+        info_dir: PathBuf::from("/usr/share/libretro/info/"),
+    };
+    assert_eq!(
+        core_info_config(&good).unwrap(),
+        "libretro_directory = \"/usr/lib/libretro/\"\nlibretro_info_path = \"/usr/share/libretro/info/\"\n"
+    );
+    for bad in [
+        "/a\"b",
+        "/a\nlibretro_directory = \"/x\"",
+        "/a\rb",
+        "/a\tb",
+        "relative/info",
+    ] {
+        let info = CoreInfo {
+            cores_dir: PathBuf::from("/usr/lib/libretro"),
+            info_dir: PathBuf::from(bad),
+        };
+        assert!(core_info_config(&info).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn core_info_is_found_in_each_install_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let find = |core: &Path, seed: Option<&str>, home: Option<&Path>, system: &[&Path]| {
+        resolve_core_info_in(core, seed, home, system).map(|i| i.info_dir)
+    };
+    // Debian/Ubuntu: <prefix>/lib/<triplet>/libretro + <prefix>/share/libretro/info.
+    let deb = r.join("deb/usr/lib/x86_64-linux-gnu/libretro/fuse_libretro.so");
+    info_file(&r.join("deb/usr/share/libretro/info"), INFO);
+    std::fs::create_dir_all(deb.parent().unwrap()).unwrap();
+    assert_eq!(
+        find(&deb, None, None, &[]),
+        Ok(r.join("deb/usr/share/libretro/info"))
+    );
+    // Arch and Fedora: <prefix>/lib/libretro, <prefix>/lib64/libretro.
+    for lib in ["lib", "lib64"] {
+        let core = r.join(format!("{lib}x/usr/{lib}/libretro/fuse_libretro.so"));
+        info_file(&r.join(format!("{lib}x/usr/share/libretro/info")), INFO);
+        assert_eq!(
+            find(&core, None, None, &[]),
+            Ok(r.join(format!("{lib}x/usr/share/libretro/info"))),
+            "{lib}"
+        );
+    }
+    // Portable / Online Updater: the .info next to the core.
+    let portable = r.join("portable/cores/fuse_libretro.so");
+    info_file(&r.join("portable/cores"), INFO);
+    assert_eq!(
+        find(&portable, None, None, &[]),
+        Ok(r.join("portable/cores"))
+    );
+    // The user's own setting comes first, `~/` against the given home.
+    info_file(&r.join("home/.config/retroarch/info"), INFO);
+    let seed = "libretro_info_path = \"~/.config/retroarch/info\"\n";
+    assert_eq!(
+        find(&deb, Some(seed), Some(&r.join("home")), &[]),
+        Ok(r.join("home/.config/retroarch/info"))
+    );
+    // ... but a `~/` value with no known home is skipped, not guessed.
+    assert_eq!(
+        find(&deb, Some(seed), None, &[]),
+        Ok(r.join("deb/usr/share/libretro/info"))
+    );
+    // A core folder matching no known layout falls back to the system list.
+    let odd = r.join("odd/fuse_libretro.so");
+    std::fs::create_dir_all(r.join("odd")).unwrap();
+    info_file(&r.join("sys/info"), INFO);
+    let sys = r.join("sys/info");
+    assert_eq!(find(&odd, None, None, &[sys.as_path()]), Ok(sys.clone()));
+}
+
+#[test]
+fn missing_or_unusable_core_info_is_refused_before_anything_is_made() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let launch = test_launch(root.path(), &scratch, None);
+    // No .info anywhere the finder looks (the system list is not used by
+    // resolve_core_info_in with an empty list).
+    std::fs::remove_file(root.path().join("cores/fuse_libretro.info")).unwrap();
+    let err = resolve_core_info_in(&launch.core, None, None, &[]).unwrap_err();
+    for part in [
+        "fuse_libretro.info",
+        "libretro-core-info",
+        "Core Info directory",
+        "Nothing was started",
+        &root.path().join("cores").display().to_string(),
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    // An .info without a systemid, or a folder in its place, is refused.
+    info_file(
+        &root.path().join("cores"),
+        "corename = \"Fuse\"\nsystemid = \"\"\n",
+    );
+    let err = resolve_core_info_in(&launch.core, None, None, &[]).unwrap_err();
+    assert!(err.contains("has no systemid"), "{err}");
+    std::fs::remove_file(root.path().join("cores/fuse_libretro.info")).unwrap();
+    std::fs::create_dir(root.path().join("cores/fuse_libretro.info")).unwrap();
+    let err = resolve_core_info_in(&launch.core, None, None, &[]).unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+    std::fs::remove_dir(root.path().join("cores/fuse_libretro.info")).unwrap();
+    // Through prepare: refused as CoreInfo, with scratch still empty (no
+    // folder made, no game copied), so RetroArch was never started. The
+    // core's name has no .info on any host, so the system list cannot help.
+    let mut launch = launch;
+    launch.core = root.path().join("cores/emuwiz_test_no_info_libretro.so");
+    std::fs::write(&launch.core, b"core").unwrap();
+    let refused = super::session::prepare(&launch);
+    assert!(
+        matches!(&refused, Err(super::session::FinderStartError::CoreInfo(m)) if m.contains("emuwiz_test_no_info_libretro.info")),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
