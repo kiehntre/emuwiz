@@ -8,7 +8,8 @@ use eframe::egui::{self, RichText};
 use super::launch::{finder_args, game_head};
 use super::{
     Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, GameState,
-    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, Scratch, Screen, UNDO_NOTE, thousands,
+    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, Scratch, Screen, UNDO_NOTE,
+    thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -376,12 +377,9 @@ fn game_controls(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Ac
 fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     ui.strong("Set up the search.");
     game_controls(ui, page, click);
-    ui.label("1. Click the game window.");
-    ui.label("2. Start playing until you can see the thing you want to find.");
-    ui.colored_label(
-        ui.visuals().warn_fg_color,
-        "Don't use RetroArch's reset or fast-forward keys while searching.",
-    );
+    for step in SETUP_STEPS {
+        ui.label(step);
+    }
     ui.weak(GAME_FOCUS_HINT);
     ui.label("What are you looking for?");
     let mut looking = page.looking_for;

@@ -2835,3 +2835,185 @@ fn missing_or_unusable_core_info_is_refused_before_anything_is_made() {
     );
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
+
+mod controller_profiles {
+    use super::super::profiles::{copy_filtered_profiles, filter_profile, profile_source};
+    use super::super::session::{UNBOUND_HOTKEYS, generated_config};
+    use std::path::{Path, PathBuf};
+
+    const XBOX_ONE_S: &str = "input_driver = \"udev\"\n\
+        input_device = \"Microsoft X-Box One S pad\"\n\
+        input_device_display_name = \"Xbox One S Controller\"\n\
+        input_vendor_id = \"1118\"\n\
+        input_product_id = \"746\"\n\
+        input_b_btn = \"0\"\ninput_b_btn_label = \"A\"\n\
+        input_start_btn = \"7\"\ninput_up_btn = \"h0up\"\n\
+        input_l_x_plus_axis = \"+0\"\ninput_l2_axis = \"+2\"\n\
+        input_menu_toggle_btn = \"8\"\ninput_menu_toggle_btn_label = \"Guide\"\n";
+
+    #[test]
+    fn a_profile_keeps_its_device_and_game_buttons_and_loses_every_retroarch_action() {
+        let mut text = XBOX_ONE_S.to_string();
+        for name in UNBOUND_HOTKEYS.iter().chain(["game_focus_toggle"].iter()) {
+            for suffix in [
+                "",
+                "_btn",
+                "_axis",
+                "_mbtn",
+                "_btn_label",
+                "_axis_label",
+                "_label",
+            ] {
+                text.push_str(&format!("input_{name}{suffix} = \"3\"\n"));
+            }
+        }
+        text.push_str(
+            "input_turbo_btn = \"4\"\ninput_player1_a = \"x\"\ninput_analog_dpad_mode = \"1\"\n",
+        );
+        let (kept, dropped) = filter_profile(&text);
+        for line in [
+            "input_device = \"Microsoft X-Box One S pad\"",
+            "input_vendor_id = \"1118\"",
+            "input_b_btn = \"0\"",
+            "input_b_btn_label = \"A\"",
+            "input_start_btn = \"7\"",
+            "input_up_btn = \"h0up\"",
+            "input_l_x_plus_axis = \"+0\"",
+            "input_l2_axis = \"+2\"",
+        ] {
+            assert!(kept.lines().any(|l| l == line), "{line} kept");
+        }
+        assert_eq!(kept.lines().count(), 11, "{kept}");
+        for name in UNBOUND_HOTKEYS.iter().chain(["game_focus_toggle"].iter()) {
+            assert!(!kept.contains(&format!("input_{name}")), "{name} dropped");
+        }
+        assert!(
+            !kept.contains("turbo") && !kept.contains("player1") && !kept.contains("analog_dpad")
+        );
+        assert_eq!(dropped, (UNBOUND_HOTKEYS.len() + 1) * 7 + 2 + 3);
+    }
+
+    #[test]
+    fn a_profile_value_that_is_not_plain_is_dropped() {
+        let (kept, dropped) = filter_profile(
+            "input_a_btn = 1 # comment\ninput_b_btn = \"2\" extra\ninput_x_btn = \"a\"b\"\n\
+             input_y_btn = \"\"\ninput_select_btn = \"6\"\ninput_start_btn\n",
+        );
+        assert_eq!(kept, "input_select_btn = \"6\"\n");
+        assert_eq!(dropped, 5);
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn profiles_are_copied_filtered_and_the_originals_are_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("autoconfig");
+        write(&src.join("udev/Microsoft_X-Box_One_S_pad.cfg"), XBOX_ONE_S);
+        write(
+            &src.join("Top.cfg"),
+            "input_device = \"Pad\"\ninput_reset_btn = \"1\"\n",
+        );
+        write(&src.join("notes.txt"), "input_device = \"x\"\n");
+        write(&src.join("a/b/c/d/Deep.cfg"), "input_device = \"Deep\"\n");
+        std::os::unix::fs::symlink(src.join("Top.cfg"), src.join("udev/Link.cfg")).unwrap();
+        write(
+            &src.join("Big.cfg"),
+            &"#".repeat(super::super::profiles::PROFILE_FILE_LIMIT as usize + 1),
+        );
+        let before: Vec<(PathBuf, Vec<u8>)> = walk(&src);
+        let dest = root.path().join("scratch-autoconfig");
+        std::fs::create_dir(&dest).unwrap();
+        let copy = copy_filtered_profiles(&src, &dest).unwrap();
+        assert_eq!(copy.files, 2);
+        let pad = std::fs::read_to_string(dest.join("udev/Microsoft_X-Box_One_S_pad.cfg")).unwrap();
+        assert!(pad.contains("input_device = \"Microsoft X-Box One S pad\""));
+        assert!(!pad.contains("menu_toggle"));
+        assert_eq!(
+            std::fs::read_to_string(dest.join("Top.cfg")).unwrap(),
+            "input_device = \"Pad\"\n"
+        );
+        assert!(!dest.join("udev/Link.cfg").exists());
+        assert!(!dest.join("notes.txt").exists() && !dest.join("Big.cfg").exists());
+        assert!(!dest.join("a/b/c/d/Deep.cfg").exists());
+        // link, non-cfg, too large, too deep
+        assert_eq!(copy.skipped, 4);
+        assert_eq!(walk(&src), before, "the originals are only read");
+    }
+
+    fn walk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let p = e.path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                out.extend(walk(&p));
+            } else if m.is_file() {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            } else {
+                out.push((
+                    p.clone(),
+                    std::fs::read_link(&p)
+                        .unwrap()
+                        .into_os_string()
+                        .into_encoded_bytes(),
+                ));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_missing_profile_folder_copies_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("d");
+        std::fs::create_dir(&dest).unwrap();
+        let copy = copy_filtered_profiles(&root.path().join("none"), &dest).unwrap();
+        assert_eq!((copy.files, copy.skipped), (0, 0));
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_profile_folder_is_the_users_setting_or_retroarchs_default() {
+        let home = Path::new("/home/u");
+        let seed = "joypad_autoconfig_dir = \"~/.config/retroarch/autoconfig\"\n";
+        assert_eq!(
+            profile_source(Some(seed), Some(home)),
+            Some(home.join(".config/retroarch/autoconfig"))
+        );
+        assert_eq!(
+            profile_source(Some("joypad_autoconfig_dir = \"/srv/pads\"\n"), Some(home)),
+            Some(PathBuf::from("/srv/pads"))
+        );
+        assert_eq!(
+            profile_source(Some("joypad_autoconfig_dir = \"relative\"\n"), Some(home)),
+            Some(home.join(".config/retroarch/autoconfig"))
+        );
+        assert_eq!(
+            profile_source(None, Some(home)),
+            Some(home.join(".config/retroarch/autoconfig"))
+        );
+        assert_eq!(profile_source(Some(seed), None), None);
+        assert_eq!(profile_source(None, Some(Path::new("rel"))), None);
+    }
+
+    #[test]
+    fn the_session_reads_only_its_filtered_profiles_and_has_no_controller_combos() {
+        let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+        for line in [
+            "joypad_autoconfig_dir = \"/s/autoconfig\"",
+            "input_menu_toggle_gamepad_combo = \"0\"",
+            "input_quit_gamepad_combo = \"0\"",
+        ] {
+            assert_eq!(
+                generated.lines().filter(|l| *l == line).count(),
+                1,
+                "{line}"
+            );
+        }
+    }
+}

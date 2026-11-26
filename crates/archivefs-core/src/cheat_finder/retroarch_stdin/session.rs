@@ -462,7 +462,7 @@ impl fmt::Display for FinderStartError {
 impl std::error::Error for FinderStartError {}
 
 /// Folders created under the scratch root.
-const SUBDIRS: [&str; 15] = [
+const SUBDIRS: [&str; 16] = [
     "saves",
     "states",
     "system",
@@ -478,6 +478,7 @@ const SUBDIRS: [&str; 15] = [
     "content",
     "recordings",
     "downloads",
+    "autoconfig",
 ];
 
 /// Game formats that name other files, which the single-file copy cannot
@@ -517,7 +518,7 @@ pub const COPY_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Each is unbound for keyboard, joypad button, axis and mouse in the
 /// session's own config (owner, G4 2026-11-26). Stop uses stdin QUIT, which
 /// needs no binding; the window's close control still works.
-const UNBOUND_HOTKEYS: [&str; 54] = [
+pub(super) const UNBOUND_HOTKEYS: [&str; 54] = [
     "menu_toggle",
     "exit_emulator",
     "close_content",
@@ -957,6 +958,12 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         // Scroll Lock; mode 1 trapped the mouse and blocked Game Boy keys.
         // Scroll Lock is offered only as optional troubleshooting.
         ("input_auto_game_focus", "\"2\"".into()),
+        // Controllers: only the filtered scratch copies of the user's profiles
+        // (no RetroArch actions on controller buttons; see `profiles`), and no
+        // menu or quit button combinations (owner, G4 2026-11-26).
+        ("joypad_autoconfig_dir", dir("autoconfig")?),
+        ("input_menu_toggle_gamepad_combo", "\"0\"".into()),
+        ("input_quit_gamepad_combo", "\"0\"".into()),
         ("network_cmd_enable", "\"false\"".into()),
         ("network_remote_enable", "\"false\"".into()),
         ("netplay_public_announce", "\"false\"".into()),
@@ -1138,6 +1145,21 @@ fn prepare_seeded(
     for sub in SUBDIRS {
         fs::create_dir(launch.scratch.join(sub))
             .map_err(|e| FinderStartError::Scratch(format!("{sub}: {e}")))?;
+    }
+    // Controller profiles, filtered (read-only on the originals). A failure
+    // leaves the controller unmapped, never a RetroArch action on a button.
+    let profiles_from = super::profiles::profile_source(seed_read.text.as_deref(), home.as_deref());
+    match profiles_from.as_deref().map(|from| {
+        super::profiles::copy_filtered_profiles(from, &launch.scratch.join("autoconfig"))
+    }) {
+        Some(Ok(copy)) => log::info!(
+            "cheat finder: controller profiles copied {} (filtered, {} lines dropped), skipped {}",
+            copy.files,
+            copy.dropped_lines,
+            copy.skipped
+        ),
+        Some(Err(e)) => log::warn!("cheat finder: controller profiles not fully copied: {e}"),
+        None => log::info!("cheat finder: no controller profile folder known"),
     }
     let mut budget = COPY_LIMIT;
     let content = copy_in(

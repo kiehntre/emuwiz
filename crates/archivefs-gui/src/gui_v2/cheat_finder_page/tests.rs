@@ -794,3 +794,22 @@ fn a_refused_toggle_does_not_change_the_next_pause_and_answer() {
     page.on_event(answer(3, ok("pause")));
     assert_eq!(page.screen, Screen::Answer);
 }
+
+#[test]
+fn scroll_lock_is_optional_troubleshooting_never_a_setup_step() {
+    // Owner (G4 2026-11-26): sessions use Game Focus "detect"; Scroll Lock is
+    // offered only when keys are missing, and its costs are stated.
+    assert!(
+        GAME_FOCUS_HINT.starts_with("If the game ignores some keys, you can press Scroll Lock")
+    );
+    assert!(GAME_FOCUS_HINT.contains("holds the mouse"));
+    assert!(GAME_FOCUS_HINT.contains("Press Scroll Lock again to turn it off"));
+    assert!(!GAME_FOCUS_HINT.contains("so all keys reach the game"));
+    for step in SETUP_STEPS {
+        assert!(
+            !step.contains("Scroll Lock") && !step.contains("Game Focus"),
+            "{step}"
+        );
+        assert!(!step.contains("RetroArch's"), "{step}");
+    }
+}

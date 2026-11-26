@@ -18,6 +18,7 @@ pub mod backend;
 pub mod bus;
 pub mod child;
 pub mod link;
+pub mod profiles;
 pub mod protocol;
 pub mod session;
 

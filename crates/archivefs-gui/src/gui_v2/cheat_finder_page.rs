@@ -45,8 +45,15 @@ pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually o
 /// sessions use automatic Game Focus "detect", so most games need nothing.
 pub(super) const GAME_FOCUS_HINT: &str = "If the game ignores some keys, you can press Scroll Lock to \
      turn on RetroArch's Game Focus. It sends every key to the game, but it also holds the mouse \
-     in the game window and can stop the usual keyboard controls (arrow keys, Z, X) working. \
+     in the game window and can stop the usual keyboard controls (arrow keys, Z, X) from working. \
      Press Scroll Lock again to turn it off.";
+
+/// The numbered setup steps. RetroArch's own shortcuts are switched off in
+/// the session (keyboard and controller), so no warning about them is needed.
+pub(super) const SETUP_STEPS: [&str; 2] = [
+    "1. Click the game window.",
+    "2. Start playing until you can see the thing you want to find.",
+];
 
 /// Asked before leaving the page while the game runs.
 pub(super) const LEAVE_QUESTION: &str =
