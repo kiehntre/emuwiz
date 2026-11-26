@@ -8,14 +8,29 @@
 //! - **R1, one renderer.** The only command text that can write memory is
 //!   made by [`render_write`] from a typed [`WriteRequest`]:
 //!   `WRITE_CORE_MEMORY <addr lowercase hex>` then each byte as two hex
-//!   digits, single spaces, one `\n`, nothing else. RetroArch 1.21.0 writes
-//!   0x00 for any further token or trailing whitespace (command.c:1059-1064),
-//!   so the renderer is the protection. A value people type is parsed by
+//!   digits, single spaces, one `\n`, nothing else. In RetroArch 1.21.0 a
+//!   further hex token is written as its own byte, and trailing whitespace,
+//!   `\r` or a non-hex token makes it write 0x00 on every pass until the end
+//!   of the memory descriptor (command.c:1059-1064, `max_bytes`), so the
+//!   renderer is the protection. A value people type is parsed by
 //!   [`parse_value`] (decimal digits only) before any request exists.
-//! - **R2, checks before a batch.** [`WriteGate::check`]: the write lock is
-//!   open, the profile may write, the half-open range lies inside one
-//!   allowlisted RAM region, the width is supported, no overlap with another
-//!   active entry, and a set-once write or restore has a confirmed pause.
+//! - **R2, checks before a batch.** [`WriteGate::check`], in one place: the
+//!   session is the current one and still active (not cancelling, closing or
+//!   ended: owner O1, no write after cancellation); the write lock is open;
+//!   the core file and the generated core-options file are unchanged (the
+//!   hashing is I/O, done by the caller just before; the gate takes the
+//!   result); the profile may write; the half-open range lies inside one
+//!   allowlisted RAM region; the width and byte order are supported; no
+//!   overlap with another active entry; a freeze tick writes only an entry
+//!   that is still held; a set-once write or restore has a confirmed pause.
+//! - **R0, canary bound to the profile.** [`profile_canary`] names the
+//!   read-only bytes that prove the mapping; a batch is refused while a
+//!   profile has none (until W1c measures them) or when the bytes recorded
+//!   at session start are not exactly that span.
+//! - **§5.2, freeze ticks.** One [`Batch`] holds one write. A tick for
+//!   several held entries is sent as one batch per entry, in sequence, with
+//!   only one batch in flight at a time (decision for W1b/W3; the 50 ms tick
+//!   bound is global, so at most 4 x 20 writes per second).
 //! - **R2, one atomic batch.** [`Batch`] holds, as one text for one pipe write:
 //!   `GET_STATUS`, canary read, pre-read, write, read-back, `GET_STATUS`.
 //!   [`Batch::verify`] accepts the replies only if every one is present, in
@@ -30,8 +45,9 @@ use archivefs_memscan::ByteOrder;
 
 use super::retroarch_stdin::protocol::{ContentStatus, MemoryReply, Parsed, Request, Status, clip};
 
-/// Largest batch text (one pipe write stays atomic below `PIPE_BUF`).
-pub const BATCH_TEXT_LIMIT: usize = 4096;
+/// Largest batch text: RetroArch reads at most 4095 bytes of stdin per poll
+/// (command.c, `CMD_BUF_SIZE - ptr - 1`), and one pipe write stays atomic.
+pub const BATCH_TEXT_LIMIT: usize = 4095;
 /// At most this many active (frozen or pending) entries (D2).
 pub const MAX_ACTIVE_ENTRIES: usize = 4;
 
@@ -156,7 +172,7 @@ impl Span {
     }
 
     pub fn len(&self) -> u64 {
-        self.end - u64::from(self.start)
+        self.end.saturating_sub(u64::from(self.start))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -176,11 +192,26 @@ impl Span {
 /// CONST flag. Empty: the profile cannot write. Phase 2 W1 enables the
 /// Spectrum 48K (Fuse) RAM; the Game Boy WRAM bank 0 list is defined for W7
 /// but writing stays off for it ([`profile_may_write`]) until measured.
+///
+/// A write must lie inside ONE region. The Fuse RAM is split at its 16 KiB
+/// pages until W1c measures the core's memory descriptors: RetroArch stops a
+/// write at a descriptor's end, so a value across a boundary could be half
+/// written before the read-back catches it.
 pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
-    const FUSE_48K: [Span; 1] = [Span {
-        start: 0x4000,
-        end: 0x1_0000,
-    }];
+    const FUSE_48K: [Span; 3] = [
+        Span {
+            start: 0x4000,
+            end: 0x8000,
+        },
+        Span {
+            start: 0x8000,
+            end: 0xC000,
+        },
+        Span {
+            start: 0xC000,
+            end: 0x1_0000,
+        },
+    ];
     const GAMBATTE_WRAM0: [Span; 1] = [Span {
         start: 0xC000,
         end: 0xD000,
@@ -199,11 +230,21 @@ pub fn profile_may_write(profile_id: &str) -> bool {
 }
 
 /// Read-only bytes whose values prove the memory mapping (R0). Recorded at
-/// session start; every batch reads them again.
+/// session start from the profile's [`profile_canary`] span; every batch
+/// reads them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canary {
     pub address: u32,
     pub bytes: Vec<u8>,
+}
+
+/// The span a profile's canary must be read from, and the bytes it must
+/// hold (they prove the machine, e.g. the 48K ROM rather than the 128K
+/// one). `None`: not measured yet, so no batch can be built. Filled in W1c
+/// from a measured run; until then writing is impossible for every profile.
+pub fn profile_canary(profile_id: &str) -> Option<(Span, &'static [u8])> {
+    let _ = profile_id;
+    None
 }
 
 /// The identity a batch's two `GET_STATUS` replies must show (R2).
@@ -211,6 +252,8 @@ pub struct Canary {
 pub struct SessionIdentity {
     /// The finder's own session id (never sent; ties evidence to a session).
     pub session: String,
+    /// The core's `system_id` as GET_STATUS reported it at session start.
+    pub system: String,
     pub basename: String,
     /// Never 0: a zero CRC is an identity failure.
     pub crc32: u32,
@@ -335,15 +378,35 @@ impl WriteLock {
     }
 }
 
+/// Where the session is in its life (R2.1, R5, owner O1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// Running; writes may be asked for.
+    Active,
+    /// Freezes are being cancelled (Unfreeze all, Stop, Back, a savestate):
+    /// nothing new is written.
+    Cancelling,
+    /// Stop or Back is closing the session.
+    Closing,
+    Ended,
+}
+
 /// What a write gate knows about the session (R2 items 1-6).
 #[derive(Debug, Clone)]
 pub struct WriteGate<'a> {
     pub session: &'a str,
+    pub state: SessionState,
     pub profile_id: &'a str,
+    /// The core file's hash equals the one recorded at session start
+    /// (R2.2), checked by the caller just before.
+    pub core_unchanged: bool,
+    /// The generated core-options file's hash is unchanged (R2), checked by
+    /// the caller just before.
+    pub options_unchanged: bool,
     /// The profile's measured byte order, if known.
     pub byte_order: Option<Order>,
     pub lock: &'a WriteLock,
-    /// Active entries other than the one being written.
+    /// Every held (frozen) or pending entry, the one being ticked included.
     pub active: &'a [ActiveEntry],
     /// The last exchange confirmed the game paused.
     pub pause_confirmed: bool,
@@ -361,10 +424,23 @@ impl WriteGate<'_> {
         if req.session != self.session {
             return refuse("this request belongs to another session");
         }
+        match self.state {
+            SessionState::Active => {}
+            SessionState::Cancelling => return refuse("held values are being released"),
+            SessionState::Closing | SessionState::Ended => {
+                return refuse("this session is closing");
+            }
+        }
         if let WriteLock::Closed { reason } = self.lock {
             return Err(Refusal(format!(
                 "writes are off for this session: {reason}"
             )));
+        }
+        if !self.core_unchanged {
+            return refuse("the core changed since the session started");
+        }
+        if !self.options_unchanged {
+            return refuse("the core settings changed since the session started");
         }
         if !profile_may_write(self.profile_id) {
             return refuse("writing is not available for this machine and core yet");
@@ -381,10 +457,20 @@ impl WriteGate<'_> {
         {
             return refuse("this address is not in the machine's writable memory");
         }
-        if self.active.iter().any(|e| e.span.overlaps(&span)) {
+        // A freeze tick writes exactly one held entry (so a released entry
+        // can never be written again) and overlaps no other; any other write
+        // overlaps no held entry at all.
+        let (own, others): (Vec<&ActiveEntry>, Vec<&ActiveEntry>) = self
+            .active
+            .iter()
+            .partition(|e| req.kind == WriteKind::FreezeTick && e.span == span);
+        if req.kind == WriteKind::FreezeTick && own.len() != 1 {
+            return refuse("this value is not being held");
+        }
+        if others.iter().any(|e| e.span.overlaps(&span)) {
             return refuse("this overlaps another value that is being changed");
         }
-        if req.kind == WriteKind::FreezeTick && self.active.len() >= MAX_ACTIVE_ENTRIES {
+        if self.active.len() > MAX_ACTIVE_ENTRIES {
             return refuse("at most 4 values can be held at once");
         }
         if req.kind.needs_pause() && !self.pause_confirmed {
@@ -398,6 +484,7 @@ impl WriteGate<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
     pub request: WriteRequest,
+    pub profile_id: String,
     pub identity: SessionIdentity,
     pub canary: Canary,
     /// The whole batch, sent as one pipe write.
@@ -423,10 +510,26 @@ pub struct BatchOk {
     pub paused: bool,
 }
 
-/// R3: everything kept about a serious failure.
+/// Whether a new entry may be held (frozen): at most
+/// [`MAX_ACTIVE_ENTRIES`], none overlapping (R2.5, D2).
+pub fn may_hold(active: &[ActiveEntry], span: Span) -> Result<(), Refusal> {
+    if active.len() >= MAX_ACTIVE_ENTRIES {
+        return Err(Refusal("at most 4 values can be held at once".into()));
+    }
+    if active.iter().any(|e| e.span.overlaps(&span)) {
+        return Err(Refusal(
+            "this overlaps another value that is being changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// R3: everything kept about a serious failure. The caller adds the time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
     pub session: String,
+    pub identity: SessionIdentity,
+    pub profile_id: String,
     pub request: WriteRequest,
     pub command_text: String,
     pub replies: String,
@@ -442,11 +545,45 @@ pub struct SeriousFailure {
 
 impl Batch {
     /// Builds the batch for a request that passed [`WriteGate::check`].
+    /// Refused while the profile's canary is not measured
+    /// ([`profile_canary`]), or when `canary` is not exactly that span with
+    /// those bytes.
     pub fn build(
         request: WriteRequest,
+        profile_id: &str,
         identity: SessionIdentity,
         canary: Canary,
     ) -> Result<Self, Refusal> {
+        let Some((span, bytes)) = profile_canary(profile_id) else {
+            return Err(Refusal(
+                "the machine check for this machine is not measured yet, so nothing is written"
+                    .into(),
+            ));
+        };
+        Self::build_with_canary(request, profile_id, identity, canary, span, bytes)
+    }
+
+    fn build_with_canary(
+        request: WriteRequest,
+        profile_id: &str,
+        identity: SessionIdentity,
+        canary: Canary,
+        canary_span: Span,
+        canary_bytes: &[u8],
+    ) -> Result<Self, Refusal> {
+        if Span::of(canary.address, canary.bytes.len() as u32) != canary_span
+            || canary.bytes != canary_bytes
+        {
+            return Err(Refusal(
+                "the machine check bytes are not this machine's".into(),
+            ));
+        }
+        if write_allowlist(profile_id)
+            .iter()
+            .any(|r| r.overlaps(&canary_span))
+        {
+            return Err(Refusal("the machine check lies in writable memory".into()));
+        }
         if identity.crc32 == 0 {
             return Err(Refusal(
                 "the game's identity (CRC) is not known, so nothing is written".into(),
@@ -469,6 +606,7 @@ impl Batch {
         }
         Ok(Self {
             request,
+            profile_id: profile_id.to_string(),
             identity,
             canary,
             text,
@@ -484,10 +622,13 @@ impl Batch {
                 Status::Contentless => Err(format!("{which}: RetroArch reports no game")),
                 Status::Content(ContentStatus {
                     paused,
+                    system,
                     basename,
                     crc32,
-                    ..
                 }) => {
+                    if *system != self.identity.system {
+                        return Err(format!("{which}: another core is reporting"));
+                    }
                     if *crc32 == 0 || *crc32 != self.identity.crc32 {
                         return Err(format!(
                             "{which}: game CRC {crc32:08x} is not {:08x}",
@@ -522,7 +663,7 @@ impl Batch {
                 Err(format!("{which}: reply for {a:#x}, not {address:#x}"))
             }
             MemoryReply::Refused { message, .. } => Err(format!("{which}: refused: {message}")),
-            MemoryReply::Bytes { .. } => unreachable!("covered above"),
+            MemoryReply::Bytes { .. } => Err(format!("{which}: unexpected reply")),
         };
         match bytes_at(
             &replies.canary,
@@ -571,6 +712,8 @@ impl Batch {
     pub fn evidence(&self, replies: &str, failure: &SeriousFailure) -> Evidence {
         Evidence {
             session: self.identity.session.clone(),
+            identity: self.identity.clone(),
+            profile_id: self.profile_id.clone(),
             request: self.request.clone(),
             command_text: self.text.clone(),
             replies: replies.to_string(),

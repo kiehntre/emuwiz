@@ -1,10 +1,12 @@
 use super::*;
 
 const SESSION: &str = "session-0123456789abcdef";
+const PROFILE: &str = "spectrum-48k-fuse";
 
 fn identity() -> SessionIdentity {
     SessionIdentity {
         session: SESSION.into(),
+        system: "zx_spectrum".into(),
         basename: "meteor".into(),
         crc32: 0x5f82_7fbc,
     }
@@ -26,15 +28,34 @@ fn request(address: u32, value: Value, kind: WriteKind) -> WriteRequest {
     }
 }
 
+fn le(value: u16) -> Value {
+    Value::U16 {
+        value,
+        order: Order::Little,
+    }
+}
+
 fn gate<'a>(lock: &'a WriteLock, active: &'a [ActiveEntry], paused: bool) -> WriteGate<'a> {
     WriteGate {
         session: SESSION,
-        profile_id: "spectrum-48k-fuse",
+        state: SessionState::Active,
+        profile_id: PROFILE,
+        core_unchanged: true,
+        options_unchanged: true,
         byte_order: Some(Order::Little),
         lock,
         active,
         pause_confirmed: paused,
     }
+}
+
+/// A batch with the test canary standing in for the (not yet measured)
+/// profile canary.
+fn batch(req: WriteRequest) -> Result<Batch, Refusal> {
+    let c = canary();
+    let span = Span::of(c.address, c.bytes.len() as u32);
+    let bytes = c.bytes.clone();
+    Batch::build_with_canary(req, PROFILE, identity(), c, span, &bytes)
 }
 
 fn status(paused: bool) -> Status {
@@ -77,6 +98,18 @@ fn the_write_command_is_exactly_these_bytes() {
         "WRITE_CORE_MEMORY fffe 0a ff\n"
     );
     assert_eq!(render_write(0, &[0]), "WRITE_CORE_MEMORY 0 00\n");
+    for b in 0..=255u8 {
+        let line = render_write(0x4000, &[b]);
+        let token = line.strip_prefix("WRITE_CORE_MEMORY 4000 ").unwrap();
+        let token = token.strip_suffix('\n').unwrap();
+        assert_eq!(token.len(), 2);
+        assert!(
+            token
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(u8::from_str_radix(token, 16).unwrap(), b);
+    }
     let line = render_write(0x4000, &[1, 2]);
     assert!(!line.contains('\r') && !line.contains("  ") && line.ends_with(" 02\n"));
 }
@@ -84,20 +117,16 @@ fn the_write_command_is_exactly_these_bytes() {
 #[test]
 fn values_render_in_their_byte_order() {
     assert_eq!(Value::U8(7).bytes(), [7]);
-    let le = Value::U16 {
-        value: 0x1234,
-        order: Order::Little,
-    };
     let be = Value::U16 {
         value: 0x1234,
         order: Order::Big,
     };
-    assert_eq!(le.bytes(), [0x34, 0x12]);
+    assert_eq!(le(0x1234).bytes(), [0x34, 0x12]);
     assert_eq!(be.bytes(), [0x12, 0x34]);
-    assert_eq!(le.width(), 2);
+    assert_eq!(le(1).width(), 2);
     assert_eq!(
         Value::from_bytes(ValueType::U16(Order::Little), &[0x34, 0x12]),
-        Some(le)
+        Some(le(0x1234))
     );
     assert_eq!(Value::from_bytes(ValueType::U8, &[1, 2]), None);
     assert_eq!(Order::from_memscan(ByteOrder::Unknown), None);
@@ -147,7 +176,9 @@ fn write_replies_are_parsed_strictly() {
         "WRITE_CORE_MEMORY 5c78 1 ",
         "WRITE_CORE_MEMORY 5c78  1",
         "WRITE_CORE_MEMORY 5c78 -1 ",
+        "WRITE_CORE_MEMORY 5c78 -1",
         "WRITE_CORE_MEMORY 5c78 x",
+        "WRITE_CORE_MEMORY 5c78 4294967296",
         "WRITE_CORE_MEMORY 123456789 1",
     ] {
         assert!(matches!(parse_write(bad), Parsed::Malformed(_)), "{bad:?}");
@@ -156,20 +187,28 @@ fn write_replies_are_parsed_strictly() {
 
 #[test]
 fn spans_are_half_open() {
-    let ram = write_allowlist("spectrum-48k-fuse")[0];
-    assert!(ram.contains(&Span::of(0x4000, 1)));
-    assert!(ram.contains(&Span::of(0xffff, 1)));
-    assert!(!ram.contains(&Span::of(0xffff, 2)));
-    assert!(!ram.contains(&Span::of(0x3fff, 1)));
-    assert!(!ram.contains(&Span::of(0x3fff, 2)));
+    let pages = write_allowlist(PROFILE);
+    let inside = |s: Span| pages.iter().any(|r| r.contains(&s));
+    assert!(inside(Span::of(0x4000, 1)));
+    assert!(inside(Span::of(0xffff, 1)));
+    assert!(inside(Span::of(0xfffe, 2)));
+    assert!(!inside(Span::of(0xffff, 2)));
+    assert!(!inside(Span::of(0x3fff, 1)));
+    assert!(!inside(Span::of(0x3fff, 2)));
+    // Across a 16 KiB page: refused until the descriptors are measured.
+    assert!(!inside(Span::of(0x7fff, 2)));
+    assert!(!inside(Span::of(0xbfff, 2)));
+    assert!(!inside(Span::of(0x4000, 0)));
     assert!(Span::of(0x5000, 2).overlaps(&Span::of(0x5001, 1)));
     assert!(!Span::of(0x5000, 2).overlaps(&Span::of(0x5002, 1)));
     assert!(!Span::of(0x5000, 2).overlaps(&Span::of(0x4fff, 1)));
+    assert_eq!(Span::of(u32::MAX, 2).end, 0x1_0000_0001);
+    assert_eq!(Span { start: 10, end: 5 }.len(), 0);
 }
 
 #[test]
 fn only_measured_profiles_write_and_only_into_their_ram() {
-    assert!(profile_may_write("spectrum-48k-fuse"));
+    assert!(profile_may_write(PROFILE));
     for id in [
         "spectrum-128k-fuse",
         "game-boy-gambatte",
@@ -179,6 +218,7 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
         "unknown",
     ] {
         assert!(!profile_may_write(id), "{id}");
+        assert!(profile_canary(id).is_none(), "{id}");
     }
     assert!(write_allowlist("spectrum-128k-fuse").is_empty());
     assert_eq!(write_allowlist("game-boy-gambatte")[0].start, 0xc000);
@@ -204,24 +244,62 @@ fn the_gate_refuses_everything_r2_lists() {
     let mut other = ok.clone();
     other.session = "session-ffffffffffffffff".into();
     assert!(g.check(&other).is_err());
-    // ROM.
+    // Not active (owner O1: nothing after a cancellation), core or settings changed.
+    for state in [
+        SessionState::Cancelling,
+        SessionState::Closing,
+        SessionState::Ended,
+    ] {
+        let g = WriteGate {
+            state,
+            ..gate(&open, &[], true)
+        };
+        assert!(g.check(&ok).is_err(), "{state:?}");
+    }
+    let core = WriteGate {
+        core_unchanged: false,
+        ..gate(&open, &[], true)
+    };
+    assert!(core.check(&ok).is_err());
+    let options = WriteGate {
+        options_unchanged: false,
+        ..gate(&open, &[], true)
+    };
+    assert!(options.check(&ok).is_err());
+    // ROM, the end of RAM, past 2^32, across a page.
     assert!(
         g.check(&request(0x0000, Value::U8(3), WriteKind::SetOnce))
             .is_err()
     );
-    // Across the end of RAM.
-    let wide = Value::U16 {
-        value: 1,
-        order: Order::Little,
-    };
-    assert!(g.check(&request(0xffff, wide, WriteKind::SetOnce)).is_err());
-    // The wrong byte order for this machine.
+    assert!(g.check(&request(0xfffe, le(1), WriteKind::SetOnce)).is_ok());
+    assert!(
+        g.check(&request(0xffff, le(1), WriteKind::SetOnce))
+            .is_err()
+    );
+    assert!(
+        g.check(&request(u32::MAX, le(1), WriteKind::SetOnce))
+            .is_err()
+    );
+    assert!(
+        g.check(&request(0x7fff, le(1), WriteKind::SetOnce))
+            .is_err()
+    );
+    // The wrong or an unknown byte order.
     let big = Value::U16 {
         value: 1,
         order: Order::Big,
     };
     assert!(g.check(&request(0x6000, big, WriteKind::SetOnce)).is_err());
-    // Not paused: set-once and restore refused; a freeze tick allowed.
+    let unknown = WriteGate {
+        byte_order: None,
+        ..gate(&open, &[], true)
+    };
+    assert!(
+        unknown
+            .check(&request(0x6000, le(1), WriteKind::SetOnce))
+            .is_err()
+    );
+    // Not paused: set-once and restore refused.
     let running = gate(&open, &[], false);
     assert!(running.check(&ok).is_err());
     assert!(
@@ -229,17 +307,21 @@ fn the_gate_refuses_everything_r2_lists() {
             .check(&request(0x5c78, Value::U8(3), WriteKind::Restore))
             .is_err()
     );
-    assert!(
-        running
-            .check(&request(0x5c78, Value::U8(3), WriteKind::FreezeTick))
-            .is_ok()
-    );
-    // Overlap with an active entry.
-    let active = [ActiveEntry {
+    // A freeze tick may run while playing, but only for a held entry.
+    let tick = request(0x5c78, Value::U8(3), WriteKind::FreezeTick);
+    assert!(running.check(&tick).is_err());
+    let held = [ActiveEntry {
+        span: Span::of(0x5c78, 1),
+    }];
+    assert!(gate(&open, &held, false).check(&tick).is_ok());
+    // A set-once write onto a held value is an overlap.
+    assert!(gate(&open, &held, true).check(&ok).is_err());
+    // Overlap with another held entry.
+    let near = [ActiveEntry {
         span: Span::of(0x5c77, 2),
     }];
-    assert!(gate(&open, &active, true).check(&ok).is_err());
-    // A closed lock refuses all, with its reason.
+    assert!(gate(&open, &near, true).check(&ok).is_err());
+    // A closed lock refuses all, with its first reason.
     let mut closed = WriteLock::Open;
     closed.close("read-back differed");
     closed.close("a later reason");
@@ -249,52 +331,77 @@ fn the_gate_refuses_everything_r2_lists() {
 
 #[test]
 fn at_most_four_entries_are_held() {
-    let open = WriteLock::Open;
     let active: Vec<ActiveEntry> = (0..4)
         .map(|i| ActiveEntry {
             span: Span::of(0x6000 + i * 4, 1),
         })
         .collect();
-    let g = gate(&open, &active, false);
+    assert!(may_hold(&active[..3], Span::of(0x7000, 1)).is_ok());
+    assert!(may_hold(&active, Span::of(0x7000, 1)).is_err());
+    assert!(may_hold(&active[..3], Span::of(0x6004, 1)).is_err());
+    // A paused set-once write elsewhere is not limited by the held count.
+    let open = WriteLock::Open;
+    let g = gate(&open, &active, true);
     assert!(
-        g.check(&request(0x7000, Value::U8(1), WriteKind::FreezeTick))
-            .is_err()
+        g.check(&request(0x7000, Value::U8(1), WriteKind::SetOnce))
+            .is_ok()
     );
 }
 
 #[test]
 fn the_batch_is_one_text_in_the_designed_order() {
-    let b = Batch::build(
-        request(0x5c78, Value::U8(3), WriteKind::SetOnce),
-        identity(),
-        canary(),
-    )
-    .unwrap();
+    let b = batch(request(0x5c78, Value::U8(3), WriteKind::SetOnce)).unwrap();
     assert_eq!(
         b.text,
         "GET_STATUS\nREAD_CORE_MEMORY 0 4\nREAD_CORE_MEMORY 5c78 1\n\
          WRITE_CORE_MEMORY 5c78 03\nREAD_CORE_MEMORY 5c78 1\nGET_STATUS\n"
     );
+    let be = Value::U16 {
+        value: 0x1234,
+        order: Order::Big,
+    };
+    let b = batch(request(0x6000, be, WriteKind::SetOnce)).unwrap();
+    assert!(b.text.contains("WRITE_CORE_MEMORY 6000 12 34\n"));
+    assert!(b.text.contains("READ_CORE_MEMORY 6000 2\n"));
+}
+
+#[test]
+fn a_batch_needs_the_profiles_measured_canary_and_a_known_crc() {
+    let req = || request(0x5c78, Value::U8(3), WriteKind::SetOnce);
+    // No measured canary yet: every real build is refused.
+    let e = Batch::build(req(), PROFILE, identity(), canary()).unwrap_err();
+    assert!(e.0.contains("not measured"), "{e:?}");
+    let c = canary();
+    let span = Span::of(0, 4);
+    let build = |id: SessionIdentity, c: Canary, span: Span, bytes: &[u8]| {
+        Batch::build_with_canary(req(), PROFILE, id, c, span, bytes)
+    };
     let mut zero = identity();
     zero.crc32 = 0;
-    assert!(
-        Batch::build(
-            request(0x5c78, Value::U8(3), WriteKind::SetOnce),
-            zero,
-            canary()
-        )
-        .is_err()
-    );
+    assert!(build(zero, c.clone(), span, &c.bytes).is_err());
+    // Not the profile's span, other bytes, empty, or in writable RAM.
+    assert!(build(identity(), c.clone(), Span::of(0, 5), &c.bytes).is_err());
+    assert!(build(identity(), c.clone(), span, &[0, 0, 0, 0]).is_err());
+    let empty = Canary {
+        address: 0,
+        bytes: vec![],
+    };
+    assert!(build(identity(), empty, Span::of(0, 0), &[]).is_err());
+    let long = Canary {
+        address: 0,
+        bytes: vec![1; 65],
+    };
+    assert!(build(identity(), long, Span::of(0, 65), &[1; 65]).is_err());
+    let ram = Canary {
+        address: 0x4000,
+        bytes: vec![1],
+    };
+    assert!(build(identity(), ram, Span::of(0x4000, 1), &[1]).is_err());
 }
 
 #[test]
 fn a_batch_passes_only_when_every_reply_is_exact() {
-    let b = Batch::build(
-        request(0x5c78, Value::U8(3), WriteKind::SetOnce),
-        identity(),
-        canary(),
-    )
-    .unwrap();
+    let b = batch(request(0x5c78, Value::U8(3), WriteKind::SetOnce)).unwrap();
     let good = good_replies(0x5c78, vec![9], vec![3]);
     assert_eq!(
         b.verify(&good),
@@ -304,76 +411,112 @@ fn a_batch_passes_only_when_every_reply_is_exact() {
         })
     );
     let mut cases: Vec<(&str, BatchReplies)> = Vec::new();
-    let mut r = good.clone();
-    r.status_before = status(false);
-    cases.push(("not paused", r));
-    let mut r = good.clone();
-    r.status_after = Status::Contentless;
-    cases.push(("no game after", r));
-    let mut r = good.clone();
-    if let Status::Content(c) = &mut r.status_before {
-        c.crc32 = 0x5f82_7fbd;
-    }
-    cases.push(("other crc", r));
-    let mut r = good.clone();
-    if let Status::Content(c) = &mut r.status_after {
-        c.basename = "other".into();
-    }
-    cases.push(("other game", r));
-    let mut r = good.clone();
-    r.canary = MemoryReply::Bytes {
-        address: 0,
-        bytes: vec![0xf3, 0xaf, 0x11, 0xfe],
+    let mut with = |what: &'static str, change: &dyn Fn(&mut BatchReplies)| {
+        let mut r = good.clone();
+        change(&mut r);
+        cases.push((what, r));
     };
-    cases.push(("canary changed", r));
-    let mut r = good.clone();
-    r.canary = MemoryReply::Bytes {
-        address: 0,
-        bytes: vec![0xf3, 0xaf],
+    let content = |s: &mut Status, f: &dyn Fn(&mut ContentStatus)| {
+        if let Status::Content(c) = s {
+            f(c);
+        }
     };
-    cases.push(("canary truncated", r));
-    let mut r = good.clone();
-    r.pre_read = MemoryReply::Bytes {
-        address: 0x5c79,
-        bytes: vec![9],
-    };
-    cases.push(("pre-read other address", r));
-    let mut r = good.clone();
-    r.write = WriteReply::Written {
-        address: 0x5c78,
-        count: 0,
-    };
-    cases.push(("short write", r));
-    let mut r = good.clone();
-    r.write = WriteReply::Refused {
-        address: 0x5c78,
-        message: "descriptor data is readonly".into(),
-    };
-    cases.push(("write refused", r));
-    let mut r = good.clone();
-    r.write = WriteReply::Written {
-        address: 0x5c79,
-        count: 1,
-    };
-    cases.push(("write other address", r));
-    let mut r = good.clone();
-    r.read_back = MemoryReply::Bytes {
-        address: 0x5c78,
-        bytes: vec![4],
-    };
-    cases.push(("read-back differs", r));
-    let mut r = good.clone();
-    r.read_back = MemoryReply::Bytes {
-        address: 0x5c78,
-        bytes: vec![],
-    };
-    cases.push(("read-back truncated", r));
-    let mut r = good.clone();
-    r.read_back = MemoryReply::Refused {
-        address: 0x5c78,
-        message: "no descriptor for address".into(),
-    };
-    cases.push(("read-back refused", r));
+    with("not paused before", &|r| r.status_before = status(false));
+    with("playing after a set-once write", &|r| {
+        r.status_after = status(false)
+    });
+    with("no game before", &|r| r.status_before = Status::Contentless);
+    with("no game after", &|r| r.status_after = Status::Contentless);
+    with("other crc", &|r| {
+        content(&mut r.status_before, &|c| c.crc32 = 0x5f82_7fbd)
+    });
+    with("zero crc", &|r| {
+        content(&mut r.status_after, &|c| c.crc32 = 0)
+    });
+    with("other game", &|r| {
+        content(&mut r.status_after, &|c| c.basename = "other".into())
+    });
+    with("other core", &|r| {
+        content(&mut r.status_before, &|c| c.system = "other".into())
+    });
+    with("canary changed", &|r| {
+        r.canary = MemoryReply::Bytes {
+            address: 0,
+            bytes: vec![0xf3, 0xaf, 0x11, 0xfe],
+        }
+    });
+    with("canary truncated", &|r| {
+        r.canary = MemoryReply::Bytes {
+            address: 0,
+            bytes: vec![0xf3, 0xaf],
+        }
+    });
+    with("canary other address", &|r| {
+        r.canary = MemoryReply::Bytes {
+            address: 1,
+            bytes: canary().bytes,
+        }
+    });
+    with("canary refused", &|r| {
+        r.canary = MemoryReply::Refused {
+            address: 0,
+            message: "no descriptor for address".into(),
+        }
+    });
+    with("pre-read other address", &|r| {
+        r.pre_read = MemoryReply::Bytes {
+            address: 0x5c79,
+            bytes: vec![9],
+        }
+    });
+    with("short write", &|r| {
+        r.write = WriteReply::Written {
+            address: 0x5c78,
+            count: 0,
+        }
+    });
+    with("write count 2 for a byte", &|r| {
+        r.write = WriteReply::Written {
+            address: 0x5c78,
+            count: 2,
+        }
+    });
+    with("write refused", &|r| {
+        r.write = WriteReply::Refused {
+            address: 0x5c78,
+            message: "descriptor data is readonly".into(),
+        }
+    });
+    with("write other address", &|r| {
+        r.write = WriteReply::Written {
+            address: 0x5c79,
+            count: 1,
+        }
+    });
+    with("read-back differs", &|r| {
+        r.read_back = MemoryReply::Bytes {
+            address: 0x5c78,
+            bytes: vec![4],
+        }
+    });
+    with("read-back truncated", &|r| {
+        r.read_back = MemoryReply::Bytes {
+            address: 0x5c78,
+            bytes: vec![],
+        }
+    });
+    with("read-back other address", &|r| {
+        r.read_back = MemoryReply::Bytes {
+            address: 0x5c79,
+            bytes: vec![3],
+        }
+    });
+    with("read-back refused", &|r| {
+        r.read_back = MemoryReply::Refused {
+            address: 0x5c78,
+            message: "no descriptor for address".into(),
+        }
+    });
     for (what, replies) in cases {
         assert!(b.verify(&replies).is_err(), "{what} passed");
     }
@@ -381,12 +524,7 @@ fn a_batch_passes_only_when_every_reply_is_exact() {
 
 #[test]
 fn a_freeze_tick_may_run_while_playing_but_must_still_read_back_exactly() {
-    let b = Batch::build(
-        request(0x6000, Value::U8(5), WriteKind::FreezeTick),
-        identity(),
-        canary(),
-    )
-    .unwrap();
+    let b = batch(request(0x6000, Value::U8(5), WriteKind::FreezeTick)).unwrap();
     let mut r = good_replies(0x6000, vec![4], vec![5]);
     r.status_before = status(false);
     r.status_after = status(false);
@@ -406,17 +544,14 @@ fn a_freeze_tick_may_run_while_playing_but_must_still_read_back_exactly() {
 
 #[test]
 fn evidence_keeps_the_request_the_bytes_and_the_replies() {
-    let b = Batch::build(
-        request(0x5c78, Value::U8(3), WriteKind::SetOnce),
-        identity(),
-        canary(),
-    )
-    .unwrap();
+    let b = batch(request(0x5c78, Value::U8(3), WriteKind::SetOnce)).unwrap();
     let f = SeriousFailure {
         reason: "read-back differs".into(),
     };
     let e = b.evidence("WRITE_CORE_MEMORY 5c78 1\n", &f);
     assert_eq!(e.session, SESSION);
+    assert_eq!(e.identity, identity());
+    assert_eq!(e.profile_id, PROFILE);
     assert_eq!(e.command_text, b.text);
     assert_eq!(e.canary, canary());
     assert!(e.replies.contains("5c78") && e.reason == "read-back differs");
