@@ -6,7 +6,7 @@
 //! **Local stop, for independent review.** [`FinderChild::stop`] sends
 //! `QUIT` over stdin and waits; if the child is still running it sends ONE
 //! `SIGTERM` to this child and waits again. Nothing else, ever: no SIGKILL,
-//! no second signal, no process group, no PID lookup. The signal goes to
+//! no second signal, no signal to a process group, no PID lookup. The signal goes to
 //! `Child::id()` only while the child is unreaped (`try_wait` has just
 //! returned `None` and only this struct can reap it), so the number cannot
 //! have been reused by another process. Automatic stopping is acceptable
@@ -26,6 +26,14 @@
 //!   `close_range(CLOSE_RANGE_CLOEXEC)`, the same step as the shared launch
 //!   spawn (`launch::process_spawn`, not changed). Standard I/O is already
 //!   in place when it runs, so only inherited extras are closed.
+//!
+//! **Own process group (W0, F-finder-interrupt).** Each child is started in
+//! a new process group of its own (`process_group(0)`), so a terminal's
+//! Ctrl+C, Ctrl+\\ or hang-up reaches only the finder, which then runs the
+//! stop above. Before, the kernel also signalled RetroArch and dbus-daemon
+//! directly: a repeated Ctrl+C could end RetroArch with `exit(1)` or
+//! `abort()` (reported as a crash), and Ctrl+\\ dumped core. No signal is
+//! ever sent to the group; it only keeps terminal signals away.
 //!
 //! Timeouts: [`QUIT_WAIT`] and [`TERM_WAIT`]. RetroArch ignores a single
 //! stdin `QUIT` while `quit_press_twice` is on (its default); the session
@@ -304,6 +312,8 @@ impl FinderChild {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
+            // Own process group: terminal signals reach only the finder.
+            command.process_group(0);
             // SAFETY: close_range is one async-signal-safe syscall, run in
             // the child after fork and after standard I/O is set up. It only
             // marks descriptors 3.. close-on-exec. Mirrors the shared launch

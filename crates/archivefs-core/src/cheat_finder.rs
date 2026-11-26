@@ -7,6 +7,7 @@
 pub mod finder;
 pub mod kept_log;
 pub mod lane;
+pub mod leftovers;
 pub mod profiles;
 pub mod retroarch_stdin;
 pub mod scratch_cleanup;

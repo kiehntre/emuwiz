@@ -30,9 +30,14 @@
 //!
 //! A folder that is never discarded (no `discard` call, a refusal, or a
 //! crash) is kept, never deleted on drop.
+//!
+//! While a session runs, its process holds an exclusive `flock` on the
+//! session folder (on the descriptor held from creation). The leftovers
+//! sweep ([`super::leftovers`]) never touches a locked folder.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -113,6 +118,30 @@ pub struct Counts {
     pub bytes: u64,
 }
 
+/// Takes the session lock without waiting. `Ok(false)`: another process
+/// (a running session) holds it.
+pub(crate) fn try_lock(dir: &File) -> Result<bool, String> {
+    // SAFETY: flock on a descriptor we own; no memory is involved.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(false)
+    } else {
+        Err(format!("session lock: {e}"))
+    }
+}
+
+/// Opens a folder without following a link, as a directory.
+pub(crate) fn open_dir(dir: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// A session folder this process created.
 #[derive(Debug)]
 pub struct ScratchFolder {
@@ -139,7 +168,7 @@ fn random_hex(bytes: usize) -> Result<String, String> {
 
 /// The parent must be absolute, its own real path (no links anywhere in
 /// it), a real directory, ours, and not writable by group or others.
-fn check_parent(parent: &Path) -> Result<(), String> {
+pub(crate) fn check_parent(parent: &Path) -> Result<(), String> {
     if !parent.is_absolute() {
         return Err(format!("{} is not an absolute path", parent.display()));
     }
@@ -189,11 +218,10 @@ impl ScratchFolder {
     }
 
     fn finish(dir: PathBuf) -> Result<Self, String> {
-        let held = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let held = open_dir(&dir)?;
+        if !try_lock(&held)? {
+            return Err(format!("{}: locked by another process", dir.display()));
+        }
         let meta = held
             .metadata()
             .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -220,6 +248,20 @@ impl ScratchFolder {
             ino: meta.ino(),
             _held: held,
         })
+    }
+
+    /// A leftover session folder taken over for [`Self::discard`]: `held`
+    /// is its open descriptor, already locked by the caller, and `dev`,
+    /// `ino` and `token` are what the caller checked. `discard` checks
+    /// them all again before deleting anything.
+    pub(crate) fn adopt(dir: PathBuf, held: File, token: String, dev: u64, ino: u64) -> Self {
+        Self {
+            dir,
+            token,
+            dev,
+            ino,
+            _held: held,
+        }
     }
 
     /// The session folder (holds the marker and `scratch/`).
@@ -262,44 +304,58 @@ impl ScratchFolder {
     /// Counts the tree without following links; refuses a directory on
     /// another device or one that is a mount point (the folder included).
     fn survey(&self) -> Result<Counts, String> {
-        let (mut files, mut dirs, mut links, mut bytes) = (0, 0, 0, 0);
-        let mut pending = vec![self.dir.clone()];
-        while let Some(dir) = pending.pop() {
-            if is_mount_root(&dir)? {
-                return Err(format!("{} is a mount point", dir.display()));
-            }
-            dirs += 1;
-            let entries = fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-                let path = entry.path();
-                let meta =
-                    fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let kind = meta.file_type();
-                if kind.is_symlink() {
-                    links += 1;
-                } else if kind.is_dir() {
-                    if meta.dev() != self.dev {
-                        return Err(format!(
-                            "{} is on another device (something is mounted inside)",
-                            path.display()
-                        ));
-                    }
-                    pending.push(path);
-                } else {
-                    files += 1;
-                    bytes += meta.len();
+        survey_tree(&self.dir, self.dev).map(|(counts, _)| counts)
+    }
+}
+
+/// Counts the tree at `root` without following links, and the newest
+/// modification time (seconds) of anything in it; refuses a directory not on
+/// `dev` or one that is a mount point (`root` included).
+pub(crate) fn survey_tree(root: &Path, dev: u64) -> Result<(Counts, i64), String> {
+    let (mut files, mut dirs, mut links, mut bytes) = (0, 0, 0, 0);
+    let mut newest = i64::MIN;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if is_mount_root(&dir)? {
+            return Err(format!("{} is a mount point", dir.display()));
+        }
+        dirs += 1;
+        let entries = fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            newest = newest.max(meta.mtime());
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                links += 1;
+            } else if kind.is_dir() {
+                if meta.dev() != dev {
+                    return Err(format!(
+                        "{} is on another device (something is mounted inside)",
+                        path.display()
+                    ));
                 }
+                pending.push(path);
+            } else {
+                files += 1;
+                bytes += meta.len();
             }
         }
-        Ok(Counts {
+    }
+    Ok((
+        Counts {
             files,
             dirs,
             links,
             bytes,
-        })
-    }
+        },
+        newest,
+    ))
+}
 
+impl ScratchFolder {
     /// Deletes the session folder if every check passes; otherwise keeps
     /// all of it. Consumes the folder either way.
     pub fn discard(self) -> Discard {

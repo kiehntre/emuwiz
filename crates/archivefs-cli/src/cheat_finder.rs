@@ -15,8 +15,10 @@ use std::time::Duration;
 use archivefs_core::cheat_finder::finder::{
     FinderArgs, FinderRun, Mode, Reply, default_scratch_parent, scratch_parent,
 };
+use archivefs_core::cheat_finder::leftovers::{list_leftovers, remove_leftover};
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
+use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 
 const USAGE: &str = "\
@@ -26,6 +28,12 @@ emuwiz-cli cheat-finder <command>
   probe --profile <id> --content <file>   start, describe memory and frame counting, close
   find  --profile <id> --content <file>   search, typing commands at finder>
         [--script <file>]                 ... or reading them from a file
+  leftovers [--scratch-parent <dir>] [--json]
+                                          list session folders left by a finder that did
+                                          not close (crash, kill); changes nothing
+  leftovers --remove <session-...> --token <hex>
+                                          remove ONE listed folder; the token must be the
+                                          one the listing showed
 
 Options for probe and find:
   --json                 one JSON object per result
@@ -47,6 +55,11 @@ pub(crate) enum Parsed {
     Help,
     Profiles {
         json: bool,
+    },
+    Leftovers {
+        json: bool,
+        scratch_parent: Option<PathBuf>,
+        remove: Option<(String, String)>,
     },
     Run {
         mode: Mode,
@@ -83,6 +96,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut seed_config = None;
     let mut firmware = Vec::new();
     let mut scratch_parent = None;
+    let mut remove = None;
+    let mut token = None;
     let mut command = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -114,6 +129,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             "--seed-config" => seed_config = Some(absolute(&value("--seed-config")?)),
             "--firmware" => firmware.push(absolute(&value("--firmware")?)),
             "--scratch-parent" => scratch_parent = Some(absolute(&value("--scratch-parent")?)),
+            "--remove" => remove = Some(value("--remove")?),
+            "--token" => token = Some(value("--token")?),
             other if other.starts_with('-') => {
                 return Err(format!("unknown cheat-finder option {other:?}"));
             }
@@ -121,12 +138,27 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             other => return Err(format!("unexpected {other:?}")),
         }
     }
+    if command.as_deref() == Some("leftovers") {
+        let remove = match (remove, token) {
+            (None, None) => None,
+            (Some(name), Some(token)) => Some((name, token)),
+            _ => return Err("--remove and --token go together".into()),
+        };
+        return Ok(Parsed::Leftovers {
+            json,
+            scratch_parent,
+            remove,
+        });
+    }
+    if remove.is_some() || token.is_some() {
+        return Err("--remove and --token are for leftovers".into());
+    }
     let mode = match command.as_deref() {
         Some("profiles") => return Ok(Parsed::Profiles { json }),
         Some("probe") => Mode::Probe,
         Some("find") => Mode::Find,
         Some(other) => return Err(format!("unknown cheat-finder command {other:?}")),
-        None => return Err("give a command: profiles, probe or find".into()),
+        None => return Err("give a command: profiles, probe, find or leftovers".into()),
     };
     if mode == Mode::Probe && script.is_some() {
         return Err("--script is for find".into());
@@ -177,11 +209,12 @@ fn say(text: &str) {
 }
 
 /// The signal that asked the finder to stop (0: none). Set only by
-/// [`on_stop_signal`], which does nothing else (async-signal-safe).
+/// [`on_stop_signal`], which does nothing else (async-signal-safe). A
+/// later signal does not replace the first.
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_stop_signal(sig: libc::c_int) {
-    STOP_SIGNAL.store(sig, Ordering::SeqCst);
+    let _ = STOP_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// Ctrl+C (SIGINT), Ctrl+\\ (SIGQUIT), a closed terminal (SIGHUP) and SIGTERM
@@ -199,7 +232,12 @@ fn catch_stop_signals() {
             action.sa_sigaction = on_stop_signal as extern "C" fn(libc::c_int) as usize;
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(sig, &action, std::ptr::null_mut());
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+                log::warn!(
+                    "cheat finder: cannot catch signal {sig}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 }
@@ -223,8 +261,7 @@ fn signal_name(sig: libc::c_int) -> Option<&'static str> {
 
 fn stopped_by(what: &str) -> String {
     format!(
-        "Stopped by {what}. The game window was closed the normal way and the scratch session \
-         was cleaned up (or kept as evidence, as the closing says)."
+        "Stopped by {what}. The finder ran its close step; the closing above says what happened."
     )
 }
 
@@ -301,6 +338,11 @@ pub fn run(args: Vec<String>) -> Outcome {
             profiles_out(json);
             return Ok(());
         }
+        Parsed::Leftovers {
+            json,
+            scratch_parent,
+            remove,
+        } => return leftovers_out(scratch_parent, remove, json),
         Parsed::Run {
             mode,
             profile,
@@ -373,7 +415,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                 print(closing, json);
             }
             if let Some(tail) = &f.diagnostics {
-                eprintln!("{tail}");
+                say(tail);
             }
             return Err(f.reason.into());
         }
@@ -387,7 +429,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                         break;
                     }
                     if !json {
-                        println!("finder> {}", describe(&cmd));
+                        let _ = writeln!(std::io::stdout(), "finder> {}", describe(&cmd));
                     }
                     if cmd == Command::Quit {
                         break;
@@ -412,6 +454,108 @@ pub fn run(args: Vec<String>) -> Outcome {
         return Err(stopped_by(what).into());
     }
     print(&run.close(), json);
+    Ok(())
+}
+
+/// The scratch parent as its real path; the default is not created.
+fn leftovers_parent(given: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let path = match given {
+        Some(p) => p,
+        None => default_scratch_parent()?,
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(real) => Ok(Some(real)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / f64::from(1 << 20)),
+        b if b >= 1 << 10 => format!("{:.0} KiB", b as f64 / 1024.0),
+        b => format!("{b} bytes"),
+    }
+}
+
+fn age_text(age: std::time::Duration) -> String {
+    match age.as_secs() {
+        s if s >= 2 * 86400 => format!("{} days ago", s / 86400),
+        s if s >= 7200 => format!("{} hours ago", s / 3600),
+        s => format!("{} minutes ago", s / 60),
+    }
+}
+
+fn leftovers_out(given: Option<PathBuf>, remove: Option<(String, String)>, json: bool) -> Outcome {
+    let Some(parent) = leftovers_parent(given)? else {
+        say("No Cheat Finder scratch folder exists yet, so nothing was left behind.");
+        return Ok(());
+    };
+    if let Some((name, token)) = remove {
+        return match remove_leftover(&parent, &name, &token)? {
+            Discard::Removed { files, bytes, .. } => {
+                say(&format!(
+                    "Removed {name} ({files} files, {}).",
+                    size_text(bytes)
+                ));
+                Ok(())
+            }
+            Discard::Kept { reason, .. } => Err(format!("Kept {name}: {reason}").into()),
+            Discard::PartlyRemoved { reason, .. } => {
+                Err(format!("{name} was only partly removed: {reason}").into())
+            }
+        };
+    }
+    let listing = list_leftovers(&parent)?;
+    if json {
+        let left: Vec<_> = listing
+            .leftovers
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "name": l.name, "folder": l.folder, "token": l.token,
+                    "files": l.counts.files, "bytes": l.counts.bytes,
+                    "age_seconds": l.age.as_secs(),
+                })
+            })
+            .collect();
+        let kept: Vec<_> = listing
+            .kept
+            .iter()
+            .map(|k| serde_json::json!({"name": k.name, "reason": k.reason}))
+            .collect();
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::json!({"parent": parent, "leftovers": left, "kept": kept})
+        );
+        return Ok(());
+    }
+    let mut out = std::io::stdout();
+    if listing.leftovers.is_empty() {
+        let _ = writeln!(out, "No leftover session folders in {}.", parent.display());
+    } else {
+        let _ = writeln!(
+            out,
+            "Leftover session folders in {} (nothing is removed unless you ask):",
+            parent.display()
+        );
+        for l in &listing.leftovers {
+            let _ = writeln!(
+                out,
+                "  {}  {} files, {}, last changed {}\n    remove it with: emuwiz-cli cheat-finder leftovers --remove {} --token {}",
+                l.name,
+                l.counts.files,
+                size_text(l.counts.bytes),
+                age_text(l.age),
+                l.name,
+                l.token
+            );
+        }
+    }
+    for k in &listing.kept {
+        let _ = writeln!(out, "  kept: {} ({})", k.name, k.reason);
+    }
     Ok(())
 }
 
@@ -486,13 +630,43 @@ mod tests {
     }
 
     #[test]
+    fn leftovers_lists_by_default_and_removal_needs_name_and_token() {
+        assert_eq!(
+            p(&["leftovers"]),
+            Ok(Parsed::Leftovers {
+                json: false,
+                scratch_parent: None,
+                remove: None
+            })
+        );
+        let t = "a".repeat(32);
+        assert_eq!(
+            p(&[
+                "leftovers",
+                "--remove",
+                "session-0123456789abcdef",
+                "--token",
+                &t
+            ]),
+            Ok(Parsed::Leftovers {
+                json: false,
+                scratch_parent: None,
+                remove: Some(("session-0123456789abcdef".into(), t.clone()))
+            })
+        );
+        assert!(p(&["leftovers", "--remove", "session-0123456789abcdef"]).is_err());
+        assert!(p(&["leftovers", "--token", &t]).is_err());
+        assert!(p(&["profiles", "--remove", "x", "--token", &t]).is_err());
+    }
+
+    #[test]
     fn every_caught_stop_signal_has_a_name_and_others_do_not() {
         for sig in STOP_SIGNALS {
             assert!(signal_name(sig).is_some(), "{sig}");
         }
         assert_eq!(signal_name(0), None);
         assert_eq!(signal_name(libc::SIGUSR1), None);
-        assert!(stopped_by("Ctrl+C (SIGINT)").contains("cleaned up"));
+        assert!(stopped_by("Ctrl+C (SIGINT)").contains("close step"));
     }
 
     #[test]
