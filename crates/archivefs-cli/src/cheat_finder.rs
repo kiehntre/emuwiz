@@ -8,6 +8,9 @@
 use std::env;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use archivefs_core::cheat_finder::finder::{
     FinderArgs, FinderRun, Mode, Reply, default_scratch_parent, scratch_parent,
@@ -159,12 +162,70 @@ fn real_file(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
+/// Never panics: after the terminal is closed (SIGHUP) writes fail, and the
+/// close step must still run.
 fn print(reply: &Reply, json: bool) {
-    if json {
-        println!("{}", reply.json);
+    let _ = if json {
+        writeln!(std::io::stdout(), "{}", reply.json)
     } else {
-        println!("{}", reply.text);
+        writeln!(std::io::stdout(), "{}", reply.text)
+    };
+}
+
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// The signal that asked the finder to stop (0: none). Set only by
+/// [`on_stop_signal`], which does nothing else (async-signal-safe).
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop_signal(sig: libc::c_int) {
+    STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// Ctrl+C (SIGINT), Ctrl+\\ (SIGQUIT), a closed terminal (SIGHUP) and SIGTERM
+/// no longer end the finder on the spot, which left the session folder and
+/// bus behind (F-finder-interrupt): they only set [`STOP_SIGNAL`], and the
+/// finder then takes its normal close step (QUIT, at most one SIGTERM to
+/// RetroArch, then the scratch folder is discarded or kept as evidence).
+/// Further signals change nothing; the close step is bounded.
+fn catch_stop_signals() {
+    for sig in STOP_SIGNALS {
+        // SAFETY: a zeroed sigaction with a handler that only stores to an
+        // atomic is valid; sigaction has no other effect on this process.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_stop_signal as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
     }
+}
+
+const STOP_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
+
+/// The stop request, if any, as the signal's name.
+fn stop_requested() -> Option<&'static str> {
+    signal_name(STOP_SIGNAL.load(Ordering::SeqCst))
+}
+
+fn signal_name(sig: libc::c_int) -> Option<&'static str> {
+    match sig {
+        libc::SIGINT => Some("Ctrl+C (SIGINT)"),
+        libc::SIGQUIT => Some("SIGQUIT"),
+        libc::SIGHUP => Some("the terminal closing (SIGHUP)"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+fn stopped_by(what: &str) -> String {
+    format!(
+        "Stopped by {what}. The game window was closed the normal way and the scratch session \
+         was cleaned up (or kept as evidence, as the closing says)."
+    )
 }
 
 fn measured(m: Measured) -> &'static str {
@@ -289,6 +350,7 @@ pub fn run(args: Vec<String>) -> Outcome {
     real_file(&core, "core")?;
     let parent = scratch_parent(parent, default_scratch_parent)?;
     let environment = FinderEnvironment::from_process();
+    catch_stop_signals();
     let mut run = match FinderRun::start(FinderArgs {
         profile,
         mode,
@@ -317,10 +379,13 @@ pub fn run(args: Vec<String>) -> Outcome {
         }
     };
     print(&run.started, json);
-    if mode == Mode::Find {
+    if mode == Mode::Find && stop_requested().is_none() {
         match commands {
             Some(commands) => {
                 for (line, cmd) in commands {
+                    if stop_requested().is_some() {
+                        break;
+                    }
                     if !json {
                         println!("finder> {}", describe(&cmd));
                     }
@@ -341,6 +406,11 @@ pub fn run(args: Vec<String>) -> Outcome {
             None => interactive(&mut run, json),
         }
     }
+    if let Some(what) = stop_requested() {
+        say("Stopping: closing the game window and cleaning up…");
+        print(&run.close(), json);
+        return Err(stopped_by(what).into());
+    }
     print(&run.close(), json);
     Ok(())
 }
@@ -349,17 +419,47 @@ fn describe(cmd: &Command) -> String {
     format!("{cmd:?}").to_lowercase()
 }
 
+/// Lines typed at `finder>`, read on their own thread so that a stop signal
+/// is noticed within [`STOP_POLL`] even while nothing is typed. `None` ends
+/// input (end of file or a read error).
+fn typed_lines() -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        loop {
+            let mut line = String::new();
+            let got = match stdin.lock().read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line),
+            };
+            let end = got.is_none();
+            if tx.send(got).is_err() || end {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+const STOP_POLL: Duration = Duration::from_millis(100);
+
 fn interactive(run: &mut FinderRun, json: bool) {
-    let stdin = std::io::stdin();
+    let lines = typed_lines();
     let mut ty = None;
     loop {
-        print!("finder> ");
+        let _ = write!(std::io::stdout(), "finder> ");
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let line = loop {
+            if stop_requested().is_some() {
+                return;
+            }
+            match lines.recv_timeout(STOP_POLL) {
+                Ok(line) => break line,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        let Some(line) = line else { break };
         match parse_line(&line, ty) {
             Ok(None) => {}
             Ok(Some(Command::Quit)) => break,
@@ -370,9 +470,9 @@ fn interactive(run: &mut FinderRun, json: bool) {
                     }
                     print(&reply, json);
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => say(&e.to_string()),
             },
-            Err(e) => eprintln!("{e}"),
+            Err(e) => say(&e.to_string()),
         }
     }
 }
@@ -383,6 +483,16 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Parsed, String> {
         parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn every_caught_stop_signal_has_a_name_and_others_do_not() {
+        for sig in STOP_SIGNALS {
+            assert!(signal_name(sig).is_some(), "{sig}");
+        }
+        assert_eq!(signal_name(0), None);
+        assert_eq!(signal_name(libc::SIGUSR1), None);
+        assert!(stopped_by("Ctrl+C (SIGINT)").contains("cleaned up"));
     }
 
     #[test]
