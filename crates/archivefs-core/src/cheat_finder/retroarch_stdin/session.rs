@@ -508,33 +508,70 @@ fn refuse_multi_file(content: &Path) -> Result<(), FinderStartError> {
 /// Most bytes copied into scratch (game plus firmware) for one session.
 pub const COPY_LIMIT: u64 = 1024 * 1024 * 1024;
 
-/// Hotkeys that could move or change the game behind the adapter's count.
-/// Each is unbound for keyboard, joypad button, axis and mouse.
-const UNBOUND_HOTKEYS: [&str; 22] = [
-    "pause_toggle",
-    "frame_advance",
-    "load_state",
-    "save_state",
-    "rewind",
+/// Every RetroArch 1.21.0 hotkey (the `DECLARE_META_BIND` list in its
+/// configuration.c, checked against the installed binary) except
+/// `game_focus_toggle`, which stays on Scroll Lock as optional
+/// troubleshooting. Cheat Finder owns the session: no RetroArch shortcut may
+/// pause, reset, quit, load or save, rewind, open the menu or otherwise change
+/// the game behind its back, and the keys (F-keys included) reach the game.
+/// Each is unbound for keyboard, joypad button, axis and mouse in the
+/// session's own config (owner, G4 2026-11-26). Stop uses stdin QUIT, which
+/// needs no binding; the window's close control still works.
+const UNBOUND_HOTKEYS: [&str; 54] = [
+    "menu_toggle",
+    "exit_emulator",
+    "close_content",
     "reset",
     "toggle_fast_forward",
     "hold_fast_forward",
     "toggle_slowmotion",
     "hold_slowmotion",
+    "rewind",
+    "pause_toggle",
+    "frame_advance",
+    "audio_mute",
+    "volume_up",
+    "volume_down",
+    "load_state",
+    "save_state",
+    "state_slot_increase",
+    "state_slot_decrease",
     "play_replay",
     "record_replay",
     "halt_replay",
+    "replay_slot_increase",
+    "replay_slot_decrease",
+    "disk_eject_toggle",
+    "disk_next",
+    "disk_prev",
+    "shader_toggle",
+    "shader_next",
+    "shader_prev",
     "cheat_toggle",
     "cheat_index_plus",
     "cheat_index_minus",
-    "netplay_host_toggle",
-    "netplay_game_watch",
-    "netplay_ping_toggle",
-    "netplay_player_chat",
-    // Run-ahead and preemptive frames run hidden frames with in-memory
-    // save/restore, so reads would show a state ahead of the counted frame.
+    "screenshot",
+    "recording_toggle",
+    "streaming_toggle",
+    "turbo_fire_toggle",
+    "grab_mouse_toggle",
+    "toggle_fullscreen",
+    "desktop_menu_toggle",
+    "toggle_vrr_runloop",
     "runahead_toggle",
     "preempt_toggle",
+    "fps_toggle",
+    "toggle_statistics",
+    "ai_service",
+    "netplay_ping_toggle",
+    "netplay_host_toggle",
+    "netplay_game_watch",
+    "netplay_player_chat",
+    "netplay_fade_chat_toggle",
+    "overlay_next",
+    "osk_toggle",
+    "send_debug_info",
+    "enable_hotkey",
 ];
 
 /// Quick Menu entries hidden for the same reason.
@@ -913,9 +950,13 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         // Always windowed, so the wizard window stays reachable (owner, G2).
         ("video_fullscreen", "\"false\"".into()),
         ("video_windowed_fullscreen", "\"false\"".into()),
-        // Owner (G0): Automatic Game Focus on, in this scratch config only,
-        // so the keyboard reaches the game; the Scroll Lock hint stays.
-        ("input_auto_game_focus", "\"1\"".into()),
+        // Automatic Game Focus "detect" (2), in this scratch config only (owner,
+        // G4 2026-11-26): focus turns on only for a core that asks for the
+        // keyboard. Measured in G4: Spectrum (Fuse) and Game Boy (gambatte) keys
+        // work with mode 2, and the mouse and window switching stay free without
+        // Scroll Lock; mode 1 trapped the mouse and blocked Game Boy keys.
+        // Scroll Lock is offered only as optional troubleshooting.
+        ("input_auto_game_focus", "\"2\"".into()),
         ("network_cmd_enable", "\"false\"".into()),
         ("network_remote_enable", "\"false\"".into()),
         ("netplay_public_announce", "\"false\"".into()),

@@ -41,9 +41,12 @@ pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven chea
 pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually one answer came \
                                     too early. Undo the last answer, or start again.";
 
-/// Always on the setup screen, also with automatic Game Focus (G0 decision).
-pub(super) const GAME_FOCUS_HINT: &str = "Press Scroll Lock so all keys reach the game \
-                                          (RetroArch shows \"Game focus on\").";
+/// Optional troubleshooting, never a required step (owner, G4 2026-11-26):
+/// sessions use automatic Game Focus "detect", so most games need nothing.
+pub(super) const GAME_FOCUS_HINT: &str = "If the game ignores some keys, you can press Scroll Lock to \
+     turn on RetroArch's Game Focus. It sends every key to the game, but it also holds the mouse \
+     in the game window and can stop the usual keyboard controls (arrow keys, Z, X) working. \
+     Press Scroll Lock again to turn it off.";
 
 /// Asked before leaving the page while the game runs.
 pub(super) const LEAVE_QUESTION: &str =

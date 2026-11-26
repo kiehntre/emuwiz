@@ -196,7 +196,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 "When something happens (or doesn't), wait until the game is back to normal \
                  (for example, your new ship is on screen), then press the button.",
             );
-            ui.label(GAME_FOCUS_HINT);
+            ui.weak(GAME_FOCUS_HINT);
             if !page.waiting && primary(ui, "Pause and answer") {
                 click(Action::PauseAndAnswer);
             }
@@ -205,7 +205,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         Screen::Answer => {
             ui.strong("What happened since the last check?");
             ui.label(page.game_line());
-            ui.label(GAME_FOCUS_HINT);
+            ui.weak(GAME_FOCUS_HINT);
             if !page.waiting {
                 ui.horizontal_wrapped(|ui| {
                     for (text, answer) in [
@@ -235,7 +235,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             if page.places == Some(0) {
                 ui.label(NONE_LEFT);
             }
-            ui.label(GAME_FOCUS_HINT);
+            ui.weak(GAME_FOCUS_HINT);
             if !page.waiting && primary(ui, "Keep playing") {
                 click(Action::KeepPlaying);
             }
@@ -377,12 +377,12 @@ fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     ui.strong("Set up the search.");
     game_controls(ui, page, click);
     ui.label("1. Click the game window.");
-    ui.label(format!("2. {GAME_FOCUS_HINT}"));
-    ui.label("3. Start playing until you can see the thing you want to find.");
+    ui.label("2. Start playing until you can see the thing you want to find.");
     ui.colored_label(
         ui.visuals().warn_fg_color,
         "Don't use RetroArch's reset or fast-forward keys while searching.",
     );
+    ui.weak(GAME_FOCUS_HINT);
     ui.label("What are you looking for?");
     let mut looking = page.looking_for;
     ui.radio_value(

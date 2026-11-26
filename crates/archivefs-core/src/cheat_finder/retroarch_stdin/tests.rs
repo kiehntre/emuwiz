@@ -1769,6 +1769,12 @@ fn generated_config_keeps_everything_in_scratch_and_off_the_network() {
         "input_reset",
         "input_cheat_toggle",
         "input_netplay_host_toggle",
+        "input_toggle_fullscreen",
+        "input_shader_next",
+        "input_shader_prev",
+        "input_shader_toggle",
+        "input_exit_emulator",
+        "input_exit_emulator_btn",
     ] {
         assert_eq!(value(key), "\"nul\"", "{key}");
     }
@@ -2184,9 +2190,92 @@ fn the_seed_is_read_once_and_its_hash_is_of_the_bytes_parsed() {
 }
 
 #[test]
-fn the_generated_config_turns_automatic_game_focus_on() {
+fn every_retroarch_hotkey_except_game_focus_is_unbound_in_all_four_forms() {
+    // RetroArch 1.21.0 configuration.c DECLARE_META_BIND names, one each.
+    const ALL: [&str; 55] = [
+        "ai_service",
+        "audio_mute",
+        "cheat_index_minus",
+        "cheat_index_plus",
+        "cheat_toggle",
+        "close_content",
+        "desktop_menu_toggle",
+        "disk_eject_toggle",
+        "disk_next",
+        "disk_prev",
+        "enable_hotkey",
+        "exit_emulator",
+        "fps_toggle",
+        "frame_advance",
+        "game_focus_toggle",
+        "grab_mouse_toggle",
+        "halt_replay",
+        "hold_fast_forward",
+        "hold_slowmotion",
+        "load_state",
+        "menu_toggle",
+        "netplay_fade_chat_toggle",
+        "netplay_game_watch",
+        "netplay_host_toggle",
+        "netplay_ping_toggle",
+        "netplay_player_chat",
+        "osk_toggle",
+        "overlay_next",
+        "pause_toggle",
+        "play_replay",
+        "preempt_toggle",
+        "record_replay",
+        "recording_toggle",
+        "replay_slot_decrease",
+        "replay_slot_increase",
+        "reset",
+        "rewind",
+        "runahead_toggle",
+        "save_state",
+        "screenshot",
+        "send_debug_info",
+        "shader_next",
+        "shader_prev",
+        "shader_toggle",
+        "state_slot_decrease",
+        "state_slot_increase",
+        "streaming_toggle",
+        "toggle_fast_forward",
+        "toggle_fullscreen",
+        "toggle_slowmotion",
+        "toggle_statistics",
+        "toggle_vrr_runloop",
+        "turbo_fire_toggle",
+        "volume_down",
+        "volume_up",
+    ];
     let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
-    assert!(generated.contains("input_auto_game_focus = \"1\"\n"));
+    let value = |key: &str| {
+        let lines: Vec<&str> = generated
+            .lines()
+            .filter_map(|l| l.split_once(" = "))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .collect();
+        lines
+    };
+    for name in ALL {
+        for suffix in ["", "_btn", "_axis", "_mbtn"] {
+            let key = format!("input_{name}{suffix}");
+            if name == "game_focus_toggle" {
+                assert!(value(&key).is_empty(), "{key} keeps RetroArch's default");
+            } else {
+                assert_eq!(value(&key), ["\"nul\""], "{key}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_generated_config_sets_automatic_game_focus_to_detect() {
+    let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+    assert!(generated.contains("input_auto_game_focus = \"2\"\n"));
+    assert_eq!(generated.matches("input_auto_game_focus").count(), 1);
 }
 
 #[test]
