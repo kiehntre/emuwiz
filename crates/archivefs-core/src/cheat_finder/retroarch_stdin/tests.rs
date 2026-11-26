@@ -2903,6 +2903,25 @@ mod controller_profiles {
         assert_eq!(dropped, 5);
     }
 
+    #[test]
+    fn quoted_hashes_comments_crlf_and_tight_spacing_are_handled() {
+        let (kept, dropped) = filter_profile(
+            "input_device = \"Retrode Mega Drive #1\"\r\n\
+             input_vendor_id=\"1027\"\r\n\
+             input_a_btn = \"1\" # A button\n\
+             input_b_btn = \"2\" extra # no\n\
+             #include \"/etc/evil.cfg\"\n\
+             input_x_btn = 3#4\n\
+             input_menu_toggle_btn=\"8\"\n",
+        );
+        assert_eq!(
+            kept,
+            "input_device = \"Retrode Mega Drive #1\"\ninput_vendor_id = \"1027\"\ninput_a_btn = \"1\"\n"
+        );
+        // b (text after the quote), x (bare '#'), menu_toggle; #include is a comment line.
+        assert_eq!(dropped, 3);
+    }
+
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();

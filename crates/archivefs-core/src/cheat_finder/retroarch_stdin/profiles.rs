@@ -80,20 +80,26 @@ pub fn is_kept_profile_key(key: &str) -> bool {
     matches!(kind, "btn" | "axis") && GAME_BUTTONS.contains(&button)
 }
 
-/// A value kept only when it is a plain quoted string or a bare token
-/// without spaces, quotes or comment marks.
+/// A value kept only when it is a quoted string (anything but quotes and
+/// control characters inside, e.g. "Retrode Mega Drive #1"; only a `#`
+/// comment may follow the closing quote) or a bare token without spaces,
+/// quotes or comment marks. The line is rewritten, so nothing else survives.
 fn plain_value(value: &str) -> Option<&str> {
     let v = value.trim();
     let inner = match v.strip_prefix('"') {
-        Some(rest) => rest.strip_suffix('"')?,
+        Some(rest) => {
+            let (inner, after) = rest.split_once('"')?;
+            let after = after.trim_start();
+            if !after.is_empty() && !after.starts_with('#') {
+                return None;
+            }
+            inner
+        }
+        None if v.chars().any(|c| c == '#' || c == ' ' || c == '"') => return None,
         None => v,
     };
-    (!inner.is_empty()
-        && inner.len() <= 128
-        && !inner
-            .chars()
-            .any(|c| c == '"' || c == '#' || c.is_control() || (v == inner && c == ' ')))
-    .then_some(inner)
+    (!inner.is_empty() && inner.len() <= 128 && !inner.chars().any(char::is_control))
+        .then_some(inner)
 }
 
 /// The profile with only identity and game-button lines, each rewritten as
@@ -199,14 +205,15 @@ pub fn copy_filtered_profiles(source: &Path, dest: &Path) -> Result<ProfileCopy,
                     "more than {PROFILE_COUNT_LIMIT} controller profiles"
                 ));
             }
-            total += meta.len();
-            if total > PROFILE_TOTAL_LIMIT {
-                return Err("controller profiles larger than 16 MiB in total".into());
-            }
-            let Ok(text) = read_profile(&entry.path()) else {
+            // Counted as read, not as stat says: a file may grow after stat.
+            let Ok((text, read)) = read_profile(&entry.path()) else {
                 done.skipped += 1;
                 continue;
             };
+            total += read;
+            if total > PROFILE_TOTAL_LIMIT {
+                return Err("controller profiles larger than 16 MiB in total".into());
+            }
             let (filtered, dropped) = filter_profile(&text);
             let target = to.join(&name);
             fs::OpenOptions::new()
@@ -223,8 +230,9 @@ pub fn copy_filtered_profiles(source: &Path, dest: &Path) -> Result<ProfileCopy,
     Ok(done)
 }
 
-/// One profile, read without following a link or waiting on a pipe.
-fn read_profile(path: &Path) -> std::io::Result<String> {
+/// One profile and its size as read, without following a link or waiting on
+/// a pipe. More than [`PROFILE_FILE_LIMIT`] bytes is refused.
+fn read_profile(path: &Path) -> std::io::Result<(String, u64)> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -234,5 +242,11 @@ fn read_profile(path: &Path) -> std::io::Result<String> {
     }
     let mut bytes = Vec::new();
     file.take(PROFILE_FILE_LIMIT + 1).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    if bytes.len() as u64 > PROFILE_FILE_LIMIT {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    Ok((
+        String::from_utf8_lossy(&bytes).into_owned(),
+        bytes.len() as u64,
+    ))
 }
