@@ -457,12 +457,14 @@ pub fn run(args: Vec<String>) -> Outcome {
     Ok(())
 }
 
-/// The scratch parent as its real path; the default is not created.
+/// The scratch parent: a given one exactly as given (never resolved through
+/// links; the core refuses it if it is not its own real path), the default
+/// as its real path. The default is not created.
 fn leftovers_parent(given: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
-    let path = match given {
-        Some(p) => p,
-        None => default_scratch_parent()?,
-    };
+    if let Some(p) = given {
+        return Ok(std::fs::symlink_metadata(&p).is_ok().then_some(p));
+    }
+    let path = default_scratch_parent()?;
     match std::fs::canonicalize(&path) {
         Ok(real) => Ok(Some(real)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

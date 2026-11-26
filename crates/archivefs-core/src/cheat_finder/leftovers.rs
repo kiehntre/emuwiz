@@ -11,8 +11,10 @@
 //! - it is a real directory (not a link), owned by this user;
 //! - its marker is a regular file (not a link) holding a 32-hex token;
 //! - no running session holds its lock (see [`super::scratch_cleanup`]);
-//! - no process of this user has it as working folder or root, or has a
-//!   file open in it (a session started by an older build holds no lock);
+//! - no process of this user has it as working folder or root, has a file
+//!   open or mapped in it, or names it in its environment (a session started
+//!   by an older build holds no lock; a RetroArch left running after the
+//!   finder was killed has its HOME there); /proc unreadable keeps it;
 //! - nothing in it was modified in the last [`LEFTOVER_MIN_AGE`];
 //! - nothing is mounted inside and every folder is on its device.
 //!
@@ -35,7 +37,7 @@ use super::scratch_cleanup::{
 
 /// A folder changed more recently than this is never offered.
 pub const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(10 * 60);
-/// Most entries of the scratch parent looked at.
+/// Most `session-*` entries of the scratch parent looked at.
 const PARENT_ENTRY_LIMIT: usize = 4096;
 
 /// A leftover session folder that may be removed.
@@ -87,7 +89,7 @@ pub fn list_leftovers(parent: &Path) -> Result<Listing, String> {
         let entry = entry.map_err(|e| format!("{}: {e}", parent.display()))?;
         if names.len() >= PARENT_ENTRY_LIMIT {
             return Err(format!(
-                "{} holds more than {PARENT_ENTRY_LIMIT} entries",
+                "{} holds more than {PARENT_ENTRY_LIMIT} session folders",
                 parent.display()
             ));
         }
@@ -163,7 +165,7 @@ fn examine(parent: &Path, name: &str) -> Result<(Leftover, File), String> {
         return Err("in use: a running Cheat Finder session holds it".into());
     }
     let token = read_marker(&folder)?;
-    if let Some(pid) = used_by(&folder) {
+    if let Some(pid) = used_by(&folder)? {
         return Err(format!("in use: process {pid} uses a file or folder in it"));
     }
     let (counts, newest) = survey_tree(&folder, meta.dev())?;
@@ -213,14 +215,26 @@ fn read_marker(folder: &Path) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-/// A process of this user whose working folder, root or an open file is
-/// inside `folder` (read from /proc; other users' processes cannot be read
-/// and are not ours to judge). This process is left out: it holds the
-/// folder open to lock it, and a session of its own would hold the lock.
-fn used_by(folder: &Path) -> Option<u32> {
+/// A process of this user that may use `folder`: its working folder, root,
+/// executable, an open file or a mapped file is inside it, or its
+/// environment names a path inside it (a session's RetroArch has its HOME
+/// and config there, even with nothing open, e.g. after the finder itself
+/// was killed). Read from /proc; `Err` when /proc cannot be listed, so the
+/// folder is kept. Other users' processes cannot be read and are not ours
+/// to judge. This process is left out: it holds the folder open to lock it,
+/// and a session of its own would hold the lock.
+///
+/// Known limit: a process that runs in another mount namespace (a sandbox)
+/// sees its own paths; it is still found by its environment when the
+/// finder set the paths, as in every finder session.
+fn used_by(folder: &Path) -> Result<Option<u32>, String> {
+    use std::os::unix::ffi::OsStrExt;
     let inside = |p: &Path| p.starts_with(folder);
+    let needle = folder.as_os_str().as_bytes();
     let me = std::process::id();
-    for entry in fs::read_dir("/proc").ok()?.flatten() {
+    let procs = fs::read_dir("/proc")
+        .map_err(|e| format!("cannot check running processes (/proc: {e}), so it is kept"))?;
+    for entry in procs.flatten() {
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -228,25 +242,39 @@ fn used_by(folder: &Path) -> Option<u32> {
         else {
             continue;
         };
-        // This process holds the folder open itself, to lock it.
         if pid == me {
             continue;
         }
         let base = entry.path();
         for link in ["cwd", "root", "exe"] {
             if fs::read_link(base.join(link)).is_ok_and(|p| inside(&p)) {
-                return Some(pid);
+                return Ok(Some(pid));
             }
         }
         if let Ok(fds) = fs::read_dir(base.join("fd")) {
             for fd in fds.flatten() {
                 if fs::read_link(fd.path()).is_ok_and(|p| inside(&p)) {
-                    return Some(pid);
+                    return Ok(Some(pid));
                 }
             }
         }
+        // Mapped files and the environment: any mention of the folder's path
+        // (a prefix match is enough to keep it; it can only over-keep).
+        for file in ["maps", "environ"] {
+            if let Ok(bytes) = read_bounded(&base.join(file), 4 << 20)
+                && bytes.windows(needle.len()).any(|w| w == needle)
+            {
+                return Ok(Some(pid));
+            }
+        }
     }
-    None
+    Ok(None)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

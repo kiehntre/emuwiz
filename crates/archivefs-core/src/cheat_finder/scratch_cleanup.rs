@@ -219,8 +219,16 @@ impl ScratchFolder {
 
     fn finish(dir: PathBuf) -> Result<Self, String> {
         let held = open_dir(&dir)?;
-        if !try_lock(&held)? {
-            return Err(format!("{}: locked by another process", dir.display()));
+        match try_lock(&held) {
+            Ok(true) => {}
+            Ok(false) => return Err(format!("{}: locked by another process", dir.display())),
+            // Some filesystems (NFS without local_lock) cannot lock a
+            // folder: the session runs unlocked; the leftovers sweep then
+            // relies on its other checks (it treats a lock error as "keep").
+            Err(e) => log::warn!(
+                "cheat finder: {}: {e}; continuing without the session lock",
+                dir.display()
+            ),
         }
         let meta = held
             .metadata()
@@ -255,6 +263,10 @@ impl ScratchFolder {
     /// `ino` and `token` are what the caller checked. `discard` checks
     /// them all again before deleting anything.
     pub(crate) fn adopt(dir: PathBuf, held: File, token: String, dev: u64, ino: u64) -> Self {
+        debug_assert!(
+            held.metadata()
+                .is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+        );
         Self {
             dir,
             token,

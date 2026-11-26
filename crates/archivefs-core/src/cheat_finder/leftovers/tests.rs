@@ -128,20 +128,60 @@ fn a_recently_changed_folder_is_kept() {
 fn a_folder_another_process_works_in_is_kept() {
     let (_t, p) = parent();
     let (name, token) = left_behind(&p);
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
-        .current_dir(p.join(&name).join("scratch"))
-        .spawn()
-        .unwrap();
+    let child = Sleeper::start(|c| {
+        c.current_dir(p.join(&name).join("scratch"));
+    });
     let l = list_leftovers(&p).unwrap();
     let removed = remove_leftover(&p, &name, &token);
-    // Our own child, one SIGTERM, then reaped.
-    // SAFETY: kill on the pid of a child we spawned and have not reaped.
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    child.wait().unwrap();
-    assert!(kept_reason(&l, &name).contains(&format!("process {}", child.id())));
+    let pid = child.pid();
+    drop(child);
+    assert!(kept_reason(&l, &name).contains(&format!("process {pid}")));
     assert!(removed.is_err());
     assert!(p.join(&name).exists());
+}
+
+#[test]
+fn a_process_with_its_home_in_the_folder_and_nothing_open_is_kept() {
+    // A RetroArch left running after the finder was killed: HOME in the
+    // session folder, working folder elsewhere, no file open there.
+    let (_t, p) = parent();
+    let (name, _) = left_behind(&p);
+    let home = p.join(&name).join("scratch/home");
+    let child = Sleeper::start(|c| {
+        c.current_dir("/").env("HOME", &home);
+    });
+    let l = list_leftovers(&p).unwrap();
+    let pid = child.pid();
+    drop(child);
+    assert!(
+        kept_reason(&l, &name).contains(&format!("process {pid}")),
+        "{l:?}"
+    );
+}
+
+/// A `sleep 30` child of this test, sent one SIGTERM and reaped on drop
+/// (also when an assertion fails first).
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn start(set: impl FnOnce(&mut std::process::Command)) -> Self {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30");
+        set(&mut c);
+        Self(c.spawn().unwrap())
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        // SAFETY: kill on the pid of our own child, not yet reaped.
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
