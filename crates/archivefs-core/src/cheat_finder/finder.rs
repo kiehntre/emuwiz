@@ -1322,6 +1322,24 @@ fn keep_output(
     kept
 }
 
+/// True when RetroArch itself was started, so it may have written output
+/// worth keeping: a failed connect, or a spawn whose child was started
+/// (a program that never started writes nothing, and its empty log must
+/// not use up the kept-log allowance).
+fn retroarch_launched(e: &FinderStartError) -> bool {
+    match e {
+        FinderStartError::Connect { .. } => true,
+        FinderStartError::Spawn { error, .. } => error.stop.is_some(),
+        _ => false,
+    }
+}
+
+/// A start failure's reason for people (GUI, CLI, JSON, kept log), with
+/// lines that may hold a credential redacted (best-effort).
+fn start_reason(e: &FinderStartError) -> String {
+    kept_log::redact_credentials(&e.to_string())
+}
+
 /// Adds the kept-log sentence (and its JSON fields) to a closing reply.
 fn with_kept_log(mut reply: Reply, kept: Option<&Result<PathBuf, String>>) -> Reply {
     if let Some(kept) = kept {
@@ -1353,7 +1371,7 @@ pub struct StartFailure {
 impl FinderRun {
     pub fn start(args: FinderArgs) -> Result<Self, StartFailure> {
         let fail = |reason: String| StartFailure {
-            reason,
+            reason: kept_log::redact_credentials(&reason),
             closing: None,
             diagnostics: None,
             kept_log: None,
@@ -1393,12 +1411,9 @@ impl FinderRun {
                 let diagnostics = args
                     .diagnostics
                     .then(|| retroarch_output_tail(&scratch.scratch(), stderr, OUTPUT_TAIL_LINES));
-                let started = matches!(
-                    e,
-                    FinderStartError::Connect { .. } | FinderStartError::Spawn { .. }
-                );
-                let kept_log =
-                    started.then(|| keep_output(&args.kept_logs, &scratch, &e.to_string(), stderr));
+                let reason = start_reason(&e);
+                let kept_log = retroarch_launched(&e)
+                    .then(|| keep_output(&args.kept_logs, &scratch, &reason, stderr));
                 // Discard only when nothing of the session can still be
                 // running; otherwise keep the folder and say where it is.
                 let discard = if start_may_still_run(&e) {
@@ -1416,7 +1431,7 @@ impl FinderRun {
                     scratch.discard()
                 };
                 return Err(StartFailure {
-                    reason: e.to_string(),
+                    reason,
                     closing: Some(with_kept_log(
                         start_failure_closing(discard),
                         kept_log.as_ref(),
@@ -1431,6 +1446,7 @@ impl FinderRun {
         let regions = match applied {
             Ok(r) => r,
             Err(reason) => {
+                let reason = kept_log::redact_credentials(&reason);
                 let stop = session.stop();
                 let diagnostics = args.diagnostics.then(|| {
                     retroarch_output_tail(&scratch.scratch(), &stop.stderr, OUTPUT_TAIL_LINES)
@@ -2410,6 +2426,51 @@ mod tests {
         );
         assert_eq!(reply.json["kept_log"], json!(path.display().to_string()));
         assert_eq!(reply.json["notice"], json!(reply.text));
+    }
+
+    /// Review should-fix 1: a RetroArch that never started leaves no log
+    /// (an empty one would use up the kept-log allowance).
+    #[test]
+    fn only_a_launched_retroarch_has_its_output_kept() {
+        use crate::cheat_finder::retroarch_stdin::SpawnError;
+        let not_started = FinderStartError::Spawn {
+            error: SpawnError {
+                error: std::io::Error::from(std::io::ErrorKind::NotFound),
+                stop: None,
+            },
+            bus: StopOutcome::ForceClosed(ExitStatus::from_raw(0)),
+        };
+        assert!(!retroarch_launched(&not_started));
+        let started = FinderStartError::Spawn {
+            error: SpawnError {
+                error: std::io::Error::other("stderr reader"),
+                stop: Some(StopOutcome::ForceClosed(ExitStatus::from_raw(15))),
+            },
+            bus: StopOutcome::ForceClosed(ExitStatus::from_raw(0)),
+        };
+        assert!(retroarch_launched(&started));
+        for refused in [
+            FinderStartError::Config("c".into()),
+            FinderStartError::CoreInfo("i".into()),
+            FinderStartError::Scratch("s".into()),
+            FinderStartError::Bus("b".into()),
+        ] {
+            assert!(!retroarch_launched(&refused), "{refused}");
+        }
+    }
+
+    /// Review should-fix 3: the reason shown in the GUI, the CLI, JSON and
+    /// the kept log is redacted too.
+    #[test]
+    fn a_start_reason_never_shows_a_credential() {
+        let e = FinderStartError::Config("seed has webdav_password = hunter2".into());
+        let r = start_reason(&e);
+        assert!(
+            !r.contains("hunter2") && r.contains(kept_log::REDACTED_LINE),
+            "{r}"
+        );
+        let plain = FinderStartError::Config("the core could not be read".into());
+        assert_eq!(start_reason(&plain), plain.to_string());
     }
 
     /// A log that cannot be kept is said plainly, never skipped silently.

@@ -12,6 +12,16 @@
 //! only), else `$HOME/.local/state/emuwiz/cheat-finder-logs`. Created 0700
 //! if missing; it must be a real folder (not a link) owned by this user.
 //! Files: `<session folder name>.log`, mode 0600, `create_new`, no-follow.
+//!
+//! Isolation: this folder follows `XDG_STATE_HOME` (else `HOME`), not the
+//! `EMUWIZ_*` variables. A test or acceptance run in a scratch profile must
+//! therefore set `XDG_STATE_HOME` inside that profile too, or failed
+//! sessions write here into the real home.
+//!
+//! Credentials: lines that may hold one are redacted ([`redact_credentials`])
+//! before anything is kept or shown. This is best-effort protection: it
+//! catches common forms (key words, URL user info, a header whose value is
+//! on the next line), not every possible credential format.
 
 use std::fs;
 use std::io::Write as _;
@@ -98,36 +108,97 @@ pub fn keep(dir: &Path, session: &str, text: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Words that mark a line which may hold a credential (compared without
-/// regard to case). Such a line is replaced, never kept or shown.
-const CREDENTIAL_WORDS: [&str; 10] = [
+/// Words that mark a line which may hold a credential: matched as whole
+/// words of a line, ignoring case (words are split at anything that is not
+/// a letter or digit, so `webdav_password` and `X-Auth-Token` both match).
+const CREDENTIAL_WORDS: [&str; 14] = [
     "password",
     "passwd",
+    "passphrase",
+    "pwd",
+    "psk",
     "token",
     "secret",
-    "api_key",
     "apikey",
+    "auth",
     "authorization",
+    "bearer",
     "cookie",
     "credential",
-    "private_key",
+    "credentials",
 ];
+
+/// Two-word names (`api_key`, `api-key`, `private key`, `session key`).
+const CREDENTIAL_PAIRS: [(&str, &str); 3] =
+    [("api", "key"), ("private", "key"), ("session", "key")];
 
 /// The replacement for a line that may hold a credential.
 pub const REDACTED_LINE: &str = "[line removed: it may hold a credential]";
 
-/// `text` with every line that may hold a credential replaced.
+/// True when a line names a credential (see [`CREDENTIAL_WORDS`]).
+fn names_credential(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| CREDENTIAL_WORDS.contains(w))
+        || words
+            .windows(2)
+            .any(|pair| CREDENTIAL_PAIRS.contains(&(pair[0], pair[1])))
+}
+
+/// A line naming a credential whose value is not on it (it ends with `:`
+/// or `=`), as in a header split over two lines: the next line is removed
+/// too.
+fn value_follows(line: &str) -> bool {
+    let t = line.trim_end();
+    t.ends_with(':') || t.ends_with('=')
+}
+
+/// `line` with the user info of every URL (`scheme://user:pw@host`)
+/// replaced by `[removed]@`.
+fn redact_url_user_info(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        // The authority ends at the first '/', '?', '#' or whitespace.
+        let end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(i) => {
+                out.push_str("[removed]@");
+                out.push_str(&authority[i + 1..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` with every line that may hold a credential replaced by
+/// [`REDACTED_LINE`], and URL user info removed. Best-effort (see the
+/// module notes).
 pub fn redact_credentials(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut remove_next = false;
     for line in text.split_inclusive('\n') {
-        let lower = line.to_ascii_lowercase();
-        if CREDENTIAL_WORDS.iter().any(|w| lower.contains(w)) {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let named = names_credential(body);
+        if named || remove_next {
             out.push_str(REDACTED_LINE);
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
+            remove_next = named && value_follows(body);
         } else {
-            out.push_str(line);
+            out.push_str(&redact_url_user_info(body));
+        }
+        if line.ends_with('\n') {
+            out.push('\n');
         }
     }
     out
@@ -210,6 +281,37 @@ mod tests {
             "{kept}"
         );
         assert_eq!(kept.matches(REDACTED_LINE).count(), 2, "{kept}");
+    }
+
+    #[test]
+    fn url_user_info_split_headers_and_more_names_are_redacted() {
+        let r = redact_credentials(
+            "fetch https://alice:pw1@dav.example/x and ftp://bob@h.example\n\
+             Authorization:\n\
+             Bearer abc.def\n\
+             after the header\n\
+             wifi PSK hunter3\n\
+             X-Auth-Token: t1\n\
+             cfg api_key = k1\n\
+             pwd=p2\n",
+        );
+        for secret in [
+            "alice", "pw1", "bob", "abc.def", "hunter3", "t1", "k1", "p2",
+        ] {
+            assert!(!r.contains(secret), "{secret}: {r}");
+        }
+        assert!(r.contains("https://[removed]@dav.example/x"), "{r}");
+        assert!(r.contains("ftp://[removed]@h.example"), "{r}");
+        // Only the line after a header with no value is removed.
+        assert!(r.contains("after the header\n"), "{r}");
+        assert_eq!(r.matches(REDACTED_LINE).count(), 6, "{r}");
+    }
+
+    #[test]
+    fn ordinary_lines_are_kept_as_they_are() {
+        let text = "[INFO] [Core]: authors of the core; keyboard; tokenizer off\n\
+                    [INFO] loading http://example.org/info\nno newline";
+        assert_eq!(redact_credentials(text), text);
     }
 
     #[test]
