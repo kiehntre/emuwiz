@@ -693,3 +693,48 @@ fn a_crash_during_start_shows_kept_and_reaches_activity() {
     assert_eq!(kept[0].1, "Cheat Finder: temporary folder kept");
     assert!(kept[0].2.contains("may still be running"), "{}", kept[0].2);
 }
+
+#[test]
+fn the_banner_shows_a_running_session_on_every_other_page_until_it_ends() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // No session: no banner.
+    assert_eq!(app.finder_banner(), None);
+    let seen = Arc::new(Seen::default());
+    start(&mut app, &seen);
+    app.router.go(Route::Section(Section::Home));
+    let banner = app.finder_banner().expect("shown while the session runs");
+    assert_eq!(banner.game, GAME);
+    assert!(
+        banner.text.starts_with("Cheat Finder is running for"),
+        "{}",
+        banner.text
+    );
+    assert!(!banner.stopping);
+    // Its own page has its own Stop: no banner there.
+    app.router.go(Route::CheatFinder(GAME));
+    assert_eq!(app.finder_banner(), None);
+    // Stop from elsewhere: still shown, closing, with no second Stop.
+    app.router.go(Route::Section(Section::Home));
+    app.mods.stop_finder();
+    let closing = app.finder_banner().expect("shown while it closes");
+    assert!(closing.stopping);
+    assert!(closing.text.contains("closing"), "{}", closing.text);
+    poll_until(&mut app, |app| !app.mods.finder_running());
+    assert_eq!(app.finder_banner(), None);
+    assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn mr_wiz_explains_the_read_only_search_on_the_cheat_finder_page() {
+    let context = egui::Context::default();
+    let app = fixture(&context);
+    let guidance = app
+        .guidance_context(&Route::CheatFinder(GAME))
+        .expect("the page has guidance");
+    assert_eq!(
+        guidance.page,
+        crate::gui_v2::guidance::GuidancePage::CheatFinder
+    );
+    assert!(!guidance.evidence.facts.is_empty());
+}

@@ -412,6 +412,9 @@ impl App {
                 }
             });
         });
+        // Just above the status bar, on every page except the finder's own:
+        // a running (or closing) Cheat Finder session is never hidden.
+        self.cheat_finder_banner(context);
         // Classic: the header spans the window. Simple: the sidebar runs the
         // full height and the header starts beside it, so it is added first.
         if !self.simple.simple_navigation() {
@@ -879,6 +882,7 @@ impl App {
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
             Route::Section(Section::Emulators) => GuidancePage::EmulatorSetup,
+            Route::CheatFinder(_) => GuidancePage::CheatFinder,
             // No page-specific guidance: show none rather than an unrelated tip.
             _ => return None,
         };
@@ -901,6 +905,7 @@ impl App {
             Route::Section(Section::Activity) => {
                 context.evidence.jobs_running = Some(self.activity.running());
             }
+            Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}
         }
         Some(context)

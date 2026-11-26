@@ -71,6 +71,17 @@ pub(super) fn add_selected_game(context: &mut GuidanceContext, game: &super::lib
     }
 }
 
+/// The Cheat Finder page is shown: its read-only explanation applies.
+pub(super) fn add_cheat_finder(context: &mut GuidanceContext) {
+    context.evidence.facts.extend(
+        evidence::CheatGuidanceEvidence {
+            finder_open: true,
+            ..Default::default()
+        }
+        .facts(),
+    );
+}
+
 impl GuidanceCategory {
     fn label(self) -> &'static str {
         match self {

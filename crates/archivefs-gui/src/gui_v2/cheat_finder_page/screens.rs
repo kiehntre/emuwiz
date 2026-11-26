@@ -14,7 +14,60 @@ use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
 use crate::gui_v2::routes::Route;
 
+/// The app-wide "Cheat Finder is running" line (see [`App::finder_banner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::gui_v2) struct FinderBanner {
+    pub game: i64,
+    pub text: String,
+    /// Stop was asked: only Open is offered while it closes.
+    pub stopping: bool,
+}
+
 impl App {
+    /// What the banner says, or `None` when no session is open or its own
+    /// page is shown (that page has its own Stop).
+    pub(in crate::gui_v2) fn finder_banner(&self) -> Option<FinderBanner> {
+        let game = self.mods.finder_game()?;
+        if self.router.current == Route::CheatFinder(game) {
+            return None;
+        }
+        let name = self
+            .library
+            .game(game)
+            .map(|g| g.title.clone())
+            .unwrap_or_else(|| "a game".into());
+        let stopping = self.mods.finder_stopping();
+        let text = if stopping {
+            format!("Cheat Finder is closing the game window for {name}…")
+        } else {
+            format!("Cheat Finder is running for {name}")
+        };
+        Some(FinderBanner {
+            game,
+            text,
+            stopping,
+        })
+    }
+
+    /// The banner, on every page but the finder's own: Open, and Stop (the
+    /// normal quit path) unless it is already closing.
+    pub(in crate::gui_v2) fn cheat_finder_banner(&mut self, context: &egui::Context) {
+        let Some(banner) = self.finder_banner() else {
+            return;
+        };
+        egui::TopBottomPanel::bottom("v2_cheat_finder_banner").show(context, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&banner.text);
+                if ui.button("Open").clicked() {
+                    self.go(Route::CheatFinder(banner.game));
+                }
+                if !banner.stopping && ui.button("Stop").clicked() {
+                    self.mods.stop_finder();
+                }
+            });
+        });
+    }
+
     /// `Route::CheatFinder(game)`.
     pub(in crate::gui_v2) fn cheat_finder(&mut self, ui: &mut egui::Ui, game_id: i64) {
         // First, so a pending "Close the game window?" is always shown and
