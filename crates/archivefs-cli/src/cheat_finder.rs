@@ -462,7 +462,11 @@ pub fn run(args: Vec<String>) -> Outcome {
 /// as its real path. The default is not created.
 fn leftovers_parent(given: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     if let Some(p) = given {
-        return Ok(std::fs::symlink_metadata(&p).is_ok().then_some(p));
+        return match std::fs::symlink_metadata(&p) {
+            Ok(_) => Ok(Some(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", p.display())),
+        };
     }
     let path = default_scratch_parent()?;
     match std::fs::canonicalize(&path) {
