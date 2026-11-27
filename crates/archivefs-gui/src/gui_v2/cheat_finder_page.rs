@@ -50,8 +50,9 @@ pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a 
 
 /// W4, the scratch state section (design rev 3 §7).
 pub(super) const STATE_NOTE: &str = "Save the game's state here to come back to it in this \
-     session (Spectrum 48K, game paused). The state is saved exactly where you paused; pause \
-     during play, as EmuWiz picks the bytes that prove a restore from the moment before. A restore is checked; if it cannot be confirmed, \
+     session (Spectrum 48K, game paused). The state is saved exactly where you paused. While the \
+     game plays, EmuWiz quietly watches its memory to pick the bytes that prove a restore later, \
+     so let it play a few seconds first. A restore is checked; if it cannot be confirmed, \
      changing values turns off for this session.";
 
 /// W3, shown before the first freeze (design rev 3 §5.1, §11).

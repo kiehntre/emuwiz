@@ -49,6 +49,10 @@ struct Done {
 }
 
 /// §5.2: one freeze tick at most every 50 ms (20 a second), globally.
+/// W4: one running-sample chunk at most this often.
+pub const SAMPLE_TICK: Duration = Duration::from_millis(100);
+/// W4: bytes per running-sample read (one READ_CORE_MEMORY).
+pub const SAMPLE_CHUNK: usize = 1024;
 pub const FREEZE_TICK: Duration = Duration::from_millis(50);
 
 /// A place this session holds, for the page.
@@ -92,8 +96,11 @@ pub struct Workshop {
     put_back: BTreeMap<u32, u64>,
     /// W4: the one scratch state, once confirmed saved.
     state: Option<SavedState>,
-    /// W4: RAM read while the game ran, just before the latest pause.
-    live: Option<(u32, Vec<u8>)>,
+    /// W4: the running sample (RAM as last seen while the game ran, one
+    /// chunk per tick) and which chunks have been read.
+    live: Option<(Vec<u8>, Vec<bool>)>,
+    next_chunk: usize,
+    last_sample: Option<Instant>,
     /// W4 §7: a restore was not confirmed; only Stop or one more restore.
     state_unknown: bool,
 }
@@ -176,6 +183,8 @@ impl Workshop {
             put_back: BTreeMap::new(),
             state: None,
             live: None,
+            next_chunk: 0,
+            last_sample: None,
             state_unknown: false,
         }
     }
@@ -671,19 +680,31 @@ impl Workshop {
     /// W3: how long until the next freeze tick is due; `None` when nothing
     /// is held. The driver waits at most this long for input.
     pub fn tick_due(&self) -> Option<Duration> {
-        if self.frozen.is_empty() {
-            return None;
+        let freeze = (!self.frozen.is_empty()).then(|| self.freeze_due());
+        let sample = self.sampling().then(|| self.sample_due());
+        match (freeze, sample) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        Some(
-            self.last_tick
-                .map_or(Duration::ZERO, |t| FREEZE_TICK.saturating_sub(t.elapsed())),
-        )
+    }
+
+    fn freeze_due(&self) -> Duration {
+        self.last_tick
+            .map_or(Duration::ZERO, |t| FREEZE_TICK.saturating_sub(t.elapsed()))
+    }
+
+    fn sample_due(&self) -> Duration {
+        self.last_sample
+            .map_or(Duration::ZERO, |t| SAMPLE_TICK.saturating_sub(t.elapsed()))
     }
 
     /// W3: one freeze tick if one is due. `None` while all is well (ticks
     /// are quiet); a reply when holding stopped (a failure or a refusal).
     pub fn tick(&mut self, session: &mut FinderSession) -> Option<Reply> {
-        if self.tick_due() != Some(Duration::ZERO) {
+        if self.sampling() && self.sample_due() == Duration::ZERO {
+            self.sample_now(session);
+        }
+        if self.frozen.is_empty() || self.freeze_due() != Duration::ZERO {
             return None;
         }
         let why = self.tick_now(session).err()?;
@@ -785,17 +806,40 @@ impl Workshop {
         }
     }
 
-    /// W4 §7: called by the driver just before a command that pauses the
-    /// game, while it is still running: one read of the writable RAM. The
-    /// save compares it with the paused RAM to find live bytes, so a save
-    /// never runs the game past the pause (owner 2026-11-27).
-    pub fn sample_before_pause(&mut self, session: &mut FinderSession) {
-        if self.available.is_err() || !profile_may_savestate(self.profile_id) {
+    /// W4: sampling for the verification set runs while savestates are
+    /// offered and writing is on.
+    fn sampling(&self) -> bool {
+        self.available.is_ok() && self.stopped.is_none() && profile_may_savestate(self.profile_id)
+    }
+
+    /// W4 §7: one chunk of the running sample, between commands (the
+    /// driver's idle tick, like a freeze tick). Only while the game runs:
+    /// one status and one read of at most [`SAMPLE_CHUNK`] bytes, so Pause
+    /// never waits for more than that (owner 2026-11-27: Pause stays
+    /// responsive; a whole-RAM read before a pause measured 567 ms).
+    fn sample_now(&mut self, session: &mut FinderSession) {
+        self.last_sample = Some(Instant::now());
+        let Some(span) = write_allowlist(self.profile_id).first().copied() else {
+            return;
+        };
+        if !matches!(session.backend().is_paused(), Ok(false)) {
             return;
         }
-        if matches!(session.backend().is_paused(), Ok(false)) {
-            self.live = self.read_ram(session).ok();
+        let total = (span.end - u64::from(span.start)) as usize;
+        let chunks = total.div_ceil(SAMPLE_CHUNK);
+        let (buf, done) = self
+            .live
+            .get_or_insert_with(|| (vec![0; total], vec![false; chunks]));
+        let k = self.next_chunk % chunks;
+        let at = k * SAMPLE_CHUNK;
+        let n = SAMPLE_CHUNK.min(total - at);
+        if let Ok(r) = session.backend().read(u64::from(span.start) + at as u64, n)
+            && r.bytes.len() == n
+        {
+            buf[at..at + n].copy_from_slice(&r.bytes);
+            done[k] = true;
         }
+        self.next_chunk = (k + 1) % chunks;
     }
 
     /// W4 §7 Save, at exactly the paused frame: paused, freezes released;
@@ -811,27 +855,34 @@ impl Workshop {
         if let Err(why) = self.ready(session) {
             return refused(EV, &why);
         }
-        let Some((base, before)) = self.live.clone() else {
+        let Some((sample, done)) = self.live.clone().filter(|(_, d)| d.iter().any(|&x| x)) else {
             return refused(
                 EV,
-                "EmuWiz needs to see the game running just before the pause to pick the bytes \
-                 that prove a restore: resume, then pause where you want to save. Nothing was \
-                 saved and the game did not move",
+                "EmuWiz has not yet seen the game running in this session, so it cannot pick \
+                 the bytes that prove a restore: let the game play for a few seconds, then \
+                 pause where you want to save. Nothing was saved and the game did not move",
             );
         };
         let released = self.release_for_state(session);
-        let after = match self.read_ram(session) {
-            Ok((b2, r)) if b2 == base && r.len() == before.len() => r,
+        let (base, after) = match self.read_ram(session) {
+            Ok((b, r)) if r.len() == sample.len() => (b, r),
             Ok(_) => return refused(EV, "memory could not be read whole"),
             Err(why) => return refused(EV, &why),
         };
+        // Places not sampled yet count as unchanged (never as live).
+        let mut before = after.clone();
+        for (k, _) in done.iter().enumerate().filter(|(_, d)| **d) {
+            let at = k * SAMPLE_CHUNK;
+            let end = (at + SAMPLE_CHUNK).min(before.len());
+            before[at..end].copy_from_slice(&sample[at..end]);
+        }
         let edited: Vec<u32> = self.originals.keys().copied().collect();
         let Some(set) = state_op::verification_set(base, &before, &after, &edited) else {
             return refused(
                 EV,
-                "the game hardly changed its memory just before the pause, so a restore could \
-                 not be proved later. Nothing was saved and the game did not move: resume, then \
-                 pause again during play",
+                "the game hardly changed its memory while EmuWiz watched it run, so a restore \
+                 could not be proved later. Nothing was saved and the game did not move: let it \
+                 play a few seconds, then pause again during play",
             );
         };
         let file = match session.save_state(BATCH_TIMEOUT) {
@@ -1376,6 +1427,8 @@ mod tests {
             put_back: BTreeMap::new(),
             state: None,
             live: None,
+            next_chunk: 0,
+            last_sample: None,
             state_unknown: false,
         }
     }
@@ -1392,7 +1445,15 @@ mod tests {
     #[test]
     fn ticks_are_due_only_while_something_is_held_and_never_faster_than_the_bound() {
         let mut w = idle();
-        assert_eq!(w.tick_due(), None, "nothing held: no tick");
+        // W4: the running sample ticks every 100 ms while savestates are
+        // offered and writing is on; never once writing is off.
+        assert_eq!(w.tick_due(), Some(Duration::ZERO), "first sample at once");
+        w.last_sample = Some(Instant::now());
+        let due = w.tick_due().unwrap();
+        assert!(due > FREEZE_TICK && due <= SAMPLE_TICK, "{due:?}");
+        w.stopped = Some("closed".into());
+        assert_eq!(w.tick_due(), None, "writing off: no sampling, nothing held");
+        w.stopped = None;
         w.frozen.insert(0x85cc, frozen(Value::U8(7)));
         assert_eq!(w.tick_due(), Some(Duration::ZERO), "first tick at once");
         w.last_tick = Some(Instant::now());
