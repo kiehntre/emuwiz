@@ -44,10 +44,18 @@
 //! it when the parent *thread* that started the child ends; every finder
 //! child is started on the thread that owns the session for its whole life
 //! (the CLI's main thread; the GUI lane's one worker thread per session,
-//! which always runs the close step before it ends), so this fires only
-//! when the finder is gone without closing. It is the kernel's signal, sent
-//! only to this child: still never SIGKILL, never a group, never a PID
-//! lookup. A child that exits on it is then a leftover the sweep can find.
+//! which always runs the close step before it ends), so it fires when the
+//! finder is gone without closing, and in one more case: when the GUI lane's
+//! close step reports a child still running (it ignored `QUIT` and the one
+//! `SIGTERM`) and the worker thread then ends while the GUI lives on; that
+//! child then gets the kernel's `SIGTERM` as a second one. It is always the
+//! kernel's signal, sent only to this child: still never SIGKILL, never a
+//! group, never a PID lookup. A child that exits on it is then a leftover the
+//! sweep can find. The hook first restores the default `SIGTERM` action: the
+//! CLI catches `SIGTERM`, and a child that inherited that handler until exec
+//! would absorb a death signal arriving in that window. The kernel clears the
+//! request when it execs a set-uid or file-capability program, so a launcher
+//! of that kind would lose this protection.
 //!
 //! Timeouts: [`QUIT_WAIT`] and [`TERM_WAIT`]. RetroArch ignores a single
 //! stdin `QUIT` while `quit_press_twice` is on (its default); the session
@@ -332,11 +340,16 @@ impl FinderChild {
             // the child's parent must still be it (else it already died).
             // SAFETY: getpid has no preconditions.
             let finder = unsafe { libc::getpid() };
-            // SAFETY: prctl(PR_SET_PDEATHSIG) and getppid are single
+            // SAFETY: signal, prctl(PR_SET_PDEATHSIG) and getppid are single
             // async-signal-safe syscalls, run in the child after fork and
             // before exec; they touch no memory of ours.
             unsafe {
                 command.pre_exec(move || {
+                    // The CLI's caught SIGTERM would otherwise stay in force
+                    // until exec and absorb a death signal.
+                    if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     if libc::prctl(
                         libc::PR_SET_PDEATHSIG,
                         libc::SIGTERM as libc::c_ulong,
@@ -348,9 +361,8 @@ impl FinderChild {
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::getppid() != finder {
-                        return Err(std::io::Error::other(
-                            "the finder ended before RetroArch started",
-                        ));
+                        // No allocation after fork: an error number only.
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                     }
                     Ok(())
                 });

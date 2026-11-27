@@ -234,7 +234,10 @@ fn main() -> ExitCode {
             })
             .ok(),
         StartupRegistration::Writer => writer_gate::register_at_startup()
-            .map_err(|error| eprintln!("emuwiz-cli: {error}"))
+            .map_err(|error| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+            })
             .ok(),
     };
     if env::args().nth(1).as_deref() == Some("--r2-operator") {
