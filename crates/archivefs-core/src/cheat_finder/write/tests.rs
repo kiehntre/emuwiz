@@ -3,6 +3,31 @@ use super::*;
 const SESSION: &str = "session-0123456789abcdef";
 const PROFILE: &str = "spectrum-48k-fuse";
 
+/// A stand-in core record: each check answers as set.
+struct FakeCore {
+    stamp: bool,
+    hash: bool,
+    options: bool,
+}
+
+impl CoreCheck for FakeCore {
+    fn core_unchanged(&self) -> bool {
+        self.stamp
+    }
+    fn core_hash_unchanged(&self) -> bool {
+        self.hash
+    }
+    fn options_unchanged(&self) -> bool {
+        self.options
+    }
+}
+
+static SAME_CORE: FakeCore = FakeCore {
+    stamp: true,
+    hash: true,
+    options: true,
+};
+
 fn identity() -> SessionIdentity {
     SessionIdentity {
         session: SESSION.into(),
@@ -40,8 +65,7 @@ fn gate<'a>(lock: &'a WriteLock, active: &'a [ActiveEntry], paused: bool) -> Wri
         session: SESSION,
         state: SessionState::Active,
         profile_id: PROFILE,
-        core_unchanged: true,
-        options_unchanged: true,
+        core: Some(&SAME_CORE),
         byte_order: Some(Order::Little),
         lock,
         active,
@@ -55,7 +79,7 @@ fn batch(req: WriteRequest) -> Result<Batch, Refusal> {
     let c = canary();
     let span = Span::of(c.address, c.bytes.len() as u32);
     let bytes = c.bytes.clone();
-    Batch::build_with_canary(req, PROFILE, identity(), c, span, &bytes)
+    Batch::build_with_canary(GateOk::for_test(req), PROFILE, identity(), c, span, &bytes)
 }
 
 fn status(paused: bool) -> Status {
@@ -239,7 +263,9 @@ fn the_gate_refuses_everything_r2_lists() {
     let open = WriteLock::Open;
     let g = gate(&open, &[], true);
     let ok = request(0x5c78, Value::U8(3), WriteKind::SetOnce);
-    assert_eq!(g.check(&ok), Ok(Span::of(0x5c78, 1)));
+    let passed = g.check(&ok).unwrap();
+    assert_eq!(passed.span(), Span::of(0x5c78, 1));
+    assert_eq!(passed.request(), &ok);
     // Another session.
     let mut other = ok.clone();
     other.session = "session-ffffffffffffffff".into();
@@ -256,16 +282,51 @@ fn the_gate_refuses_everything_r2_lists() {
         };
         assert!(g.check(&ok).is_err(), "{state:?}");
     }
-    let core = WriteGate {
-        core_unchanged: false,
+    // Review S4: the gate asks the core record itself; none = no writes.
+    let reason = |g: &WriteGate, r: &WriteRequest| g.check(r).unwrap_err().0;
+    let none = WriteGate {
+        core: None,
         ..gate(&open, &[], true)
     };
-    assert!(core.check(&ok).is_err());
-    let options = WriteGate {
-        options_unchanged: false,
+    assert!(reason(&none, &ok).contains("not recorded"));
+    let stamp = FakeCore {
+        stamp: false,
+        hash: true,
+        options: true,
+    };
+    let g2 = WriteGate {
+        core: Some(&stamp),
         ..gate(&open, &[], true)
     };
-    assert!(options.check(&ok).is_err());
+    assert!(reason(&g2, &ok).contains("core changed"));
+    // A changed hash with the same stamp: refused for set-once and restore
+    // (full re-hash), not looked at for a freeze tick (stamp only).
+    let hash = FakeCore {
+        stamp: true,
+        hash: false,
+        options: true,
+    };
+    let held = [ActiveEntry {
+        span: Span::of(0x5c78, 1),
+    }];
+    let g3 = WriteGate {
+        core: Some(&hash),
+        ..gate(&open, &held, true)
+    };
+    let restore = request(0x5c78, Value::U8(3), WriteKind::Restore);
+    let tick = request(0x5c78, Value::U8(3), WriteKind::FreezeTick);
+    assert!(reason(&g3, &restore).contains("core changed"));
+    assert!(g3.check(&tick).is_ok());
+    let options = FakeCore {
+        stamp: true,
+        hash: true,
+        options: false,
+    };
+    let g4 = WriteGate {
+        core: Some(&options),
+        ..gate(&open, &[], true)
+    };
+    assert!(reason(&g4, &ok).contains("settings changed"));
     // ROM, the end of RAM, past 2^32, across a page.
     assert!(
         g.check(&request(0x0000, Value::U8(3), WriteKind::SetOnce))
@@ -369,12 +430,12 @@ fn the_batch_is_one_text_in_the_designed_order() {
 fn a_batch_needs_the_profiles_measured_canary_and_a_known_crc() {
     let req = || request(0x5c78, Value::U8(3), WriteKind::SetOnce);
     // No measured canary yet: every real build is refused.
-    let e = Batch::build(req(), PROFILE, identity(), canary()).unwrap_err();
+    let e = Batch::build(GateOk::for_test(req()), PROFILE, identity(), canary()).unwrap_err();
     assert!(e.0.contains("not measured"), "{e:?}");
     let c = canary();
     let span = Span::of(0, 4);
     let build = |id: SessionIdentity, c: Canary, span: Span, bytes: &[u8]| {
-        Batch::build_with_canary(req(), PROFILE, id, c, span, bytes)
+        Batch::build_with_canary(GateOk::for_test(req()), PROFILE, id, c, span, bytes)
     };
     let mut zero = identity();
     zero.crc32 = 0;
@@ -568,4 +629,12 @@ fn evidence_keeps_the_request_the_bytes_and_the_replies() {
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    // Control characters from RetroArch are shown escaped.
+    let e = b.evidence("GET_STATUS PAUSED x\r\u{1b}[2Jfake: line\n", &f);
+    let text = e.render("t");
+    assert!(!text.contains('\r') && !text.contains('\u{1b}'), "{text}");
+    assert!(
+        text.contains("  GET_STATUS PAUSED x\\r\\u{1b}[2Jfake: line\n"),
+        "{text}"
+    );
 }

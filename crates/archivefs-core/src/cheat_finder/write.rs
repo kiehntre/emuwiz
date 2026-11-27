@@ -391,18 +391,30 @@ pub enum SessionState {
     Ended,
 }
 
+/// R0/R2.2: the session's recorded core identity, checked by the gate
+/// itself (review S4 of W1b), so a session without one cannot write. The
+/// I/O lives in the implementation
+/// ([`crate::cheat_finder::retroarch_stdin::session::CoreIdentity`]); this
+/// module stays pure.
+pub trait CoreCheck {
+    /// Cheap check for every batch: the core file is the one stamped at
+    /// session start (device, inode, size, times).
+    fn core_unchanged(&self) -> bool;
+    /// Full re-hash: the core file's SHA-256 is the one recorded. Used for
+    /// set-once writes and restores (paused, rare), not freeze ticks.
+    fn core_hash_unchanged(&self) -> bool;
+    /// The generated core-options file hashes as recorded.
+    fn options_unchanged(&self) -> bool;
+}
+
 /// What a write gate knows about the session (R2 items 1-6).
-#[derive(Debug, Clone)]
 pub struct WriteGate<'a> {
     pub session: &'a str,
     pub state: SessionState,
     pub profile_id: &'a str,
-    /// The core file's hash equals the one recorded at session start
-    /// (R2.2), checked by the caller just before.
-    pub core_unchanged: bool,
-    /// The generated core-options file's hash is unchanged (R2), checked by
-    /// the caller just before.
-    pub options_unchanged: bool,
+    /// The core identity recorded at session start; `None` (not recorded)
+    /// refuses every write.
+    pub core: Option<&'a dyn CoreCheck>,
     /// The profile's measured byte order, if known.
     pub byte_order: Option<Order>,
     pub lock: &'a WriteLock,
@@ -417,9 +429,34 @@ pub struct WriteGate<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal(pub String);
 
+/// Proof that [`WriteGate::check`] passed for one request (review S3 of
+/// W1b): [`Batch::build`] needs it, and consumes it. Not `Clone`; made only
+/// by the gate (and a test-only constructor).
+#[derive(Debug, PartialEq, Eq)]
+pub struct GateOk {
+    request: WriteRequest,
+    span: Span,
+}
+
+impl GateOk {
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    pub fn request(&self) -> &WriteRequest {
+        &self.request
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(request: WriteRequest) -> Self {
+        let span = Span::of(request.address, request.value.width());
+        Self { request, span }
+    }
+}
+
 impl WriteGate<'_> {
-    /// R2 items 1-6. `Ok` means a batch may be built.
-    pub fn check(&self, req: &WriteRequest) -> Result<Span, Refusal> {
+    /// R2 items 1-6. `Ok` carries the proof a batch is built from.
+    pub fn check(&self, req: &WriteRequest) -> Result<GateOk, Refusal> {
         let refuse = |why: &str| Err(Refusal(why.to_string()));
         if req.session != self.session {
             return refuse("this request belongs to another session");
@@ -436,10 +473,18 @@ impl WriteGate<'_> {
                 "writes are off for this session: {reason}"
             )));
         }
-        if !self.core_unchanged {
+        let Some(core) = self.core else {
+            return refuse("this session's core was not recorded, so nothing is written");
+        };
+        let core_same = if req.kind == WriteKind::FreezeTick {
+            core.core_unchanged()
+        } else {
+            core.core_unchanged() && core.core_hash_unchanged()
+        };
+        if !core_same {
             return refuse("the core changed since the session started");
         }
-        if !self.options_unchanged {
+        if !core.options_unchanged() {
             return refuse("the core settings changed since the session started");
         }
         if !profile_may_write(self.profile_id) {
@@ -476,12 +521,18 @@ impl WriteGate<'_> {
         if req.kind.needs_pause() && !self.pause_confirmed {
             return refuse("pause the game first");
         }
-        Ok(span)
+        Ok(GateOk {
+            request: req.clone(),
+            span,
+        })
     }
 }
 
 /// One atomic batch (R2): the exact text and what each reply must be.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Not `Clone`: [`crate::cheat_finder::retroarch_stdin::link::Link::exchange_batch`]
+/// consumes it, so one built batch is sent at most once (review S3); what
+/// comes back is a [`SentBatch`], which can be verified but not sent.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Batch {
     // Private: a batch exists only through [`Batch::build`], so the link,
     // which sends only a `Batch`, can send no write text the gate and the
@@ -492,6 +543,24 @@ pub struct Batch {
     canary: Canary,
     /// The whole batch, sent as one pipe write.
     text: String,
+}
+
+/// A batch the link has sent. Verifies its replies and gives evidence.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SentBatch(Batch);
+
+impl SentBatch {
+    pub fn verify(&self, replies: &BatchReplies) -> Result<BatchOk, SeriousFailure> {
+        self.0.verify(replies)
+    }
+
+    pub fn evidence(&self, replies: &str, failure: &SeriousFailure) -> Evidence {
+        self.0.evidence(replies, failure)
+    }
+
+    pub fn batch(&self) -> &Batch {
+        &self.0
+    }
 }
 
 /// The six replies of a batch, in order, as the link parsed them.
@@ -545,7 +614,21 @@ impl Evidence {
     /// `at` is the caller's time stamp. Plain lines, one field each; the
     /// command text and replies are shown exactly, one line per line.
     pub fn render(&self, at: &str) -> String {
-        let indent = |text: &str| -> String { text.lines().map(|l| format!("  {l}\n")).collect() };
+        // Text from RetroArch (replies, names) may hold `\r` or terminal
+        // escapes: shown escaped, so the file reads as what was received.
+        let plain = |text: &str| -> String {
+            text.chars()
+                .map(|c| {
+                    if c.is_control() {
+                        c.escape_default().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect()
+        };
+        let indent =
+            |text: &str| -> String { text.lines().map(|l| format!("  {}\n", plain(l))).collect() };
         format!(
             "EmuWiz Cheat Workshop: a write was stopped (serious failure)\n\
              time: {at}\nsession: {}\nprofile: {}\n\
@@ -554,17 +637,17 @@ impl Evidence {
              machine check: {:#x} {:02x?}\nreason: {}\n\
              The write lock is closed for the rest of this session.\n\
              command text:\n{}replies:\n{}",
-            self.session,
-            self.profile_id,
-            self.identity.system,
-            self.identity.basename,
+            plain(&self.session),
+            plain(&self.profile_id),
+            plain(&self.identity.system),
+            plain(&self.identity.basename),
             self.identity.crc32,
             self.request.kind,
             self.request.address,
             self.request.value,
             self.canary.address,
             self.canary.bytes,
-            self.reason,
+            plain(&self.reason),
             indent(&self.command_text),
             indent(&self.replies),
         )
@@ -578,12 +661,12 @@ pub struct SeriousFailure {
 }
 
 impl Batch {
-    /// Builds the batch for a request that passed [`WriteGate::check`].
-    /// Refused while the profile's canary is not measured
-    /// ([`profile_canary`]), or when `canary` is not exactly that span with
-    /// those bytes.
+    /// Builds the batch for a request that passed [`WriteGate::check`]
+    /// (its [`GateOk`], consumed). Refused while the profile's canary is not
+    /// measured ([`profile_canary`]), or when `canary` is not exactly that
+    /// span with those bytes.
     pub fn build(
-        request: WriteRequest,
+        gate: GateOk,
         profile_id: &str,
         identity: SessionIdentity,
         canary: Canary,
@@ -594,11 +677,11 @@ impl Batch {
                     .into(),
             ));
         };
-        Self::build_with_canary(request, profile_id, identity, canary, span, bytes)
+        Self::build_with_canary(gate, profile_id, identity, canary, span, bytes)
     }
 
     fn build_with_canary(
-        request: WriteRequest,
+        gate: GateOk,
         profile_id: &str,
         identity: SessionIdentity,
         canary: Canary,
@@ -623,6 +706,7 @@ impl Batch {
                 "the game's identity (CRC) is not known, so nothing is written".into(),
             ));
         }
+        let request = gate.request;
         if canary.bytes.is_empty() || canary.bytes.len() > 64 {
             return Err(Refusal("the machine check bytes are not set".into()));
         }
@@ -667,7 +751,18 @@ impl Batch {
     ) -> Result<Self, Refusal> {
         let span = Span::of(canary.address, canary.bytes.len() as u32);
         let bytes = canary.bytes.clone();
-        Self::build_with_canary(request, profile_id, identity, canary, span, &bytes)
+        let gate = GateOk::for_test(request);
+        Self::build_with_canary(gate, profile_id, identity, canary, span, &bytes)
+    }
+
+    pub fn canary(&self) -> &Canary {
+        &self.canary
+    }
+
+    /// Marks the batch as sent (by the link only): a [`SentBatch`] can be
+    /// verified and give evidence, but never be sent again.
+    pub(crate) fn into_sent(self) -> SentBatch {
+        SentBatch(self)
     }
 
     /// R2: every reply exactly as expected, else a serious failure.

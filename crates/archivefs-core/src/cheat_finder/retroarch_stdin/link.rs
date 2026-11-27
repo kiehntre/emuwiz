@@ -28,7 +28,76 @@ use std::time::{Duration, Instant};
 
 use archivefs_memscan::BackendError;
 
-use crate::cheat_finder::write::{Batch, BatchReplies, parse_write};
+use crate::cheat_finder::write::{Batch, BatchReplies, SentBatch, WriteReply, parse_write};
+
+/// Owner O1: the longest a write batch may take, its pipe write included.
+pub const BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// RetroArch's stdin, made non-blocking, with every write bounded by a wait
+/// (design rev 3 R5.1; W1b review S2): a RetroArch that stops reading
+/// cannot stall the finder. A write of at most `PIPE_BUF` (4096) bytes to a
+/// non-blocking pipe is all or nothing, so a batch (at most 4095 bytes)
+/// stays one atomic write: it is retried whole until there is room, and
+/// past the wait fails with `TimedOut`, which breaks the link.
+pub struct BoundedPipe<W> {
+    inner: W,
+    wait: Duration,
+}
+
+impl<W: Write + std::os::fd::AsFd> BoundedPipe<W> {
+    /// Sets `O_NONBLOCK` on our end only (RetroArch's read end is another
+    /// open file). If that fails the pipe stays blocking, which is logged.
+    pub fn new(inner: W, wait: Duration) -> Self {
+        use std::os::fd::AsRawFd;
+        let fd = inner.as_fd().as_raw_fd();
+        // SAFETY: fcntl on a descriptor we own, for the whole call.
+        let ok = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+        };
+        if !ok {
+            log::warn!(
+                "cheat finder: RetroArch's command pipe could not be made non-blocking: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Self { inner, wait }
+    }
+}
+
+impl<W: Write + std::os::fd::AsFd> Write for BoundedPipe<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + self.wait;
+        loop {
+            match self.inner.write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "RetroArch is not reading its commands",
+                        ));
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: self.inner.as_fd().as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    // SAFETY: one pollfd on a descriptor we own.
+                    unsafe { libc::poll(&mut pfd, 1, ms) };
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 use super::protocol::{
     CONTENTLESS, MemoryReply, Parsed, Request, Status, clip, looks_like_reply, parse_memory,
@@ -151,6 +220,8 @@ fn deliver(tx: &SyncSender<Event>, noise: &Mutex<Noise>, dropped: &AtomicBool, l
 /// What [`Link::exchange_batch`] got back.
 #[derive(Debug)]
 pub struct BatchExchange {
+    /// The batch as sent: it can be verified, never sent again.
+    pub sent: SentBatch,
     /// The six parsed replies, or why the link stopped (it is then broken).
     pub replies: Result<BatchReplies, BackendError>,
     /// Every reply line received for the batch, in order, as evidence.
@@ -273,7 +344,8 @@ impl Link {
         }
     }
 
-    /// One reply of a batch before `deadline`, its raw line kept in `raw`.
+    /// One reply of a batch before `deadline`, its raw line kept in `raw`
+    /// (bare version lines before it too, marked as such).
     fn batch_reply<T>(
         &mut self,
         deadline: Instant,
@@ -281,9 +353,35 @@ impl Link {
         raw: &mut Vec<String>,
     ) -> Result<T, BackendError> {
         self.check()?;
-        let line = self.next_reply(deadline, |_| {})?;
+        let mut versions = Vec::new();
+        let line = self.next_reply(deadline, |v| versions.push(v));
+        raw.extend(versions.into_iter().map(|v| format!("(version line) {v}")));
+        let line = line?;
         raw.push(line.clone());
         self.interpret(&line, parse)
+    }
+
+    /// A batch memory reply must answer `address`, and with bytes exactly
+    /// `len` of them (a refusal is a reply; verify rejects it). Anything
+    /// else means the link is out of step and is broken (review S1).
+    fn memory_for(
+        &mut self,
+        reply: MemoryReply,
+        address: u32,
+        len: usize,
+        which: &str,
+    ) -> Result<MemoryReply, BackendError> {
+        let ok = match &reply {
+            MemoryReply::Bytes { address: a, bytes } => *a == address && bytes.len() == len,
+            MemoryReply::Refused { address: a, .. } => *a == address,
+        };
+        if ok {
+            Ok(reply)
+        } else {
+            Err(self.fail(BackendError::Protocol(format!(
+                "{which}: the reply does not answer {address:#x} ({len} bytes)"
+            ))))
+        }
     }
 
     /// Sends a gated write [`Batch`] as ONE pipe write (at most 4095 bytes,
@@ -292,10 +390,18 @@ impl Link {
     /// Nothing else is sent meanwhile: the link is `&mut`. Any failure marks
     /// the link broken for the rest of the session (a later batch cannot be
     /// sent), and the raw reply lines are kept for the evidence record.
-    pub fn exchange_batch(&mut self, batch: &Batch, timeout: Duration) -> BatchExchange {
+    /// The batch is consumed (sent at most once, review S3) and comes back
+    /// as a [`SentBatch`] for verification. `timeout` is capped at
+    /// [`BATCH_TIMEOUT`].
+    pub fn exchange_batch(&mut self, batch: Batch, timeout: Duration) -> BatchExchange {
         let mut raw = Vec::new();
-        let replies = self.exchange(batch, Instant::now() + timeout, &mut raw);
-        BatchExchange { replies, raw }
+        let deadline = Instant::now() + timeout.min(BATCH_TIMEOUT);
+        let replies = self.exchange(&batch, deadline, &mut raw);
+        BatchExchange {
+            sent: batch.into_sent(),
+            replies,
+            raw,
+        }
     }
 
     fn exchange(
@@ -310,13 +416,34 @@ impl Link {
             .write_all(batch.text().as_bytes())
             .and_then(|()| self.writer.flush());
         sent.map_err(|e| self.fail(BackendError::Transport(e.to_string())))?;
+        let target = batch.request().address;
+        let width = batch.request().value.width() as usize;
+        let canary = batch.canary();
+        let (canary_at, canary_len) = (canary.address, canary.bytes.len());
+        let status_before = self.batch_reply(deadline, parse_status, raw)?;
+        let reply = self.batch_reply(deadline, parse_memory, raw)?;
+        let canary = self.memory_for(reply, canary_at, canary_len, "machine check")?;
+        let reply = self.batch_reply(deadline, parse_memory, raw)?;
+        let pre_read = self.memory_for(reply, target, width, "pre-read")?;
+        let write = self.batch_reply(deadline, parse_write, raw)?;
+        let echoed = match &write {
+            WriteReply::Written { address, .. } | WriteReply::Refused { address, .. } => *address,
+        };
+        if echoed != target {
+            return Err(self.fail(BackendError::Protocol(format!(
+                "write: the reply is for {echoed:#x}, not {target:#x}"
+            ))));
+        }
+        let reply = self.batch_reply(deadline, parse_memory, raw)?;
+        let read_back = self.memory_for(reply, target, width, "read-back")?;
+        let status_after = self.batch_reply(deadline, parse_status, raw)?;
         Ok(BatchReplies {
-            status_before: self.batch_reply(deadline, parse_status, raw)?,
-            canary: self.batch_reply(deadline, parse_memory, raw)?,
-            pre_read: self.batch_reply(deadline, parse_memory, raw)?,
-            write: self.batch_reply(deadline, parse_write, raw)?,
-            read_back: self.batch_reply(deadline, parse_memory, raw)?,
-            status_after: self.batch_reply(deadline, parse_status, raw)?,
+            status_before,
+            canary,
+            pre_read,
+            write,
+            read_back,
+            status_after,
         })
     }
 

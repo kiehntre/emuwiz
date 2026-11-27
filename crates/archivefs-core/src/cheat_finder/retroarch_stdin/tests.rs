@@ -3088,6 +3088,7 @@ mod r0 {
     use std::path::Path;
 
     use super::super::session::{CoreIdentity, UNBOUND_HOTKEYS, generated_config};
+    use crate::cheat_finder::write::CoreCheck;
 
     /// Owner O4 / rev 3 R0: the menu, save slots and emulator actions are
     /// locked down in every session's generated config (write sessions
@@ -3115,6 +3116,9 @@ mod r0 {
             "rewind",
             "exit_emulator",
             "close_content",
+            "play_replay",
+            "record_replay",
+            "halt_replay",
         ] {
             assert!(UNBOUND_HOTKEYS.contains(&hotkey), "{hotkey}");
             for suffix in ["", "_btn", "_axis", "_mbtn"] {
@@ -3129,6 +3133,14 @@ mod r0 {
             "input_menu_toggle_gamepad_combo = \"0\"",
             "input_quit_gamepad_combo = \"0\"",
             "input_overlay_enable = \"false\"",
+            "ui_companion_enable = \"false\"",
+            "ui_companion_start_on_boot = \"false\"",
+            "kiosk_mode_enable = \"true\"",
+            "menu_mouse_enable = \"false\"",
+            "menu_pointer_enable = \"false\"",
+            "quick_menu_show_undo_save_load_state = \"false\"",
+            "quick_menu_show_savestate_submenu = \"false\"",
+            "quick_menu_show_replay = \"false\"",
             "quick_menu_show_save_load_state = \"false\"",
             "quick_menu_show_cheats = \"false\"",
             "apply_cheats_after_load = \"false\"",
@@ -3152,8 +3164,8 @@ mod r0 {
     fn the_core_identity_holds_until_a_file_changes() {
         let (_t, core, options) = files();
         let id = CoreIdentity::record(&core, &options).unwrap();
-        assert!(id.core_unchanged() && id.options_unchanged());
-        assert!(id.options_sha256.is_some());
+        assert!(id.core_unchanged() && id.core_hash_unchanged() && id.options_unchanged());
+        assert!(id.options_sha256().is_some());
         std::fs::write(&options, b"a = \"2\"\n").unwrap();
         assert!(!id.options_unchanged());
         assert!(id.core_unchanged());
@@ -3172,7 +3184,7 @@ mod r0 {
         let id = CoreIdentity::record(&core, &options).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&core, b"core bytes").unwrap();
-        assert!(!id.core_unchanged());
+        assert!(!id.core_unchanged() && !id.core_hash_unchanged());
         // Removed.
         let id = CoreIdentity::record(&core, &options).unwrap();
         std::fs::remove_file(&core).unwrap();
@@ -3184,7 +3196,7 @@ mod r0 {
         let (t, core, _) = files();
         let none = t.path().join("none.cfg");
         let id = CoreIdentity::record(&core, &none).unwrap();
-        assert_eq!(id.options_sha256, None);
+        assert_eq!(id.options_sha256(), None);
         assert!(id.options_unchanged());
         std::fs::write(&none, b"x").unwrap();
         assert!(!id.options_unchanged());
@@ -3200,11 +3212,12 @@ mod batch_link {
     use std::io::{Read, Write};
     use std::time::Duration;
 
-    use super::super::link::Link;
+    use super::super::link::{BoundedPipe, Link};
     use super::super::protocol::{MemoryReply, Status};
     use crate::cheat_finder::write::{
         Batch, Canary, SessionIdentity, Value, WriteKind, WriteReply, WriteRequest,
     };
+    use archivefs_memscan::BackendError;
 
     const SESSION: &str = "session-0123456789abcdef";
 
@@ -3229,6 +3242,7 @@ mod batch_link {
     }
 
     const PAUSED: &str = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
+    const CANARY: &str = "READ_CORE_MEMORY 0 F3 AF 11 FF\n";
 
     /// A link whose stdout already holds `output`; returns RetroArch's stdin
     /// end so the test can read exactly what was sent.
@@ -3239,22 +3253,38 @@ mod batch_link {
         (Link::new(stdin_w, out_r), stdin_r, out_w)
     }
 
+    fn good(after_status: &str) -> String {
+        format!(
+            "{PAUSED}{after_status}{CANARY}READ_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 5c78 1\nREAD_CORE_MEMORY 5c78 03\n{PAUSED}"
+        )
+    }
+
     fn sent(stdin: &mut std::io::PipeReader, len: usize) -> String {
         let mut buf = vec![0; len];
         stdin.read_exact(&mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
+    /// Counts write calls, to pin "one pipe write".
+    struct Counting(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_batch_is_sent_whole_and_its_six_replies_pass_verify() {
         let b = batch();
-        let replies = format!(
-            "{PAUSED}core noise line\nREAD_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
-             WRITE_CORE_MEMORY 5c78 1\nREAD_CORE_MEMORY 5c78 03\n{PAUSED}"
-        );
-        let (mut l, mut stdin, _out) = link(&replies);
-        let x = l.exchange_batch(&b, Duration::from_secs(2));
-        assert_eq!(sent(&mut stdin, b.text().len()), b.text());
+        let text = b.text().to_string();
+        let (mut l, mut stdin, _out) = link(&good("core noise line\n"));
+        let x = l.exchange_batch(b, Duration::from_secs(2));
+        assert_eq!(sent(&mut stdin, text.len()), text);
         let r = x.replies.unwrap();
         assert_eq!(x.raw.len(), 6, "noise is not a reply: {:?}", x.raw);
         assert_eq!(
@@ -3265,25 +3295,35 @@ mod batch_link {
             }
         );
         assert!(matches!(r.status_before, Status::Content(_)));
-        let ok = b.verify(&r).unwrap();
+        let ok = x.sent.verify(&r).unwrap();
         assert_eq!(ok.before, vec![7]);
         assert!(l.broken().is_none());
     }
 
     #[test]
+    fn the_batch_is_one_write_call() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(Counting(calls.clone()), out_r);
+        let b = batch();
+        let len = b.text().len();
+        assert!(l.exchange_batch(b, Duration::from_secs(2)).replies.is_ok());
+        assert_eq!(*calls.lock().unwrap(), vec![len]);
+    }
+
+    #[test]
     fn a_missing_reply_times_out_and_breaks_the_link() {
         let b = batch();
-        let (mut l, mut stdin, _out) = link(&format!("{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\n"));
-        let x = l.exchange_batch(&b, Duration::from_millis(200));
-        assert!(matches!(
-            x.replies,
-            Err(archivefs_memscan::BackendError::Timeout)
-        ));
+        let len = b.text().len();
+        let (mut l, mut stdin, _out) = link(&format!("{PAUSED}{CANARY}"));
+        let x = l.exchange_batch(b, Duration::from_millis(200));
+        assert!(matches!(x.replies, Err(BackendError::Timeout)));
         assert_eq!(x.raw.len(), 2);
         assert!(l.broken().is_some());
-        sent(&mut stdin, b.text().len());
+        sent(&mut stdin, len);
         // Nothing more is sent on a broken link.
-        let again = l.exchange_batch(&b, Duration::from_millis(50));
+        let again = l.exchange_batch(batch(), Duration::from_millis(50));
         assert!(again.replies.is_err() && again.raw.is_empty());
         drop(l);
         let mut rest = Vec::new();
@@ -3292,23 +3332,93 @@ mod batch_link {
     }
 
     #[test]
-    fn a_reply_out_of_order_or_malformed_breaks_the_link() {
-        let b = batch();
-        // A read reply where the write reply belongs.
-        let (mut l, _stdin, _out) = link(&format!(
-            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
-             READ_CORE_MEMORY 5c78 03\n"
-        ));
-        let x = l.exchange_batch(&b, Duration::from_secs(2));
-        assert!(x.replies.is_err());
+    fn stdout_closing_mid_batch_breaks_the_link() {
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(PAUSED.as_bytes()).unwrap();
+        drop(out_w);
+        let mut l = Link::new(stdin_w, out_r);
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::NotRunning)));
+        assert_eq!(x.raw.len(), 1);
         assert!(l.broken().is_some());
-        // A write reply with leading zeros is not RetroArch's format.
-        let (mut l, _stdin, _out) = link(&format!(
-            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
-             WRITE_CORE_MEMORY 05c78 1\n"
-        ));
+        drop(stdin_r);
+    }
+
+    #[test]
+    fn a_failing_writer_breaks_the_link_and_nothing_is_read() {
+        struct Failing;
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(Failing, out_r);
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::Transport(_))));
+        assert!(x.raw.is_empty());
+        assert!(l.broken().is_some());
+    }
+
+    #[test]
+    fn a_reply_out_of_order_or_malformed_breaks_the_link() {
+        for output in [
+            // A read reply where the write reply belongs.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nREAD_CORE_MEMORY 5c78 03\n"),
+            // A write reply with leading zeros is not RetroArch's format.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 05c78 1\n"),
+            // A read reply where the first status belongs.
+            format!("{CANARY}{PAUSED}"),
+            // A status where the last read belongs.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 5c78 1\n{PAUSED}"),
+        ] {
+            let (mut l, _stdin, _out) = link(&output);
+            let x = l.exchange_batch(batch(), Duration::from_secs(2));
+            assert!(x.replies.is_err(), "{output}");
+            assert!(l.broken().is_some());
+            assert!(!x.raw.is_empty(), "the bad line is kept: {output}");
+        }
+    }
+
+    #[test]
+    fn a_batch_reply_for_another_address_or_length_breaks_the_link() {
+        // Review S1: parsed but not this batch's, so the link is out of step.
+        for (pre, write, back) in [
+            (
+                "READ_CORE_MEMORY 5c79 07",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07 00",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07",
+                "WRITE_CORE_MEMORY 5c79 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c77 03",
+            ),
+        ] {
+            let (mut l, _stdin, _out) =
+                link(&format!("{PAUSED}{CANARY}{pre}\n{write}\n{back}\n{PAUSED}"));
+            let x = l.exchange_batch(batch(), Duration::from_secs(2));
+            assert!(x.replies.is_err(), "{pre} / {write} / {back}");
+            assert!(l.broken().is_some());
+        }
+        let (mut l, _stdin, _out) = link(&format!("{PAUSED}READ_CORE_MEMORY 1 F3 AF 11 FF\n"));
         assert!(
-            l.exchange_batch(&b, Duration::from_secs(2))
+            l.exchange_batch(batch(), Duration::from_secs(2))
                 .replies
                 .is_err()
         );
@@ -3316,20 +3426,57 @@ mod batch_link {
     }
 
     #[test]
+    fn version_lines_inside_a_batch_are_kept_as_evidence_and_skipped() {
+        let (mut l, _stdin, _out) = link(&good("1.21.0\n"));
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(x.replies.is_ok());
+        assert_eq!(x.raw.len(), 7);
+        assert_eq!(x.raw[1], "(version line) 1.21.0");
+    }
+
+    #[test]
+    fn a_full_pipe_times_out_the_write_and_breaks_the_link() {
+        // Review S2: nobody reads RetroArch's stdin; the bounded pipe gives
+        // up after its wait instead of blocking the finder.
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let mut filler = BoundedPipe::new(stdin_w.try_clone().unwrap(), Duration::from_millis(1));
+        let chunk = [b'x'; 4096];
+        while filler.write(&chunk).is_ok() {}
+        let (out_r, _out_w) = std::io::pipe().unwrap();
+        let bounded = BoundedPipe::new(stdin_w, Duration::from_millis(150));
+        let mut l = Link::new(bounded, out_r);
+        let started = std::time::Instant::now();
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(l.broken().is_some());
+        assert!(x.raw.is_empty());
+        drop(stdin_r);
+    }
+
+    #[test]
+    fn a_bounded_pipe_writes_whole_once_there_is_room() {
+        let (mut stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let mut p = BoundedPipe::new(stdin_w, Duration::from_secs(2));
+        p.write_all(b"GET_STATUS\n").unwrap();
+        p.flush().unwrap();
+        let mut buf = [0u8; 11];
+        stdin_r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"GET_STATUS\n");
+    }
+
+    #[test]
     fn a_refused_write_is_a_reply_that_verify_rejects() {
-        let b = batch();
         let (mut l, _stdin, _out) = link(&format!(
-            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
+            "{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\n\
              WRITE_CORE_MEMORY 5c78 -1 descriptor data is readonly\n\
              READ_CORE_MEMORY 5c78 07\n{PAUSED}"
         ));
-        let r = l
-            .exchange_batch(&b, Duration::from_secs(2))
-            .replies
-            .unwrap();
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        let r = x.replies.unwrap();
         assert!(matches!(r.write, WriteReply::Refused { .. }));
         assert!(matches!(r.read_back, MemoryReply::Bytes { .. }));
-        assert!(b.verify(&r).is_err());
+        assert!(x.sent.verify(&r).is_err());
     }
 
     #[test]

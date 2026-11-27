@@ -413,12 +413,15 @@ pub fn seed_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, String> {
 ///   refused for writing (the record fails), never followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreIdentity {
-    pub core: PathBuf,
-    pub core_sha256: [u8; 32],
+    core: PathBuf,
+    core_sha256: [u8; 32],
     core_stamp: FileStamp,
-    pub options: PathBuf,
-    pub options_sha256: Option<[u8; 32]>,
+    options: PathBuf,
+    options_sha256: Option<[u8; 32]>,
 }
+
+/// Where the session writes its generated core options, under scratch.
+pub const CORE_OPTIONS_FILE: &str = "core-options/retroarch-core-options.cfg";
 
 /// A file's identity as `stat` reports it, without following a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,13 +469,32 @@ impl CoreIdentity {
         })
     }
 
-    /// The core file is still the one recorded. Any error is "changed".
-    pub fn core_unchanged(&self) -> bool {
+    pub fn core_sha256(&self) -> [u8; 32] {
+        self.core_sha256
+    }
+
+    pub fn options_sha256(&self) -> Option<[u8; 32]> {
+        self.options_sha256
+    }
+}
+
+/// Limits of the cheap stamp check (review of W1b): a same-size rewrite in
+/// place within one timestamp tick of the stamp is not seen by it (the full
+/// re-hash for set-once writes and restores sees it); a FUSE or network
+/// filesystem reports whatever stamps it likes. The gap between recording
+/// and RetroArch loading the core is the same: a same-user process that can
+/// rewrite the core can also do worse. Any error is "changed".
+impl crate::cheat_finder::write::CoreCheck for CoreIdentity {
+    fn core_unchanged(&self) -> bool {
         FileStamp::of(&self.core).is_ok_and(|s| s == self.core_stamp)
     }
 
-    /// The options file still hashes as recorded (or is still absent).
-    pub fn options_unchanged(&self) -> bool {
+    fn core_hash_unchanged(&self) -> bool {
+        FileStamp::of(&self.core).is_ok_and(|s| s == self.core_stamp)
+            && seed_fingerprint(&self.core).is_ok_and(|h| h == Some(self.core_sha256))
+    }
+
+    fn options_unchanged(&self) -> bool {
         seed_fingerprint(&self.options).is_ok_and(|h| h == self.options_sha256)
     }
 }
@@ -1057,6 +1079,13 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("pause_nonactive", "\"false\"".into()),
         // An on-screen overlay can carry a menu button (O4, rev 3 R0).
         ("input_overlay_enable", "\"false\"".into()),
+        // O4 defence in depth (W1b review): no desktop companion UI, settings
+        // locked, and the mouse does nothing in a menu.
+        ("ui_companion_enable", "\"false\"".into()),
+        ("ui_companion_start_on_boot", "\"false\"".into()),
+        ("kiosk_mode_enable", "\"true\"".into()),
+        ("menu_mouse_enable", "\"false\"".into()),
+        ("menu_pointer_enable", "\"false\"".into()),
         ("savestate_auto_save", "\"false\"".into()),
         ("savestate_auto_load", "\"false\"".into()),
         ("savestate_auto_index", "\"false\"".into()),
@@ -1082,7 +1111,7 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("input_remapping_directory", dir("config")?),
         (
             "core_options_path",
-            quoted(&scratch.join("core-options/retroarch-core-options.cfg"))?,
+            quoted(&scratch.join(CORE_OPTIONS_FILE))?,
         ),
         ("cache_directory", dir("cache")?),
         ("screenshot_directory", dir("screenshots")?),
@@ -1284,9 +1313,7 @@ fn prepare_seeded(
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
     let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
     if !options.is_empty() {
-        let path = launch
-            .scratch
-            .join("core-options/retroarch-core-options.cfg");
+        let path = launch.scratch.join(CORE_OPTIONS_FILE);
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1349,12 +1376,8 @@ impl FinderSession {
         // R0: recorded just before RetroArch starts and loads the core. A
         // failure does not stop a read-only session; it only means this
         // session can never write (logged once).
-        let core_identity = CoreIdentity::record(
-            &launch.core,
-            &launch
-                .scratch
-                .join("core-options/retroarch-core-options.cfg"),
-        );
+        let core_identity =
+            CoreIdentity::record(&launch.core, &launch.scratch.join(CORE_OPTIONS_FILE));
         if let Err(why) = &core_identity {
             log::info!("cheat finder: core identity not recorded, no writes: {why}");
         }
@@ -1366,7 +1389,10 @@ impl FinderSession {
                 return Err(FinderStartError::Spawn { error, bus });
             }
         };
-        let link = Link::new(stdin, stdout);
+        let link = Link::new(
+            super::link::BoundedPipe::new(stdin, super::link::BATCH_TIMEOUT),
+            stdout,
+        );
         match RetroArchStdinBackend::connect(link, launch.options) {
             Ok(backend) => Ok(Self {
                 child,
