@@ -63,7 +63,7 @@ use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
     ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, WriteKind, WriteLock,
-    WriteRequest, profile_canary, profile_ram_fact, profile_system,
+    WriteRequest, content_fixes_48k, profile_canary, profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -1354,6 +1354,9 @@ pub struct FinderSession {
     /// W1c: what writes are bound to ([`Self::write_binding`]); `None`:
     /// nothing can be written.
     write_bound: Option<WriteBinding>,
+    /// The session's own copy of the content (`scratch/content/<name>`),
+    /// read at binding only.
+    content_copy: Option<PathBuf>,
     /// W1c, R3/O1: the session's own write lock; closed for good by any
     /// failed batch or binding.
     write_lock: WriteLock,
@@ -1365,6 +1368,8 @@ struct WriteBinding {
     identity: SessionIdentity,
     canary: Canary,
     profile_id: String,
+    /// The content copy fixed a 48K machine ([`content_fixes_48k`]).
+    machine_from_content: bool,
 }
 
 impl FinderSession {
@@ -1425,6 +1430,10 @@ impl FinderSession {
                 core_identity,
                 write_bound: None,
                 write_lock: WriteLock::Open,
+                content_copy: launch
+                    .content
+                    .file_name()
+                    .map(|n| launch.scratch.join("content").join(n)),
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1472,10 +1481,15 @@ impl FinderSession {
         }
         match self.read_binding(finder_session, profile_id) {
             Ok((identity, canary)) => {
+                let machine_from_content = self
+                    .content_copy
+                    .as_deref()
+                    .is_some_and(|p| fs::read(p).is_ok_and(|bytes| content_fixes_48k(p, &bytes)));
                 self.write_bound = Some(WriteBinding {
                     identity,
                     canary,
                     profile_id: profile_id.to_string(),
+                    machine_from_content,
                 });
                 Ok(())
             }
@@ -1618,8 +1632,15 @@ impl FinderSession {
             request,
             bound.identity.clone(),
             bound.canary.clone(),
+            bound.machine_from_content,
             timeout,
         )
+    }
+
+    /// Whether the bound content fixed the machine (see
+    /// [`content_fixes_48k`]); `None` before binding.
+    pub fn write_machine_from_content(&self) -> Option<bool> {
+        self.write_bound.as_ref().map(|b| b.machine_from_content)
     }
 
     /// The session's write lock: open until a failure, never reopened.

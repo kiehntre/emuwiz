@@ -285,15 +285,48 @@ pub const FUSE_48K_CANARY: [u8; 16] = [
 /// measured 0xFFFF on a 48K machine (two games) and 0x7FFF on a 16K one.
 /// A game that overwrites it with 0xFFFF on a 16K machine would pass: low
 /// likelihood (the ROM and BASIC rely on it), recorded as a known limit.
-/// A game that has overwritten it gets no writes (safe). The machine cannot
-/// change during a session without new content, which the per-batch status
-/// check (game name and CRC) refuses.
+/// A game that has overwritten it before binding gets no writes (safe).
+/// Before each one-off write the fact is read again; once the game has used
+/// that memory for itself (Jet Set Willy does, live W2), it may differ only
+/// when the content fixed the machine at binding ([`content_fixes_48k`]):
+/// the per-write status check (game name and CRC, unchanged) then proves
+/// the machine. For a tape the fact must still hold at every write.
 pub fn profile_ram_fact(profile_id: &str) -> Option<(u32, &'static [u8])> {
     match profile_id {
         "spectrum-48k-fuse" => Some((0x5CB4, &[0xFF, 0xFF])),
         #[cfg(test)]
         TEST_PROFILE => Some((0x5CB4, &[0xFF, 0xFF])),
         _ => None,
+    }
+}
+
+/// Whether the content file itself fixes a 48K Spectrum (read from the
+/// session's own copy, once, at binding). Measured (W1c): for a snapshot the
+/// content, not the core option, chooses the machine. A version 1 `.z80`
+/// (program counter in the header not 0) is always 48K; a version 2 or 3
+/// `.z80` is 48K only for hardware mode 0 or 1 (48K, 48K + Interface 1); a
+/// `.sna` of exactly 49,179 bytes is a 48K snapshot. Anything else (a tape,
+/// another mode, a short or unreadable file) is `false`: the machine then
+/// comes from the core option and the RAM fact is checked before every
+/// write.
+pub fn content_fixes_48k(name: &std::path::Path, bytes: &[u8]) -> bool {
+    let ext = name
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("z80") if bytes.len() >= 30 => {
+            if bytes[6] != 0 || bytes[7] != 0 {
+                return true;
+            }
+            if bytes.len() < 35 {
+                return false;
+            }
+            let extra = u16::from_le_bytes([bytes[30], bytes[31]]);
+            matches!(extra, 23 | 54 | 55) && matches!(bytes[34], 0 | 1)
+        }
+        Some("sna") => bytes.len() == 49_179,
+        _ => false,
     }
 }
 

@@ -70,6 +70,7 @@ pub(crate) fn write_once(
     request: &WriteRequest,
     identity: SessionIdentity,
     canary: Canary,
+    machine_from_content: bool,
     timeout: Duration,
 ) -> WriteOutcome {
     if !link.writes_bounded() {
@@ -108,7 +109,12 @@ pub(crate) fn write_once(
     // under the same lock; if it fails, nothing is written. The batch's own
     // checks after the write stay as well.
     if request.kind != WriteKind::FreezeTick
-        && let Err((reason, replies)) = pre_check(link, &batch, timeout.min(BATCH_TIMEOUT))
+        && let Err((reason, replies)) = pre_check(
+            link,
+            &batch,
+            machine_from_content,
+            timeout.min(BATCH_TIMEOUT),
+        )
     {
         lock.close(&reason);
         return WriteOutcome::NotVerified { reason, replies };
@@ -132,6 +138,10 @@ pub(crate) fn write_once(
 /// The read-only check: GET_STATUS (this game: system, name, CRC, and
 /// paused), the canary at its span (the measured bytes) and the profile's
 /// RAM fact, sent as one read-only exchange, all answers within `timeout`.
+/// The RAM fact must match unless `machine_from_content` (the content fixed
+/// a 48K machine at binding, and the unchanged CRC here proves it is still
+/// that content): then the game may have used that memory for itself, and
+/// its value is kept as evidence only.
 /// Sends no write. Any error, timeout or mismatch is a failure. A one-off
 /// write may therefore take up to two waits of at most [`BATCH_TIMEOUT`]
 /// each: this check, then the batch (O1's 2 s is per exchange; the batch's
@@ -139,6 +149,7 @@ pub(crate) fn write_once(
 fn pre_check(
     link: &mut Link,
     batch: &Batch,
+    machine_from_content: bool,
     timeout: Duration,
 ) -> Result<(), (String, Vec<String>)> {
     let profile_id = batch.profile_id();
@@ -216,7 +227,7 @@ fn pre_check(
     for (at, want, what, reply) in memory {
         match reply {
             MemoryReply::Bytes { bytes, .. } => {
-                if bytes != want {
+                if bytes != want && !(machine_from_content && at == fact_at) {
                     return fail(format!("{what} at {at:#x} does not match"), seen);
                 }
             }

@@ -98,6 +98,7 @@ fn run(l: &mut Link, lock: &mut WriteLock, profile: &str) -> WriteOutcome {
         &request(),
         identity(),
         canary(),
+        false,
         Duration::from_secs(2),
     )
 }
@@ -169,6 +170,7 @@ fn an_unbounded_link_or_a_gate_refusal_sends_nothing() {
         &other,
         identity(),
         canary(),
+        false,
         Duration::from_secs(2),
     );
     assert!(matches!(out, WriteOutcome::Refused(_)));
@@ -208,6 +210,7 @@ fn a_batch_cut_short_closes_the_lock_and_breaks_the_link() {
         &request(),
         identity(),
         canary(),
+        false,
         Duration::from_millis(200),
     );
     let WriteOutcome::Failed { failure, evidence } = out else {
@@ -263,6 +266,7 @@ fn a_failed_identity_check_writes_nothing_and_closes_the_lock() {
             &request(),
             identity(),
             canary(),
+            false,
             Duration::from_millis(300),
         );
         let WriteOutcome::NotVerified { reason, .. } = out else {
@@ -304,6 +308,7 @@ fn an_identity_check_that_times_out_writes_nothing() {
         &request(),
         identity(),
         canary(),
+        false,
         Duration::from_millis(200),
     );
     assert!(matches!(out, WriteOutcome::NotVerified { .. }), "{out:?}");
@@ -325,4 +330,60 @@ fn a_failed_check_keeps_every_reply_it_read() {
         panic!("not refused");
     };
     assert_eq!(replies.len(), 3, "{replies:?}");
+}
+
+/// W2 live finding: Jet Set Willy uses the system-variable area for itself
+/// while it plays, so P-RAMT no longer holds 0xFFFF there. When the content
+/// fixed the 48K machine at binding, the fact's value is evidence only;
+/// every other check still refuses, and without that the fact must match.
+#[test]
+fn a_game_owned_memory_size_is_accepted_only_when_the_content_fixed_the_machine() {
+    let batch = "READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 5c78 1\nREAD_CORE_MEMORY 5c78 03\n";
+    let used = "READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 3A 5E\n";
+    let ok_status = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
+    let core = SameCore;
+    for (from_content, pre, written) in [
+        (true, format!("{ok_status}{used}"), true),
+        (false, format!("{ok_status}{used}"), false),
+        // The content-fixed machine never excuses the game, the pause or the ROM.
+        (
+            true,
+            format!("GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbd\n{used}"),
+            false,
+        ),
+        (
+            true,
+            format!("GET_STATUS PLAYING zx_spectrum,meteor,crc32=5f827fbc\n{used}"),
+            false,
+        ),
+        (
+            true,
+            format!("{ok_status}READ_CORE_MEMORY 0 F3 AF 11 FE\nREAD_CORE_MEMORY 5cb4 3A 5E\n"),
+            false,
+        ),
+    ] {
+        let (mut l, stdin, _out) = link(&format!("{pre}{PAUSED}{CANARY}{batch}{PAUSED}"));
+        let mut lock = WriteLock::Open;
+        let out = write_once(
+            &mut l,
+            &mut lock,
+            &inputs(TEST_PROFILE, &core),
+            &request(),
+            identity(),
+            canary(),
+            from_content,
+            Duration::from_millis(300),
+        );
+        if written {
+            assert!(matches!(out, WriteOutcome::Written(_)), "{pre}: {out:?}");
+            assert!(lock.is_open());
+        } else {
+            assert!(
+                matches!(out, WriteOutcome::NotVerified { .. }),
+                "{pre}: {out:?}"
+            );
+            assert!(!lock.is_open());
+            assert!(!sent_text(l, stdin).contains("WRITE"), "{pre}");
+        }
+    }
 }

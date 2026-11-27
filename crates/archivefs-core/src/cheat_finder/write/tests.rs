@@ -666,3 +666,26 @@ fn evidence_keeps_the_request_the_bytes_and_the_replies() {
         "{text}"
     );
 }
+
+#[test]
+fn only_a_content_file_that_fixes_48k_skips_the_per_write_memory_size() {
+    use std::path::Path;
+    let mut v1 = vec![0u8; 30 + 100];
+    v1[6] = 0x34; // a program counter: version 1, always 48K
+    assert!(content_fixes_48k(Path::new("Jet Set Willy.z80"), &v1));
+    assert!(content_fixes_48k(Path::new("JSW.Z80"), &v1));
+    let mut v3 = vec![0u8; 86 + 100];
+    v3[30] = 54;
+    for (hw, yes) in [(0, true), (1, true), (3, false), (4, false), (9, false)] {
+        v3[34] = hw;
+        assert_eq!(content_fixes_48k(Path::new("g.z80"), &v3), yes, "hw {hw}");
+    }
+    v3[30] = 99; // an unknown header length: not trusted
+    v3[34] = 0;
+    assert!(!content_fixes_48k(Path::new("g.z80"), &v3));
+    assert!(content_fixes_48k(Path::new("g.sna"), &vec![0; 49_179]));
+    assert!(!content_fixes_48k(Path::new("g.sna"), &vec![0; 131_103]));
+    assert!(!content_fixes_48k(Path::new("g.tap"), &v1));
+    assert!(!content_fixes_48k(Path::new("g.tzx"), &v1));
+    assert!(!content_fixes_48k(Path::new("g.z80"), &[0; 10]));
+}
