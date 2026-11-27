@@ -483,12 +483,12 @@ impl Workshop {
         let text = match seen {
             Seen::Yes => "Noted: the game changed. You can save this as a cheat.",
             Seen::No => {
-                "Noted: nothing changed. It can still be saved, labelled by what it \
-                         does in memory only."
+                "Noted: nothing changed. It is not saved as a cheat: try another value or \
+                 another place, or restore the original."
             }
             Seen::Unsure => {
-                "Noted: not sure. It can be saved, labelled by what it does in \
-                             memory only."
+                "Noted: not sure. Resume the game and look again; it can be saved only \
+                 after you answer yes."
             }
         };
         ok(
