@@ -39,8 +39,8 @@ pub(super) const UNDO_NOTE: &str = "Your last answer was taken back. Your next a
                                     everything since the check before it.";
 
 /// Shown on the candidates screen.
-pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. Proving it \
-                                       needs the later \"change a value\" stage.";
+pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. It is proven \
+                                       only when changing its value visibly changes the game.";
 
 /// Shown with the workshop panel (W2, Spectrum 48K).
 pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a new value, \
@@ -747,6 +747,9 @@ impl FinderPage {
                 return None;
             }
             Command::Saved => {
+                // The panel lists them itself; the finder's own text is
+                // worded for the command line ("use apply <n>").
+                self.workshop_line = None;
                 self.saved = Some(
                     j["cheats"]
                         .as_array()
@@ -762,6 +765,7 @@ impl FinderPage {
                         })
                         .unwrap_or_default(),
                 );
+                return None;
             }
             Command::SetValue { .. } | Command::Apply(_) if j["written"] == true => {
                 self.last_set = j["address"].as_str().map(str::to_string);

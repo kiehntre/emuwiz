@@ -228,7 +228,10 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             stop_link(ui, page, &mut click);
         }
         Screen::Result => {
-            ui.label(page.game_line());
+            if !page.workshop_open() {
+                // With the panel open, its Pause/Resume row shows this line.
+                ui.label(page.game_line());
+            }
             if page.undone {
                 ui.label(UNDO_NOTE);
             } else if let Some(line) = &page.result_line {
@@ -316,8 +319,8 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             }
             ui.label(
                 "A separate game window will open. It uses a temporary copy: your real saves \
-                 and settings are not used or changed. Nothing is changed in the game; this \
-                 only looks.",
+                 and settings are not used or changed. Searching only reads memory; a value \
+                 changes only when you choose Set value (Spectrum 48K).",
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
