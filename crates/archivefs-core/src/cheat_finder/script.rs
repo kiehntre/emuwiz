@@ -88,6 +88,17 @@ pub enum Command {
         address: u32,
         name: Name,
     },
+    // ---- Phase 2 W3: holding a value (best effort, while the game runs). ----
+    /// `freeze <address> <value> [u8|u16]`: hold a place at a value.
+    Freeze {
+        address: u32,
+        value: u16,
+        wide: bool,
+    },
+    /// `unfreeze <address>|all`: stop holding (`None`: every place).
+    Unfreeze {
+        address: Option<u32>,
+    },
     /// `saved`: the cheats kept for this game (never applied by themselves).
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
@@ -183,8 +194,9 @@ impl fmt::Display for ParseError {
             ),
             Self::ReadOnly(word) => write!(
                 f,
-                "\"{word}\" is not something the finder does: it never pokes, freezes, or saves \
-                 or loads a state. To change one value, pause the game and use set."
+                "\"{word}\" is not something the finder does: it never pokes, resets, or saves \
+                 or loads a state. To change one value, pause the game and use set; to hold one, \
+                 use freeze."
             ),
             Self::Usage {
                 command,
@@ -223,7 +235,10 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
   seen <address> yes|no|unsure did the game change?
   save <address> <name>        after seen yes: keep the value set there as a cheat
   saved                        the cheats kept for this game
-  apply <n>                    set kept cheat n once, now (never by itself)
+  apply <n>                    use kept cheat n now (never by itself)
+Holding a value (Spectrum 48K; best effort, while the game runs):
+  freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
+  unfreeze <address>|all       stop holding (the value stays as it is)
   help                      show this
   quit                      close the finder
 Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
@@ -231,10 +246,9 @@ Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
 const START_USAGE: &str = "start <type> unknown | start <type> exact <n>";
 
 /// Words people might try that would change the game.
-const WRITE_WORDS: [&str; 8] = [
+const WRITE_WORDS: [&str; 7] = [
     "write",
     "poke",
-    "freeze",
     "lock",
     "load",
     "load-state",
@@ -355,7 +369,9 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
             }
         }),
         "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
-        | "apply" => return parse_workshop(word.as_str(), rest, ty).map(Some),
+        | "apply" | "freeze" | "unfreeze" => {
+            return parse_workshop(word.as_str(), rest, ty).map(Some);
+        }
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
@@ -371,6 +387,8 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         "seen" => ("seen", "seen <address> yes|no|unsure"),
         "save" => ("save", "save <address> <name>"),
         "saved" => ("saved", "saved"),
+        "freeze" => ("freeze", "freeze <address> <n> [u8|u16]"),
+        "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
         _ => ("apply", "apply <n>"),
     };
     let usage_err = |problem: String| ParseError::Usage {
@@ -389,7 +407,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         }
     };
     Ok(match (word, rest) {
-        ("set", [a, n, more @ ..]) if more.len() <= 1 => {
+        (w @ ("set" | "freeze"), [a, n, more @ ..]) if more.len() <= 1 => {
             let wide = wide(more.first())?;
             let max = if wide { 0xffff } else { 0xff };
             let value = match n.parse::<u32>() {
@@ -400,12 +418,25 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
                     )));
                 }
             };
-            Command::SetValue {
-                address: address(a)?,
-                value,
-                wide,
+            let address = address(a)?;
+            if w == "set" {
+                Command::SetValue {
+                    address,
+                    value,
+                    wide,
+                }
+            } else {
+                Command::Freeze {
+                    address,
+                    value,
+                    wide,
+                }
             }
         }
+        ("unfreeze", [a]) if a.eq_ignore_ascii_case("all") => Command::Unfreeze { address: None },
+        ("unfreeze", [a]) => Command::Unfreeze {
+            address: Some(address(a)?),
+        },
         ("read", [a, more @ ..]) if more.len() <= 1 => Command::ReadAt {
             address: address(a)?,
             wide: wide(more.first())?,
@@ -674,6 +705,39 @@ mod tests {
     }
 
     #[test]
+    fn freeze_and_unfreeze_are_parsed() {
+        assert_eq!(
+            one("freeze 85cc 7", Some(ValueType::U8)),
+            Command::Freeze {
+                address: 0x85cc,
+                value: 7,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("freeze 0x8000 513 u16", None),
+            Command::Freeze {
+                address: 0x8000,
+                value: 513,
+                wide: true
+            }
+        );
+        assert!(parse_line("freeze 85cc 300 u8", None).is_err());
+        assert!(parse_line("freeze 85cc", None).is_err());
+        assert_eq!(
+            one("unfreeze 85cc", None),
+            Command::Unfreeze {
+                address: Some(0x85cc)
+            }
+        );
+        assert_eq!(
+            one("unfreeze ALL", None),
+            Command::Unfreeze { address: None }
+        );
+        assert!(HELP.contains("freeze <address> <n>"));
+    }
+
+    #[test]
     fn words_that_would_change_the_game_are_refused() {
         for word in WRITE_WORDS {
             let line = format!("{word} 0x5c78 3");
@@ -684,7 +748,7 @@ mod tests {
         }
         let text = parse_line("POKE 1 2", None).unwrap_err().to_string();
         assert!(
-            text.contains("never pokes, freezes") && text.contains("use set"),
+            text.contains("never pokes") && text.contains("use set") && text.contains("freeze"),
             "{text}"
         );
     }

@@ -4,7 +4,7 @@
 //! [`Batch::build`] and [`Link::exchange_batch`] (both `pub(crate)`), so a
 //! write is always, in one call with nothing in between: the gate check
 //! (R2), the batch built from the gate's own approval and profile (83b), for
-//! a one-off write or restore a read-only check of the game and machine
+//! every write (one-off, restore or freeze tick) a read-only check of the game and machine
 //! that must pass before anything is written (owner 2026-11-27), one
 //! atomic send on a bounded pipe (83a; R2), the reply check, and on any
 //! failure the write lock closed for the rest of the session with the
@@ -43,7 +43,7 @@ pub enum WriteOutcome {
     Refused(Refusal),
     /// Sent, and every reply was exactly as expected.
     Written(BatchOk),
-    /// The read-only identity check before a one-off write or restore did
+    /// The read-only identity check before a write did
     /// not confirm this game and machine (or did not answer): NOTHING was
     /// written, and the write lock is closed for the rest of the session.
     NotVerified {
@@ -104,18 +104,18 @@ pub(crate) fn write_once(
         Ok(b) => b,
         Err(r) => return WriteOutcome::Refused(r),
     };
-    // Owner 2026-11-27: before a one-off write or restore, a read-only
-    // check of the game and machine, sequential, in this same operation and
-    // under the same lock; if it fails, nothing is written. The batch's own
-    // checks after the write stay as well.
-    if request.kind != WriteKind::FreezeTick
-        && let Err((reason, replies)) = pre_check(
-            link,
-            &batch,
-            machine_from_content,
-            timeout.min(BATCH_TIMEOUT),
-        )
-    {
+    // Owner 2026-11-27: before every write (a one-off write, a restore and,
+    // since W3, every freeze tick), a read-only check of the game and
+    // machine, sequential, in this same operation and under the same lock;
+    // if it fails, nothing is written. Only a freeze tick may find the game
+    // running (§5.1). The batch's own checks after the write stay as well.
+    if let Err((reason, replies)) = pre_check(
+        link,
+        &batch,
+        machine_from_content,
+        request.kind != WriteKind::FreezeTick,
+        timeout.min(BATCH_TIMEOUT),
+    ) {
         lock.close(&reason);
         return WriteOutcome::NotVerified { reason, replies };
     }
@@ -136,7 +136,7 @@ pub(crate) fn write_once(
 }
 
 /// The read-only check: GET_STATUS (this game: system, name, CRC, and
-/// paused), the canary at its span (the measured bytes) and the profile's
+/// paused when `need_pause`), the canary at its span (the measured bytes) and the profile's
 /// RAM fact, sent as one read-only exchange, all answers within `timeout`.
 /// The RAM fact must match unless `machine_from_content` (the content fixed
 /// a 48K machine at binding, and the unchanged CRC here proves it is still
@@ -150,6 +150,7 @@ fn pre_check(
     link: &mut Link,
     batch: &Batch,
     machine_from_content: bool,
+    need_pause: bool,
     timeout: Duration,
 ) -> Result<(), (String, Vec<String>)> {
     let profile_id = batch.profile_id();
@@ -218,7 +219,7 @@ fn pre_check(
                     seen,
                 );
             }
-            if !s.paused {
+            if need_pause && !s.paused {
                 return fail("the game is not paused".into(), seen);
             }
         }

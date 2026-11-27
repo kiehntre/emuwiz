@@ -3623,7 +3623,7 @@ fn live_fuse_48k_write_once() {
         true,
     );
     assert!(
-        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("not available yet")),
+        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("own freeze tick")),
         "{out:?}"
     );
     assert!(session.write_lock().is_open());

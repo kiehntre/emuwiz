@@ -7,9 +7,9 @@ use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head};
 use super::{
-    Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, GameState,
-    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, Scratch, Screen, UNDO_NOTE,
-    WORKSHOP_NOTE, thousands,
+    Action, Answer, Availability, CANDIDATES_AT, FREEZE_NOTE, FinderPage, GAME_FOCUS_HINT,
+    GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, Scratch, Screen,
+    UNDO_NOTE, WORKSHOP_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -561,19 +561,39 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             {
                 click(Action::ReadAt(c.address.clone()));
             }
+            let held = page
+                .changed
+                .iter()
+                .any(|r| r.address == c.address && r.held);
+            if !held
+                && ui
+                    .add_enabled(idle, egui::Button::new("Freeze at this value"))
+                    .clicked()
+            {
+                click(Action::FreezeAt(c.address.clone()));
+            }
         });
     }
+    ui.weak(FREEZE_NOTE);
     if !page.changed.is_empty() {
         ui.label("Changed in this session:");
         for row in &page.changed {
             ui.horizontal(|ui| {
                 ui.monospace(format!(
-                    "{}: original {}, now {}",
+                    "{}: original {}, {} {}",
                     row.address,
                     row.original,
+                    if row.held { "frozen at" } else { "now" },
                     row.set.map_or("?".into(), |n| n.to_string())
                 ));
-                if ui
+                if row.held {
+                    if ui
+                        .add_enabled(!page.waiting, egui::Button::new("Unfreeze"))
+                        .clicked()
+                    {
+                        click(Action::UnfreezeAt(row.address.clone()));
+                    }
+                } else if ui
                     .add_enabled(idle && paused, egui::Button::new("Restore original"))
                     .clicked()
                 {

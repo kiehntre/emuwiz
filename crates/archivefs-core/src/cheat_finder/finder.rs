@@ -767,6 +767,8 @@ impl Search {
             | Command::Writes
             | Command::Seen { .. }
             | Command::Save { .. }
+            | Command::Freeze { .. }
+            | Command::Unfreeze { .. }
             | Command::Saved
             | Command::Apply(_) => Err("changing values is not available here".into()),
             Command::Quit => Ok(Reply {
@@ -1535,6 +1537,19 @@ impl FinderRun {
         }
         let mut b = ProfiledBackend::new(self.session.backend(), &self.regions);
         self.search.run(&mut b, cmd)
+    }
+
+    /// W3: how long the driver may wait for input before the next freeze
+    /// tick is due; `None` when nothing is held.
+    pub fn tick_due(&self) -> Option<std::time::Duration> {
+        self.workshop.tick_due()
+    }
+
+    /// W3: one freeze tick if due, between commands on the driver's own
+    /// thread (so never two batches at once). A reply only when holding
+    /// stopped.
+    pub fn tick(&mut self) -> Option<Reply> {
+        self.workshop.tick(&mut self.session)
     }
 
     /// The folders this run owns while it runs (its session folder and its

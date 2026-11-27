@@ -63,6 +63,14 @@ pub trait LaneSession {
     fn child_exited(&mut self) -> bool;
     /// The normal quit path.
     fn close(self) -> Reply;
+    /// W3: how long until a freeze tick is due (`None`: nothing held).
+    fn tick_due(&self) -> Option<Duration> {
+        None
+    }
+    /// W3: one freeze tick if due; a reply only when holding stopped.
+    fn tick(&mut self) -> Option<Reply> {
+        None
+    }
 }
 
 impl LaneSession for FinderRun {
@@ -80,6 +88,12 @@ impl LaneSession for FinderRun {
     }
     fn close(self) -> Reply {
         FinderRun::close(self)
+    }
+    fn tick_due(&self) -> Option<Duration> {
+        FinderRun::tick_due(self)
+    }
+    fn tick(&mut self) -> Option<Reply> {
+        FinderRun::tick(self)
     }
 }
 
@@ -112,6 +126,12 @@ pub enum LaneEvent {
         request: u64,
         result: Result<Reply, String>,
     },
+    /// W3: holding values stopped by itself between commands (a freeze tick
+    /// failed or was refused); every held value was released.
+    Notice {
+        session: u64,
+        reply: Reply,
+    },
     /// The session was closed through the normal quit path; `closing` says
     /// what happened to RetroArch and to the scratch folder.
     Ended {
@@ -127,6 +147,7 @@ impl LaneEvent {
             Self::Started { session, .. }
             | Self::StartFailed { session, .. }
             | Self::Answer { session, .. }
+            | Self::Notice { session, .. }
             | Self::Ended { session, .. } => *session,
         }
     }
@@ -345,6 +366,8 @@ impl FinderLane {
                 self.started = true;
                 Some(event)
             }
+            // W3: not an answer; never matched against a request.
+            LaneEvent::Notice { .. } => Some(event),
             LaneEvent::StartFailed { .. } | LaneEvent::Ended { .. } => {
                 self.ended = true;
                 self.waiting = None;
@@ -475,7 +498,9 @@ fn worker<S, F>(
             owned: run.owned_paths(),
         });
         loop {
-            match msgs.recv_timeout(IDLE_CHECK) {
+            // W3: freeze ticks run here, between requests, never during one.
+            let wait = run.tick_due().map_or(IDLE_CHECK, |d| d.min(IDLE_CHECK));
+            match msgs.recv_timeout(wait) {
                 Ok(Msg::Run { request, cmd }) => {
                     match catch_unwind(AssertUnwindSafe(|| run.run(&cmd))) {
                         Ok(result) => send(LaneEvent::Answer {
@@ -502,6 +527,9 @@ fn worker<S, F>(
                 Err(RecvTimeoutError::Timeout) => {
                     if run.child_exited() {
                         break EndReason::ChildExited;
+                    }
+                    if let Some(reply) = run.tick() {
+                        send(LaneEvent::Notice { session, reply });
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break EndReason::CallerGone,

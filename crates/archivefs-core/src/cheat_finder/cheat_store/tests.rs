@@ -195,3 +195,21 @@ fn only_a_cheat_seen_to_change_the_game_is_saved() {
     assert!(err.contains("saw change the game"), "{err}");
     assert!(store.list(&key()).unwrap().is_empty());
 }
+
+#[test]
+fn a_freeze_cheat_is_kept_as_one_and_an_unknown_kind_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("cheat-workshop");
+    let store = CheatStore::open(&root).unwrap();
+    let mut c = cheat("Infinite lives");
+    c.kind = KIND_FREEZE.into();
+    c.value = 7;
+    store.add(&key(), c).unwrap();
+    let listed = CheatStore::open(&root).unwrap().list(&key()).unwrap();
+    assert_eq!(listed[0].kind, KIND_FREEZE);
+    assert_eq!(listed[0].memory_label(), "Holds 0x85cc at 7");
+    assert_eq!(cheat("x").memory_label(), "Sets 0x85cc to 2");
+    let mut bad = cheat("Other");
+    bad.kind = "poke-forever".into();
+    assert!(SavedCheat::from_json(&bad.to_json()).is_err());
+}

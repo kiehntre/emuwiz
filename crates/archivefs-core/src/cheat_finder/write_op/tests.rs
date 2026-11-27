@@ -387,3 +387,89 @@ fn a_game_owned_memory_size_is_accepted_only_when_the_content_fixed_the_machine(
         }
     }
 }
+
+#[test]
+fn a_freeze_tick_has_the_identity_check_too_and_may_find_the_game_playing() {
+    use crate::cheat_finder::write::Span;
+    let playing = "GET_STATUS PLAYING zx_spectrum,meteor,crc32=5f827fbc\n";
+    let pre = format!("{playing}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n");
+    let batch = format!(
+        "{playing}{CANARY}READ_CORE_MEMORY 5c78 02\nWRITE_CORE_MEMORY 5c78 1\n\
+         READ_CORE_MEMORY 5c78 03\n{playing}"
+    );
+    let held = [ActiveEntry {
+        span: Span::of(0x5c78, 1),
+    }];
+    let core = SameCore;
+    let mut inp = inputs(TEST_PROFILE, &core);
+    inp.active = &held;
+    inp.pause_confirmed = false;
+    let mut tick = request();
+    tick.kind = WriteKind::FreezeTick;
+    let (mut l, stdin, _out) = link(&format!("{pre}{batch}"));
+    let mut lock = WriteLock::Open;
+    let out = write_once(
+        &mut l,
+        &mut lock,
+        &inp,
+        &tick,
+        identity(),
+        canary(),
+        false,
+        Duration::from_secs(2),
+    );
+    let WriteOutcome::Written(ok) = out else {
+        panic!("{out:?}")
+    };
+    // The game had changed it to 2 (logged, not a failure); now 3 again.
+    assert_eq!(ok.before, vec![2]);
+    assert!(!ok.paused);
+    let sent = sent_text(l, stdin);
+    assert!(
+        sent.starts_with("GET_STATUS\nREAD_CORE_MEMORY 0 4\nREAD_CORE_MEMORY 5cb4 2\n"),
+        "the identity check comes first: {sent:?}"
+    );
+    assert_eq!(sent.matches("WRITE_CORE_MEMORY").count(), 1);
+    // Another game, or another machine, while frozen: nothing is written
+    // and writing is off for the session.
+    for (pre, why) in [
+        (
+            "GET_STATUS PLAYING zx_spectrum,meteor,crc32=5f827fbd\n\
+             READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n",
+            "not the bound one",
+        ),
+        (
+            "GET_STATUS PLAYING zx_spectrum,meteor,crc32=5f827fbc\n\
+             READ_CORE_MEMORY 0 F3 AF 11 FE\nREAD_CORE_MEMORY 5cb4 FF FF\n",
+            "machine check",
+        ),
+    ] {
+        let (mut l, stdin, _out) = link(&format!("{pre}{batch}"));
+        let mut lock = WriteLock::Open;
+        let out = write_once(
+            &mut l,
+            &mut lock,
+            &inp,
+            &tick,
+            identity(),
+            canary(),
+            false,
+            Duration::from_millis(300),
+        );
+        assert!(
+            matches!(&out, WriteOutcome::NotVerified { reason, .. } if reason.contains(why)),
+            "{why}: {out:?}"
+        );
+        assert!(!lock.is_open(), "{why}");
+        assert!(!sent_text(l, stdin).contains("WRITE"), "{why}");
+    }
+    // A one-off write still needs the pause: the same playing game fails.
+    let (mut l, stdin, _out) = link(&format!("{pre}{batch}"));
+    let mut lock = WriteLock::Open;
+    let out = run(&mut l, &mut lock, TEST_PROFILE);
+    assert!(
+        matches!(&out, WriteOutcome::NotVerified { reason, .. } if reason.contains("not paused")),
+        "{out:?}"
+    );
+    assert!(!sent_text(l, stdin).contains("WRITE"));
+}

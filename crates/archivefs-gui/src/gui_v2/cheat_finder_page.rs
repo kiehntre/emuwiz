@@ -48,6 +48,12 @@ pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a 
      you changed is put back before the game closes. Saved cheats are never applied by \
      themselves.";
 
+/// W3, shown before the first freeze (design rev 3 §5.1, §11).
+pub(super) const FREEZE_NOTE: &str = "Freeze keeps writing the value while the game runs, up to \
+     20 times a second. It is best effort: the game can still change it between writes. Every \
+     write is checked and read back; any problem stops all freezes and turns changing values \
+     off for this session.";
+
 /// Shown when no place is left.
 pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually one answer came \
                                     too early. Undo the last answer, or start again.";
@@ -280,6 +286,11 @@ pub(super) enum Action {
     ShowSaved,
     /// "Apply now" on saved cheat n (1-based): the person's own click.
     ApplySaved(usize),
+    // ---- W3: holding a value (best effort, the game may run) ----
+    /// "Freeze" one place at the typed value.
+    FreezeAt(String),
+    /// "Unfreeze" one held place.
+    UnfreezeAt(String),
 }
 
 /// One place this session changed, as the finder's `writes` reply says.
@@ -288,6 +299,8 @@ pub(super) struct ChangedRow {
     pub address: String,
     pub original: String,
     pub set: Option<u64>,
+    /// W3: the finder holds it now.
+    pub held: bool,
 }
 
 /// One saved cheat, as the finder's `saved` reply says.
@@ -655,6 +668,15 @@ impl FinderPage {
                 self.command(&format!("set {address} {value} {}", self.width()))
             }
             Action::ReadAt(address) => self.command(&format!("read {address} {}", self.width())),
+            Action::FreezeAt(address) => {
+                let value = self.set_value.trim().to_string();
+                if value.is_empty() {
+                    self.error = Some("Type the value to freeze at.".into());
+                    return None;
+                }
+                self.command(&format!("freeze {address} {value} {}", self.width()))
+            }
+            Action::UnfreezeAt(address) => self.command(&format!("unfreeze {address}")),
             Action::RestoreAt(address) => {
                 if !paused {
                     return need_pause(self);
@@ -740,6 +762,7 @@ impl FinderPage {
                                 address: r["address"].as_str().unwrap_or("?").to_string(),
                                 original: r["original"].as_str().unwrap_or("?").to_string(),
                                 set: r["set"].as_u64(),
+                                held: r["held"] == true,
                             })
                             .collect()
                     })
@@ -767,7 +790,9 @@ impl FinderPage {
                 );
                 return None;
             }
-            Command::SetValue { .. } | Command::Apply(_) if j["written"] == true => {
+            Command::SetValue { .. } | Command::Freeze { .. } | Command::Apply(_)
+                if j["written"] == true =>
+            {
                 self.last_set = j["address"].as_str().map(str::to_string);
                 self.seen = None;
                 self.cheat_name.clear();
@@ -781,7 +806,10 @@ impl FinderPage {
             _ => {}
         }
         self.workshop_line = Some((reply.text.clone(), warn));
-        let changed = j["written"] == true || j.get("stopped").is_some();
+        let changed = j["written"] == true
+            || j.get("stopped").is_some()
+            || j["event"] == "unfreeze"
+            || j["held"] == false;
         if changed {
             self.command("writes")
         } else {
@@ -923,6 +951,18 @@ impl FinderPage {
                     }
                     Ok(reply) => self.on_reply(sent, toggling, &reply),
                 }
+            }
+            LaneEvent::Notice { reply, .. } => {
+                // W3: holding stopped by itself; the finder released every
+                // held value. Shown as a warning; the table says so at once.
+                if reply.json.get("stopped").is_some() {
+                    self.writing_stopped = true;
+                }
+                for row in &mut self.changed {
+                    row.held = false;
+                }
+                self.workshop_line = Some((reply.text, true));
+                None
             }
             LaneEvent::Ended { why, closing, .. } => {
                 self.waiting = false;

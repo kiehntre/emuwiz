@@ -1,6 +1,7 @@
 //! Phase 2 W2: Set value, Read again, Restore original, per-session undo,
 //! "Did the game change?" and saved cheats (design rev 3 §5.1, §6, §8,
-//! §9, §11). Fuse 48K only.
+//! §9, §11). W3: Freeze / Unfreeze, a held value written again on every
+//! freeze tick while the game runs, best effort (§5.1-5.3). Fuse 48K only.
 //!
 //! **Tier A, for the reviewer.** Nothing here builds write text or touches
 //! the link: every change is one [`FinderSession::write_once`] (session
@@ -11,12 +12,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use archivefs_memscan::MemoryBackend;
 use serde_json::json;
 
-use super::cheat_store::{self, CheatStore, GameKey, SavedCheat, Stage};
+use super::cheat_store::{
+    self, CheatStore, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, Stage,
+};
 use super::finder::Reply;
 use super::kept_log;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
@@ -42,6 +45,20 @@ struct Done {
     value: Value,
 }
 
+/// §5.2: one freeze tick at most every 50 ms (20 a second), globally.
+pub const FREEZE_TICK: Duration = Duration::from_millis(50);
+
+/// A place this session holds, for the page.
+#[derive(Debug, Clone)]
+struct Frozen {
+    value: Value,
+    since: Instant,
+    /// Ticks written and read back.
+    ticks: u64,
+    /// Ticks whose pre-read found another value (the game had changed it).
+    corrected: u64,
+}
+
 /// The session's workshop state.
 pub struct Workshop {
     profile_id: &'static str,
@@ -59,6 +76,13 @@ pub struct Workshop {
     key: Option<GameKey>,
     /// True once a change was stopped: the session's lock is closed.
     stopped: Option<String>,
+    /// W3: the places held now (the session holds the same list).
+    frozen: BTreeMap<u32, Frozen>,
+    /// When the last freeze tick began.
+    last_tick: Option<Instant>,
+    /// Whether the last change at a place was a set or a freeze (what
+    /// `save` keeps).
+    last_kind: BTreeMap<u32, &'static str>,
 }
 
 fn value_of(bytes: &[u8]) -> Option<Value> {
@@ -124,6 +148,9 @@ impl Workshop {
             store_root,
             key: None,
             stopped: None,
+            frozen: BTreeMap::new(),
+            last_tick: None,
+            last_kind: BTreeMap::new(),
         }
     }
 
@@ -156,6 +183,8 @@ impl Workshop {
                 | Command::Save { .. }
                 | Command::Saved
                 | Command::Apply(_)
+                | Command::Freeze { .. }
+                | Command::Unfreeze { .. }
         )
     }
 
@@ -184,6 +213,22 @@ impl Workshop {
             Command::Save { address, name } => self.save(session, address, name),
             Command::Saved => self.saved(),
             Command::Apply(n) => self.apply(session, n),
+            Command::Freeze {
+                address,
+                value,
+                wide,
+            } => {
+                let v = if wide {
+                    Value::U16 {
+                        value,
+                        order: Order::Little,
+                    }
+                } else {
+                    Value::U8(value as u8)
+                };
+                self.freeze(session, address, v, "freeze")
+            }
+            Command::Unfreeze { address } => self.unfreeze(session, address),
             _ => Err("not a workshop command".into()),
         }
     }
@@ -230,6 +275,18 @@ impl Workshop {
             kind,
         };
         let out = session.write_once(&req, state, Some(Order::Little), &[], true, BATCH_TIMEOUT);
+        self.outcome(address, value, kind, out)
+    }
+
+    /// A write's outcome: the bytes found before it, or why not (a failure
+    /// stops writing and keeps the evidence).
+    fn outcome(
+        &mut self,
+        address: u32,
+        value: Value,
+        kind: WriteKind,
+        out: WriteOutcome,
+    ) -> Result<Vec<u8>, String> {
         match out {
             WriteOutcome::Written(ok) => Ok(ok.before),
             WriteOutcome::Refused(r) => Err(r.0),
@@ -277,6 +334,9 @@ impl Workshop {
         if let Err(why) = self.ready(session) {
             return refused(event, &why);
         }
+        if let Some(why) = self.held_here(address, value.width()) {
+            return refused(event, &why);
+        }
         if let Some(other) = self.overlap(address, value.width()) {
             return refused(
                 event,
@@ -306,6 +366,7 @@ impl Workshop {
                     value,
                 });
                 self.last_set.insert(address, value);
+                self.last_kind.insert(address, KIND_SET_ONCE);
                 self.seen.remove(&address);
                 let n = number(&value);
                 ok(
@@ -357,6 +418,9 @@ impl Workshop {
         if let Err(why) = self.ready(session) {
             return refused("restore", &why);
         }
+        if let Some(why) = self.held_here(address, original.bytes.len() as u32) {
+            return refused("restore", &why);
+        }
         let Some(value) = value_of(&original.bytes) else {
             return refused("restore", "the original has an unusual size");
         };
@@ -400,6 +464,9 @@ impl Workshop {
         if let Err(why) = self.ready(session) {
             return refused("undo-write", &why);
         }
+        if let Some(why) = self.held_here(last.address, last.before.len() as u32) {
+            return refused("undo-write", &why);
+        }
         let Some(value) = value_of(&last.before) else {
             return refused("undo-write", "the earlier value has an unusual size");
         };
@@ -440,13 +507,203 @@ impl Workshop {
         }
     }
 
+    /// Why a one-off change cannot be made where a value is being held.
+    fn held_here(&self, address: u32, width: u32) -> Option<String> {
+        let end = u64::from(address) + u64::from(width);
+        self.frozen.iter().find_map(|(&a, f)| {
+            let a_end = u64::from(a) + u64::from(f.value.width());
+            (u64::from(a) < end && u64::from(address) < a_end)
+                .then(|| format!("{a:#06x} is being held: unfreeze it first"))
+        })
+    }
+
+    /// W3: start holding a place at a value. The game may be running. The
+    /// first write is made now, through the same protected path as every
+    /// tick; the original is recorded from it, as for a set.
+    fn freeze(
+        &mut self,
+        session: &mut FinderSession,
+        address: u32,
+        value: Value,
+        event: &str,
+    ) -> Result<Reply, String> {
+        if let Err(why) = &self.available {
+            return refused(
+                event,
+                &format!("changing values is not available in this session ({why})"),
+            );
+        }
+        if let Some(why) = &self.stopped {
+            return refused(
+                event,
+                &format!("changing values is off for this session ({why})"),
+            );
+        }
+        if let Some(why) = self.held_here(address, value.width()) {
+            return refused(event, &why);
+        }
+        if let Some(other) = self.overlap(address, value.width()) {
+            return refused(
+                event,
+                &format!("{other:#06x} was changed with another size; restore it first"),
+            );
+        }
+        if let Err(r) = session.hold(address, value) {
+            return refused(event, &r.0);
+        }
+        self.frozen.insert(
+            address,
+            Frozen {
+                value,
+                since: Instant::now(),
+                ticks: 0,
+                corrected: 0,
+            },
+        );
+        let before = self.original_bytes(address);
+        if let Err(why) = self.tick_now(session) {
+            let stopped = self.stopped.is_some();
+            return ok(
+                why.clone(),
+                json!({"event": event, "written": false, "held": false,
+                       if stopped { "stopped" } else { "refused" }: why}),
+            );
+        }
+        let original = self.original_bytes(address).unwrap_or_default();
+        let was = before.as_deref().unwrap_or(&original);
+        self.last_set.insert(address, value);
+        self.last_kind.insert(address, KIND_FREEZE);
+        self.seen.remove(&address);
+        let n = number(&value);
+        ok(
+            format!(
+                "Holding {address:#06x} at {n}, read back {n} (it was {}; original {}). Best \
+                 effort: EmuWiz writes it again up to 20 times a second while the game runs, \
+                 and the game can still change it in between. Play on: lose a life, say, and \
+                 see whether it stays. Unfreeze stops it.",
+                shown(was),
+                shown(&original)
+            ),
+            json!({"event": event, "written": true, "held": true,
+                   "address": format!("{address:#06x}"), "value": n,
+                   "original": shown(&original)}),
+        )
+    }
+
+    fn original_bytes(&self, address: u32) -> Option<Vec<u8>> {
+        self.originals.get(&address).map(|o| o.bytes.clone())
+    }
+
+    /// W3: stop holding one place, or all. The value stays as it is now.
+    fn unfreeze(
+        &mut self,
+        session: &mut FinderSession,
+        address: Option<u32>,
+    ) -> Result<Reply, String> {
+        let Some(address) = address else {
+            let n = session.release_all();
+            self.frozen.clear();
+            return ok(
+                format!(
+                    "Stopped holding {n} values. They keep the values they have now; Restore \
+                     original puts the originals back."
+                ),
+                json!({"event": "unfreeze", "released": n}),
+            );
+        };
+        let Some(f) = self.frozen.remove(&address) else {
+            return refused("unfreeze", &format!("{address:#06x} is not being held"));
+        };
+        session.release(address);
+        let width = f.value.width() as usize;
+        let now = match session.backend().read(u64::from(address), width) {
+            Ok(r) if r.bytes.len() == width => shown(&r.bytes),
+            _ => "?".into(),
+        };
+        let original = self
+            .original_bytes(address)
+            .map_or("?".into(), |b| shown(&b));
+        ok(
+            format!(
+                "Stopped holding {address:#06x} (held {} s; put back {} times after the game \
+                 changed it). It holds {now} now, and the game may change it again. Restore \
+                 original puts back {original}.",
+                f.since.elapsed().as_secs(),
+                f.corrected
+            ),
+            json!({"event": "unfreeze", "released": 1, "address": format!("{address:#06x}"),
+                   "value": now, "ticks": f.ticks, "corrected": f.corrected,
+                   "original": original}),
+        )
+    }
+
+    /// W3: how long until the next freeze tick is due; `None` when nothing
+    /// is held. The driver waits at most this long for input.
+    pub fn tick_due(&self) -> Option<Duration> {
+        if self.frozen.is_empty() {
+            return None;
+        }
+        Some(
+            self.last_tick
+                .map_or(Duration::ZERO, |t| FREEZE_TICK.saturating_sub(t.elapsed())),
+        )
+    }
+
+    /// W3: one freeze tick if one is due. `None` while all is well (ticks
+    /// are quiet); a reply when holding stopped (a failure or a refusal).
+    pub fn tick(&mut self, session: &mut FinderSession) -> Option<Reply> {
+        if self.tick_due() != Some(Duration::ZERO) {
+            return None;
+        }
+        let why = self.tick_now(session).err()?;
+        let stopped = self.stopped.is_some();
+        Some(Reply {
+            text: why.clone(),
+            json: json!({"event": "freeze-stopped", "held": false,
+                         if stopped { "stopped" } else { "refused" }: why}),
+        })
+    }
+
+    /// One tick now: each held place in turn, one protected write each.
+    /// Anything but a clean write releases every held place.
+    fn tick_now(&mut self, session: &mut FinderSession) -> Result<(), String> {
+        self.last_tick = Some(Instant::now());
+        for (h, out) in session.freeze_tick(BATCH_TIMEOUT) {
+            match self.outcome(h.address, h.value, WriteKind::FreezeTick, out) {
+                Ok(before) => {
+                    self.originals.entry(h.address).or_insert(Original {
+                        bytes: before.clone(),
+                        at: SystemTime::now(),
+                    });
+                    if let Some(f) = self.frozen.get_mut(&h.address) {
+                        f.ticks += 1;
+                        if before != h.value.bytes() && f.ticks > 1 {
+                            f.corrected += 1;
+                        }
+                    }
+                }
+                Err(why) => {
+                    self.frozen.clear();
+                    session.release_all();
+                    return Err(if self.stopped.is_some() {
+                        format!("{why} Every held value was released.")
+                    } else {
+                        format!("Holding stopped and every held value was released: {why}.")
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn writes(&self) -> Reply {
         let rows: Vec<serde_json::Value> = self
             .originals
             .iter()
             .map(|(a, o)| {
                 json!({"address": format!("{a:#06x}"), "original": shown(&o.bytes),
-                       "set": self.last_set.get(a).map(number)})
+                       "set": self.last_set.get(a).map(number),
+                       "held": self.frozen.contains_key(a)})
             })
             .collect();
         let text = if rows.is_empty() {
@@ -455,13 +712,19 @@ impl Workshop {
             self.originals
                 .iter()
                 .map(|(a, o)| {
-                    format!(
-                        "{a:#06x}: original {}, now set to {}",
-                        shown(&o.bytes),
-                        self.last_set
-                            .get(a)
-                            .map_or("?".into(), |v| number(v).to_string())
-                    )
+                    let now = self
+                        .last_set
+                        .get(a)
+                        .map_or("?".into(), |v| number(v).to_string());
+                    match self.frozen.get(a) {
+                        Some(f) => format!(
+                            "{a:#06x}: original {}, held at {now} ({} s, put back {} times)",
+                            shown(&o.bytes),
+                            f.since.elapsed().as_secs(),
+                            f.corrected
+                        ),
+                        None => format!("{a:#06x}: original {}, now set to {now}", shown(&o.bytes)),
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -551,6 +814,11 @@ impl Workshop {
         }
         let stage = Stage::BehaviourVerified;
         let n = number(&value);
+        let kind = self
+            .last_kind
+            .get(&address)
+            .copied()
+            .unwrap_or(KIND_SET_ONCE);
         let core_sha256 = session
             .core_identity()
             .map(|c| {
@@ -571,16 +839,24 @@ impl Workshop {
             },
             name: name.as_str().to_string(),
             stage,
-            evidence: format!(
-                "Set {address:#06x} to {n} and read back {n} in this session; asked \"Did the \
-                 game change?\", the answer was yes."
-            ),
+            evidence: if kind == KIND_FREEZE {
+                format!(
+                    "Held {address:#06x} at {n} in this session (best effort while the game \
+                     ran, every write read back); asked \"Did the game change?\", the answer \
+                     was yes."
+                )
+            } else {
+                format!(
+                    "Set {address:#06x} to {n} and read back {n} in this session; asked \"Did \
+                     the game change?\", the answer was yes."
+                )
+            },
             profile: self.profile_id.to_string(),
             region: Self::region(address, self.profile_id),
             address,
             ty: if value.width() == 2 { "u16le" } else { "u8" }.into(),
             value: n,
-            kind: "set-once".into(),
+            kind: kind.into(),
             enabled: false,
             core_sha256,
             saved_at: cheat_store::now_secs(),
@@ -670,7 +946,11 @@ impl Workshop {
             },
             _ => Value::U8(c.value as u8),
         };
-        let mut reply = self.set(session, c.address, value, "apply")?;
+        let mut reply = if c.kind == KIND_FREEZE {
+            self.freeze(session, c.address, value, "apply")?
+        } else {
+            self.set(session, c.address, value, "apply")?
+        };
         if reply.json["written"] == true {
             reply.text = format!("Applied \"{}\": {}", c.name, reply.text);
             reply.json["name"] = json!(c.name);
@@ -682,6 +962,20 @@ impl Workshop {
     /// full write path in the `Restoring` state; the first failure stops the
     /// rest. `None` when nothing was changed. Never when the game has ended.
     pub fn restore_all(&mut self, session: &mut FinderSession) -> Option<String> {
+        // R5 step 1 / §5.3: stop holding first. Ticks run only between
+        // commands on this same thread, so none is in flight here: once
+        // released, nothing more is written for a held value.
+        let released = session.release_all();
+        self.frozen.clear();
+        let put_back = self.restore_originals(session);
+        match (released, put_back) {
+            (0, p) => p,
+            (n, None) => Some(format!("Stopped holding {n} values.")),
+            (n, Some(p)) => Some(format!("Stopped holding {n} values. {p}")),
+        }
+    }
+
+    fn restore_originals(&mut self, session: &mut FinderSession) -> Option<String> {
         if self.originals.is_empty() {
             return None;
         }
@@ -730,5 +1024,71 @@ impl Workshop {
         Some(format!(
             "Put back all {done} changed values before closing."
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle() -> Workshop {
+        Workshop {
+            profile_id: "spectrum-48k-fuse",
+            session_id: "session-0123456789abcdef".into(),
+            available: Ok(()),
+            originals: BTreeMap::new(),
+            undo: Vec::new(),
+            last_set: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            content: PathBuf::new(),
+            kept_logs: Err("none".into()),
+            store_root: Err("none".into()),
+            key: None,
+            stopped: None,
+            frozen: BTreeMap::new(),
+            last_tick: None,
+            last_kind: BTreeMap::new(),
+        }
+    }
+
+    fn frozen(value: Value) -> Frozen {
+        Frozen {
+            value,
+            since: Instant::now(),
+            ticks: 0,
+            corrected: 0,
+        }
+    }
+
+    #[test]
+    fn ticks_are_due_only_while_something_is_held_and_never_faster_than_the_bound() {
+        let mut w = idle();
+        assert_eq!(w.tick_due(), None, "nothing held: no tick");
+        w.frozen.insert(0x85cc, frozen(Value::U8(7)));
+        assert_eq!(w.tick_due(), Some(Duration::ZERO), "first tick at once");
+        w.last_tick = Some(Instant::now());
+        let due = w.tick_due().unwrap();
+        assert!(due > Duration::ZERO && due <= FREEZE_TICK, "{due:?}");
+        assert_eq!(FREEZE_TICK, Duration::from_millis(50), "§5.2: 20 a second");
+        w.last_tick = Instant::now().checked_sub(FREEZE_TICK);
+        assert_eq!(w.tick_due(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_held_place_refuses_one_off_changes_that_overlap_it() {
+        let mut w = idle();
+        w.frozen.insert(
+            0x8000,
+            frozen(Value::U16 {
+                value: 1,
+                order: Order::Little,
+            }),
+        );
+        for (a, width) in [(0x8000, 1), (0x8001, 1), (0x7fff, 2), (0x8000, 2)] {
+            let why = w.held_here(a, width).unwrap_or_default();
+            assert!(why.contains("unfreeze it first"), "{a:#x}/{width}: {why}");
+        }
+        assert_eq!(w.held_here(0x8002, 1), None);
+        assert_eq!(w.held_here(0x7ffe, 2), None);
     }
 }

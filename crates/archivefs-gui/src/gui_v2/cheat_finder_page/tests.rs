@@ -889,7 +889,8 @@ fn set_value_sends_one_finder_command_and_shows_the_finders_record() {
         vec![ChangedRow {
             address: "0x85cc".into(),
             original: "6".into(),
-            set: Some(2)
+            set: Some(2),
+            held: false
         }]
     );
     // Resume to look, pause again: allowed here while the workshop is open.
@@ -1042,4 +1043,71 @@ fn the_start_reply_says_whether_values_can_be_changed() {
         other.writing,
         Some(Err("not the machine the profile was measured on".into()))
     );
+}
+
+#[test]
+fn freeze_needs_no_pause_and_a_stopped_tick_shows_every_freeze_released() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    // Running: Freeze is allowed (a freeze is best effort while it runs).
+    page.act(Action::ResumeGame);
+    page.on_event(answer(3, ok("play")));
+    assert_eq!(page.game_state, GameState::Running);
+    assert_eq!(
+        page.act(Action::FreezeAt("0x85cc".into())),
+        None,
+        "no value"
+    );
+    page.act(Action::SetValueText("7".into()));
+    assert_eq!(
+        page.act(Action::FreezeAt("0x85cc".into())),
+        Some(Effect::Send(cmd("freeze 0x85cc 7 u8")))
+    );
+    let follow = page.on_event(answer(
+        3,
+        reply(json!({"event": "freeze", "written": true, "held": true,
+                     "address": "0x85cc", "value": 7, "original": "6",
+                     "text": "Holding 0x85cc at 7"})),
+    ));
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    assert_eq!(
+        page.last_set.as_deref(),
+        Some("0x85cc"),
+        "asked: did it change?"
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "writes", "changes": [
+            {"address": "0x85cc", "original": "6", "set": 7, "held": true}]})),
+    ));
+    assert!(page.changed[0].held);
+    // Unfreeze is offered while running too; the table is refreshed after.
+    assert_eq!(
+        page.act(Action::UnfreezeAt("0x85cc".into())),
+        Some(Effect::Send(Command::Unfreeze {
+            address: Some(0x85cc)
+        }))
+    );
+    let follow = page.on_event(answer(
+        3,
+        reply(json!({"event": "unfreeze", "released": 1, "address": "0x85cc"})),
+    ));
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "writes", "changes": [
+            {"address": "0x85cc", "original": "6", "set": 7, "held": false}]})),
+    ));
+    assert!(!page.changed[0].held);
+    // A tick that failed between commands: writing off, nothing held.
+    page.changed[0].held = true;
+    let notice = page.on_event(LaneEvent::Notice {
+        session: 3,
+        reply: reply(json!({"event": "freeze-stopped", "held": false,
+                            "stopped": "read back 6",
+                            "text": "STOPPED: read back 6. Every held value was released."})),
+    });
+    assert_eq!(notice, None);
+    assert!(page.writing_stopped);
+    assert!(!page.changed[0].held);
+    assert_eq!(page.workshop_line.as_ref().map(|l| l.1), Some(true));
 }

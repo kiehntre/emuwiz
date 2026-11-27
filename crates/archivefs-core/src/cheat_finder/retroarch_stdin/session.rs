@@ -62,8 +62,9 @@ use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
-    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, WriteKind, WriteLock,
-    WriteRequest, content_fixes_48k, profile_canary, profile_ram_fact, profile_system,
+    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, Span, Value, WriteKind,
+    WriteLock, WriteRequest, content_fixes_48k, may_hold, profile_canary, profile_ram_fact,
+    profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -1360,6 +1361,17 @@ pub struct FinderSession {
     /// W1c, R3/O1: the session's own write lock; closed for good by any
     /// failed batch or binding.
     write_lock: WriteLock,
+    /// W3: the values this session holds (freezes). Owned here, so a tick
+    /// can write only an entry the session itself holds (delta review B3).
+    held: Vec<Held>,
+}
+
+/// W3: a value the session holds, written again on every freeze tick
+/// (design rev 3 §5.1-5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub address: u32,
+    pub value: Value,
 }
 
 /// The session's write binding: private, set once by the session itself.
@@ -1430,6 +1442,7 @@ impl FinderSession {
                 core_identity,
                 write_bound: None,
                 write_lock: WriteLock::Open,
+                held: Vec::new(),
                 content_copy: launch
                     .content
                     .file_name()
@@ -1597,15 +1610,117 @@ impl FinderSession {
         pause_confirmed: bool,
         timeout: Duration,
     ) -> WriteOutcome {
-        // Delta review B3: freeze ticks are W3. Until the session owns the
-        // held entries itself, a caller's "tick" (and its own `active` list)
-        // could skip the one-off write's identity pre-check, so none is
-        // accepted here.
+        // Delta review B3: a freeze tick is only ever the session's own
+        // ([`Self::freeze_tick`]), for an entry it holds; never a caller's.
         if request.kind == WriteKind::FreezeTick {
             return WriteOutcome::Refused(Refusal(
-                "holding a value is not available yet, so nothing is written".into(),
+                "a held value is written only by the session's own freeze tick".into(),
             ));
         }
+        // Every held entry counts as active, whatever the caller passed.
+        let mut all: Vec<ActiveEntry> = active.to_vec();
+        all.extend(self.held_spans());
+        self.write_inner(request, state, byte_order, &all, pause_confirmed, timeout)
+    }
+
+    fn held_spans(&self) -> Vec<ActiveEntry> {
+        self.held
+            .iter()
+            .map(|h| ActiveEntry {
+                span: Span::of(h.address, h.value.width()),
+            })
+            .collect()
+    }
+
+    /// W3: what the session holds now.
+    pub fn held(&self) -> &[Held] {
+        &self.held
+    }
+
+    /// W3: start holding a value (written by the next [`Self::freeze_tick`]).
+    /// At most four entries, none overlapping (D2, R2.5); only while writing
+    /// is bound and the lock is open. Sends nothing.
+    pub fn hold(&mut self, address: u32, value: Value) -> Result<(), Refusal> {
+        if self.write_bound.is_none() {
+            return Err(Refusal(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        }
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(Refusal(format!(
+                "writes are off for this session: {reason}"
+            )));
+        }
+        may_hold(&self.held_spans(), Span::of(address, value.width()))?;
+        self.held.push(Held { address, value });
+        Ok(())
+    }
+
+    /// W3 §5.3: stop holding one value. Ticks run on the caller's own
+    /// thread, one at a time, so no batch is in flight once this returns:
+    /// the cancellation is confirmed, and nothing is written for it again.
+    pub fn release(&mut self, address: u32) -> Option<Held> {
+        let i = self.held.iter().position(|h| h.address == address)?;
+        Some(self.held.remove(i))
+    }
+
+    /// W3 §5.3: stop holding everything (Stop, close, a failure).
+    pub fn release_all(&mut self) -> usize {
+        let n = self.held.len();
+        self.held.clear();
+        n
+    }
+
+    /// W3 §5.1-5.2: one freeze tick. For each held entry in turn, one full
+    /// protected write (identity check, atomic batch, read-back), never two
+    /// at once; the game may be running (best effort). Anything but a clean
+    /// write releases every held value and ends the tick: a failure has
+    /// also closed the write lock (R3).
+    pub fn freeze_tick(&mut self, timeout: Duration) -> Vec<(Held, WriteOutcome)> {
+        let mut out = Vec::new();
+        let Some(session) = self
+            .write_bound
+            .as_ref()
+            .map(|b| b.identity.session.clone())
+        else {
+            self.held.clear();
+            return out;
+        };
+        let active = self.held_spans();
+        for h in self.held.clone() {
+            let req = WriteRequest {
+                session: session.clone(),
+                address: h.address,
+                value: h.value,
+                kind: WriteKind::FreezeTick,
+            };
+            let o = self.write_inner(
+                &req,
+                SessionState::Active,
+                Some(Order::Little),
+                &active,
+                false,
+                timeout,
+            );
+            let clean = matches!(o, WriteOutcome::Written(_));
+            out.push((h, o));
+            if !clean {
+                self.held.clear();
+                break;
+            }
+        }
+        out
+    }
+
+    fn write_inner(
+        &mut self,
+        request: &WriteRequest,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
+        timeout: Duration,
+    ) -> WriteOutcome {
         let Some(bound) = self.write_bound.as_ref() else {
             return WriteOutcome::Refused(Refusal(
                 "writing has not been bound to this game and machine".into(),

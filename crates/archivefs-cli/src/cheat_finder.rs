@@ -614,9 +614,19 @@ fn interactive(run: &mut FinderRun, json: bool) {
                 say("The game has stopped running; closing the session.");
                 return;
             }
-            match lines.recv_timeout(STOP_POLL) {
+            // W3: a held value is written again between lines, never
+            // while a command runs.
+            let wait = run.tick_due().map_or(STOP_POLL, |d| d.min(STOP_POLL));
+            match lines.recv_timeout(wait) {
                 Ok(line) => break line,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(notice) = run.tick() {
+                        say("");
+                        print(&notice, json);
+                        let _ = write!(std::io::stdout(), "finder> ");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break None,
             }
         };

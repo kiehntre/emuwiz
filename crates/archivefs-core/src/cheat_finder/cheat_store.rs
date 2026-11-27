@@ -106,7 +106,12 @@ pub enum Stage {
     BehaviourVerified = 3,
 }
 
-/// One saved cheat. `enabled` is always false in W2: saved cheats are never
+/// A cheat written once when applied (W2).
+pub const KIND_SET_ONCE: &str = "set-once";
+/// A cheat held while the session runs, once applied (W3).
+pub const KIND_FREEZE: &str = "freeze";
+
+/// One saved cheat. `enabled` is always false: saved cheats are never
 /// applied by themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedCheat {
@@ -122,7 +127,7 @@ pub struct SavedCheat {
     /// `u8` or `u16le`.
     pub ty: String,
     pub value: u32,
-    /// Always `set-once` in W2.
+    /// [`KIND_SET_ONCE`] or [`KIND_FREEZE`].
     pub kind: String,
     pub enabled: bool,
     /// The core file's SHA-256 when it was saved, hex.
@@ -144,7 +149,11 @@ impl SavedCheat {
     /// "Sets 0x85cc to 2" for stage 2; the name only becomes a behaviour
     /// label once the person confirmed it.
     pub fn memory_label(&self) -> String {
-        format!("Sets {:#06x} to {}", self.address, self.value)
+        if self.kind == KIND_FREEZE {
+            format!("Holds {:#06x} at {}", self.address, self.value)
+        } else {
+            format!("Sets {:#06x} to {}", self.address, self.value)
+        }
     }
 
     fn to_json(&self) -> Json {
@@ -201,7 +210,7 @@ impl SavedCheat {
             return Err("a cheat address is out of range".into());
         }
         let kind = s("kind")?;
-        if kind != "set-once" {
+        if kind != KIND_SET_ONCE && kind != KIND_FREEZE {
             return Err(format!("cheat kind {kind} is not known"));
         }
         let enabled = v["enabled"]
