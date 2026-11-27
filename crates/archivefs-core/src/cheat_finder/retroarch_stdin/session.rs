@@ -62,8 +62,8 @@ use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
-    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, WriteLock, WriteRequest,
-    profile_canary, profile_ram_fact, profile_system,
+    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, WriteKind, WriteLock,
+    WriteRequest, profile_canary, profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -1583,6 +1583,15 @@ impl FinderSession {
         pause_confirmed: bool,
         timeout: Duration,
     ) -> WriteOutcome {
+        // Delta review B3: freeze ticks are W3. Until the session owns the
+        // held entries itself, a caller's "tick" (and its own `active` list)
+        // could skip the one-off write's identity pre-check, so none is
+        // accepted here.
+        if request.kind == WriteKind::FreezeTick {
+            return WriteOutcome::Refused(Refusal(
+                "holding a value is not available yet, so nothing is written".into(),
+            ));
+        }
         let Some(bound) = self.write_bound.as_ref() else {
             return WriteOutcome::Refused(Refusal(
                 "writing has not been bound to this game and machine".into(),

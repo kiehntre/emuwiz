@@ -290,3 +290,39 @@ fn a_failed_identity_check_writes_nothing_and_closes_the_lock() {
         );
     }
 }
+
+#[test]
+fn an_identity_check_that_times_out_writes_nothing() {
+    // Only the status arrives; the two reads never answer.
+    let (mut l, stdin, _out) = link("GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n");
+    let mut lock = WriteLock::Open;
+    let core = SameCore;
+    let out = write_once(
+        &mut l,
+        &mut lock,
+        &inputs(TEST_PROFILE, &core),
+        &request(),
+        identity(),
+        canary(),
+        Duration::from_millis(200),
+    );
+    assert!(matches!(out, WriteOutcome::NotVerified { .. }), "{out:?}");
+    assert!(!lock.is_open());
+    assert!(l.broken().is_some());
+    assert_eq!(
+        sent_text(l, stdin),
+        "GET_STATUS\nREAD_CORE_MEMORY 0 4\nREAD_CORE_MEMORY 5cb4 2\n"
+    );
+}
+
+#[test]
+fn a_failed_check_keeps_every_reply_it_read() {
+    let other = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbd\n\
+                 READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n";
+    let (mut l, _stdin, _out) = link(other);
+    let mut lock = WriteLock::Open;
+    let WriteOutcome::NotVerified { replies, .. } = run(&mut l, &mut lock, TEST_PROFILE) else {
+        panic!("not refused");
+    };
+    assert_eq!(replies.len(), 3, "{replies:?}");
+}

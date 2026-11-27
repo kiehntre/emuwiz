@@ -132,7 +132,10 @@ pub(crate) fn write_once(
 /// The read-only check: GET_STATUS (this game: system, name, CRC, and
 /// paused), the canary at its span (the measured bytes) and the profile's
 /// RAM fact, sent as one read-only exchange, all answers within `timeout`.
-/// Sends no write. Any error, timeout or mismatch is a failure.
+/// Sends no write. Any error, timeout or mismatch is a failure. A one-off
+/// write may therefore take up to two waits of at most [`BATCH_TIMEOUT`]
+/// each: this check, then the batch (O1's 2 s is per exchange; the batch's
+/// own wait is never shortened, so its write is always verified).
 fn pre_check(
     link: &mut Link,
     batch: &Batch,
@@ -182,9 +185,16 @@ fn pre_check(
             Err(e) => return fail(format!("{what}: {e}"), seen),
         }
     }
+    // Every reply goes into the evidence before anything is judged.
+    seen.push(format!("{status:?}"));
+    for (at, _, _, reply) in &memory {
+        seen.push(match reply {
+            MemoryReply::Bytes { bytes, .. } => format!("{at:#x} {bytes:02x?}"),
+            MemoryReply::Refused { message, .. } => format!("{at:#x} refused: {message}"),
+        });
+    }
     match status {
         Status::Content(s) => {
-            seen.push(format!("{s:?}"));
             if s.system != identity.system
                 || s.basename != identity.basename
                 || s.crc32 != identity.crc32
@@ -206,7 +216,6 @@ fn pre_check(
     for (at, want, what, reply) in memory {
         match reply {
             MemoryReply::Bytes { bytes, .. } => {
-                seen.push(format!("{at:#x} {bytes:02x?}"));
                 if bytes != want {
                     return fail(format!("{what} at {at:#x} does not match"), seen);
                 }

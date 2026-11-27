@@ -3614,6 +3614,20 @@ fn live_fuse_48k_write_once() {
             wait,
         )
     };
+    // A caller's freeze tick is refused (B3: the pre-check must not be
+    // skipped by the request's own label), and nothing is written.
+    let before_tick = read2(&mut session, 0x8000);
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(0x4242), WriteKind::FreezeTick),
+        true,
+    );
+    assert!(
+        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("not available yet")),
+        "{out:?}"
+    );
+    assert!(session.write_lock().is_open());
+    assert_eq!(read2(&mut session, 0x8000), before_tick);
     // 1. Set once, paused.
     let original = read2(&mut session, 0x8000);
     let out = write(
