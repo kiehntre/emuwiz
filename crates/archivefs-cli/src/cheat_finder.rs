@@ -569,8 +569,9 @@ fn describe(cmd: &Command) -> String {
     format!("{cmd:?}").to_lowercase()
 }
 
-/// Lines typed at `finder>`, read on their own thread so that a stop signal
-/// is noticed within [`STOP_POLL`] even while nothing is typed. `None` ends
+/// Lines typed at `finder>`, read on their own thread so that a stop signal,
+/// or RetroArch ending by itself, is noticed within [`STOP_POLL`] even while
+/// nothing is typed. `None` ends
 /// input (end of file or a read error).
 fn typed_lines() -> mpsc::Receiver<Option<String>> {
     let (tx, rx) = mpsc::channel();
@@ -601,6 +602,13 @@ fn interactive(run: &mut FinderRun, json: bool) {
         let _ = std::io::stdout().flush();
         let line = loop {
             if stop_requested().is_some() {
+                return;
+            }
+            // RetroArch ended by itself (the game window was closed, or it
+            // crashed): close now, so the closing reports it and cleans up,
+            // instead of waiting for the next typed command. Sends nothing.
+            if run.child_exited() {
+                say("The game has stopped running; closing the session.");
                 return;
             }
             match lines.recv_timeout(STOP_POLL) {

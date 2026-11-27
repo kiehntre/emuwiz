@@ -161,11 +161,22 @@ fn examine(parent: &Path, name: &str) -> Result<(Leftover, File), String> {
     if meta.dev() != before.dev() || meta.ino() != before.ino() {
         return Err("the folder changed while it was checked".into());
     }
-    if !try_lock(&held)? {
+    // Up to three tries 100 ms apart: a process forked at this moment holds
+    // a copy of a lock-holding descriptor until it execs. A running session
+    // holds its lock for its whole life and is refused every time.
+    let mut locked = try_lock(&held)?;
+    for _ in 0..2 {
+        if locked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        locked = try_lock(&held)?;
+    }
+    if !locked {
         return Err("in use: a running Cheat Finder session holds it".into());
     }
     let token = read_marker(&folder)?;
-    if let Some(pid) = used_by(&folder)? {
+    if let Some(pid) = still_used_by(&folder)? {
         return Err(format!("in use: process {pid} uses a file or folder in it"));
     }
     let (counts, newest) = survey_tree(&folder, meta.dev())?;
@@ -269,6 +280,26 @@ fn used_by(folder: &Path) -> Result<Option<u32>, String> {
         }
     }
     Ok(None)
+}
+
+/// [`used_by`], looked at up to three times 100 ms apart: a process must
+/// still use the folder at the last look. A process just forked by this one
+/// briefly holds copies of our own open descriptors (the folder lock, a
+/// marker being read) until it execs; it is not a user of the folder. A
+/// real user (RetroArch, a shell in it) is seen every time. `Err` (cannot
+/// look) keeps the folder.
+fn still_used_by(folder: &Path) -> Result<Option<u32>, String> {
+    let mut seen = None;
+    for look in 0..3 {
+        if look > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        seen = used_by(folder)?;
+        if seen.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(seen)
 }
 
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {

@@ -1027,6 +1027,51 @@ fn sh(
 }
 
 #[test]
+fn a_child_runs_in_its_own_process_group() {
+    let (mut child, mut stdin, _out) = sh("read line; exit 0");
+    let pid = child.pid() as libc::pid_t;
+    // SAFETY: getpgid on our own unreaped child; getpgrp has no preconditions.
+    let (group, ours) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+    let outcome = child.stop(
+        Some(&mut stdin),
+        Duration::from_secs(5),
+        Duration::from_secs(3),
+    );
+    assert_eq!(group, pid, "the child leads its own group");
+    assert_ne!(group, ours, "not the finder's (terminal) group");
+    assert!(
+        matches!(outcome, StopOutcome::ClosedOnQuit(_)),
+        "{outcome:?}"
+    );
+}
+
+/// The thread that started the child ends without the close step (as when
+/// the finder dies): the kernel sends the child its one SIGTERM.
+#[test]
+fn a_child_gets_one_sigterm_when_the_thread_that_started_it_ends() {
+    let pid = std::thread::spawn(|| {
+        let (child, stdin, out) = sh("trap 'exit 42' TERM; sleep 30 & wait");
+        let pid = child.pid();
+        // Never stopped and never dropped: nothing of ours stops it.
+        std::mem::forget((child, stdin, out));
+        pid
+    })
+    .join()
+    .unwrap();
+    let start = Instant::now();
+    let mut status = 0;
+    // SAFETY: waitpid on our own child, which nothing else reaps (forgotten).
+    let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+    assert_eq!(rc, pid as libc::pid_t);
+    // SIGTERM, whether it came before the shell set its trap (ended by the
+    // signal) or after (the trap's exit 42). Never SIGKILL.
+    let by_term = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM;
+    let trapped = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42;
+    assert!(by_term || trapped, "status {status:#x}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
 fn stop_closes_on_quit() {
     let (mut child, mut stdin, _out) = sh("read line; [ \"$line\" = QUIT ] && exit 0; exit 9");
     let outcome = child.stop(

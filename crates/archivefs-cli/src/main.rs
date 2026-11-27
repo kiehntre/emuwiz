@@ -126,7 +126,11 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
+            // Never panics: after the terminal closes (SIGHUP) stderr fails
+            // with EIO, and a panic here, inside a close step or a Drop,
+            // aborted the process and skipped the cleanup that was running.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{}: {}", record.level(), record.args());
         }
     }
 
@@ -239,7 +243,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("emuwiz-cli: {error}");
+            // Never panics, as in StderrLogger::log.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
             ExitCode::FAILURE
         }
     }
