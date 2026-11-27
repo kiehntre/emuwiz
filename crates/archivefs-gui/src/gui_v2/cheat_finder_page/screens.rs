@@ -614,16 +614,17 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                 click(Action::SetCheatName(n));
             }
             if ui
-                .add_enabled(!page.waiting, egui::Button::new("Save as a cheat"))
+                .add_enabled(
+                    !page.waiting && page.seen == Some(Seen::Yes),
+                    egui::Button::new("Save as a cheat"),
+                )
                 .clicked()
             {
                 click(Action::SaveCheat);
             }
         });
         if page.seen != Some(Seen::Yes) {
-            ui.weak(
-                "Saved without \"Yes, it changed\", it is labelled by what it does in memory only.",
-            );
+            ui.weak("Save is offered only after \"Yes, it changed\".");
         }
     }
     if ui

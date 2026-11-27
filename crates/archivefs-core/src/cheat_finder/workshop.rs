@@ -535,12 +535,21 @@ impl Workshop {
                 &format!("{address:#06x} was not set in this session, so there is nothing to keep"),
             );
         };
+        // Design rev 3: a cheat is named and saved only after the person
+        // answered Yes to "Did the game change?" for this value. No, Not
+        // sure or no answer never enables Save (owner 2026-11-27).
         let seen = self.seen.get(&address).copied();
-        let stage = if seen == Some(Seen::Yes) {
-            Stage::BehaviourVerified
-        } else {
-            Stage::WriteTested
-        };
+        if seen != Some(Seen::Yes) {
+            return refused(
+                "save",
+                &format!(
+                    "{address:#06x} can be saved only after you saw it change the game: resume, \
+                     look, then answer seen {address:#06x} yes (the answer so far: {})",
+                    seen.map_or("none".into(), |s| format!("{s:?}").to_lowercase())
+                ),
+            );
+        }
+        let stage = Stage::BehaviourVerified;
         let n = number(&value);
         let core_sha256 = session
             .core_identity()
@@ -564,8 +573,7 @@ impl Workshop {
             stage,
             evidence: format!(
                 "Set {address:#06x} to {n} and read back {n} in this session; asked \"Did the \
-                 game change?\", the answer was {}.",
-                seen.map_or("not given".into(), |s| format!("{s:?}").to_lowercase())
+                 game change?\", the answer was yes."
             ),
             profile: self.profile_id.to_string(),
             region: Self::region(address, self.profile_id),
@@ -581,13 +589,9 @@ impl Workshop {
         match store.add(&key, cheat) {
             Ok(()) => ok(
                 format!(
-                    "Saved \"{}\" ({label}; {}). It is never applied by itself.",
+                    "Saved \"{}\" ({label}; you saw it change the game). It is never \
+                     applied by itself.",
                     name.as_str(),
-                    if stage == Stage::BehaviourVerified {
-                        "you saw it change the game"
-                    } else {
-                        "memory effect only, not shown to change the game"
-                    }
                 ),
                 json!({"event": "save", "saved": true, "name": name.as_str(),
                        "stage": stage as u8, "label": label}),

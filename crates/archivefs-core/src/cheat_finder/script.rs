@@ -82,7 +82,8 @@ pub enum Command {
         address: u32,
         seen: Seen,
     },
-    /// `save <address> <name>`: keep the last value set there.
+    /// `save <address> <name>`: keep the last value set there, only after
+    /// `seen <address> yes`.
     Save {
         address: u32,
         name: Name,
@@ -220,7 +221,7 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
   undo-write                   put back the value before your last change
   writes                       what this session changed
   seen <address> yes|no|unsure did the game change?
-  save <address> <name>        keep the last value set there as a cheat
+  save <address> <name>        after seen yes: keep the value set there as a cheat
   saved                        the cheats kept for this game
   apply <n>                    set kept cheat n once, now (never by itself)
   help                      show this

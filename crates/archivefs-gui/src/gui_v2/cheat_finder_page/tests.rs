@@ -913,6 +913,18 @@ fn set_value_sends_one_finder_command_and_shows_the_finders_record() {
         Some(Effect::Send(Command::Pause))
     );
     page.on_event(answer(3, ok("pause")));
+    // Save needs "Yes, it changed": not before, not after No or Not sure.
+    page.act(Action::SetCheatName("Fewer lives".into()));
+    assert_eq!(page.act(Action::SaveCheat), None, "no answer yet");
+    for (seen, word) in [(Seen::No, "no"), (Seen::Unsure, "unsure")] {
+        assert_eq!(
+            page.act(Action::Seen(seen)),
+            Some(Effect::Send(cmd(&format!("seen 0x85cc {word}"))))
+        );
+        page.on_event(answer(3, reply(json!({"event": "seen", "seen": word}))));
+        assert_eq!(page.act(Action::SaveCheat), None, "{word}");
+    }
+    page.cheat_name.clear();
     // Did the game change? Then save with a name.
     assert_eq!(
         page.act(Action::Seen(Seen::Yes)),

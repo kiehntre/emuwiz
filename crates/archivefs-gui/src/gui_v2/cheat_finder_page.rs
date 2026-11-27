@@ -678,6 +678,14 @@ impl FinderPage {
             }
             Action::SaveCheat => {
                 let address = self.last_set.clone()?;
+                if self.seen != Some(Seen::Yes) {
+                    self.error = Some(
+                        "Save is for a change you saw in the game: answer \"Yes, it changed\" \
+                         first."
+                            .into(),
+                    );
+                    return None;
+                }
                 let name = self.cheat_name.trim().to_string();
                 if name.is_empty() {
                     self.error = Some("Give the cheat a name first.".into());

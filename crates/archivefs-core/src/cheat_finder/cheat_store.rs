@@ -449,6 +449,10 @@ impl CheatStore {
             return Err(format!("the cheat store is read-only: {why}"));
         }
         check_name(&cheat.name)?;
+        // Design rev 3: only a cheat the person saw change the game is saved.
+        if cheat.stage != Stage::BehaviourVerified {
+            return Err("only a cheat you saw change the game can be saved".into());
+        }
         let _lock = self.lock()?;
         let target = self.game_path(key);
         let old = read_bounded(&target)?;

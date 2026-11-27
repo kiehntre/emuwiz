@@ -184,3 +184,14 @@ fn the_checksum_is_over_the_canonical_form() {
     let text = render(&key(), &[cheat("Lives")]);
     assert_eq!(parse(&key(), text.as_bytes()).unwrap().len(), 1);
 }
+
+#[test]
+fn only_a_cheat_seen_to_change_the_game_is_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cheat-workshop")).unwrap();
+    let mut c = cheat("Seven lives");
+    c.stage = Stage::WriteTested;
+    let err = store.add(&key(), c).unwrap_err();
+    assert!(err.contains("saw change the game"), "{err}");
+    assert!(store.list(&key()).unwrap().is_empty());
+}
