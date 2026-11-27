@@ -42,6 +42,7 @@ pub const BATCH_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct BoundedPipe<W> {
     inner: W,
     wait: Duration,
+    nonblocking: bool,
 }
 
 impl<W: Write + std::os::fd::AsFd> BoundedPipe<W> {
@@ -57,11 +58,21 @@ impl<W: Write + std::os::fd::AsFd> BoundedPipe<W> {
         };
         if !ok {
             log::warn!(
-                "cheat finder: RetroArch's command pipe could not be made non-blocking: {}",
+                "cheat finder: RetroArch's command pipe could not be made non-blocking \
+                 (this session cannot write memory): {}",
                 std::io::Error::last_os_error()
             );
         }
-        Self { inner, wait }
+        Self {
+            inner,
+            wait,
+            nonblocking: ok,
+        }
+    }
+
+    /// True when `O_NONBLOCK` is set, so every write is bounded.
+    pub fn is_nonblocking(&self) -> bool {
+        self.nonblocking
     }
 }
 
@@ -229,6 +240,9 @@ pub struct BatchExchange {
 }
 
 pub struct Link {
+    /// Every write to RetroArch is bounded (a [`BoundedPipe`] that is
+    /// non-blocking). Writes to memory are refused otherwise (FOLLOWUPS 83a).
+    bounded: bool,
     writer: Box<dyn Write + Send>,
     events: Receiver<Event>,
     noise: Arc<Mutex<Noise>>,
@@ -241,12 +255,38 @@ impl Link {
     pub fn new(writer: impl Write + Send + 'static, stdout: impl Read + Send + 'static) -> Self {
         let (events, noise, dropped) = reader_thread(stdout);
         Self {
+            bounded: false,
             writer: Box::new(writer),
             events,
             noise,
             dropped,
             broken: None,
         }
+    }
+
+    /// A link over a [`BoundedPipe`]: may carry write batches only when the
+    /// pipe really is non-blocking.
+    pub fn new_bounded<W>(pipe: BoundedPipe<W>, stdout: impl Read + Send + 'static) -> Self
+    where
+        W: Write + std::os::fd::AsFd + Send + 'static,
+    {
+        let bounded = pipe.is_nonblocking();
+        let mut link = Self::new(pipe, stdout);
+        link.bounded = bounded;
+        link
+    }
+
+    /// True when write batches may be sent ([`Self::new_bounded`]).
+    pub fn writes_bounded(&self) -> bool {
+        self.bounded
+    }
+
+    /// Tests with an in-memory writer (no descriptor) stand in for a
+    /// bounded pipe.
+    #[cfg(test)]
+    pub(crate) fn assume_bounded_for_test(mut self) -> Self {
+        self.bounded = true;
+        self
     }
 
     pub fn noise(&self) -> Noise {
@@ -393,7 +433,21 @@ impl Link {
     /// The batch is consumed (sent at most once, review S3) and comes back
     /// as a [`SentBatch`] for verification. `timeout` is capped at
     /// [`BATCH_TIMEOUT`].
-    pub fn exchange_batch(&mut self, batch: Batch, timeout: Duration) -> BatchExchange {
+    ///
+    /// Only [`crate::cheat_finder::write_op::write_once`] calls this, so the
+    /// gate check, the batch and the send are one operation (FOLLOWUPS 83c).
+    /// Refused without sending (the link stays as it was) when the pipe is
+    /// not bounded (83a).
+    pub(crate) fn exchange_batch(&mut self, batch: Batch, timeout: Duration) -> BatchExchange {
+        if !self.bounded {
+            return BatchExchange {
+                sent: batch.into_sent(),
+                replies: Err(BackendError::Protocol(
+                    "the command pipe is not bounded, so nothing is written".into(),
+                )),
+                raw: Vec::new(),
+            };
+        }
         let mut raw = Vec::new();
         let deadline = Instant::now() + timeout.min(BATCH_TIMEOUT);
         let replies = self.exchange(&batch, deadline, &mut raw);

@@ -79,7 +79,7 @@ fn batch(req: WriteRequest) -> Result<Batch, Refusal> {
     let c = canary();
     let span = Span::of(c.address, c.bytes.len() as u32);
     let bytes = c.bytes.clone();
-    Batch::build_with_canary(GateOk::for_test(req), PROFILE, identity(), c, span, &bytes)
+    Batch::build_with_canary(GateOk::for_test(req, PROFILE), identity(), c, span, &bytes)
 }
 
 fn status(paused: bool) -> Status {
@@ -430,12 +430,12 @@ fn the_batch_is_one_text_in_the_designed_order() {
 fn a_batch_needs_the_profiles_measured_canary_and_a_known_crc() {
     let req = || request(0x5c78, Value::U8(3), WriteKind::SetOnce);
     // No measured canary yet: every real build is refused.
-    let e = Batch::build(GateOk::for_test(req()), PROFILE, identity(), canary()).unwrap_err();
+    let e = Batch::build(GateOk::for_test(req(), PROFILE), identity(), canary()).unwrap_err();
     assert!(e.0.contains("not measured"), "{e:?}");
     let c = canary();
     let span = Span::of(0, 4);
     let build = |id: SessionIdentity, c: Canary, span: Span, bytes: &[u8]| {
-        Batch::build_with_canary(GateOk::for_test(req()), PROFILE, id, c, span, bytes)
+        Batch::build_with_canary(GateOk::for_test(req(), PROFILE), id, c, span, bytes)
     };
     let mut zero = identity();
     zero.crc32 = 0;

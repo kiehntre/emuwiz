@@ -3250,7 +3250,8 @@ mod batch_link {
         let (stdin_r, stdin_w) = std::io::pipe().unwrap();
         let (out_r, mut out_w) = std::io::pipe().unwrap();
         out_w.write_all(output.as_bytes()).unwrap();
-        (Link::new(stdin_w, out_r), stdin_r, out_w)
+        let pipe = BoundedPipe::new(stdin_w, super::super::link::BATCH_TIMEOUT);
+        (Link::new_bounded(pipe, out_r), stdin_r, out_w)
     }
 
     fn good(after_status: &str) -> String {
@@ -3305,7 +3306,7 @@ mod batch_link {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (out_r, mut out_w) = std::io::pipe().unwrap();
         out_w.write_all(good("").as_bytes()).unwrap();
-        let mut l = Link::new(Counting(calls.clone()), out_r);
+        let mut l = Link::new(Counting(calls.clone()), out_r).assume_bounded_for_test();
         let b = batch();
         let len = b.text().len();
         assert!(l.exchange_batch(b, Duration::from_secs(2)).replies.is_ok());
@@ -3337,7 +3338,7 @@ mod batch_link {
         let (out_r, mut out_w) = std::io::pipe().unwrap();
         out_w.write_all(PAUSED.as_bytes()).unwrap();
         drop(out_w);
-        let mut l = Link::new(stdin_w, out_r);
+        let mut l = Link::new_bounded(BoundedPipe::new(stdin_w, Duration::from_secs(2)), out_r);
         let x = l.exchange_batch(batch(), Duration::from_secs(2));
         assert!(matches!(x.replies, Err(BackendError::NotRunning)));
         assert_eq!(x.raw.len(), 1);
@@ -3358,7 +3359,7 @@ mod batch_link {
         }
         let (out_r, mut out_w) = std::io::pipe().unwrap();
         out_w.write_all(good("").as_bytes()).unwrap();
-        let mut l = Link::new(Failing, out_r);
+        let mut l = Link::new(Failing, out_r).assume_bounded_for_test();
         let x = l.exchange_batch(batch(), Duration::from_secs(2));
         assert!(matches!(x.replies, Err(BackendError::Transport(_))));
         assert!(x.raw.is_empty());
@@ -3444,7 +3445,7 @@ mod batch_link {
         while filler.write(&chunk).is_ok() {}
         let (out_r, _out_w) = std::io::pipe().unwrap();
         let bounded = BoundedPipe::new(stdin_w, Duration::from_millis(150));
-        let mut l = Link::new(bounded, out_r);
+        let mut l = Link::new_bounded(bounded, out_r);
         let started = std::time::Instant::now();
         let x = l.exchange_batch(batch(), Duration::from_secs(2));
         assert!(matches!(x.replies, Err(BackendError::Transport(_))));
@@ -3452,6 +3453,24 @@ mod batch_link {
         assert!(l.broken().is_some());
         assert!(x.raw.is_empty());
         drop(stdin_r);
+    }
+
+    #[test]
+    fn an_unbounded_link_refuses_a_batch_and_sends_nothing() {
+        // FOLLOWUPS 83a: a plain writer is not known to be non-blocking.
+        let (mut stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(stdin_w, out_r);
+        assert!(!l.writes_bounded());
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(x.replies.is_err() && x.raw.is_empty());
+        // A read session on it is unaffected: the link is not broken.
+        assert!(l.broken().is_none());
+        drop(l);
+        let mut rest = Vec::new();
+        stdin_r.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "sent: {rest:?}");
     }
 
     #[test]

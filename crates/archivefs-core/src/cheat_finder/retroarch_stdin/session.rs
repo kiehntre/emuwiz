@@ -1389,7 +1389,7 @@ impl FinderSession {
                 return Err(FinderStartError::Spawn { error, bus });
             }
         };
-        let link = Link::new(
+        let link = Link::new_bounded(
             super::link::BoundedPipe::new(stdin, super::link::BATCH_TIMEOUT),
             stdout,
         );

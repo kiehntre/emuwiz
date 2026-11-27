@@ -219,13 +219,24 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
     match profile_id {
         "spectrum-48k-fuse" => &FUSE_48K,
         "game-boy-gambatte" => &GAMBATTE_WRAM0,
+        #[cfg(test)]
+        TEST_PROFILE => &FUSE_48K,
         _ => &[],
     }
 }
 
+/// A profile that exists only in test builds, with a test canary, so the
+/// whole write path can be tested before any real profile is measured.
+#[cfg(test)]
+pub(crate) const TEST_PROFILE: &str = "test-only-writable";
+
 /// Write is measured [M] and enabled for this profile (R2.2). Only the
 /// Spectrum 48K on Fuse in W1; Game Boy on gambatte follows in W7.
 pub fn profile_may_write(profile_id: &str) -> bool {
+    #[cfg(test)]
+    if profile_id == TEST_PROFILE {
+        return true;
+    }
     profile_id == "spectrum-48k-fuse"
 }
 
@@ -243,6 +254,10 @@ pub struct Canary {
 /// one). `None`: not measured yet, so no batch can be built. Filled in W1c
 /// from a measured run; until then writing is impossible for every profile.
 pub fn profile_canary(profile_id: &str) -> Option<(Span, &'static [u8])> {
+    #[cfg(test)]
+    if profile_id == TEST_PROFILE {
+        return Some((Span { start: 0, end: 4 }, &[0xf3, 0xaf, 0x11, 0xff]));
+    }
     let _ = profile_id;
     None
 }
@@ -436,6 +451,9 @@ pub struct Refusal(pub String);
 pub struct GateOk {
     request: WriteRequest,
     span: Span,
+    /// The profile the gate checked; the batch is built for exactly this
+    /// one (FOLLOWUPS 83b).
+    profile_id: String,
 }
 
 impl GateOk {
@@ -447,10 +465,18 @@ impl GateOk {
         &self.request
     }
 
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
     #[cfg(test)]
-    pub(crate) fn for_test(request: WriteRequest) -> Self {
+    pub(crate) fn for_test(request: WriteRequest, profile_id: &str) -> Self {
         let span = Span::of(request.address, request.value.width());
-        Self { request, span }
+        Self {
+            request,
+            span,
+            profile_id: profile_id.to_string(),
+        }
     }
 }
 
@@ -524,6 +550,7 @@ impl WriteGate<'_> {
         Ok(GateOk {
             request: req.clone(),
             span,
+            profile_id: self.profile_id.to_string(),
         })
     }
 }
@@ -665,29 +692,36 @@ impl Batch {
     /// (its [`GateOk`], consumed). Refused while the profile's canary is not
     /// measured ([`profile_canary`]), or when `canary` is not exactly that
     /// span with those bytes.
-    pub fn build(
+    ///
+    /// Built for the profile the gate checked (carried in `gate`), never
+    /// another. Only [`crate::cheat_finder::write_op::write_once`] calls it.
+    pub(crate) fn build(
         gate: GateOk,
-        profile_id: &str,
         identity: SessionIdentity,
         canary: Canary,
     ) -> Result<Self, Refusal> {
-        let Some((span, bytes)) = profile_canary(profile_id) else {
+        let Some((span, bytes)) = profile_canary(&gate.profile_id) else {
             return Err(Refusal(
                 "the machine check for this machine is not measured yet, so nothing is written"
                     .into(),
             ));
         };
-        Self::build_with_canary(gate, profile_id, identity, canary, span, bytes)
+        Self::build_with_canary(gate, identity, canary, span, bytes)
     }
 
     fn build_with_canary(
         gate: GateOk,
-        profile_id: &str,
         identity: SessionIdentity,
         canary: Canary,
         canary_span: Span,
         canary_bytes: &[u8],
     ) -> Result<Self, Refusal> {
+        let GateOk {
+            request,
+            profile_id,
+            ..
+        } = gate;
+        let profile_id = profile_id.as_str();
         if Span::of(canary.address, canary.bytes.len() as u32) != canary_span
             || canary.bytes != canary_bytes
         {
@@ -706,7 +740,6 @@ impl Batch {
                 "the game's identity (CRC) is not known, so nothing is written".into(),
             ));
         }
-        let request = gate.request;
         if canary.bytes.is_empty() || canary.bytes.len() > 64 {
             return Err(Refusal("the machine check bytes are not set".into()));
         }
@@ -751,8 +784,8 @@ impl Batch {
     ) -> Result<Self, Refusal> {
         let span = Span::of(canary.address, canary.bytes.len() as u32);
         let bytes = canary.bytes.clone();
-        let gate = GateOk::for_test(request);
-        Self::build_with_canary(gate, profile_id, identity, canary, span, &bytes)
+        let gate = GateOk::for_test(request, profile_id);
+        Self::build_with_canary(gate, identity, canary, span, &bytes)
     }
 
     pub fn canary(&self) -> &Canary {

@@ -13,3 +13,4 @@ pub mod retroarch_stdin;
 pub mod scratch_cleanup;
 pub mod script;
 pub mod write;
+pub mod write_op;
