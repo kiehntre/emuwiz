@@ -439,6 +439,8 @@ pub(super) struct FinderPage {
     /// The place last set, for "Did the game change?" and "Save".
     pub last_set: Option<String>,
     pub seen: Option<Seen>,
+    /// W3: the place last set was frozen (its own question, §8).
+    pub last_freeze: bool,
     pub cheat_name: String,
     pub saved: Option<Vec<SavedRow>>,
 }
@@ -485,6 +487,7 @@ impl FinderPage {
             changed: Vec::new(),
             last_set: None,
             seen: None,
+            last_freeze: false,
             cheat_name: String::new(),
             saved: None,
         }
@@ -701,11 +704,15 @@ impl FinderPage {
             Action::SaveCheat => {
                 let address = self.last_set.clone()?;
                 if self.seen != Some(Seen::Yes) {
-                    self.error = Some(
+                    self.error = Some(if self.last_freeze {
+                        "Save is for a freeze that held: answer \"Yes, it stayed fixed\" first, \
+                         after the game tried to change it."
+                            .into()
+                    } else {
                         "Save is for a change you saw in the game: answer \"Yes, it changed\" \
                          first."
-                            .into(),
-                    );
+                            .into()
+                    });
                     return None;
                 }
                 let name = self.cheat_name.trim().to_string();
@@ -794,6 +801,7 @@ impl FinderPage {
                 if j["written"] == true =>
             {
                 self.last_set = j["address"].as_str().map(str::to_string);
+                self.last_freeze = j["held"] == true;
                 self.seen = None;
                 self.cheat_name.clear();
             }
@@ -802,7 +810,9 @@ impl FinderPage {
                     self.last_set = None;
                 }
             }
-            Command::Seen { seen, .. } => self.seen = Some(seen),
+            // A refused answer (a freeze Yes before the game tried to
+            // change the value) is not an answer.
+            Command::Seen { seen, .. } if j.get("refused").is_none() => self.seen = Some(seen),
             _ => {}
         }
         self.workshop_line = Some((reply.text.clone(), warn));

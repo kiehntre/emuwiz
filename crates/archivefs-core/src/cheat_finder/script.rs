@@ -232,7 +232,8 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
   restore <address>            put back the value it had before this session
   undo-write                   put back the value before your last change
   writes                       what this session changed
-  seen <address> yes|no|unsure did the game change?
+  seen <address> yes|no|unsure did the game change? (after freeze: did the value stay
+                               fixed when the game tried to change it?)
   save <address> <name>        after seen yes: keep the value set there as a cheat
   saved                        the cheats kept for this game
   apply <n>                    use kept cheat n now (never by itself)

@@ -1074,6 +1074,38 @@ fn freeze_needs_no_pause_and_a_stopped_tick_shows_every_freeze_released() {
         Some("0x85cc"),
         "asked: did it change?"
     );
+    assert!(page.last_freeze, "the freeze question");
+    // The table refresh the freeze asked for comes back first.
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "writes", "changes": [
+            {"address": "0x85cc", "original": "6", "set": 7, "held": true}]})),
+    ));
+    // A freeze Yes the finder refused (the game never tried) is no answer:
+    // Save stays off.
+    page.act(Action::SetCheatName("Infinite lives".into()));
+    assert_eq!(
+        page.act(Action::Seen(Seen::Yes)),
+        Some(Effect::Send(cmd("seen 0x85cc yes")))
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "seen", "written": false, "refused": "not tried yet"})),
+    ));
+    assert_eq!(page.seen, None);
+    assert_eq!(page.act(Action::SaveCheat), None);
+    assert!(page.error.as_deref().unwrap_or("").contains("stayed fixed"));
+    page.act(Action::Seen(Seen::Yes));
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "seen", "kind": "freeze", "seen": "yes", "put_back": 1})),
+    ));
+    assert_eq!(page.seen, Some(Seen::Yes));
+    assert_eq!(
+        page.act(Action::SaveCheat),
+        Some(Effect::Send(cmd("save 0x85cc Infinite lives")))
+    );
+    page.on_event(answer(3, reply(json!({"event": "save", "saved": true}))));
     page.on_event(answer(
         3,
         reply(json!({"event": "writes", "changes": [

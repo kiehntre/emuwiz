@@ -83,6 +83,10 @@ pub struct Workshop {
     /// Whether the last change at a place was a set or a freeze (what
     /// `save` keeps).
     last_kind: BTreeMap<u32, &'static str>,
+    /// W3: for each place last frozen, how many times the game changed it
+    /// and the freeze put it back (kept after Unfreeze). A freeze can be
+    /// confirmed only once this is above zero.
+    put_back: BTreeMap<u32, u64>,
 }
 
 fn value_of(bytes: &[u8]) -> Option<Value> {
@@ -151,6 +155,7 @@ impl Workshop {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
+            put_back: BTreeMap::new(),
         }
     }
 
@@ -573,6 +578,7 @@ impl Workshop {
         let was = before.as_deref().unwrap_or(&original);
         self.last_set.insert(address, value);
         self.last_kind.insert(address, KIND_FREEZE);
+        self.put_back.insert(address, 0);
         self.seen.remove(&address);
         let n = number(&value);
         ok(
@@ -679,6 +685,7 @@ impl Workshop {
                         f.ticks += 1;
                         if before != h.value.bytes() && f.ticks > 1 {
                             f.corrected += 1;
+                            *self.put_back.entry(h.address).or_insert(0) += 1;
                         }
                     }
                 }
@@ -742,6 +749,9 @@ impl Workshop {
                 &format!("{address:#06x} was not set in this session"),
             );
         }
+        if self.last_kind.get(&address) == Some(&KIND_FREEZE) {
+            return self.record_freeze_seen(address, seen);
+        }
         self.seen.insert(address, seen);
         let text = match seen {
             Seen::Yes => "Noted: the game changed. You can save this as a cheat.",
@@ -758,6 +768,42 @@ impl Workshop {
             text.into(),
             json!({"event": "seen", "address": format!("{address:#06x}"),
                    "seen": format!("{seen:?}").to_lowercase()}),
+        )
+    }
+
+    /// W3, design rev 3 §8: a freeze has its own question, "Did the value
+    /// stay fixed when the game tried to change it?". Yes is taken only
+    /// once the game did try: a tick found another value there and put the
+    /// held one back. Only that Yes enables Save.
+    fn record_freeze_seen(&mut self, address: u32, seen: Seen) -> Result<Reply, String> {
+        let tried = self.put_back.get(&address).copied().unwrap_or(0);
+        if seen == Seen::Yes && tried == 0 {
+            return refused(
+                "seen",
+                &format!(
+                    "the game has not tried to change {address:#06x} yet (the freeze has not \
+                     had to put it back), so it cannot be confirmed: play on until the game \
+                     would change it, for example lose a life, then answer"
+                ),
+            );
+        }
+        self.seen.insert(address, seen);
+        let text = match seen {
+            Seen::Yes => format!(
+                "Noted: the value stayed fixed when the game tried to change it (put back \
+                 {tried} times). You can save this as a cheat."
+            ),
+            Seen::No => "Noted: the value did not stay fixed. It is not saved as a cheat: \
+                         unfreeze it, then try another place or restore the original."
+                .into(),
+            Seen::Unsure => "Noted: not sure. Play on and watch; it can be saved only after \
+                             you answer yes."
+                .into(),
+        };
+        ok(
+            text,
+            json!({"event": "seen", "address": format!("{address:#06x}"), "kind": KIND_FREEZE,
+                   "seen": format!("{seen:?}").to_lowercase(), "put_back": tried}),
         )
     }
 
@@ -819,6 +865,13 @@ impl Workshop {
             .get(&address)
             .copied()
             .unwrap_or(KIND_SET_ONCE);
+        let tried = self.put_back.get(&address).copied().unwrap_or(0);
+        if kind == KIND_FREEZE && tried == 0 {
+            return refused(
+                "save",
+                &format!("{address:#06x}: the game never tried to change the frozen value"),
+            );
+        }
         let core_sha256 = session
             .core_identity()
             .map(|c| {
@@ -842,8 +895,9 @@ impl Workshop {
             evidence: if kind == KIND_FREEZE {
                 format!(
                     "Held {address:#06x} at {n} in this session (best effort while the game \
-                     ran, every write read back); asked \"Did the game change?\", the answer \
-                     was yes."
+                     ran, every write read back); the game changed it and the freeze put it \
+                     back {tried} times; asked \"Did the value stay fixed when the game tried \
+                     to change it?\", the answer was yes."
                 )
             } else {
                 format!(
@@ -1048,6 +1102,7 @@ mod tests {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
+            put_back: BTreeMap::new(),
         }
     }
 
@@ -1090,5 +1145,37 @@ mod tests {
         }
         assert_eq!(w.held_here(0x8002, 1), None);
         assert_eq!(w.held_here(0x7ffe, 2), None);
+    }
+
+    #[test]
+    fn a_freeze_is_confirmed_only_after_the_game_tried_to_change_it() {
+        let mut w = idle();
+        let a = 0x85cc;
+        w.last_set.insert(a, Value::U8(7));
+        w.last_kind.insert(a, KIND_FREEZE);
+        w.put_back.insert(a, 0);
+        // Yes before the game tried: refused, nothing recorded.
+        let r = w.record_seen(a, Seen::Yes).unwrap();
+        assert_eq!(
+            r.json["refused"].as_str().map(|t| t.contains("not tried")),
+            Some(true)
+        );
+        assert_eq!(w.seen.get(&a), None);
+        // No and Not sure are recorded but never enable Save.
+        for s in [Seen::No, Seen::Unsure] {
+            let r = w.record_seen(a, s).unwrap();
+            assert_eq!(r.json["kind"], KIND_FREEZE);
+            assert_eq!(w.seen.get(&a), Some(&s));
+        }
+        // The game changed it and a tick put it back: now Yes is taken.
+        w.put_back.insert(a, 1);
+        let r = w.record_seen(a, Seen::Yes).unwrap();
+        assert!(r.text.contains("stayed fixed"), "{}", r.text);
+        assert_eq!(w.seen.get(&a), Some(&Seen::Yes));
+        // A set-once place keeps the W2 question.
+        w.last_set.insert(0x8000, Value::U8(1));
+        w.last_kind.insert(0x8000, KIND_SET_ONCE);
+        let r = w.record_seen(0x8000, Seen::Yes).unwrap();
+        assert!(r.text.contains("the game changed"), "{}", r.text);
     }
 }

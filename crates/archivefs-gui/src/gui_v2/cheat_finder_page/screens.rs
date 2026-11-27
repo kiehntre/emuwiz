@@ -609,15 +609,28 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
         }
     }
     if let Some(address) = &page.last_set {
-        ui.label(format!(
-            "Did the game change after setting {address}? (Resume the game to look.)"
-        ));
-        ui.horizontal(|ui| {
-            for (text, seen) in [
+        let answers = if page.last_freeze {
+            ui.label(format!(
+                "Did the value stay fixed when the game tried to change it? (Play until the \
+                 game would change {address}, for example lose a life, then answer.)"
+            ));
+            [
+                ("Yes, it stayed fixed", Seen::Yes),
+                ("No, it changed", Seen::No),
+                ("Not sure", Seen::Unsure),
+            ]
+        } else {
+            ui.label(format!(
+                "Did the game change after setting {address}? (Resume the game to look.)"
+            ));
+            [
                 ("Yes, it changed", Seen::Yes),
                 ("Nothing changed", Seen::No),
                 ("Not sure", Seen::Unsure),
-            ] {
+            ]
+        };
+        ui.horizontal(|ui| {
+            for (text, seen) in answers {
                 let chosen = page.seen == Some(seen);
                 if ui
                     .add_enabled(!page.waiting, egui::SelectableLabel::new(chosen, text))
@@ -647,7 +660,12 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             }
         });
         if page.seen != Some(Seen::Yes) {
-            ui.weak("Save is offered only after \"Yes, it changed\".");
+            ui.weak(if page.last_freeze {
+                "Save is offered only after \"Yes, it stayed fixed\", once the game has tried \
+                 to change the value."
+            } else {
+                "Save is offered only after \"Yes, it changed\"."
+            });
         }
     }
     if ui
