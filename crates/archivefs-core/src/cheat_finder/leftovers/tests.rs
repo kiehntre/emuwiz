@@ -77,14 +77,23 @@ fn a_left_behind_folder_is_listed_and_listing_changes_nothing() {
     let (_t, p) = parent();
     let (name, token) = left_behind(&p);
     let l = list_leftovers(&p).unwrap();
-    assert_eq!(l.leftovers.len(), 1);
+    assert_eq!(l.leftovers.len(), 1, "{l:?}");
     assert_eq!(l.leftovers[0].name, name);
     assert_eq!(l.leftovers[0].token, token);
     assert!(l.leftovers[0].age >= LEFTOVER_MIN_AGE);
     assert_eq!(l.leftovers[0].counts.files, 2); // marker + log
     assert!(p.join(&name).join("scratch/retroarch.log").exists());
-    // Listing twice gives the same answer: nothing was taken or changed.
-    assert_eq!(list_leftovers(&p).unwrap(), l);
+    // Listing twice gives the same answer (apart from the age, which moves
+    // on with the clock): nothing was taken or changed.
+    let again = list_leftovers(&p).unwrap();
+    let without_age = |l: &Listing| {
+        let mut l = l.clone();
+        for x in &mut l.leftovers {
+            x.age = Duration::ZERO;
+        }
+        l
+    };
+    assert_eq!(without_age(&again), without_age(&l));
 }
 
 #[test]
