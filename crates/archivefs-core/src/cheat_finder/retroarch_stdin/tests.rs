@@ -3081,3 +3081,263 @@ mod controller_profiles {
         }
     }
 }
+
+// ---------------- R0 lock-down and core identity (W1b) ----------------
+
+mod r0 {
+    use std::path::Path;
+
+    use super::super::session::{CoreIdentity, UNBOUND_HOTKEYS, generated_config};
+
+    /// Owner O4 / rev 3 R0: the menu, save slots and emulator actions are
+    /// locked down in every session's generated config (write sessions
+    /// included), with every bind form of each hotkey.
+    #[test]
+    fn every_r0_lock_down_key_is_in_the_session_config() {
+        let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+        let has = |line: &str| generated.lines().filter(|l| *l == line).count() == 1;
+        for hotkey in [
+            "menu_toggle",
+            "state_slot_increase",
+            "state_slot_decrease",
+            "save_state",
+            "load_state",
+            "reset",
+            "cheat_toggle",
+            "cheat_index_plus",
+            "cheat_index_minus",
+            "disk_eject_toggle",
+            "disk_next",
+            "disk_prev",
+            "desktop_menu_toggle",
+            "pause_toggle",
+            "frame_advance",
+            "rewind",
+            "exit_emulator",
+            "close_content",
+        ] {
+            assert!(UNBOUND_HOTKEYS.contains(&hotkey), "{hotkey}");
+            for suffix in ["", "_btn", "_axis", "_mbtn"] {
+                let line = format!("input_{hotkey}{suffix} = \"nul\"");
+                assert!(has(&line), "{line}");
+            }
+        }
+        for line in [
+            "savestate_auto_index = \"false\"",
+            "savestate_auto_save = \"false\"",
+            "savestate_auto_load = \"false\"",
+            "input_menu_toggle_gamepad_combo = \"0\"",
+            "input_quit_gamepad_combo = \"0\"",
+            "input_overlay_enable = \"false\"",
+            "quick_menu_show_save_load_state = \"false\"",
+            "quick_menu_show_cheats = \"false\"",
+            "apply_cheats_after_load = \"false\"",
+            "rewind_enable = \"false\"",
+            "run_ahead_enabled = \"false\"",
+        ] {
+            assert!(has(line), "{line}");
+        }
+    }
+
+    fn files() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let core = t.path().join("core.so");
+        let options = t.path().join("options.cfg");
+        std::fs::write(&core, b"core bytes").unwrap();
+        std::fs::write(&options, b"a = \"1\"\n").unwrap();
+        (t, core, options)
+    }
+
+    #[test]
+    fn the_core_identity_holds_until_a_file_changes() {
+        let (_t, core, options) = files();
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        assert!(id.core_unchanged() && id.options_unchanged());
+        assert!(id.options_sha256.is_some());
+        std::fs::write(&options, b"a = \"2\"\n").unwrap();
+        assert!(!id.options_unchanged());
+        assert!(id.core_unchanged());
+    }
+
+    #[test]
+    fn a_replaced_or_rewritten_core_is_seen() {
+        let (t, core, options) = files();
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        // Replaced by rename (another inode), same bytes.
+        let other = t.path().join("other.so");
+        std::fs::write(&other, b"core bytes").unwrap();
+        std::fs::rename(&other, &core).unwrap();
+        assert!(!id.core_unchanged());
+        // Rewritten in place (same inode, new change time).
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&core, b"core bytes").unwrap();
+        assert!(!id.core_unchanged());
+        // Removed.
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        std::fs::remove_file(&core).unwrap();
+        assert!(!id.core_unchanged());
+    }
+
+    #[test]
+    fn options_that_were_absent_must_stay_absent_and_a_linked_core_is_refused() {
+        let (t, core, _) = files();
+        let none = t.path().join("none.cfg");
+        let id = CoreIdentity::record(&core, &none).unwrap();
+        assert_eq!(id.options_sha256, None);
+        assert!(id.options_unchanged());
+        std::fs::write(&none, b"x").unwrap();
+        assert!(!id.options_unchanged());
+        let link = t.path().join("link.so");
+        std::os::unix::fs::symlink(&core, &link).unwrap();
+        assert!(CoreIdentity::record(&link, &none).is_err());
+    }
+}
+
+// ---------------- write batch over the link (W1b) ----------------
+
+mod batch_link {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    use super::super::link::Link;
+    use super::super::protocol::{MemoryReply, Status};
+    use crate::cheat_finder::write::{
+        Batch, Canary, SessionIdentity, Value, WriteKind, WriteReply, WriteRequest,
+    };
+
+    const SESSION: &str = "session-0123456789abcdef";
+
+    fn batch() -> Batch {
+        let request = WriteRequest {
+            session: SESSION.into(),
+            address: 0x5c78,
+            value: Value::U8(3),
+            kind: WriteKind::SetOnce,
+        };
+        let identity = SessionIdentity {
+            session: SESSION.into(),
+            system: "zx_spectrum".into(),
+            basename: "meteor".into(),
+            crc32: 0x5f82_7fbc,
+        };
+        let canary = Canary {
+            address: 0,
+            bytes: vec![0xf3, 0xaf, 0x11, 0xff],
+        };
+        Batch::for_test(request, "spectrum-48k-fuse", identity, canary).unwrap()
+    }
+
+    const PAUSED: &str = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
+
+    /// A link whose stdout already holds `output`; returns RetroArch's stdin
+    /// end so the test can read exactly what was sent.
+    fn link(output: &str) -> (Link, std::io::PipeReader, std::io::PipeWriter) {
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(output.as_bytes()).unwrap();
+        (Link::new(stdin_w, out_r), stdin_r, out_w)
+    }
+
+    fn sent(stdin: &mut std::io::PipeReader, len: usize) -> String {
+        let mut buf = vec![0; len];
+        stdin.read_exact(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn a_batch_is_sent_whole_and_its_six_replies_pass_verify() {
+        let b = batch();
+        let replies = format!(
+            "{PAUSED}core noise line\nREAD_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 5c78 1\nREAD_CORE_MEMORY 5c78 03\n{PAUSED}"
+        );
+        let (mut l, mut stdin, _out) = link(&replies);
+        let x = l.exchange_batch(&b, Duration::from_secs(2));
+        assert_eq!(sent(&mut stdin, b.text().len()), b.text());
+        let r = x.replies.unwrap();
+        assert_eq!(x.raw.len(), 6, "noise is not a reply: {:?}", x.raw);
+        assert_eq!(
+            r.write,
+            WriteReply::Written {
+                address: 0x5c78,
+                count: 1
+            }
+        );
+        assert!(matches!(r.status_before, Status::Content(_)));
+        let ok = b.verify(&r).unwrap();
+        assert_eq!(ok.before, vec![7]);
+        assert!(l.broken().is_none());
+    }
+
+    #[test]
+    fn a_missing_reply_times_out_and_breaks_the_link() {
+        let b = batch();
+        let (mut l, mut stdin, _out) = link(&format!("{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\n"));
+        let x = l.exchange_batch(&b, Duration::from_millis(200));
+        assert!(matches!(
+            x.replies,
+            Err(archivefs_memscan::BackendError::Timeout)
+        ));
+        assert_eq!(x.raw.len(), 2);
+        assert!(l.broken().is_some());
+        sent(&mut stdin, b.text().len());
+        // Nothing more is sent on a broken link.
+        let again = l.exchange_batch(&b, Duration::from_millis(50));
+        assert!(again.replies.is_err() && again.raw.is_empty());
+        drop(l);
+        let mut rest = Vec::new();
+        stdin.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "sent after the link broke: {rest:?}");
+    }
+
+    #[test]
+    fn a_reply_out_of_order_or_malformed_breaks_the_link() {
+        let b = batch();
+        // A read reply where the write reply belongs.
+        let (mut l, _stdin, _out) = link(&format!(
+            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
+             READ_CORE_MEMORY 5c78 03\n"
+        ));
+        let x = l.exchange_batch(&b, Duration::from_secs(2));
+        assert!(x.replies.is_err());
+        assert!(l.broken().is_some());
+        // A write reply with leading zeros is not RetroArch's format.
+        let (mut l, _stdin, _out) = link(&format!(
+            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 05c78 1\n"
+        ));
+        assert!(
+            l.exchange_batch(&b, Duration::from_secs(2))
+                .replies
+                .is_err()
+        );
+        assert!(l.broken().is_some());
+    }
+
+    #[test]
+    fn a_refused_write_is_a_reply_that_verify_rejects() {
+        let b = batch();
+        let (mut l, _stdin, _out) = link(&format!(
+            "{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 5c78 -1 descriptor data is readonly\n\
+             READ_CORE_MEMORY 5c78 07\n{PAUSED}"
+        ));
+        let r = l
+            .exchange_batch(&b, Duration::from_secs(2))
+            .replies
+            .unwrap();
+        assert!(matches!(r.write, WriteReply::Refused { .. }));
+        assert!(matches!(r.read_back, MemoryReply::Bytes { .. }));
+        assert!(b.verify(&r).is_err());
+    }
+
+    #[test]
+    fn a_stray_write_reply_in_a_read_session_is_never_taken_as_another_reply() {
+        // Before W1b a WRITE_CORE_MEMORY line was noise; now it is a reply,
+        // so one arriving where a read reply is expected is out of order.
+        let (mut l, _stdin, _out) = link("WRITE_CORE_MEMORY 5c78 1\n");
+        assert!(l.expect_memory(Duration::from_secs(1), 0x5c78).is_err());
+        assert!(l.broken().is_some());
+    }
+}

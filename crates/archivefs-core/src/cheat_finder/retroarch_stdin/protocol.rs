@@ -11,6 +11,9 @@
 //!   ` -1 <message>`, then `\n`.
 //! - `GET_STATUS PAUSED|PLAYING <system>,<basename>,crc32=<%lx>\n`, or
 //!   `GET_STATUS CONTENTLESS` with **no** newline.
+//! - `WRITE_CORE_MEMORY <addr %x> <count %u>\n` or `... -1 <message>\n`
+//!   (parsed in [`crate::cheat_finder::write::parse_write`]; only a gated
+//!   write batch sends one, never a [`Request`]).
 //! - `VERSION` answers with the bare version number and `\n`.
 //! - `PAUSE_TOGGLE`, `FRAMEADVANCE` and `QUIT` do not answer.
 
@@ -22,6 +25,7 @@ pub const CONTENTLESS: &str = "GET_STATUS CONTENTLESS";
 
 const MEMORY_PREFIX: &str = "READ_CORE_MEMORY ";
 const STATUS_PREFIX: &str = "GET_STATUS ";
+const WRITE_PREFIX: &str = "WRITE_CORE_MEMORY ";
 
 /// A command the adapter sends. There is deliberately no write, cheat,
 /// save-state or load-state command here.
@@ -84,7 +88,9 @@ pub enum Parsed<T> {
 
 /// True if `line` starts like any reply this adapter can receive.
 pub fn looks_like_reply(line: &str) -> bool {
-    line.starts_with(MEMORY_PREFIX) || line.starts_with(STATUS_PREFIX)
+    line.starts_with(MEMORY_PREFIX)
+        || line.starts_with(STATUS_PREFIX)
+        || line.starts_with(WRITE_PREFIX)
 }
 
 /// `%x`: lowercase hex, no prefix, no leading zeros (except a lone `0`), at most 8 digits.

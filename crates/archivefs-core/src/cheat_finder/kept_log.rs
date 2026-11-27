@@ -55,6 +55,19 @@ fn is_kept_log(name: &str) -> bool {
 /// Writes `text` (cut to [`KEPT_LOG_LIMIT`] bytes, keeping its end) to
 /// `dir/<session>.log`. Returns the file's path, or why it was not kept.
 pub fn keep(dir: &Path, session: &str, text: &str) -> Result<PathBuf, String> {
+    keep_as(dir, session, ".log", text)
+}
+
+/// Phase 2 R3: a write session's serious-failure evidence, in
+/// `dir/<session>.write-evidence.log`, kept the same way as [`keep`] (new
+/// file only, never overwritten or deleted, redacted, and counted in the
+/// same [`KEPT_LOGS_MAX`] allowance). A session keeps at most one: its
+/// write lock closes on the first serious failure.
+pub fn keep_evidence(dir: &Path, session: &str, text: &str) -> Result<PathBuf, String> {
+    keep_as(dir, session, ".write-evidence.log", text)
+}
+
+fn keep_as(dir: &Path, session: &str, suffix: &str, text: &str) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err(format!("{} is not an absolute path", dir.display()));
     }
@@ -91,7 +104,7 @@ pub fn keep(dir: &Path, session: &str, text: &str) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    let path = dir.join(format!("{session}.log"));
+    let path = dir.join(format!("{session}{suffix}"));
     let text = redact_credentials(text);
     let bytes = text.as_bytes();
     let start = bytes.len().saturating_sub(KEPT_LOG_LIMIT);
@@ -326,5 +339,28 @@ mod tests {
         assert!(keep(dir.path(), "../session-1", "x").is_err());
         assert!(keep(dir.path(), "other", "x").is_err());
         assert!(keep(Path::new("relative"), "session-1", "x").is_err());
+    }
+
+    #[test]
+    fn write_evidence_is_its_own_file_beside_the_log_and_counts_in_the_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let log = keep(&logs, "session-00ff", "crash").unwrap();
+        let ev = keep_evidence(&logs, "session-00ff", "evidence\n").unwrap();
+        assert_eq!(ev, logs.join("session-00ff.write-evidence.log"));
+        assert_ne!(ev, log);
+        assert_eq!(fs::read_to_string(&ev).unwrap(), "evidence\n");
+        assert_eq!(
+            fs::metadata(&ev).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(keep_evidence(&logs, "session-00ff", "again").is_err());
+        assert!(keep_evidence(&logs, "../session-1", "x").is_err());
+        for i in 2..KEPT_LOGS_MAX {
+            keep(&logs, &format!("session-{i:04x}"), "x").unwrap();
+        }
+        // 50 files now (49 logs + 1 evidence): no more of either.
+        assert!(keep_evidence(&logs, "session-ffff", "x").is_err());
+        assert!(keep(&logs, "session-fffe", "x").is_err());
     }
 }

@@ -483,12 +483,15 @@ impl WriteGate<'_> {
 /// One atomic batch (R2): the exact text and what each reply must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
-    pub request: WriteRequest,
-    pub profile_id: String,
-    pub identity: SessionIdentity,
-    pub canary: Canary,
+    // Private: a batch exists only through [`Batch::build`], so the link,
+    // which sends only a `Batch`, can send no write text the gate and the
+    // renderer did not make.
+    request: WriteRequest,
+    profile_id: String,
+    identity: SessionIdentity,
+    canary: Canary,
     /// The whole batch, sent as one pipe write.
-    pub text: String,
+    text: String,
 }
 
 /// The six replies of a batch, in order, as the link parsed them.
@@ -535,6 +538,37 @@ pub struct Evidence {
     pub replies: String,
     pub canary: Canary,
     pub reason: String,
+}
+
+impl Evidence {
+    /// The kept text ([`crate::cheat_finder::kept_log::keep_evidence`]).
+    /// `at` is the caller's time stamp. Plain lines, one field each; the
+    /// command text and replies are shown exactly, one line per line.
+    pub fn render(&self, at: &str) -> String {
+        let indent = |text: &str| -> String { text.lines().map(|l| format!("  {l}\n")).collect() };
+        format!(
+            "EmuWiz Cheat Workshop: a write was stopped (serious failure)\n\
+             time: {at}\nsession: {}\nprofile: {}\n\
+             game: system {}, basename {}, crc32 {:08x}\n\
+             request: {:?} at {:#x}, value {:?}\n\
+             machine check: {:#x} {:02x?}\nreason: {}\n\
+             The write lock is closed for the rest of this session.\n\
+             command text:\n{}replies:\n{}",
+            self.session,
+            self.profile_id,
+            self.identity.system,
+            self.identity.basename,
+            self.identity.crc32,
+            self.request.kind,
+            self.request.address,
+            self.request.value,
+            self.canary.address,
+            self.canary.bytes,
+            self.reason,
+            indent(&self.command_text),
+            indent(&self.replies),
+        )
+    }
 }
 
 /// A serious failure: the write lock must close (R3).
@@ -611,6 +645,29 @@ impl Batch {
             canary,
             text,
         })
+    }
+
+    /// The whole batch text, for the one pipe write.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn request(&self) -> &WriteRequest {
+        &self.request
+    }
+
+    /// A batch with a given canary span and bytes, for tests outside this
+    /// module (the real profiles have none until W1c).
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        request: WriteRequest,
+        profile_id: &str,
+        identity: SessionIdentity,
+        canary: Canary,
+    ) -> Result<Self, Refusal> {
+        let span = Span::of(canary.address, canary.bytes.len() as u32);
+        let bytes = canary.bytes.clone();
+        Self::build_with_canary(request, profile_id, identity, canary, span, &bytes)
     }
 
     /// R2: every reply exactly as expected, else a serious failure.

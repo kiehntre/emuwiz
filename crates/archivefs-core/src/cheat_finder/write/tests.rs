@@ -555,4 +555,17 @@ fn evidence_keeps_the_request_the_bytes_and_the_replies() {
     assert_eq!(e.command_text, b.text);
     assert_eq!(e.canary, canary());
     assert!(e.replies.contains("5c78") && e.reason == "read-back differs");
+    let text = e.render("2026-11-27T10:00:00Z");
+    for part in [
+        "time: 2026-11-27T10:00:00Z",
+        "session: session-0123456789abcdef",
+        "crc32 5f827fbc",
+        "SetOnce at 0x5c78",
+        "reason: read-back differs",
+        "write lock is closed",
+        "  WRITE_CORE_MEMORY 5c78 03\n",
+        "replies:\n  WRITE_CORE_MEMORY 5c78 1\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
 }

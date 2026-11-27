@@ -398,6 +398,85 @@ pub fn seed_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(hash.finalize().into()))
 }
 
+/// R0 core identity (Phase 2 W1b, design rev 3 §4 R0): what the session
+/// started with, re-checked before every write batch (R2.2).
+///
+/// - The core file's SHA-256 is recorded once, just before RetroArch starts
+///   (and loads it). Every batch then re-checks the file's identity cheaply
+///   ([`FileStamp`]: device, inode, size, modification and change times): a
+///   replaced file has another inode, a rewritten one new times, and the
+///   change time cannot be set back without root. A full re-hash on every
+///   50 ms freeze tick would cost more than the tick.
+/// - The generated core-options file is small and is fully re-hashed on
+///   every batch. `None`: the session wrote none (so none may appear).
+/// - Read without following links, like the seed: a core that is a link is
+///   refused for writing (the record fails), never followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreIdentity {
+    pub core: PathBuf,
+    pub core_sha256: [u8; 32],
+    core_stamp: FileStamp,
+    pub options: PathBuf,
+    pub options_sha256: Option<[u8; 32]>,
+}
+
+/// A file's identity as `stat` reports it, without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !m.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+impl CoreIdentity {
+    /// Records the core and options files. The core's stamp is taken before
+    /// and after hashing and must agree, so the hash is of the file stamped.
+    pub fn record(core: &Path, options: &Path) -> Result<Self, String> {
+        let before = FileStamp::of(core)?;
+        let core_sha256 =
+            seed_fingerprint(core)?.ok_or_else(|| format!("{} is missing", core.display()))?;
+        if FileStamp::of(core)? != before {
+            return Err(format!("{} changed while it was read", core.display()));
+        }
+        Ok(Self {
+            core: core.to_path_buf(),
+            core_sha256,
+            core_stamp: before,
+            options: options.to_path_buf(),
+            options_sha256: seed_fingerprint(options)?,
+        })
+    }
+
+    /// The core file is still the one recorded. Any error is "changed".
+    pub fn core_unchanged(&self) -> bool {
+        FileStamp::of(&self.core).is_ok_and(|s| s == self.core_stamp)
+    }
+
+    /// The options file still hashes as recorded (or is still absent).
+    pub fn options_unchanged(&self) -> bool {
+        seed_fingerprint(&self.options).is_ok_and(|h| h == self.options_sha256)
+    }
+}
+
 pub(super) fn seed_check(
     path: Option<&Path>,
     before: &Option<Result<Option<[u8; 32]>, String>>,
@@ -976,6 +1055,8 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("auto_remaps_enable", "\"false\"".into()),
         ("game_specific_options", "\"false\"".into()),
         ("pause_nonactive", "\"false\"".into()),
+        // An on-screen overlay can carry a menu button (O4, rev 3 R0).
+        ("input_overlay_enable", "\"false\"".into()),
         ("savestate_auto_save", "\"false\"".into()),
         ("savestate_auto_load", "\"false\"".into()),
         ("savestate_auto_index", "\"false\"".into()),
@@ -1235,6 +1316,9 @@ pub struct FinderSession {
     seed_path: Option<PathBuf>,
     /// The seed's SHA-256 before the session started.
     seed_before: Option<Result<Option<[u8; 32]>, String>>,
+    /// R0: the core and options files as RetroArch was started with them.
+    /// `Err`: they could not be recorded, so the session can never write.
+    core_identity: Result<CoreIdentity, String>,
 }
 
 impl FinderSession {
@@ -1262,6 +1346,18 @@ impl FinderSession {
         let env = launch
             .environment
             .pairs(&launch.scratch.join("home"), bus.address());
+        // R0: recorded just before RetroArch starts and loads the core. A
+        // failure does not stop a read-only session; it only means this
+        // session can never write (logged once).
+        let core_identity = CoreIdentity::record(
+            &launch.core,
+            &launch
+                .scratch
+                .join("core-options/retroarch-core-options.cfg"),
+        );
+        if let Err(why) = &core_identity {
+            log::info!("cheat finder: core identity not recorded, no writes: {why}");
+        }
         let (mut child, stdin, stdout) = match FinderChild::spawn(&launch.program, &args, &env) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1281,6 +1377,7 @@ impl FinderSession {
                 seed,
                 seed_path: launch.seed_config.clone(),
                 seed_before,
+                core_identity,
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1303,6 +1400,11 @@ impl FinderSession {
 
     pub fn backend(&mut self) -> &mut RetroArchStdinBackend {
         &mut self.backend
+    }
+
+    /// R0 core identity, or why it could not be recorded (no writes then).
+    pub fn core_identity(&self) -> Result<&CoreIdentity, &str> {
+        self.core_identity.as_ref().map_err(String::as_str)
     }
 
     pub fn seed(&self) -> &SeedOutcome {

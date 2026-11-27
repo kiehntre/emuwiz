@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_memscan::BackendError;
 
+use crate::cheat_finder::write::{Batch, BatchReplies, parse_write};
+
 use super::protocol::{
     CONTENTLESS, MemoryReply, Parsed, Request, Status, clip, looks_like_reply, parse_memory,
     parse_status, parse_version,
@@ -146,6 +148,15 @@ fn deliver(tx: &SyncSender<Event>, noise: &Mutex<Noise>, dropped: &AtomicBool, l
     }
 }
 
+/// What [`Link::exchange_batch`] got back.
+#[derive(Debug)]
+pub struct BatchExchange {
+    /// The six parsed replies, or why the link stopped (it is then broken).
+    pub replies: Result<BatchReplies, BackendError>,
+    /// Every reply line received for the batch, in order, as evidence.
+    pub raw: Vec<String>,
+}
+
 pub struct Link {
     writer: Box<dyn Write + Send>,
     events: Receiver<Event>,
@@ -244,14 +255,69 @@ impl Link {
     ) -> Result<T, BackendError> {
         self.check()?;
         let line = self.next_reply(Instant::now() + timeout, on_version)?;
-        match parse(&line) {
+        self.interpret(&line, parse)
+    }
+
+    fn interpret<T>(
+        &mut self,
+        line: &str,
+        parse: fn(&str) -> Parsed<T>,
+    ) -> Result<T, BackendError> {
+        match parse(line) {
             Parsed::Reply(reply) => Ok(reply),
             Parsed::Malformed(why) => Err(self.fail(BackendError::Protocol(why))),
             Parsed::NotThisReply => Err(self.fail(BackendError::Protocol(format!(
                 "a reply arrived out of order: {}",
-                clip(&line)
+                clip(line)
             )))),
         }
+    }
+
+    /// One reply of a batch before `deadline`, its raw line kept in `raw`.
+    fn batch_reply<T>(
+        &mut self,
+        deadline: Instant,
+        parse: fn(&str) -> Parsed<T>,
+        raw: &mut Vec<String>,
+    ) -> Result<T, BackendError> {
+        self.check()?;
+        let line = self.next_reply(deadline, |_| {})?;
+        raw.push(line.clone());
+        self.interpret(&line, parse)
+    }
+
+    /// Sends a gated write [`Batch`] as ONE pipe write (at most 4095 bytes,
+    /// below the pipe's atomic size and RetroArch's one read per poll), then
+    /// takes its six replies in order within one `timeout` (owner O1: 2 s).
+    /// Nothing else is sent meanwhile: the link is `&mut`. Any failure marks
+    /// the link broken for the rest of the session (a later batch cannot be
+    /// sent), and the raw reply lines are kept for the evidence record.
+    pub fn exchange_batch(&mut self, batch: &Batch, timeout: Duration) -> BatchExchange {
+        let mut raw = Vec::new();
+        let replies = self.exchange(batch, Instant::now() + timeout, &mut raw);
+        BatchExchange { replies, raw }
+    }
+
+    fn exchange(
+        &mut self,
+        batch: &Batch,
+        deadline: Instant,
+        raw: &mut Vec<String>,
+    ) -> Result<BatchReplies, BackendError> {
+        self.check()?;
+        let sent = self
+            .writer
+            .write_all(batch.text().as_bytes())
+            .and_then(|()| self.writer.flush());
+        sent.map_err(|e| self.fail(BackendError::Transport(e.to_string())))?;
+        Ok(BatchReplies {
+            status_before: self.batch_reply(deadline, parse_status, raw)?,
+            canary: self.batch_reply(deadline, parse_memory, raw)?,
+            pre_read: self.batch_reply(deadline, parse_memory, raw)?,
+            write: self.batch_reply(deadline, parse_write, raw)?,
+            read_back: self.batch_reply(deadline, parse_memory, raw)?,
+            status_after: self.batch_reply(deadline, parse_status, raw)?,
+        })
     }
 
     pub fn expect_status(&mut self, timeout: Duration) -> Result<Status, BackendError> {
