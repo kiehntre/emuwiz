@@ -235,6 +235,13 @@ pub(crate) const TEST_PROFILE: &str = "test-only-writable";
 
 /// Write is measured [M] and enabled for this profile (R2.2). Only the
 /// Spectrum 48K on Fuse in W1; Game Boy on gambatte follows in W7.
+/// W4 (§7): scratch savestates are offered per core only after a measured
+/// round trip with the verification bytes serialized by the core. Measured
+/// for Fuse 48K (RetroArch 1.21.0, 2026-11-27); nothing else yet.
+pub fn profile_may_savestate(profile_id: &str) -> bool {
+    profile_may_write(profile_id)
+}
+
 pub fn profile_may_write(profile_id: &str) -> bool {
     #[cfg(test)]
     if profile_id == TEST_PROFILE {

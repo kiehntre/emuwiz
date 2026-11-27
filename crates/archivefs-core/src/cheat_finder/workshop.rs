@@ -1,7 +1,8 @@
 //! Phase 2 W2: Set value, Read again, Restore original, per-session undo,
 //! "Did the game change?" and saved cheats (design rev 3 §5.1, §6, §8,
 //! §9, §11). W3: Freeze / Unfreeze, a held value written again on every
-//! freeze tick while the game runs, best effort (§5.1-5.3). Fuse 48K only.
+//! freeze tick while the game runs, best effort (§5.1-5.3). W4: one scratch
+//! savestate, saved and restored only when confirmed (§7). Fuse 48K only.
 //!
 //! **Tier A, for the reviewer.** Nothing here builds write text or touches
 //! the link: every change is one [`FinderSession::write_once`] (session
@@ -25,8 +26,10 @@ use super::kept_log;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
 use super::script::{Command, Name, Seen};
+use super::state_op::{self, MIN_DIFFERING, SlotFile, StateFailure};
 use super::write::{
-    Order, SessionState, Value, WriteKind, WriteRequest, profile_may_write, write_allowlist,
+    Order, SessionState, Value, WriteKind, WriteRequest, profile_may_savestate, profile_may_write,
+    write_allowlist,
 };
 use super::write_op::WriteOutcome;
 
@@ -87,6 +90,21 @@ pub struct Workshop {
     /// and the freeze put it back (kept after Unfreeze). A freeze can be
     /// confirmed only once this is above zero.
     put_back: BTreeMap<u32, u64>,
+    /// W4: the one scratch state, once confirmed saved.
+    state: Option<SavedState>,
+    /// W4: RAM read while the game ran, just before the latest pause.
+    live: Option<(u32, Vec<u8>)>,
+    /// W4 §7: a restore was not confirmed; only Stop or one more restore.
+    state_unknown: bool,
+}
+
+/// W4: a saved scratch state and what proves a restore of it.
+#[derive(Debug, Clone)]
+struct SavedState {
+    file: SlotFile,
+    /// The verification set: address and value at the save.
+    set: Vec<(u32, u8)>,
+    at: Instant,
 }
 
 fn value_of(bytes: &[u8]) -> Option<Value> {
@@ -156,6 +174,9 @@ impl Workshop {
             last_tick: None,
             last_kind: BTreeMap::new(),
             put_back: BTreeMap::new(),
+            state: None,
+            live: None,
+            state_unknown: false,
         }
     }
 
@@ -190,6 +211,8 @@ impl Workshop {
                 | Command::Apply(_)
                 | Command::Freeze { .. }
                 | Command::Unfreeze { .. }
+                | Command::SaveState
+                | Command::RestoreState
         )
     }
 
@@ -234,6 +257,8 @@ impl Workshop {
                 self.freeze(session, address, v, "freeze")
             }
             Command::Unfreeze { address } => self.unfreeze(session, address),
+            Command::SaveState => self.save_state(session),
+            Command::RestoreState => self.restore_state(session),
             _ => Err("not a workshop command".into()),
         }
     }
@@ -703,6 +728,243 @@ impl Workshop {
         Ok(())
     }
 
+    /// RAM of the profile's writable regions (one region for Fuse 48K),
+    /// read while paused. `(base, bytes)`.
+    fn read_ram(&self, session: &mut FinderSession) -> Result<(u32, Vec<u8>), String> {
+        let span = write_allowlist(self.profile_id)
+            .first()
+            .copied()
+            .ok_or("this machine has no writable memory map")?;
+        let (start, end) = (span.start, span.end);
+        let mut out = Vec::with_capacity((end - u64::from(start)) as usize);
+        let mut at = u64::from(start);
+        while at < end {
+            let n = (end - at).min(1024) as usize;
+            let r = session
+                .backend()
+                .read(at, n)
+                .map_err(|e| format!("memory could not be read ({e})"))?;
+            if r.bytes.len() != n {
+                return Err("memory could not be read whole".into());
+            }
+            out.extend_from_slice(&r.bytes);
+            at += n as u64;
+        }
+        Ok((start, out))
+    }
+
+    fn paused(session: &mut FinderSession) -> bool {
+        matches!(session.backend().is_paused(), Ok(true))
+    }
+
+    /// Releases every freeze (§7: before any save or restore) and says so.
+    fn release_for_state(&mut self, session: &mut FinderSession) -> Option<String> {
+        let n = session.release_all();
+        self.frozen.clear();
+        (n > 0).then(|| format!("Stopped holding {n} values first."))
+    }
+
+    fn state_failure(&mut self, event: &str, f: StateFailure) -> Result<Reply, String> {
+        match f {
+            StateFailure::Refused(why) => refused(event, &why),
+            StateFailure::Serious { reason, replies } => {
+                let text = format!(
+                    "EmuWiz Cheat Workshop: a scratch state operation failed\nsession: {}\n\
+                     profile: {}\nreason: {reason}\nThe write lock is closed for the rest of this \
+                     session.\nreplies:\n  {}\n",
+                    self.session_id,
+                    self.profile_id,
+                    replies.join("\n  ")
+                );
+                let why = self.stop(&reason, &text);
+                ok(
+                    why.clone(),
+                    json!({"event": event, "written": false, "stopped": why}),
+                )
+            }
+        }
+    }
+
+    /// W4 §7: called by the driver just before a command that pauses the
+    /// game, while it is still running: one read of the writable RAM. The
+    /// save compares it with the paused RAM to find live bytes, so a save
+    /// never runs the game past the pause (owner 2026-11-27).
+    pub fn sample_before_pause(&mut self, session: &mut FinderSession) {
+        if self.available.is_err() || !profile_may_savestate(self.profile_id) {
+            return;
+        }
+        if matches!(session.backend().is_paused(), Ok(false)) {
+            self.live = self.read_ram(session).ok();
+        }
+    }
+
+    /// W4 §7 Save, at exactly the paused frame: paused, freezes released;
+    /// the paused RAM is compared with the sample taken while the game ran
+    /// just before the pause; then, with no frame run, SAVE_STATE, the slot
+    /// file confirmed and hashed, and the verification set read again.
+    /// Never resumes or steps the game.
+    fn save_state(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+        const EV: &str = "save-state";
+        if !profile_may_savestate(self.profile_id) {
+            return refused(EV, "scratch states are not available for this machine yet");
+        }
+        if let Err(why) = self.ready(session) {
+            return refused(EV, &why);
+        }
+        let Some((base, before)) = self.live.clone() else {
+            return refused(
+                EV,
+                "EmuWiz needs to see the game running just before the pause to pick the bytes \
+                 that prove a restore: resume, then pause where you want to save. Nothing was \
+                 saved and the game did not move",
+            );
+        };
+        let released = self.release_for_state(session);
+        let after = match self.read_ram(session) {
+            Ok((b2, r)) if b2 == base && r.len() == before.len() => r,
+            Ok(_) => return refused(EV, "memory could not be read whole"),
+            Err(why) => return refused(EV, &why),
+        };
+        let edited: Vec<u32> = self.originals.keys().copied().collect();
+        let Some(set) = state_op::verification_set(base, &before, &after, &edited) else {
+            return refused(
+                EV,
+                "the game hardly changed its memory just before the pause, so a restore could \
+                 not be proved later. Nothing was saved and the game did not move: resume, then \
+                 pause again during play",
+            );
+        };
+        let file = match session.save_state(BATCH_TIMEOUT) {
+            Ok(f) => f,
+            Err(f) => return self.state_failure(EV, f),
+        };
+        // Still paused and no frame run since `after`: the set must read the
+        // same now, or the save is not trusted.
+        for &(a, v) in &set {
+            let same = matches!(session.backend().read(u64::from(a), 1),
+                                Ok(r) if r.bytes == [v]);
+            if !same {
+                return refused(
+                    EV,
+                    "the game's memory moved during the save, so the state is not used; save \
+                     again",
+                );
+            }
+        }
+        let sha: String = file.sha256[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let text = format!(
+            "{}Saved a scratch state ({} bytes, sha256 {sha}…) with {} check bytes. Restore \
+             state goes back to it; a new save replaces it.",
+            released.map(|r| r + " ").unwrap_or_default(),
+            file.len,
+            set.len()
+        );
+        let json = json!({"event": EV, "saved": true, "bytes": file.len, "check_bytes": set.len(),
+                          "sha256": sha});
+        self.state = Some(SavedState {
+            file,
+            set,
+            at: Instant::now(),
+        });
+        ok(text, json)
+    }
+
+    /// W4 §7 Restore: preconditions in order (paused, freezes released; the
+    /// slot file's hash unchanged; at least 4 check bytes differ), then the
+    /// load, confirmed only by reading back the whole set with the canary.
+    /// Confirmed: every recorded original is cleared (another timeline).
+    /// Not confirmed: writing is off and the game state is not known; only
+    /// Stop or one more restore remain.
+    fn restore_state(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+        const EV: &str = "restore-state";
+        let Some(saved) = self.state.clone() else {
+            return refused(EV, "no scratch state was saved in this session");
+        };
+        if let Err(why) = &self.available {
+            return refused(EV, &format!("not available in this session ({why})"));
+        }
+        if self.stopped.is_some() && !self.state_unknown {
+            let why = self.stopped.clone().unwrap_or_default();
+            return refused(
+                EV,
+                &format!("changing values is off for this session ({why})"),
+            );
+        }
+        let released = self.release_for_state(session);
+        if !Self::paused(session) {
+            return refused(EV, "pause the game first");
+        }
+        match state_op::hash_file(&saved.file.path) {
+            Ok(h) if h == saved.file.sha256 => {}
+            Ok(_) => return refused(EV, "the saved state's file changed, so it is not used"),
+            Err(why) => return refused(EV, &format!("the saved state's file: {why}")),
+        }
+        let differing = saved
+            .set
+            .iter()
+            .filter(|&&(a, v)| {
+                !matches!(session.backend().read(u64::from(a), 1), Ok(r) if r.bytes == [v])
+            })
+            .count();
+        if differing < MIN_DIFFERING {
+            return refused(
+                EV,
+                "nothing has changed since the save, so a restore cannot be proved; play on a \
+                 little first",
+            );
+        }
+        let retry = self.state_unknown;
+        match session.load_state(&saved.set, retry, BATCH_TIMEOUT) {
+            Ok(()) => {
+                let cleared = self.originals.len();
+                self.originals.clear();
+                self.undo.clear();
+                self.last_set.clear();
+                self.last_kind.clear();
+                self.seen.clear();
+                self.put_back.clear();
+                // Another timeline: the next save needs a new running sample.
+                self.live = None;
+                self.state_unknown = false;
+                let mut text = format!(
+                    "{}Restored the scratch state from {} s ago: all {} check bytes read back as \
+                     saved.",
+                    released.map(|r| r + " ").unwrap_or_default(),
+                    saved.at.elapsed().as_secs(),
+                    saved.set.len()
+                );
+                if cleared > 0 {
+                    text.push_str(
+                        " Originals were cleared by the state restore: values changed before it \
+                         are not put back.",
+                    );
+                }
+                if self.stopped.is_some() {
+                    text.push_str(" Changing values stays off for this session.");
+                }
+                ok(
+                    text,
+                    json!({"event": EV, "restored": true, "check_bytes": saved.set.len(),
+                           "originals_cleared": cleared, "game": "known"}),
+                )
+            }
+            Err(StateFailure::Refused(why)) => refused(EV, &why),
+            Err(f) => {
+                self.state_unknown = true;
+                let mut reply = self.state_failure(EV, f)?;
+                reply.text.push_str(
+                    " The game's state is not known: Stop, or try Restore state once more.",
+                );
+                reply.json["game"] = json!("unknown");
+                reply.json["retry_restore"] = json!(true);
+                Ok(reply)
+            }
+        }
+    }
+
     fn writes(&self) -> Reply {
         let rows: Vec<serde_json::Value> = self
             .originals
@@ -738,7 +1000,11 @@ impl Workshop {
         };
         Reply {
             text,
-            json: json!({"event": "writes", "changes": rows, "undo": self.undo.len()}),
+            // W3 nit: Undo is offered only when its change is not held.
+            json: json!({"event": "writes", "changes": rows, "undo": self.undo.len(),
+            "undo_ready": self.undo.last().is_some_and(|d| {
+                self.held_here(d.address, d.before.len() as u32).is_none()
+            })}),
         }
     }
 
@@ -916,11 +1182,16 @@ impl Workshop {
             saved_at: cheat_store::now_secs(),
         };
         let label = cheat.memory_label();
+        // W3 nit (owner 2026-11-27): a freeze says what was confirmed for it.
+        let seen_words = if kind == KIND_FREEZE {
+            "it stayed fixed when the game tried to change it"
+        } else {
+            "you saw it change the game"
+        };
         match store.add(&key, cheat) {
             Ok(()) => ok(
                 format!(
-                    "Saved \"{}\" ({label}; you saw it change the game). It is never \
-                     applied by itself.",
+                    "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.",
                     name.as_str(),
                 ),
                 json!({"event": "save", "saved": true, "name": name.as_str(),
@@ -1103,6 +1374,9 @@ mod tests {
             last_tick: None,
             last_kind: BTreeMap::new(),
             put_back: BTreeMap::new(),
+            state: None,
+            live: None,
+            state_unknown: false,
         }
     }
 

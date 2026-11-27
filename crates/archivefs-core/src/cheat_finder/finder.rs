@@ -769,6 +769,8 @@ impl Search {
             | Command::Save { .. }
             | Command::Freeze { .. }
             | Command::Unfreeze { .. }
+            | Command::SaveState
+            | Command::RestoreState
             | Command::Saved
             | Command::Apply(_) => Err("changing values is not available here".into()),
             Command::Quit => Ok(Reply {
@@ -1534,6 +1536,11 @@ impl FinderRun {
     pub fn run(&mut self, cmd: &Command) -> Result<Reply, String> {
         if Workshop::is_workshop(cmd) {
             return self.workshop.run(&mut self.session, cmd);
+        }
+        if !matches!(cmd, Command::Play) {
+            // W4: any of these may pause the game; sample it first while it
+            // still runs (read-only; nothing when writing is not offered).
+            self.workshop.sample_before_pause(&mut self.session);
         }
         let mut b = ProfiledBackend::new(self.session.backend(), &self.regions);
         self.search.run(&mut b, cmd)

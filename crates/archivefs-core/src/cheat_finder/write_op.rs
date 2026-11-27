@@ -109,9 +109,11 @@ pub(crate) fn write_once(
     // machine, sequential, in this same operation and under the same lock;
     // if it fails, nothing is written. Only a freeze tick may find the game
     // running (§5.1). The batch's own checks after the write stay as well.
-    if let Err((reason, replies)) = pre_check(
+    if let Err((reason, replies)) = identity_check(
         link,
-        &batch,
+        batch.profile_id(),
+        batch.identity(),
+        batch.canary(),
         machine_from_content,
         request.kind != WriteKind::FreezeTick,
         timeout.min(BATCH_TIMEOUT),
@@ -146,16 +148,16 @@ pub(crate) fn write_once(
 /// write may therefore take up to two waits of at most [`BATCH_TIMEOUT`]
 /// each: this check, then the batch (O1's 2 s is per exchange; the batch's
 /// own wait is never shortened, so its write is always verified).
-fn pre_check(
+/// Also used before a scratch savestate is saved or loaded (W4).
+pub(crate) fn identity_check(
     link: &mut Link,
-    batch: &Batch,
+    profile_id: &str,
+    identity: &SessionIdentity,
+    canary: &Canary,
     machine_from_content: bool,
     need_pause: bool,
     timeout: Duration,
 ) -> Result<(), (String, Vec<String>)> {
-    let profile_id = batch.profile_id();
-    let identity = batch.identity();
-    let canary = batch.canary();
     let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
         return Err((
             "this profile has no RAM fact, so nothing is written".into(),

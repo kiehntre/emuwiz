@@ -13,6 +13,7 @@ pub mod profiles;
 pub mod retroarch_stdin;
 pub mod scratch_cleanup;
 pub mod script;
+pub mod state_op;
 pub mod workshop;
 pub mod write;
 pub mod write_op;

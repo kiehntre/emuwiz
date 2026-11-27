@@ -1143,3 +1143,73 @@ fn freeze_needs_no_pause_and_a_stopped_tick_shows_every_freeze_released() {
     assert!(!page.changed[0].held);
     assert_eq!(page.workshop_line.as_ref().map(|l| l.1), Some(true));
 }
+
+#[test]
+fn a_scratch_state_is_saved_paused_and_restored_only_after_the_question() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    assert_eq!(page.act(Action::RestoreState), None, "nothing saved yet");
+    assert!(!page.confirm_restore);
+    page.act(Action::ResumeGame);
+    page.on_event(answer(3, ok("play")));
+    assert_eq!(page.act(Action::SaveState), None, "needs a pause");
+    page.act(Action::PauseGame);
+    page.on_event(answer(3, ok("pause")));
+    assert_eq!(
+        page.act(Action::SaveState),
+        Some(Effect::Send(Command::SaveState))
+    );
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "save-state", "saved": true, "check_bytes": 32,
+                     "text": "Saved a scratch state"}),
+        ),
+    ));
+    assert_eq!(page.state_saved.as_deref(), Some("Saved a scratch state"));
+    // Restore asks first; Cancel sends nothing.
+    assert_eq!(page.act(Action::RestoreState), None);
+    assert!(page.confirm_restore);
+    assert_eq!(page.act(Action::CancelRestore), None);
+    assert!(!page.confirm_restore);
+    page.act(Action::RestoreState);
+    assert_eq!(
+        page.act(Action::ConfirmRestore),
+        Some(Effect::Send(Command::RestoreState))
+    );
+    // Not confirmed: the state is not known, writing is off; only one more
+    // restore (or Stop) is offered.
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "restore-state", "written": false, "stopped": "not confirmed",
+                     "game": "unknown", "retry_restore": true}),
+        ),
+    ));
+    assert!(page.writing_stopped && page.restore_retry);
+    assert_eq!(page.game_state, GameState::Unknown);
+    page.on_event(answer(3, reply(json!({"event": "writes", "changes": []}))));
+    assert_eq!(page.act(Action::SetAt("0x85cc".into())), None);
+    page.act(Action::RestoreState);
+    assert_eq!(
+        page.act(Action::ConfirmRestore),
+        Some(Effect::Send(Command::RestoreState)),
+        "one more restore, though the state is not known"
+    );
+    let follow = page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "restore-state", "restored": true, "check_bytes": 32,
+                     "originals_cleared": 1, "game": "known"}),
+        ),
+    ));
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    assert!(!page.restore_retry);
+    assert_eq!(page.game_state, GameState::Paused);
+    assert_eq!(page.last_set, None);
+    // W3 nit: Undo follows the finder's word on whether it can be undone.
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "writes", "changes": [], "undo": 1, "undo_ready": false})),
+    ));
+    assert!(!page.undo_ready);
+}

@@ -1095,6 +1095,12 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("savestate_auto_save", "\"false\"".into()),
         ("savestate_auto_load", "\"false\"".into()),
         ("savestate_auto_index", "\"false\"".into()),
+        // W4 §7: the slot is fixed and its file name exact (measured:
+        // `<scratch>/states/<content stem>.state`).
+        ("state_slot", "\"0\"".into()),
+        ("sort_savestates_enable", "\"false\"".into()),
+        ("sort_savestates_by_content_enable", "\"false\"".into()),
+        ("savestate_thumbnail_enable", "\"false\"".into()),
         ("autosave_interval", "\"0\"".into()),
         ("savefiles_in_content_dir", "\"false\"".into()),
         ("savestates_in_content_dir", "\"false\"".into()),
@@ -1630,6 +1636,87 @@ impl FinderSession {
                 span: Span::of(h.address, h.value.width()),
             })
             .collect()
+    }
+
+    /// W4: this session's slot file path (slot 0 in its scratch folder).
+    pub fn state_slot_path(&self) -> Option<PathBuf> {
+        self.content_copy
+            .as_deref()
+            .and_then(crate::cheat_finder::state_op::slot_path)
+    }
+
+    /// W4 §7: save a scratch savestate. Only while writing is bound and the
+    /// lock is open, with nothing held. A serious failure closes the lock.
+    pub fn save_state(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::cheat_finder::state_op::SlotFile, crate::cheat_finder::state_op::StateFailure>
+    {
+        use crate::cheat_finder::state_op::{self, StateFailure};
+        let refuse = |why: &str| Err(StateFailure::Refused(why.into()));
+        if !self.held.is_empty() {
+            return refuse("held values must be released first");
+        }
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(StateFailure::Refused(format!(
+                "writes are off for this session: {reason}"
+            )));
+        }
+        let Some(path) = self.state_slot_path() else {
+            return refuse("this session has no slot path");
+        };
+        let Some(bound) = self.write_bound.as_ref() else {
+            return refuse("writing has not been bound to this game and machine");
+        };
+        let b = state_op::Bound {
+            profile_id: &bound.profile_id,
+            identity: &bound.identity,
+            canary: &bound.canary,
+            machine_from_content: bound.machine_from_content,
+        };
+        let out = state_op::save_state(self.backend.link_mut(), &b, &path, timeout);
+        if let Err(StateFailure::Serious { reason, .. }) = &out {
+            self.write_lock.close(reason);
+        }
+        out
+    }
+
+    /// W4 §7: load the slot and confirm it by the verification set. Allowed
+    /// while the lock is open, or once more after an unconfirmed restore
+    /// (`retry`); anything not confirmed closes the lock for good.
+    pub fn load_state(
+        &mut self,
+        set: &[(u32, u8)],
+        retry: bool,
+        timeout: Duration,
+    ) -> Result<(), crate::cheat_finder::state_op::StateFailure> {
+        use crate::cheat_finder::state_op::{self, StateFailure};
+        if !self.held.is_empty() {
+            return Err(StateFailure::Refused(
+                "held values must be released first".into(),
+            ));
+        }
+        if !self.write_lock.is_open() && !retry {
+            return Err(StateFailure::Refused(
+                "writes are off for this session".into(),
+            ));
+        }
+        let Some(bound) = self.write_bound.as_ref() else {
+            return Err(StateFailure::Refused(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        };
+        let b = state_op::Bound {
+            profile_id: &bound.profile_id,
+            identity: &bound.identity,
+            canary: &bound.canary,
+            machine_from_content: bound.machine_from_content,
+        };
+        let out = state_op::load_state(self.backend.link_mut(), &b, set, timeout);
+        if let Err(StateFailure::Serious { reason, .. }) = &out {
+            self.write_lock.close(reason);
+        }
+        out
     }
 
     /// W3: what the session holds now.

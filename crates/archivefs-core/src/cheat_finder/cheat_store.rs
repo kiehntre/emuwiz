@@ -431,11 +431,23 @@ impl CheatStore {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("the cheat store lock could not be opened: {e}"))?;
-        // SAFETY: flock on a descriptor we own.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("another EmuWiz window is saving cheats, so nothing was saved".into());
+        // A child process being started elsewhere in EmuWiz holds a copy of
+        // every descriptor until it runs its program, so a lock just
+        // released can look held for a moment: retry briefly (200 ms).
+        for _ in 0..20 {
+            // SAFETY: flock on a descriptor we own.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Lock(f));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EWOULDBLOCK)
+                && e.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(format!("the cheat store lock could not be taken: {e}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(Lock(f))
+        Err("another EmuWiz window is saving cheats, so nothing was saved".into())
     }
 
     fn game_path(&self, key: &GameKey) -> PathBuf {

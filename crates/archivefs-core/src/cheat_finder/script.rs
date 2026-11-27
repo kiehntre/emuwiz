@@ -99,6 +99,11 @@ pub enum Command {
     Unfreeze {
         address: Option<u32>,
     },
+    // ---- Phase 2 W4: one scratch savestate (§7). ----
+    /// `save-state`: save the game's state in this session's scratch slot.
+    SaveState,
+    /// `restore-state` (or `load-state`): go back to it, confirmed.
+    RestoreState,
     /// `saved`: the cheats kept for this game (never applied by themselves).
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
@@ -194,9 +199,9 @@ impl fmt::Display for ParseError {
             ),
             Self::ReadOnly(word) => write!(
                 f,
-                "\"{word}\" is not something the finder does: it never pokes, resets, or saves \
-                 or loads a state. To change one value, pause the game and use set; to hold one, \
-                 use freeze."
+                "\"{word}\" is not something the finder does: it never pokes, resets, or loads a \
+                 file. To change one value, pause the game and use set; to hold one, use freeze; \
+                 save-state keeps a scratch state."
             ),
             Self::Usage {
                 command,
@@ -240,6 +245,9 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
 Holding a value (Spectrum 48K; best effort, while the game runs):
   freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
+A scratch state (Spectrum 48K, game paused; this session only):
+  save-state                   keep the game's state now (one; a new save replaces it)
+  restore-state                go back to it, checked; changes since are undone
   help                      show this
   quit                      close the finder
 Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
@@ -247,15 +255,7 @@ Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
 const START_USAGE: &str = "start <type> unknown | start <type> exact <n>";
 
 /// Words people might try that would change the game.
-const WRITE_WORDS: [&str; 7] = [
-    "write",
-    "poke",
-    "lock",
-    "load",
-    "load-state",
-    "save-state",
-    "reset",
-];
+const WRITE_WORDS: [&str; 5] = ["write", "poke", "lock", "load", "reset"];
 
 /// Parses one line. `Ok(None)` for a blank or comment-only line. `ty` is
 /// the current search's type, needed to read a number for `exact`,
@@ -370,7 +370,7 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
             }
         }),
         "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
-        | "apply" | "freeze" | "unfreeze" => {
+        | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state" => {
             return parse_workshop(word.as_str(), rest, ty).map(Some);
         }
         _ => return Err(ParseError::Unknown(first.to_string())),
@@ -390,6 +390,8 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         "saved" => ("saved", "saved"),
         "freeze" => ("freeze", "freeze <address> <n> [u8|u16]"),
         "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
+        "save-state" => ("save-state", "save-state"),
+        "restore-state" | "load-state" => ("restore-state", "restore-state"),
         _ => ("apply", "apply <n>"),
     };
     let usage_err = |problem: String| ParseError::Usage {
@@ -446,6 +448,8 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
             address: address(a)?,
         },
         ("undo-write", []) => Command::UndoWrite,
+        ("save-state", []) => Command::SaveState,
+        ("restore-state" | "load-state", []) => Command::RestoreState,
         ("writes", []) => Command::Writes,
         ("saved", []) => Command::Saved,
         ("seen", [a, s]) => Command::Seen {
@@ -736,6 +740,11 @@ mod tests {
             Command::Unfreeze { address: None }
         );
         assert!(HELP.contains("freeze <address> <n>"));
+        assert_eq!(one("save-state", None), Command::SaveState);
+        assert_eq!(one("restore-state", None), Command::RestoreState);
+        assert_eq!(one("load-state", None), Command::RestoreState);
+        assert!(parse_line("save-state 3", None).is_err());
+        assert!(HELP.contains("save-state") && HELP.contains("restore-state"));
     }
 
     #[test]

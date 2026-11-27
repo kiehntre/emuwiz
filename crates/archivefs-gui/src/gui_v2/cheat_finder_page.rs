@@ -48,6 +48,12 @@ pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a 
      you changed is put back before the game closes. Saved cheats are never applied by \
      themselves.";
 
+/// W4, the scratch state section (design rev 3 §7).
+pub(super) const STATE_NOTE: &str = "Save the game's state here to come back to it in this \
+     session (Spectrum 48K, game paused). The state is saved exactly where you paused; pause \
+     during play, as EmuWiz picks the bytes that prove a restore from the moment before. A restore is checked; if it cannot be confirmed, \
+     changing values turns off for this session.";
+
 /// W3, shown before the first freeze (design rev 3 §5.1, §11).
 pub(super) const FREEZE_NOTE: &str = "Freeze keeps writing the value while the game runs, up to \
      20 times a second. It is best effort: the game can still change it between writes. Every \
@@ -291,6 +297,15 @@ pub(super) enum Action {
     FreezeAt(String),
     /// "Unfreeze" one held place.
     UnfreezeAt(String),
+    // ---- W4: one scratch state ----
+    /// "Save scratch state".
+    SaveState,
+    /// "Restore scratch state…": asks first.
+    RestoreState,
+    /// "Restore" in that question.
+    ConfirmRestore,
+    /// "Cancel" in that question.
+    CancelRestore,
 }
 
 /// One place this session changed, as the finder's `writes` reply says.
@@ -441,6 +456,14 @@ pub(super) struct FinderPage {
     pub seen: Option<Seen>,
     /// W3: the place last set was frozen (its own question, §8).
     pub last_freeze: bool,
+    /// W3 nit: the finder says its last change can be undone (not held).
+    pub undo_ready: bool,
+    /// W4: the finder's words for the saved scratch state, once saved.
+    pub state_saved: Option<String>,
+    /// W4: "Restore scratch state…" was clicked; the question is shown.
+    pub confirm_restore: bool,
+    /// W4 §7: a restore was not confirmed; only Stop or one more restore.
+    pub restore_retry: bool,
     pub cheat_name: String,
     pub saved: Option<Vec<SavedRow>>,
 }
@@ -488,6 +511,10 @@ impl FinderPage {
             last_set: None,
             seen: None,
             last_freeze: false,
+            undo_ready: false,
+            state_saved: None,
+            confirm_restore: false,
+            restore_retry: false,
             cheat_name: String::new(),
             saved: None,
         }
@@ -680,6 +707,27 @@ impl FinderPage {
                 self.command(&format!("freeze {address} {value} {}", self.width()))
             }
             Action::UnfreezeAt(address) => self.command(&format!("unfreeze {address}")),
+            Action::SaveState => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("save-state")
+            }
+            Action::RestoreState => {
+                self.confirm_restore = self.state_saved.is_some();
+                None
+            }
+            Action::CancelRestore => {
+                self.confirm_restore = false;
+                None
+            }
+            Action::ConfirmRestore => {
+                self.confirm_restore = false;
+                if !paused && !self.restore_retry {
+                    return need_pause(self);
+                }
+                self.command("restore-state")
+            }
             Action::RestoreAt(address) => {
                 if !paused {
                     return need_pause(self);
@@ -760,7 +808,23 @@ impl FinderPage {
             self.writing_stopped = true;
         }
         match sent {
+            Command::SaveState if j["saved"] == true => {
+                self.state_saved = Some(reply.text.clone());
+            }
+            Command::RestoreState => {
+                if j["restored"] == true {
+                    self.restore_retry = false;
+                    self.last_set = None;
+                    self.seen = None;
+                    self.game_state = GameState::Paused;
+                } else if j["game"] == "unknown" {
+                    // Never report a state it may not be in.
+                    self.restore_retry = true;
+                    self.game_state = GameState::Unknown;
+                }
+            }
             Command::Writes => {
+                self.undo_ready = j["undo_ready"] != false;
                 self.changed = j["changes"]
                     .as_array()
                     .map(|rows| {
@@ -817,6 +881,7 @@ impl FinderPage {
         }
         self.workshop_line = Some((reply.text.clone(), warn));
         let changed = j["written"] == true
+            || j["restored"] == true
             || j.get("stopped").is_some()
             || j["event"] == "unfreeze"
             || j["held"] == false;

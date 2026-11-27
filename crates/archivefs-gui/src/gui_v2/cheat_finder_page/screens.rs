@@ -8,8 +8,8 @@ use eframe::egui::{self, RichText};
 use super::launch::{finder_args, game_head};
 use super::{
     Action, Answer, Availability, CANDIDATES_AT, FREEZE_NOTE, FinderPage, GAME_FOCUS_HINT,
-    GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, Scratch, Screen,
-    UNDO_NOTE, WORKSHOP_NOTE, thousands,
+    GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, STATE_NOTE,
+    Scratch, Screen, UNDO_NOTE, WORKSHOP_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -504,6 +504,60 @@ fn advanced(ui: &mut egui::Ui, page: &FinderPage) {
 /// change?", save and saved cheats. Drawn only when the finder said this
 /// session can change values (Spectrum 48K); every button is one finder
 /// command, and every line shown is the finder's own reply.
+/// W4 (§7, §11): one scratch state for this session. Save and Restore need
+/// the game paused; Restore asks first. After a restore that was not
+/// confirmed, only Restore (once more) and Stop are offered.
+fn scratch_state(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    idle: bool,
+    paused: bool,
+    click: &mut impl FnMut(Action),
+) {
+    ui.separator();
+    ui.strong("Scratch state");
+    ui.weak(STATE_NOTE);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(idle && paused, egui::Button::new("Save scratch state"))
+            .clicked()
+        {
+            click(Action::SaveState);
+        }
+        let may_restore =
+            page.state_saved.is_some() && !page.waiting && (page.restore_retry || (idle && paused));
+        if ui
+            .add_enabled(may_restore, egui::Button::new("Restore scratch state…"))
+            .clicked()
+        {
+            click(Action::RestoreState);
+        }
+    });
+    if page.confirm_restore {
+        ui.label(
+            "Go back to the saved state? Everything since the save is undone in the game, and \
+             values changed before it are not put back.",
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!page.waiting, egui::Button::new("Restore"))
+                .clicked()
+            {
+                click(Action::ConfirmRestore);
+            }
+            if ui.button("Cancel").clicked() {
+                click(Action::CancelRestore);
+            }
+        });
+    }
+    if page.restore_retry {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "The game's state is not known. Stop, or try Restore scratch state once more.",
+        );
+    }
+}
+
 fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     match &page.writing {
         Some(Err(why)) if page.running() => {
@@ -602,7 +656,10 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             });
         }
         if ui
-            .add_enabled(idle && paused, egui::Button::new("Undo my last change"))
+            .add_enabled(
+                idle && paused && page.undo_ready,
+                egui::Button::new("Undo my last change"),
+            )
             .clicked()
         {
             click(Action::UndoWrite);
@@ -668,6 +725,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             });
         }
     }
+    scratch_state(ui, page, idle, paused, click);
     if ui
         .add_enabled(
             !page.waiting,

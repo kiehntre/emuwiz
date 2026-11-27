@@ -3718,3 +3718,39 @@ fn live_fuse_48k_write_once() {
     let stop = session.stop();
     eprintln!("LIVE stop: {stop:?}");
 }
+
+#[test]
+fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
+    use super::protocol::parse_load_then_status;
+    let paused = || match parse_status("GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc") {
+        Parsed::Reply(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        parse_load_then_status(
+            "LOAD_STATE_SLOT 0GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc"
+        ),
+        Parsed::Reply((0, Some(paused())))
+    );
+    assert_eq!(
+        parse_load_then_status("LOAD_STATE_SLOT 12"),
+        Parsed::Reply((12, None))
+    );
+    for bad in [
+        "LOAD_STATE_SLOT ",
+        "LOAD_STATE_SLOT 00",
+        "LOAD_STATE_SLOT 0junk",
+        "LOAD_STATE_SLOT x",
+    ] {
+        assert!(
+            matches!(parse_load_then_status(bad), Parsed::Malformed(_)),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        parse_load_then_status("GET_STATUS PAUSED a,b,crc32=0"),
+        Parsed::NotThisReply
+    );
+    assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
+    assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}

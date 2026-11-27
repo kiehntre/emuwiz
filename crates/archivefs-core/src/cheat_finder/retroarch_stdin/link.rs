@@ -111,8 +111,8 @@ impl<W: Write + std::os::fd::AsFd> Write for BoundedPipe<W> {
 }
 
 use super::protocol::{
-    CONTENTLESS, MemoryReply, Parsed, Request, Status, clip, looks_like_reply, parse_memory,
-    parse_status, parse_version,
+    CONTENTLESS, MemoryReply, Parsed, Request, Status, clip, looks_like_reply,
+    parse_load_then_status, parse_memory, parse_status, parse_version,
 };
 
 /// Longest stdout line kept: a full `READ_CORE_MEMORY` reply for the largest
@@ -499,6 +499,27 @@ impl Link {
             read_back,
             status_after,
         })
+    }
+
+    /// W4: the reply to `LOAD_STATE_SLOT <slot>` with the `GET_STATUS` sent
+    /// right behind it (see [`parse_load_then_status`]). Any other line, or
+    /// another slot, breaks the link.
+    pub fn expect_load_then_status(
+        &mut self,
+        timeout: Duration,
+        slot: u32,
+    ) -> Result<Status, BackendError> {
+        let deadline = Instant::now() + timeout;
+        let (got, status) = self.expect(timeout, parse_load_then_status, |_| {})?;
+        if got != slot {
+            return Err(self.fail(BackendError::Protocol(format!(
+                "loaded slot {got}, not {slot}"
+            ))));
+        }
+        match status {
+            Some(s) => Ok(s),
+            None => self.expect_status(deadline.saturating_duration_since(Instant::now())),
+        }
     }
 
     pub fn expect_status(&mut self, timeout: Duration) -> Result<Status, BackendError> {

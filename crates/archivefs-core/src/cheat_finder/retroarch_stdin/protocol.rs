@@ -26,6 +26,7 @@ pub const CONTENTLESS: &str = "GET_STATUS CONTENTLESS";
 const MEMORY_PREFIX: &str = "READ_CORE_MEMORY ";
 const STATUS_PREFIX: &str = "GET_STATUS ";
 const WRITE_PREFIX: &str = "WRITE_CORE_MEMORY ";
+const LOAD_PREFIX: &str = "LOAD_STATE_SLOT ";
 
 /// A command the adapter sends. There is deliberately no write, cheat,
 /// save-state or load-state command here.
@@ -33,10 +34,18 @@ const WRITE_PREFIX: &str = "WRITE_CORE_MEMORY ";
 pub enum Request {
     Version,
     GetStatus,
-    ReadCoreMemory { address: u32, len: u32 },
+    ReadCoreMemory {
+        address: u32,
+        len: u32,
+    },
     PauseToggle,
     FrameAdvance,
     Quit,
+    /// W4: save to the current slot (the session forces slot 0). No reply.
+    SaveState,
+    /// W4: load a slot. Its reply has no newline (measured, RetroArch
+    /// 1.21.0) and is the same whether or not the load worked.
+    LoadStateSlot(u32),
 }
 
 impl Request {
@@ -51,6 +60,8 @@ impl Request {
             Self::PauseToggle => "PAUSE_TOGGLE\n".into(),
             Self::FrameAdvance => "FRAMEADVANCE\n".into(),
             Self::Quit => "QUIT\n".into(),
+            Self::SaveState => "SAVE_STATE\n".into(),
+            Self::LoadStateSlot(n) => format!("LOAD_STATE_SLOT {n}\n"),
         }
     }
 }
@@ -91,6 +102,41 @@ pub fn looks_like_reply(line: &str) -> bool {
     line.starts_with(MEMORY_PREFIX)
         || line.starts_with(STATUS_PREFIX)
         || line.starts_with(WRITE_PREFIX)
+        || line.starts_with(LOAD_PREFIX)
+}
+
+/// W4: the reply to `LOAD_STATE_SLOT <n>`, which RetroArch writes without a
+/// newline, so the status sent right behind it arrives on the same line:
+/// `LOAD_STATE_SLOT 0GET_STATUS PAUSED …` (measured, RetroArch 1.21.0).
+/// Gives the slot and, when it is there, the status that followed. A line
+/// with the slot alone (a later RetroArch that ends the reply) is accepted
+/// too; the status then comes on the next line.
+pub fn parse_load_then_status(line: &str) -> Parsed<(u32, Option<Status>)> {
+    let Some(rest) = line.strip_prefix(LOAD_PREFIX) else {
+        return Parsed::NotThisReply;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, tail) = rest.split_at(digits);
+    let slot = match n {
+        "" => None,
+        "0" => Some(0),
+        n if !n.starts_with('0') && n.len() <= 3 => n.parse().ok(),
+        _ => None,
+    };
+    let Some(slot) = slot else {
+        return Parsed::Malformed(format!("load reply without a slot: {}", clip(line)));
+    };
+    if tail.is_empty() {
+        return Parsed::Reply((slot, None));
+    }
+    match parse_status(tail) {
+        Parsed::Reply(status) => Parsed::Reply((slot, Some(status))),
+        Parsed::Malformed(why) => Parsed::Malformed(why),
+        Parsed::NotThisReply => Parsed::Malformed(format!(
+            "load reply followed by something else: {}",
+            clip(line)
+        )),
+    }
 }
 
 /// `%x`: lowercase hex, no prefix, no leading zeros (except a lone `0`), at most 8 digits.
