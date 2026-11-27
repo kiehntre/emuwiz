@@ -243,6 +243,7 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
     ] {
         assert!(!profile_may_write(id), "{id}");
         assert!(profile_canary(id).is_none(), "{id}");
+        assert!(profile_ram_fact(id).is_none(), "{id}");
     }
     assert!(write_allowlist("spectrum-128k-fuse").is_empty());
     assert_eq!(write_allowlist("game-boy-gambatte")[0].start, 0xc000);
@@ -429,8 +430,35 @@ fn the_batch_is_one_text_in_the_designed_order() {
 #[test]
 fn a_batch_needs_the_profiles_measured_canary_and_a_known_crc() {
     let req = || request(0x5c78, Value::U8(3), WriteKind::SetOnce);
-    // No measured canary yet: every real build is refused.
+    // The measured Fuse 48K canary: the test canary (another span) is
+    // refused, the measured one is accepted.
     let e = Batch::build(GateOk::for_test(req(), PROFILE), identity(), canary()).unwrap_err();
+    assert!(e.0.contains("not this machine's"), "{e:?}");
+    let measured = Canary {
+        address: 0x3868,
+        bytes: FUSE_48K_CANARY.to_vec(),
+    };
+    let b = Batch::build(
+        GateOk::for_test(req(), PROFILE),
+        identity(),
+        measured.clone(),
+    )
+    .unwrap();
+    assert!(b.text.contains("READ_CORE_MEMORY 3868 16\n"), "{}", b.text);
+    // One wrong byte, or the 128K ROM 1 bytes at that span, are refused.
+    let mut wrong = measured.clone();
+    wrong.bytes[15] = 0xC9;
+    assert!(Batch::build(GateOk::for_test(req(), PROFILE), identity(), wrong).is_err());
+    // Not the ROM alone: the 48K profile also needs P-RAMT = 0xFFFF (a 16K
+    // machine, measured, has 0x7FFF there).
+    assert_eq!(profile_ram_fact(PROFILE), Some((0x5cb4, &[0xff, 0xff][..])));
+    // Any other profile has no canary at all.
+    let e = Batch::build(
+        GateOk::for_test(req(), "spectrum-128k-fuse"),
+        identity(),
+        measured,
+    )
+    .unwrap_err();
     assert!(e.0.contains("not measured"), "{e:?}");
     let c = canary();
     let span = Span::of(0, 4);

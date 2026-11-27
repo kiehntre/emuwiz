@@ -22,6 +22,7 @@ use crate::cheat_finder::write::{
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
 /// on a serious failure, closes).
+#[derive(Clone, Copy)]
 pub struct GateInputs<'a> {
     pub session: &'a str,
     pub state: SessionState,

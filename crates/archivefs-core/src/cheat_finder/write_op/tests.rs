@@ -114,8 +114,14 @@ fn a_good_write_is_sent_once_and_verified() {
 }
 
 #[test]
-fn every_real_profile_is_still_refused_and_nothing_is_sent() {
-    for profile in ["spectrum-48k-fuse", "game-boy-gambatte", "nes-fceumm"] {
+fn every_other_profile_and_a_wrong_canary_are_refused_and_nothing_is_sent() {
+    // spectrum-48k-fuse: the test canary is not its measured one.
+    for profile in [
+        "spectrum-48k-fuse",
+        "spectrum-128k-fuse",
+        "game-boy-gambatte",
+        "nes-fceumm",
+    ] {
         let (mut l, stdin, _out) = link(&replies("03"));
         let mut lock = WriteLock::Open;
         assert!(

@@ -61,6 +61,10 @@ use super::backend::{RetroArchStdinBackend, StdinOptions};
 use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
+use crate::cheat_finder::write::{
+    Canary, SessionIdentity, WriteLock, WriteRequest, profile_canary, profile_ram_fact,
+};
+use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
 /// The only environment the child gets. Nothing is inherited. `HOME` and
 /// `DBUS_SESSION_BUS_ADDRESS` are not fields: they are always the session's
@@ -1431,6 +1435,115 @@ impl FinderSession {
     /// R0 core identity, or why it could not be recorded (no writes then).
     pub fn core_identity(&self) -> Result<&CoreIdentity, &str> {
         self.core_identity.as_ref().map_err(String::as_str)
+    }
+
+    /// Phase 2 W1c, R0: what this session's writes are bound to, read once
+    /// when writing starts: the game's identity from GET_STATUS (CRC32 of the
+    /// content file, never 0), the profile's canary, read at its exact span
+    /// and required to hold the measured bytes, and the profile's RAM fact
+    /// ([`profile_ram_fact`]; Fuse 48K: P-RAMT = 0xFFFF, so not a 16K
+    /// machine). `finder_session` is the
+    /// finder's own session id (the scratch folder name). Sends only reads.
+    pub fn write_binding(
+        &mut self,
+        finder_session: &str,
+        profile_id: &str,
+    ) -> Result<(SessionIdentity, Canary), String> {
+        use super::protocol::{MemoryReply, Request};
+        let Some((span, expected)) = profile_canary(profile_id) else {
+            return Err("writing is not available for this machine and core".into());
+        };
+        let status = self
+            .backend
+            .content_status()
+            .map_err(|e| format!("the game's status could not be read: {e}"))?;
+        if status.crc32 == 0 {
+            return Err("RetroArch reports no CRC for the game, so nothing is written".into());
+        }
+        let len = span.len() as u32;
+        let link = self.backend.link_mut();
+        link.send(&[Request::ReadCoreMemory {
+            address: span.start,
+            len,
+        }])
+        .map_err(|e| e.to_string())?;
+        let reply = link
+            .expect_memory(super::link::BATCH_TIMEOUT, span.start)
+            .map_err(|e| e.to_string())?;
+        let bytes = match reply {
+            MemoryReply::Bytes { bytes, .. } if bytes == expected => bytes,
+            MemoryReply::Bytes { .. } => {
+                return Err("this is not the machine the profile was measured on".into());
+            }
+            MemoryReply::Refused { message, .. } => {
+                return Err(format!("the machine check could not be read: {message}"));
+            }
+        };
+        // Not the ROM alone (owner 2026-11-27): a RAM fact the machine set.
+        let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
+            return Err("writing is not available for this machine and core".into());
+        };
+        link.send(&[Request::ReadCoreMemory {
+            address: fact_at,
+            len: fact.len() as u32,
+        }])
+        .map_err(|e| e.to_string())?;
+        match link
+            .expect_memory(super::link::BATCH_TIMEOUT, fact_at)
+            .map_err(|e| e.to_string())?
+        {
+            MemoryReply::Bytes { bytes, .. } if bytes == fact => {}
+            MemoryReply::Bytes { bytes, .. } => {
+                return Err(format!(
+                    "this machine's memory size is not the profile's ({fact_at:#x} holds \
+                     {bytes:02x?}), so nothing is written"
+                ));
+            }
+            MemoryReply::Refused { message, .. } => {
+                return Err(format!("the memory size could not be read: {message}"));
+            }
+        }
+        Ok((
+            SessionIdentity {
+                session: finder_session.to_string(),
+                system: status.system,
+                basename: status.basename,
+                crc32: status.crc32,
+            },
+            Canary {
+                address: span.start,
+                bytes,
+            },
+        ))
+    }
+
+    /// Phase 2 W1c: one write through [`write_once`], with this session's
+    /// own recorded core identity as the gate's core check (whatever the
+    /// caller put there is replaced), on this session's own link.
+    pub fn write_once(
+        &mut self,
+        lock: &mut WriteLock,
+        inputs: GateInputs<'_>,
+        request: &WriteRequest,
+        identity: SessionIdentity,
+        canary: Canary,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        let core = self
+            .core_identity
+            .as_ref()
+            .ok()
+            .map(|c| c as &dyn crate::cheat_finder::write::CoreCheck);
+        let inputs = GateInputs { core, ..inputs };
+        write_once(
+            self.backend.link_mut(),
+            lock,
+            &inputs,
+            request,
+            identity,
+            canary,
+            timeout,
+        )
     }
 
     pub fn seed(&self) -> &SeedOutcome {

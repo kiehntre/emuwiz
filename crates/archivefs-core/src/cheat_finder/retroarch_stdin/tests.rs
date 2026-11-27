@@ -2550,9 +2550,8 @@ fn only_real_files_are_copied_in() {
 /// Runs only when `EMUWIZ_FINDER_LIVE_SPEC` names a spec file (key=value
 /// lines: program, arg (repeatable), core, content, scratch, seed,
 /// firmware (repeatable), display, xdg_runtime_dir, path). Prints a report.
-#[test]
-#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
-fn live_fuse_session() {
+/// The launch a live spec file describes (see [`live_fuse_session`]).
+fn live_launch() -> super::session::FinderLaunch {
     let spec_path = std::env::var_os("EMUWIZ_FINDER_LIVE_SPEC").expect("EMUWIZ_FINDER_LIVE_SPEC");
     let spec = std::fs::read_to_string(spec_path).unwrap();
     let get = |k: &str| {
@@ -2573,7 +2572,7 @@ fn live_fuse_session() {
         .filter_map(|l| l.strip_prefix("firmware="))
         .map(PathBuf::from)
         .collect();
-    let launch = super::session::FinderLaunch {
+    super::session::FinderLaunch {
         program: PathBuf::from(get("program").unwrap()),
         program_args: args,
         core: PathBuf::from(get("core").unwrap()),
@@ -2592,8 +2591,22 @@ fn live_fuse_session() {
         quit_wait: super::QUIT_WAIT,
         term_wait: super::TERM_WAIT,
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
-        core_options: vec![CoreOption::FuseMachine(FuseMachine::Spectrum48K)],
-    };
+        // `machine=128k` in the spec: the 128K core option (a tape lets the
+        // option choose the machine; a snapshot chooses its own).
+        core_options: vec![CoreOption::FuseMachine(
+            if spec.lines().any(|l| l == "machine=128k") {
+                FuseMachine::Spectrum128K
+            } else {
+                FuseMachine::Spectrum48K
+            },
+        )],
+    }
+}
+
+#[test]
+#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
+fn live_fuse_session() {
+    let launch = live_launch();
     eprintln!(
         "LIVE env names: {:?}",
         launch
@@ -3506,4 +3519,179 @@ mod batch_link {
         assert!(l.expect_memory(Duration::from_secs(1), 0x5c78).is_err());
         assert!(l.broken().is_some());
     }
+}
+
+// ---------------- W1c: one live write through the real session ----------------
+
+/// W1c (owner 2026-11-27): the whole write path, end to end, on a real
+/// Fuse 48K session in the sandbox: the measured canary binds, a set-once
+/// 16-bit write and its restore go through `FinderSession::write_once`,
+/// refusals send nothing, a failed batch closes the write lock and keeps
+/// evidence, and the options file is unchanged until RetroArch stops.
+/// Spec as for [`live_fuse_session`], plus `evidence_dir=` (absolute).
+#[test]
+#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
+fn live_fuse_48k_write_once() {
+    use crate::cheat_finder::kept_log::keep_evidence;
+    use crate::cheat_finder::write::{
+        CoreCheck, Order, SessionState, Value, WriteKind, WriteLock, WriteRequest,
+    };
+    use crate::cheat_finder::write_op::{GateInputs, WriteOutcome};
+    const PROFILE: &str = "spectrum-48k-fuse";
+    const ID: &str = "session-0000000000w1c001";
+    let spec =
+        std::fs::read_to_string(std::env::var_os("EMUWIZ_FINDER_LIVE_SPEC").unwrap()).unwrap();
+    let evidence_dir = PathBuf::from(
+        spec.lines()
+            .find_map(|l| l.strip_prefix("evidence_dir="))
+            .expect("evidence_dir="),
+    );
+    let mut session = super::session::FinderSession::start(live_launch()).expect("start");
+    eprintln!("LIVE pid {}", session.pid());
+    let core = session.core_identity().expect("core recorded");
+    assert!(core.core_unchanged() && core.core_hash_unchanged() && core.options_unchanged());
+    eprintln!("LIVE core sha256 {:02x?}", &core.core_sha256()[..8]);
+    session.backend().pause().unwrap();
+    // `expect=refused`: a machine that is not a 48K Spectrum (e.g. 16K).
+    if spec.lines().any(|l| l == "expect=refused") {
+        let refused = session.write_binding(ID, PROFILE);
+        eprintln!("LIVE binding (expected refused): {refused:?}");
+        assert!(refused.is_err());
+        session.backend().resume().unwrap();
+        eprintln!("LIVE stop: {:?}", session.stop());
+        return;
+    }
+    let (identity, canary) = session.write_binding(ID, PROFILE).expect("binding");
+    eprintln!("LIVE binding {identity:?} canary {canary:?}");
+    assert_ne!(identity.crc32, 0);
+    let inputs = GateInputs {
+        session: ID,
+        state: SessionState::Active,
+        profile_id: PROFILE,
+        core: None, // replaced by the session's own record
+        byte_order: Some(Order::Little),
+        active: &[],
+        pause_confirmed: true,
+    };
+    let read2 =
+        |s: &mut super::session::FinderSession, a: u64| s.backend().read(a, 2).unwrap().bytes;
+    let mut lock = WriteLock::Open;
+    let req = |address: u32, value: Value, kind: WriteKind| WriteRequest {
+        session: ID.into(),
+        address,
+        value,
+        kind,
+    };
+    let u16le = |v: u16| Value::U16 {
+        value: v,
+        order: Order::Little,
+    };
+    let wait = Duration::from_secs(2);
+    // 1. Set once, paused.
+    let original = read2(&mut session, 0x8000);
+    let out = session.write_once(
+        &mut lock,
+        inputs,
+        &req(0x8000, u16le(0x1234), WriteKind::SetOnce),
+        identity.clone(),
+        canary.clone(),
+        wait,
+    );
+    eprintln!("LIVE set-once: {out:?}");
+    let WriteOutcome::Written(ok) = out else {
+        panic!("set-once not written")
+    };
+    assert_eq!(ok.before, original);
+    assert_eq!(read2(&mut session, 0x8000), vec![0x34, 0x12]);
+    // 2. Restore the original value.
+    let back = u16::from_le_bytes([original[0], original[1]]);
+    let out = session.write_once(
+        &mut lock,
+        inputs,
+        &req(0x8000, u16le(back), WriteKind::Restore),
+        identity.clone(),
+        canary.clone(),
+        wait,
+    );
+    eprintln!("LIVE restore: {out:?}");
+    assert!(matches!(out, WriteOutcome::Written(_)));
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 3. Refusals send nothing and leave the lock open: ROM, a page edge,
+    //    another session, running (not paused).
+    let rom0 = read2(&mut session, 0x0000);
+    for (r, why) in [
+        (req(0x0000, Value::U8(0), WriteKind::SetOnce), "ROM"),
+        (req(0x7fff, u16le(1), WriteKind::SetOnce), "page edge"),
+    ] {
+        let out = session.write_once(
+            &mut lock,
+            inputs,
+            &r,
+            identity.clone(),
+            canary.clone(),
+            wait,
+        );
+        eprintln!("LIVE refused ({why}): {out:?}");
+        assert!(matches!(out, WriteOutcome::Refused(_)), "{why}");
+    }
+    let running = GateInputs {
+        pause_confirmed: false,
+        ..inputs
+    };
+    let out = session.write_once(
+        &mut lock,
+        running,
+        &req(0x8000, u16le(1), WriteKind::SetOnce),
+        identity.clone(),
+        canary.clone(),
+        wait,
+    );
+    assert!(matches!(out, WriteOutcome::Refused(_)));
+    assert!(lock.is_open());
+    assert_eq!(read2(&mut session, 0x0000), rom0);
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 4. One frame step, then writing still works. (FRAMES is not checked:
+    //    Jet Set Willy does not run the ROM's frame interrupt, measured.)
+    let f0 = read2(&mut session, 0x5c78);
+    session.backend().frame_advance().unwrap();
+    let f1 = read2(&mut session, 0x5c78);
+    eprintln!("LIVE FRAMES {f0:02x?} -> {f1:02x?} (not checked)");
+    // 5. A failed batch: the identity's CRC is not this game's. The batch
+    //    writes the value already there (so memory is unchanged) and its
+    //    status replies fail the check: the lock closes, evidence is kept,
+    //    and nothing more is written.
+    let mut wrong = identity.clone();
+    wrong.crc32 ^= 1;
+    let now = read2(&mut session, 0x8000);
+    let same = u16::from_le_bytes([now[0], now[1]]);
+    let out = session.write_once(
+        &mut lock,
+        inputs,
+        &req(0x8000, u16le(same), WriteKind::SetOnce),
+        wrong,
+        canary.clone(),
+        wait,
+    );
+    let WriteOutcome::Failed { failure, evidence } = out else {
+        panic!("not failed")
+    };
+    eprintln!("LIVE failed batch: {failure:?}");
+    assert!(!lock.is_open());
+    let kept = keep_evidence(&evidence_dir, ID, &evidence.render("live")).expect("evidence kept");
+    eprintln!("LIVE evidence kept: {}", kept.display());
+    let out = session.write_once(
+        &mut lock,
+        inputs,
+        &req(0x8000, u16le(1), WriteKind::SetOnce),
+        identity.clone(),
+        canary.clone(),
+        wait,
+    );
+    assert!(matches!(out, WriteOutcome::Refused(_)));
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 6. The options file is unchanged until RetroArch stops.
+    assert!(session.core_identity().unwrap().options_unchanged());
+    session.backend().resume().unwrap();
+    let stop = session.stop();
+    eprintln!("LIVE stop: {stop:?}");
 }

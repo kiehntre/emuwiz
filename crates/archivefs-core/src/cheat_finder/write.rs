@@ -193,10 +193,13 @@ impl Span {
 /// Spectrum 48K (Fuse) RAM; the Game Boy WRAM bank 0 list is defined for W7
 /// but writing stays off for it ([`profile_may_write`]) until measured.
 ///
-/// A write must lie inside ONE region. The Fuse RAM is split at its 16 KiB
-/// pages until W1c measures the core's memory descriptors: RetroArch stops a
-/// write at a descriptor's end, so a value across a boundary could be half
-/// written before the read-back catches it.
+/// A write must lie inside ONE region. Fuse 48K: measured in W1c (ledger
+/// W1C-MEASUREMENTS-20261127.md) as one memory descriptor per 16 KiB page
+/// (0x0000 ROM, 0x4000, 0x8000, 0xC000 RAM; nothing from 0x10000). RetroArch
+/// stops a write at a descriptor's end (measured: a 2-byte write at 0x7FFF
+/// wrote only 0x7FFF and replied with count 1), so each page is its own
+/// region and a value may not cross a page edge. ROM is never allowed: the
+/// write command CAN change it (measured), the core's CPU cannot.
 pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
     const FUSE_48K: [Span; 3] = [
         Span {
@@ -250,16 +253,63 @@ pub struct Canary {
 }
 
 /// The span a profile's canary must be read from, and the bytes it must
-/// hold (they prove the machine, e.g. the 48K ROM rather than the 128K
-/// one). `None`: not measured yet, so no batch can be built. Filled in W1c
-/// from a measured run; until then writing is impossible for every profile.
+/// hold (they prove the machine). `None`: not measured, so no batch can be
+/// built: every profile but `spectrum-48k-fuse` (owner 2026-11-27: no
+/// extrapolation to other machines).
+///
+/// Fuse 48K (W1c, ledger W1C-MEASUREMENTS-20261127.md): 16 bytes at 0x3868,
+/// `01 05 02 A1 38 C9` then ten `FF`, in the genuine 48K ROM (CRC32
+/// ddee531f, read live in four sessions, identical each time). Of the six
+/// other 16 KiB ROM images built into this core (128K ROM 0 and its 48 BASIC
+/// ROM 1, the +2 and +3 ROMs and two other 48K variants) none has these
+/// bytes there: the span crosses the end of the 48K ROM's code at 0x386E,
+/// where every other image has code. The live sessions also showed that the
+/// content, not the core option, chose the machine (a 48K snapshot ran a 48K
+/// machine with the option set to 128K or 16K), so this check, not the
+/// options hash, proves the ROM. It does NOT tell a 16K machine (same ROM)
+/// apart, and neither does the read-back: on a real 16K machine (a tape
+/// with the 16K option) RetroArch wrote 0x8000 and read it back as written,
+/// although that RAM does not exist for the CPU. [`profile_ram_fact`] does
+/// (owner 2026-11-27: not the ROM signature alone). No 128K content was
+/// available, so no 128K machine was tested live.
+pub const FUSE_48K_CANARY: [u8; 16] = [
+    0x01, 0x05, 0x02, 0xA1, 0x38, 0xC9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// A RAM fact the machine sets itself, checked when writing starts
+/// ([`crate::cheat_finder::retroarch_stdin::session::FinderSession::write_binding`]):
+/// the address and the bytes it must hold. `None`: no writes.
+///
+/// Fuse 48K: the system variable P-RAMT (0x5CB4, little-endian), which the
+/// ROM's RAM test sets at power-on to the last byte of physical RAM:
+/// measured 0xFFFF on a 48K machine (three games) and 0x7FFF on a 16K one.
+/// A game that has overwritten it gets no writes (safe). The machine cannot
+/// change during a session without new content, which the per-batch status
+/// check (game name and CRC) refuses.
+pub fn profile_ram_fact(profile_id: &str) -> Option<(u32, &'static [u8])> {
+    match profile_id {
+        "spectrum-48k-fuse" => Some((0x5CB4, &[0xFF, 0xFF])),
+        #[cfg(test)]
+        TEST_PROFILE => Some((0x5CB4, &[0xFF, 0xFF])),
+        _ => None,
+    }
+}
+
 pub fn profile_canary(profile_id: &str) -> Option<(Span, &'static [u8])> {
     #[cfg(test)]
     if profile_id == TEST_PROFILE {
         return Some((Span { start: 0, end: 4 }, &[0xf3, 0xaf, 0x11, 0xff]));
     }
-    let _ = profile_id;
-    None
+    match profile_id {
+        "spectrum-48k-fuse" => Some((
+            Span {
+                start: 0x3868,
+                end: 0x3878,
+            },
+            &FUSE_48K_CANARY,
+        )),
+        _ => None,
+    }
 }
 
 /// The identity a batch's two `GET_STATUS` replies must show (R2).

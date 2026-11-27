@@ -490,6 +490,12 @@ impl RetroArchStdinBackend {
         self.options.reply_timeout
     }
 
+    /// The content status (paused, system, basename, CRC), for the write
+    /// binding ([`super::session::FinderSession::write_binding`]).
+    pub(crate) fn content_status(&mut self) -> Result<ContentStatus, BackendError> {
+        self.status()
+    }
+
     fn status(&mut self) -> Result<ContentStatus, BackendError> {
         self.link.send(&[Request::GetStatus])?;
         match self.link.expect_status(self.timeout())? {
