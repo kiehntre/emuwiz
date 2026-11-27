@@ -8,6 +8,9 @@ use crate::cheat_finder::write::{TEST_PROFILE, Value, WriteKind};
 const SESSION: &str = "session-0123456789abcdef";
 const PAUSED: &str = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
 const CANARY: &str = "READ_CORE_MEMORY 0 F3 AF 11 FF\n";
+/// The read-only identity check's replies (before every one-off write).
+const PRE: &str = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n\
+                   READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n";
 
 struct SameCore;
 impl CoreCheck for SameCore {
@@ -70,7 +73,7 @@ fn link(output: &str) -> (Link, std::io::PipeReader, std::io::PipeWriter) {
 
 fn replies(back: &str) -> String {
     format!(
-        "{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 5c78 1\n\
+        "{PRE}{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 5c78 1\n\
          READ_CORE_MEMORY 5c78 {back}\n{PAUSED}"
     )
 }
@@ -108,9 +111,16 @@ fn a_good_write_is_sent_once_and_verified() {
     };
     assert_eq!(ok.before, vec![7]);
     assert!(lock.is_open());
-    let mut sent = vec![0; 6];
+    // First the read-only check, then the batch.
+    let mut sent = vec![0; 67];
     stdin.read_exact(&mut sent).unwrap();
-    assert_eq!(&sent, b"GET_ST");
+    assert!(
+        sent.starts_with(
+            b"GET_STATUS\nREAD_CORE_MEMORY 0 4\nREAD_CORE_MEMORY 5cb4 2\nGET_STATUS\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&sent)
+    );
 }
 
 #[test]
@@ -188,7 +198,7 @@ fn a_wrong_read_back_closes_the_lock_and_keeps_the_evidence() {
 #[test]
 fn a_batch_cut_short_closes_the_lock_and_breaks_the_link() {
     // Only the first three replies arrive (a partial batch).
-    let (mut l, _stdin, _out) = link(&format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\n"));
+    let (mut l, _stdin, _out) = link(&format!("{PRE}{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\n"));
     let mut lock = WriteLock::Open;
     let core = SameCore;
     let out = write_once(
@@ -213,4 +223,70 @@ fn a_batch_cut_short_closes_the_lock_and_breaks_the_link() {
         run(&mut l, &mut open, TEST_PROFILE),
         WriteOutcome::Refused(_)
     ));
+}
+
+/// What was sent: the whole stdin text once the link is gone.
+fn sent_text(l: Link, mut stdin: std::io::PipeReader) -> String {
+    drop(l);
+    let mut rest = Vec::new();
+    stdin.read_to_end(&mut rest).unwrap();
+    String::from_utf8(rest).unwrap()
+}
+
+#[test]
+fn a_failed_identity_check_writes_nothing_and_closes_the_lock() {
+    let other_game = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbd\n\
+                      READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n";
+    let running = "GET_STATUS PLAYING zx_spectrum,meteor,crc32=5f827fbc\n\
+                   READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF FF\n";
+    let wrong_rom = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n\
+                     READ_CORE_MEMORY 0 F3 AF 11 FE\nREAD_CORE_MEMORY 5cb4 FF FF\n";
+    let ram_16k = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n\
+                   READ_CORE_MEMORY 0 F3 AF 11 FF\nREAD_CORE_MEMORY 5cb4 FF 7F\n";
+    // Only the status: the next line (the batch replies queued behind it in
+    // this test) is out of order for the canary read.
+    let short = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
+    for (pre, why) in [
+        (other_game, "not the bound one"),
+        (running, "not paused"),
+        (wrong_rom, "machine check"),
+        (ram_16k, "memory size"),
+        (short, "out of order"),
+    ] {
+        let (mut l, stdin, _out) = link(&format!("{pre}{}", replies("03")));
+        let mut lock = WriteLock::Open;
+        let core = SameCore;
+        let out = write_once(
+            &mut l,
+            &mut lock,
+            &inputs(TEST_PROFILE, &core),
+            &request(),
+            identity(),
+            canary(),
+            Duration::from_millis(300),
+        );
+        let WriteOutcome::NotVerified { reason, .. } = out else {
+            panic!("{why}: {out:?}");
+        };
+        assert!(reason.contains(why), "{why}: {reason}");
+        assert!(!lock.is_open(), "{why}");
+        if why != "out of order" {
+            // Every check reply was taken: the link is in step, and the next
+            // reply is the one queued after them.
+            assert!(l.broken().is_none(), "{why}");
+            assert!(
+                matches!(
+                    l.expect_status(Duration::from_millis(300)),
+                    Ok(Status::Content(_))
+                ),
+                "{why}"
+            );
+        }
+        let sent = sent_text(l, stdin);
+        assert!(!sent.contains("WRITE"), "{why}: sent {sent:?}");
+        assert_eq!(
+            sent, "GET_STATUS\nREAD_CORE_MEMORY 0 4\nREAD_CORE_MEMORY 5cb4 2\n",
+            "{why}"
+        );
+    }
 }

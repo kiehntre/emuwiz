@@ -282,7 +282,9 @@ pub const FUSE_48K_CANARY: [u8; 16] = [
 ///
 /// Fuse 48K: the system variable P-RAMT (0x5CB4, little-endian), which the
 /// ROM's RAM test sets at power-on to the last byte of physical RAM:
-/// measured 0xFFFF on a 48K machine (three games) and 0x7FFF on a 16K one.
+/// measured 0xFFFF on a 48K machine (two games) and 0x7FFF on a 16K one.
+/// A game that overwrites it with 0xFFFF on a 16K machine would pass: low
+/// likelihood (the ROM and BASIC rely on it), recorded as a known limit.
 /// A game that has overwritten it gets no writes (safe). The machine cannot
 /// change during a session without new content, which the per-batch status
 /// check (game name and CRC) refuses.
@@ -291,6 +293,16 @@ pub fn profile_ram_fact(profile_id: &str) -> Option<(u32, &'static [u8])> {
         "spectrum-48k-fuse" => Some((0x5CB4, &[0xFF, 0xFF])),
         #[cfg(test)]
         TEST_PROFILE => Some((0x5CB4, &[0xFF, 0xFF])),
+        _ => None,
+    }
+}
+
+/// The system name RetroArch's GET_STATUS must report for the profile.
+pub fn profile_system(profile_id: &str) -> Option<&'static str> {
+    match profile_id {
+        "spectrum-48k-fuse" => Some("zx_spectrum"),
+        #[cfg(test)]
+        TEST_PROFILE => Some("zx_spectrum"),
         _ => None,
     }
 }
@@ -840,6 +852,16 @@ impl Batch {
 
     pub fn canary(&self) -> &Canary {
         &self.canary
+    }
+
+    /// The bound game this batch checks for.
+    pub fn identity(&self) -> &SessionIdentity {
+        &self.identity
+    }
+
+    /// The profile the gate approved this batch for (83b).
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
     }
 
     /// Marks the batch as sent (by the link only): a [`SentBatch`] can be

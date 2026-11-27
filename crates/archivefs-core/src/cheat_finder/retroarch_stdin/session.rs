@@ -62,7 +62,8 @@ use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
-    Canary, SessionIdentity, WriteLock, WriteRequest, profile_canary, profile_ram_fact,
+    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, WriteLock, WriteRequest,
+    profile_canary, profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -1350,6 +1351,20 @@ pub struct FinderSession {
     /// R0: the core and options files as RetroArch was started with them.
     /// `Err`: they could not be recorded, so the session can never write.
     core_identity: Result<CoreIdentity, String>,
+    /// W1c: what writes are bound to ([`Self::write_binding`]); `None`:
+    /// nothing can be written.
+    write_bound: Option<WriteBinding>,
+    /// W1c, R3/O1: the session's own write lock; closed for good by any
+    /// failed batch or binding.
+    write_lock: WriteLock,
+}
+
+/// The session's write binding: private, set once by the session itself.
+#[derive(Debug)]
+struct WriteBinding {
+    identity: SessionIdentity,
+    canary: Canary,
+    profile_id: String,
 }
 
 impl FinderSession {
@@ -1408,6 +1423,8 @@ impl FinderSession {
                 seed_path: launch.seed_config.clone(),
                 seed_before,
                 core_identity,
+                write_bound: None,
+                write_lock: WriteLock::Open,
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1437,14 +1454,39 @@ impl FinderSession {
         self.core_identity.as_ref().map_err(String::as_str)
     }
 
-    /// Phase 2 W1c, R0: what this session's writes are bound to, read once
-    /// when writing starts: the game's identity from GET_STATUS (CRC32 of the
-    /// content file, never 0), the profile's canary, read at its exact span
-    /// and required to hold the measured bytes, and the profile's RAM fact
-    /// ([`profile_ram_fact`]; Fuse 48K: P-RAMT = 0xFFFF, so not a 16K
-    /// machine). `finder_session` is the
-    /// finder's own session id (the scratch folder name). Sends only reads.
-    pub fn write_binding(
+    /// Phase 2 W1c, R0: binds this session's writes, once, before any
+    /// write. Reads (never writes): the game's identity from GET_STATUS (the
+    /// profile's system, CRC32 of the content file, never 0), the profile's
+    /// canary at its exact span (the measured bytes), and the profile's RAM
+    /// fact ([`profile_ram_fact`]; Fuse 48K: P-RAMT = 0xFFFF, so not a 16K
+    /// machine: the ROM alone cannot tell). The binding is kept inside the
+    /// session; no caller can supply or change it. Any failure closes the
+    /// session's write lock for good. `finder_session` is the finder's own
+    /// session id (the scratch folder name).
+    pub fn write_binding(&mut self, finder_session: &str, profile_id: &str) -> Result<(), String> {
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(format!("writing is closed for this session: {reason}"));
+        }
+        if self.write_bound.is_some() {
+            return Err("this session's writes are already bound".into());
+        }
+        match self.read_binding(finder_session, profile_id) {
+            Ok((identity, canary)) => {
+                self.write_bound = Some(WriteBinding {
+                    identity,
+                    canary,
+                    profile_id: profile_id.to_string(),
+                });
+                Ok(())
+            }
+            Err(why) => {
+                self.write_lock.close(&why);
+                Err(why)
+            }
+        }
+    }
+
+    fn read_binding(
         &mut self,
         finder_session: &str,
         profile_id: &str,
@@ -1457,6 +1499,12 @@ impl FinderSession {
             .backend
             .content_status()
             .map_err(|e| format!("the game's status could not be read: {e}"))?;
+        if profile_system(profile_id) != Some(status.system.as_str()) {
+            return Err(format!(
+                "RetroArch reports system {:?}, not this profile's",
+                status.system
+            ));
+        }
         if status.crc32 == 0 {
             return Err("RetroArch reports no CRC for the game, so nothing is written".into());
         }
@@ -1517,33 +1565,70 @@ impl FinderSession {
         ))
     }
 
-    /// Phase 2 W1c: one write through [`write_once`], with this session's
-    /// own recorded core identity as the gate's core check (whatever the
-    /// caller put there is replaced), on this session's own link.
+    /// Phase 2 W1c: one write through the crate's one protected write
+    /// operation, with everything that binds it taken from the session
+    /// itself: its binding (identity, canary, profile, session id), its own
+    /// write lock (a failure closes it for the rest of the session), its own
+    /// recorded core identity, its own link. Refused without a binding.
+    /// The caller gives only the request and what only it can know: the
+    /// session state, the byte order, the active entries and whether it
+    /// confirmed the pause (the batch's own status line checks the pause
+    /// again).
     pub fn write_once(
         &mut self,
-        lock: &mut WriteLock,
-        inputs: GateInputs<'_>,
         request: &WriteRequest,
-        identity: SessionIdentity,
-        canary: Canary,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
         timeout: Duration,
     ) -> WriteOutcome {
+        let Some(bound) = self.write_bound.as_ref() else {
+            return WriteOutcome::Refused(Refusal(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        };
         let core = self
             .core_identity
             .as_ref()
             .ok()
             .map(|c| c as &dyn crate::cheat_finder::write::CoreCheck);
-        let inputs = GateInputs { core, ..inputs };
+        let inputs = GateInputs {
+            session: &bound.identity.session,
+            state,
+            profile_id: &bound.profile_id,
+            core,
+            byte_order,
+            active,
+            pause_confirmed,
+        };
         write_once(
             self.backend.link_mut(),
-            lock,
+            &mut self.write_lock,
             &inputs,
             request,
-            identity,
-            canary,
+            bound.identity.clone(),
+            bound.canary.clone(),
             timeout,
         )
+    }
+
+    /// The session's write lock: open until a failure, never reopened.
+    pub fn write_lock(&self) -> &WriteLock {
+        &self.write_lock
+    }
+
+    /// The bound game, once [`Self::write_binding`] succeeded.
+    pub fn write_identity(&self) -> Option<&SessionIdentity> {
+        self.write_bound.as_ref().map(|b| &b.identity)
+    }
+
+    /// Test only: corrupts the bound CRC, to force a failed batch live.
+    #[cfg(test)]
+    pub(crate) fn corrupt_bound_crc_for_test(&mut self) {
+        if let Some(b) = self.write_bound.as_mut() {
+            b.identity.crc32 ^= 1;
+        }
     }
 
     pub fn seed(&self) -> &SeedOutcome {

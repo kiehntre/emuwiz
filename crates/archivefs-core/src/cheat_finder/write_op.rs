@@ -3,7 +3,9 @@
 //! **Tier A, for the reviewer.** [`write_once`] is the only caller of
 //! [`Batch::build`] and [`Link::exchange_batch`] (both `pub(crate)`), so a
 //! write is always, in one call with nothing in between: the gate check
-//! (R2), the batch built from the gate's own approval and profile (83b), one
+//! (R2), the batch built from the gate's own approval and profile (83b), for
+//! a one-off write or restore a read-only check of the game and machine
+//! that must pass before anything is written (owner 2026-11-27), one
 //! atomic send on a bounded pipe (83a; R2), the reply check, and on any
 //! failure the write lock closed for the rest of the session with the
 //! evidence returned (R3). A refusal sends nothing and changes nothing.
@@ -12,18 +14,20 @@
 //! and must treat a [`WriteOutcome::Failed`] as the end of writing for the
 //! session (the lock it passed is now closed, and the link may be broken).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::cheat_finder::retroarch_stdin::protocol::{MemoryReply, Request, Status};
 
 use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::write::{
     ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, Order, Refusal, SeriousFailure,
-    SessionIdentity, SessionState, WriteGate, WriteLock, WriteRequest,
+    SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest, profile_ram_fact,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
 /// on a serious failure, closes).
 #[derive(Clone, Copy)]
-pub struct GateInputs<'a> {
+pub(crate) struct GateInputs<'a> {
     pub session: &'a str,
     pub state: SessionState,
     pub profile_id: &'a str,
@@ -39,6 +43,14 @@ pub enum WriteOutcome {
     Refused(Refusal),
     /// Sent, and every reply was exactly as expected.
     Written(BatchOk),
+    /// The read-only identity check before a one-off write or restore did
+    /// not confirm this game and machine (or did not answer): NOTHING was
+    /// written, and the write lock is closed for the rest of the session.
+    NotVerified {
+        reason: String,
+        /// The check's replies, as received.
+        replies: Vec<String>,
+    },
     /// Sent (or being sent), and something was not as expected. The write
     /// lock is closed; keep the evidence.
     Failed {
@@ -48,7 +60,10 @@ pub enum WriteOutcome {
 }
 
 /// One write, start to end. `timeout` is capped at [`BATCH_TIMEOUT`] (O1).
-pub fn write_once(
+/// Crate-private: the only outside way to write is
+/// [`crate::cheat_finder::retroarch_stdin::session::FinderSession::write_once`],
+/// which supplies its own binding, lock and core check.
+pub(crate) fn write_once(
     link: &mut Link,
     lock: &mut WriteLock,
     inputs: &GateInputs<'_>,
@@ -88,6 +103,16 @@ pub fn write_once(
         Ok(b) => b,
         Err(r) => return WriteOutcome::Refused(r),
     };
+    // Owner 2026-11-27: before a one-off write or restore, a read-only
+    // check of the game and machine, sequential, in this same operation and
+    // under the same lock; if it fails, nothing is written. The batch's own
+    // checks after the write stay as well.
+    if request.kind != WriteKind::FreezeTick
+        && let Err((reason, replies)) = pre_check(link, &batch, timeout.min(BATCH_TIMEOUT))
+    {
+        lock.close(&reason);
+        return WriteOutcome::NotVerified { reason, replies };
+    }
     let exchange = link.exchange_batch(batch, timeout.min(BATCH_TIMEOUT));
     let raw = exchange.raw.join("\n");
     let failure = match &exchange.replies {
@@ -102,6 +127,96 @@ pub fn write_once(
     lock.close(&failure.reason);
     let evidence = Box::new(exchange.sent.evidence(&raw, &failure));
     WriteOutcome::Failed { failure, evidence }
+}
+
+/// The read-only check: GET_STATUS (this game: system, name, CRC, and
+/// paused), the canary at its span (the measured bytes) and the profile's
+/// RAM fact, sent as one read-only exchange, all answers within `timeout`.
+/// Sends no write. Any error, timeout or mismatch is a failure.
+fn pre_check(
+    link: &mut Link,
+    batch: &Batch,
+    timeout: Duration,
+) -> Result<(), (String, Vec<String>)> {
+    let profile_id = batch.profile_id();
+    let identity = batch.identity();
+    let canary = batch.canary();
+    let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
+        return Err((
+            "this profile has no RAM fact, so nothing is written".into(),
+            vec![],
+        ));
+    };
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut seen = Vec::new();
+    let fail = |why: String, seen: Vec<String>| Err((format!("identity check: {why}"), seen));
+    if let Err(e) = link.send(&[
+        Request::GetStatus,
+        Request::ReadCoreMemory {
+            address: canary.address,
+            len: canary.bytes.len() as u32,
+        },
+        Request::ReadCoreMemory {
+            address: fact_at,
+            len: fact.len() as u32,
+        },
+    ]) {
+        return fail(format!("could not be sent: {e}"), seen);
+    }
+    // Take every reply first, so a mismatch never leaves a reply unread
+    // (the link stays in step for the next exchange); an error here breaks
+    // the link anyway.
+    let status = link.expect_status(left());
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => return fail(format!("no status: {e}"), seen),
+    };
+    let mut memory = Vec::new();
+    for (at, want, what) in [
+        (canary.address, canary.bytes.as_slice(), "machine check"),
+        (fact_at, fact, "memory size"),
+    ] {
+        match link.expect_memory(left(), at) {
+            Ok(reply) => memory.push((at, want, what, reply)),
+            Err(e) => return fail(format!("{what}: {e}"), seen),
+        }
+    }
+    match status {
+        Status::Content(s) => {
+            seen.push(format!("{s:?}"));
+            if s.system != identity.system
+                || s.basename != identity.basename
+                || s.crc32 != identity.crc32
+            {
+                return fail(
+                    format!(
+                        "the game is not the bound one ({} {} crc32 {:08x})",
+                        s.system, s.basename, s.crc32
+                    ),
+                    seen,
+                );
+            }
+            if !s.paused {
+                return fail("the game is not paused".into(), seen);
+            }
+        }
+        Status::Contentless => return fail("no game is running".into(), seen),
+    }
+    for (at, want, what, reply) in memory {
+        match reply {
+            MemoryReply::Bytes { bytes, .. } => {
+                seen.push(format!("{at:#x} {bytes:02x?}"));
+                if bytes != want {
+                    return fail(format!("{what} at {at:#x} does not match"), seen);
+                }
+            }
+            MemoryReply::Refused { message, .. } => {
+                return fail(format!("{what} could not be read: {message}"), seen);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

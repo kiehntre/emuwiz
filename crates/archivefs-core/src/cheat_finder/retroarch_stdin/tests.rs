@@ -3534,11 +3534,17 @@ mod batch_link {
 fn live_fuse_48k_write_once() {
     use crate::cheat_finder::kept_log::keep_evidence;
     use crate::cheat_finder::write::{
-        CoreCheck, Order, SessionState, Value, WriteKind, WriteLock, WriteRequest,
+        CoreCheck, Order, SessionState, Value, WriteKind, WriteRequest,
     };
-    use crate::cheat_finder::write_op::{GateInputs, WriteOutcome};
+    use crate::cheat_finder::write_op::WriteOutcome;
     const PROFILE: &str = "spectrum-48k-fuse";
     const ID: &str = "session-0000000000w1c001";
+    let req0 = |address: u32| WriteRequest {
+        session: ID.into(),
+        address,
+        value: Value::U8(1),
+        kind: WriteKind::SetOnce,
+    };
     let spec =
         std::fs::read_to_string(std::env::var_os("EMUWIZ_FINDER_LIVE_SPEC").unwrap()).unwrap();
     let evidence_dir = PathBuf::from(
@@ -3552,30 +3558,41 @@ fn live_fuse_48k_write_once() {
     assert!(core.core_unchanged() && core.core_hash_unchanged() && core.options_unchanged());
     eprintln!("LIVE core sha256 {:02x?}", &core.core_sha256()[..8]);
     session.backend().pause().unwrap();
-    // `expect=refused`: a machine that is not a 48K Spectrum (e.g. 16K).
+    // Before binding, nothing can be written.
+    let early = session.write_once(
+        &req0(0x8000),
+        SessionState::Active,
+        Some(Order::Little),
+        &[],
+        true,
+        Duration::from_secs(2),
+    );
+    assert!(
+        matches!(&early, WriteOutcome::Refused(r) if r.0.contains("not been bound")),
+        "{early:?}"
+    );
+    // `expect=refused`: a machine that is not a 48K Spectrum (e.g. 128K).
     if spec.lines().any(|l| l == "expect=refused") {
         let refused = session.write_binding(ID, PROFILE);
         eprintln!("LIVE binding (expected refused): {refused:?}");
-        assert!(refused.is_err());
+        let why = refused.unwrap_err();
+        assert!(
+            why.contains("not the machine the profile was measured on")
+                || why.contains("memory size is not the profile's"),
+            "{why}"
+        );
+        assert!(!session.write_lock().is_open());
         session.backend().resume().unwrap();
         eprintln!("LIVE stop: {:?}", session.stop());
         return;
     }
-    let (identity, canary) = session.write_binding(ID, PROFILE).expect("binding");
-    eprintln!("LIVE binding {identity:?} canary {canary:?}");
+    session.write_binding(ID, PROFILE).expect("binding");
+    let identity = session.write_identity().unwrap().clone();
+    eprintln!("LIVE binding {identity:?}");
     assert_ne!(identity.crc32, 0);
-    let inputs = GateInputs {
-        session: ID,
-        state: SessionState::Active,
-        profile_id: PROFILE,
-        core: None, // replaced by the session's own record
-        byte_order: Some(Order::Little),
-        active: &[],
-        pause_confirmed: true,
-    };
+    assert!(session.write_binding(ID, PROFILE).is_err(), "binds once");
     let read2 =
         |s: &mut super::session::FinderSession, a: u64| s.backend().read(a, 2).unwrap().bytes;
-    let mut lock = WriteLock::Open;
     let req = |address: u32, value: Value, kind: WriteKind| WriteRequest {
         session: ID.into(),
         address,
@@ -3587,15 +3604,22 @@ fn live_fuse_48k_write_once() {
         order: Order::Little,
     };
     let wait = Duration::from_secs(2);
+    let write = |s: &mut super::session::FinderSession, r: &WriteRequest, paused: bool| {
+        s.write_once(
+            r,
+            SessionState::Active,
+            Some(Order::Little),
+            &[],
+            paused,
+            wait,
+        )
+    };
     // 1. Set once, paused.
     let original = read2(&mut session, 0x8000);
-    let out = session.write_once(
-        &mut lock,
-        inputs,
+    let out = write(
+        &mut session,
         &req(0x8000, u16le(0x1234), WriteKind::SetOnce),
-        identity.clone(),
-        canary.clone(),
-        wait,
+        true,
     );
     eprintln!("LIVE set-once: {out:?}");
     let WriteOutcome::Written(ok) = out else {
@@ -3605,49 +3629,31 @@ fn live_fuse_48k_write_once() {
     assert_eq!(read2(&mut session, 0x8000), vec![0x34, 0x12]);
     // 2. Restore the original value.
     let back = u16::from_le_bytes([original[0], original[1]]);
-    let out = session.write_once(
-        &mut lock,
-        inputs,
+    let out = write(
+        &mut session,
         &req(0x8000, u16le(back), WriteKind::Restore),
-        identity.clone(),
-        canary.clone(),
-        wait,
+        true,
     );
     eprintln!("LIVE restore: {out:?}");
     assert!(matches!(out, WriteOutcome::Written(_)));
     assert_eq!(read2(&mut session, 0x8000), original);
-    // 3. Refusals send nothing and leave the lock open: ROM, a page edge,
-    //    another session, running (not paused).
+    // 3. Refusals (nothing is sent: write_op unit tests check the link;
+    //    here memory is checked): ROM, a page edge, not confirmed paused.
     let rom0 = read2(&mut session, 0x0000);
-    for (r, why) in [
-        (req(0x0000, Value::U8(0), WriteKind::SetOnce), "ROM"),
-        (req(0x7fff, u16le(1), WriteKind::SetOnce), "page edge"),
+    for (r, paused, why) in [
+        (req(0x0000, Value::U8(0), WriteKind::SetOnce), true, "ROM"),
+        (req(0x7fff, u16le(1), WriteKind::SetOnce), true, "page edge"),
+        (
+            req(0x8000, u16le(1), WriteKind::SetOnce),
+            false,
+            "not paused",
+        ),
     ] {
-        let out = session.write_once(
-            &mut lock,
-            inputs,
-            &r,
-            identity.clone(),
-            canary.clone(),
-            wait,
-        );
+        let out = write(&mut session, &r, paused);
         eprintln!("LIVE refused ({why}): {out:?}");
         assert!(matches!(out, WriteOutcome::Refused(_)), "{why}");
     }
-    let running = GateInputs {
-        pause_confirmed: false,
-        ..inputs
-    };
-    let out = session.write_once(
-        &mut lock,
-        running,
-        &req(0x8000, u16le(1), WriteKind::SetOnce),
-        identity.clone(),
-        canary.clone(),
-        wait,
-    );
-    assert!(matches!(out, WriteOutcome::Refused(_)));
-    assert!(lock.is_open());
+    assert!(session.write_lock().is_open());
     assert_eq!(read2(&mut session, 0x0000), rom0);
     assert_eq!(read2(&mut session, 0x8000), original);
     // 4. One frame step, then writing still works. (FRAMES is not checked:
@@ -3656,38 +3662,41 @@ fn live_fuse_48k_write_once() {
     session.backend().frame_advance().unwrap();
     let f1 = read2(&mut session, 0x5c78);
     eprintln!("LIVE FRAMES {f0:02x?} -> {f1:02x?} (not checked)");
-    // 5. A failed batch: the identity's CRC is not this game's. The batch
-    //    writes the value already there (so memory is unchanged) and its
-    //    status replies fail the check: the lock closes, evidence is kept,
-    //    and nothing more is written.
-    let mut wrong = identity.clone();
-    wrong.crc32 ^= 1;
-    let now = read2(&mut session, 0x8000);
-    let same = u16::from_le_bytes([now[0], now[1]]);
-    let out = session.write_once(
-        &mut lock,
-        inputs,
-        &req(0x8000, u16le(same), WriteKind::SetOnce),
-        wrong,
-        canary.clone(),
-        wait,
+    // 5. The bound CRC is corrupted (test hook), so this is "another
+    //    game": the read-only identity check before the write fails, NOTHING
+    //    is written (a real change, 0x5555, is asked for), the session's
+    //    lock closes for good, the check's replies are kept, and nothing
+    //    more is written. (A failure after the write, the batch's own
+    //    checks, is covered by the write_op unit tests.)
+    session.corrupt_bound_crc_for_test();
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(0x5555), WriteKind::SetOnce),
+        true,
     );
-    let WriteOutcome::Failed { failure, evidence } = out else {
-        panic!("not failed")
+    let WriteOutcome::NotVerified { reason, replies } = out else {
+        panic!("not refused by the check: {out:?}")
     };
-    eprintln!("LIVE failed batch: {failure:?}");
-    assert!(!lock.is_open());
-    let kept = keep_evidence(&evidence_dir, ID, &evidence.render("live")).expect("evidence kept");
-    eprintln!("LIVE evidence kept: {}", kept.display());
-    let out = session.write_once(
-        &mut lock,
-        inputs,
-        &req(0x8000, u16le(1), WriteKind::SetOnce),
-        identity.clone(),
-        canary.clone(),
-        wait,
+    eprintln!("LIVE identity check failed: {reason}; replies {replies:?}");
+    assert!(reason.contains("not the bound one"), "{reason}");
+    assert!(!session.write_lock().is_open());
+    assert_eq!(read2(&mut session, 0x8000), original, "nothing was written");
+    let text = format!(
+        "identity check failed before a write: {reason}\nreplies:\n  {}\n",
+        replies.join("\n  ")
     );
-    assert!(matches!(out, WriteOutcome::Refused(_)));
+    let kept = keep_evidence(&evidence_dir, ID, &text).expect("evidence kept");
+    eprintln!("LIVE evidence kept: {}", kept.display());
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(1), WriteKind::SetOnce),
+        true,
+    );
+    eprintln!("LIVE after failure: {out:?}");
+    assert!(
+        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("off for this session")),
+        "{out:?}"
+    );
     assert_eq!(read2(&mut session, 0x8000), original);
     // 6. The options file is unchanged until RetroArch stops.
     assert!(session.core_identity().unwrap().options_unchanged());
