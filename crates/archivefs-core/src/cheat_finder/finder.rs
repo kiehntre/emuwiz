@@ -25,6 +25,7 @@ use archivefs_memscan::{
 };
 use serde_json::{Value as Json, json};
 
+use super::cheat_store::CheatStore;
 use super::kept_log::{self, KEPT_LOG_LINES};
 use super::profiles::{Area, Basis, Profile, core_stem};
 use super::retroarch_stdin::bus::DBUS_DAEMON;
@@ -34,6 +35,7 @@ use super::retroarch_stdin::{
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
+use super::workshop::Workshop;
 
 /// What the run is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,6 +758,17 @@ impl Search {
                 text: HELP.into(),
                 json: json!({"event": "help"}),
             }),
+            // Answered by the workshop ([`FinderRun::run`]); a search alone
+            // (tests, probes) never changes the game.
+            Command::SetValue { .. }
+            | Command::ReadAt { .. }
+            | Command::RestoreOriginal { .. }
+            | Command::UndoWrite
+            | Command::Writes
+            | Command::Seen { .. }
+            | Command::Save { .. }
+            | Command::Saved
+            | Command::Apply(_) => Err("changing values is not available here".into()),
             Command::Quit => Ok(Reply {
                 text: "Closing the finder.".into(),
                 json: json!({"event": "quit"}),
@@ -1291,6 +1304,8 @@ pub struct FinderRun {
     search: Search,
     pub started: Reply,
     kept_logs: Result<PathBuf, String>,
+    /// Phase 2 W2: Set value, Restore original, undo, saved cheats.
+    workshop: Workshop,
 }
 
 /// Keeps RetroArch's output (its standard error and every log in
@@ -1466,8 +1481,43 @@ impl FinderRun {
         let witness = backend.witness();
         let count = MemoryBackend::frame_count(backend).ok().flatten();
         let frames = frames_reply(count, Some(witness), blind);
-        let started = describe(args.profile, &regions, &report, frames);
+        let mut started = describe(args.profile, &regions, &report, frames);
         let search = Search::new(args.profile, report.identity.clone(), blind);
+        // W2: bind writing (Fuse 48K find sessions only; reads only).
+        let session_id = scratch
+            .folder()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // The game's identity for saved cheats is read from the session's
+        // own copy of the game, never the library file.
+        let copy = scratch
+            .scratch()
+            .join("content")
+            .join(args.content.file_name().unwrap_or_default());
+        let workshop = if args.mode == Mode::Find {
+            Workshop::start(
+                &mut session,
+                args.profile.id,
+                session_id,
+                copy,
+                args.kept_logs.clone(),
+                CheatStore::default_root(),
+            )
+        } else {
+            Workshop::start(
+                &mut session,
+                "probe-only",
+                session_id,
+                copy,
+                args.kept_logs.clone(),
+                Err("a probe never changes values".into()),
+            )
+        };
+        started.text = format!("{}\n{}", started.text, workshop.availability_line());
+        if let Some(map) = started.json.as_object_mut() {
+            map.insert("writing".into(), workshop.availability());
+        }
         Ok(Self {
             session,
             scratch,
@@ -1475,10 +1525,14 @@ impl FinderRun {
             search,
             started,
             kept_logs: args.kept_logs.clone(),
+            workshop,
         })
     }
 
     pub fn run(&mut self, cmd: &Command) -> Result<Reply, String> {
+        if Workshop::is_workshop(cmd) {
+            return self.workshop.run(&mut self.session, cmd);
+        }
         let mut b = ProfiledBackend::new(self.session.backend(), &self.regions);
         self.search.run(&mut b, cmd)
     }
@@ -1500,7 +1554,9 @@ impl FinderRun {
     /// Stops RetroArch and its bus, then discards scratch if both stopped.
     /// Unless RetroArch closed cleanly (exit code 0), its output is kept
     /// first ([`kept_log`]).
-    pub fn close(self) -> Reply {
+    pub fn close(mut self) -> Reply {
+        // R5 step 3: put changed values back before the normal close.
+        let restored = self.workshop.restore_all(&mut self.session);
         let stop = self.session.stop();
         let clean = stop.retroarch.notice() == CLOSED_NOTICE;
         let kept = (!clean).then(|| {
@@ -1511,7 +1567,14 @@ impl FinderRun {
                 &stop.stderr,
             )
         });
-        with_kept_log(finish(&stop, self.scratch), kept.as_ref())
+        let mut reply = with_kept_log(finish(&stop, self.scratch), kept.as_ref());
+        if let Some(r) = restored {
+            reply.text = format!("{r} {}", reply.text);
+            if let Some(map) = reply.json.as_object_mut() {
+                map.insert("restored".into(), json!(r));
+            }
+        }
+        reply
     }
 }
 

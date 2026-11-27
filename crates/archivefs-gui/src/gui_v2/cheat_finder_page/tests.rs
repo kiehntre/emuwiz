@@ -813,3 +813,221 @@ fn scroll_lock_is_optional_troubleshooting_never_a_setup_step() {
         assert!(!step.contains("RetroArch's"), "{step}");
     }
 }
+
+// ---------------- W2 workshop ----------------
+
+/// A page on the Result screen with one candidate, paused, in a session
+/// whose start said `writing`.
+fn result_with_one_place(writing: serde_json::Value) -> FinderPage {
+    let mut page = playing();
+    page.writing = Some(if writing["available"] == true {
+        Ok(())
+    } else {
+        Err(writing["reason"].as_str().unwrap_or("").to_string())
+    });
+    assert_eq!(
+        page.act(Action::PauseAndAnswer),
+        Some(Effect::Send(Command::Pause))
+    );
+    page.on_event(answer(3, ok("pause")));
+    page.act(Action::Answer(Answer::WentDown));
+    page.on_event(answer(
+        3,
+        scan(
+            1,
+            1,
+            &[("start u8 unknown", 48_769), ("decreased", 1)],
+            json!([{"address": "0x85cc", "history": [7, 6]}]),
+        ),
+    ));
+    assert_eq!(page.screen, Screen::Result);
+    assert_eq!(page.game_state, GameState::Paused);
+    page
+}
+
+fn reply(json: serde_json::Value) -> Reply {
+    Reply {
+        text: json["text"].as_str().unwrap_or("finder words").to_string(),
+        json,
+    }
+}
+
+#[test]
+fn set_value_sends_one_finder_command_and_shows_the_finders_record() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    assert!(page.workshop_open());
+    // No value typed: nothing is sent.
+    assert_eq!(page.act(Action::SetAt("0x85cc".into())), None);
+    assert!(page.error.is_some());
+    page.act(Action::SetValueText("2".into()));
+    assert_eq!(
+        page.act(Action::SetAt("0x85cc".into())),
+        Some(Effect::Send(cmd("set 0x85cc 2 u8")))
+    );
+    // One request at a time.
+    assert_eq!(page.act(Action::UndoWrite), None);
+    let follow = page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "set", "written": true, "address": "0x85cc", "value": 2,
+                     "before": "6", "original": "6", "text": "Set 0x85cc to 2, read back 2"}),
+        ),
+    ));
+    // The table is refreshed from the finder's own record.
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    assert_eq!(page.last_set.as_deref(), Some("0x85cc"));
+    assert_eq!(
+        page.workshop_line,
+        Some(("Set 0x85cc to 2, read back 2".into(), false))
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "writes", "changes": [{"address": "0x85cc", "original": "6", "set": 2}]})),
+    ));
+    assert_eq!(
+        page.changed,
+        vec![ChangedRow {
+            address: "0x85cc".into(),
+            original: "6".into(),
+            set: Some(2)
+        }]
+    );
+    // Resume to look, pause again: allowed here while the workshop is open.
+    assert_eq!(
+        page.act(Action::ResumeGame),
+        Some(Effect::Send(Command::Play))
+    );
+    page.on_event(answer(3, ok("play")));
+    assert_eq!(page.screen, Screen::Result);
+    assert_eq!(page.game_state, GameState::Running);
+    // Changes need a pause: refused on the page, nothing sent.
+    assert_eq!(page.act(Action::RestoreAt("0x85cc".into())), None);
+    assert!(
+        page.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Pause the game")
+    );
+    assert_eq!(
+        page.act(Action::PauseGame),
+        Some(Effect::Send(Command::Pause))
+    );
+    page.on_event(answer(3, ok("pause")));
+    // Did the game change? Then save with a name.
+    assert_eq!(
+        page.act(Action::Seen(Seen::Yes)),
+        Some(Effect::Send(cmd("seen 0x85cc yes")))
+    );
+    page.on_event(answer(3, reply(json!({"event": "seen", "seen": "yes"}))));
+    assert_eq!(page.seen, Some(Seen::Yes));
+    assert_eq!(page.act(Action::SaveCheat), None, "no name yet");
+    page.act(Action::SetCheatName("Fewer lives".into()));
+    assert_eq!(
+        page.act(Action::SaveCheat),
+        Some(Effect::Send(cmd("save 0x85cc Fewer lives")))
+    );
+    page.on_event(answer(3, reply(json!({"event": "save", "saved": true}))));
+    // Saved cheats are listed; applying is a click, and needs a pause.
+    assert_eq!(
+        page.act(Action::ShowSaved),
+        Some(Effect::Send(Command::Saved))
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "saved", "cheats": [
+            {"n": 1, "name": "Fewer lives", "label": "Sets 0x85cc to 2", "stage": 3}]})),
+    ));
+    assert_eq!(page.saved.as_ref().map(Vec::len), Some(1));
+    assert!(page.saved.as_ref().unwrap()[0].seen_to_work);
+    assert_eq!(
+        page.act(Action::ApplySaved(1)),
+        Some(Effect::Send(Command::Apply(1)))
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "apply", "written": false,
+        "refused": "pause", "text": "Nothing was changed: pause the game first."})),
+    ));
+    assert_eq!(
+        page.workshop_line.as_ref().map(|l| l.1),
+        Some(true),
+        "a refusal is a warning"
+    );
+    // Restore original, then the Phase 1 buttons still work.
+    assert_eq!(
+        page.act(Action::RestoreAt("0x85cc".into())),
+        Some(Effect::Send(cmd("restore 0x85cc")))
+    );
+    let follow = page.on_event(answer(
+        3,
+        reply(json!({"event": "restore", "written": true, "address": "0x85cc", "value": "6"})),
+    ));
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    assert_eq!(page.last_set, None);
+    page.on_event(answer(3, reply(json!({"event": "writes", "changes": []}))));
+    assert!(page.changed.is_empty());
+    assert_eq!(
+        page.act(Action::KeepPlaying),
+        Some(Effect::Send(Command::Play))
+    );
+}
+
+#[test]
+fn a_stopped_change_turns_writing_off_on_the_page() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    page.act(Action::SetValueText("2".into()));
+    page.act(Action::SetAt("0x85cc".into()));
+    let follow = page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "set", "written": false, "stopped": "identity check",
+                     "text": "STOPPED: identity check. Changing values is now off."}),
+        ),
+    ));
+    assert!(page.writing_stopped);
+    assert_eq!(follow, Some(Effect::Send(Command::Writes)));
+    assert_eq!(page.workshop_line.as_ref().map(|l| l.1), Some(true));
+}
+
+#[test]
+fn without_writing_the_result_screen_is_as_in_phase_1() {
+    let mut page = result_with_one_place(json!({"available": false, "reason": "128K"}));
+    assert!(!page.workshop_open());
+    page.act(Action::SetValueText("2".into()));
+    assert_eq!(page.act(Action::SetAt("0x85cc".into())), None);
+    assert_eq!(
+        page.act(Action::ResumeGame),
+        None,
+        "Result keeps the game paused"
+    );
+    assert_eq!(
+        page.act(Action::KeepPlaying),
+        Some(Effect::Send(Command::Play))
+    );
+}
+
+#[test]
+fn the_start_reply_says_whether_values_can_be_changed() {
+    let mut page = spectrum_page();
+    page.act(Action::Start);
+    page.started_as(4);
+    page.on_event(LaneEvent::Started {
+        session: 4,
+        reply: reply(json!({"event": "started", "writing": {"available": true}})),
+        owned: Vec::new(),
+    });
+    assert_eq!(page.writing, Some(Ok(())));
+    let mut other = spectrum_page();
+    other.act(Action::Start);
+    other.started_as(5);
+    other.on_event(LaneEvent::Started {
+        session: 5,
+        reply: reply(json!({"event": "started", "writing": {"available": false,
+                            "reason": "not the machine the profile was measured on"}})),
+        owned: Vec::new(),
+    });
+    assert_eq!(
+        other.writing,
+        Some(Err("not the machine the profile was measured on".into()))
+    );
+}

@@ -55,6 +55,108 @@ pub enum Command {
     Undo,
     Help,
     Quit,
+    // ---- Phase 2 W2: the workshop (Fuse 48K only; every write passes the
+    // session binding, the identity pre-check and the read-back). ----
+    /// `set <address> <value> [u8|u16]`: one set-once write, paused.
+    SetValue {
+        address: u32,
+        value: u16,
+        wide: bool,
+    },
+    /// `read <address> [u8|u16]`: read the value again (reads only).
+    ReadAt {
+        address: u32,
+        wide: bool,
+    },
+    /// `restore <address>`: write back the value recorded before this
+    /// session's first change there.
+    RestoreOriginal {
+        address: u32,
+    },
+    /// `undo-write`: write back the value before the last change.
+    UndoWrite,
+    /// `writes`: what this session changed.
+    Writes,
+    /// `seen <address> yes|no|unsure`: did the game change?
+    Seen {
+        address: u32,
+        seen: Seen,
+    },
+    /// `save <address> <name>`: keep the last value set there.
+    Save {
+        address: u32,
+        name: Name,
+    },
+    /// `saved`: the cheats kept for this game (never applied by themselves).
+    Saved,
+    /// `apply <n>`: set saved cheat n once, now, through the same checks.
+    Apply(usize),
+}
+
+impl Command {
+    /// For a `start`: the width a workshop change uses with this search
+    /// (`u16` for a u16 search, else `u8`); `None` for other commands.
+    pub fn search_width(&self) -> Option<&'static str> {
+        match self {
+            Self::Start {
+                ty: ValueType::U16, ..
+            } => Some("u16"),
+            Self::Start { .. } => Some("u8"),
+            _ => None,
+        }
+    }
+}
+
+/// The person's answer to "Did the game change?" (design §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Yes,
+    No,
+    Unsure,
+}
+
+/// A cheat name kept by value, so a [`Command`] stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Name {
+    len: u8,
+    bytes: [u8; crate::cheat_finder::cheat_store::MAX_NAME_BYTES],
+}
+
+impl Name {
+    pub fn new(text: &str) -> Result<Self, String> {
+        crate::cheat_finder::cheat_store::check_name(text)?;
+        let mut bytes = [0u8; crate::cheat_finder::cheat_store::MAX_NAME_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u8,
+            bytes,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Built only from a `&str` of this length.
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFF.
+pub fn parse_address(word: &str) -> Result<u32, String> {
+    let digits = word
+        .strip_prefix("0x")
+        .or_else(|| word.strip_prefix("0X"))
+        .or_else(|| word.strip_prefix('$'))
+        .unwrap_or(word);
+    match u32::from_str_radix(digits, 16) {
+        Ok(a) if a <= 0xffff => Ok(a),
+        Ok(_) => Err(format!("{word} is beyond 0xFFFF")),
+        Err(_) => Err(format!("\"{word}\" is not a hexadecimal address")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +182,8 @@ impl fmt::Display for ParseError {
             ),
             Self::ReadOnly(word) => write!(
                 f,
-                "\"{word}\" would change the game. The finder only reads memory; it never \
-                 writes, freezes, or saves or loads a state."
+                "\"{word}\" is not something the finder does: it never pokes, freezes, or saves \
+                 or loads a state. To change one value, pause the game and use set."
             ),
             Self::Usage {
                 command,
@@ -111,6 +213,16 @@ Commands (the game is paused whenever memory is read):
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
+Changing a value (Spectrum 48K, game paused; checked before and after):
+  set <address> <n> [u8|u16]   set a place to n once (address in hex)
+  read <address> [u8|u16]      read a place again
+  restore <address>            put back the value it had before this session
+  undo-write                   put back the value before your last change
+  writes                       what this session changed
+  seen <address> yes|no|unsure did the game change?
+  save <address> <name>        keep the last value set there as a cheat
+  saved                        the cheats kept for this game
+  apply <n>                    set kept cheat n once, now (never by itself)
   help                      show this
   quit                      close the finder
 Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
@@ -118,17 +230,14 @@ Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
 const START_USAGE: &str = "start <type> unknown | start <type> exact <n>";
 
 /// Words people might try that would change the game.
-const WRITE_WORDS: [&str; 11] = [
+const WRITE_WORDS: [&str; 8] = [
     "write",
     "poke",
-    "set",
     "freeze",
     "lock",
     "load",
-    "save",
     "load-state",
     "save-state",
-    "restore",
     "reset",
 ];
 
@@ -244,9 +353,87 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
                 });
             }
         }),
+        "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
+        | "apply" => return parse_workshop(word.as_str(), rest, ty).map(Some),
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
+}
+
+fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Command, ParseError> {
+    let (command, usage): (&'static str, &'static str) = match word {
+        "set" => ("set", "set <address> <n> [u8|u16]"),
+        "read" => ("read", "read <address> [u8|u16]"),
+        "restore" => ("restore", "restore <address>"),
+        "undo-write" => ("undo-write", "undo-write"),
+        "writes" => ("writes", "writes"),
+        "seen" => ("seen", "seen <address> yes|no|unsure"),
+        "save" => ("save", "save <address> <name>"),
+        "saved" => ("saved", "saved"),
+        _ => ("apply", "apply <n>"),
+    };
+    let usage_err = |problem: String| ParseError::Usage {
+        command,
+        usage,
+        problem,
+    };
+    let address = |w: &str| parse_address(w).map_err(usage_err);
+    // The width: given, else the search's type (u16 for a u16 search).
+    let wide = |given: Option<&&str>| -> Result<bool, ParseError> {
+        match given.map(|w| w.to_ascii_lowercase()) {
+            Some(w) if w == "u8" => Ok(false),
+            Some(w) if w == "u16" => Ok(true),
+            Some(w) => Err(usage_err(format!("{w}: only u8 or u16 can be changed"))),
+            None => Ok(matches!(ty, Some(ValueType::U16))),
+        }
+    };
+    Ok(match (word, rest) {
+        ("set", [a, n, more @ ..]) if more.len() <= 1 => {
+            let wide = wide(more.first())?;
+            let max = if wide { 0xffff } else { 0xff };
+            let value = match n.parse::<u32>() {
+                Ok(v) if v <= max => v as u16,
+                _ => {
+                    return Err(usage_err(format!(
+                        "n must be a whole number from 0 to {max}"
+                    )));
+                }
+            };
+            Command::SetValue {
+                address: address(a)?,
+                value,
+                wide,
+            }
+        }
+        ("read", [a, more @ ..]) if more.len() <= 1 => Command::ReadAt {
+            address: address(a)?,
+            wide: wide(more.first())?,
+        },
+        ("restore", [a]) => Command::RestoreOriginal {
+            address: address(a)?,
+        },
+        ("undo-write", []) => Command::UndoWrite,
+        ("writes", []) => Command::Writes,
+        ("saved", []) => Command::Saved,
+        ("seen", [a, s]) => Command::Seen {
+            address: address(a)?,
+            seen: match s.to_ascii_lowercase().as_str() {
+                "yes" => Seen::Yes,
+                "no" => Seen::No,
+                "unsure" | "not-sure" => Seen::Unsure,
+                _ => return Err(usage_err("say yes, no or unsure".into())),
+            },
+        },
+        ("save", [a, name @ ..]) if !name.is_empty() => Command::Save {
+            address: address(a)?,
+            name: Name::new(&name.join(" ")).map_err(usage_err)?,
+        },
+        ("apply", [n]) => match n.parse::<usize>() {
+            Ok(n) if n >= 1 => Command::Apply(n),
+            _ => return Err(usage_err("n is the number shown by saved".into())),
+        },
+        _ => return Err(usage_err("see the usage".into())),
+    })
 }
 
 fn parse_start(rest: &[&str]) -> Result<Command, ParseError> {
@@ -406,6 +593,86 @@ mod tests {
     }
 
     #[test]
+    fn workshop_commands_parse_with_the_searchs_width() {
+        assert_eq!(
+            one("set 85cc 2", Some(ValueType::U8)),
+            Command::SetValue {
+                address: 0x85cc,
+                value: 2,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("set 0x8000 513", Some(ValueType::U16)),
+            Command::SetValue {
+                address: 0x8000,
+                value: 513,
+                wide: true
+            }
+        );
+        assert_eq!(
+            one("set $5c78 7 u16", None),
+            Command::SetValue {
+                address: 0x5c78,
+                value: 7,
+                wide: true
+            }
+        );
+        assert_eq!(
+            one("read 85cc", None),
+            Command::ReadAt {
+                address: 0x85cc,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("restore 85CC", None),
+            Command::RestoreOriginal { address: 0x85cc }
+        );
+        assert_eq!(one("undo-write", None), Command::UndoWrite);
+        assert_eq!(one("writes", None), Command::Writes);
+        assert_eq!(one("saved", None), Command::Saved);
+        assert_eq!(one("apply 2", None), Command::Apply(2));
+        assert_eq!(
+            one("seen 85cc Yes", None),
+            Command::Seen {
+                address: 0x85cc,
+                seen: Seen::Yes
+            }
+        );
+        match one("save 85cc Lives  stay at 2", None) {
+            Command::Save { address, name } => {
+                assert_eq!(address, 0x85cc);
+                assert_eq!(name.as_str(), "Lives stay at 2");
+            }
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "set 85cc 256",
+            "set 85cc 70000 u16",
+            "set 10000 1",
+            "set zz 1",
+            "set 85cc 1 i32",
+            "set 85cc",
+            "restore",
+            "seen 85cc maybe",
+            "save 85cc",
+            "apply 0",
+            "undo-write now",
+        ] {
+            assert!(
+                matches!(
+                    parse_line(bad, Some(ValueType::U8)),
+                    Err(ParseError::Usage { .. })
+                ),
+                "{bad}"
+            );
+        }
+        let long = format!("save 85cc {}", "x".repeat(49));
+        assert!(parse_line(&long, None).is_err());
+    }
+
+    #[test]
     fn words_that_would_change_the_game_are_refused() {
         for word in WRITE_WORDS {
             let line = format!("{word} 0x5c78 3");
@@ -415,7 +682,10 @@ mod tests {
             }
         }
         let text = parse_line("POKE 1 2", None).unwrap_err().to_string();
-        assert!(text.contains("only reads memory"), "{text}");
+        assert!(
+            text.contains("never pokes, freezes") && text.contains("use set"),
+            "{text}"
+        );
     }
 
     #[test]

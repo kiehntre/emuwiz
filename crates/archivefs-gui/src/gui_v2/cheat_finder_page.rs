@@ -7,15 +7,20 @@
 //! session is in `mods.rs` (Tier A): one session at a time, always closed
 //! through the finder's normal quit path.
 //!
-//! Read only: the finder only looks at memory. Nothing is written to the
-//! game, its saves or its settings.
+//! Phase 1 searches only read memory. Phase 2 W2 (Spectrum 48K only) can
+//! change one value at a time while the game is paused, through the
+//! finder's own checked write path; the page only sends finder commands
+//! (`set`, `restore`, `undo-write`, `seen`, `save`, `saved`, `apply`) and
+//! shows the finder's own replies. Saved cheats are never applied by
+//! themselves. Nothing is written to the game's files, saves or settings.
 
 use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
 use archivefs_core::cheat_finder::profiles::{self, CoreProfiles, Profile, Support};
-use archivefs_core::cheat_finder::script::{Command, parse_line};
+use archivefs_core::cheat_finder::script::{Command, Seen, parse_line};
+use archivefs_core::cheat_finder::workshop::Workshop;
 use serde_json::Value as Json;
 
 #[path = "cheat_finder_page/launch.rs"]
@@ -36,6 +41,12 @@ pub(super) const UNDO_NOTE: &str = "Your last answer was taken back. Your next a
 /// Shown on the candidates screen.
 pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. Proving it \
                                        needs the later \"change a value\" stage.";
+
+/// Shown with the workshop panel (W2, Spectrum 48K).
+pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a new value, \
+     resume and watch. Every change is checked before it is sent and read back after. Anything \
+     you changed is put back before the game closes. Saved cheats are never applied by \
+     themselves.";
 
 /// Shown when no place is left.
 pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually one answer came \
@@ -249,6 +260,43 @@ pub(super) enum Action {
     Close,
     /// "Start again" after the session closed.
     StartAgain,
+    // ---- W2 workshop (shown only when the session says writing is on) ----
+    /// The value typed for "Set value".
+    SetValueText(String),
+    /// "Set value" on one place (its address as shown, e.g. `0x85cc`).
+    SetAt(String),
+    /// "Read again" on one place.
+    ReadAt(String),
+    /// "Restore original" on one changed place.
+    RestoreAt(String),
+    /// "Undo my last change".
+    UndoWrite,
+    /// "Did the game change?" for the last place set.
+    Seen(Seen),
+    SetCheatName(String),
+    /// "Save as a cheat" for the last place set.
+    SaveCheat,
+    /// "Show saved cheats for this game".
+    ShowSaved,
+    /// "Apply now" on saved cheat n (1-based): the person's own click.
+    ApplySaved(usize),
+}
+
+/// One place this session changed, as the finder's `writes` reply says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChangedRow {
+    pub address: String,
+    pub original: String,
+    pub set: Option<u64>,
+}
+
+/// One saved cheat, as the finder's `saved` reply says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedRow {
+    pub n: usize,
+    pub name: String,
+    pub label: String,
+    pub seen_to_work: bool,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
@@ -365,6 +413,21 @@ pub(super) struct FinderPage {
     /// The `pause` or `play` on its way came from Pause game / Resume game
     /// (or the resume after the start): its reply keeps the screen.
     toggling: bool,
+    /// W2: `Ok` when the finder said values can be changed, `Err(why)`
+    /// when it said they cannot; `None` before the start reply.
+    pub writing: Option<Result<(), String>>,
+    pub set_value: String,
+    /// The finder's last workshop reply, and whether it was a refusal or a
+    /// stop (shown as a warning).
+    pub workshop_line: Option<(String, bool)>,
+    /// True once the finder stopped a change: writing is off.
+    pub writing_stopped: bool,
+    pub changed: Vec<ChangedRow>,
+    /// The place last set, for "Did the game change?" and "Save".
+    pub last_set: Option<String>,
+    pub seen: Option<Seen>,
+    pub cheat_name: String,
+    pub saved: Option<Vec<SavedRow>>,
 }
 
 impl FinderPage {
@@ -402,6 +465,15 @@ impl FinderPage {
             sent: None,
             game_state: GameState::Unknown,
             toggling: false,
+            writing: None,
+            set_value: String::new(),
+            workshop_line: None,
+            writing_stopped: false,
+            changed: Vec::new(),
+            last_set: None,
+            seen: None,
+            cheat_name: String::new(),
+            saved: None,
         }
     }
 
@@ -480,6 +552,15 @@ impl FinderPage {
                 self.number = n;
                 None
             }
+            (Action::SetValueText(v), _) => {
+                self.set_value = v;
+                None
+            }
+            (Action::SetCheatName(n), _) => {
+                self.cheat_name = n;
+                None
+            }
+            (a, Screen::Result) if self.workshop_open() => self.workshop_act(a),
             (Action::Start, Screen::Before) => {
                 let profile = self.profile?;
                 Some(Effect::Start {
@@ -535,6 +616,164 @@ impl FinderPage {
                 Some(Effect::Close)
             }
             _ => None,
+        }
+    }
+
+    /// The workshop panel is offered: the finder said writing is on, and
+    /// the search is down to the candidates.
+    pub(super) fn workshop_open(&self) -> bool {
+        matches!(self.writing, Some(Ok(())))
+            && self.running()
+            && matches!(self.places, Some(n) if n > 0 && n <= CANDIDATES_AT)
+    }
+
+    fn width(&self) -> &'static str {
+        self.search
+            .as_ref()
+            .and_then(Command::search_width)
+            .unwrap_or("u8")
+    }
+
+    /// A workshop click, on the Result screen. Changes need the game
+    /// paused (the finder checks it again before every change).
+    fn workshop_act(&mut self, action: Action) -> Option<Effect> {
+        let paused = self.game_state == GameState::Paused;
+        let need_pause = |page: &mut Self| {
+            page.error = Some("Pause the game first (Pause game), then try again.".into());
+            None
+        };
+        match action {
+            Action::SetAt(address) => {
+                if !paused {
+                    return need_pause(self);
+                }
+                let value = self.set_value.trim().to_string();
+                if value.is_empty() {
+                    self.error = Some("Type the value to set.".into());
+                    return None;
+                }
+                self.command(&format!("set {address} {value} {}", self.width()))
+            }
+            Action::ReadAt(address) => self.command(&format!("read {address} {}", self.width())),
+            Action::RestoreAt(address) => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("restore {address}"))
+            }
+            Action::UndoWrite => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("undo-write")
+            }
+            Action::Seen(seen) => {
+                let address = self.last_set.clone()?;
+                let word = match seen {
+                    Seen::Yes => "yes",
+                    Seen::No => "no",
+                    Seen::Unsure => "unsure",
+                };
+                self.command(&format!("seen {address} {word}"))
+            }
+            Action::SaveCheat => {
+                let address = self.last_set.clone()?;
+                let name = self.cheat_name.trim().to_string();
+                if name.is_empty() {
+                    self.error = Some("Give the cheat a name first.".into());
+                    return None;
+                }
+                self.command(&format!("save {address} {name}"))
+            }
+            Action::ShowSaved => self.command("saved"),
+            Action::ApplySaved(n) => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("apply {n}"))
+            }
+            other => {
+                // Not a workshop click: the Result screen's own handling.
+                self.workshop_fallthrough(other)
+            }
+        }
+    }
+
+    /// The Result screen's non-workshop clicks, as before W2.
+    fn workshop_fallthrough(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::KeepPlaying => self.command("play"),
+            Action::Undo if self.undo_available => self.command("undo"),
+            Action::PauseGame if self.game_state != GameState::Paused => self.toggle("pause"),
+            Action::ResumeGame if self.game_state != GameState::Running => self.toggle("play"),
+            Action::Close if self.running() => {
+                self.stopping();
+                Some(Effect::Close)
+            }
+            _ => None,
+        }
+    }
+
+    /// A workshop reply: the finder's own words; after any change the page
+    /// asks for `writes` so the table is the finder's record.
+    fn on_workshop_reply(&mut self, sent: Command, reply: &Reply) -> Option<Effect> {
+        let j = &reply.json;
+        let warn = j.get("refused").is_some() || j.get("stopped").is_some();
+        if j.get("stopped").is_some() {
+            self.writing_stopped = true;
+        }
+        match sent {
+            Command::Writes => {
+                self.changed = j["changes"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| ChangedRow {
+                                address: r["address"].as_str().unwrap_or("?").to_string(),
+                                original: r["original"].as_str().unwrap_or("?").to_string(),
+                                set: r["set"].as_u64(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return None;
+            }
+            Command::Saved => {
+                self.saved = Some(
+                    j["cheats"]
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|r| SavedRow {
+                                    n: r["n"].as_u64().unwrap_or(0) as usize,
+                                    name: r["name"].as_str().unwrap_or("?").to_string(),
+                                    label: r["label"].as_str().unwrap_or("").to_string(),
+                                    seen_to_work: r["stage"] == 3,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            Command::SetValue { .. } | Command::Apply(_) if j["written"] == true => {
+                self.last_set = j["address"].as_str().map(str::to_string);
+                self.seen = None;
+                self.cheat_name.clear();
+            }
+            Command::RestoreOriginal { .. } | Command::UndoWrite if j["written"] == true => {
+                if self.last_set.as_deref() == j["address"].as_str() {
+                    self.last_set = None;
+                }
+            }
+            Command::Seen { seen, .. } => self.seen = Some(seen),
+            _ => {}
+        }
+        self.workshop_line = Some((reply.text.clone(), warn));
+        let changed = j["written"] == true || j.get("stopped").is_some();
+        if changed {
+            self.command("writes")
+        } else {
+            None
         }
     }
 
@@ -611,6 +850,13 @@ impl FinderPage {
             LaneEvent::Started { reply, .. } => {
                 self.waiting = false;
                 self.details = Some(reply.text.clone());
+                self.writing = Some(match &reply.json["writing"] {
+                    w if w["available"] == true => Ok(()),
+                    w => Err(w["reason"]
+                        .as_str()
+                        .unwrap_or("this session cannot change values")
+                        .to_string()),
+                });
                 if self.mode == Mode::Probe {
                     self.screen = Screen::Probed(reply.text);
                     self.waiting = true;
@@ -725,6 +971,7 @@ impl FinderPage {
                 self.screen = Screen::Result;
                 None
             }
+            Some(cmd) if Workshop::is_workshop(&cmd) => self.on_workshop_reply(cmd, reply),
             Some(Command::Undo) => {
                 // Undo does not touch the game: the state stays as it was
                 // confirmed (never "paused" after a failed resume).

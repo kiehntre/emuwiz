@@ -463,6 +463,9 @@ pub enum SessionState {
     /// Freezes are being cancelled (Unfreeze all, Stop, Back, a savestate):
     /// nothing new is written.
     Cancelling,
+    /// R5 step 3: Stop is putting back original values (restores only,
+    /// after any held values were confirmed released).
+    Restoring,
     /// Stop or Back is closing the session.
     Closing,
     Ended,
@@ -552,6 +555,11 @@ impl WriteGate<'_> {
         match self.state {
             SessionState::Active => {}
             SessionState::Cancelling => return refuse("held values are being released"),
+            // R5 step 3: Stop puts back the originals; nothing else is written.
+            SessionState::Restoring if req.kind != WriteKind::Restore => {
+                return refuse("the session is putting back original values");
+            }
+            SessionState::Restoring => {}
             SessionState::Closing | SessionState::Ended => {
                 return refuse("this session is closing");
             }

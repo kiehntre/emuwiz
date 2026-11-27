@@ -37,12 +37,14 @@ use super::script::Command;
 /// Only the child's exit status is looked at; nothing is sent to it.
 pub const IDLE_CHECK: Duration = Duration::from_millis(500);
 
-/// How long a close may take when RetroArch hangs: the two status round
-/// trips between the two `QUIT`s, the finder's `QUIT` wait, its one SIGTERM
-/// wait, the private bus's one SIGTERM wait, and a margin for the scratch
-/// folder (4 + 4 + 3 + 3 + 1 = 15 s).
+/// How long a close may take when RetroArch hangs: W2's put-back of
+/// changed values (its pause: one reply wait, since a hang breaks the link
+/// and every later write is then refused without waiting), the two status round trips
+/// between the two `QUIT`s, the finder's `QUIT` wait, its one SIGTERM wait,
+/// the private bus's one SIGTERM wait, and a margin for the scratch folder
+/// (2 + 4 + 4 + 3 + 3 + 1 = 17 s; the reply wait is 2 s).
 pub fn close_wait() -> Duration {
-    2 * DEFAULT_REPLY_TIMEOUT
+    3 * DEFAULT_REPLY_TIMEOUT
         + FinderLaunch::DEFAULT_QUIT_WAIT
         + FinderLaunch::DEFAULT_TERM_WAIT
         + BUS_TERM_WAIT
