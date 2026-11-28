@@ -108,6 +108,10 @@ use crate::safe_read::TrustedRoots;
 use crate::safe_read::open_bounded_read;
 
 use super::duplicate::{DuplicateHashCache, DuplicatePairClassification, prove_duplicate_content};
+use super::duplicate_storage::{
+    FileStorage, StorageClass, StorageMap, StorageRefusal, check_keeper_before_move,
+    physically_recoverable,
+};
 use super::proposal::{RepairAction, RepairProposal, RepairProposalId, SafetyState};
 use super::quarantine::quarantine_destination;
 
@@ -303,6 +307,29 @@ pub struct ExactDuplicateMember {
     pub path: PathBuf,
     pub in_trusted_root: bool,
     pub elected_in_library: bool,
+    /// Where the file lives, as observed when it was compared.
+    pub storage: FileStorage,
+    /// A disc-set descriptor (CUE, GDI, M3U, CCD, MDS), or a file one refers
+    /// to: it is not an independent file.
+    pub part_of_set: bool,
+    /// A scanned library link that points at this file.
+    pub linked_from: Option<PathBuf>,
+}
+
+impl ExactDuplicateMember {
+    /// Why this copy cannot be the one that is moved, when something in the
+    /// library depends on it being exactly here.
+    pub fn needed_here(&self) -> Option<&'static str> {
+        if self.part_of_set {
+            Some("it belongs to a multi-file disc set")
+        } else if self.elected_in_library {
+            Some("a published playing library uses it")
+        } else if self.linked_from.is_some() {
+            Some("a link in the library points at it")
+        } else {
+            None
+        }
+    }
 }
 
 /// How (or whether) a canonical copy to retain was determined - always
@@ -326,6 +353,9 @@ pub enum CanonicalRecommendation {
     /// always labelled as a person's own decision, never presented as
     /// trusted-root or elected-library evidence it does not have.
     UserChosen(PathBuf),
+    /// Evidence recorded by the library agrees on one copy, via
+    /// [`recommend_keeper`]. Only ever a suggestion the user may override.
+    Evidence { path: PathBuf, reason: String },
 }
 
 impl CanonicalRecommendation {
@@ -334,6 +364,7 @@ impl CanonicalRecommendation {
             Self::TrustedRoot(path) | Self::ElectedLibrary(path) | Self::UserChosen(path) => {
                 Some(path)
             }
+            Self::Evidence { path, .. } => Some(path),
             Self::RequiresUserChoice => None,
         }
     }
@@ -356,6 +387,7 @@ impl CanonicalRecommendation {
             Self::UserChosen(path) => {
                 format!("'{}' was chosen to keep by the user", path.display())
             }
+            Self::Evidence { path, reason } => format!("'{}': {reason}", path.display()),
         }
     }
 }
@@ -378,31 +410,201 @@ pub fn apply_user_choice(
             chosen.display()
         ));
     }
-    let recommendation = CanonicalRecommendation::UserChosen(chosen.to_path_buf());
-    let redundant_paths: Vec<PathBuf> = group
+    if group.recommendation.retained_path() == Some(chosen) {
+        // The same copy the scan itself settled on: its own whole-release
+        // analysis still holds.
+        let mut same = group.clone();
+        same.recommendation = CanonicalRecommendation::UserChosen(chosen.to_path_buf());
+        return Ok(same);
+    }
+    Ok(resolve_group(
+        group,
+        CanonicalRecommendation::UserChosen(chosen.to_path_buf()),
+    ))
+}
+
+/// What a group means once `recommendation` names the copy to keep. Fails
+/// closed: a copy something else depends on is never the one moved, and a
+/// copy on weaker storage is never kept in place of a local one.
+fn resolve_group(
+    group: &ExactDuplicateGroup,
+    recommendation: CanonicalRecommendation,
+) -> ExactDuplicateGroup {
+    let mut resolved = group.clone();
+    let kept = recommendation
+        .retained_path()
+        .and_then(|path| group.members.iter().find(|member| member.path == path));
+    let Some(kept) = kept else {
+        return resolved;
+    };
+    let redundant: Vec<&ExactDuplicateMember> = group
         .members
         .iter()
-        .map(|member| member.path.clone())
-        .filter(|path| path.as_path() != chosen)
+        .filter(|member| member.storage.object() != kept.storage.object())
         .collect();
-    let reclaimable_bytes = group.size_bytes * redundant_paths.len() as u64;
-    let readiness = match &group.multi_file {
-        MultiFileProtection::Blocked(reason) => GroupQuarantineReadiness::Blocked(reason.clone()),
-        _ => GroupQuarantineReadiness::Safe,
+    resolved.redundant_paths = redundant.iter().map(|member| member.path.clone()).collect();
+    resolved.reclaimable_bytes = group.size_bytes * redundant.len() as u64;
+    resolved.recoverable_bytes =
+        physically_recoverable(redundant.iter().map(|member| &member.storage));
+    resolved.readiness = if let MultiFileProtection::Blocked(reason) = &group.multi_file {
+        GroupQuarantineReadiness::Blocked(reason.clone())
+    } else if let Some((member, why)) = redundant
+        .iter()
+        .find_map(|member| member.needed_here().map(|why| (member, why)))
+    {
+        GroupQuarantineReadiness::Blocked(format!(
+            "'{}' cannot be moved because {why}",
+            member.path.display()
+        ))
+    } else if let Some(stronger) = redundant
+        .iter()
+        .find(|member| member.storage.class < kept.storage.class)
+    {
+        GroupQuarantineReadiness::Blocked(format!(
+            "'{}' is {}, but the chosen copy is {}; the more dependable copy is never given up",
+            stronger.path.display(),
+            stronger.storage.class.label(),
+            kept.storage.class.label()
+        ))
+    } else {
+        // No copy that would move is part of a set, so only the kept one can be.
+        resolved.multi_file = MultiFileProtection::NotMultiFile;
+        GroupQuarantineReadiness::Safe
     };
-    Ok(ExactDuplicateGroup {
-        size_bytes: group.size_bytes,
-        sha256: group.sha256.clone(),
-        legacy_crc32: group.legacy_crc32.clone(),
-        legacy_md5: group.legacy_md5.clone(),
-        legacy_sha1: group.legacy_sha1.clone(),
-        members: group.members.clone(),
-        recommendation,
-        redundant_paths,
-        reclaimable_bytes,
-        multi_file: group.multi_file.clone(),
-        readiness,
-    })
+    resolved.recommendation = recommendation;
+    resolved
+}
+
+/// Marks a whole group as never to be changed, for a reason the caller knows
+/// and the bytes cannot show (for example an arcade set, whose file name is
+/// part of its identity). Survives any later keeper choice.
+pub fn protect_group(group: &mut ExactDuplicateGroup, reason: &str) {
+    group.multi_file = MultiFileProtection::Blocked(reason.to_string());
+    group.readiness = GroupQuarantineReadiness::Blocked(reason.to_string());
+    group.recommendation = CanonicalRecommendation::RequiresUserChoice;
+    group.redundant_paths.clear();
+    group.reclaimable_bytes = 0;
+    group.recoverable_bytes = 0;
+}
+
+/// The name without a file manager's copy marker: `Game (copy 2)`, `Game (copy)`,
+/// `Game - Copy`, `Game - Copy (2)` or `Game (1)` all yield `Game`. Region,
+/// revision, disc and translation tags are never markers.
+fn without_copy_marker(stem: &str) -> Option<&str> {
+    let numbered = |text: &str, open: &str| -> Option<usize> {
+        let inner = text.strip_suffix(')')?;
+        let at = inner.rfind(open)?;
+        let digits = &inner[at + open.len()..];
+        ((1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(at)
+    };
+    let lower = stem.to_ascii_lowercase();
+    let cut = lower
+        .strip_suffix(" (copy)")
+        .map(str::len)
+        .or_else(|| numbered(&lower, " (copy "))
+        .or_else(|| lower.strip_suffix(" - copy").map(str::len))
+        .or_else(|| numbered(&lower, " - copy ("))
+        .or_else(|| numbered(&lower, " ("))
+        .or_else(|| numbered(&lower, "("))?;
+    let base = stem[..cut].trim_end();
+    (!base.is_empty()).then_some(base)
+}
+
+/// Whether the members are named as the same release, apart from a file
+/// manager's copy marker. Different names may be different regions, revisions
+/// or translations that happen to share bytes: the person decides those.
+pub fn members_share_one_name(group: &ExactDuplicateGroup) -> bool {
+    let mut names = group.members.iter().map(|member| {
+        let stem = member
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        without_copy_marker(&stem).unwrap_or(&stem).to_lowercase()
+    });
+    let first = names.next();
+    names.all(|name| Some(name) == first)
+}
+
+/// Suggests which copy to keep from evidence that agrees, and otherwise leaves
+/// the choice to the person. `verified` names the members the library holds
+/// current catalogue proof for; `same_system` is false when the members are
+/// listed under different systems.
+///
+/// Evidence, each counting only when it singles out exactly one copy: something
+/// in the library depends on that copy being where it is; it is the only copy
+/// on local storage; it is the only catalogue-verified copy; it is the only
+/// copy without a "(copy N)" style name. Disagreeing evidence, different names
+/// and different systems all mean no suggestion.
+pub fn recommend_keeper(
+    group: &ExactDuplicateGroup,
+    verified: &BTreeSet<PathBuf>,
+    same_system: bool,
+) -> ExactDuplicateGroup {
+    if group.recommendation.retained_path().is_some()
+        || matches!(group.readiness, GroupQuarantineReadiness::Blocked(_))
+    {
+        return group.clone();
+    }
+    let sole = |test: &dyn Fn(&ExactDuplicateMember) -> bool| {
+        let mut hits = group.members.iter().filter(|member| test(member));
+        match (hits.next(), hits.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    };
+    let needed: Vec<_> = group
+        .members
+        .iter()
+        .filter(|member| member.needed_here().is_some())
+        .collect();
+    if needed.len() > 1 {
+        let mut blocked = group.clone();
+        let reason = "more than one of these copies is needed where it is: each belongs to a disc \
+                      set, a published library or a library link"
+            .to_string();
+        blocked.readiness = GroupQuarantineReadiness::Blocked(reason.clone());
+        blocked.multi_file = MultiFileProtection::Blocked(reason);
+        return blocked;
+    }
+    if !same_system || !members_share_one_name(group) {
+        return group.clone();
+    }
+    let unmarked = |member: &ExactDuplicateMember| {
+        let stem = member
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        without_copy_marker(&stem).is_none()
+    };
+    let mut votes: Vec<(&ExactDuplicateMember, String)> = Vec::new();
+    if let [only] = needed.as_slice() {
+        votes.push((only, only.needed_here().unwrap_or_default().to_string()));
+    }
+    if let Some(only) = sole(&|member| member.storage.class == StorageClass::Local) {
+        votes.push((only, "it is the only copy on this computer".into()));
+    }
+    if let Some(only) = sole(&|member| verified.contains(&member.path)) {
+        votes.push((only, "it is the copy verified against a catalogue".into()));
+    }
+    if let Some(only) = sole(&unmarked) {
+        votes.push((only, "the others are named as copies of it".into()));
+    }
+    let Some((first, _)) = votes.first() else {
+        return group.clone();
+    };
+    if votes.iter().any(|(member, _)| member.path != first.path) {
+        return group.clone();
+    }
+    let path = first.path.clone();
+    let reason = votes
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    resolve_group(group, CanonicalRecommendation::Evidence { path, reason })
 }
 
 /// Deterministically recommends which member of an already-proven
@@ -502,8 +704,42 @@ pub struct ExactDuplicateGroup {
     /// exactly once, since group membership is a strict partition (every
     /// candidate hashes into exactly one group).
     pub reclaimable_bytes: u64,
+    /// Disk space those copies occupy that would be free if they were gone:
+    /// allocated blocks, each disk object once, outside hard links excluded.
+    pub recoverable_bytes: u64,
     pub multi_file: MultiFileProtection,
     pub readiness: GroupQuarantineReadiness,
+}
+
+impl ExactDuplicateGroup {
+    /// Bytes stored more than once, whichever copy is kept. Hard links are one
+    /// copy.
+    pub fn redundant_bytes(&self) -> u64 {
+        let objects: BTreeSet<_> = self
+            .members
+            .iter()
+            .map(|member| member.storage.object())
+            .collect();
+        self.size_bytes * (objects.len() as u64).saturating_sub(1)
+    }
+}
+
+/// What one scan looked at, by storage. Only comparable files are ever read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScanStorageSummary {
+    /// Regular files on comparable storage.
+    pub comparable_files: usize,
+    pub comparable_bytes: u64,
+    /// Files with another file of the same size: the only ones read.
+    pub same_size_files: usize,
+    /// Files read completely.
+    pub hashed_files: usize,
+    pub hashed_bytes: u64,
+    /// On a virtual mount or unidentified storage: never read or offered.
+    pub skipped_remote: usize,
+    pub symlinks: usize,
+    /// Extra names of a file already counted.
+    pub hard_links: usize,
 }
 
 /// The complete result of one exact-duplicate scan.
@@ -511,7 +747,9 @@ pub struct ExactDuplicateGroup {
 pub struct ExactDuplicateScanReport {
     pub groups: Vec<ExactDuplicateGroup>,
     pub excluded: Vec<ExcludedCandidate>,
+    /// Regular files on comparable storage whose size was compared.
     pub files_examined: usize,
+    pub storage: ScanStorageSummary,
 }
 
 impl ExactDuplicateScanReport {
@@ -547,7 +785,12 @@ fn launcher_companions(path: &Path) -> Option<Vec<PathBuf>> {
 /// proximity, and only among files actually present in `candidates`.
 fn build_ownership_map(candidates: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
     let mut owners: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-    for candidate in candidates {
+    // A remote descriptor is never opened.
+    let map = StorageMap::load();
+    for candidate in candidates.iter().filter(|path| {
+        map.class_of(path).is_comparable()
+            && named_link_target(path).is_none_or(|target| map.class_of(&target).is_comparable())
+    }) {
         if let Some(companions) = launcher_companions(candidate) {
             for companion in companions {
                 owners
@@ -588,6 +831,113 @@ fn build_ownership_map(candidates: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<Pat
         }
     }
     owners
+}
+
+/// Extensions whose file only means something together with its companions.
+const DESCRIPTOR_EXTENSIONS: &[&str] = &["cue", "gdi", "m3u", "m3u8", "ccd", "mds", "toc"];
+/// Companions tied to a same-named descriptor rather than named inside one.
+const PAIRED_EXTENSIONS: &[(&str, &str)] = &[
+    ("img", "ccd"),
+    ("sub", "ccd"),
+    ("mdf", "mds"),
+    ("bin", "toc"),
+];
+
+fn lower_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn is_descriptor(path: &Path) -> bool {
+    DESCRIPTOR_EXTENSIONS.contains(&lower_extension(path).as_str())
+}
+
+/// What one folder holds that other files may depend on.
+#[derive(Default)]
+struct FolderFacts {
+    descriptors: Vec<PathBuf>,
+    /// Link target (by name) and the link itself.
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+/// The folder of `path` and the one above it (where an M3U often sits). The
+/// descriptors and links found need not be library entries themselves.
+fn nearby_folders(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let parent = path.parent();
+    [parent, parent.and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn folder_facts(folder: &Path) -> FolderFacts {
+    let mut facts = FolderFacts::default();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            && let Some(target) = named_link_target(&path)
+        {
+            facts.links.push((target, path.clone()));
+        }
+        if is_descriptor(&path) {
+            facts.descriptors.push(path);
+        }
+    }
+    facts
+}
+
+/// Whether `path` is a disc-set descriptor, or one nearby needs it.
+fn belongs_to_set(path: &Path, owners: &BTreeMap<PathBuf, BTreeSet<PathBuf>>) -> bool {
+    if is_descriptor(path) || owners.contains_key(path) {
+        return true;
+    }
+    let extension = lower_extension(path);
+    PAIRED_EXTENSIONS
+        .iter()
+        .filter(|(companion, _)| *companion == extension)
+        .any(|(_, descriptor)| {
+            [descriptor.to_string(), descriptor.to_ascii_uppercase()]
+                .iter()
+                .any(|wanted| path.with_extension(wanted).exists())
+        })
+}
+
+/// The target a library link names, resolved by name only so a link into a
+/// remote folder is never followed.
+fn named_link_target(link: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(link).ok()?;
+    let joined = link.parent()?.join(target);
+    let mut clean = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    Some(clean)
+}
+
+/// Files this size or smaller are simply read completely.
+const SAMPLE_THRESHOLD: u64 = 256 * 1024;
+const SAMPLE_BYTES: usize = 16 * 1024;
+
+/// One small read from the middle of a large file. Different samples prove two
+/// files differ; equal samples prove nothing and only earn a complete read.
+/// `None`: not sampled, read it completely.
+fn middle_sample(path: &Path, size: u64, trusted: &TrustedRoots) -> Option<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = open_bounded_read(path, trusted).ok()?.into_file();
+    file.seek(SeekFrom::Start(size / 2)).ok()?;
+    let mut sample = vec![0_u8; SAMPLE_BYTES];
+    file.read_exact(&mut sample).ok()?;
+    Some(Sha256::digest(&sample).to_vec())
 }
 
 /// Determines [`MultiFileProtection`] for one group, given the full
@@ -663,10 +1013,14 @@ fn multi_file_protection_for(
 
 /// Scans `candidates` for exact (byte-identical) duplicate groups.
 ///
-/// Two passes, in order:
+/// Passes, in order:
 ///
-/// 1. **Narrowing** - every candidate is independently stat'd and hashed
-///    at most once through the existing [`hash_file`] primitive (full-file
+/// 0. **Size** - every candidate is stat'd. Only files on comparable storage
+///    (see [`super::duplicate_storage`]) that share their exact size with
+///    another are read at all; large ones first have one small middle sample
+///    compared, which can only rule a match out. Remote and virtual files are
+///    refused by name, without touching them.
+/// 1. **Narrowing** - every remaining candidate is hashed at most once through the existing [`hash_file`] primitive (full-file
 ///    CRC32/MD5/SHA-1), bucketed by `(size, crc32, md5, sha1)`. A bucket of
 ///    fewer than two files can never be an exact-duplicate group and costs
 ///    nothing further.
@@ -704,11 +1058,7 @@ pub fn scan_exact_duplicates(
         cancel,
         &mut reporter,
     )
-    .unwrap_or(ExactDuplicateScanReport {
-        groups: Vec::new(),
-        excluded: Vec::new(),
-        files_examined: 0,
-    })
+    .unwrap_or_default()
 }
 
 /// The scan was stopped by its cancel flag. Nothing had been changed: the scan
@@ -731,48 +1081,117 @@ pub fn scan_exact_duplicates_reporting(
         return Err(ScanCancelled);
     }
     progress.phase(
-        "Hashing candidate files",
+        "Comparing file sizes",
         "files",
         Some(candidates.len() as u64),
     );
+    let map = StorageMap::load();
     let mut excluded = Vec::new();
-    // Step 1 narrowing key: (size, crc32, md5, sha1). Never itself the
-    // authority for a group - see the function doc comment.
-    let mut narrow_buckets: BTreeMap<(u64, String, String, String), Vec<PathBuf>> = BTreeMap::new();
-    let mut files_examined = 0usize;
-
+    let mut summary = ScanStorageSummary::default();
+    let mut observed: BTreeMap<PathBuf, FileStorage> = BTreeMap::new();
+    let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    let mut objects: BTreeSet<(u64, u64)> = BTreeSet::new();
     for (position, candidate) in candidates.iter().enumerate() {
         if stop() {
             return Err(ScanCancelled);
         }
         progress.tick(position as u64);
-        match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                excluded.push(ExcludedCandidate {
-                    path: candidate.clone(),
-                    reason: "is a symlink, not a regular file".to_string(),
-                });
-                continue;
+        match map.observe(candidate) {
+            Ok(storage) => {
+                if !objects.insert(storage.object()) {
+                    summary.hard_links += 1;
+                }
+                summary.comparable_files += 1;
+                summary.comparable_bytes += storage.size_bytes;
+                by_size
+                    .entry(storage.size_bytes)
+                    .or_default()
+                    .push(candidate.clone());
+                observed.insert(candidate.clone(), storage);
             }
-            Ok(_) => {
+            Err(refusal) => {
+                match refusal {
+                    StorageRefusal::Virtual | StorageRefusal::Unknown => {
+                        summary.skipped_remote += 1
+                    }
+                    StorageRefusal::Symlink => {
+                        summary.symlinks += 1;
+                        if let Some(target) = named_link_target(candidate) {
+                            links.entry(target).or_insert_with(|| candidate.clone());
+                        }
+                    }
+                    StorageRefusal::NotRegular | StorageRefusal::Unreadable(_) => {}
+                }
                 excluded.push(ExcludedCandidate {
                     path: candidate.clone(),
-                    reason: "is not a regular file".to_string(),
+                    reason: refusal.to_string(),
                 });
-                continue;
-            }
-            Err(error) => {
-                excluded.push(ExcludedCandidate {
-                    path: candidate.clone(),
-                    reason: format!("could not be read: {error}"),
-                });
-                continue;
             }
         }
+    }
+    progress.tick(candidates.len() as u64);
+    let files_examined = summary.comparable_files;
+
+    // An empty file holds nothing to compare and frees nothing.
+    by_size.retain(|size, paths| *size > 0 && paths.len() > 1);
+    summary.same_size_files = by_size.values().map(Vec::len).sum();
+    let large: u64 = by_size
+        .iter()
+        .filter(|(size, _)| **size > SAMPLE_THRESHOLD)
+        .map(|(_, paths)| paths.len() as u64)
+        .sum();
+    let mut to_hash: Vec<PathBuf> = Vec::new();
+    if large > 0 {
+        progress.phase("Sampling files of the same size", "files", Some(large));
+    }
+    let mut sampled = 0_u64;
+    for (size, paths) in by_size {
+        if size <= SAMPLE_THRESHOLD {
+            to_hash.extend(paths);
+            continue;
+        }
+        let mut samples: BTreeMap<Vec<u8>, Vec<PathBuf>> = BTreeMap::new();
+        let mut unsampled = Vec::new();
+        for path in paths {
+            if stop() {
+                return Err(ScanCancelled);
+            }
+            progress.tick(sampled);
+            sampled += 1;
+            match middle_sample(&path, size, trusted) {
+                Some(sample) => samples.entry(sample).or_default().push(path),
+                None => unsampled.push(path),
+            }
+        }
+        for alike in samples.into_values() {
+            if alike.len() > 1 || !unsampled.is_empty() {
+                to_hash.extend(alike);
+            }
+        }
+        to_hash.extend(unsampled);
+    }
+    if large > 0 {
+        progress.tick(large);
+    }
+
+    progress.phase(
+        "Hashing candidate files",
+        "files",
+        Some(to_hash.len() as u64),
+    );
+    // Step 1 narrowing key: (size, crc32, md5, sha1). Never itself the
+    // authority for a group - see the function doc comment.
+    let mut narrow_buckets: BTreeMap<(u64, String, String, String), Vec<PathBuf>> = BTreeMap::new();
+    for (position, candidate) in to_hash.iter().enumerate() {
+        if stop() {
+            return Err(ScanCancelled);
+        }
+        progress.tick(position as u64);
         match hash_file(candidate, trusted, cancel) {
             Ok(hashes) => {
-                files_examined += 1;
+                summary.hashed_files += 1;
+                summary.hashed_bytes += hashes.fingerprint.size_bytes;
                 narrow_buckets
                     .entry((
                         hashes.fingerprint.size_bytes,
@@ -793,8 +1212,7 @@ pub fn scan_exact_duplicates_reporting(
     if stop() {
         return Err(ScanCancelled);
     }
-    progress.tick(candidates.len() as u64);
-    let ownership = build_ownership_map(candidates);
+    progress.tick(to_hash.len() as u64);
 
     // Step 2 authorization key: (size_bytes, sha256) - the only key that
     // may ever form a group. Populated only from members of a step-1
@@ -852,6 +1270,23 @@ pub fn scan_exact_duplicates_reporting(
     }
     progress.tick(to_confirm);
     progress.phase("Building results", "groups", None);
+    // Descriptors near a match count even when they are not candidates.
+    let mut folders = BTreeSet::new();
+    let mut structure: BTreeSet<PathBuf> = candidates.iter().cloned().collect();
+    for bucket in sha256_buckets.values().filter(|b| b.paths.len() > 1) {
+        for path in &bucket.paths {
+            folders.extend(nearby_folders(path));
+        }
+    }
+    for folder in &folders {
+        let facts = folder_facts(folder);
+        structure.extend(facts.descriptors);
+        for (target, link) in facts.links {
+            links.entry(target).or_insert(link);
+        }
+    }
+    let structure: Vec<PathBuf> = structure.into_iter().collect();
+    let ownership = build_ownership_map(&structure);
 
     // First pass: every group's members, size/hash, and canonical
     // recommendation - independent of any other group.
@@ -865,6 +1300,7 @@ pub fn scan_exact_duplicates_reporting(
         recommendation: CanonicalRecommendation,
         redundant_paths: Vec<PathBuf>,
         reclaimable_bytes: u64,
+        recoverable_bytes: u64,
     }
     let mut drafts = Vec::new();
     for (_, bucket) in sha256_buckets {
@@ -875,21 +1311,36 @@ pub fn scan_exact_duplicates_reporting(
         paths.sort();
         let members: Vec<ExactDuplicateMember> = paths
             .iter()
-            .map(|path| ExactDuplicateMember {
-                path: path.clone(),
-                in_trusted_root: trusted_roots.iter().any(|root| path.starts_with(root)),
-                elected_in_library: elected_paths.contains(path),
+            .filter_map(|path| {
+                Some(ExactDuplicateMember {
+                    path: path.clone(),
+                    in_trusted_root: trusted_roots.iter().any(|root| path.starts_with(root)),
+                    elected_in_library: elected_paths.contains(path),
+                    storage: observed.get(path)?.clone(),
+                    part_of_set: belongs_to_set(path, &ownership),
+                    linked_from: links.get(path).cloned(),
+                })
             })
             .collect();
+        let distinct: BTreeSet<_> = members.iter().map(|m| m.storage.object()).collect();
+        if distinct.len() < 2 {
+            // Names of one file on disk: nothing is stored twice.
+            continue;
+        }
         let recommendation = select_canonical_copy(&members);
         let redundant_paths: Vec<PathBuf> = match recommendation.retained_path() {
-            Some(retained) => paths
-                .iter()
-                .filter(|path| path.as_path() != retained)
-                .cloned()
-                .collect(),
+            Some(retained) => {
+                let kept = observed.get(retained).map(FileStorage::object);
+                members
+                    .iter()
+                    .filter(|member| Some(member.storage.object()) != kept)
+                    .map(|member| member.path.clone())
+                    .collect()
+            }
             None => Vec::new(),
         };
+        let recoverable_bytes =
+            physically_recoverable(redundant_paths.iter().filter_map(|path| observed.get(path)));
         let reclaimable_bytes = bucket.size_bytes * redundant_paths.len() as u64;
         drafts.push(Draft {
             size_bytes: bucket.size_bytes,
@@ -901,6 +1352,7 @@ pub fn scan_exact_duplicates_reporting(
             recommendation,
             redundant_paths,
             reclaimable_bytes,
+            recoverable_bytes,
         });
     }
 
@@ -926,6 +1378,20 @@ pub fn scan_exact_duplicates_reporting(
             &ownership,
             &globally_redundant,
         );
+        let multi_file = match multi_file {
+            // An M3U, or a descriptor that could not be parsed: which files it
+            // needs is not known, so it is not an independent duplicate.
+            MultiFileProtection::NotMultiFile
+                if draft.members.iter().any(|member| {
+                    member.part_of_set && draft.redundant_paths.contains(&member.path)
+                }) =>
+            {
+                MultiFileProtection::Blocked(
+                    "a copy that would move belongs to a multi-file disc set".to_string(),
+                )
+            }
+            other => other,
+        };
         let readiness = match (&draft.recommendation, &multi_file) {
             (_, MultiFileProtection::Blocked(reason)) => {
                 GroupQuarantineReadiness::Blocked(reason.clone())
@@ -947,6 +1413,7 @@ pub fn scan_exact_duplicates_reporting(
             recommendation: draft.recommendation,
             redundant_paths: draft.redundant_paths,
             reclaimable_bytes: draft.reclaimable_bytes,
+            recoverable_bytes: draft.recoverable_bytes,
             multi_file,
             readiness,
         });
@@ -957,6 +1424,7 @@ pub fn scan_exact_duplicates_reporting(
         groups,
         excluded,
         files_examined,
+        storage: summary,
     })
 }
 
@@ -1027,6 +1495,34 @@ pub fn build_exact_duplicate_group_proposals(
         size_bytes: group.size_bytes,
         sha256: group.sha256.clone(),
     };
+    // Read nothing before the kept copy is known to be a real, present file.
+    let map = StorageMap::load();
+    for redundant in &group.redundant_paths {
+        check_keeper_before_move(&map, retained, redundant)?;
+        // Only a whole-release decision made by the scan itself may move part
+        // of a set. However the kept copy was chosen, dependencies are read
+        // again now.
+        if group.multi_file != MultiFileProtection::WholeReleaseDuplicate {
+            let mut near = Vec::new();
+            for folder in nearby_folders(redundant) {
+                let facts = folder_facts(&folder);
+                near.extend(facts.descriptors);
+                if let Some((_, link)) = facts.links.iter().find(|(to, _)| to == redundant) {
+                    return Err(format!(
+                        "'{}' is now the target of the link '{}', so it is not moved",
+                        redundant.display(),
+                        link.display()
+                    ));
+                }
+            }
+            if belongs_to_set(redundant, &build_ownership_map(&near)) {
+                return Err(format!(
+                    "'{}' now belongs to a multi-file disc set, so it is not moved",
+                    redundant.display()
+                ));
+            }
+        }
+    }
     revalidate_against_approved_evidence(retained, &approved, trusted, cancel)?;
     let mut proposals = Vec::with_capacity(group.redundant_paths.len());
     for redundant in &group.redundant_paths {

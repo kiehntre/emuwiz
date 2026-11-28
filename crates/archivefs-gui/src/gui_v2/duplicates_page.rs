@@ -1,0 +1,1015 @@
+//! Blue Duplicates: review byte-identical files, choose the copy to keep, and
+//! hand the choice to the existing quarantine preview. Nothing here moves or
+//! deletes anything; the space figures never call quarantined bytes "free".
+use super::{
+    App, DUPLICATE_SCAN_TITLE, Route, Section,
+    activity::Phase,
+    backend::DuplicateRepairRecord,
+    equivalent_duplicates::bytes,
+    imagery::{EmptyArt, empty_state},
+    job_card::count,
+    library::{DuplicateGroup, DuplicateMember, DuplicateReport, Game},
+    pages::{duplicate_readiness_label, primary},
+};
+use crate::ui::theme;
+use archivefs_core::dat::rename_apply::model::{EntryState, TransactionOperation};
+use archivefs_core::repair::{
+    CanonicalRecommendation, ExactDuplicateGroup, ExactDuplicateScanReport,
+    GroupQuarantineReadiness, QUARANTINE_DIRECTORY_NAME, apply_user_choice, members_share_one_name,
+    protect_group, recommend_keeper,
+};
+use eframe::egui::{self, RichText};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+pub(super) const PAGE_SIZE: usize = 25;
+const IGNORE_FILE: &str = "duplicate-review.json";
+const IGNORE_VERSION: u32 = 1;
+/// Systems whose file names are part of a set's identity.
+const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
+
+// --- building the report (worker thread) -------------------------------------
+
+/// Game files that links created by a published playing library point at,
+/// from EmuWiz's own receipts. Protective only, so an untrusted receipt counts.
+pub(super) fn published_game_files() -> BTreeSet<PathBuf> {
+    let Ok(journals) = archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+    else {
+        return BTreeSet::new();
+    };
+    archivefs_core::dat::rename_apply::seal::history_evidence(
+        &journals,
+        &archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs(),
+    )
+    .into_iter()
+    .filter_map(|item| item.transaction)
+    .flat_map(|transaction| transaction.entries)
+    .filter(|entry| entry.state == EntryState::Applied)
+    .filter_map(|entry| match entry.operation {
+        TransactionOperation::CreateSymlink {
+            expected_target, ..
+        } => Some(expected_target),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Joins the core scan with what the library knows, protects groups whose
+/// bytes cannot tell the whole story, and asks core for a keeper suggestion.
+pub(super) fn build_report(
+    report: ExactDuplicateScanReport,
+    games: &[Game],
+    published: &BTreeSet<PathBuf>,
+) -> DuplicateReport {
+    let by_path: HashMap<&Path, &Game> = games
+        .iter()
+        .map(|game| (game.archive.absolute_path.as_path(), game))
+        .collect();
+    let mut groups = Vec::new();
+    let mut exact_groups = Vec::new();
+    for mut group in report.groups {
+        let known: Vec<&Game> = group
+            .members
+            .iter()
+            .filter_map(|member| by_path.get(member.path.as_path()).copied())
+            .collect();
+        if known.len() < 2 {
+            continue;
+        }
+        for member in &mut group.members {
+            member.elected_in_library = published.contains(&member.path);
+        }
+        let same_system = known.iter().all(|game| game.platform == known[0].platform);
+        if known
+            .iter()
+            .any(|game| SET_NAMED_SYSTEMS.contains(&game.platform.as_str()))
+        {
+            protect_group(
+                &mut group,
+                "arcade sets depend on each other by file name, so identical sets are kept",
+            );
+        } else if known.iter().any(|game| game.is_preservation_only()) {
+            protect_group(&mut group, "preservation recordings are always kept");
+        }
+        let verified: BTreeSet<PathBuf> = known
+            .iter()
+            .filter(|game| game.dat_exact.is_some())
+            .map(|game| game.archive.absolute_path.clone())
+            .collect();
+        let group = recommend_keeper(&group, &verified, same_system);
+        groups.push(DuplicateGroup {
+            exact_index: exact_groups.len(),
+            kind: "Exact duplicates".into(),
+            sha256: group.sha256.clone(),
+            size_bytes: group.size_bytes,
+            members: known
+                .iter()
+                .map(|game| DuplicateMember {
+                    path: game.archive.absolute_path.clone(),
+                    title: game.title.clone(),
+                    platform: game.platform.clone(),
+                    size_bytes: group.size_bytes,
+                    evidence: game
+                        .dat_exact_label()
+                        .unwrap_or_else(|| "Not verified in a catalogue".into()),
+                })
+                .collect(),
+        });
+        exact_groups.push(group);
+    }
+    DuplicateReport {
+        groups,
+        files_examined: report.files_examined,
+        exact_groups,
+        storage: report.storage,
+        from_previous_check: false,
+    }
+}
+
+/// Why the library, as it is now, does not let this group be moved.
+pub(super) fn library_refusal(
+    group: &ExactDuplicateGroup,
+    library: &super::library::Library,
+) -> Option<&'static str> {
+    library
+        .games
+        .iter()
+        .filter(|game| {
+            group
+                .members
+                .iter()
+                .any(|member| member.path == game.archive.absolute_path)
+        })
+        .find_map(|game| {
+            if SET_NAMED_SYSTEMS.contains(&game.platform.as_str()) {
+                Some("arcade sets depend on each other by file name, so identical sets are kept")
+            } else if game.is_preservation_only() {
+                Some("preservation recordings are always kept")
+            } else {
+                None
+            }
+        })
+}
+
+// --- ignored groups ----------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct IgnoredGroup {
+    sha256: String,
+    size_bytes: u64,
+    /// The copies the person looked at. A copy that appears later brings the
+    /// group back.
+    paths: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct IgnoreFile {
+    version: u32,
+    ignored: Vec<IgnoredGroup>,
+}
+
+#[derive(Debug, Default)]
+struct Ignores {
+    groups: BTreeMap<String, IgnoredGroup>,
+    /// Why saved choices could not be read. While set nothing is written, so a
+    /// file this build does not understand is never replaced.
+    unreadable: Option<String>,
+}
+
+impl Ignores {
+    fn load(path: &Path) -> Self {
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => {
+                return Self {
+                    unreadable: Some(error.to_string()),
+                    ..Self::default()
+                };
+            }
+        };
+        match serde_json::from_slice::<IgnoreFile>(&text) {
+            Ok(file) if file.version == IGNORE_VERSION => Self {
+                groups: file
+                    .ignored
+                    .into_iter()
+                    .map(|group| (group.sha256.clone(), group))
+                    .collect(),
+                unreadable: None,
+            },
+            Ok(file) => Self {
+                unreadable: Some(format!(
+                    "it was written by another version ({})",
+                    file.version
+                )),
+                ..Self::default()
+            },
+            Err(error) => Self {
+                unreadable: Some(error.to_string()),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(why) = &self.unreadable {
+            return Err(format!(
+                "The saved list could not be read ({why}), so it was not replaced."
+            ));
+        }
+        let file = IgnoreFile {
+            version: IGNORE_VERSION,
+            ignored: self.groups.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
+        super::backend::replace_settings_file(path, &bytes)
+    }
+
+    fn covers(&self, group: &ExactDuplicateGroup) -> bool {
+        self.groups.get(&group.sha256).is_some_and(|ignored| {
+            ignored.size_bytes == group.size_bytes
+                && group
+                    .members
+                    .iter()
+                    .all(|member| ignored.paths.contains(&member.path))
+        })
+    }
+}
+
+// --- page state --------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Sort {
+    #[default]
+    Space,
+    Copies,
+    Name,
+    System,
+}
+
+impl Sort {
+    const ALL: [Sort; 4] = [Sort::Space, Sort::Copies, Sort::Name, Sort::System];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Space => "Most space first",
+            Self::Copies => "Most copies first",
+            Self::Name => "Name",
+            Self::System => "System",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Show {
+    #[default]
+    All,
+    Ready,
+    NeedsChoice,
+    Protected,
+    Ignored,
+}
+
+impl Show {
+    const ALL: [Show; 5] = [
+        Show::All,
+        Show::Ready,
+        Show::NeedsChoice,
+        Show::Protected,
+        Show::Ignored,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All groups",
+            Self::Ready => "Ready to preview",
+            Self::NeedsChoice => "Choose a copy",
+            Self::Protected => "Protected",
+            Self::Ignored => "Ignored",
+        }
+    }
+    fn of(readiness: &GroupQuarantineReadiness) -> Self {
+        match readiness {
+            GroupQuarantineReadiness::Safe => Self::Ready,
+            GroupQuarantineReadiness::NeedsReview(_) => Self::NeedsChoice,
+            GroupQuarantineReadiness::Blocked(_) => Self::Protected,
+        }
+    }
+}
+
+/// The four kinds of space, kept apart on purpose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Space {
+    /// Stored more than once, whatever copy is kept.
+    pub redundant: u64,
+    /// Disk blocks the ready groups' extra copies occupy.
+    pub recoverable: u64,
+    /// Moved to quarantine and not put back: still on the disk.
+    pub quarantined: u64,
+    pub quarantined_files: usize,
+    /// EmuWiz has no permanent removal, so nothing has been freed.
+    pub recovered: u64,
+}
+
+/// What is on screen, rebuilt only when something it depends on changes.
+#[derive(Debug, Default)]
+struct View {
+    /// Identity of the report it was built from.
+    report: (usize, usize),
+    /// Indices into the report's `groups`, filtered and sorted.
+    shown: Vec<usize>,
+    counts: [usize; 5],
+    space: Space,
+    systems: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    keepers: HashMap<String, PathBuf>,
+    ignores: Option<Ignores>,
+    notice: Option<String>,
+    sort: Sort,
+    show: Show,
+    system: Option<String>,
+    query: String,
+    page: usize,
+    view: Option<View>,
+    reveal_preview: bool,
+    /// Tests: where ignored groups are saved instead of the settings folder.
+    pub(super) ignore_path: Option<PathBuf>,
+}
+
+enum Action {
+    Keep(String, PathBuf),
+    Reset(String),
+    Ignore(usize),
+    Restore(String),
+    Preview(usize),
+    CheckAgain,
+}
+
+impl State {
+    /// `group` with the person's own choice of copy applied, when there is one
+    /// and it still fits.
+    pub(super) fn effective(&self, group: &ExactDuplicateGroup) -> ExactDuplicateGroup {
+        self.keepers
+            .get(&group.sha256)
+            .and_then(|chosen| apply_user_choice(group, chosen).ok())
+            .unwrap_or_else(|| group.clone())
+    }
+
+    fn ignore_path(&self) -> Result<PathBuf, String> {
+        match &self.ignore_path {
+            Some(path) => Ok(path.clone()),
+            None => archivefs_core::app_dirs::config_path(IGNORE_FILE)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn load_ignores(&mut self) {
+        if self.ignores.is_none() {
+            let loaded = match self.ignore_path() {
+                Ok(path) => Ignores::load(&path),
+                Err(error) => Ignores {
+                    unreadable: Some(error),
+                    ..Ignores::default()
+                },
+            };
+            if let Some(why) = &loaded.unreadable {
+                self.notice = Some(format!(
+                    "Your saved list of ignored groups could not be read, so every group is shown. {why}"
+                ));
+            }
+            self.ignores = Some(loaded);
+        }
+    }
+
+    fn change_ignores(&mut self, change: impl FnOnce(&mut BTreeMap<String, IgnoredGroup>)) {
+        self.load_ignores();
+        let path = self.ignore_path();
+        let Some(ignores) = self.ignores.as_mut() else {
+            return;
+        };
+        let before = ignores.groups.clone();
+        change(&mut ignores.groups);
+        let saved = path.and_then(|path| ignores.save(&path));
+        self.notice = saved.err().map(|error| {
+            // What is on screen must match what was saved.
+            ignores.groups = before;
+            format!("The choice could not be saved. {error}")
+        });
+        self.view = None;
+    }
+
+    fn ignore(&mut self, group: &ExactDuplicateGroup) {
+        let entry = IgnoredGroup {
+            sha256: group.sha256.clone(),
+            size_bytes: group.size_bytes,
+            paths: group.members.iter().map(|m| m.path.clone()).collect(),
+        };
+        self.change_ignores(|groups| {
+            groups.insert(entry.sha256.clone(), entry);
+        });
+    }
+
+    fn is_ignored(&self, group: &ExactDuplicateGroup) -> bool {
+        self.ignores
+            .as_ref()
+            .is_some_and(|ignores| ignores.covers(group))
+    }
+
+    fn refresh(&mut self, report: &DuplicateReport) {
+        let identity = (report.groups.as_ptr() as usize, report.groups.len());
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.report == identity)
+        {
+            return;
+        }
+        let mut view = View {
+            report: identity,
+            ..View::default()
+        };
+        let query = self.query.trim().to_lowercase();
+        let mut systems = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (index, group) in report.groups.iter().enumerate() {
+            let Some(exact) = report.exact_groups.get(group.exact_index) else {
+                continue;
+            };
+            let effective = self.effective(exact);
+            let ignored = self.is_ignored(exact);
+            let show = if ignored {
+                Show::Ignored
+            } else {
+                Show::of(&effective.readiness)
+            };
+            view.counts[show as usize] += 1;
+            if !ignored {
+                view.counts[Show::All as usize] += 1;
+                view.space.redundant += exact.redundant_bytes();
+                if show == Show::Ready {
+                    view.space.recoverable += effective.recoverable_bytes;
+                }
+            }
+            systems.extend(group.members.iter().map(|m| m.platform.clone()));
+            let wanted = match self.show {
+                Show::All => !ignored,
+                other => other == show,
+            };
+            if wanted
+                && self
+                    .system
+                    .as_ref()
+                    .is_none_or(|system| group.members.iter().any(|m| &m.platform == system))
+                && (query.is_empty()
+                    || group.members.iter().any(|m| {
+                        m.title.to_lowercase().contains(&query)
+                            || m.path.to_string_lossy().to_lowercase().contains(&query)
+                    }))
+            {
+                rows.push((index, exact.redundant_bytes(), group));
+            }
+        }
+        let name = |group: &DuplicateGroup| {
+            group
+                .members
+                .first()
+                .map(|m| (m.title.to_lowercase(), m.platform.clone()))
+                .unwrap_or_default()
+        };
+        rows.sort_by(|(_, left_space, left), (_, right_space, right)| {
+            let by_name = || {
+                name(left)
+                    .cmp(&name(right))
+                    .then_with(|| left.sha256.cmp(&right.sha256))
+            };
+            match self.sort {
+                Sort::Space => right_space.cmp(left_space).then_with(by_name),
+                Sort::Copies => right
+                    .members
+                    .len()
+                    .cmp(&left.members.len())
+                    .then_with(by_name),
+                Sort::Name => by_name(),
+                Sort::System => name(left).1.cmp(&name(right).1).then_with(by_name),
+            }
+        });
+        view.shown = rows.into_iter().map(|(index, ..)| index).collect();
+        view.systems = systems.into_iter().collect();
+        self.page = self
+            .page
+            .min(view.shown.len().div_ceil(PAGE_SIZE).saturating_sub(1));
+        self.view = Some(view);
+    }
+}
+
+/// Bytes and files EmuWiz's own receipts say are in quarantine now.
+pub(super) fn quarantined(history: &[DuplicateRepairRecord]) -> (u64, usize) {
+    history
+        .iter()
+        .flat_map(|record| &record.transaction.entries)
+        .filter(|entry| {
+            super::duplicate_undo::needs_restore(entry)
+                && entry
+                    .destination_path
+                    .components()
+                    .any(|part| part.as_os_str() == QUARANTINE_DIRECTORY_NAME)
+        })
+        .fold((0, 0), |(bytes, files), entry| {
+            (bytes + entry.identity.size_bytes, files + 1)
+        })
+}
+
+// --- page --------------------------------------------------------------------
+
+impl App {
+    pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
+        self.duplicates_hero(ui);
+        self.equivalent_duplicates_section(ui);
+        ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
+        self.duplicate_repair_status(ui);
+        let Some(report) = self.duplicate_report.take() else {
+            self.duplicates_not_checked(ui);
+            return;
+        };
+        // Taken out for the frame rather than copied: it can be large.
+        let action = self.duplicate_results(ui, &report);
+        let mut again = false;
+        let grouped = action.and_then(|action| match action {
+            Action::Keep(sha, path) => {
+                self.duplicate_review.keepers.insert(sha, path);
+                self.duplicate_review.view = None;
+                None
+            }
+            Action::Reset(sha) => {
+                self.duplicate_review.keepers.remove(&sha);
+                self.duplicate_review.view = None;
+                None
+            }
+            Action::Ignore(index) => {
+                if let Some(group) = report.exact_groups.get(index) {
+                    self.duplicate_review.ignore(group);
+                }
+                None
+            }
+            Action::Restore(sha) => {
+                self.duplicate_review.change_ignores(|groups| {
+                    groups.remove(&sha);
+                });
+                None
+            }
+            Action::Preview(index) => Some(index),
+            Action::CheckAgain => {
+                again = true;
+                None
+            }
+        });
+        if again {
+            self.start_duplicate_scan();
+        } else {
+            self.duplicate_report = Some(report);
+        }
+        if let Some(index) = grouped {
+            self.duplicate_review.reveal_preview = true;
+            self.start_duplicate_preview(index);
+        }
+    }
+
+    /// The preview, its result and its Undo, on the page that started it.
+    fn duplicate_repair_status(&mut self, ui: &mut egui::Ui) {
+        if let Some(message) = self.repair_result.clone() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong("Last quarantine or Undo");
+                ui.label(message);
+                ui.label("Quarantined files stay on the same disk. They can be put back from History while their receipt proves it is safe.");
+                if ui.button("Open History & Undo").clicked() {
+                    self.go(Route::Section(Section::History));
+                }
+            });
+        }
+        if let Some(preview) = self.repair_preview.clone() {
+            let top = ui.cursor().min;
+            self.duplicate_preview(ui, &preview);
+            // Asked for from a card further down: bring it into view once.
+            if std::mem::take(&mut self.duplicate_review.reveal_preview) {
+                let area = egui::Rect::from_min_max(top, ui.min_rect().right_bottom());
+                ui.scroll_to_rect(area, Some(egui::Align::Min));
+            }
+        }
+    }
+
+    fn duplicates_not_checked(&mut self, ui: &mut egui::Ui) {
+        if let Some(job) = self
+            .duplicate_job
+            .and_then(|id| self.activity.jobs.get(&id))
+        {
+            // The Activity model owns this job, so leaving and returning
+            // shows the same one instead of starting another.
+            if super::job_card::show(ui, job, false).cancel {
+                job.request_cancel();
+            }
+            return;
+        }
+        if let Some(last) = self
+            .activity
+            .jobs
+            .values()
+            .rev()
+            .find(|job| job.title == DUPLICATE_SCAN_TITLE)
+            .filter(|job| matches!(job.phase, Phase::Failed | Phase::Cancelled))
+        {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                super::job_card::show(ui, last, true);
+                if last.phase == Phase::Failed {
+                    ui.label("You can try again; nothing was changed.");
+                    ui.collapsing("Details", |ui| {
+                        ui.label(&last.technical);
+                    });
+                }
+            });
+        }
+        let clicked = if ui.available_width() < 560.0 {
+            self.duplicate_narrow_empty_state(ui)
+        } else {
+            empty_state(
+                ui,
+                &mut self.imagery,
+                // The hero above already shows Mr Wiz: once per screen.
+                EmptyArt::Glyph("console"),
+                "Nothing has been compared yet",
+                "Mr Wiz compares file evidence and verified hashes, not filenames alone. Only files of the same size are read, and files in remote folders or mounted archives are left alone. Finding duplicates never deletes anything; results are reviewed before any recoverable quarantine.",
+                Some("Find duplicates"),
+            )
+        };
+        if clicked {
+            self.start_duplicate_scan();
+        }
+    }
+
+    fn duplicate_results(&mut self, ui: &mut egui::Ui, report: &DuplicateReport) -> Option<Action> {
+        self.duplicate_review.load_ignores();
+        self.duplicate_review.refresh(report);
+        let storage = &report.storage;
+        ui.label(format!(
+            "{} files examined · {} exact groups · {} files shared a size, {} were read completely",
+            count(report.files_examined as u64),
+            count(report.groups.len() as u64),
+            count(storage.same_size_files as u64),
+            count(storage.hashed_files as u64),
+        ));
+        if report.from_previous_check {
+            ui.colored_label(
+                theme::warning(ui),
+                "These are the results of the previous check, from before your last quarantine. EmuWiz reads a group again before it moves anything in it.",
+            );
+        }
+        let busy = self.repair_job.is_some() || self.repair_preview.is_some();
+        let mut action = None;
+        if ui
+            .add_enabled(!busy, egui::Button::new("Check again"))
+            .clicked()
+        {
+            action = Some(Action::CheckAgain);
+        }
+        if storage.skipped_remote + storage.symlinks + storage.hard_links > 0 {
+            ui.label(format!(
+                "Left alone: {} in remote folders or mounted archives · {} links · {} extra names of one file (hard links)",
+                count(storage.skipped_remote as u64),
+                count(storage.symlinks as u64),
+                count(storage.hard_links as u64),
+            ));
+        }
+        self.duplicate_space(ui);
+        if let Some(notice) = self.duplicate_review.notice.clone() {
+            ui.colored_label(theme::warning(ui), notice);
+        }
+        let focus = self
+            .problem_nav
+            .duplicate_focus
+            .clone()
+            .filter(|sha| report.groups.iter().any(|group| &group.sha256 == sha));
+        if focus.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Showing the group from Problems & Repair.");
+                if ui.button("Show all groups").clicked() {
+                    self.problem_nav.duplicate_focus = None;
+                }
+            });
+        } else {
+            self.duplicate_filters(ui);
+        }
+        let state = &self.duplicate_review;
+        let shown: Vec<usize> = match (&focus, &state.view) {
+            (Some(sha), _) => report
+                .groups
+                .iter()
+                .position(|group| &group.sha256 == sha)
+                .into_iter()
+                .collect(),
+            (None, Some(view)) => view
+                .shown
+                .iter()
+                .copied()
+                .skip(state.page * PAGE_SIZE)
+                .take(PAGE_SIZE)
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+        let total = if focus.is_some() {
+            shown.len()
+        } else {
+            state.view.as_ref().map_or(0, |view| view.shown.len())
+        };
+        if total == 0 {
+            ui.label(if report.groups.is_empty() {
+                "No byte-identical files were found."
+            } else {
+                "No groups match these filters."
+            });
+        }
+        let page = state.page;
+        let picked = pager(ui, page, total);
+        for index in shown {
+            let group = &report.groups[index];
+            let Some(exact) = report.exact_groups.get(group.exact_index) else {
+                continue;
+            };
+            ui.push_id(("duplicate-group", &group.sha256), |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(chosen) = group_card(ui, state, group, exact, busy) {
+                        action = Some(chosen);
+                    }
+                });
+            });
+        }
+        if let Some(page) = pager(ui, page, total).or(picked) {
+            self.duplicate_review.page = page;
+        }
+        action
+    }
+
+    fn duplicate_space(&self, ui: &mut egui::Ui) {
+        let Some(view) = &self.duplicate_review.view else {
+            return;
+        };
+        let mut space = view.space;
+        (space.quarantined, space.quarantined_files) = quarantined(&self.repair_history);
+        ui.add_space(theme::SPACE_SM);
+        for (title, amount, meaning) in [
+            (
+                "Redundant data",
+                bytes(space.redundant),
+                "Stored more than once in the groups below, whichever copy you keep.".to_string(),
+            ),
+            (
+                "Potentially recoverable",
+                bytes(space.recoverable),
+                format!(
+                    "Disk space held by the extra copies in {} ready group(s). Nothing is freed by a quarantine.",
+                    count(view.counts[Show::Ready as usize] as u64)
+                ),
+            ),
+            (
+                "In quarantine",
+                bytes(space.quarantined),
+                format!(
+                    "{} file(s) moved aside and still on the same disk; they can be put back from History.",
+                    count(space.quarantined_files as u64)
+                ),
+            ),
+            (
+                "Actually recovered",
+                bytes(space.recovered),
+                "EmuWiz has not permanently removed anything.".to_string(),
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("{title}: {amount}"));
+                ui.label(RichText::new(meaning).color(theme::muted(ui)));
+            });
+        }
+        ui.add_space(theme::SPACE_SM);
+    }
+
+    fn duplicate_filters(&mut self, ui: &mut egui::Ui) {
+        let state = &mut self.duplicate_review;
+        let (counts, systems) = state
+            .view
+            .as_ref()
+            .map(|view| (view.counts, view.systems.clone()))
+            .unwrap_or_default();
+        let before = (
+            state.show,
+            state.sort,
+            state.system.clone(),
+            state.query.clone(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for show in Show::ALL {
+                let text = format!("{} ({})", show.label(), count(counts[show as usize] as u64));
+                ui.selectable_value(&mut state.show, show, text);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("Search titles or folders")
+                    .desired_width(220.0),
+            );
+            egui::ComboBox::from_id_salt("v2_duplicates_system")
+                .selected_text(state.system.as_deref().unwrap_or("All systems"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.system, None, "All systems");
+                    for system in &systems {
+                        ui.selectable_value(&mut state.system, Some(system.clone()), system);
+                    }
+                });
+            egui::ComboBox::from_id_salt("v2_duplicates_sort")
+                .selected_text(state.sort.label())
+                .show_ui(ui, |ui| {
+                    for sort in Sort::ALL {
+                        ui.selectable_value(&mut state.sort, sort, sort.label());
+                    }
+                });
+        });
+        if before
+            != (
+                state.show,
+                state.sort,
+                state.system.clone(),
+                state.query.clone(),
+            )
+        {
+            state.page = 0;
+            state.view = None;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+/// The page to go to, when one was picked.
+fn pager(ui: &mut egui::Ui, page: usize, total: usize) -> Option<usize> {
+    let pages = total.div_ceil(PAGE_SIZE);
+    if pages < 2 {
+        return None;
+    }
+    let mut go = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(page > 0, egui::Button::new("Previous"))
+            .clicked()
+        {
+            go = Some(page - 1);
+        }
+        if ui
+            .add_enabled(page + 1 < pages, egui::Button::new("Next"))
+            .clicked()
+        {
+            go = Some(page + 1);
+        }
+        ui.label(format!(
+            "{} groups · Page {} of {pages}",
+            count(total as u64),
+            page + 1
+        ));
+    });
+    go
+}
+
+fn group_card(
+    ui: &mut egui::Ui,
+    state: &State,
+    group: &DuplicateGroup,
+    exact: &ExactDuplicateGroup,
+    busy: bool,
+) -> Option<Action> {
+    let mut action = None;
+    let effective = state.effective(exact);
+    let ignored = state.is_ignored(exact);
+    let title = effective
+        .recommendation
+        .retained_path()
+        .and_then(|kept| group.members.iter().find(|m| m.path == kept))
+        .or(group.members.first())
+        .map_or("", |m| m.title.as_str());
+    let system = group.members.first().map_or("", |m| m.platform.as_str());
+    ui.heading(format!("{title} · {} copies", group.members.len()));
+    ui.label(format!(
+        "{system} · {} each · {} redundant",
+        bytes(group.size_bytes),
+        bytes(exact.redundant_bytes())
+    ));
+    let (text, colour) = if ignored {
+        ("Ignored by you", theme::muted(ui))
+    } else {
+        let colour = match &effective.readiness {
+            GroupQuarantineReadiness::Safe => theme::success(ui),
+            GroupQuarantineReadiness::NeedsReview(_) => theme::accent(ui),
+            GroupQuarantineReadiness::Blocked(_) => theme::warning(ui),
+        };
+        (duplicate_readiness_label(&effective.readiness), colour)
+    };
+    ui.label(RichText::new(text).strong().color(colour));
+    match &effective.readiness {
+        GroupQuarantineReadiness::Blocked(reason) => {
+            ui.label(format!("Why: {reason}."));
+        }
+        GroupQuarantineReadiness::NeedsReview(_) if !ignored => {
+            ui.label(if group.members.iter().any(|m| m.platform != group.members[0].platform) {
+                "These identical files belong to different systems. Moving one removes it from that system, so EmuWiz makes no suggestion."
+            } else if !members_share_one_name(exact) {
+                "These identical files have different names, which can mean different regions, revisions or translations. EmuWiz makes no suggestion."
+            } else {
+                "Nothing recorded singles out one copy. Choose the one to keep."
+            });
+        }
+        _ => {}
+    }
+    let kept = effective.recommendation.retained_path();
+    let suggested = exact.recommendation.retained_path();
+    // A protected group takes no choice, unless the protection only comes
+    // from the choice itself.
+    let choosable =
+        !ignored && !matches!(exact.readiness, GroupQuarantineReadiness::Blocked(_)) && !busy;
+    for member in &group.members {
+        let found = exact.members.iter().find(|m| m.path == member.path);
+        ui.horizontal_wrapped(|ui| {
+            let picked = kept == Some(member.path.as_path());
+            let radio = ui.add_enabled(choosable, egui::RadioButton::new(picked, "Keep"));
+            if radio.clicked() && !picked {
+                action = Some(Action::Keep(group.sha256.clone(), member.path.clone()));
+            }
+            ui.label(member.path.display().to_string());
+            if suggested == Some(member.path.as_path()) {
+                ui.label(
+                    RichText::new("Suggested")
+                        .strong()
+                        .color(theme::success(ui)),
+                );
+            }
+        });
+        ui.indent(("member", &member.path), |ui| {
+            let mut facts = vec![member.evidence.clone()];
+            if let Some(found) = found {
+                facts.push(found.storage.class.label().to_string());
+                if found.storage.links > 1 {
+                    facts.push(format!("hard-linked ({} names)", found.storage.links));
+                }
+                if let Some(why) = found.needed_here() {
+                    facts.push(why.to_string());
+                }
+            }
+            if member.platform != system {
+                facts.insert(0, member.platform.clone());
+            }
+            ui.label(RichText::new(facts.join(" · ")).color(theme::muted(ui)));
+        });
+    }
+    match &effective.recommendation {
+        CanonicalRecommendation::Evidence { reason, .. } => {
+            ui.label(format!(
+                "Suggested because {reason}. You can choose another copy."
+            ));
+        }
+        CanonicalRecommendation::UserChosen(_) if !ignored => {
+            ui.label("Your choice.");
+        }
+        _ => {}
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ignored {
+            if ui.button("Stop ignoring").clicked() {
+                action = Some(Action::Restore(group.sha256.clone()));
+            }
+            return;
+        }
+        if effective.readiness == GroupQuarantineReadiness::Safe {
+            let moving = effective.redundant_paths.len();
+            let label = format!(
+                "Preview quarantine of {moving} cop{}",
+                if moving == 1 { "y" } else { "ies" }
+            );
+            let clicked = ui.add_enabled_ui(!busy, |ui| primary(ui, &label)).inner;
+            if clicked {
+                action = Some(Action::Preview(group.exact_index));
+            }
+        }
+        if state.keepers.contains_key(&group.sha256) && ui.button("Undo my choice").clicked() {
+            action = Some(Action::Reset(group.sha256.clone()));
+        }
+        if ui.button("Keep all copies and ignore").clicked() {
+            action = Some(Action::Ignore(group.exact_index));
+        }
+    });
+    ui.collapsing("Details", |ui| {
+        ui.label(format!("{} bytes", group.size_bytes));
+        ui.monospace(format!("SHA-256 {}", group.sha256));
+        ui.label("Every copy was read completely. Both the kept copy and the copy to move are read and compared again before anything moves.");
+    });
+    action
+}
+
+#[cfg(test)]
+mod tests;

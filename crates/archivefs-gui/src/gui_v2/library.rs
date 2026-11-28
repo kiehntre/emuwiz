@@ -96,6 +96,54 @@ pub(super) struct DuplicateReport {
     pub groups: Vec<DuplicateGroup>,
     pub files_examined: usize,
     pub exact_groups: Vec<archivefs_core::repair::ExactDuplicateGroup>,
+    pub storage: archivefs_core::repair::ScanStorageSummary,
+    /// Kept after an earlier group was moved: these are results of the
+    /// previous check, not a fresh one.
+    pub from_previous_check: bool,
+}
+
+impl DuplicateReport {
+    /// The report without any group that holds one of `paths`; `None` when no
+    /// group is left. The groups that stay were not part of the change, and
+    /// each is proven again from disk before anything in it may move. A group
+    /// whose link is one of `paths` depends on it, and leaves too.
+    pub fn without_groups_holding(
+        self,
+        paths: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Option<Self> {
+        let Self {
+            groups,
+            files_examined,
+            exact_groups,
+            storage,
+            from_previous_check: _,
+        } = self;
+        let mut kept_index = HashMap::new();
+        let mut kept_exact = Vec::new();
+        for (index, group) in exact_groups.into_iter().enumerate() {
+            let affected = group.members.iter().any(|m| {
+                paths.contains(&m.path) || m.linked_from.as_ref().is_some_and(|l| paths.contains(l))
+            });
+            if !affected {
+                kept_index.insert(index, kept_exact.len());
+                kept_exact.push(group);
+            }
+        }
+        let groups: Vec<_> = groups
+            .into_iter()
+            .filter_map(|mut group| {
+                group.exact_index = *kept_index.get(&group.exact_index)?;
+                Some(group)
+            })
+            .collect();
+        (!groups.is_empty()).then_some(Self {
+            groups,
+            files_examined,
+            exact_groups: kept_exact,
+            storage,
+            from_previous_check: true,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -36,6 +36,7 @@
 pub mod adapter;
 pub mod duplicate;
 pub mod duplicate_scan;
+pub mod duplicate_storage;
 pub mod exact_duplicate;
 pub mod execute;
 mod identity;
@@ -62,12 +63,14 @@ pub use duplicate::{
 pub use duplicate_scan::{
     DuplicateNeedsReviewMember, DuplicateScanAccounting, plan_duplicate_quarantine_from_rename_plan,
 };
+pub use duplicate_storage::{FileStorage, StorageClass, StorageMap, check_keeper_before_move};
 pub use exact_duplicate::{
     CanonicalRecommendation, EXACT_DUPLICATE_SCAN_VERSION, ExactDuplicateGroup,
     ExactDuplicateMember, ExactDuplicateScanReport, ExcludedCandidate, FullFileIdentity,
     FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, ScanCancelled,
-    apply_user_choice, build_exact_duplicate_group_proposals, exact_bytes_match,
-    hash_full_file_sha256, scan_exact_duplicates, scan_exact_duplicates_reporting,
+    ScanStorageSummary, apply_user_choice, build_exact_duplicate_group_proposals,
+    exact_bytes_match, hash_full_file_sha256, members_share_one_name, protect_group,
+    recommend_keeper, scan_exact_duplicates, scan_exact_duplicates_reporting,
     select_canonical_copy,
 };
 pub use execute::{

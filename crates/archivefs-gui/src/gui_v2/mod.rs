@@ -28,6 +28,7 @@ mod doctor_launch_check;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod environment;
@@ -458,7 +459,7 @@ pub(super) struct App {
     duplicate_job: Option<u64>,
     problem_summary: Option<Arc<problems::ProblemSummary>>,
     problem_summary_job: Option<u64>,
-    duplicate_ignored: std::collections::HashSet<String>,
+    duplicate_review: duplicates_page::State,
     problem_selected: Option<String>,
     problem_filter: problems::ProblemFilter,
     problem_nav: problem_actions::ProblemNav,
@@ -606,7 +607,7 @@ impl App {
             duplicate_job: None,
             problem_summary: None,
             problem_summary_job: None,
-            duplicate_ignored: std::collections::HashSet::new(),
+            duplicate_review: Default::default(),
             problem_selected: None,
             problem_filter: problems::ProblemFilter::default(),
             problem_nav: Default::default(),
@@ -1356,12 +1357,18 @@ impl App {
         let Some(report) = self.duplicate_report.as_ref() else {
             return;
         };
-        let Some(group) = report.exact_groups.get(index).cloned() else {
+        let Some(group) = report.exact_groups.get(index) else {
             return;
         };
+        // The person's own choice of copy to keep, when they made one.
+        let group = self.duplicate_review.effective(group);
+        if let Some(reason) = duplicates_page::library_refusal(&group, &self.library) {
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Preparing the duplicate quarantine preview",
-            Route::Section(Section::Problems),
+            Route::Section(Section::Duplicates),
             false,
         );
         self.repair_preview = None;
@@ -1380,6 +1387,11 @@ impl App {
         let Some(preview) = self.repair_preview.clone() else {
             return;
         };
+        if let Some(reason) = duplicates_page::library_refusal(&preview.group, &self.library) {
+            self.forget_duplicate_results();
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Applying the approved duplicate quarantine",
             Route::Section(Section::History),
@@ -2416,9 +2428,12 @@ impl App {
                             }
                             if self.repair_job == Some(id) {
                                 self.repair_job = None;
+                                // Refused or uncertain: no earlier result stands.
+                                self.forget_duplicate_results();
                             }
                             if self.undo_job.as_ref().is_some_and(|job| job.id == id) {
                                 self.undo_job = None;
+                                self.forget_duplicate_results();
                             }
                             if self.missing.job == Some(id) {
                                 self.missing_failed(&error);

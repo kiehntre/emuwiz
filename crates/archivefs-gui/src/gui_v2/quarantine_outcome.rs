@@ -11,6 +11,9 @@
 use super::activity::Settled;
 use super::backend::DuplicateRepairRecord;
 use archivefs_core::dat::rename_apply::model::{EntryState, RenameTransaction, TransactionState};
+use archivefs_core::repair::MultiFileProtection;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuarantineOutcome {
@@ -123,18 +126,47 @@ impl super::App {
         let cancelled = self.job_was_cancelled(id);
         let outcome = classify(&record.transaction, cancelled);
         self.repair_job = None;
+        // Night Watch S06-07: a result that a move made stale is never offered
+        // again. After a complete move of single files, only groups that hold
+        // (or are linked from) a file the transaction names are stale; the rest
+        // stay, marked as the previous check's, and are proven again from disk
+        // at their own preview and Apply. Anything else (a stop, a failure, a
+        // refusal, or a disc set, whose other files depend on it) drops them all.
+        let single_files = self.repair_preview.as_ref().is_some_and(|preview| {
+            preview.group.multi_file == MultiFileProtection::NotMultiFile
+                && preview.proposals.len() == record.transaction.entries.len()
+                && preview
+                    .proposals
+                    .iter()
+                    .zip(&record.transaction.entries)
+                    .all(|(proposal, entry)| proposal.source_path == entry.source_path)
+        });
+        let mut touched: HashSet<PathBuf> = HashSet::new();
+        if let Some(preview) = &self.repair_preview {
+            touched.extend(preview.group.members.iter().map(|m| m.path.clone()));
+        }
+        for entry in &record.transaction.entries {
+            touched.insert(entry.source_path.clone());
+            touched.insert(entry.destination_path.clone());
+        }
+        let report = self.duplicate_report.take();
+        self.forget_duplicate_results();
+        if outcome.is_complete() && single_files {
+            self.duplicate_report = report.and_then(|r| r.without_groups_holding(&touched));
+        }
         self.repair_history.push(record);
-        self.repair_preview = None;
-        self.repair_confirm = false;
-        // The duplicate report and Problems summary described files that have
-        // now moved (or were proven not to match); both must be rebuilt
-        // before another preview is offered (Night Watch S06-07).
-        self.duplicate_report = None;
-        self.problem_summary = None;
-        self.problem_selected = None;
         self.repair_result = Some(outcome.message());
         self.activity
             .settle(id, outcome.message(), outcome.settled());
+    }
+
+    /// Drops every duplicate result, preview and the problems built from them.
+    pub(super) fn forget_duplicate_results(&mut self) {
+        self.duplicate_report = None;
+        self.repair_preview = None;
+        self.repair_confirm = false;
+        self.problem_summary = None;
+        self.problem_selected = None;
     }
 
     fn job_was_cancelled(&self, id: u64) -> bool {

@@ -224,8 +224,14 @@ fn source_roots() -> Result<Vec<PathBuf>, String> {
 
 fn collect_files(root: &Path, extensions: &[&str], cancel: &AtomicBool) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    // Mounted archives and remote folders are never walked: reading them may
+    // download, and their files are not local copies.
+    let storage = archivefs_core::repair::StorageMap::load();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if !storage.class_of(&dir).is_comparable() {
+            continue;
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
