@@ -13,6 +13,19 @@ struct Fixture {
     config: admission::Configuration,
     issuer: approval::Issuer,
     ticket: Ticket,
+    // Last, so the folder goes only after the fields that use it.
+    _directory: FixtureDirectory,
+}
+/// Removes the fixture folder when the test is done with it. A failing test
+/// keeps its folder, so there is something to look at.
+struct FixtureDirectory(tempfile::TempDir);
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.disable_cleanup(true);
+            eprintln!("fixture kept at {}", self.0.path().display());
+        }
+    }
 }
 fn transaction(root: &Path, n: usize) -> RenameTransaction {
     let entries = (0..n)
@@ -65,12 +78,14 @@ fn fixture_mode(n: usize, fd: bool, anchor: bool) -> (Fixture, Rc<Bridge>) {
     fixture_engine_mode(n, fd, anchor, false)
 }
 fn fixture_engine_mode(n: usize, fd: bool, anchor: bool, engine: bool) -> (Fixture, Rc<Bridge>) {
-    let home = tempfile::Builder::new()
-        .prefix("emuwiz-r2-enrolled-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
-        .keep();
+    let directory = FixtureDirectory(
+        tempfile::Builder::new()
+            .prefix("emuwiz-r2-enrolled-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
+    let home = directory.0.path().to_path_buf();
     let root = home.join("files");
     private_dir(&root);
     let auth = home.join("admission");
@@ -110,6 +125,7 @@ fn fixture_engine_mode(n: usize, fd: bool, anchor: bool, engine: bool) -> (Fixtu
         config,
         issuer,
         ticket: b.store.ticket.clone(),
+        _directory: directory,
     };
     (f, b)
 }
