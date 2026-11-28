@@ -339,7 +339,7 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             ui.label(
                 "A separate game window will open. It uses a temporary copy: your real saves \
                  and settings are not used or changed. Searching only reads memory; a value \
-                 changes only when you choose Set value (Spectrum 48K).",
+                 changes only when you choose Set value (Spectrum 48K, and games for the original Game Boy).",
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);

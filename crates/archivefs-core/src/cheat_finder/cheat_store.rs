@@ -1020,6 +1020,14 @@ impl CheatStore {
                     ));
                     continue;
                 }
+                let width = if c.ty == "u16le" { 2 } else { 1 };
+                if width > crate::cheat_finder::write::profile_max_width(&c.profile) {
+                    report.refused.push((
+                        c.name.clone(),
+                        "this machine changes single bytes only".into(),
+                    ));
+                    continue;
+                }
                 let in_range = crate::cheat_finder::write::write_allowlist(&c.profile)
                     .iter()
                     .any(|s| {

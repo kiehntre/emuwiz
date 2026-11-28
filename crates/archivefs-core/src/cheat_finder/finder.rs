@@ -2271,6 +2271,12 @@ mod tests {
         for p in crate::cheat_finder::profiles::PROFILES {
             assert!(core_options(p).is_ok(), "{}", p.id);
         }
+        // W7: the gambatte profile always pins original Game Boy hardware.
+        let gb = by_id("game-boy-gambatte").unwrap();
+        assert_eq!(
+            core_options(gb).unwrap(),
+            [CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap()]
+        );
     }
 
     #[test]

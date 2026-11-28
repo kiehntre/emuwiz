@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::protocol::{MemoryReply, Request, Status};
-use crate::cheat_finder::write::{BATCH_TEXT_LIMIT, Canary, SessionIdentity, Span};
+use crate::cheat_finder::write::{BATCH_TEXT_LIMIT, Canary, MachineFact, SessionIdentity, Span};
 use crate::cheat_finder::write_op::identity_check;
 
 /// The slot every finder session uses (forced in its generated config;
@@ -103,7 +103,7 @@ pub(crate) struct Bound<'a> {
     pub profile_id: &'a str,
     pub identity: &'a SessionIdentity,
     pub canary: &'a Canary,
-    pub machine_from_content: bool,
+    pub fact: &'a MachineFact,
 }
 
 fn check(link: &mut Link, bound: &Bound<'_>, timeout: Duration) -> Result<(), StateFailure> {
@@ -112,7 +112,7 @@ fn check(link: &mut Link, bound: &Bound<'_>, timeout: Duration) -> Result<(), St
         bound.profile_id,
         bound.identity,
         bound.canary,
-        bound.machine_from_content,
+        bound.fact,
         true,
         timeout.min(BATCH_TIMEOUT),
     )

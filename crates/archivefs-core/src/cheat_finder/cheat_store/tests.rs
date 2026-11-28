@@ -497,10 +497,18 @@ fn import_refuses_other_games_conflicts_damage_and_bad_fields() {
     assert_eq!(fs::read(away.game_path(&key())).unwrap(), before);
     // Another machine profile: refused for that cheat.
     let mut v: Json = serde_json::from_str(&text).unwrap();
-    v["cheats"][0]["profile"] = json!("game-boy-gambatte");
+    v["cheats"][0]["profile"] = json!("game-boy-mgba");
     v["cheats"][0]["id"] = json!("ab".repeat(16));
     let r = away.import(&key(), resign(v).as_bytes()).unwrap();
     assert!(r.refused[0].1.contains("cannot be changed here"), "{r:?}");
+    // W7: a Game Boy cheat is a single byte in fixed WRAM; two bytes are refused.
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["profile"] = json!("game-boy-gambatte");
+    v["cheats"][0]["id"] = json!("ac".repeat(16));
+    v["cheats"][0]["address"] = json!(0xc000);
+    v["cheats"][0]["type"] = json!("u16le");
+    let r = away.import(&key(), resign(v).as_bytes()).unwrap();
+    assert!(r.refused[0].1.contains("single bytes only"), "{r:?}");
 }
 
 #[test]

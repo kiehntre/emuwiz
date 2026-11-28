@@ -171,7 +171,7 @@ const GAME_BOY_LOGO: ByteCheck = ByteCheck {
 /// the same in Game Boy and Game Boy Color games; checked against five
 /// Game Boy game copies on 2026-11-24. A Game Boy Advance game has its own
 /// logo elsewhere, so it never matches.
-const GAME_BOY_HEADER_LOGO: [u8; 48] = [
+pub(crate) const GAME_BOY_HEADER_LOGO: [u8; 48] = [
     0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
     0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
     0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
@@ -375,7 +375,8 @@ pub const PROFILES: &[Profile] = &[
         id: "game-boy-gambatte",
         title: "Game Boy (gambatte core, partial map)",
         core_file: "gambatte_libretro",
-        core_options: &[],
+        // W7: pinned to original Game Boy hardware (measured to take effect).
+        core_options: &[("gambatte_gb_hwmode", "GB")],
         support: Support::PartlyUsable,
         find_refusal: None,
         not_working_yet: false,

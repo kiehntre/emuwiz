@@ -339,7 +339,8 @@ Commands (the game is paused whenever memory is read):
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
-Changing a value (Spectrum 48K, game paused; checked before and after):
+Changing a value (Spectrum 48K, or an original Game Boy game on gambatte; game paused;
+checked before and after; Game Boy: single bytes at 0xc000-0xcfff only):
   set <address> <n> [u8|u16]   set a place to n once (address in hex)
   read <address> [u8|u16]      read a place again
   restore <address>            put back the value it had before this session
@@ -361,10 +362,10 @@ Playing with kept cheats (this session only; nothing is applied by itself):
   apply-picked                 apply the chosen cheats now (game paused)
   reverify <n>                 try cheat n on this emulator version; answer seen, only yes
                                records it for this version, for that cheat only
-Holding a value (Spectrum 48K; best effort, while the game runs):
+Holding a value (Spectrum 48K or original Game Boy; best effort, while the game runs):
   freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
-A scratch state (Spectrum 48K, game paused; this session only):
+A scratch state (Spectrum 48K only, game paused; this session only):
   save-state                   keep the game's state now (one; a new save replaces it)
                                (at most 144 changed bytes; with more nothing is saved:
                                restore some originals first)
