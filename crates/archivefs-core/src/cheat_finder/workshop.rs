@@ -2278,10 +2278,23 @@ impl Workshop {
         })();
         match written {
             Ok((copy, journal)) => {
+                // Found in the W8 live run: the History page does not list
+                // cheat installs; the install record's own undo is the
+                // existing rollback command, named here exactly.
+                let undo = journal.as_ref().map_or_else(
+                    || "The install record could not be named, so it cannot be undone here.".into(),
+                    |j| {
+                        format!(
+                            "To undo it: emuwiz-cli retroarch-cheat-rollback \"{}\" \
+                             --cheat-destination-root \"{}\" --yes",
+                            j.display(),
+                            plan.cheat_root.display()
+                        )
+                    },
+                );
                 text.push(format!(
                     "Wrote {} cheat{}, all turned off. RetroArch loads the file when the game \
-                     starts; turn a cheat on in Quick Menu > Cheats. A copy is kept at {}. Undo: \
-                     History & Undo.",
+                     starts; turn a cheat on in Quick Menu > Cheats. A copy is kept at {}. {undo}",
                     plan.chosen.included.len(),
                     if plan.chosen.included.len() == 1 {
                         ""
@@ -3214,6 +3227,13 @@ mod tests {
             text
         );
         assert!(r.json["journal"].as_str().is_some());
+        assert!(
+            r.text.contains("emuwiz-cli retroarch-cheat-rollback")
+                && r.text.contains(r.json["journal"].as_str().unwrap())
+                && !r.text.contains("History & Undo"),
+            "{}",
+            r.text
+        );
         // Again: already there, nothing written.
         let r = w.retroarch_cht(true).unwrap();
         assert_eq!(r.json["written"], false);
