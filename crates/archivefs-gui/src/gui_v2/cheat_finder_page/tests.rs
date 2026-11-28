@@ -1199,11 +1199,16 @@ fn a_scratch_state_is_saved_paused_and_restored_only_after_the_question() {
         3,
         reply(
             json!({"event": "restore-state", "restored": true, "check_bytes": 32,
-                     "originals_cleared": 1, "game": "known"}),
+                     "originals_cleared": 1, "game": "known",
+                     "stopped": "after a state load"}),
         ),
     ));
     assert_eq!(follow, Some(Effect::Send(Command::Writes)));
     assert!(!page.restore_retry);
+    assert!(
+        page.writing_stopped,
+        "W4: changing values ends after a restore"
+    );
     assert_eq!(page.game_state, GameState::Paused);
     assert_eq!(page.last_set, None);
     // W3 nit: Undo follows the finder's word on whether it can be undone.

@@ -1638,6 +1638,11 @@ impl FinderSession {
             .collect()
     }
 
+    /// W4: close writing for the rest of the session (after a state load).
+    pub fn close_writes(&mut self, reason: &str) {
+        self.write_lock.close(reason);
+    }
+
     /// W4: this session's slot file path (slot 0 in its scratch folder).
     pub fn state_slot_path(&self) -> Option<PathBuf> {
         self.content_copy

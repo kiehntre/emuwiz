@@ -49,6 +49,11 @@ struct Done {
 }
 
 /// §5.2: one freeze tick at most every 50 ms (20 a second), globally.
+/// W4: why changing values ends after a confirmed restore (measured).
+const POST_LOAD: &str = "a state was restored, and after a state load RetroArch's view of the \
+     Spectrum ROM is no longer reliable, so the machine check that guards every change cannot \
+     be trusted";
+
 /// W4: one running-sample chunk at most this often.
 pub const SAMPLE_TICK: Duration = Duration::from_millis(100);
 /// W4: bytes per running-sample read (one READ_CORE_MEMORY).
@@ -993,13 +998,28 @@ impl Workshop {
                          are not put back.",
                     );
                 }
-                if self.stopped.is_some() {
-                    text.push_str(" Changing values stays off for this session.");
-                }
+                // Measured 2026-11-27 (W4): after a state load, RetroArch's
+                // reads of the Spectrum ROM are no longer reliable (the
+                // canary read as zeros, or ROM start changed, while the game
+                // itself ran normally). The canary that guards every change
+                // can then neither pass nor fail meaningfully, so changing
+                // values ends here. Searching (read-only) goes on.
+                let why = self.stop(
+                    POST_LOAD,
+                    &format!(
+                        "EmuWiz Cheat Workshop: changing values ended after a confirmed scratch \
+                         state restore\nsession: {}\nprofile: {}\nreason: {POST_LOAD}\n",
+                        self.session_id, self.profile_id
+                    ),
+                );
+                session.close_writes(POST_LOAD);
+                text.push(' ');
+                text.push_str(&why);
+                text.push_str(" Searching still works.");
                 ok(
                     text,
                     json!({"event": EV, "restored": true, "check_bytes": saved.set.len(),
-                           "originals_cleared": cleared, "game": "known"}),
+                           "originals_cleared": cleared, "game": "known", "stopped": why}),
                 )
             }
             Err(StateFailure::Refused(why)) => refused(EV, &why),

@@ -519,13 +519,17 @@ fn scratch_state(
     ui.weak(STATE_NOTE);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(idle && paused, egui::Button::new("Save scratch state"))
+            .add_enabled(
+                idle && paused && !page.writing_stopped,
+                egui::Button::new("Save scratch state"),
+            )
             .clicked()
         {
             click(Action::SaveState);
         }
-        let may_restore =
-            page.state_saved.is_some() && !page.waiting && (page.restore_retry || (idle && paused));
+        let may_restore = page.state_saved.is_some()
+            && !page.waiting
+            && (page.restore_retry || (idle && paused && !page.writing_stopped));
         if ui
             .add_enabled(may_restore, egui::Button::new("Restore scratch state…"))
             .clicked()
