@@ -2281,12 +2281,18 @@ impl Workshop {
                 // Found in the W8 live run: the History page does not list
                 // cheat installs; the install record's own undo is the
                 // existing rollback command, named here exactly.
+                // Also measured there: RetroArch rewrites the file when it
+                // closes, after which the rollback refuses a changed file,
+                // and it saves a cheat that was turned on as on.
                 let undo = journal.as_ref().map_or_else(
                     || "The install record could not be named, so it cannot be undone here.".into(),
                     |j| {
                         format!(
-                            "To undo it: emuwiz-cli retroarch-cheat-rollback \"{}\" \
-                             --cheat-destination-root \"{}\" --yes",
+                            "RetroArch rewrites the file when it closes and remembers a cheat \
+                             you turned on, so it stays on next time until you turn it off. \
+                             Undo works only until RetroArch has rewritten the file (after that \
+                             it refuses and changes nothing): emuwiz-cli \
+                             retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
                             j.display(),
                             plan.cheat_root.display()
                         )
@@ -3230,6 +3236,8 @@ mod tests {
         assert!(
             r.text.contains("emuwiz-cli retroarch-cheat-rollback")
                 && r.text.contains(r.json["journal"].as_str().unwrap())
+                && r.text.contains("stays on next time")
+                && r.text.contains("refuses and changes nothing")
                 && !r.text.contains("History & Undo"),
             "{}",
             r.text

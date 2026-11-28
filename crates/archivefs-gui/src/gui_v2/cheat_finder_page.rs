@@ -580,7 +580,8 @@ pub(super) const CHT_NOTE: &str = "Make RetroArch's own cheat file for this game
      on in RetroArch (Quick Menu > Cheats). A cheat that changes a value once cannot go in: \
      RetroArch's cheat files have no \"once\"; a RetroArch cheat writes its value every frame \
      while it is on, so it would become a freeze nobody tested. Those cheats stay usable here. \
-     An existing cheat file is never replaced.";
+     An existing cheat file is never replaced. RetroArch rewrites the file itself when it closes \
+     and remembers a cheat you turned on, so it is on next time too.";
 
 impl FinderPage {
     /// W7: the scratch state section is drawn only for a search session

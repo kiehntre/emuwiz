@@ -1705,6 +1705,7 @@ fn the_retroarch_file_is_planned_first_and_written_only_from_a_writable_plan() {
     assert!(!spectrum_page().cht_offered());
     assert!(CHT_NOTE.contains("every frame") && CHT_NOTE.contains("stay usable here"));
     assert!(CHT_NOTE.contains("never replaced") && CHT_NOTE.contains("turned off"));
+    assert!(CHT_NOTE.contains("remembers a cheat you turned on"));
     let mut page = FinderPage::new(8, Availability::for_launch(&core("gambatte"), &[]));
     assert!(page.cht_offered());
     assert!(matches!(
