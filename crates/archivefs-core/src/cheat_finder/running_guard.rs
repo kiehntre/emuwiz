@@ -69,12 +69,13 @@ fn finder_session(proc_root: &Path, pid: u32) -> Option<()> {
     if configs.next().is_some() || others {
         return None;
     }
-    let session = config.parent()?.parent()?;
+    let scratch = config.parent()?.parent()?;
+    let session = scratch.parent()?;
     let hex = session
         .file_name()?
         .to_str()?
         .strip_prefix(SESSION_PREFIX)?;
-    if config != session.join("config/retroarch.cfg")
+    if config != session.join("scratch/config/retroarch.cfg")
         || hex.len() != 16
         || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         || std::fs::canonicalize(&config).ok()? != config
@@ -92,7 +93,7 @@ fn finder_session(proc_root: &Path, pid: u32) -> Option<()> {
     let folder = Path::new(folders.next()?);
     (folders.next().is_none()
         && !text.lines().any(|l| l.trim_start().starts_with("#include"))
-        && folder == session.join("cheats"))
+        && folder == scratch.join("cheats"))
     .then_some(())
 }
 
@@ -140,11 +141,18 @@ mod tests {
     fn only_a_proved_finder_session_is_not_the_persons_retroarch() {
         let d = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
-        let session = root.join("session-0123456789abcdef");
-        std::fs::create_dir_all(session.join("config")).unwrap();
-        std::fs::write(session.join(MARKER), "x").unwrap();
-        let cfg = session.join("config/retroarch.cfg");
-        let good = format!("cheat_database_path = \"{}/cheats\"\n", session.display());
+        // The finder's own folder and configuration, not a copy of their
+        // layout (found in the live run).
+        let folder = crate::cheat_finder::scratch_cleanup::ScratchFolder::create(&root).unwrap();
+        let scratch = folder.scratch();
+        let session = scratch.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(scratch.join("config")).unwrap();
+        let cfg = scratch.join("config/retroarch.cfg");
+        let good = crate::cheat_finder::retroarch_stdin::session::generated_config(
+            &scratch,
+            &scratch.join("system"),
+        )
+        .unwrap();
         std::fs::write(&cfg, &good).unwrap();
         let cfg_arg = cfg.to_str().unwrap().to_string();
         let try_args = |args: &[&str]| {
