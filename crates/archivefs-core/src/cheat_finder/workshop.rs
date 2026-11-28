@@ -1481,14 +1481,15 @@ impl Workshop {
         Ok(())
     }
 
-    /// W6: may this cheat be re-verified on the running core? Verified, this
-    /// machine, the running core known and not already offered for it.
+    /// W6: may this cheat be (re-)verified on the running core? Verified
+    /// or imported, this machine, the running core known and not already
+    /// offered for it. (An imported cheat for this core uses Try it.)
     fn may_reverify(&self, c: &SavedCheat) -> Result<(), String> {
         if c.profile != self.profile_id {
             return Err("that cheat was saved for another machine".into());
         }
-        if c.stage != Stage::BehaviourVerified {
-            return Err("only a verified cheat can be re-verified; try an imported one".into());
+        if c.stage == Stage::WriteTested {
+            return Err("only a verified or imported cheat can be verified here".into());
         }
         if self.running_core.is_none() {
             return Err("the running emulator's fingerprint is not known".into());
@@ -1648,9 +1649,15 @@ impl Workshop {
                 "Resume the game, then answer whether it changed"
             };
             reply.text = format!(
-                "Re-verifying \"{}\" on this emulator version: {} {ask}; only a yes records \
-                 this version, for this cheat only.",
-                c.name, reply.text
+                "{} \"{}\" on this emulator version: {} {ask}; only a yes records this \
+                 version, for this cheat only.",
+                if c.stage == Stage::Imported {
+                    "Verifying imported"
+                } else {
+                    "Re-verifying"
+                },
+                c.name,
+                reply.text
             );
             reply.json["trying"] = json!(true);
             reply.json["reverify"] = json!(true);
@@ -1750,16 +1757,21 @@ impl Workshop {
         let Some(core) = self.running_core.clone() else {
             return refused("seen", "the running emulator's fingerprint is not known");
         };
+        let how = if c.stage == Stage::Imported {
+            "Imported; verified here on core"
+        } else {
+            "Re-verified here on core"
+        };
         let evidence = match put_back {
             Some(n) => format!(
-                "Re-verified here on core {}: held {address:#06x} at {} (every write read \
+                "{how} {}: held {address:#06x} at {} (every write read \
                  back); the game changed it and the freeze put it back {n} times; asked \"Did \
                  the value stay fixed when the game tried to change it?\", the answer was yes.",
                 &core[..12],
                 c.value
             ),
             None => format!(
-                "Re-verified here on core {}: set {address:#06x} to {v} and read back {v}; \
+                "{how} {}: set {address:#06x} to {v} and read back {v}; \
                  asked \"Did the game change?\", the answer was yes.",
                 &core[..12],
                 v = c.value
@@ -1769,11 +1781,20 @@ impl Workshop {
         self.reverifying.remove(&c.id);
         match store.reverify(key, &c.id, &core, &evidence) {
             Ok(()) => ok(
-                format!(
-                    "Re-verified \"{}\" on this emulator version: it is offered here again. \
-                     Only this cheat; its earlier record and evidence are kept.",
-                    c.name
-                ),
+                if c.stage == Stage::Imported {
+                    format!(
+                        "Verified imported \"{}\" on this emulator version: it is now a \
+                         working cheat here (still never applied by itself). Only this cheat; \
+                         what its file said is kept.",
+                        c.name
+                    )
+                } else {
+                    format!(
+                        "Re-verified \"{}\" on this emulator version: it is offered here \
+                         again. Only this cheat; its earlier record and evidence are kept.",
+                        c.name
+                    )
+                },
                 json!({"event": "seen", "address": format!("{address:#06x}"), "seen": "yes",
                        "verified": true, "reverified": true, "name": c.name}),
             ),
@@ -2421,5 +2442,75 @@ mod tests {
         let list = store.list(&key).unwrap();
         assert!(w.pick(1, true).unwrap().json.get("refused").is_some());
         assert!(w.may_reverify(&list[1]).is_err());
+    }
+
+    #[test]
+    fn an_imported_cheat_for_another_core_is_verified_here_only_by_a_yes_and_for_itself_only() {
+        let d = tempfile::tempdir().unwrap();
+        let old = "5d".repeat(32);
+        let new = "ab".repeat(32);
+        // Made elsewhere on another core build, exported.
+        let mut home = with_store(&d.path().join("home"));
+        let (store, key) = home.store().unwrap();
+        let mut hold = cheat_for("Hold", KIND_FREEZE);
+        hold.core_sha256 = old.clone();
+        let mut set = cheat_for("Set", KIND_SET_ONCE);
+        set.core_sha256 = old.clone();
+        set.address = 0x85cd;
+        store.add(&key, hold.clone()).unwrap();
+        store.add(&key, set.clone()).unwrap();
+        let file = d.path().join("x.json");
+        home.export(None, &file).unwrap();
+        // Imported here, where another core runs.
+        let mut w = with_store(&d.path().join("away"));
+        w.running_core = Some(new.clone());
+        w.import(&file).unwrap();
+        let (store, key) = w.store().unwrap();
+        let before = store.list(&key).unwrap();
+        let r = w.saved().unwrap();
+        let rows = r.json["cheats"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|c| c["imported"] == true && c["offered"] == false)
+        );
+        assert!(
+            rows.iter()
+                .all(|c| c["reverify"] == true && c["playable"] == false)
+        );
+        // Managed play stays closed until verified here.
+        assert!(w.pick(1, true).unwrap().json.get("refused").is_some());
+        // The freeze: Yes is refused until the game changed it and the
+        // freeze put it back.
+        w.last_set.insert(0x85cc, Value::U8(6));
+        w.last_kind.insert(0x85cc, KIND_FREEZE);
+        w.put_back.insert(0x85cc, 0);
+        w.trying.insert(0x85cc, hold.id.clone());
+        w.reverifying.insert(hold.id.clone());
+        let r = w.record_seen(0x85cc, Seen::Yes).unwrap();
+        assert!(
+            r.json["refused"].as_str().unwrap().contains("not tried"),
+            "{r:?}"
+        );
+        assert_eq!(store.list(&key).unwrap(), before);
+        w.put_back.insert(0x85cc, 2);
+        let r = w.record_seen(0x85cc, Seen::Yes).unwrap();
+        assert_eq!(r.json["reverified"], true, "{}", r.text);
+        assert!(r.text.contains("Verified imported"), "{}", r.text);
+        let after = store.list(&key).unwrap();
+        assert_eq!(after[0].stage, Stage::BehaviourVerified);
+        assert!(
+            after[0]
+                .evidence
+                .starts_with("Imported; verified here on core abababababab")
+        );
+        assert_eq!(
+            after[0].carried, before[0].carried,
+            "the file's claim is kept"
+        );
+        assert_eq!(after[0].core_sha256, old);
+        assert!(w.playable(&after[0]).is_ok());
+        // The other imported cheat: still a candidate, still not offered.
+        assert_eq!(after[1], before[1]);
+        assert!(w.playable(&after[1]).is_err());
     }
 }

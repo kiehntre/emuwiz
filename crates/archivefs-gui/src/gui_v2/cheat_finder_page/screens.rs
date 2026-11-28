@@ -843,7 +843,11 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                         && ui
                             .add_enabled(
                                 idle && paused,
-                                egui::Button::new("Re-verify on this version"),
+                                egui::Button::new(if row.imported {
+                                    "Verify on this version"
+                                } else {
+                                    "Re-verify on this version"
+                                }),
                             )
                             .clicked()
                     {

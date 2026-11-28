@@ -615,12 +615,24 @@ fn reverify_adds_a_record_for_that_cheat_only_and_keeps_its_identity_and_evidenc
         got.iter()
             .all(|c| c.also_verified.is_empty() && c.stage == Stage::Imported)
     );
-    // An imported (unverified) cheat cannot be re-verified: try it first.
-    assert!(
-        elsewhere
-            .reverify(&key(), &got[0].id, &new, "seen")
-            .is_err()
-    );
+    // Owner 2026-11-28: an imported cheat recorded for another core is
+    // verified here the same way: stage 3 with this session's evidence,
+    // one record for that cheat and core; the file's claim and recorded
+    // core stay; the other imported cheat is untouched.
+    let fresh = "ef".repeat(32);
+    let claim = got[0].carried.clone();
+    assert!(claim.is_some() && !got[0].verified_for(Some(&fresh)));
+    elsewhere
+        .reverify(&key(), &got[0].id, &fresh, "verified here on ef")
+        .unwrap();
+    let v = elsewhere.list(&key()).unwrap();
+    assert_eq!(v[0].stage, Stage::BehaviourVerified);
+    assert_eq!(v[0].evidence, "verified here on ef");
+    assert_eq!(v[0].carried, claim);
+    assert_eq!(v[0].core_sha256, got[0].core_sha256);
+    assert_eq!(v[0].also_verified.len(), 1);
+    assert!(v[0].verified_for(Some(&fresh)));
+    assert_eq!(v[1], got[1], "never blanket");
     let r = store.import(&key(), text.as_bytes()).unwrap();
     assert_eq!(r.skipped.len(), 2, "{r:?}");
 }

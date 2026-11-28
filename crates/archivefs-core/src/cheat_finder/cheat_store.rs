@@ -896,10 +896,13 @@ impl CheatStore {
         })
     }
 
-    /// W6 (F-w6-reverify): a verified cheat was written here on another
-    /// core build and the person answered Yes under the usual rules: adds a
-    /// record for THIS cheat and that core. Its own core, stage and
-    /// evidence stay exactly as they were.
+    /// W6 (F-w6-reverify): a cheat recorded for another core build was
+    /// written here on the running one and the person answered Yes under
+    /// the usual rules: adds a record for THIS cheat and that core. A
+    /// verified cheat keeps its own core, stage and evidence exactly. An
+    /// imported one (owner 2026-11-28) also becomes verified here (stage
+    /// 1 -> 3 with this session's evidence, as `verify`); its recorded core
+    /// and the file's claim (`carried`) stay.
     pub fn reverify(
         &self,
         key: &GameKey,
@@ -918,8 +921,8 @@ impl CheatStore {
                 .iter_mut()
                 .find(|c| c.id == id)
                 .ok_or("that cheat is no longer saved")?;
-            if c.stage != Stage::BehaviourVerified {
-                return Err("only a verified cheat can be re-verified".into());
+            if c.stage == Stage::WriteTested {
+                return Err("only a verified or imported cheat can be verified here".into());
             }
             if c.verified_for(Some(core)) {
                 return Err("that cheat is already offered for this emulator version".into());
@@ -934,6 +937,10 @@ impl CheatStore {
                 evidence: evidence.to_string(),
                 at: now_secs(),
             });
+            if c.stage == Stage::Imported {
+                c.stage = Stage::BehaviourVerified;
+                c.evidence = evidence.to_string();
+            }
             Ok(())
         })
     }
