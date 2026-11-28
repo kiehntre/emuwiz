@@ -23,6 +23,7 @@ use super::cheat_store::{
 };
 use super::finder::Reply;
 use super::kept_log;
+use super::native_export::{self, Existing, RetroArchTarget};
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
 use super::script::{Command, Name, Seen, Which};
@@ -116,6 +117,8 @@ pub struct Workshop {
     /// configuration and the library database; failing to read either
     /// refuses the export).
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
+    /// W8: where RetroArch keeps cheat files and its own gambatte core.
+    retroarch: fn() -> Result<RetroArchTarget, String>,
     /// §9.3: the running core's fingerprint (SHA-256 hex), when known; a
     /// saved cheat is offered only for this core or a measured-compatible
     /// one.
@@ -212,6 +215,18 @@ fn ok(text: String, json: serde_json::Value) -> Result<Reply, String> {
     Ok(Reply { text, json })
 }
 
+/// W8: a core file's SHA-256 (hex), read once, at most 64 MiB.
+fn file_sha(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))?;
+    if !meta.is_file() || meta.len() > 64 << 20 {
+        return Err("RetroArch's Gambatte core is not a plain file of a usable size".into());
+    }
+    std::fs::read(path)
+        .map(|b| native_export::sha_hex(&b))
+        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))
+}
+
 /// A refusal: nothing was sent, the session goes on.
 fn refused(event: &str, why: &str) -> Result<Reply, String> {
     ok(
@@ -266,6 +281,7 @@ impl Workshop {
             state_unknown: false,
             trying: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
+            retroarch: native_export::discover_target,
             running_core,
             picked: BTreeSet::new(),
             shown: None,
@@ -307,6 +323,7 @@ impl Workshop {
                 | Command::Delete(_)
                 | Command::Export { .. }
                 | Command::Import(_)
+                | Command::RetroArchCht { .. }
                 | Command::Pick { .. }
                 | Command::AllowFreezes
                 | Command::ApplyPicked
@@ -348,6 +365,7 @@ impl Workshop {
             Command::Export { which, path } => self.export(which, path.as_path()),
             Command::Import(path) => self.import(path.as_path()),
             Command::Pick { which, on } => self.pick(which, on),
+            Command::RetroArchCht { write } => self.retroarch_cht(write),
             Command::AllowFreezes => self.allow_freezes(),
             Command::ApplyPicked => self.apply_picked(session),
             Command::Reverify(n) => self.reverify(session, n),
@@ -2108,6 +2126,183 @@ impl Workshop {
         cheat_store::export_destination(path, &default_dir, &protected)
     }
 
+    /// W8: this game's verified Game Boy freeze cheats as RetroArch's own
+    /// cheat file. Without `write` only the plan is shown. With `write` the
+    /// plan is made again (nothing from the preview is trusted), a copy is
+    /// kept in EmuWiz's export folder, and the file is written through the
+    /// cheat installer (journal; never replaces a file). Every cheat is
+    /// written turned off; nothing is applied.
+    fn retroarch_cht(&mut self, write: bool) -> Result<Reply, String> {
+        const EV: &str = "retroarch_cht";
+        if self.profile_id != native_export::GAME_BOY_PROFILE {
+            return refused(
+                EV,
+                "RetroArch cheat files are made for original Game Boy games (gambatte) only, for now",
+            );
+        }
+        let mut head = [0u8; 0x150];
+        let original = std::fs::File::open(&self.content)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_ok()
+            && super::write::content_is_original_game_boy(&head);
+        if !original {
+            return refused(EV, "this game file is not an original Game Boy game");
+        }
+        let (store, key) = match self.store() {
+            Ok(s) => s,
+            Err(why) => return refused(EV, &why),
+        };
+        let cheats = match store.list(&key) {
+            Ok(c) => c,
+            Err(why) => return refused(EV, &why),
+        };
+        let target = match (self.retroarch)() {
+            Ok(t) => t,
+            Err(why) => return refused(EV, &why),
+        };
+        let core_sha = match target.core_file.as_deref().map(file_sha) {
+            Some(Ok(h)) => h,
+            Some(Err(why)) => return refused(EV, &why),
+            None => {
+                return refused(
+                    EV,
+                    "RetroArch's own Gambatte core was not found, so the cheats cannot be \
+                     checked against it",
+                );
+            }
+        };
+        let plan = match native_export::plan(&cheats, &self.content, &target, Some(&core_sha)) {
+            Ok(p) => p,
+            Err(why) => return refused(EV, &why),
+        };
+        let mut text = vec![format!(
+            "RetroArch cheat file for this game: {}",
+            plan.destination.display()
+        )];
+        if plan.chosen.included.is_empty() {
+            text.push("No saved cheat can go into it.".into());
+        } else {
+            text.push(
+                "Goes in, turned off (turn one on in RetroArch: Quick Menu > Cheats):".into(),
+            );
+            for c in &plan.chosen.included {
+                text.push(format!(
+                    "  {}: holds {:#06x} at {}",
+                    c.name, c.address, c.value
+                ));
+            }
+        }
+        if !plan.chosen.left_out.is_empty() {
+            text.push("Not exported:".into());
+            for (c, why) in &plan.chosen.left_out {
+                text.push(format!("  {}: {why}.", c.name));
+            }
+        }
+        let state = match plan.existing {
+            Existing::Absent => "absent",
+            Existing::Same => "same",
+            Existing::Different => "different",
+        };
+        let mut json = json!({
+            "event": EV,
+            "written": false,
+            "destination": plan.destination.display().to_string(),
+            "file": state,
+            "included": plan.chosen.included.iter().map(|c| json!({
+                "id": c.id, "name": c.name, "address": c.address, "value": c.value,
+            })).collect::<Vec<_>>(),
+            "left_out": plan.chosen.left_out.iter().map(|(c, why)| json!({
+                "id": c.id, "name": c.name, "why": why,
+            })).collect::<Vec<_>>(),
+        });
+        let blocked = match plan.existing {
+            Existing::Different => Some(
+                "A different file is already there. It is never replaced, so nothing can be \
+                 written.",
+            ),
+            Existing::Same => Some("That file is already there with exactly these cheats."),
+            Existing::Absent if plan.chosen.included.is_empty() => Some("Nothing can be written."),
+            Existing::Absent => None,
+        };
+        if !write {
+            text.push(
+                blocked
+                    .unwrap_or("Nothing is written until you choose to write it.")
+                    .into(),
+            );
+            return ok(text.join("\n"), json);
+        }
+        if let Some(why) = blocked {
+            text.push(format!("Nothing was written: {why}"));
+            json["refused"] = json!(why);
+            return ok(text.join("\n"), json);
+        }
+        let written = (|| -> Result<(PathBuf, Option<PathBuf>), String> {
+            let root = self.store_root.clone()?;
+            let data = root
+                .parent()
+                .ok_or("the cheat store has no parent folder")?;
+            let dir = cheat_store::default_export_dir(&root)?.join("retroarch");
+            cheat_store::real_dir(&dir)?;
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let run_id = format!("cheat-install-{:x}-{}", now.as_nanos(), std::process::id());
+            let stem = plan.file_name.trim_end_matches(".cht");
+            let source = dir.join(format!("{stem}-{run_id}.cht"));
+            cheat_store::write_export_file(&source, plan.text.as_bytes())?;
+            let outcome = native_export::install(
+                &plan,
+                &source,
+                &key.sha_hex(),
+                data,
+                &run_id,
+                now.as_secs(),
+            );
+            let entry = outcome
+                .run
+                .entries
+                .first()
+                .ok_or("the cheat installer reported nothing")?;
+            if let Some(e) = &outcome.journal_error {
+                return Err(format!("the install record could not be kept: {e}"));
+            }
+            if entry.outcome != crate::patch_manager::CheatInstallOutcome::InstalledNew {
+                return Err(format!(
+                    "the cheat installer did not write it ({}: {})",
+                    entry.reason_code,
+                    entry.detail.join("; ")
+                ));
+            }
+            Ok((source, outcome.journal_path))
+        })();
+        match written {
+            Ok((copy, journal)) => {
+                text.push(format!(
+                    "Wrote {} cheat{}, all turned off. RetroArch loads the file when the game \
+                     starts; turn a cheat on in Quick Menu > Cheats. A copy is kept at {}. Undo: \
+                     History & Undo.",
+                    plan.chosen.included.len(),
+                    if plan.chosen.included.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    copy.display()
+                ));
+                json["written"] = json!(true);
+                json["copy"] = json!(copy.display().to_string());
+                json["journal"] = json!(journal.map(|j| j.display().to_string()));
+                ok(text.join("\n"), json)
+            }
+            Err(why) => {
+                text.push(format!("Nothing was written: {why}."));
+                json["refused"] = json!(why);
+                ok(text.join("\n"), json)
+            }
+        }
+    }
+
     /// W5: imports a cheat file for this game; nothing is applied.
     fn import(&mut self, path: &Path) -> Result<Reply, String> {
         let text = match cheat_store::read_import_file(path) {
@@ -2232,6 +2427,10 @@ mod tests {
         Ok(Vec::new())
     }
 
+    fn no_retroarch() -> Result<RetroArchTarget, String> {
+        Err("no RetroArch in this test".into())
+    }
+
     fn idle() -> Workshop {
         Workshop {
             profile_id: "spectrum-48k-fuse",
@@ -2257,6 +2456,7 @@ mod tests {
             state_unknown: false,
             trying: BTreeMap::new(),
             library_roots: no_library,
+            retroarch: no_retroarch,
             running_core: None,
             picked: BTreeSet::new(),
             shown: None,
@@ -2924,6 +3124,115 @@ mod tests {
             carried: None,
             also_verified: Vec::new(),
         }
+    }
+
+    static RA_TARGET: std::sync::Mutex<Option<RetroArchTarget>> = std::sync::Mutex::new(None);
+
+    fn test_retroarch() -> Result<RetroArchTarget, String> {
+        RA_TARGET
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "none".to_string())
+    }
+
+    /// W8 (owner 2026-11-28): the RetroArch file for a Game Boy game holds
+    /// only verified freezes, says why set-once cheats are not in it, is
+    /// written turned off through the installer, and never replaces a file.
+    #[test]
+    fn a_retroarch_cheat_file_holds_verified_game_boy_freezes_only_and_is_never_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        // A Spectrum session is refused.
+        let mut spectrum = with_store(d.path());
+        let r = spectrum.retroarch_cht(false).unwrap();
+        assert!(
+            r.json["refused"]
+                .as_str()
+                .unwrap()
+                .contains("original Game Boy"),
+            "{r:?}"
+        );
+
+        let content = d.path().join("game/THE HUMANS.gb");
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
+        std::fs::write(&content, &rom).unwrap();
+        let core = d.path().join("gambatte_libretro.so");
+        std::fs::write(&core, b"a stand-in core").unwrap();
+        let core_sha = native_export::sha_hex(b"a stand-in core");
+        let root = d.path().join("ra-cheats");
+        std::fs::create_dir_all(&root).unwrap();
+        *RA_TARGET.lock().unwrap() = Some(RetroArchTarget {
+            cheat_root: root.clone(),
+            core_file: Some(core),
+        });
+        let mut w = Workshop {
+            profile_id: native_export::GAME_BOY_PROFILE,
+            content,
+            retroarch: test_retroarch,
+            ..with_store(d.path())
+        };
+        let (store, key) = w.store().unwrap();
+        for (name, kind) in [
+            ("More level time", KIND_SET_ONCE),
+            ("Level time held", KIND_FREEZE),
+        ] {
+            let mut c = cheat_for(name, kind);
+            c.profile = native_export::GAME_BOY_PROFILE.into();
+            c.address = 0xcfe1;
+            c.value = 2;
+            c.core_sha256 = core_sha.clone();
+            store.add(&key, c).unwrap();
+        }
+        let before = std::fs::read(
+            d.path()
+                .join("data/cheat-workshop/games")
+                .join(format!("{}.json", key.sha_hex())),
+        )
+        .unwrap();
+        // The plan writes nothing and says why the set-once cheat stays out.
+        let r = w.retroarch_cht(false).unwrap();
+        assert_eq!(r.json["written"], false);
+        assert_eq!(r.json["file"], "absent");
+        assert_eq!(r.json["included"].as_array().unwrap().len(), 1);
+        assert_eq!(r.json["left_out"][0]["name"], "More level time");
+        assert!(r.text.contains("every frame"), "{}", r.text);
+        let dest = root.join("Gambatte/THE HUMANS.cht");
+        assert!(!dest.exists());
+        // Written: turned off, through the installer, with a kept copy.
+        let r = w.retroarch_cht(true).unwrap();
+        assert_eq!(r.json["written"], true, "{r:?}");
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(
+            text.contains("cheat0_desc = \"Level time held\"")
+                && text.contains("cheat0_address = \"4065\"")
+        );
+        assert!(!text.contains("\"true\""));
+        assert!(text.starts_with("cheats = 1\n"));
+        assert_eq!(
+            std::fs::read_to_string(r.json["copy"].as_str().unwrap()).unwrap(),
+            text
+        );
+        assert!(r.json["journal"].as_str().is_some());
+        // Again: already there, nothing written.
+        let r = w.retroarch_cht(true).unwrap();
+        assert_eq!(r.json["written"], false);
+        assert_eq!(r.json["file"], "same");
+        // Another file there: never replaced.
+        std::fs::write(&dest, "cheats = 0\n").unwrap();
+        let r = w.retroarch_cht(true).unwrap();
+        assert_eq!(r.json["written"], false);
+        assert_eq!(r.json["file"], "different");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "cheats = 0\n");
+        // The saved cheats were only read.
+        let after = std::fs::read(
+            d.path()
+                .join("data/cheat-workshop/games")
+                .join(format!("{}.json", key.sha_hex())),
+        )
+        .unwrap();
+        assert_eq!(before, after);
+        *RA_TARGET.lock().unwrap() = None;
     }
 
     fn stages(w: &mut Workshop) -> Vec<(String, u64, bool)> {

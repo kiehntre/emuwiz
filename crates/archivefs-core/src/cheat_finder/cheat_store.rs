@@ -711,7 +711,7 @@ pub struct CheatStore {
 /// The writer lock; released when dropped (and by the kernel on exit).
 struct Lock(#[allow(dead_code)] File);
 
-fn real_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn real_dir(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_dir() => Ok(()),
         Ok(_) => Err(format!("{} is not a real folder", path.display())),

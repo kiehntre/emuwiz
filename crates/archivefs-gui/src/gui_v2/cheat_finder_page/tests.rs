@@ -1695,3 +1695,82 @@ fn scratch_states_are_offered_for_the_spectrum_only() {
     );
     assert!(!game_boy.states_offered());
 }
+
+/// W8 (owner 2026-11-28): the RetroArch cheat file is offered on the Game
+/// Boy only; it explains why set-once cheats cannot go in; "Write it" is
+/// possible only after a plan the finder says can be written, and a result
+/// never enables it again.
+#[test]
+fn the_retroarch_file_is_planned_first_and_written_only_from_a_writable_plan() {
+    assert!(!spectrum_page().cht_offered());
+    assert!(CHT_NOTE.contains("every frame") && CHT_NOTE.contains("stay usable here"));
+    assert!(CHT_NOTE.contains("never replaced") && CHT_NOTE.contains("turned off"));
+    let mut page = FinderPage::new(8, Availability::for_launch(&core("gambatte"), &[]));
+    assert!(page.cht_offered());
+    assert!(matches!(
+        page.act(Action::PlayWithCheats),
+        Some(Effect::Start { .. })
+    ));
+    page.started_as(3);
+    page.on_event(LaneEvent::Started {
+        session: 3,
+        reply: Reply {
+            text: "started".into(),
+            json: json!({"writing": {"available": true}}),
+        },
+        owned: Vec::new(),
+    });
+    page.on_event(answer(3, reply(json!({"event": "saved", "cheats": []}))));
+    assert!(page.workshop_open());
+    // No plan yet: nothing is written.
+    assert_eq!(page.act(Action::WriteCht), None);
+    assert_eq!(
+        page.act(Action::PrepareCht),
+        Some(Effect::Send(Command::RetroArchCht { write: false }))
+    );
+    // A plan whose file is already there cannot be written.
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "different",
+            "included": [{"name": "Level time held"}], "text": "already there"}),
+        ),
+    ));
+    assert!(!page.cht.as_ref().unwrap().can_write);
+    assert_eq!(page.act(Action::WriteCht), None);
+    page.act(Action::PrepareCht);
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "absent",
+            "included": [{"name": "Level time held"}],
+            "left_out": [{"name": "More level time", "why": "it changes the value once"}],
+            "text": "plan"}),
+        ),
+    ));
+    assert!(page.cht.as_ref().unwrap().can_write);
+    assert_eq!(
+        page.act(Action::WriteCht),
+        Some(Effect::Send(Command::RetroArchCht { write: true }))
+    );
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": true, "file": "absent",
+            "included": [{"name": "Level time held"}], "text": "Wrote 1 cheat"}),
+        ),
+    ));
+    let view = page.cht.clone().unwrap();
+    assert!(!view.can_write && !view.warn && view.text == "Wrote 1 cheat");
+    assert_eq!(page.act(Action::WriteCht), None);
+    // A plan with nothing to write cannot be written either.
+    page.act(Action::PrepareCht);
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "absent",
+            "included": [], "text": "nothing"}),
+        ),
+    ));
+    assert!(!page.cht.as_ref().unwrap().can_write);
+}

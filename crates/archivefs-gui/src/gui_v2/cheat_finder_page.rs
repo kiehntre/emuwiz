@@ -334,6 +334,10 @@ pub(super) enum Action {
     ExportSaved(Option<CheatId>),
     /// "Import" from that file.
     ImportFile,
+    /// W8 "Prepare RetroArch cheat file…": the plan only.
+    PrepareCht,
+    /// W8 "Write it": write that plan (made again by the finder).
+    WriteCht,
     // ---- W3: holding a value (best effort, the game may run) ----
     /// "Freeze" one place at the typed value.
     FreezeAt(String),
@@ -553,7 +557,30 @@ pub(super) struct FinderPage {
     pub play: bool,
     /// W6: the finder confirmed freeze consent for this session.
     pub freeze_consent: bool,
+    /// W8: the last RetroArch cheat file plan or result, in the finder's
+    /// words.
+    pub cht: Option<ChtView>,
 }
+
+/// W8: what the finder said about RetroArch's cheat file for this game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChtView {
+    pub text: String,
+    /// The plan can be written: a new file with at least one cheat. Only a
+    /// plan (never a result) enables "Write it".
+    pub can_write: bool,
+    /// A refusal or a write that did not happen.
+    pub warn: bool,
+}
+
+/// W8: why a set-once cheat is not in RetroArch's file (shown before the
+/// plan; the finder's own reason is in the plan too).
+pub(super) const CHT_NOTE: &str = "Make RetroArch's own cheat file for this game, for playing it \
+     in RetroArch without EmuWiz. Only verified freeze cheats go in, all turned off: you turn one \
+     on in RetroArch (Quick Menu > Cheats). A cheat that changes a value once cannot go in: \
+     RetroArch's cheat files have no \"once\"; a RetroArch cheat writes its value every frame \
+     while it is on, so it would become a freeze nobody tested. Those cheats stay usable here. \
+     An existing cheat file is never replaced.";
 
 impl FinderPage {
     /// W7: the scratch state section is drawn only for a search session
@@ -620,7 +647,15 @@ impl FinderPage {
             file_text: String::new(),
             play: false,
             freeze_consent: false,
+            cht: None,
         }
+    }
+
+    /// W8: RetroArch cheat files are offered for original Game Boy
+    /// (gambatte) games only.
+    pub(super) fn cht_offered(&self) -> bool {
+        self.profile
+            .is_some_and(|p| p.id == archivefs_core::cheat_finder::native_export::GAME_BOY_PROFILE)
     }
 
     /// The game window is open (from start until the session closed).
@@ -953,6 +988,18 @@ impl FinderPage {
                 let file = self.file_line()?;
                 self.command(&format!("import {file}"))
             }
+            Action::PrepareCht => {
+                if !self.cht_offered() {
+                    return None;
+                }
+                self.command("retroarch-cht")
+            }
+            Action::WriteCht => {
+                if !self.cht.as_ref().is_some_and(|c| c.can_write) {
+                    return None;
+                }
+                self.command("retroarch-cht write")
+            }
             Action::PickSaved(id, on) => {
                 self.saved_row(id)?;
                 let word = if on { "pick" } else { "unpick" };
@@ -1022,6 +1069,15 @@ impl FinderPage {
             self.writing_stopped = true;
         }
         match sent {
+            Command::RetroArchCht { write } => {
+                let included = j["included"].as_array().is_some_and(|a| !a.is_empty());
+                self.cht = Some(ChtView {
+                    text: reply.text.clone(),
+                    can_write: !write && !refusal && j["file"] == "absent" && included,
+                    warn: refusal || (write && j["written"] != true),
+                });
+                return None;
+            }
             Command::SaveState if j["saved"] == true => {
                 self.state_saved = Some(reply.text.clone());
             }

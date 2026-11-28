@@ -123,6 +123,12 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
+    /// W8 `retroarch-cht [write]`: this game's verified Game Boy freeze
+    /// cheats as a RetroArch cheat file: the plan only, or (with `write`)
+    /// written new, every cheat turned off; never replaces a file.
+    RetroArchCht {
+        write: bool,
+    },
     // ---- Phase 2 W6: play with saved cheats (this session only). ----
     /// `pick <n>` / `unpick <n>`: choose verified cheat n for this session.
     Pick {
@@ -356,6 +362,9 @@ checked before and after; Game Boy: single bytes at 0xc000-0xcfff only):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
+  retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
+                               cheat file for this game: verified freeze cheats only, all
+                               turned off; never replaces a file
 Playing with kept cheats (this session only; nothing is applied by itself):
   pick <n> | unpick <n>        choose verified cheat n for this session, or not
   allow-freezes                allow the chosen freeze cheats to be held (best effort)
@@ -440,6 +449,19 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
             "decreased-by <n>",
         )?)),
         "exact" => Command::Compare(Compare::Exact(compare_value("exact", "exact <n>")?)),
+        "retroarch-cht" => Command::RetroArchCht {
+            write: match rest {
+                [] => false,
+                [w] if w.eq_ignore_ascii_case("write") => true,
+                _ => {
+                    return Err(ParseError::Usage {
+                        command: "retroarch-cht",
+                        usage: "retroarch-cht [write]",
+                        problem: "give nothing to see the plan, or write".into(),
+                    });
+                }
+            },
+        },
         "order" => Command::Order(match rest {
             [o] if o.eq_ignore_ascii_case("little") => ByteOrder::Little,
             [o] if o.eq_ignore_ascii_case("big") => ByteOrder::Big,
@@ -1103,5 +1125,26 @@ decreased-by 1
         );
         let err = parse_script("start u8 unknown\nexact 300\n").unwrap_err();
         assert_eq!(err.0, 2);
+    }
+}
+
+#[cfg(test)]
+mod w8_tests {
+    use super::*;
+
+    #[test]
+    fn retroarch_cht_is_a_plan_unless_write_is_said() {
+        let one = |l: &str| parse_line(l, None);
+        assert_eq!(
+            one("retroarch-cht").unwrap(),
+            Some(Command::RetroArchCht { write: false })
+        );
+        assert_eq!(
+            one("retroarch-cht write").unwrap(),
+            Some(Command::RetroArchCht { write: true })
+        );
+        assert!(one("retroarch-cht now").is_err());
+        assert!(one("retroarch-cht write again").is_err());
+        assert!(HELP.contains("retroarch-cht [write]"));
     }
 }

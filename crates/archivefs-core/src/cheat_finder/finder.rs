@@ -777,6 +777,7 @@ impl Search {
             | Command::Delete(_)
             | Command::Export { .. }
             | Command::Import(_)
+            | Command::RetroArchCht { .. }
             | Command::Pick { .. }
             | Command::AllowFreezes
             | Command::ApplyPicked

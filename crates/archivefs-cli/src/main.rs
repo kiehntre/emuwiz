@@ -1135,6 +1135,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 run_id: generate_cheat_install_run_id(),
                 started_at_unix_seconds: unix_seconds_now(),
                 catalogue_source: snapshot.source_name.clone(),
+                destination_folder: None,
             };
 
             let outcome: CheatInstallRunOutcome =
