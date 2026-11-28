@@ -141,6 +141,10 @@ mod tests {
     fn only_a_proved_finder_session_is_not_the_persons_retroarch() {
         let d = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         // The finder's own folder and configuration, not a copy of their
         // layout (found in the live run).
         let folder = crate::cheat_finder::scratch_cleanup::ScratchFolder::create(&root).unwrap();
