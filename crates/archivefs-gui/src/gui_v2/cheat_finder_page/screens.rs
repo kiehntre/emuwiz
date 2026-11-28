@@ -772,7 +772,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                 }
                 let apply = if row.imported { "Try it" } else { "Apply now" };
                 if ui
-                    .add_enabled(idle && paused, egui::Button::new(apply))
+                    .add_enabled(idle && paused && row.offered, egui::Button::new(apply))
                     .clicked()
                 {
                     click(Action::ApplySaved(row.n));
@@ -787,6 +787,15 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                     click(Action::DeleteSaved(row.n));
                 }
             });
+            if !row.offered {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "    {}",
+                        archivefs_core::cheat_finder::cheat_store::NOT_OFFERED
+                    ),
+                );
+            }
             if let Some(c) = &row.carried {
                 ui.weak(format!("    The file said (not checked here): {c}"));
             }

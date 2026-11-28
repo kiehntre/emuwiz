@@ -14,6 +14,7 @@
 //! shows the finder's own replies. Saved cheats are never applied by
 //! themselves. Nothing is written to the game's files, saves or settings.
 
+use archivefs_core::cheat_finder::cheat_store::NOT_OFFERED;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
@@ -352,6 +353,9 @@ pub(super) struct SavedRow {
     pub imported: bool,
     /// W5: what an imported cheat's file claimed (shown, never trusted).
     pub carried: Option<String>,
+    /// §9.3: recorded with the running emulator core (or one measured
+    /// compatible); otherwise Apply and Try it are not offered.
+    pub offered: bool,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
@@ -864,6 +868,10 @@ impl FinderPage {
                 self.command(&format!("import {file}"))
             }
             Action::ApplySaved(n) => {
+                if !self.saved_row(n).is_some_and(|r| r.offered) {
+                    self.error = Some(NOT_OFFERED.into());
+                    return None;
+                }
                 if !paused {
                     return need_pause(self);
                 }
@@ -952,6 +960,7 @@ impl FinderPage {
                                         .to_string(),
                                     imported: r["imported"] == true,
                                     carried: r["carried"].as_str().map(str::to_string),
+                                    offered: r["offered"] == true,
                                 })
                                 .collect()
                         })

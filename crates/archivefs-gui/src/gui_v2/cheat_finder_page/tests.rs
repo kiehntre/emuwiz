@@ -948,7 +948,8 @@ fn set_value_sends_one_finder_command_and_shows_the_finders_record() {
     page.on_event(answer(
         3,
         reply(json!({"event": "saved", "cheats": [
-            {"n": 1, "name": "Fewer lives", "label": "Sets 0x85cc to 2", "stage": 3}]})),
+            {"n": 1, "name": "Fewer lives", "label": "Sets 0x85cc to 2", "stage": 3,
+             "offered": true}]})),
     ));
     assert_eq!(page.saved.as_ref().map(Vec::len), Some(1));
     assert!(page.saved.as_ref().unwrap()[0].seen_to_work);
@@ -1230,14 +1231,21 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     let listed = reply(json!({"event": "saved", "cheats": [
             {"n": 1, "name": "Six lives", "label": "Sets 0x85cc to 6", "stage": 1,
              "stage_words": "imported, not verified here", "imported": true,
-             "carried": "stage 3: seen elsewhere"},
+             "carried": "stage 3: seen elsewhere", "offered": true},
             {"n": 2, "name": "Lives", "label": "Holds 0x85cc at 6", "stage": 3,
-             "stage_words": "seen to stay fixed in the game"}]}));
+             "stage_words": "seen to stay fixed in the game", "offered": true},
+            {"n": 3, "name": "Other build", "label": "Sets 0x85cc to 9", "stage": 3,
+             "stage_words": "seen to change the game", "offered": false}]}));
     page.on_event(answer(3, listed.clone()));
     let rows = page.saved.clone().unwrap();
     assert!(rows[0].imported && !rows[0].seen_to_work);
     assert_eq!(rows[0].carried.as_deref(), Some("stage 3: seen elsewhere"));
     assert!(!rows[1].imported && rows[1].seen_to_work);
+    // §9.3: recorded for another core build: nothing is sent, and why is shown.
+    assert!(!rows[2].offered);
+    assert_eq!(page.act(Action::ApplySaved(3)), None);
+    assert_eq!(page.error.as_deref(), Some(NOT_OFFERED));
+    page.error = None;
     // Importing or listing applies nothing; trying is the person's click.
     assert_eq!(
         page.act(Action::ApplySaved(1)),

@@ -116,6 +116,10 @@ pub struct Workshop {
     /// configuration and the library database; failing to read either
     /// refuses the export).
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
+    /// §9.3: the running core's fingerprint (SHA-256 hex), when known; a
+    /// saved cheat is offered only for this core or a measured-compatible
+    /// one.
+    running_core: Option<String>,
 }
 
 /// W4: a saved scratch state and what proves a restore of it.
@@ -172,6 +176,12 @@ impl Workshop {
         kept_logs: Result<PathBuf, String>,
         store_root: Result<PathBuf, String>,
     ) -> Self {
+        let running_core = session.core_identity().ok().map(|c| {
+            c.core_sha256()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
         let available = if profile_may_write(profile_id) {
             session.write_binding(&session_id, profile_id)
         } else {
@@ -201,6 +211,7 @@ impl Workshop {
             state_unknown: false,
             trying: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
+            running_core,
         }
     }
 
@@ -1318,7 +1329,7 @@ impl Workshop {
                        "stage": c.stage as u8, "stage_words": c.stage_words(),
                        "kind": c.kind, "profile": c.profile, "evidence": c.evidence,
                        "carried": c.carried, "imported": c.stage == Stage::Imported,
-                       "id": c.id})
+                       "offered": self.offered(c), "id": c.id})
             })
             .collect();
         let text = if cheats.is_empty() {
@@ -1329,11 +1340,16 @@ impl Workshop {
                 .enumerate()
                 .map(|(i, c)| {
                     format!(
-                        "{}. {} ({}; {})",
+                        "{}. {} ({}; {}){}",
                         i + 1,
                         c.name,
                         c.memory_label(),
-                        c.stage_words()
+                        c.stage_words(),
+                        if self.offered(c) {
+                            String::new()
+                        } else {
+                            format!(" {}", cheat_store::NOT_OFFERED)
+                        }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1365,6 +1381,14 @@ impl Workshop {
         };
         if c.profile != self.profile_id {
             return refused("apply", "that cheat was saved for another machine");
+        }
+        // §9.3, the same check for Apply and Try it, before anything is sent.
+        if !self.offered(c) {
+            return ok(
+                cheat_store::NOT_OFFERED.into(),
+                json!({"event": "apply", "written": false, "not_offered": true,
+                       "refused": cheat_store::NOT_OFFERED}),
+            );
         }
         let value = match c.ty.as_str() {
             "u16le" => Value::U16 {
@@ -1399,6 +1423,11 @@ impl Workshop {
             reply.json["name"] = json!(c.name);
         }
         Ok(reply)
+    }
+
+    /// §9.3: recorded with the running core, or one measured compatible.
+    fn offered(&self, c: &SavedCheat) -> bool {
+        cheat_store::core_compatible(&c.core_sha256, self.running_core.as_deref())
     }
 
     /// The saved cheat numbered `n` (as `saved` shows it), with the store;
@@ -1713,6 +1742,7 @@ mod tests {
             state_unknown: false,
             trying: BTreeMap::new(),
             library_roots: no_library,
+            running_core: None,
         }
     }
 
@@ -1959,5 +1989,52 @@ mod tests {
         w.delete(1).unwrap();
         assert_eq!(stages(&mut w), vec![("Lives held".to_string(), 3, false)]);
         assert!(w.delete(5).unwrap().json.get("refused").is_some());
+    }
+
+    #[test]
+    fn saved_cheats_say_which_are_offered_for_the_running_core_and_keep_their_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        let here = "5d07fc75358a76be".repeat(4);
+        w.running_core = Some(here.clone());
+        let (store, key) = w.store().unwrap();
+        for (name, core) in [
+            ("Same", here.clone()),
+            ("Other", "ab".repeat(32)),
+            ("None", String::new()),
+        ] {
+            let mut c = cheat_for(name, KIND_SET_ONCE);
+            c.core_sha256 = core;
+            store.add(&key, c).unwrap();
+        }
+        let file = std::fs::read(
+            d.path()
+                .join("data/cheat-workshop/games")
+                .join(format!("{}.json", key.sha_hex())),
+        )
+        .unwrap();
+        let r = w.saved().unwrap();
+        let offered: Vec<bool> = r.json["cheats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["offered"] == true)
+            .collect();
+        assert_eq!(offered, vec![true, false, false]);
+        assert!(r.text.contains(cheat_store::NOT_OFFERED), "{}", r.text);
+        let cheats = store.list(&key).unwrap();
+        assert!(w.offered(&cheats[0]) && !w.offered(&cheats[1]) && !w.offered(&cheats[2]));
+        // An unknown running core offers nothing.
+        w.running_core = None;
+        assert!(!w.offered(&cheats[0]));
+        // Listing never rewrites what was recorded.
+        let again = std::fs::read(
+            d.path()
+                .join("data/cheat-workshop/games")
+                .join(format!("{}.json", key.sha_hex())),
+        )
+        .unwrap();
+        assert_eq!(file, again);
+        assert_eq!(cheats[2].core_sha256, "");
     }
 }

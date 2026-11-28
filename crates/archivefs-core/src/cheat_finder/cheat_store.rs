@@ -39,6 +39,39 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 pub const FORMAT: &str = "emuwiz-cheat-workshop";
+/// Design rev 3 §9.3 (owner 2026-11-28): shown, and nothing is written, when
+/// a saved cheat's core fingerprint is not the running core's.
+pub const NOT_OFFERED: &str = "Recorded for a different emulator version; not offered.";
+
+/// §9.3: core builds MEASURED to keep the same memory layout, as groups of
+/// core-file SHA-256 (hex). A cheat recorded with one build is offered with
+/// another only when both are in one group. Entries are added only from a
+/// measurement, in code, never inferred; none is recorded yet.
+pub const MEASURED_COMPATIBLE_CORES: &[&[&str]] = &[];
+
+/// §9.3: may a cheat recorded with core `saved` be offered while `running`
+/// runs? Exact match, or both in one measured group. A missing or malformed
+/// fingerprint on either side is never offered. The saved value is only
+/// read, never rewritten.
+pub fn core_compatible(saved: &str, running: Option<&str>) -> bool {
+    core_compatible_in(saved, running, MEASURED_COMPATIBLE_CORES)
+}
+
+fn core_compatible_in(saved: &str, running: Option<&str>, measured: &[&[&str]]) -> bool {
+    let fingerprint = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some(running) = running else {
+        return false;
+    };
+    if !fingerprint(saved) || !fingerprint(running) {
+        return false;
+    }
+    saved.eq_ignore_ascii_case(running)
+        || measured.iter().any(|group| {
+            group.iter().any(|g| g.eq_ignore_ascii_case(saved))
+                && group.iter().any(|g| g.eq_ignore_ascii_case(running))
+        })
+}
+
 /// W5: a standalone export file.
 pub const EXPORT_FORMAT: &str = "emuwiz-cheat-export";
 pub const VERSION: u64 = 1;

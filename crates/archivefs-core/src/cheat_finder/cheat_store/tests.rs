@@ -528,3 +528,28 @@ fn a_library_folder_recorded_only_in_the_database_is_protected() {
     fs::write(&junk, b"not a database").unwrap();
     assert!(database_library_roots(&junk).is_err());
 }
+
+#[test]
+fn a_cheat_is_offered_only_for_its_own_core_or_a_measured_compatible_one() {
+    let a = "5d07fc75358a76be".repeat(4);
+    let b = "ab".repeat(32);
+    let c = "cd".repeat(32);
+    // Exact match (hex case does not matter).
+    assert!(core_compatible(&a, Some(&a)));
+    assert!(core_compatible(&a.to_uppercase(), Some(&a)));
+    // Mismatch: another build.
+    assert!(!core_compatible(&a, Some(&b)));
+    // Missing or malformed on either side: never offered.
+    assert!(!core_compatible("", Some(&a)));
+    assert!(!core_compatible("5d07fc75358a76be", Some(&a)));
+    assert!(!core_compatible(&"zz".repeat(32), Some(&a)));
+    assert!(!core_compatible(&a, None));
+    assert!(!core_compatible(&a, Some("")));
+    // Only builds recorded together as measured compatible.
+    let measured: &[&[&str]] = &[&[a.as_str(), b.as_str()]];
+    assert!(core_compatible_in(&a, Some(&b), measured));
+    assert!(core_compatible_in(&b, Some(&a), measured));
+    assert!(!core_compatible_in(&a, Some(&c), measured));
+    assert!(!core_compatible_in("", Some(&a), measured));
+    assert!(MEASURED_COMPATIBLE_CORES.is_empty(), "none measured yet");
+}
