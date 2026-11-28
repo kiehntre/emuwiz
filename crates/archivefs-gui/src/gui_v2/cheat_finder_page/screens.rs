@@ -542,6 +542,13 @@ fn scratch_state(
             "Go back to the saved state? Everything since the save is undone in the game, and \
              values changed before it are not put back.",
         );
+        // Owner 2026-11-28: the W4 limitation is stated before the restore.
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "For now, one restore per session: after it you cannot change values, save or \
+             restore again in this session (searching still works). Start the game again to \
+             change values.",
+        );
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!page.waiting, egui::Button::new("Restore"))
