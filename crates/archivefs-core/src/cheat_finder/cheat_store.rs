@@ -447,6 +447,28 @@ fn parse_export(key: &GameKey, text: &[u8]) -> Result<Vec<SavedCheat>, String> {
         .collect()
 }
 
+/// W5 (owner 2026-11-28): the library folders recorded in the library
+/// database at `database` (opened read-only; never created or changed). A
+/// database that is missing or cannot be read is an error, so an export is
+/// refused rather than assumed safe.
+pub fn database_library_roots(database: &Path) -> Result<Vec<PathBuf>, String> {
+    let why =
+        |e: String| format!("the library's game folders could not be read from its database ({e})");
+    let db = crate::Database::open_read_only(database).map_err(|e| why(e.to_string()))?;
+    crate::database::organisation_paths::recorded_source_roots(&db).map_err(why)
+}
+
+/// W5 (owner 2026-11-28): every protected library folder: the configured
+/// game folders and every folder the library database recorded. Fails
+/// (and the export is refused) when either cannot be established.
+pub fn protected_library_folders() -> Result<Vec<PathBuf>, String> {
+    let mut roots = crate::recovery::storage::library_folders()?;
+    let database = crate::database::default_database_path()
+        .map_err(|e| format!("the library database could not be found ({e})"))?;
+    roots.extend(database_library_roots(&database)?);
+    Ok(roots)
+}
+
 /// W5: where an export goes when only a file name is given:
 /// `<EmuWiz data dir>/cheat-exports`, beside the store (0700, a real folder).
 pub fn default_export_dir(store_root: &Path) -> Result<PathBuf, String> {

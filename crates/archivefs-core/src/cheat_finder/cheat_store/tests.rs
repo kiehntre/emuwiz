@@ -495,3 +495,36 @@ fn exports_never_go_into_a_library_folder_even_through_a_link() {
         "only sub/ in the library"
     );
 }
+
+#[test]
+fn a_library_folder_recorded_only_in_the_database_is_protected() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("db-only-library");
+    let out = d.path().join("data/cheat-exports");
+    fs::create_dir_all(lib.join("Spectrum")).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    let db_path = d.path().join("data/library.sqlite3");
+    {
+        let mut db = crate::Database::open_or_create(&db_path).unwrap();
+        db.register_source_folders(std::slice::from_ref(&lib))
+            .unwrap();
+    }
+    let before = fs::read(&db_path).unwrap();
+    // No configuration names it; only the database does.
+    let roots = database_library_roots(&db_path).unwrap();
+    assert!(roots.contains(&lib), "{roots:?}");
+    assert_eq!(fs::read(&db_path).unwrap(), before, "read only");
+    let e = export_destination(&lib.join("Spectrum/jsw.json"), &out, &roots).unwrap_err();
+    assert!(e.contains("game library"), "{e}");
+    // Through a link to it, too.
+    let alias = d.path().join("alias");
+    std::os::unix::fs::symlink(lib.join("Spectrum"), &alias).unwrap();
+    assert!(export_destination(&alias.join("jsw.json"), &out, &roots).is_err());
+    assert!(!lib.join("Spectrum/jsw.json").exists());
+    // A database that is missing (or unreadable) refuses: never assumed safe.
+    let e = database_library_roots(&d.path().join("none.sqlite3")).unwrap_err();
+    assert!(e.contains("could not be read"), "{e}");
+    let junk = d.path().join("junk.sqlite3");
+    fs::write(&junk, b"not a database").unwrap();
+    assert!(database_library_roots(&junk).is_err());
+}

@@ -1726,6 +1726,22 @@ pub(crate) fn enabled_source_roots(
     roots.map(|root| root.map_err(|e| e.to_string())).collect()
 }
 
+/// W5 cheat export: every folder the library database has recorded as a
+/// game source, whether enabled, disabled or removed from the
+/// configuration since (games may still be there). Read only.
+pub(crate) fn recorded_source_roots(
+    database: &Database,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut stmt = database
+        .connection
+        .prepare("SELECT path FROM source_folders")
+        .map_err(|e| e.to_string())?;
+    let roots = stmt
+        .query_map([], |r| Ok(PathBuf::from(OsString::from_vec(r.get(0)?))))
+        .map_err(|e| e.to_string())?;
+    roots.map(|root| root.map_err(|e| e.to_string())).collect()
+}
+
 #[cfg(test)]
 mod carried_check_tests {
     use super::*;

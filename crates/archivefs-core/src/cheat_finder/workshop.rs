@@ -113,7 +113,8 @@ pub struct Workshop {
     /// rules (a freeze must have been put back), verifies it.
     trying: BTreeMap<u32, String>,
     /// W5: the game library folders an export must stay out of (the scan
-    /// configuration; failing to read it refuses the export).
+    /// configuration and the library database; failing to read either
+    /// refuses the export).
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
 }
 
@@ -199,7 +200,7 @@ impl Workshop {
             last_sample: None,
             state_unknown: false,
             trying: BTreeMap::new(),
-            library_roots: crate::recovery::storage::library_folders,
+            library_roots: cheat_store::protected_library_folders,
         }
     }
 
