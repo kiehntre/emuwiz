@@ -1017,12 +1017,33 @@ fn retroarch_file(
         {
             click(Action::WriteCht);
         }
+        let can = page.cht.as_ref().is_some_and(|c| c.update.is_some());
+        if ui
+            .add_enabled(free && can, egui::Button::new("Update the file…"))
+            .clicked()
+        {
+            click(Action::AskUpdateCht);
+        }
     });
     if let Some(c) = &page.cht {
         if c.warn {
             ui.colored_label(ui.visuals().warn_fg_color, &c.text);
         } else {
             ui.label(&c.text);
+        }
+        if c.confirming {
+            ui.strong("Add these cheats to the file already there?");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(free, egui::Button::new("Yes, update the file"))
+                    .clicked()
+                {
+                    click(Action::UpdateCht);
+                }
+                if ui.button("Leave it as it is").clicked() {
+                    click(Action::CancelUpdateCht);
+                }
+            });
         }
     }
 }

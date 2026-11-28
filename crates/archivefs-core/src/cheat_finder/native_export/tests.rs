@@ -130,7 +130,17 @@ fn the_installer_writes_it_new_and_never_replaces_a_file() {
     let source = d.path().join("staged.cht");
     std::fs::write(&source, &p.text).unwrap();
     let data = d.path().join("data");
-    let out = install(&p, &source, &"ef".repeat(32), &data, "run-1", 5);
+    let out = install(
+        &p,
+        &source,
+        &"ef".repeat(32),
+        &data,
+        "run-1",
+        5,
+        false,
+        &|_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(
         out.run.entries[0].outcome,
         CheatInstallOutcome::InstalledNew,
@@ -145,25 +155,202 @@ fn the_installer_writes_it_new_and_never_replaces_a_file() {
     );
     assert_eq!(std::fs::read_to_string(&p.destination).unwrap(), p.text);
 
-    // The same cheats again: already there, nothing written.
+    // The same cheats again: nothing to add, the file as it is.
     let again = plan(&cheats, &content, &t, core()).unwrap();
-    assert_eq!(again.existing, Existing::Same);
+    let m = present(&again);
+    assert!(m.additions.is_empty() && m.duplicates.len() == 1);
+    assert_eq!(again.text, p.text);
 
-    // Different cheats: the file there is never replaced.
+    // Another cheat: never written over the file without `update`.
     let more = [
         gb("Level time held", KIND_FREEZE, 0xcfe1, 2),
         gb("Tribesmen held", KIND_FREEZE, 0xc100, 9),
     ];
     let other = plan(&more, &content, &t, core()).unwrap();
-    assert_eq!(other.existing, Existing::Different);
     let source2 = d.path().join("staged2.cht");
     std::fs::write(&source2, &other.text).unwrap();
-    let out = install(&other, &source2, &"ef".repeat(32), &data, "run-2", 6);
+    let out = install(
+        &other,
+        &source2,
+        &"ef".repeat(32),
+        &data,
+        "run-2",
+        6,
+        false,
+        &|_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(
         out.run.entries[0].outcome,
-        CheatInstallOutcome::SkippedConflict
+        CheatInstallOutcome::SkippedReplaceNotAllowed
     );
     assert_eq!(std::fs::read_to_string(&p.destination).unwrap(), p.text);
+}
+
+fn present(p: &Plan) -> &Merge {
+    match &p.existing {
+        Existing::Present(m) => m,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// RetroArch's own rewrite of the exported file, as measured in the W8 run.
+const REWRITTEN: &str = include_str!("testdata/retroarch-rewrite.cht");
+
+/// The person's own file: RetroArch's layout, a code, a memory cheat that is
+/// on, an unknown field and a comment.
+const OWN: &str = "# my cheats\r\ncheat0_code = \"010ACFE1\"\r\ncheat0_desc = \"Code\"\r\n\
+    cheat0_enable = \"true\"\r\ncheat0_handler = \"0\"\r\n\
+    cheat1_address = \"0x20\"\r\ncheat1_cheat_type = \"1\"\r\ncheat1_desc = \"Mine\"\r\n\
+    cheat1_enable = \"true\"\r\ncheat1_handler = \"1\"\r\n\
+    cheat1_memory_search_size = \"4\"\r\ncheat1_repeat_add_to_address = \"1\"\r\n\
+    cheat1_repeat_count = \"3\"\r\ncheat1_value = \"7\"\r\ncheat1_mystery = \"x\"\r\n\
+    cheats = \"2\"";
+
+/// W8.1: only the count changes and the new cheats (off) come after; what
+/// is there stays, byte for byte.
+#[test]
+fn an_update_keeps_every_byte_but_the_count_and_appends_new_cheats_turned_off() {
+    let new = gb("Level time held", KIND_FREEZE, 0xcfe1, 2);
+    let (m, text) = merge(OWN.as_bytes(), std::slice::from_ref(&new)).unwrap();
+    assert_eq!(m.kept, [("Code".into(), true), ("Mine".into(), true)]);
+    assert_eq!(m.additions, [new]);
+    assert_eq!(m.not_compared, 1);
+    let old = OWN.replace("cheats = \"2\"", "cheats = \"3\"");
+    let added = text.strip_prefix(old.as_str()).unwrap();
+    assert!(added.starts_with("\r\n\r\ncheat2_desc = \"Level time held\"\r\n"));
+    assert!(added.contains("cheat2_enable = \"false\"\r\n"));
+    assert!(!added.contains("true") && !added.replace("\r\n", "").contains('\n'));
+}
+
+/// RetroArch's rewritten file: our cheat is recognised and left on.
+#[test]
+fn a_file_retroarch_rewrote_is_recognised_and_added_to() {
+    let held = gb("Level time held", KIND_FREEZE, 0xcfe1, 2);
+    let more = gb("Tribesmen held", KIND_FREEZE, 0xc100, 9);
+    let (m, text) = merge(REWRITTEN.as_bytes(), &[held, more]).unwrap();
+    assert_eq!(m.kept, [("Level time held".into(), true)]);
+    assert!(m.duplicates[0].1.contains("(on)"), "{:?}", m.duplicates);
+    assert_eq!(m.additions.len(), 1);
+    assert!(text.contains("cheat0_enable = \"true\"") && text.contains("cheats = \"2\""));
+    assert!(text.contains("cheat1_enable = \"false\""));
+}
+
+#[test]
+fn duplicates_and_conflicts_are_found_and_stay_out() {
+    let at = |name: &str, address, value| gb(name, KIND_FREEZE, address, value);
+    let wanted = [
+        at("Same place", 0xcfe1, 9),
+        at("level  TIME held", 0xc300, 1),
+        at("Other name", 0xcfe1, 2),
+        at("New", 0xc100, 9),
+        at("New again", 0xc100, 9),
+        at("New but other", 0xc100, 8),
+    ];
+    let (m, _) = merge(REWRITTEN.as_bytes(), &wanted).unwrap();
+    let names = |l: &[Skipped]| l.iter().map(|(c, _)| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&m.conflicts),
+        ["Same place", "level  TIME held", "New but other"]
+    );
+    assert_eq!(names(&m.duplicates), ["Other name", "New again"]);
+    assert_eq!(m.additions.len(), 1);
+    // A wide, repeated cheat covers the places after it too (3 x 2 bytes).
+    let (m, _) = merge(
+        OWN.as_bytes(),
+        &[at("Inside", 0xc025, 1), at("After", 0xc026, 1)],
+    )
+    .unwrap();
+    assert_eq!(names(&m.conflicts), ["Inside"]);
+    assert_eq!(m.additions[0].name, "After");
+}
+
+#[test]
+fn a_file_that_cannot_be_read_with_certainty_is_refused() {
+    let new = [gb("New", KIND_FREEZE, 0xc100, 9)];
+    for bad in [
+        "",
+        "cheats = 2\n",
+        "hello\n",
+        "cheats = 0\ncheats = 1\n",
+        "cheats = x\n",
+        "cheat0_desc = \"a\"\n",
+        "cheats = 1\ncheat0_desc = \"a\n",
+        "cheats = 1\ncheat0_enable = \"maybe\"\n",
+        "cheats = 1\ncheat0_value = \"1\"\ncheat0_value = \"2\"\n",
+        "cheats = 1\ncheat1_desc = \"a\"\n",
+        "Cheats = 0\n",
+        "#include \"other.cht\"\ncheats = 0\n",
+        "\u{feff}cheats = 0\n",
+    ] {
+        assert!(merge(bad.as_bytes(), &new).is_err(), "{bad:?}");
+    }
+    assert!(merge(b"cheats = 0\n\xff", &new).is_err());
+    assert!(merge(b"cheats = 0\n", &new).is_ok());
+}
+
+/// Through the installer: exact backup, replaced, and refused when the file
+/// is no longer the previewed one.
+#[test]
+fn an_update_is_backed_up_and_refused_when_the_file_changed() {
+    let d = tempfile::tempdir().unwrap();
+    let t = target(d.path());
+    let content = d.path().join("G.gb");
+    let cheats = [gb("Level time held", KIND_FREEZE, 0xcfe1, 2)];
+    let dest = t.cheat_root.join("Gambatte/G.cht");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, OWN).unwrap();
+    let data = d.path().join("data");
+    let p = plan(&cheats, &content, &t, core()).unwrap();
+    let source = d.path().join("staged.cht");
+    std::fs::write(&source, &p.text).unwrap();
+    let hash = "ef".repeat(32);
+
+    std::fs::write(&dest, format!("{OWN}\r\n")).unwrap();
+    let out = install(&p, &source, &hash, &data, "run-1", 5, true, &|_| Ok(())).unwrap();
+    assert_eq!(
+        out.run.entries[0].outcome,
+        CheatInstallOutcome::SkippedDestinationChanged
+    );
+    assert_eq!(
+        std::fs::read_to_string(&dest).unwrap(),
+        format!("{OWN}\r\n")
+    );
+
+    std::fs::write(&dest, OWN).unwrap();
+    let out = install(&p, &source, &hash, &data, "run-2", 6, true, &|_| Ok(())).unwrap();
+    let e = &out.run.entries[0];
+    assert_eq!(e.outcome, CheatInstallOutcome::ReplacedWithBackup, "{e:?}");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), p.text);
+    let backup = &e.backup_path.as_ref().unwrap().display;
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), OWN);
+}
+
+#[test]
+fn a_changed_file_is_described_by_what_changed() {
+    let wrote = render_cht(&[gb("Level time held", KIND_FREEZE, 0xcfe1, 2)]);
+    let off = REWRITTEN.replace("\"true\"", "\"false\"");
+    let c = describe_change(wrote.as_bytes(), off.as_bytes());
+    assert!(
+        c.retroarch_like && c.lines[0].contains("only the layout"),
+        "{c:?}"
+    );
+    let c = describe_change(wrote.as_bytes(), REWRITTEN.as_bytes());
+    assert!(c.retroarch_like, "{c:?}");
+    assert_eq!(c.lines, ["\"Level time held\" was turned on."]);
+    // A cheat added by hand, a changed value, a removed cheat.
+    let (_, added) = merge(wrote.as_bytes(), &[gb("Mine", KIND_FREEZE, 0xc200, 1)]).unwrap();
+    let c = describe_change(wrote.as_bytes(), added.as_bytes());
+    assert!(!c.retroarch_like);
+    assert_eq!(c.lines, ["\"Mine\" was added."]);
+    let c = describe_change(added.as_bytes(), wrote.as_bytes());
+    assert_eq!(c.lines, ["\"Mine\" was removed."]);
+    let edited = wrote.replace("value = \"2\"", "value = \"3\"");
+    let c = describe_change(wrote.as_bytes(), edited.as_bytes());
+    assert!(!c.retroarch_like);
+    assert_eq!(c.lines, ["\"Level time held\" was changed."]);
+    let c = describe_change(wrote.as_bytes(), b"nonsense");
+    assert!(!c.retroarch_like && c.lines[0].contains("cannot be read"));
 }
 
 /// The installer's new per-core folder must be one plain folder name.

@@ -1265,6 +1265,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dry_run,
                 confirmed,
             };
+            if confirmed && !dry_run {
+                archivefs_core::cheat_finder::native_undo::check_cli_rollback(
+                    &journal_path,
+                    &options.destination_root,
+                )?;
+            }
             let outcome = execute_cheat_rollback_run(&journal_path, &options);
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome.run)?);

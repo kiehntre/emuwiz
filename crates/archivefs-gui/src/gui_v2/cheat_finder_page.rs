@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
 use archivefs_core::cheat_finder::profiles::{self, Basis, CoreProfiles, Profile, Support};
-use archivefs_core::cheat_finder::script::{CheatId, Command, Seen, parse_line};
+use archivefs_core::cheat_finder::script::{CheatId, ChtStep, Command, Seen, parse_line};
 use archivefs_core::cheat_finder::workshop::Workshop;
 use serde_json::Value as Json;
 
@@ -338,6 +338,10 @@ pub(super) enum Action {
     PrepareCht,
     /// W8 "Write it": write that plan (made again by the finder).
     WriteCht,
+    /// W8.1: ask before the previewed update.
+    AskUpdateCht,
+    CancelUpdateCht,
+    UpdateCht,
     // ---- W3: holding a value (best effort, the game may run) ----
     /// "Freeze" one place at the typed value.
     FreezeAt(String),
@@ -569,6 +573,11 @@ pub(super) struct ChtView {
     /// The plan can be written: a new file with at least one cheat. Only a
     /// plan (never a result) enables "Write it".
     pub can_write: bool,
+    /// W8.1: a plan that adds to the file already there, as typed for the
+    /// finder: `<file sha256> <result sha256>`.
+    pub update: Option<String>,
+    /// W8.1: the update waits for its confirmation.
+    pub confirming: bool,
     /// A refusal or a write that did not happen.
     pub warn: bool,
 }
@@ -580,8 +589,10 @@ pub(super) const CHT_NOTE: &str = "Make RetroArch's own cheat file for this game
      on in RetroArch (Quick Menu > Cheats). A cheat that changes a value once cannot go in: \
      RetroArch's cheat files have no \"once\"; a RetroArch cheat writes its value every frame \
      while it is on, so it would become a freeze nobody tested. Those cheats stay usable here. \
-     An existing cheat file is never replaced. RetroArch rewrites the file itself when it closes \
-     and remembers a cheat you turned on, so it is on next time too.";
+     An existing cheat file is never replaced: new cheats are added to it only after you have \
+     seen and confirmed the update, with a backup, and everything in it is kept. RetroArch must \
+     be closed: it rewrites the file itself when it closes and remembers a cheat you turned on, \
+     so it is on next time too. Undo is in History & Undo, until RetroArch has rewritten the file.";
 
 impl FinderPage {
     /// W7: the scratch state section is drawn only for a search session
@@ -1001,6 +1012,21 @@ impl FinderPage {
                 }
                 self.command("retroarch-cht write")
             }
+            Action::AskUpdateCht => {
+                let c = self.cht.as_mut()?;
+                c.confirming = c.update.is_some();
+                None
+            }
+            Action::CancelUpdateCht => {
+                self.cht.as_mut()?.confirming = false;
+                None
+            }
+            Action::UpdateCht => {
+                let c = self.cht.as_mut().filter(|c| c.confirming)?;
+                c.confirming = false;
+                let update = c.update.take()?;
+                self.command(&format!("retroarch-cht update {update}"))
+            }
             Action::PickSaved(id, on) => {
                 self.saved_row(id)?;
                 let word = if on { "pick" } else { "unpick" };
@@ -1070,12 +1096,23 @@ impl FinderPage {
             self.writing_stopped = true;
         }
         match sent {
-            Command::RetroArchCht { write } => {
+            Command::RetroArchCht(step) => {
+                let write = step != ChtStep::Plan;
+                let closed = j["retroarch_closed"] != false;
                 let included = j["included"].as_array().is_some_and(|a| !a.is_empty());
                 self.cht = Some(ChtView {
                     text: reply.text.clone(),
-                    can_write: !write && !refusal && j["file"] == "absent" && included,
-                    warn: refusal || (write && j["written"] != true),
+                    can_write: !write && !refusal && closed && j["file"] == "absent" && included,
+                    update: match (j["file_sha256"].as_str(), j["result_sha256"].as_str()) {
+                        (Some(file), Some(result))
+                            if !write && !refusal && closed && j["file"] == "update" =>
+                        {
+                            Some(format!("{file} {result}"))
+                        }
+                        _ => None,
+                    },
+                    confirming: false,
+                    warn: refusal || !closed || (write && j["written"] != true),
                 });
                 return None;
             }

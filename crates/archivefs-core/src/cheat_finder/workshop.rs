@@ -26,7 +26,7 @@ use super::kept_log;
 use super::native_export::{self, Existing, RetroArchTarget};
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
-use super::script::{Command, Name, Seen, Which};
+use super::script::{ChtStep, Command, Name, Seen, Which, fingerprint_hex};
 use super::state_op::{self, MIN_DIFFERING, RamMap, SlotFile, StateFailure};
 use super::write::{
     Order, SessionState, Value, WriteKind, WriteRequest, profile_may_savestate, profile_may_write,
@@ -119,6 +119,8 @@ pub struct Workshop {
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
     /// W8: where RetroArch keeps cheat files and its own gambatte core.
     retroarch: fn() -> Result<RetroArchTarget, String>,
+    /// W8.1: no running RetroArch could touch this cheat folder.
+    retroarch_idle: fn(&Path) -> Result<(), String>,
     /// §9.3: the running core's fingerprint (SHA-256 hex), when known; a
     /// saved cheat is offered only for this core or a measured-compatible
     /// one.
@@ -282,6 +284,7 @@ impl Workshop {
             trying: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
             retroarch: native_export::discover_target,
+            retroarch_idle: super::running_guard::retroarch_idle,
             running_core,
             picked: BTreeSet::new(),
             shown: None,
@@ -323,7 +326,7 @@ impl Workshop {
                 | Command::Delete(_)
                 | Command::Export { .. }
                 | Command::Import(_)
-                | Command::RetroArchCht { .. }
+                | Command::RetroArchCht(_)
                 | Command::Pick { .. }
                 | Command::AllowFreezes
                 | Command::ApplyPicked
@@ -365,7 +368,7 @@ impl Workshop {
             Command::Export { which, path } => self.export(which, path.as_path()),
             Command::Import(path) => self.import(path.as_path()),
             Command::Pick { which, on } => self.pick(which, on),
-            Command::RetroArchCht { write } => self.retroarch_cht(write),
+            Command::RetroArchCht(step) => self.retroarch_cht(step),
             Command::AllowFreezes => self.allow_freezes(),
             Command::ApplyPicked => self.apply_picked(session),
             Command::Reverify(n) => self.reverify(session, n),
@@ -2127,12 +2130,14 @@ impl Workshop {
     }
 
     /// W8: this game's verified Game Boy freeze cheats as RetroArch's own
-    /// cheat file. Without `write` only the plan is shown. With `write` the
-    /// plan is made again (nothing from the preview is trusted), a copy is
-    /// kept in EmuWiz's export folder, and the file is written through the
-    /// cheat installer (journal; never replaces a file). Every cheat is
-    /// written turned off; nothing is applied.
-    fn retroarch_cht(&mut self, write: bool) -> Result<Reply, String> {
+    /// cheat file. [`ChtStep::Plan`] only shows. The other steps plan again
+    /// (nothing from the preview is trusted), keep a copy in EmuWiz's export
+    /// folder and go through the cheat installer (journal). `Write` makes a
+    /// new file and never replaces one; `Update` (W8.1) adds to the file
+    /// already there, only when it and the result are exactly the previewed
+    /// ones, after an exact backup. New cheats are turned off; nothing is
+    /// applied.
+    fn retroarch_cht(&mut self, step: ChtStep) -> Result<Reply, String> {
         const EV: &str = "retroarch_cht";
         if self.profile_id != native_export::GAME_BOY_PROFILE {
             return refused(
@@ -2179,18 +2184,89 @@ impl Workshop {
             "RetroArch cheat file for this game: {}",
             plan.destination.display()
         )];
-        if plan.chosen.included.is_empty() {
-            text.push("No saved cheat can go into it.".into());
+        let row = |c: &SavedCheat| json!({"id": c.id, "name": c.name, "address": c.address, "value": c.value});
+        let skipped = |list: &[native_export::Skipped]| {
+            list.iter()
+                .map(|(c, why)| json!({"id": c.id, "name": c.name, "why": why}))
+                .collect::<Vec<_>>()
+        };
+        let what =
+            |c: &SavedCheat| format!("  {}: holds {:#06x} at {}", c.name, c.address, c.value);
+        let mut json = json!({
+            "event": EV,
+            "written": false,
+            "destination": plan.destination.display().to_string(),
+            "included": plan.chosen.included.iter().map(row).collect::<Vec<_>>(),
+            "left_out": skipped(&plan.chosen.left_out),
+        });
+        let mut adding: &[SavedCheat] = &plan.chosen.included;
+        match &plan.existing {
+            Existing::Absent => json["file"] = json!("absent"),
+            Existing::Unreadable(why) => {
+                json["file"] = json!("unreadable");
+                text.push(format!(
+                    "A file is already there that EmuWiz cannot read with certainty: {why}."
+                ));
+                adding = &[];
+            }
+            Existing::Present(m) => {
+                json["file"] = json!(if m.additions.is_empty() {
+                    "same"
+                } else {
+                    "update"
+                });
+                json["file_sha256"] = json!(m.previous_sha256);
+                json["result_sha256"] = json!(native_export::sha_hex(plan.text.as_bytes()));
+                json["kept"] = json!(
+                    m.kept
+                        .iter()
+                        .map(|(name, on)| json!({"name": name, "on": on}))
+                        .collect::<Vec<_>>()
+                );
+                json["additions"] = json!(m.additions.iter().map(row).collect::<Vec<_>>());
+                json["duplicates"] = json!(skipped(&m.duplicates));
+                json["conflicts"] = json!(skipped(&m.conflicts));
+                text.push(format!(
+                    "Already in the file, kept exactly as they are ({}):",
+                    m.kept.len()
+                ));
+                for (name, on) in &m.kept {
+                    text.push(format!("  {name} ({})", if *on { "on" } else { "off" }));
+                }
+                if m.not_compared > 0 {
+                    text.push(format!(
+                        "  {} of them cannot be compared with yours (codes, or other kinds).",
+                        m.not_compared
+                    ));
+                }
+                for (title, list) in [
+                    ("Already there (not added again):", &m.duplicates),
+                    ("Conflicts (not added):", &m.conflicts),
+                ] {
+                    if !list.is_empty() {
+                        text.push(title.into());
+                        for (c, why) in list {
+                            text.push(format!("  {}: {why}.", c.name));
+                        }
+                    }
+                }
+                adding = &m.additions;
+            }
+        }
+        if adding.is_empty() {
+            text.push(
+                if matches!(plan.existing, Existing::Absent) {
+                    "No saved cheat can go into it."
+                } else {
+                    "No saved cheat would be added."
+                }
+                .into(),
+            );
         } else {
             text.push(
                 "Goes in, turned off (turn one on in RetroArch: Quick Menu > Cheats):".into(),
             );
-            for c in &plan.chosen.included {
-                text.push(format!(
-                    "  {}: holds {:#06x} at {}",
-                    c.name, c.address, c.value
-                ));
-            }
+            text.extend(adding.iter().map(what));
         }
         if !plan.chosen.left_out.is_empty() {
             text.push("Not exported:".into());
@@ -2198,38 +2274,68 @@ impl Workshop {
                 text.push(format!("  {}: {why}.", c.name));
             }
         }
-        let state = match plan.existing {
-            Existing::Absent => "absent",
-            Existing::Same => "same",
-            Existing::Different => "different",
-        };
-        let mut json = json!({
-            "event": EV,
-            "written": false,
-            "destination": plan.destination.display().to_string(),
-            "file": state,
-            "included": plan.chosen.included.iter().map(|c| json!({
-                "id": c.id, "name": c.name, "address": c.address, "value": c.value,
-            })).collect::<Vec<_>>(),
-            "left_out": plan.chosen.left_out.iter().map(|(c, why)| json!({
-                "id": c.id, "name": c.name, "why": why,
-            })).collect::<Vec<_>>(),
-        });
-        let blocked = match plan.existing {
-            Existing::Different => Some(
-                "A different file is already there. It is never replaced, so nothing can be \
-                 written.",
-            ),
-            Existing::Same => Some("That file is already there with exactly these cheats."),
-            Existing::Absent if plan.chosen.included.is_empty() => Some("Nothing can be written."),
-            Existing::Absent => None,
-        };
-        if !write {
-            text.push(
-                blocked
-                    .unwrap_or("Nothing is written until you choose to write it.")
+        let updating = matches!(step, ChtStep::Update { .. });
+        let idle = (self.retroarch_idle)(&plan.cheat_root);
+        json["retroarch_closed"] = json!(idle.is_ok());
+        let blocked = match (&step, &plan.existing) {
+            (_, Existing::Unreadable(_)) => {
+                Some("The file already there is left exactly as it is.".to_string())
+            }
+            (ChtStep::Update { .. }, Existing::Absent) => {
+                Some("The file is no longer there. Prepare it again.".into())
+            }
+            (ChtStep::Update { file, result }, Existing::Present(m)) => {
+                if fingerprint_hex(file) != m.previous_sha256 {
+                    Some(
+                        "The file changed after the preview (RetroArch rewrites it when it \
+                         closes). Prepare it again."
+                            .into(),
+                    )
+                } else if fingerprint_hex(result) != native_export::sha_hex(plan.text.as_bytes()) {
+                    Some("The saved cheats changed after the preview. Prepare it again.".into())
+                } else if m.additions.is_empty() {
+                    Some("There is nothing to add.".into())
+                } else {
+                    None
+                }
+            }
+            (ChtStep::Write, Existing::Present(m)) if !m.additions.is_empty() => Some(
+                "A file is already there. It is never replaced; new cheats are added to it only \
+                 with an update you confirm."
                     .into(),
-            );
+            ),
+            (_, Existing::Present(m)) if m.additions.is_empty() => {
+                Some("There is nothing to add to the file already there.".into())
+            }
+            (_, Existing::Absent) if plan.chosen.included.is_empty() => {
+                Some("Nothing can be written.".into())
+            }
+            _ => None,
+        };
+        // Last, so a plan names the file's own state first; asked again by
+        // `install` right before the installer.
+        let blocked = blocked.or(if step == ChtStep::Plan {
+            None
+        } else {
+            idle.as_ref().err().cloned()
+        });
+        if step == ChtStep::Plan {
+            if blocked.is_none()
+                && let Err(why) = &idle
+            {
+                text.push(format!("It cannot be written now: {why}."));
+            }
+            text.push(match (&blocked, &plan.existing) {
+                (Some(why), _) => why.clone(),
+                (None, Existing::Present(m)) => format!(
+                    "Nothing is changed until you confirm the update. The file is backed up \
+                     first. Close this game in RetroArch before updating: RetroArch rewrites the \
+                     file when it closes. Fingerprints: file {}, result {}.",
+                    m.previous_sha256,
+                    native_export::sha_hex(plan.text.as_bytes())
+                ),
+                (None, _) => "Nothing is written until you choose to write it.".into(),
+            });
             return ok(text.join("\n"), json);
         }
         if let Some(why) = blocked {
@@ -2258,55 +2364,68 @@ impl Workshop {
                 data,
                 &run_id,
                 now.as_secs(),
-            );
+                updating,
+                &self.retroarch_idle,
+            )?;
             let entry = outcome
                 .run
                 .entries
                 .first()
                 .ok_or("the cheat installer reported nothing")?;
-            if let Some(e) = &outcome.journal_error {
-                return Err(format!("the install record could not be kept: {e}"));
-            }
-            if entry.outcome != crate::patch_manager::CheatInstallOutcome::InstalledNew {
+            if !entry.applied {
                 return Err(format!(
                     "the cheat installer did not write it ({}: {})",
                     entry.reason_code,
                     entry.detail.join("; ")
                 ));
             }
+            if let Some(e) = &outcome.journal_error {
+                return Err(format!(
+                    "the file was changed, but its record could not be completed: {e}"
+                ));
+            }
             Ok((source, outcome.journal_path))
         })();
         match written {
             Ok((copy, journal)) => {
-                // Found in the W8 live run: the History page does not list
-                // cheat installs; the install record's own undo is the
-                // existing rollback command, named here exactly.
-                // Also measured there: RetroArch rewrites the file when it
-                // closes, after which the rollback refuses a changed file,
-                // and it saves a cheat that was turned on as on.
+                // Measured in W8: RetroArch rewrites the file when it
+                // closes and saves a cheat that was turned on as on; the
+                // rollback then refuses the changed file.
                 let undo = journal.as_ref().map_or_else(
                     || "The install record could not be named, so it cannot be undone here.".into(),
                     |j| {
                         format!(
                             "RetroArch rewrites the file when it closes and remembers a cheat \
                              you turned on, so it stays on next time until you turn it off. \
-                             Undo works only until RetroArch has rewritten the file (after that \
-                             it refuses and changes nothing): emuwiz-cli \
+                             Undo it in History & Undo (RetroArch cheat files); that works only \
+                             until RetroArch has rewritten the file (after that it refuses and \
+                             changes nothing). The same from a terminal: emuwiz-cli \
                              retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
                             j.display(),
                             plan.cheat_root.display()
                         )
                     },
                 );
+                let n = adding.len();
+                let s = if n == 1 { "" } else { "s" };
+                let kept = if updating {
+                    "Every cheat already there was kept as it was, and the file before the \
+                     update is backed up. "
+                } else {
+                    ""
+                };
+                if (self.retroarch_idle)(&plan.cheat_root).is_err() {
+                    text.push(
+                        "RetroArch was started meanwhile and may write its own version back when \
+                         it closes; check the file then."
+                            .into(),
+                    );
+                }
                 text.push(format!(
-                    "Wrote {} cheat{}, all turned off. RetroArch loads the file when the game \
-                     starts; turn a cheat on in Quick Menu > Cheats. A copy is kept at {}. {undo}",
-                    plan.chosen.included.len(),
-                    if plan.chosen.included.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
+                    "{} {n} cheat{s}, all turned off. {kept}RetroArch loads the file when the \
+                     game starts; turn a cheat on in Quick Menu > Cheats. A copy is kept at {}. \
+                     {undo}",
+                    if updating { "Added" } else { "Wrote" },
                     copy.display()
                 ));
                 json["written"] = json!(true);
@@ -2315,7 +2434,11 @@ impl Workshop {
                 ok(text.join("\n"), json)
             }
             Err(why) => {
-                text.push(format!("Nothing was written: {why}."));
+                text.push(if why.starts_with("the file was changed") {
+                    format!("Check History & Undo: {why}.")
+                } else {
+                    format!("Nothing was written: {why}.")
+                });
                 json["refused"] = json!(why);
                 ok(text.join("\n"), json)
             }
@@ -2476,6 +2599,7 @@ mod tests {
             trying: BTreeMap::new(),
             library_roots: no_library,
             retroarch: no_retroarch,
+            retroarch_idle: |_| Ok(()),
             running_core: None,
             picked: BTreeSet::new(),
             shown: None,
@@ -3163,7 +3287,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         // A Spectrum session is refused.
         let mut spectrum = with_store(d.path());
-        let r = spectrum.retroarch_cht(false).unwrap();
+        let r = spectrum.retroarch_cht(ChtStep::Plan).unwrap();
         assert!(
             r.json["refused"]
                 .as_str()
@@ -3210,7 +3334,7 @@ mod tests {
         )
         .unwrap();
         // The plan writes nothing and says why the set-once cheat stays out.
-        let r = w.retroarch_cht(false).unwrap();
+        let r = w.retroarch_cht(ChtStep::Plan).unwrap();
         assert_eq!(r.json["written"], false);
         assert_eq!(r.json["file"], "absent");
         assert_eq!(r.json["included"].as_array().unwrap().len(), 1);
@@ -3219,7 +3343,7 @@ mod tests {
         let dest = root.join("Gambatte/THE HUMANS.cht");
         assert!(!dest.exists());
         // Written: turned off, through the installer, with a kept copy.
-        let r = w.retroarch_cht(true).unwrap();
+        let r = w.retroarch_cht(ChtStep::Write).unwrap();
         assert_eq!(r.json["written"], true, "{r:?}");
         let text = std::fs::read_to_string(&dest).unwrap();
         assert!(
@@ -3238,20 +3362,62 @@ mod tests {
                 && r.text.contains(r.json["journal"].as_str().unwrap())
                 && r.text.contains("stays on next time")
                 && r.text.contains("refuses and changes nothing")
-                && !r.text.contains("History & Undo"),
+                && r.text.contains("History & Undo"),
             "{}",
             r.text
         );
         // Again: already there, nothing written.
-        let r = w.retroarch_cht(true).unwrap();
+        let r = w.retroarch_cht(ChtStep::Write).unwrap();
         assert_eq!(r.json["written"], false);
         assert_eq!(r.json["file"], "same");
-        // Another file there: never replaced.
-        std::fs::write(&dest, "cheats = 0\n").unwrap();
-        let r = w.retroarch_cht(true).unwrap();
+        // A file that cannot be read with certainty: never replaced.
+        std::fs::write(&dest, "cheats = 2\n").unwrap();
+        let r = w.retroarch_cht(ChtStep::Write).unwrap();
         assert_eq!(r.json["written"], false);
-        assert_eq!(r.json["file"], "different");
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "cheats = 0\n");
+        assert_eq!(r.json["file"], "unreadable");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "cheats = 2\n");
+        // W8.1: another readable file (RetroArch's layout, a cheat of the
+        // person's own, on): `write` never touches it.
+        let own = "cheat0_address = \"16\"\ncheat0_cheat_type = \"1\"\n\
+                   cheat0_desc = \"Mine\"\ncheat0_enable = \"true\"\ncheat0_handler = \"1\"\n\
+                   cheat0_memory_search_size = \"3\"\ncheat0_repeat_add_to_address = \"1\"\n\
+                   cheat0_repeat_count = \"1\"\ncheat0_value = \"9\"\ncheats = \"1\"\n";
+        std::fs::write(&dest, own).unwrap();
+        let r = w.retroarch_cht(ChtStep::Write).unwrap();
+        assert!(
+            r.json["refused"]
+                .as_str()
+                .unwrap()
+                .contains("never replaced")
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), own);
+        // The plan shows both sides and the fingerprints.
+        let r = w.retroarch_cht(ChtStep::Plan).unwrap();
+        assert_eq!(r.json["file"], "update");
+        assert_eq!(r.json["kept"], json!([{"name": "Mine", "on": true}]));
+        assert_eq!(r.json["additions"][0]["name"], "Level time held");
+        let step = |r: &Reply| {
+            let print = |k: &str| {
+                crate::cheat_finder::script::parse_fingerprint(r.json[k].as_str().unwrap()).unwrap()
+            };
+            ChtStep::Update {
+                file: print("file_sha256"),
+                result: print("result_sha256"),
+            }
+        };
+        let previewed = step(&r);
+        // The file changes after the preview: refused, left alone.
+        let edited = own.replace("\"true\"", "\"false\"");
+        std::fs::write(&dest, &edited).unwrap();
+        let no = w.retroarch_cht(previewed).unwrap();
+        assert!(
+            no.json["refused"]
+                .as_str()
+                .unwrap()
+                .contains("changed after the preview"),
+            "{no:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), edited);
         // The saved cheats were only read.
         let after = std::fs::read(
             d.path()
@@ -3260,6 +3426,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(before, after);
+        // RetroArch is running: shown in the plan, refused, nothing staged.
+        std::fs::write(&dest, own).unwrap();
+        w.retroarch_idle = |_| Err(super::super::running_guard::RUNNING.into());
+        let shown = w.retroarch_cht(ChtStep::Plan).unwrap();
+        assert_eq!(shown.json["retroarch_closed"], false);
+        assert!(shown.text.contains("cannot be written now"), "{shown:?}");
+        let copies = || {
+            std::fs::read_dir(d.path().join("data/cheat-exports/retroarch"))
+                .unwrap()
+                .count()
+        };
+        let before = copies();
+        let no = w.retroarch_cht(previewed).unwrap();
+        assert!(
+            no.json["refused"]
+                .as_str()
+                .unwrap()
+                .contains("Close RetroArch"),
+            "{no:?}"
+        );
+        assert_eq!(copies(), before);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), own);
+        w.retroarch_idle = |_| Ok(());
+        // The saved cheats change after the preview: refused too.
+        std::fs::write(&dest, own).unwrap();
+        let mut extra = cheat_for("Tribesmen held", KIND_FREEZE);
+        extra.profile = native_export::GAME_BOY_PROFILE.into();
+        extra.address = 0xc100;
+        extra.value = 9;
+        extra.core_sha256 = core_sha.clone();
+        store.add(&key, extra).unwrap();
+        let no = w.retroarch_cht(previewed).unwrap();
+        assert!(
+            no.json["refused"]
+                .as_str()
+                .unwrap()
+                .contains("saved cheats changed"),
+            "{no:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), own);
+        // Previewed again and confirmed: added off, the old one kept on.
+        let r = w.retroarch_cht(ChtStep::Plan).unwrap();
+        let r = w.retroarch_cht(step(&r)).unwrap();
+        assert_eq!(r.json["written"], true, "{r:?}");
+        let now = std::fs::read_to_string(&dest).unwrap();
+        assert!(now.starts_with(&own.replace("cheats = \"1\"", "cheats = \"3\"")));
+        assert_eq!(now.matches("_enable = \"true\"").count(), 1);
+        assert!(now.contains(
+            "cheat2_desc = \"Tribesmen held\"\ncheat2_code = \"\"\ncheat2_enable = \"false\""
+        ));
+        let backups: Vec<_> = std::fs::read_dir(d.path().join("data/cheat-install-backups"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), own);
+        // Undo through the same records History shows.
+        let data = d.path().join("data");
+        let (records, _) = super::super::native_undo::records(&data);
+        let run = records
+            .iter()
+            .find(|r| r.update)
+            .map(|r| r.run_id.clone())
+            .unwrap();
+        super::super::native_undo::undo(&data, &run, &root, &|_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), own);
         *RA_TARGET.lock().unwrap() = None;
     }
 
