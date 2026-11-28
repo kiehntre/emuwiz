@@ -783,7 +783,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             });
         }
     }
-    if !page.play {
+    if page.states_offered() {
         scratch_state(ui, page, idle, paused, click);
     }
     if ui

@@ -556,6 +556,16 @@ pub(super) struct FinderPage {
 }
 
 impl FinderPage {
+    /// W7: the scratch state section is drawn only for a search session
+    /// whose machine may save scratch states (Spectrum 48K; never the Game
+    /// Boy, owner 2026-11-28). The finder refuses them anyway; this keeps
+    /// the page from offering a button that can only be refused.
+    pub(super) fn states_offered(&self) -> bool {
+        !self.play
+            && matches!(&self.availability, Availability::Search { profile, .. }
+                if archivefs_core::cheat_finder::write::profile_may_savestate(profile.id))
+    }
+
     pub(super) fn new(game: i64, availability: Availability) -> Self {
         let profile = match &availability {
             Availability::Search { profile, .. } | Availability::ProbeOnly { profile } => {

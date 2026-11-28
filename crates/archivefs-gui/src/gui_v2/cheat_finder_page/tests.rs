@@ -1678,3 +1678,20 @@ fn a_question_about_a_saved_cheat_never_moves_to_another_one() {
         page.waiting = false;
     }
 }
+
+/// W7 (owner 2026-11-28): Game Boy scratch states stay off, so the page
+/// does not offer the section there; the Spectrum keeps it (not in play).
+#[test]
+fn scratch_states_are_offered_for_the_spectrum_only() {
+    let mut spectrum = spectrum_page();
+    assert!(spectrum.states_offered());
+    spectrum.play = true;
+    assert!(!spectrum.states_offered());
+    let game_boy = FinderPage::new(8, Availability::for_launch(&core("gambatte"), &[]));
+    assert!(
+        matches!(&game_boy.availability, Availability::Search { profile, .. } if profile.id == "game-boy-gambatte"),
+        "{:?}",
+        game_boy.availability
+    );
+    assert!(!game_boy.states_offered());
+}
