@@ -233,3 +233,20 @@ fn the_cli_rollback_waits_too_but_only_for_our_records() {
     std::fs::write(&other, text.replace(CATALOGUE_SOURCE, "libretro")).unwrap();
     assert!(cli_rollback(&other, &r.target.cheat_root, &no).is_ok());
 }
+
+/// The same export again after the file was taken away: both records match
+/// the file, and only the newer one is offered.
+#[test]
+fn identical_files_are_undone_newest_first() {
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
+    std::fs::remove_file(&r.dest).unwrap();
+    r.export("run-2", 6, &[time()]);
+    assert_eq!(r.get("run-2").state, UndoState::Available);
+    let older = r.get("run-1");
+    assert_eq!(older.state, UndoState::Refused);
+    assert!(older.why[0].contains("Undo that one first"));
+    assert!(r.undo("run-1").is_err());
+    r.undo("run-2").unwrap();
+    assert_eq!(r.get("run-1").state, UndoState::NothingToUndo);
+}

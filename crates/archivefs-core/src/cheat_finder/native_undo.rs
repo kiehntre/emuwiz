@@ -188,6 +188,18 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
     }
     // Times are whole seconds; run ids carry the order within one.
     out.sort_by(|a, b| (b.at, &b.run_id).cmp(&(a.at, &a.run_id)));
+    // Two records whose files are byte-identical both match: newest first,
+    // so an Undo always goes back one step (found in the live run).
+    for i in 0..out.len() {
+        let newer = out[..i]
+            .iter()
+            .any(|o| o.state == UndoState::Available && o.destination == out[i].destination);
+        if newer && out[i].state == UndoState::Available {
+            out[i].state = UndoState::Refused;
+            out[i].why =
+                vec!["A later EmuWiz change made this file. Undo that one first.".to_string()];
+        }
+    }
     (out, warnings)
 }
 
