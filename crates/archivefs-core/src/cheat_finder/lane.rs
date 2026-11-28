@@ -168,6 +168,9 @@ pub enum Refused {
     Closing,
 }
 
+// One message at a time; a command keeps its (W5) file path inline so it
+// stays `Copy`, which makes this variant large on purpose.
+#[allow(clippy::large_enum_variant)]
 enum Msg {
     Run { request: u64, cmd: Command },
     Close,

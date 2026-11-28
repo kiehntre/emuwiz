@@ -24,6 +24,7 @@ fn cheat(name: &str) -> SavedCheat {
         enabled: false,
         core_sha256: "5d07fc75358a76be".into(),
         saved_at: 1,
+        carried: None,
     }
 }
 
@@ -212,4 +213,285 @@ fn a_freeze_cheat_is_kept_as_one_and_an_unknown_kind_is_refused() {
     let mut bad = cheat("Other");
     bad.kind = "poke-forever".into();
     assert!(SavedCheat::from_json(&bad.to_json()).is_err());
+}
+
+// ---- W5: rename, delete, export, import, verify ----
+
+fn other_key() -> GameKey {
+    GameKey {
+        sha256: [9; 32],
+        ..key()
+    }
+}
+
+#[test]
+fn rename_keeps_identity_stage_and_evidence() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(d.path()).unwrap();
+    let c = cheat("Lives");
+    store.add(&key(), c.clone()).unwrap();
+    store.rename(&key(), &c.id, "Infinite lives").unwrap();
+    let got = store.list(&key()).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0],
+        SavedCheat {
+            name: "Infinite lives".into(),
+            ..c.clone()
+        }
+    );
+    assert!(store.rename(&key(), &c.id, "").is_err());
+    assert!(store.rename(&key(), &"0".repeat(32), "X").is_err());
+    let j: Vec<_> = fs::read_dir(store.root.join("journal"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(j.iter().any(|n| n.ends_with("-rename.json")), "{j:?}");
+    assert!(j.iter().any(|n| n.ends_with("-rename.json-done")), "{j:?}");
+}
+
+#[test]
+fn delete_is_journaled_and_an_interrupted_delete_recovers() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(d.path()).unwrap();
+    let (a, b) = (cheat("Lives"), cheat("Items"));
+    store.add(&key(), a.clone()).unwrap();
+    store.add(&key(), b.clone()).unwrap();
+    let path = store.game_path(&key());
+    let both = fs::read(&path).unwrap();
+    store.delete(&key(), &a.id).unwrap();
+    assert_eq!(names(&store), vec!["Items"]);
+    assert!(store.delete(&key(), &a.id).is_err(), "already gone");
+    // The journal holds the old file, so the delete can be undone by hand.
+    let entry = fs::read_dir(store.root.join("journal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("-delete.json"))
+        .unwrap();
+    let e: Json = serde_json::from_slice(&fs::read(entry).unwrap()).unwrap();
+    assert_eq!(e["old_hash"], sha_hex(&both));
+    // Stopped after the journal, before the rename: abandoned, cheat kept.
+    fs::write(&path, &both).unwrap();
+    let gone = render(&key(), std::slice::from_ref(&b));
+    interrupted(
+        &store,
+        Some(&both),
+        gone.as_bytes(),
+        "d.tmp-1",
+        "5-d-delete",
+    );
+    let r = CheatStore::open(d.path()).unwrap();
+    assert_eq!(r.read_only(), None);
+    assert!(
+        store
+            .root
+            .join("journal/5-d-delete.json-abandoned")
+            .exists()
+    );
+    assert_eq!(names(&r), vec!["Lives", "Items"]);
+    // Stopped after the rename, before "done": done, cheat gone.
+    fs::write(&path, gone.as_bytes()).unwrap();
+    interrupted(
+        &store,
+        Some(&both),
+        gone.as_bytes(),
+        "d.tmp-2",
+        "6-d-delete",
+    );
+    let r = CheatStore::open(d.path()).unwrap();
+    assert_eq!(r.read_only(), None);
+    assert!(store.root.join("journal/6-d-delete.json-done").exists());
+    assert_eq!(names(&r), vec!["Items"]);
+}
+
+#[test]
+fn export_then_import_gives_unverified_never_enabled_candidates() {
+    let d = tempfile::tempdir().unwrap();
+    let home = CheatStore::open(&d.path().join("home")).unwrap();
+    let mut freeze = cheat("Infinite lives");
+    freeze.kind = KIND_FREEZE.into();
+    home.add(&key(), cheat("Lives")).unwrap();
+    home.add(&key(), freeze.clone()).unwrap();
+    let (all, n) = home.export(&key(), &[]).unwrap();
+    assert_eq!(n, 2);
+    let (one, n) = home
+        .export(&key(), std::slice::from_ref(&freeze.id))
+        .unwrap();
+    assert_eq!(n, 1);
+    let file = d.path().join("cheats.json");
+    write_export_file(&file, all.as_bytes()).unwrap();
+    assert!(
+        write_export_file(&file, one.as_bytes())
+            .unwrap_err()
+            .contains("already exists"),
+        "never replaced"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), all);
+    // Into another store for the same game.
+    let away = CheatStore::open(&d.path().join("away")).unwrap();
+    let r = away
+        .import(&key(), &read_import_file(&file).unwrap())
+        .unwrap();
+    assert_eq!(r.added, vec!["Lives", "Infinite lives"]);
+    let got = away.list(&key()).unwrap();
+    for c in &got {
+        assert_eq!(c.stage, Stage::Imported);
+        assert!(!c.enabled);
+        assert_eq!(c.stage_words(), "imported, not verified here");
+        assert!(c.carried.as_deref().unwrap().starts_with("stage 3: "));
+        assert_eq!(c.evidence, "Imported from a file; not verified here.");
+    }
+    assert_eq!(got[1].kind, KIND_FREEZE);
+    // The same file again: skipped, nothing changes.
+    let before = fs::read(away.game_path(&key())).unwrap();
+    let r = away.import(&key(), all.as_bytes()).unwrap();
+    assert_eq!(r.skipped.len(), 2);
+    assert!(r.added.is_empty() && r.refused.is_empty());
+    assert_eq!(fs::read(away.game_path(&key())).unwrap(), before);
+    // Verified here: stage 3 with this session's evidence; the claim stays.
+    away.verify(&key(), &got[1].id, "tried here; yes").unwrap();
+    let v = &away.list(&key()).unwrap()[1];
+    assert_eq!(v.stage, Stage::BehaviourVerified);
+    assert_eq!(v.evidence, "tried here; yes");
+    assert_eq!(v.carried, got[1].carried);
+    assert!(
+        away.verify(&key(), &got[1].id, "again").is_err(),
+        "only stage 1"
+    );
+    assert!(away.verify(&key(), &got[0].id, "").is_ok());
+    // Re-importing after verification is still "already here".
+    let r = away.import(&key(), all.as_bytes()).unwrap();
+    assert_eq!(r.skipped.len(), 2, "{r:?}");
+}
+
+#[test]
+fn import_refuses_other_games_conflicts_damage_and_bad_fields() {
+    let d = tempfile::tempdir().unwrap();
+    let home = CheatStore::open(&d.path().join("home")).unwrap();
+    let c = cheat("Lives");
+    home.add(&key(), c.clone()).unwrap();
+    let (text, _) = home.export(&key(), &[]).unwrap();
+    let away = CheatStore::open(&d.path().join("away")).unwrap();
+    // Another game: refused whole, nothing stored.
+    let e = away.import(&other_key(), text.as_bytes()).unwrap_err();
+    assert!(e.contains("another game"), "{e}");
+    assert!(!away.game_path(&other_key()).exists());
+    // Damaged: checksum.
+    let bad = text.replace("\"value\":2", "\"value\":3");
+    assert!(
+        away.import(&key(), bad.as_bytes())
+            .unwrap_err()
+            .contains("checksum")
+    );
+    // The store's own game file is not an export.
+    let own = fs::read(home.game_path(&key())).unwrap();
+    assert!(
+        away.import(&key(), &own)
+            .unwrap_err()
+            .contains("not an EmuWiz cheat export")
+    );
+    // Oversized.
+    let big = vec![b' '; MAX_FILE_BYTES as usize + 1];
+    assert!(away.import(&key(), &big).unwrap_err().contains("larger"));
+    let bigf = d.path().join("big.json");
+    fs::write(&bigf, &big).unwrap();
+    assert!(read_import_file(&bigf).unwrap_err().contains("larger"));
+    // A link is not read.
+    let link = d.path().join("link.json");
+    std::os::unix::fs::symlink(&bigf, &link).unwrap();
+    assert!(read_import_file(&link).is_err());
+    // Fields out of range, with a valid checksum: refused.
+    let resign = |mut v: Json| {
+        v.as_object_mut().unwrap().remove("checksum");
+        let sum = sha_hex(canonical(&v).as_bytes());
+        v["checksum"] = json!(sum);
+        canonical(&v)
+    };
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["value"] = json!(300);
+    assert!(
+        away.import(&key(), resign(v).as_bytes())
+            .unwrap_err()
+            .contains("does not fit")
+    );
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["stage"] = json!(9);
+    assert!(away.import(&key(), resign(v).as_bytes()).is_err());
+    // A ROM address: refused for that cheat, reported, nothing stored.
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["address"] = json!(0x1000);
+    let r = away.import(&key(), resign(v).as_bytes()).unwrap();
+    assert!(r.added.is_empty());
+    assert!(r.refused[0].1.contains("may be changed"), "{r:?}");
+    assert!(!away.game_path(&key()).exists());
+    // Same id, different content: refused, never overwritten.
+    away.import(&key(), text.as_bytes()).unwrap();
+    let before = fs::read(away.game_path(&key())).unwrap();
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["value"] = json!(7);
+    let r = away.import(&key(), resign(v).as_bytes()).unwrap();
+    assert!(r.refused[0].1.contains("same id"), "{r:?}");
+    assert_eq!(fs::read(away.game_path(&key())).unwrap(), before);
+    // Another machine profile: refused for that cheat.
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v["cheats"][0]["profile"] = json!("game-boy-gambatte");
+    v["cheats"][0]["id"] = json!("ab".repeat(16));
+    let r = away.import(&key(), resign(v).as_bytes()).unwrap();
+    assert!(r.refused[0].1.contains("cannot be changed here"), "{r:?}");
+}
+
+#[test]
+fn exports_never_go_into_a_library_folder_even_through_a_link() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("library/Spectrum");
+    let out = d.path().join("data/cheat-exports");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(lib.join("sub")).unwrap();
+    let protected = vec![d.path().join("library")];
+    // A file name alone: the dedicated folder.
+    let p = export_destination(Path::new("jsw.json"), &out, &protected).unwrap();
+    assert_eq!(p, fs::canonicalize(&out).unwrap().join("jsw.json"));
+    // Inside a library folder, at any depth: refused.
+    for bad in [
+        lib.join("jsw.json"),
+        lib.join("sub/jsw.json"),
+        d.path().join("library/x.json"),
+    ] {
+        let e = export_destination(&bad, &out, &protected).unwrap_err();
+        assert!(e.contains("game library"), "{e}");
+    }
+    // A link (alias) to a library folder, and a path through one: refused.
+    let alias = d.path().join("alias");
+    std::os::unix::fs::symlink(&lib, &alias).unwrap();
+    assert!(export_destination(&alias.join("a.json"), &out, &protected).is_err());
+    assert!(export_destination(&alias.join("sub/a.json"), &out, &protected).is_err());
+    let dotted = d.path().join("data/../library/Spectrum/a.json");
+    assert!(export_destination(&dotted, &out, &protected).is_err());
+    // The library root reached through a link is protected too.
+    let lib_link = d.path().join("lib-link");
+    std::os::unix::fs::symlink(d.path().join("library"), &lib_link).unwrap();
+    assert!(export_destination(&lib.join("b.json"), &out, &[lib_link]).is_err());
+    // Another safe folder is allowed; a missing folder or no file name is not.
+    let safe = d.path().join("elsewhere");
+    fs::create_dir_all(&safe).unwrap();
+    assert!(export_destination(&safe.join("c.json"), &out, &protected).is_ok());
+    assert!(export_destination(&safe.join("none/c.json"), &out, &protected).is_err());
+    assert!(export_destination(&safe.join(".."), &out, &protected).is_err());
+    // The existing protection stays: never replaces a file or a link.
+    let f = export_destination(&safe.join("c.json"), &out, &protected).unwrap();
+    write_export_file(&f, b"one").unwrap();
+    assert!(write_export_file(&f, b"two").is_err());
+    let l = safe.join("l.json");
+    std::os::unix::fs::symlink(lib.join("target.json"), &l).unwrap();
+    assert!(write_export_file(&l, b"x").is_err());
+    assert!(
+        !lib.join("target.json").exists(),
+        "nothing written through the link"
+    );
+    assert_eq!(
+        fs::read_dir(&lib).unwrap().count(),
+        1,
+        "only sub/ in the library"
+    );
 }

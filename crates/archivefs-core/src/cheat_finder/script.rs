@@ -108,6 +108,21 @@ pub enum Command {
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
     Apply(usize),
+    // ---- Phase 2 W5: managing saved cheats. ----
+    /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
+    Rename {
+        n: usize,
+        name: Name,
+    },
+    /// `delete <n>`: delete saved cheat n (journaled).
+    Delete(usize),
+    /// `export <n>|all <file>`: write saved cheats to a new file.
+    Export {
+        n: Option<usize>,
+        path: PathArg,
+    },
+    /// `import <file>`: add a file's cheats as "imported, not verified here".
+    Import(PathArg),
 }
 
 impl Command {
@@ -137,6 +152,51 @@ pub enum Seen {
 pub struct Name {
     len: u8,
     bytes: [u8; crate::cheat_finder::cheat_store::MAX_NAME_BYTES],
+}
+
+/// W5: a file path given to export or import (kept inline so commands
+/// stay `Copy`): up to [`MAX_PATH_BYTES`] bytes, no control characters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PathArg {
+    len: u16,
+    bytes: [u8; MAX_PATH_BYTES],
+}
+
+pub const MAX_PATH_BYTES: usize = 1024;
+
+impl PathArg {
+    pub fn new(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("give a file".into());
+        }
+        if text.len() > MAX_PATH_BYTES {
+            return Err(format!("a file path is at most {MAX_PATH_BYTES} bytes"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("a file path cannot hold control characters".into());
+        }
+        let mut bytes = [0u8; MAX_PATH_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u16,
+            bytes,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn as_path(&self) -> &std::path::Path {
+        std::path::Path::new(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for PathArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PathArg({:?})", self.as_str())
+    }
 }
 
 impl Name {
@@ -241,7 +301,12 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
                                fixed when the game tried to change it?)
   save <address> <name>        after seen yes: keep the value set there as a cheat
   saved                        the cheats kept for this game
-  apply <n>                    use kept cheat n now (never by itself)
+  apply <n>                    use kept cheat n now (never by itself); for an imported
+                               cheat this is the try: answer seen, only yes verifies it
+  rename <n> <name>            rename kept cheat n (what it does and how it was proved stay)
+  delete <n>                   delete kept cheat n
+  export <n>|all <file>        write kept cheats to a new file (never replaces one)
+  import <file>                add a file's cheats as imported, not verified here
 Holding a value (Spectrum 48K; best effort, while the game runs):
   freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
@@ -373,6 +438,9 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
         | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state" => {
             return parse_workshop(word.as_str(), rest, ty).map(Some);
         }
+        "rename" | "delete" | "export" | "import" => {
+            return parse_library(word.as_str(), line).map(Some);
+        }
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
@@ -470,6 +538,63 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
             _ => return Err(usage_err("n is the number shown by saved".into())),
         },
         _ => return Err(usage_err("see the usage".into())),
+    })
+}
+
+/// W5: the saved-cheat commands. A file path is the rest of the raw line,
+/// so spaces in it survive.
+fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
+    let (command, usage): (&'static str, &'static str) = match word {
+        "rename" => ("rename", "rename <n> <name>"),
+        "delete" => ("delete", "delete <n>"),
+        "export" => ("export", "export <n>|all <file>"),
+        _ => ("import", "import <file>"),
+    };
+    let usage_err = |problem: String| ParseError::Usage {
+        command,
+        usage,
+        problem,
+    };
+    // The raw text after the command word (and after one more word).
+    let after = |text: &str| -> (String, String) {
+        let t = text.trim_start();
+        match t.find(char::is_whitespace) {
+            Some(i) => (t[..i].to_string(), t[i..].trim().to_string()),
+            None => (t.to_string(), String::new()),
+        }
+    };
+    let (_, rest) = after(line);
+    let number = |w: &str| match w.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(usage_err("n is the number shown by saved".into())),
+    };
+    Ok(match word {
+        "rename" => {
+            let (n, name) = after(&rest);
+            Command::Rename {
+                n: number(&n)?,
+                name: Name::new(&name).map_err(usage_err)?,
+            }
+        }
+        "delete" => {
+            let (n, more) = after(&rest);
+            if !more.is_empty() {
+                return Err(usage_err("give just the number".into()));
+            }
+            Command::Delete(number(&n)?)
+        }
+        "export" => {
+            let (n, file) = after(&rest);
+            Command::Export {
+                n: if n.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(number(&n)?)
+                },
+                path: PathArg::new(&file).map_err(usage_err)?,
+            }
+        }
+        _ => Command::Import(PathArg::new(&rest).map_err(usage_err)?),
     })
 }
 
@@ -627,6 +752,48 @@ mod tests {
         assert_eq!(parse_line("   # only a comment", None), Ok(None));
         assert_eq!(parse_line("", None), Ok(None));
         assert_eq!(one("step 3 # trailing note", None), Command::Step(3));
+    }
+
+    #[test]
+    fn saved_cheat_commands_parse_with_paths_kept_whole() {
+        match one("rename 2 Infinite lives", None) {
+            Command::Rename { n, name } => {
+                assert_eq!(n, 2);
+                assert_eq!(name.as_str(), "Infinite lives");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(one("delete 3", None), Command::Delete(3));
+        match one("export all /tmp/my cheats/jsw.json", None) {
+            Command::Export { n, path } => {
+                assert_eq!(n, None);
+                assert_eq!(path.as_str(), "/tmp/my cheats/jsw.json");
+            }
+            other => panic!("{other:?}"),
+        }
+        match one("export 1 out.json", None) {
+            Command::Export { n, path } => {
+                assert_eq!(n, Some(1));
+                assert_eq!(path.as_str(), "out.json");
+            }
+            other => panic!("{other:?}"),
+        }
+        match one("import  /tmp/a b.json ", None) {
+            Command::Import(path) => assert_eq!(path.as_str(), "/tmp/a b.json"),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "rename 0 x",
+            "rename 1",
+            "delete",
+            "delete 1 2",
+            "export all",
+            "import",
+            "export x f",
+        ] {
+            assert!(parse_line(bad, None).is_err(), "{bad}");
+        }
+        assert!(HELP.contains("import <file>") && HELP.contains("rename <n> <name>"));
     }
 
     #[test]

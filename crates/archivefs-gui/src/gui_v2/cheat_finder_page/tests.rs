@@ -1218,3 +1218,128 @@ fn a_scratch_state_is_saved_paused_and_restored_only_after_the_question() {
     ));
     assert!(!page.undo_ready);
 }
+
+#[test]
+fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    assert_eq!(page.game_state, GameState::Paused);
+    assert_eq!(
+        page.act(Action::ShowSaved),
+        Some(Effect::Send(Command::Saved))
+    );
+    let listed = reply(json!({"event": "saved", "cheats": [
+            {"n": 1, "name": "Six lives", "label": "Sets 0x85cc to 6", "stage": 1,
+             "stage_words": "imported, not verified here", "imported": true,
+             "carried": "stage 3: seen elsewhere"},
+            {"n": 2, "name": "Lives", "label": "Holds 0x85cc at 6", "stage": 3,
+             "stage_words": "seen to stay fixed in the game"}]}));
+    page.on_event(answer(3, listed.clone()));
+    let rows = page.saved.clone().unwrap();
+    assert!(rows[0].imported && !rows[0].seen_to_work);
+    assert_eq!(rows[0].carried.as_deref(), Some("stage 3: seen elsewhere"));
+    assert!(!rows[1].imported && rows[1].seen_to_work);
+    // Importing or listing applies nothing; trying is the person's click.
+    assert_eq!(
+        page.act(Action::ApplySaved(1)),
+        Some(Effect::Send(Command::Apply(1)))
+    );
+    page.on_event(answer(
+        3,
+        reply(json!({"event": "apply", "written": true,
+        "address": "0x85cc", "trying": true, "text": "Trying imported"})),
+    ));
+    assert_eq!(page.last_set.as_deref(), Some("0x85cc"));
+    page.on_event(answer(3, reply(json!({"event": "writes", "changes": []}))));
+    // A verified Yes shows the list again.
+    page.act(Action::Seen(Seen::Yes));
+    assert_eq!(
+        page.on_event(answer(
+            3,
+            reply(json!({"event": "seen", "seen": "yes",
+            "verified": true, "text": "Verified"}))
+        )),
+        Some(Effect::Send(Command::Saved))
+    );
+    page.on_event(answer(3, listed.clone()));
+    // Rename: a field, then the command; the list is shown again.
+    assert_eq!(page.act(Action::RenameSaved(2)), None);
+    assert_eq!(page.renaming, Some((2, "Lives".to_string())));
+    page.act(Action::SetRenameText("  ".into()));
+    assert_eq!(page.act(Action::ConfirmRename), None, "empty name");
+    page.act(Action::RenameSaved(2));
+    page.act(Action::SetRenameText("Lives held".into()));
+    match page.act(Action::ConfirmRename) {
+        Some(Effect::Send(Command::Rename { n: 2, name })) => {
+            assert_eq!(name.as_str(), "Lives held")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(page.renaming, None);
+    assert_eq!(
+        page.on_event(answer(
+            3,
+            reply(json!({"event": "rename", "renamed": true}))
+        )),
+        Some(Effect::Send(Command::Saved))
+    );
+    page.on_event(answer(3, listed.clone()));
+    // Delete asks first; Cancel sends nothing.
+    assert_eq!(page.act(Action::DeleteSaved(2)), None);
+    assert_eq!(page.deleting, Some(2));
+    assert_eq!(page.act(Action::CancelDelete), None);
+    assert_eq!(page.deleting, None);
+    page.act(Action::DeleteSaved(2));
+    assert_eq!(
+        page.act(Action::ConfirmDelete),
+        Some(Effect::Send(Command::Delete(2)))
+    );
+    assert_eq!(
+        page.on_event(answer(
+            3,
+            reply(json!({"event": "delete", "deleted": true}))
+        )),
+        Some(Effect::Send(Command::Saved))
+    );
+    page.on_event(answer(3, listed.clone()));
+    // Export and import need a file; spaces are kept, # is refused.
+    assert_eq!(page.act(Action::ExportSaved(None)), None);
+    assert!(page.error.as_deref().unwrap().contains("file"));
+    page.act(Action::SetFileText("/tmp/a#b.json".into()));
+    assert_eq!(page.act(Action::ImportFile), None);
+    page.act(Action::SetFileText("/tmp/my cheats.json".into()));
+    match page.act(Action::ExportSaved(None)) {
+        Some(Effect::Send(Command::Export { n: None, path })) => {
+            assert_eq!(path.as_str(), "/tmp/my cheats.json")
+        }
+        other => panic!("{other:?}"),
+    }
+    page.on_event(answer(3, reply(json!({"event": "export", "exported": 2}))));
+    match page.act(Action::ExportSaved(Some(1))) {
+        Some(Effect::Send(Command::Export { n: Some(1), .. })) => {}
+        other => panic!("{other:?}"),
+    }
+    page.on_event(answer(3, reply(json!({"event": "export", "exported": 1}))));
+    assert!(matches!(
+        page.act(Action::ImportFile),
+        Some(Effect::Send(Command::Import(_)))
+    ));
+    assert_eq!(
+        page.on_event(answer(
+            3,
+            reply(json!({"event": "import", "added": ["Six lives"]}))
+        )),
+        Some(Effect::Send(Command::Saved))
+    );
+    // A refused import is a warning and does not list again.
+    page.on_event(answer(3, reply(json!({"event": "saved", "cheats": []}))));
+    page.act(Action::ImportFile);
+    assert_eq!(
+        page.on_event(answer(
+            3,
+            reply(json!({"event": "import",
+            "refused": "the file is for another game"}))
+        )),
+        None
+    );
+    assert_eq!(page.workshop_line.as_ref().map(|l| l.1), Some(true));
+}

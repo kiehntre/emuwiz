@@ -291,8 +291,28 @@ pub(super) enum Action {
     SaveCheat,
     /// "Show saved cheats for this game".
     ShowSaved,
-    /// "Apply now" on saved cheat n (1-based): the person's own click.
+    /// "Apply now" on saved cheat n (1-based): the person's own click. For
+    /// an imported cheat it is "Try it": the same protected write, and the
+    /// usual question afterwards; only a yes verifies it.
     ApplySaved(usize),
+    // ---- W5: managing saved cheats ----
+    /// "Rename…" on saved cheat n: shows a name field.
+    RenameSaved(usize),
+    SetRenameText(String),
+    /// "Rename" in that field.
+    ConfirmRename,
+    CancelRename,
+    /// "Delete…" on saved cheat n: asks first.
+    DeleteSaved(usize),
+    /// "Delete" in that question.
+    ConfirmDelete,
+    CancelDelete,
+    /// The file typed (or chosen) for export or import.
+    SetFileText(String),
+    /// "Export" (one cheat, or all with `None`) to that file.
+    ExportSaved(Option<usize>),
+    /// "Import" from that file.
+    ImportFile,
     // ---- W3: holding a value (best effort, the game may run) ----
     /// "Freeze" one place at the typed value.
     FreezeAt(String),
@@ -326,10 +346,19 @@ pub(super) struct SavedRow {
     pub name: String,
     pub label: String,
     pub seen_to_work: bool,
+    /// W5: the finder's words for its stage.
+    pub stage_words: String,
+    /// W5: imported, not verified here (a candidate).
+    pub imported: bool,
+    /// W5: what an imported cheat's file claimed (shown, never trusted).
+    pub carried: Option<String>,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
 /// event.
+// One effect at a time; a command keeps its (W5) file path inline so it
+// stays `Copy`, which makes `Send` large on purpose.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Effect {
     Start {
@@ -467,6 +496,12 @@ pub(super) struct FinderPage {
     pub restore_retry: bool,
     pub cheat_name: String,
     pub saved: Option<Vec<SavedRow>>,
+    /// W5: the cheat being renamed and the name typed.
+    pub renaming: Option<(usize, String)>,
+    /// W5: the cheat whose delete question is shown.
+    pub deleting: Option<usize>,
+    /// W5: the file for export and import.
+    pub file_text: String,
 }
 
 impl FinderPage {
@@ -518,6 +553,9 @@ impl FinderPage {
             restore_retry: false,
             cheat_name: String::new(),
             saved: None,
+            renaming: None,
+            deleting: None,
+            file_text: String::new(),
         }
     }
 
@@ -602,6 +640,16 @@ impl FinderPage {
             }
             (Action::SetCheatName(n), _) => {
                 self.cheat_name = n;
+                None
+            }
+            (Action::SetRenameText(t), _) => {
+                if let Some((_, name)) = &mut self.renaming {
+                    *name = t;
+                }
+                None
+            }
+            (Action::SetFileText(t), _) => {
+                self.file_text = t;
                 None
             }
             (a, Screen::Result) if self.workshop_open() => self.workshop_act(a),
@@ -772,6 +820,49 @@ impl FinderPage {
                 self.command(&format!("save {address} {name}"))
             }
             Action::ShowSaved => self.command("saved"),
+            Action::RenameSaved(n) => {
+                let name = self.saved_row(n)?.name.clone();
+                self.deleting = None;
+                self.renaming = Some((n, name));
+                None
+            }
+            Action::CancelRename => {
+                self.renaming = None;
+                None
+            }
+            Action::ConfirmRename => {
+                let (n, name) = self.renaming.clone()?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.error = Some("Give the cheat a name first.".into());
+                    return None;
+                }
+                self.renaming = None;
+                self.command(&format!("rename {n} {name}"))
+            }
+            Action::DeleteSaved(n) => {
+                self.saved_row(n)?;
+                self.renaming = None;
+                self.deleting = Some(n);
+                None
+            }
+            Action::CancelDelete => {
+                self.deleting = None;
+                None
+            }
+            Action::ConfirmDelete => {
+                let n = self.deleting.take()?;
+                self.command(&format!("delete {n}"))
+            }
+            Action::ExportSaved(which) => {
+                let file = self.file_line()?;
+                let which = which.map_or_else(|| "all".to_string(), |n| n.to_string());
+                self.command(&format!("export {which} {file}"))
+            }
+            Action::ImportFile => {
+                let file = self.file_line()?;
+                self.command(&format!("import {file}"))
+            }
             Action::ApplySaved(n) => {
                 if !paused {
                     return need_pause(self);
@@ -855,12 +946,31 @@ impl FinderPage {
                                     name: r["name"].as_str().unwrap_or("?").to_string(),
                                     label: r["label"].as_str().unwrap_or("").to_string(),
                                     seen_to_work: r["stage"] == 3,
+                                    stage_words: r["stage_words"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    imported: r["imported"] == true,
+                                    carried: r["carried"].as_str().map(str::to_string),
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
                 );
                 return None;
+            }
+            // W5: a change to the saved list: show it again, with the
+            // finder's own words.
+            Command::Rename { .. } | Command::Delete(_) | Command::Import(_)
+                if j.get("refused").is_none() =>
+            {
+                self.workshop_line = Some((reply.text.clone(), false));
+                return self.command("saved");
+            }
+            Command::Seen { seen, .. } if j["verified"] == true => {
+                self.seen = Some(seen);
+                self.workshop_line = Some((reply.text.clone(), false));
+                return self.command("saved");
             }
             Command::SetValue { .. } | Command::Freeze { .. } | Command::Apply(_)
                 if j["written"] == true =>
@@ -926,6 +1036,26 @@ impl FinderPage {
                 "Game: not known (the last command did not confirm it)".into()
             }
         }
+    }
+
+    fn saved_row(&self, n: usize) -> Option<&SavedRow> {
+        self.saved.as_ref()?.iter().find(|r| r.n == n)
+    }
+
+    /// W5: the file typed for export or import, checked for what the
+    /// command line cannot carry (`#` starts a comment there).
+    /// `None`: refused, with the reason shown.
+    fn file_line(&mut self) -> Option<String> {
+        let file = self.file_text.trim().to_string();
+        if file.is_empty() {
+            self.error = Some("Type or choose the file first.".into());
+            return None;
+        }
+        if file.contains('#') {
+            self.error = Some("A file name with # cannot be used here; choose another.".into());
+            return None;
+        }
+        Some(file)
     }
 
     /// One finder command through the finder's own parser.

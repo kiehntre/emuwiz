@@ -772,7 +772,11 @@ impl Search {
             | Command::SaveState
             | Command::RestoreState
             | Command::Saved
-            | Command::Apply(_) => Err("changing values is not available here".into()),
+            | Command::Apply(_)
+            | Command::Rename { .. }
+            | Command::Delete(_)
+            | Command::Export { .. }
+            | Command::Import(_) => Err("changing values is not available here".into()),
             Command::Quit => Ok(Reply {
                 text: "Closing the finder.".into(),
                 json: json!({"event": "quit"}),

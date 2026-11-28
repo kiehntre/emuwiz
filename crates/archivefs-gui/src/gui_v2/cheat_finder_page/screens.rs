@@ -750,29 +750,131 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
         if saved.is_empty() {
             ui.weak("No cheats are saved for this game.");
         }
+        let free = !page.waiting;
         for row in saved {
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{}. {} ({}{})",
-                    row.n,
-                    row.name,
-                    row.label,
+                let words = if row.stage_words.is_empty() {
                     if row.seen_to_work {
-                        "; seen to change the game"
+                        "seen to change the game"
                     } else {
-                        "; memory effect only"
+                        "memory effect only"
                     }
-                ));
+                } else {
+                    row.stage_words.as_str()
+                };
+                if row.imported {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{}. {} ({}; {words})", row.n, row.name, row.label),
+                    );
+                } else {
+                    ui.label(format!("{}. {} ({}; {words})", row.n, row.name, row.label));
+                }
+                let apply = if row.imported { "Try it" } else { "Apply now" };
                 if ui
-                    .add_enabled(idle && paused, egui::Button::new("Apply now"))
+                    .add_enabled(idle && paused, egui::Button::new(apply))
                     .clicked()
                 {
                     click(Action::ApplySaved(row.n));
                 }
+                if ui.add_enabled(free, egui::Button::new("Rename…")).clicked() {
+                    click(Action::RenameSaved(row.n));
+                }
+                if ui.add_enabled(free, egui::Button::new("Export")).clicked() {
+                    click(Action::ExportSaved(Some(row.n)));
+                }
+                if ui.add_enabled(free, egui::Button::new("Delete…")).clicked() {
+                    click(Action::DeleteSaved(row.n));
+                }
             });
+            if let Some(c) = &row.carried {
+                ui.weak(format!("    The file said (not checked here): {c}"));
+            }
+            if page.renaming.as_ref().is_some_and(|(n, _)| *n == row.n) {
+                ui.horizontal(|ui| {
+                    ui.label("New name:");
+                    let mut t = page
+                        .renaming
+                        .as_ref()
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_default();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut t).desired_width(200.0))
+                        .changed()
+                    {
+                        click(Action::SetRenameText(t));
+                    }
+                    if ui.add_enabled(free, egui::Button::new("Rename")).clicked() {
+                        click(Action::ConfirmRename);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        click(Action::CancelRename);
+                    }
+                });
+                ui.weak("Only the name changes: what it does and how it was proved stay.");
+            }
+            if page.deleting == Some(row.n) {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Delete \"{}\" from this game's saved cheats?", row.name),
+                    );
+                    if ui.add_enabled(free, egui::Button::new("Delete")).clicked() {
+                        click(Action::ConfirmDelete);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        click(Action::CancelDelete);
+                    }
+                });
+            }
         }
         if !saved.is_empty() {
-            ui.weak("Saved cheats are never applied by themselves.");
+            ui.weak(
+                "Saved cheats are never applied by themselves. An imported cheat is only a \
+                 candidate: Try it, then answer; only a yes verifies it.",
+            );
         }
+        ui.horizontal(|ui| {
+            ui.label("File:");
+            let mut f = page.file_text.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut f).desired_width(320.0))
+                .changed()
+            {
+                click(Action::SetFileText(f));
+            }
+            if ui.add_enabled(free, egui::Button::new("Choose…")).clicked() {
+                let mut dialog = rfd::FileDialog::new().add_filter("EmuWiz cheats", &["json"]);
+                if let Some(dir) = export_folder() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(p) = dialog.save_file() {
+                    click(Action::SetFileText(p.display().to_string()));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(free && !saved.is_empty(), egui::Button::new("Export all"))
+                .clicked()
+            {
+                click(Action::ExportSaved(None));
+            }
+            if ui.add_enabled(free, egui::Button::new("Import")).clicked() {
+                click(Action::ImportFile);
+            }
+        });
+        ui.weak(
+            "Export writes a new file (an existing one is never replaced), never inside a game \
+             library folder; a file name alone goes to EmuWiz's cheat export folder. Imported \
+             cheats start as \"imported, not verified here\" and are never applied by \
+             themselves.",
+        );
     }
+}
+
+/// W5: the dedicated export folder, for the file dialog's starting place.
+fn export_folder() -> Option<std::path::PathBuf> {
+    let root = archivefs_core::cheat_finder::cheat_store::CheatStore::default_root().ok()?;
+    archivefs_core::cheat_finder::cheat_store::default_export_dir(&root).ok()
 }

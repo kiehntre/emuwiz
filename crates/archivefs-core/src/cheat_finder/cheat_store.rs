@@ -16,6 +16,11 @@
 //! - `.lock`: one writer at a time (`flock(LOCK_EX | LOCK_NB)`), released
 //!   by the kernel when the holder exits.
 //!
+//! W5 (§9.2 B5): rename, delete and the verification of an imported cheat
+//! go through the same journaled update; export writes a standalone
+//! checksummed file; import validates everything and stores cheats at
+//! stage 1 ("imported, not verified here"), never enabled.
+//!
 //! The recovery pass runs under the lock when the store opens: an
 //! incomplete entry whose new hash is the current file is marked done; one
 //! whose old hash is the current file is marked abandoned; its temp file
@@ -34,6 +39,8 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 pub const FORMAT: &str = "emuwiz-cheat-workshop";
+/// W5: a standalone export file.
+pub const EXPORT_FORMAT: &str = "emuwiz-cheat-export";
 pub const VERSION: u64 = 1;
 /// O3: at most 64 cheats per game.
 pub const MAX_CHEATS: usize = 64;
@@ -41,6 +48,8 @@ pub const MAX_CHEATS: usize = 64;
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The longest cheat name, in bytes.
 pub const MAX_NAME_BYTES: usize = 48;
+/// W5: the longest evidence text accepted from a file, in bytes.
+pub const MAX_EVIDENCE_BYTES: usize = 1024;
 
 /// What a saved cheat belongs to: the content file's identity, never a
 /// path or database row (a basename is kept only as a hint).
@@ -102,6 +111,9 @@ impl GameKey {
 /// explicit "yes, the game changed" makes it stage 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// W5: imported from a file, not verified here. Only a write here and
+    /// the person's explicit Yes move it on.
+    Imported = 1,
     WriteTested = 2,
     BehaviourVerified = 3,
 }
@@ -133,6 +145,9 @@ pub struct SavedCheat {
     /// The core file's SHA-256 when it was saved, hex.
     pub core_sha256: String,
     pub saved_at: u64,
+    /// W5: for an imported cheat, what the file claimed (stage and
+    /// evidence), kept read-only for display; never trusted.
+    pub carried: Option<String>,
 }
 
 impl SavedCheat {
@@ -157,7 +172,7 @@ impl SavedCheat {
     }
 
     fn to_json(&self) -> Json {
-        json!({
+        let mut v = json!({
             "id": self.id,
             "name": self.name,
             "stage": self.stage as u8,
@@ -171,7 +186,27 @@ impl SavedCheat {
             "enabled": self.enabled,
             "core_sha256": self.core_sha256,
             "saved_at": self.saved_at,
-        })
+        });
+        // Only when present, so files saved before W5 keep their bytes.
+        if let Some(c) = &self.carried {
+            v["carried_evidence"] = json!(c);
+        }
+        v
+    }
+
+    /// Words for the stage, for people.
+    pub fn stage_words(&self) -> &'static str {
+        match self.stage {
+            Stage::Imported => "imported, not verified here",
+            Stage::WriteTested => "memory effect only",
+            Stage::BehaviourVerified => {
+                if self.kind == KIND_FREEZE {
+                    "seen to stay fixed in the game"
+                } else {
+                    "seen to change the game"
+                }
+            }
+        }
     }
 
     fn from_json(v: &Json) -> Result<Self, String> {
@@ -191,6 +226,7 @@ impl SavedCheat {
         let name = s("name")?;
         check_name(&name)?;
         let stage = match n("stage")? {
+            1 => Stage::Imported,
             2 => Stage::WriteTested,
             3 => Stage::BehaviourVerified,
             other => return Err(format!("cheat stage {other} is not known")),
@@ -230,6 +266,11 @@ impl SavedCheat {
             enabled,
             core_sha256: s("core_sha256")?,
             saved_at: n("saved_at")?,
+            carried: match &v["carried_evidence"] {
+                Json::Null => None,
+                Json::String(c) if c.len() <= MAX_EVIDENCE_BYTES => Some(c.clone()),
+                _ => return Err("cheat field carried_evidence is not valid".into()),
+            },
         })
     }
 }
@@ -321,6 +362,211 @@ fn parse(key: &GameKey, text: &[u8]) -> Result<Vec<SavedCheat>, String> {
         return Err("the saved cheats file holds more cheats than allowed".into());
     }
     cheats.iter().map(SavedCheat::from_json).collect()
+}
+
+/// W5: what an import did, by cheat name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    pub added: Vec<String>,
+    pub skipped: Vec<String>,
+    pub refused: Vec<(String, String)>,
+}
+
+const NOTHING_ADDED: &str = "\u{0}nothing added";
+
+/// Same cheat: every field that says what it does and how it was proved.
+fn same_cheat(a: &SavedCheat, b: &SavedCheat) -> bool {
+    let strip = |c: &SavedCheat| {
+        let mut v = c.to_json();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("enabled");
+            m.remove("saved_at");
+            m.remove("carried_evidence");
+        }
+        v
+    };
+    a.id == b.id
+        && (strip(a) == strip(b)
+            // Imported here before (and maybe verified here since): the
+            // same file's cheat, whatever this store has learned about it.
+            || (a.carried.as_deref() == Some(&format!("stage {}: {}", b.stage as u8, b.evidence)) && {
+                    let (mut x, mut y) = (strip(a), strip(b));
+                    for v in [&mut x, &mut y] {
+                        if let Some(m) = v.as_object_mut() {
+                            m.remove("stage");
+                            m.remove("evidence");
+                        }
+                    }
+                    x == y
+                }))
+}
+
+/// Checks an export file's text: bounds, checksum, format, version, this
+/// game, every field. Never repairs.
+fn parse_export(key: &GameKey, text: &[u8]) -> Result<Vec<SavedCheat>, String> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err("the file is larger than a cheat file may be".into());
+    }
+    let mut v: Json =
+        serde_json::from_slice(text).map_err(|_| "the file is not a cheat file".to_string())?;
+    let Some(map) = v.as_object_mut() else {
+        return Err("the file is not a cheat file".into());
+    };
+    let Some(Json::String(sum)) = map.remove("checksum") else {
+        return Err("the file has no checksum".into());
+    };
+    if sha_hex(canonical(&v).as_bytes()) != sum {
+        return Err("the file failed its checksum (it was changed or damaged)".into());
+    }
+    if v["format"] != EXPORT_FORMAT || v["version"] != VERSION {
+        return Err("the file is not an EmuWiz cheat export of a known version".into());
+    }
+    if v["game"]["sha256"] != key.sha_hex() {
+        return Err(format!(
+            "the file is for another game ({}), not this one; nothing was imported",
+            v["game"]["basename_hint"].as_str().unwrap_or("unknown")
+        ));
+    }
+    let cheats = v["cheats"].as_array().ok_or("the file has no cheat list")?;
+    if cheats.is_empty() || cheats.len() > MAX_CHEATS {
+        return Err(format!("the file must hold 1 to {MAX_CHEATS} cheats"));
+    }
+    cheats
+        .iter()
+        .map(|c| {
+            let c = SavedCheat::from_json(c)?;
+            if c.evidence.len() > MAX_EVIDENCE_BYTES
+                || c.profile.len() > 64
+                || c.region.len() > 64
+                || c.core_sha256.len() > 64
+            {
+                return Err("a cheat in the file has a field longer than allowed".into());
+            }
+            Ok(c)
+        })
+        .collect()
+}
+
+/// W5: where an export goes when only a file name is given:
+/// `<EmuWiz data dir>/cheat-exports`, beside the store (0700, a real folder).
+pub fn default_export_dir(store_root: &Path) -> Result<PathBuf, String> {
+    let dir = store_root
+        .parent()
+        .ok_or("the cheat store has no parent folder")?
+        .join("cheat-exports");
+    real_dir(&dir)?;
+    Ok(dir)
+}
+
+/// W5 (owner 2026-11-28): the one rule for where an export may be written,
+/// shared by the GUI and the command line. A bare file name goes into
+/// `default_dir`. Otherwise the folder is resolved through every link to its
+/// real path, and refused if it is inside (or is) any protected folder: by
+/// real path, and by device and inode of each folder above it, so a link,
+/// alias or bind mount of a game folder is refused too. Returns the file's
+/// path in the real folder. The file itself is created new later (never
+/// replaces anything, never follows a link).
+pub fn export_destination(
+    path: &Path,
+    default_dir: &Path,
+    protected: &[PathBuf],
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let name = match path.file_name() {
+        Some(n)
+            if path
+                .components()
+                .next_back()
+                .is_some_and(|c| matches!(c, std::path::Component::Normal(_))) =>
+        {
+            n.to_owned()
+        }
+        _ => return Err(format!("{} does not name a file", path.display())),
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => default_dir.to_path_buf(),
+    };
+    let real = fs::canonicalize(&parent)
+        .ok()
+        .filter(|r| r.is_dir())
+        .ok_or_else(|| format!("{} is not a folder that exists", parent.display()))?;
+    let refuse = || {
+        Err(format!(
+            "{} is inside a game library folder; exports are never written there. Choose \
+             another folder (a file name alone goes to {})",
+            parent.display(),
+            default_dir.display()
+        ))
+    };
+    // Every folder from the destination up to /, by identity.
+    let mut above = Vec::new();
+    let mut at = Some(real.as_path());
+    while let Some(dir) = at {
+        let m = fs::metadata(dir)
+            .map_err(|e| format!("{} could not be checked: {e}", dir.display()))?;
+        above.push((m.dev(), m.ino()));
+        at = dir.parent();
+    }
+    for root in protected {
+        if let Ok(root_real) = fs::canonicalize(root) {
+            if real.starts_with(&root_real) {
+                return refuse();
+            }
+            if fs::metadata(&root_real).is_ok_and(|m| above.contains(&(m.dev(), m.ino()))) {
+                return refuse();
+            }
+        }
+        // A protected folder that cannot be resolved now (an unmounted
+        // disk) still protects its spelled path.
+        if real.starts_with(root) || parent.starts_with(root) {
+            return refuse();
+        }
+    }
+    Ok(real.join(name))
+}
+
+/// W5: writes an export file as a new file (an existing file or link is
+/// never replaced), 0600, synced. The folder must be a real one. Call
+/// [`export_destination`] first.
+pub fn write_export_file(path: &Path, text: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return Err(format!("{} is not a real folder", parent.display())),
+    }
+    match write_new_synced(path, text) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} already exists; choose a new name (nothing is ever replaced)",
+            path.display()
+        )),
+        Err(e) => Err(format!("{} could not be written: {e}", path.display())),
+    }
+}
+
+/// W5: reads a file to import: a plain file (no link), at most
+/// [`MAX_FILE_BYTES`].
+pub fn read_import_file(path: &Path) -> Result<Vec<u8>, String> {
+    let f =
+        open_nofollow(path).map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    if !m.is_file() {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
+    if m.len() > MAX_FILE_BYTES {
+        return Err("the file is larger than a cheat file may be".into());
+    }
+    let mut out = Vec::new();
+    f.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    Ok(out)
 }
 
 /// The store. Opening it creates the folders and runs the recovery pass.
@@ -466,13 +712,170 @@ impl CheatStore {
 
     /// Adds one cheat through the journaled update.
     pub fn add(&self, key: &GameKey, cheat: SavedCheat) -> Result<(), String> {
-        if let Some(why) = &self.read_only {
-            return Err(format!("the cheat store is read-only: {why}"));
-        }
         check_name(&cheat.name)?;
         // Design rev 3: only a cheat the person saw change the game is saved.
         if cheat.stage != Stage::BehaviourVerified {
             return Err("only a cheat you saw change the game can be saved".into());
+        }
+        self.modify(key, "add", |cheats| {
+            if cheats.len() >= MAX_CHEATS {
+                return Err(format!("this game already has {MAX_CHEATS} saved cheats"));
+            }
+            if cheats.iter().any(|c| c.id == cheat.id) {
+                return Err("a cheat with this id is already saved".into());
+            }
+            cheats.push(cheat);
+            Ok(())
+        })
+    }
+
+    /// W5: renames one cheat; its id, stage, evidence and everything else
+    /// stay as they are.
+    pub fn rename(&self, key: &GameKey, id: &str, name: &str) -> Result<(), String> {
+        check_name(name)?;
+        self.modify(key, "rename", |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            c.name = name.to_string();
+            Ok(())
+        })
+    }
+
+    /// W5: deletes one cheat (journaled: the old file is in the journal).
+    pub fn delete(&self, key: &GameKey, id: &str) -> Result<(), String> {
+        self.modify(key, "delete", |cheats| {
+            let before = cheats.len();
+            cheats.retain(|c| c.id != id);
+            if cheats.len() == before {
+                return Err("that cheat is no longer saved".into());
+            }
+            Ok(())
+        })
+    }
+
+    /// W5: an imported cheat was written here and the person answered Yes:
+    /// stage 1 -> 3 with this session's evidence. The carried text stays.
+    pub fn verify(&self, key: &GameKey, id: &str, evidence: &str) -> Result<(), String> {
+        self.modify(key, "verify", |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            if c.stage != Stage::Imported {
+                return Err("that cheat is not an imported one waiting to be verified".into());
+            }
+            c.stage = Stage::BehaviourVerified;
+            c.evidence = evidence.to_string();
+            Ok(())
+        })
+    }
+
+    /// W5: the text of an export file for these cheats of this game (all
+    /// when `ids` is empty).
+    pub fn export(&self, key: &GameKey, ids: &[String]) -> Result<(String, usize), String> {
+        let cheats: Vec<SavedCheat> = self
+            .list(key)?
+            .into_iter()
+            .filter(|c| ids.is_empty() || ids.contains(&c.id))
+            .collect();
+        if cheats.is_empty() {
+            return Err("there is no saved cheat to export".into());
+        }
+        let mut v = json!({
+            "format": EXPORT_FORMAT,
+            "version": VERSION,
+            "game": key.to_json(),
+            "exported_at": now_secs(),
+            "cheats": cheats.iter().map(SavedCheat::to_json).collect::<Vec<_>>(),
+        });
+        let sum = sha_hex(canonical(&v).as_bytes());
+        v["checksum"] = json!(sum);
+        Ok((canonical(&v), cheats.len()))
+    }
+
+    /// W5 (§9.2 B5): imports an export file's cheats for this game. Checks
+    /// size, checksum (intact, not who made it), format, version, game and
+    /// every field; a file for another game is refused whole. Each cheat is
+    /// stored at stage 1, never enabled, its claimed stage and evidence kept
+    /// read-only; an id already here with the same content is skipped, with
+    /// other content refused (never overwritten). One journaled update.
+    pub fn import(&self, key: &GameKey, text: &[u8]) -> Result<ImportReport, String> {
+        let incoming = parse_export(key, text)?;
+        let mut report = ImportReport::default();
+        self.modify(key, "import", |cheats| {
+            for c in incoming {
+                if let Some(here) = cheats.iter().find(|h| h.id == c.id) {
+                    if same_cheat(here, &c) {
+                        report.skipped.push(c.name.clone());
+                    } else {
+                        report.refused.push((
+                            c.name.clone(),
+                            "a different cheat with the same id is already saved here".into(),
+                        ));
+                    }
+                    continue;
+                }
+                if !crate::cheat_finder::write::profile_may_write(&c.profile) {
+                    report.refused.push((
+                        c.name.clone(),
+                        format!("made for {}, which cannot be changed here", c.profile),
+                    ));
+                    continue;
+                }
+                let in_range = crate::cheat_finder::write::write_allowlist(&c.profile)
+                    .iter()
+                    .any(|s| {
+                        s.start <= c.address
+                            && u64::from(c.address) + if c.ty == "u16le" { 2 } else { 1 } <= s.end
+                    });
+                if !in_range {
+                    report.refused.push((
+                        c.name.clone(),
+                        format!("{:#06x} is not a place that may be changed", c.address),
+                    ));
+                    continue;
+                }
+                if cheats.len() >= MAX_CHEATS {
+                    report.refused.push((
+                        c.name.clone(),
+                        format!("this game already has {MAX_CHEATS} saved cheats"),
+                    ));
+                    continue;
+                }
+                let claimed = format!("stage {}: {}", c.stage as u8, c.evidence);
+                cheats.push(SavedCheat {
+                    stage: Stage::Imported,
+                    evidence: "Imported from a file; not verified here.".into(),
+                    enabled: false,
+                    carried: Some(claimed),
+                    saved_at: now_secs(),
+                    ..c
+                });
+                report
+                    .added
+                    .push(cheats.last().map(|c| c.name.clone()).unwrap_or_default());
+            }
+            if report.added.is_empty() {
+                return Err(NOTHING_ADDED.into());
+            }
+            Ok(())
+        })
+        .or_else(|e| if e == NOTHING_ADDED { Ok(()) } else { Err(e) })?;
+        Ok(report)
+    }
+
+    /// Read, change, check bounds, journaled update (§9.2 B5), under the
+    /// lock. `f` refusing leaves everything as it was.
+    fn modify(
+        &self,
+        key: &GameKey,
+        op: &str,
+        f: impl FnOnce(&mut Vec<SavedCheat>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(why) = &self.read_only {
+            return Err(format!("the cheat store is read-only: {why}"));
         }
         let _lock = self.lock()?;
         let target = self.game_path(key);
@@ -481,18 +884,12 @@ impl CheatStore {
             None => Vec::new(),
             Some(text) => parse(key, text)?,
         };
-        if cheats.len() >= MAX_CHEATS {
-            return Err(format!("this game already has {MAX_CHEATS} saved cheats"));
-        }
-        if cheats.iter().any(|c| c.id == cheat.id) {
-            return Err("a cheat with this id is already saved".into());
-        }
-        cheats.push(cheat);
+        f(&mut cheats)?;
         let new = render(key, &cheats);
         if new.len() as u64 > MAX_FILE_BYTES {
             return Err("this game's saved cheats would be larger than allowed".into());
         }
-        self.update(&target, old.as_deref(), new.as_bytes(), "add")
+        self.update(&target, old.as_deref(), new.as_bytes(), op)
     }
 
     /// Journal, temp file, rename, done (§9.2 B5).
