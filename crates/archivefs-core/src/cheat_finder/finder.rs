@@ -776,7 +776,11 @@ impl Search {
             | Command::Rename { .. }
             | Command::Delete(_)
             | Command::Export { .. }
-            | Command::Import(_) => Err("changing values is not available here".into()),
+            | Command::Import(_)
+            | Command::Pick { .. }
+            | Command::AllowFreezes
+            | Command::ApplyPicked
+            | Command::Reverify(_) => Err("changing values is not available here".into()),
             Command::Quit => Ok(Reply {
                 text: "Closing the finder.".into(),
                 json: json!({"event": "quit"}),

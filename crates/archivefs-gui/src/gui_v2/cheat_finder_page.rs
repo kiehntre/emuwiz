@@ -328,6 +328,17 @@ pub(super) enum Action {
     ConfirmRestore,
     /// "Cancel" in that question.
     CancelRestore,
+    // ---- W6: play with saved cheats (this session only) ----
+    /// "Play with saved cheats": the same isolated session, no search.
+    PlayWithCheats,
+    /// A tick box on saved cheat n: chosen for this session, or not.
+    PickSaved(usize, bool),
+    /// "Allow freezes this session" (best-effort consent).
+    AllowFreezes,
+    /// "Apply cheats now" (game paused).
+    ApplyPicked,
+    /// "Re-verify on this version" on saved cheat n.
+    ReverifySaved(usize),
 }
 
 /// One place this session changed, as the finder's `writes` reply says.
@@ -356,6 +367,12 @@ pub(super) struct SavedRow {
     /// §9.3: recorded with the running emulator core (or one measured
     /// compatible); otherwise Apply and Try it are not offered.
     pub offered: bool,
+    /// W6: may be chosen for play here, and is chosen this session.
+    pub playable: bool,
+    pub picked: bool,
+    /// W6: recorded for another emulator version; may be re-verified here.
+    pub reverify: bool,
+    pub freeze: bool,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
@@ -387,6 +404,8 @@ pub(super) enum Screen {
     Answer,
     /// The result of an answer, still paused: "Keep playing".
     Result,
+    /// W6: playing with saved cheats (no search).
+    Play,
     /// The probe's report (probe only), closing afterwards.
     Probed(String),
     /// 8. Closed. `probe` keeps the probe's report on screen.
@@ -506,6 +525,10 @@ pub(super) struct FinderPage {
     pub deleting: Option<usize>,
     /// W5: the file for export and import.
     pub file_text: String,
+    /// W6: this session plays with saved cheats (no search).
+    pub play: bool,
+    /// W6: the finder confirmed freeze consent for this session.
+    pub freeze_consent: bool,
 }
 
 impl FinderPage {
@@ -560,6 +583,8 @@ impl FinderPage {
             renaming: None,
             deleting: None,
             file_text: String::new(),
+            play: false,
+            freeze_consent: false,
         }
     }
 
@@ -657,6 +682,15 @@ impl FinderPage {
                 None
             }
             (a, Screen::Result) if self.workshop_open() => self.workshop_act(a),
+            (a, Screen::Play) if self.workshop_open() => self.workshop_act(a),
+            (Action::PlayWithCheats, Screen::Before) => {
+                let profile = self.profile?;
+                self.play = true;
+                Some(Effect::Start {
+                    profile,
+                    mode: Mode::Find,
+                })
+            }
             (Action::Start, Screen::Before) => {
                 let profile = self.profile?;
                 Some(Effect::Start {
@@ -720,7 +754,7 @@ impl FinderPage {
     pub(super) fn workshop_open(&self) -> bool {
         matches!(self.writing, Some(Ok(())))
             && self.running()
-            && matches!(self.places, Some(n) if n > 0 && n <= CANDIDATES_AT)
+            && (self.play || matches!(self.places, Some(n) if n > 0 && n <= CANDIDATES_AT))
     }
 
     fn width(&self) -> &'static str {
@@ -867,6 +901,30 @@ impl FinderPage {
                 let file = self.file_line()?;
                 self.command(&format!("import {file}"))
             }
+            Action::PickSaved(n, on) => {
+                self.saved_row(n)?;
+                self.command(&format!("{} {n}", if on { "pick" } else { "unpick" }))
+            }
+            Action::AllowFreezes => self.command("allow-freezes"),
+            Action::ApplyPicked => {
+                if !self.saved.iter().flatten().any(|r| r.picked) {
+                    self.error = Some("Tick the cheats to use first.".into());
+                    return None;
+                }
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("apply-picked")
+            }
+            Action::ReverifySaved(n) => {
+                if !self.saved_row(n).is_some_and(|r| r.reverify) {
+                    return None;
+                }
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("reverify {n}"))
+            }
             Action::ApplySaved(n) => {
                 if !self.saved_row(n).is_some_and(|r| r.offered) {
                     self.error = Some(NOT_OFFERED.into());
@@ -903,7 +961,10 @@ impl FinderPage {
     /// asks for `writes` so the table is the finder's record.
     fn on_workshop_reply(&mut self, sent: Command, reply: &Reply) -> Option<Effect> {
         let j = &reply.json;
-        let warn = j.get("refused").is_some() || j.get("stopped").is_some();
+        // A refusal is a reason in words; an import's "refused" is its list
+        // of rows not imported (F-w5-import-refresh).
+        let refusal = j["refused"].is_string();
+        let warn = refusal || j.get("stopped").is_some();
         if j.get("stopped").is_some() {
             self.writing_stopped = true;
         }
@@ -961,6 +1022,10 @@ impl FinderPage {
                                     imported: r["imported"] == true,
                                     carried: r["carried"].as_str().map(str::to_string),
                                     offered: r["offered"] == true,
+                                    playable: r["playable"] == true,
+                                    picked: r["picked"] == true,
+                                    reverify: r["reverify"] == true,
+                                    freeze: r["kind"] == "freeze",
                                 })
                                 .collect()
                         })
@@ -970,8 +1035,11 @@ impl FinderPage {
             }
             // W5: a change to the saved list: show it again, with the
             // finder's own words.
-            Command::Rename { .. } | Command::Delete(_) | Command::Import(_)
-                if j.get("refused").is_none() =>
+            Command::Rename { .. }
+            | Command::Delete(_)
+            | Command::Import(_)
+            | Command::Pick { .. }
+                if !refusal =>
             {
                 self.workshop_line = Some((reply.text.clone(), false));
                 return self.command("saved");
@@ -981,7 +1049,13 @@ impl FinderPage {
                 self.workshop_line = Some((reply.text.clone(), false));
                 return self.command("saved");
             }
-            Command::SetValue { .. } | Command::Freeze { .. } | Command::Apply(_)
+            Command::AllowFreezes if j["freeze_consent"] == true => {
+                self.freeze_consent = true;
+            }
+            Command::SetValue { .. }
+            | Command::Freeze { .. }
+            | Command::Apply(_)
+            | Command::Reverify(_)
                 if j["written"] == true =>
             {
                 self.last_set = j["address"].as_str().map(str::to_string);
@@ -996,7 +1070,7 @@ impl FinderPage {
             }
             // A refused answer (a freeze Yes before the game tried to
             // change the value) is not an answer.
-            Command::Seen { seen, .. } if j.get("refused").is_none() => self.seen = Some(seen),
+            Command::Seen { seen, .. } if !refusal => self.seen = Some(seen),
             _ => {}
         }
         self.workshop_line = Some((reply.text.clone(), warn));
@@ -1121,6 +1195,12 @@ impl FinderPage {
                 // The start leaves the game paused (the adapter measured
                 // pausing); resume it so Setup is what it says.
                 self.game_state = GameState::Paused;
+                if self.play {
+                    // W6: stays paused; the saved cheats are listed and
+                    // nothing is applied until the person chooses.
+                    self.screen = Screen::Play;
+                    return self.command("saved");
+                }
                 self.screen = Screen::Setup;
                 self.toggle("play")
             }

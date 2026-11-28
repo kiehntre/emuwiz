@@ -191,6 +191,13 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             stop_link(ui, page, &mut click);
         }
         Screen::Setup => setup(ui, page, &mut click),
+        Screen::Play => {
+            ui.strong("Play with your saved cheats");
+            game_controls(ui, page, &mut click);
+            ui.label(PLAY_NOTE);
+            ui.weak(GAME_FOCUS_HINT);
+            stop_link(ui, page, &mut click);
+        }
         Screen::Playing => {
             ui.strong("Keep playing");
             game_controls(ui, page, &mut click);
@@ -294,9 +301,20 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
     }
     rounds(ui, page, &mut click);
     candidates(ui, page, &mut click);
+    if page.screen == Screen::Play {
+        workshop(ui, page, &mut click);
+        if page.running() && !page.waiting && primary(ui, "Finish and close the game") {
+            click(Action::Close);
+        }
+    }
     advanced(ui, page);
     action
 }
+
+/// W6: said before and during play with saved cheats.
+const PLAY_NOTE: &str = "Tick the cheats to use, pause the game, then press Apply cheats now. \
+    Nothing is applied by itself, and freezes need your consent each session. Progress is kept \
+    only in the temporary copy and is discarded when the game closes.";
 
 fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     match &page.availability {
@@ -324,6 +342,14 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                "Or play with your saved cheats for this game (same separate window and \
+                 temporary copy; progress is discarded when the game closes).",
+            );
+            if !page.waiting && ui.button("Play with saved cheats").clicked() {
+                click(Action::PlayWithCheats);
             }
         }
         Availability::ProbeOnly { profile } => {
@@ -581,8 +607,12 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
         _ => {}
     }
     ui.separator();
-    ui.strong("Change a value");
-    ui.label(WORKSHOP_NOTE);
+    if page.play {
+        ui.strong("Your saved cheats");
+    } else {
+        ui.strong("Change a value");
+        ui.label(WORKSHOP_NOTE);
+    }
     if let Some((line, warn)) = &page.workshop_line {
         if *warn {
             ui.colored_label(ui.visuals().warn_fg_color, line);
@@ -598,48 +628,50 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
     }
     let idle = !page.waiting && !page.writing_stopped;
     let paused = page.game_state == GameState::Paused;
-    ui.horizontal(|ui| {
-        ui.label("New value:");
-        let mut v = page.set_value.clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut v).desired_width(80.0))
-            .changed()
-        {
-            click(Action::SetValueText(v));
-        }
-        if !paused {
-            ui.weak("(pause the game to change a value)");
-        }
-    });
-    for c in &page.candidates {
+    if !page.play {
         ui.horizontal(|ui| {
-            ui.monospace(&c.address);
+            ui.label("New value:");
+            let mut v = page.set_value.clone();
             if ui
-                .add_enabled(idle && paused, egui::Button::new("Set value"))
-                .clicked()
+                .add(egui::TextEdit::singleline(&mut v).desired_width(80.0))
+                .changed()
             {
-                click(Action::SetAt(c.address.clone()));
+                click(Action::SetValueText(v));
             }
-            if ui
-                .add_enabled(!page.waiting, egui::Button::new("Read again"))
-                .clicked()
-            {
-                click(Action::ReadAt(c.address.clone()));
-            }
-            let held = page
-                .changed
-                .iter()
-                .any(|r| r.address == c.address && r.held);
-            if !held
-                && ui
-                    .add_enabled(idle, egui::Button::new("Freeze at this value"))
-                    .clicked()
-            {
-                click(Action::FreezeAt(c.address.clone()));
+            if !paused {
+                ui.weak("(pause the game to change a value)");
             }
         });
+        for c in &page.candidates {
+            ui.horizontal(|ui| {
+                ui.monospace(&c.address);
+                if ui
+                    .add_enabled(idle && paused, egui::Button::new("Set value"))
+                    .clicked()
+                {
+                    click(Action::SetAt(c.address.clone()));
+                }
+                if ui
+                    .add_enabled(!page.waiting, egui::Button::new("Read again"))
+                    .clicked()
+                {
+                    click(Action::ReadAt(c.address.clone()));
+                }
+                let held = page
+                    .changed
+                    .iter()
+                    .any(|r| r.address == c.address && r.held);
+                if !held
+                    && ui
+                        .add_enabled(idle, egui::Button::new("Freeze at this value"))
+                        .clicked()
+                {
+                    click(Action::FreezeAt(c.address.clone()));
+                }
+            });
+        }
+        ui.weak(FREEZE_NOTE);
     }
-    ui.weak(FREEZE_NOTE);
     if !page.changed.is_empty() {
         ui.label("Changed in this session:");
         for row in &page.changed {
@@ -736,7 +768,9 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             });
         }
     }
-    scratch_state(ui, page, idle, paused, click);
+    if !page.play {
+        scratch_state(ui, page, idle, paused, click);
+    }
     if ui
         .add_enabled(
             !page.waiting,
@@ -753,6 +787,15 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
         let free = !page.waiting;
         for row in saved {
             ui.horizontal(|ui| {
+                if page.play && row.playable {
+                    let mut on = row.picked;
+                    if ui
+                        .add_enabled(free, egui::Checkbox::without_text(&mut on))
+                        .changed()
+                    {
+                        click(Action::PickSaved(row.n, on));
+                    }
+                }
                 let words = if row.stage_words.is_empty() {
                     if row.seen_to_work {
                         "seen to change the game"
@@ -788,13 +831,25 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                 }
             });
             if !row.offered {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!(
-                        "    {}",
-                        archivefs_core::cheat_finder::cheat_store::NOT_OFFERED
-                    ),
-                );
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "    {}",
+                            archivefs_core::cheat_finder::cheat_store::NOT_OFFERED
+                        ),
+                    );
+                    if row.reverify
+                        && ui
+                            .add_enabled(
+                                idle && paused,
+                                egui::Button::new("Re-verify on this version"),
+                            )
+                            .clicked()
+                    {
+                        click(Action::ReverifySaved(row.n));
+                    }
+                });
             }
             if let Some(c) = &row.carried {
                 ui.weak(format!("    The file said (not checked here): {c}"));
@@ -835,6 +890,38 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                         click(Action::CancelDelete);
                     }
                 });
+            }
+        }
+        if page.play {
+            let any_picked = saved.iter().any(|r| r.picked);
+            if saved.iter().any(|r| r.playable && r.freeze) {
+                let mut consent = page.freeze_consent;
+                if ui
+                    .add_enabled(
+                        free && !page.freeze_consent,
+                        egui::Checkbox::new(
+                            &mut consent,
+                            "Allow freezes this session (best effort: the game can still change \
+                             the value between writes)",
+                        ),
+                    )
+                    .changed()
+                    && consent
+                {
+                    click(Action::AllowFreezes);
+                }
+            }
+            if ui
+                .add_enabled(
+                    idle && paused && any_picked,
+                    egui::Button::new("Apply cheats now"),
+                )
+                .clicked()
+            {
+                click(Action::ApplyPicked);
+            }
+            if !paused {
+                ui.weak("Pause the game to apply cheats.");
             }
         }
         if !saved.is_empty() {

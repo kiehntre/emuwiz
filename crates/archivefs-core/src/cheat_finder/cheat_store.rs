@@ -83,6 +83,23 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 48;
 /// W5: the longest evidence text accepted from a file, in bytes.
 pub const MAX_EVIDENCE_BYTES: usize = 1024;
+/// W6 (F-w6-reverify): at most this many other core builds one cheat was
+/// re-verified on.
+pub const MAX_CORE_RECORDS: usize = 4;
+
+/// W6: one cheat re-verified here on another core build: that build's
+/// fingerprint and what was seen. For this cheat only; the cheat's own
+/// recorded core and evidence stay as they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRecord {
+    pub core_sha256: String,
+    pub evidence: String,
+    pub at: u64,
+}
+
+fn is_fingerprint(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// What a saved cheat belongs to: the content file's identity, never a
 /// path or database row (a basename is kept only as a hint).
@@ -181,9 +198,27 @@ pub struct SavedCheat {
     /// W5: for an imported cheat, what the file claimed (stage and
     /// evidence), kept read-only for display; never trusted.
     pub carried: Option<String>,
+    /// W6: other core builds this cheat was re-verified on here (oldest
+    /// first). Stored as `verified_on_cores` only when present, so older
+    /// files keep their bytes.
+    pub also_verified: Vec<CoreRecord>,
 }
 
 impl SavedCheat {
+    /// §9.3 + W6: offered with the running core: the core it was recorded
+    /// with (or a measured-compatible one), or a core THIS cheat was
+    /// re-verified on here. Never another cheat's record.
+    pub fn verified_for(&self, running: Option<&str>) -> bool {
+        core_compatible(&self.core_sha256, running)
+            || running.is_some_and(|r| {
+                is_fingerprint(r)
+                    && self
+                        .also_verified
+                        .iter()
+                        .any(|c| c.core_sha256.eq_ignore_ascii_case(r))
+            })
+    }
+
     pub fn new_id() -> Result<String, String> {
         let mut b = [0u8; 16];
         // SAFETY: getrandom(2) into a buffer we own, of its length.
@@ -223,6 +258,17 @@ impl SavedCheat {
         // Only when present, so files saved before W5 keep their bytes.
         if let Some(c) = &self.carried {
             v["carried_evidence"] = json!(c);
+        }
+        if !self.also_verified.is_empty() {
+            v["verified_on_cores"] = json!(
+                self.also_verified
+                    .iter()
+                    .map(
+                        |c| json!({"core_sha256": c.core_sha256, "evidence": c.evidence,
+                                    "at": c.at})
+                    )
+                    .collect::<Vec<_>>()
+            );
         }
         v
     }
@@ -303,6 +349,27 @@ impl SavedCheat {
                 Json::Null => None,
                 Json::String(c) if c.len() <= MAX_EVIDENCE_BYTES => Some(c.clone()),
                 _ => return Err("cheat field carried_evidence is not valid".into()),
+            },
+            also_verified: match &v["verified_on_cores"] {
+                Json::Null => Vec::new(),
+                Json::Array(rows) if rows.len() <= MAX_CORE_RECORDS => rows
+                    .iter()
+                    .map(
+                        |r| match (&r["core_sha256"], &r["evidence"], r["at"].as_u64()) {
+                            (Json::String(c), Json::String(e), Some(at))
+                                if is_fingerprint(c) && e.len() <= MAX_EVIDENCE_BYTES =>
+                            {
+                                Ok(CoreRecord {
+                                    core_sha256: c.clone(),
+                                    evidence: e.clone(),
+                                    at,
+                                })
+                            }
+                            _ => Err("cheat field verified_on_cores is not valid".to_string()),
+                        },
+                    )
+                    .collect::<Result<_, _>>()?,
+                _ => return Err("cheat field verified_on_cores is not valid".into()),
             },
         })
     }
@@ -415,6 +482,8 @@ fn same_cheat(a: &SavedCheat, b: &SavedCheat) -> bool {
             m.remove("enabled");
             m.remove("saved_at");
             m.remove("carried_evidence");
+            // What this store learned on other cores is not the file's.
+            m.remove("verified_on_cores");
         }
         v
     };
@@ -827,6 +896,48 @@ impl CheatStore {
         })
     }
 
+    /// W6 (F-w6-reverify): a verified cheat was written here on another
+    /// core build and the person answered Yes under the usual rules: adds a
+    /// record for THIS cheat and that core. Its own core, stage and
+    /// evidence stay exactly as they were.
+    pub fn reverify(
+        &self,
+        key: &GameKey,
+        id: &str,
+        core: &str,
+        evidence: &str,
+    ) -> Result<(), String> {
+        if !is_fingerprint(core) {
+            return Err("the running emulator's fingerprint is not known".into());
+        }
+        if evidence.len() > MAX_EVIDENCE_BYTES {
+            return Err("the evidence is too long".into());
+        }
+        self.modify(key, "reverify", |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            if c.stage != Stage::BehaviourVerified {
+                return Err("only a verified cheat can be re-verified".into());
+            }
+            if c.verified_for(Some(core)) {
+                return Err("that cheat is already offered for this emulator version".into());
+            }
+            if c.also_verified.len() >= MAX_CORE_RECORDS {
+                return Err(format!(
+                    "that cheat was already re-verified on {MAX_CORE_RECORDS} other versions"
+                ));
+            }
+            c.also_verified.push(CoreRecord {
+                core_sha256: core.to_ascii_lowercase(),
+                evidence: evidence.to_string(),
+                at: now_secs(),
+            });
+            Ok(())
+        })
+    }
+
     /// W5: the text of an export file for these cheats of this game (all
     /// when `ids` is empty).
     pub fn export(&self, key: &GameKey, ids: &[String]) -> Result<(String, usize), String> {
@@ -905,6 +1016,9 @@ impl CheatStore {
                     evidence: "Imported from a file; not verified here.".into(),
                     enabled: false,
                     carried: Some(claimed),
+                    // Another store's re-verifications are not checked
+                    // here: never carried over.
+                    also_verified: Vec::new(),
                     saved_at: now_secs(),
                     ..c
                 });

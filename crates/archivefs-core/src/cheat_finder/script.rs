@@ -123,6 +123,20 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
+    // ---- Phase 2 W6: play with saved cheats (this session only). ----
+    /// `pick <n>` / `unpick <n>`: choose verified cheat n for this session.
+    Pick {
+        n: usize,
+        on: bool,
+    },
+    /// `allow-freezes`: consent, for this session, to holding the chosen
+    /// freeze cheats (best effort).
+    AllowFreezes,
+    /// `apply-picked`: apply the chosen cheats now (game paused).
+    ApplyPicked,
+    /// `reverify <n>`: try verified cheat n on this (other) emulator
+    /// version; only a yes records it, for that cheat only.
+    Reverify(usize),
 }
 
 impl Command {
@@ -307,6 +321,12 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
+Playing with kept cheats (this session only; nothing is applied by itself):
+  pick <n> | unpick <n>        choose verified cheat n for this session, or not
+  allow-freezes                allow the chosen freeze cheats to be held (best effort)
+  apply-picked                 apply the chosen cheats now (game paused)
+  reverify <n>                 try cheat n on this emulator version; answer seen, only yes
+                               records it for this version, for that cheat only
 Holding a value (Spectrum 48K; best effort, while the game runs):
   freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
@@ -435,7 +455,8 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
             }
         }),
         "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
-        | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state" => {
+        | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state"
+        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" => {
             return parse_workshop(word.as_str(), rest, ty).map(Some);
         }
         "rename" | "delete" | "export" | "import" => {
@@ -460,7 +481,20 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
         "save-state" => ("save-state", "save-state"),
         "restore-state" | "load-state" => ("restore-state", "restore-state"),
+        "pick" => ("pick", "pick <n>"),
+        "unpick" => ("unpick", "unpick <n>"),
+        "allow-freezes" => ("allow-freezes", "allow-freezes"),
+        "apply-picked" => ("apply-picked", "apply-picked"),
+        "reverify" => ("reverify", "reverify <n>"),
         _ => ("apply", "apply <n>"),
+    };
+    let nth = |n: &str| match n.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(usage_err_of(
+            command,
+            usage,
+            "n is the number shown by saved",
+        )),
     };
     let usage_err = |problem: String| ParseError::Usage {
         command,
@@ -533,12 +567,28 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
             address: address(a)?,
             name: Name::new(&name.join(" ")).map_err(usage_err)?,
         },
-        ("apply", [n]) => match n.parse::<usize>() {
-            Ok(n) if n >= 1 => Command::Apply(n),
-            _ => return Err(usage_err("n is the number shown by saved".into())),
+        ("apply", [n]) => Command::Apply(nth(n)?),
+        ("pick", [n]) => Command::Pick {
+            n: nth(n)?,
+            on: true,
         },
+        ("unpick", [n]) => Command::Pick {
+            n: nth(n)?,
+            on: false,
+        },
+        ("allow-freezes", []) => Command::AllowFreezes,
+        ("apply-picked", []) => Command::ApplyPicked,
+        ("reverify", [n]) => Command::Reverify(nth(n)?),
         _ => return Err(usage_err("see the usage".into())),
     })
+}
+
+fn usage_err_of(command: &'static str, usage: &'static str, problem: &str) -> ParseError {
+    ParseError::Usage {
+        command,
+        usage,
+        problem: problem.into(),
+    }
 }
 
 /// W5: the saved-cheat commands. A file path is the rest of the raw line,
@@ -837,6 +887,13 @@ mod tests {
         assert_eq!(one("writes", None), Command::Writes);
         assert_eq!(one("saved", None), Command::Saved);
         assert_eq!(one("apply 2", None), Command::Apply(2));
+        assert_eq!(one("pick 2", None), Command::Pick { n: 2, on: true });
+        assert_eq!(one("unpick 3", None), Command::Pick { n: 3, on: false });
+        assert_eq!(one("allow-freezes", None), Command::AllowFreezes);
+        assert_eq!(one("apply-picked", None), Command::ApplyPicked);
+        assert_eq!(one("reverify 1", None), Command::Reverify(1));
+        assert!(parse_line("pick 0", None).is_err() && parse_line("reverify", None).is_err());
+        assert!(HELP.contains("apply-picked") && HELP.contains("reverify <n>"));
         assert_eq!(
             one("seen 85cc Yes", None),
             Command::Seen {

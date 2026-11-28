@@ -1351,3 +1351,136 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     );
     assert_eq!(page.workshop_line.as_ref().map(|l| l.1), Some(true));
 }
+
+#[test]
+fn play_with_saved_cheats_applies_only_chosen_cheats_by_click_and_reverifies_one() {
+    let mut page = spectrum_page();
+    let start = page.act(Action::PlayWithCheats);
+    assert!(
+        matches!(
+            start,
+            Some(Effect::Start {
+                mode: Mode::Find,
+                ..
+            })
+        ),
+        "{start:?}"
+    );
+    page.started_as(4);
+    // Started: stays paused, lists the saved cheats; nothing else is sent.
+    let follow = page.on_event(LaneEvent::Started {
+        session: 4,
+        reply: Reply {
+            text: "started".into(),
+            json: json!({"writing": {"available": true}}),
+        },
+        owned: Vec::new(),
+    });
+    assert_eq!(follow, Some(Effect::Send(Command::Saved)));
+    assert_eq!(page.screen, Screen::Play);
+    assert_eq!(page.game_state, GameState::Paused);
+    assert!(page.workshop_open());
+    let listed = |picked: bool| {
+        reply(json!({"event": "saved", "cheats": [
+            {"n": 1, "name": "Lives", "label": "Sets 0x85cc to 7", "stage": 3, "kind": "set-once",
+             "offered": true, "playable": true, "picked": picked},
+            {"n": 2, "name": "Hold", "label": "Holds 0x85cd at 6", "stage": 3, "kind": "freeze",
+             "offered": true, "playable": true, "picked": false},
+            {"n": 3, "name": "Old build", "label": "Sets 0x85ce to 9", "stage": 3,
+             "kind": "set-once", "offered": false, "reverify": true},
+            {"n": 4, "name": "Imported", "label": "Sets 0x85cf to 1", "stage": 1,
+             "kind": "set-once", "imported": true, "offered": true}]}))
+    };
+    assert_eq!(page.on_event(answer(4, listed(false))), None);
+    let rows = page.saved.clone().unwrap();
+    assert!(rows[0].playable && rows[1].freeze && rows[2].reverify && !rows[3].playable);
+    // Nothing chosen: Apply cheats now sends nothing.
+    assert_eq!(page.act(Action::ApplyPicked), None);
+    assert!(page.error.is_some());
+    // A tick is a command; the reply shows the list again.
+    assert_eq!(
+        page.act(Action::PickSaved(1, true)),
+        Some(Effect::Send(Command::Pick { n: 1, on: true }))
+    );
+    assert_eq!(
+        page.on_event(answer(4, reply(json!({"event": "pick", "picked": true})))),
+        Some(Effect::Send(Command::Saved))
+    );
+    page.on_event(answer(4, listed(true)));
+    // Freeze consent is the person's click, confirmed by the finder.
+    assert_eq!(
+        page.act(Action::AllowFreezes),
+        Some(Effect::Send(Command::AllowFreezes))
+    );
+    page.on_event(answer(
+        4,
+        reply(json!({"event": "allow-freezes", "freeze_consent": true})),
+    ));
+    assert!(page.freeze_consent);
+    // Apply cheats now: paused, then the finder's record of changes.
+    assert_eq!(
+        page.act(Action::ApplyPicked),
+        Some(Effect::Send(Command::ApplyPicked))
+    );
+    assert_eq!(
+        page.on_event(answer(
+            4,
+            reply(json!({"event": "apply-picked", "written": true, "applied": ["Lives"]}))
+        )),
+        Some(Effect::Send(Command::Writes))
+    );
+    assert_eq!(page.last_set, None, "verified cheats ask no question");
+    page.on_event(answer(4, reply(json!({"event": "writes", "changes": []}))));
+    // Re-verify the old-build cheat: then the usual question.
+    assert_eq!(
+        page.act(Action::ReverifySaved(3)),
+        Some(Effect::Send(Command::Reverify(3)))
+    );
+    page.on_event(answer(
+        4,
+        reply(
+            json!({"event": "reverify", "written": true, "address": "0x85ce",
+                     "trying": true, "reverify": true}),
+        ),
+    ));
+    assert_eq!(page.last_set.as_deref(), Some("0x85ce"));
+    page.on_event(answer(4, reply(json!({"event": "writes", "changes": []}))));
+    // Not offered for re-verify: nothing sent.
+    assert_eq!(page.act(Action::ReverifySaved(1)), None);
+    // Running: Apply and Re-verify ask for a pause first.
+    page.game_state = GameState::Running;
+    assert_eq!(page.act(Action::ApplyPicked), None);
+    assert_eq!(page.act(Action::ReverifySaved(3)), None);
+    // Pause and resume keep the Play screen.
+    assert_eq!(
+        page.act(Action::PauseGame),
+        Some(Effect::Send(Command::Pause))
+    );
+    page.on_event(answer(4, ok("pause")));
+    assert_eq!(page.screen, Screen::Play);
+    assert_eq!(page.game_state, GameState::Paused);
+}
+
+#[test]
+fn an_import_shows_the_list_again_even_when_some_rows_were_not_imported() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    page.act(Action::SetFileText("/tmp/x.json".into()));
+    assert!(matches!(
+        page.act(Action::ImportFile),
+        Some(Effect::Send(Command::Import(_)))
+    ));
+    let follow = page.on_event(answer(
+        3,
+        reply(json!({"event": "import", "added": ["A"], "skipped": ["B"],
+                     "refused": [{"name": "C", "why": "other game"}]})),
+    ));
+    assert_eq!(
+        follow,
+        Some(Effect::Send(Command::Saved)),
+        "F-w5-import-refresh"
+    );
+    assert!(
+        !page.workshop_line.as_ref().unwrap().1,
+        "not shown as a refusal"
+    );
+}

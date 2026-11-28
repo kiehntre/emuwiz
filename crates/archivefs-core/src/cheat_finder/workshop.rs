@@ -11,7 +11,7 @@
 //! error, so a refused write never ends the session. Saved cheats are only
 //! records: `apply` is the person's own click, through the same path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -120,6 +120,15 @@ pub struct Workshop {
     /// saved cheat is offered only for this core or a measured-compatible
     /// one.
     running_core: Option<String>,
+    /// W6: verified cheats chosen for this session (ids). Session only:
+    /// never stored, never carried to another session.
+    picked: BTreeSet<String>,
+    /// W6: the person allowed the chosen freeze cheats to be held in this
+    /// session (best effort). Session only.
+    freeze_consent: bool,
+    /// W6 (F-w6-reverify): ids in `trying` that are a re-verification on
+    /// this core, not an imported cheat's first try.
+    reverifying: BTreeSet<String>,
 }
 
 /// W4: a saved scratch state and what proves a restore of it.
@@ -212,6 +221,9 @@ impl Workshop {
             trying: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
             running_core,
+            picked: BTreeSet::new(),
+            freeze_consent: false,
+            reverifying: BTreeSet::new(),
         }
     }
 
@@ -248,6 +260,10 @@ impl Workshop {
                 | Command::Delete(_)
                 | Command::Export { .. }
                 | Command::Import(_)
+                | Command::Pick { .. }
+                | Command::AllowFreezes
+                | Command::ApplyPicked
+                | Command::Reverify(_)
                 | Command::Freeze { .. }
                 | Command::Unfreeze { .. }
                 | Command::SaveState
@@ -284,6 +300,10 @@ impl Workshop {
             Command::Delete(n) => self.delete(n),
             Command::Export { n, path } => self.export(n, path.as_path()),
             Command::Import(path) => self.import(path.as_path()),
+            Command::Pick { n, on } => self.pick(n, on),
+            Command::AllowFreezes => self.allow_freezes(),
+            Command::ApplyPicked => self.apply_picked(session),
+            Command::Reverify(n) => self.reverify(session, n),
             Command::Freeze {
                 address,
                 value,
@@ -1291,6 +1311,7 @@ impl Workshop {
             core_sha256,
             saved_at: cheat_store::now_secs(),
             carried: None,
+            also_verified: Vec::new(),
         };
         let label = cheat.memory_label();
         // W3 nit (owner 2026-11-27): a freeze says what was confirmed for it.
@@ -1329,7 +1350,11 @@ impl Workshop {
                        "stage": c.stage as u8, "stage_words": c.stage_words(),
                        "kind": c.kind, "profile": c.profile, "evidence": c.evidence,
                        "carried": c.carried, "imported": c.stage == Stage::Imported,
-                       "offered": self.offered(c), "id": c.id})
+                       "offered": self.offered(c), "id": c.id,
+                       "playable": self.playable(c).is_ok(),
+                       "picked": self.picked.contains(&c.id),
+                       "reverify": self.may_reverify(c).is_ok(),
+                       "other_versions": c.also_verified.len()})
             })
             .collect();
         let text = if cheats.is_empty() {
@@ -1340,7 +1365,12 @@ impl Workshop {
                 .enumerate()
                 .map(|(i, c)| {
                     format!(
-                        "{}. {} ({}; {}){}",
+                        "{}{}. {} ({}; {}){}",
+                        if self.picked.contains(&c.id) {
+                            "[chosen] "
+                        } else {
+                            ""
+                        },
                         i + 1,
                         c.name,
                         c.memory_label(),
@@ -1405,6 +1435,7 @@ impl Workshop {
         if reply.json["written"] == true {
             if c.stage == Stage::Imported {
                 self.trying.insert(c.address, c.id.clone());
+                self.reverifying.remove(&c.id);
                 let ask = if c.kind == KIND_FREEZE {
                     "Play on until the game would change it (lose a life, say), then answer \
                      whether the value stayed fixed"
@@ -1425,9 +1456,207 @@ impl Workshop {
         Ok(reply)
     }
 
-    /// §9.3: recorded with the running core, or one measured compatible.
+    /// §9.3: recorded with the running core, or one measured compatible,
+    /// or (W6) re-verified here on it, for this cheat only.
     fn offered(&self, c: &SavedCheat) -> bool {
-        cheat_store::core_compatible(&c.core_sha256, self.running_core.as_deref())
+        c.verified_for(self.running_core.as_deref())
+    }
+
+    /// W6: may this cheat be chosen for play here? Verified, this machine,
+    /// offered for the running core. `Err`: why not, in words.
+    fn playable(&self, c: &SavedCheat) -> Result<(), String> {
+        if c.profile != self.profile_id {
+            return Err("that cheat was saved for another machine".into());
+        }
+        if c.stage != Stage::BehaviourVerified {
+            return Err(if c.stage == Stage::Imported {
+                "an imported cheat is not verified here: try it first".into()
+            } else {
+                "only a cheat seen to work in the game can be chosen".into()
+            });
+        }
+        if !self.offered(c) {
+            return Err(cheat_store::NOT_OFFERED.into());
+        }
+        Ok(())
+    }
+
+    /// W6: may this cheat be re-verified on the running core? Verified, this
+    /// machine, the running core known and not already offered for it.
+    fn may_reverify(&self, c: &SavedCheat) -> Result<(), String> {
+        if c.profile != self.profile_id {
+            return Err("that cheat was saved for another machine".into());
+        }
+        if c.stage != Stage::BehaviourVerified {
+            return Err("only a verified cheat can be re-verified; try an imported one".into());
+        }
+        if self.running_core.is_none() {
+            return Err("the running emulator's fingerprint is not known".into());
+        }
+        if self.offered(c) {
+            return Err("that cheat is already offered for this emulator version".into());
+        }
+        Ok(())
+    }
+
+    fn value_for(c: &SavedCheat) -> Value {
+        match c.ty.as_str() {
+            "u16le" => Value::U16 {
+                value: c.value as u16,
+                order: Order::Little,
+            },
+            _ => Value::U8(c.value as u8),
+        }
+    }
+
+    /// W6: choose (or not) verified cheat `n` for this session.
+    fn pick(&mut self, n: usize, on: bool) -> Result<Reply, String> {
+        let (_, _, c) = match self.nth("pick", n) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        if !on {
+            self.picked.remove(&c.id);
+            return ok(
+                format!("\"{}\" is not chosen.", c.name),
+                json!({"event": "pick", "n": n, "picked": false}),
+            );
+        }
+        if let Err(why) = self.playable(&c) {
+            return refused("pick", &why);
+        }
+        self.picked.insert(c.id.clone());
+        ok(
+            format!(
+                "\"{}\" is chosen for this session; it is applied only when you press Apply \
+                 cheats now (apply-picked).",
+                c.name
+            ),
+            json!({"event": "pick", "n": n, "picked": true}),
+        )
+    }
+
+    /// W6: consent, for this session only, to holding the chosen freezes.
+    fn allow_freezes(&mut self) -> Result<Reply, String> {
+        self.freeze_consent = true;
+        ok(
+            "Chosen freeze cheats may be held in this session: best effort, up to 20 writes a \
+             second while the game runs; the game can still change the value in between. This \
+             ends with the session."
+                .into(),
+            json!({"event": "allow-freezes", "freeze_consent": true}),
+        )
+    }
+
+    /// W6: apply the chosen cheats now, in list order, each through the
+    /// usual checked write (game paused). Freezes only with this session's
+    /// consent. Stops at the first change that is not made.
+    fn apply_picked(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+        if self.picked.is_empty() {
+            return refused("apply-picked", "choose the cheats to use first");
+        }
+        let cheats = match self.store().and_then(|(s, k)| s.list(&k)) {
+            Ok(c) => c,
+            Err(why) => return refused("apply-picked", &why),
+        };
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        let mut lines = Vec::new();
+        let mut written = false;
+        let chosen: Vec<SavedCheat> = cheats
+            .into_iter()
+            .filter(|c| self.picked.contains(&c.id))
+            .collect();
+        for c in &chosen {
+            // Checked again: the list may have changed since it was chosen.
+            if let Err(why) = self.playable(c) {
+                skipped.push(json!({"name": c.name, "why": why}));
+                lines.push(format!("Not applied: \"{}\": {why}.", c.name));
+                continue;
+            }
+            if c.kind == KIND_FREEZE && !self.freeze_consent {
+                let why = "a freeze needs your consent in this session";
+                skipped.push(json!({"name": c.name, "why": why}));
+                lines.push(format!("Not applied: \"{}\": {why}.", c.name));
+                continue;
+            }
+            let value = Self::value_for(c);
+            let reply = if c.kind == KIND_FREEZE {
+                if self.frozen.contains_key(&c.address)
+                    && self.last_set.get(&c.address).map(number) == Some(c.value)
+                {
+                    lines.push(format!("Already held: \"{}\".", c.name));
+                    continue;
+                }
+                self.freeze(session, c.address, value, "apply-picked")?
+            } else {
+                self.set(session, c.address, value, "apply-picked")?
+            };
+            if reply.json["written"] == true {
+                written = true;
+                applied.push(json!(c.name));
+                lines.push(format!("Applied \"{}\": {}", c.name, reply.text));
+            } else {
+                lines.push(format!("Stopped at \"{}\": {}", c.name, reply.text));
+                let mut j = json!({"event": "apply-picked", "written": written,
+                                   "applied": applied, "skipped": skipped,
+                                   "refused": format!("\"{}\" was not applied", c.name)});
+                if let Some(s) = reply.json.get("stopped") {
+                    j["stopped"] = s.clone();
+                }
+                return ok(lines.join("\n"), j);
+            }
+        }
+        if applied.is_empty() && !written && lines.iter().all(|l| l.starts_with("Not applied")) {
+            return ok(
+                lines.join("\n"),
+                json!({"event": "apply-picked", "written": false, "applied": applied,
+                       "skipped": skipped, "refused": "no chosen cheat could be applied"}),
+            );
+        }
+        ok(
+            lines.join("\n"),
+            json!({"event": "apply-picked", "written": written, "applied": applied,
+                   "skipped": skipped}),
+        )
+    }
+
+    /// W6 (F-w6-reverify): write verified cheat `n` on this (other) core
+    /// build, through the usual checked write, and ask. Only a Yes under the
+    /// usual rules records this core for THIS cheat (`verify_tried`).
+    fn reverify(&mut self, session: &mut FinderSession, n: usize) -> Result<Reply, String> {
+        let (_, _, c) = match self.nth("reverify", n) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        if let Err(why) = self.may_reverify(&c) {
+            return refused("reverify", &why);
+        }
+        let value = Self::value_for(&c);
+        let mut reply = if c.kind == KIND_FREEZE {
+            self.freeze(session, c.address, value, "reverify")?
+        } else {
+            self.set(session, c.address, value, "reverify")?
+        };
+        if reply.json["written"] == true {
+            self.trying.insert(c.address, c.id.clone());
+            self.reverifying.insert(c.id.clone());
+            let ask = if c.kind == KIND_FREEZE {
+                "Play on until the game would change it (lose a life, say), then answer whether \
+                 the value stayed fixed"
+            } else {
+                "Resume the game, then answer whether it changed"
+            };
+            reply.text = format!(
+                "Re-verifying \"{}\" on this emulator version: {} {ask}; only a yes records \
+                 this version, for this cheat only.",
+                c.name, reply.text
+            );
+            reply.json["trying"] = json!(true);
+            reply.json["reverify"] = json!(true);
+            reply.json["name"] = json!(c.name);
+        }
+        Ok(reply)
     }
 
     /// The saved cheat numbered `n` (as `saved` shows it), with the store;
@@ -1469,6 +1698,9 @@ impl Workshop {
             self.trying.remove(&address);
             return refused("seen", "the value there is no longer the imported cheat's");
         }
+        if self.reverifying.contains(&id) {
+            return self.reverified(&store, &key, &c, address, put_back);
+        }
         let evidence = match put_back {
             Some(n) => format!(
                 "Imported; tried here: held {address:#06x} at {} (every write read back); the \
@@ -1505,6 +1737,50 @@ impl Workshop {
         }
     }
 
+    /// W6: the Yes of a re-verification: one record for this cheat and the
+    /// running core; the cheat's own core, stage and evidence stay.
+    fn reverified(
+        &mut self,
+        store: &CheatStore,
+        key: &GameKey,
+        c: &SavedCheat,
+        address: u32,
+        put_back: Option<u64>,
+    ) -> Result<Reply, String> {
+        let Some(core) = self.running_core.clone() else {
+            return refused("seen", "the running emulator's fingerprint is not known");
+        };
+        let evidence = match put_back {
+            Some(n) => format!(
+                "Re-verified here on core {}: held {address:#06x} at {} (every write read \
+                 back); the game changed it and the freeze put it back {n} times; asked \"Did \
+                 the value stay fixed when the game tried to change it?\", the answer was yes.",
+                &core[..12],
+                c.value
+            ),
+            None => format!(
+                "Re-verified here on core {}: set {address:#06x} to {v} and read back {v}; \
+                 asked \"Did the game change?\", the answer was yes.",
+                &core[..12],
+                v = c.value
+            ),
+        };
+        self.trying.remove(&address);
+        self.reverifying.remove(&c.id);
+        match store.reverify(key, &c.id, &core, &evidence) {
+            Ok(()) => ok(
+                format!(
+                    "Re-verified \"{}\" on this emulator version: it is offered here again. \
+                     Only this cheat; its earlier record and evidence are kept.",
+                    c.name
+                ),
+                json!({"event": "seen", "address": format!("{address:#06x}"), "seen": "yes",
+                       "verified": true, "reverified": true, "name": c.name}),
+            ),
+            Err(why) => refused("seen", &why),
+        }
+    }
+
     /// W5: renames saved cheat `n`; id, stage and evidence stay.
     fn rename(&mut self, n: usize, name: Name) -> Result<Reply, String> {
         let (store, key, c) = match self.nth("rename", n) {
@@ -1535,6 +1811,8 @@ impl Workshop {
         match store.delete(&key, &c.id) {
             Ok(()) => {
                 self.trying.retain(|_, id| *id != c.id);
+                self.picked.remove(&c.id);
+                self.reverifying.remove(&c.id);
                 ok(
                     format!("Deleted \"{}\" ({}).", c.name, c.memory_label()),
                     json!({"event": "delete", "deleted": true, "name": c.name}),
@@ -1743,6 +2021,9 @@ mod tests {
             trying: BTreeMap::new(),
             library_roots: no_library,
             running_core: None,
+            picked: BTreeSet::new(),
+            freeze_consent: false,
+            reverifying: BTreeSet::new(),
         }
     }
 
@@ -1856,6 +2137,7 @@ mod tests {
             core_sha256: String::new(),
             saved_at: 1,
             carried: None,
+            also_verified: Vec::new(),
         }
     }
 
@@ -2036,5 +2318,108 @@ mod tests {
         .unwrap();
         assert_eq!(file, again);
         assert_eq!(cheats[2].core_sha256, "");
+    }
+
+    #[test]
+    fn play_choices_are_session_only_and_offered_cheats_only_and_reverify_records_one_cheat() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        let old = "5d".repeat(32);
+        let new = "ab".repeat(32);
+        w.running_core = Some(new.clone());
+        let (store, key) = w.store().unwrap();
+        let mut here = cheat_for("Here", KIND_SET_ONCE);
+        here.core_sha256 = new.clone();
+        let mut older = cheat_for("Older", KIND_SET_ONCE);
+        older.core_sha256 = old.clone();
+        older.address = 0x85cd;
+        let mut freeze = cheat_for("Hold", KIND_FREEZE);
+        freeze.core_sha256 = old.clone();
+        freeze.address = 0x85ce;
+        let mut other_machine = cheat_for("128K", KIND_SET_ONCE);
+        other_machine.core_sha256 = new.clone();
+        other_machine.profile = "spectrum-128k-fuse".into();
+        other_machine.address = 0x85d0;
+        for c in [&here, &older, &freeze, &other_machine] {
+            store.add(&key, (*c).clone()).unwrap();
+        }
+        // Choosing: only verified, this machine, offered for this core.
+        assert_eq!(w.pick(1, true).unwrap().json["picked"], true);
+        for (n, why) in [(2, "different emulator"), (4, "another machine")] {
+            let r = w.pick(n, true).unwrap();
+            assert!(
+                r.json["refused"].as_str().unwrap().contains(why),
+                "{n}: {r:?}"
+            );
+        }
+        let r = w.saved().unwrap();
+        let rows = r.json["cheats"].as_array().unwrap();
+        let flag = |k: &str| rows.iter().map(|c| c[k] == true).collect::<Vec<_>>();
+        assert_eq!(flag("picked"), vec![true, false, false, false]);
+        assert_eq!(flag("playable"), vec![true, false, false, false]);
+        assert_eq!(flag("reverify"), vec![false, true, true, false]);
+        assert!(r.text.contains("[chosen] 1. Here"), "{}", r.text);
+        w.pick(1, false).unwrap();
+        assert!(w.picked.is_empty());
+        // Session only: nothing about choices or consent is stored.
+        let file = d
+            .path()
+            .join("data/cheat-workshop/games")
+            .join(format!("{}.json", key.sha_hex()));
+        let bytes = std::fs::read(&file).unwrap();
+        w.pick(1, true).unwrap();
+        w.allow_freezes().unwrap();
+        assert!(w.freeze_consent);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(!with_store(d.path()).freeze_consent && with_store(d.path()).picked.is_empty());
+        // Re-verify "Older" (set-once): No leaves it; Yes records this core
+        // for that cheat only, keeping its own record and evidence.
+        w.last_set.insert(0x85cd, Value::U8(6));
+        w.last_kind.insert(0x85cd, KIND_SET_ONCE);
+        w.trying.insert(0x85cd, older.id.clone());
+        w.reverifying.insert(older.id.clone());
+        w.record_seen(0x85cd, Seen::No).unwrap();
+        assert!(store.list(&key).unwrap()[1].also_verified.is_empty());
+        let r = w.record_seen(0x85cd, Seen::Yes).unwrap();
+        assert_eq!(r.json["reverified"], true, "{}", r.text);
+        let list = store.list(&key).unwrap();
+        assert_eq!(list[1].core_sha256, old);
+        assert_eq!(list[1].evidence, older.evidence);
+        assert_eq!(list[1].stage, Stage::BehaviourVerified);
+        assert!(
+            list[1].also_verified[0]
+                .evidence
+                .contains("Re-verified here on core abababababab")
+        );
+        assert!(w.offered(&list[1]) && w.playable(&list[1]).is_ok());
+        // Never blanket: the freeze recorded with the same old core is
+        // still not offered.
+        assert!(!w.offered(&list[2]));
+        // A freeze re-verify needs the game to have changed it and the
+        // freeze to have put it back.
+        w.last_set.insert(0x85ce, Value::U8(6));
+        w.last_kind.insert(0x85ce, KIND_FREEZE);
+        w.put_back.insert(0x85ce, 0);
+        w.trying.insert(0x85ce, freeze.id.clone());
+        w.reverifying.insert(freeze.id.clone());
+        let r = w.record_seen(0x85ce, Seen::Yes).unwrap();
+        assert!(
+            r.json["refused"].as_str().unwrap().contains("not tried"),
+            "{r:?}"
+        );
+        assert!(store.list(&key).unwrap()[2].also_verified.is_empty());
+        w.put_back.insert(0x85ce, 3);
+        let r = w.record_seen(0x85ce, Seen::Yes).unwrap();
+        assert_eq!(r.json["reverified"], true, "{}", r.text);
+        assert!(
+            store.list(&key).unwrap()[2].also_verified[0]
+                .evidence
+                .contains("put it back 3")
+        );
+        // An unknown running core: nothing offered, nothing to re-verify.
+        w.running_core = None;
+        let list = store.list(&key).unwrap();
+        assert!(w.pick(1, true).unwrap().json.get("refused").is_some());
+        assert!(w.may_reverify(&list[1]).is_err());
     }
 }

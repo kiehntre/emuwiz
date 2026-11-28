@@ -25,6 +25,7 @@ fn cheat(name: &str) -> SavedCheat {
         core_sha256: "5d07fc75358a76be".into(),
         saved_at: 1,
         carried: None,
+        also_verified: Vec::new(),
     }
 }
 
@@ -552,4 +553,74 @@ fn a_cheat_is_offered_only_for_its_own_core_or_a_measured_compatible_one() {
     assert!(!core_compatible_in(&a, Some(&c), measured));
     assert!(!core_compatible_in("", Some(&a), measured));
     assert!(MEASURED_COMPATIBLE_CORES.is_empty(), "none measured yet");
+}
+
+#[test]
+fn reverify_adds_a_record_for_that_cheat_only_and_keeps_its_identity_and_evidence() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(d.path()).unwrap();
+    let old = "5d".repeat(32);
+    let new = "ab".repeat(32);
+    let mut one = cheat("Lives");
+    one.core_sha256 = old.clone();
+    let mut two = cheat("Other");
+    two.core_sha256 = old.clone();
+    two.address = 0x85cd;
+    for c in [&one, &two] {
+        store.add(&key(), (*c).clone()).unwrap();
+    }
+    // Files without records keep their bytes: the field is absent.
+    assert!(
+        !one.to_json()
+            .as_object()
+            .unwrap()
+            .contains_key("verified_on_cores")
+    );
+    let before = store.list(&key()).unwrap();
+    assert!(!before[0].verified_for(Some(&new)));
+    // Refused: a bad fingerprint. (An imported cheat: below.)
+    assert!(store.reverify(&key(), &one.id, "abc", "seen").is_err());
+    store
+        .reverify(&key(), &one.id, &new.to_uppercase(), "seen on the new core")
+        .unwrap();
+    let after = store.list(&key()).unwrap();
+    // That cheat only.
+    assert!(after[0].verified_for(Some(&new)) && after[0].verified_for(Some(&old)));
+    assert!(
+        !after[1].verified_for(Some(&new)),
+        "never blanket compatibility"
+    );
+    // Identity, stage and evidence unchanged; one record added.
+    let mut expect = before[0].clone();
+    expect.also_verified = after[0].also_verified.clone();
+    assert_eq!(after[0], expect);
+    assert_eq!(after[0].core_sha256, old);
+    assert_eq!(after[0].also_verified.len(), 1);
+    assert_eq!(after[0].also_verified[0].core_sha256, new);
+    assert_eq!(after[0].also_verified[0].evidence, "seen on the new core");
+    // Not twice for the same core; a third build is another record.
+    assert!(store.reverify(&key(), &one.id, &new, "again").is_err());
+    store
+        .reverify(&key(), &one.id, &"cd".repeat(32), "third")
+        .unwrap();
+    assert_eq!(store.list(&key()).unwrap()[0].also_verified.len(), 2);
+    // Export carries them; an import elsewhere never trusts them, and the
+    // same file re-imported here is still recognised.
+    let (text, _) = store.export(&key(), &[]).unwrap();
+    let e = tempfile::tempdir().unwrap();
+    let elsewhere = CheatStore::open(e.path()).unwrap();
+    elsewhere.import(&key(), text.as_bytes()).unwrap();
+    let got = elsewhere.list(&key()).unwrap();
+    assert!(
+        got.iter()
+            .all(|c| c.also_verified.is_empty() && c.stage == Stage::Imported)
+    );
+    // An imported (unverified) cheat cannot be re-verified: try it first.
+    assert!(
+        elsewhere
+            .reverify(&key(), &got[0].id, &new, "seen")
+            .is_err()
+    );
+    let r = store.import(&key(), text.as_bytes()).unwrap();
+    assert_eq!(r.skipped.len(), 2, "{r:?}");
 }
