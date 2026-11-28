@@ -454,6 +454,29 @@ fn worker() {
 mod production_boundaries;
 
 #[test]
+fn fixture_folder_is_kept_by_a_failing_test_and_removed_otherwise() {
+    let (f, b) = fixture(1);
+    let home = f.home.clone();
+    drop(b);
+    drop(f);
+    assert!(!home.exists(), "a finished test leaves nothing behind");
+
+    let mut kept = PathBuf::new();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (f, _b) = fixture(1);
+        kept = f.home.clone();
+        panic!("expected by the test: stands in for a failing assertion");
+    }));
+    assert!(failed.is_err());
+    assert!(
+        kept.join("files").is_dir(),
+        "a failing test keeps its folder"
+    );
+    assert!(kept.join("admission").is_dir());
+    fs::remove_dir_all(&kept).unwrap();
+}
+
+#[test]
 fn active_round_trip_exact_current_readers_and_release() {
     let (f, b) = fixture(3);
     let applied = b.apply(&b.load().unwrap()).unwrap().transaction;
