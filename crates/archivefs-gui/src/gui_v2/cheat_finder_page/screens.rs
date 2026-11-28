@@ -118,7 +118,8 @@ impl App {
             return;
         }
         // Only a start needs the launch paths; read them fresh then.
-        let paths = matches!(action, Action::Start).then(|| self.finder_launch(ctx, game_id));
+        let paths = matches!(action, Action::Start | Action::PlayWithCheats)
+            .then(|| self.finder_launch(ctx, game_id));
         let repaint = ctx.clone();
         self.mods.finder_act(
             action,
