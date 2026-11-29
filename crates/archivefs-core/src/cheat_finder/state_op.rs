@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::protocol::{MemoryReply, Request, Status};
-use crate::cheat_finder::write::{Canary, SessionIdentity};
+use crate::cheat_finder::write::{Canary, SessionIdentity, Span};
 use crate::cheat_finder::write_op::identity_check;
 
 /// The slot every finder session uses (forced in its generated config;
@@ -277,41 +277,88 @@ pub(crate) fn load_state(
     }
 }
 
-/// §7: the verification set from two paused reads of the same regions with
-/// the game run in between: places that changed are live game state. The
-/// edited places come first, then evenly spread live bytes, at most
-/// [`MAX_CHECK_BYTES`] in all, each with its value in `after`. `None` when
-/// fewer than [`MIN_CHECK_BYTES`] are found.
+/// Memory regions laid out one after the other, so that their bytes can be
+/// kept in one buffer. Regions need not touch: no address is computed across
+/// a region's end.
+#[derive(Debug, Clone, Copy)]
+pub struct RamMap(pub &'static [Span]);
+
+impl RamMap {
+    pub fn len(&self) -> usize {
+        self.0
+            .iter()
+            .map(|s| (s.end - u64::from(s.start)) as usize)
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Where in the buffer an address is kept.
+    pub fn index(&self, address: u32) -> Option<usize> {
+        let mut at = 0;
+        for s in self.0 {
+            let n = (s.end - u64::from(s.start)) as usize;
+            if s.start <= address && u64::from(address) < s.end {
+                return Some(at + (address - s.start) as usize);
+            }
+            at += n;
+        }
+        None
+    }
+
+    /// Reads of at most `most` bytes that cover every region, in order, none
+    /// crossing a region's end: (address, place in the buffer, length).
+    pub fn reads(&self, most: usize) -> Vec<(u32, usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for s in self.0 {
+            let n = (s.end - u64::from(s.start)) as usize;
+            for k in (0..n).step_by(most) {
+                out.push((s.start + k as u32, at + k, most.min(n - k)));
+            }
+            at += n;
+        }
+        out
+    }
+
+    /// The address of every byte in the buffer, in order.
+    fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0
+            .iter()
+            .flat_map(|s| (0..(s.end - u64::from(s.start)) as u32).map(move |k| s.start + k))
+    }
+}
+
+/// §7: the verification set from two reads of the same regions with the game
+/// run in between: places that changed are live game state. The edited places
+/// come first, then evenly spread live bytes, at most [`MAX_CHECK_BYTES`] in
+/// all, each with its value in `after`. `None` when fewer than
+/// [`MIN_CHECK_BYTES`] are found.
 pub fn verification_set(
-    base: u32,
+    ram: RamMap,
     before: &[u8],
     after: &[u8],
     edited: &[u32],
 ) -> Option<Vec<(u32, u8)>> {
-    let at = |a: u32| {
-        a.checked_sub(base)
-            .map(|i| i as usize)
-            .filter(|&i| i < after.len())
-    };
+    let at = |a: u32| ram.index(a).and_then(|i| after.get(i).copied());
     let mut set: Vec<(u32, u8)> = edited
         .iter()
-        .filter_map(|&a| at(a).map(|i| (a, after[i])))
-        .take(MAX_CHECK_BYTES / 2)
+        .filter_map(|&a| at(a).map(|v| (a, v)))
+        // Room is kept for the live bytes a set needs.
+        .take(MAX_CHECK_BYTES - MIN_CHECK_BYTES / 2)
         .collect();
-    let live: Vec<u32> = before
-        .iter()
-        .zip(after)
-        .enumerate()
+    let live: Vec<(u32, u8)> = ram
+        .addresses()
+        .zip(before.iter().zip(after))
         .filter(|(_, (x, y))| x != y)
-        .map(|(i, _)| base + i as u32)
-        .filter(|a| !set.iter().any(|(e, _)| e == a))
+        .map(|(a, (_, &y))| (a, y))
+        .filter(|(a, _)| !set.iter().any(|(e, _)| e == a))
         .collect();
     // Evenly spread over all live bytes: as many as there is room for.
     let take = (MAX_CHECK_BYTES - set.len()).min(live.len());
-    set.extend((0..take).map(|k| {
-        let a = live[k * live.len() / take];
-        (a, after[at(a).unwrap_or_default()])
-    }));
+    set.extend((0..take).map(|k| live[k * live.len() / take]));
     (set.len() >= MIN_CHECK_BYTES && live.len() >= MIN_CHECK_BYTES / 2).then_some(set)
 }
 

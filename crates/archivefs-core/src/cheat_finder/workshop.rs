@@ -26,7 +26,7 @@ use super::kept_log;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
 use super::script::{Command, Name, Seen};
-use super::state_op::{self, MIN_DIFFERING, SlotFile, StateFailure};
+use super::state_op::{self, MIN_DIFFERING, RamMap, SlotFile, StateFailure};
 use super::write::{
     Order, SessionState, Value, WriteKind, WriteRequest, profile_may_savestate, profile_may_write,
     write_allowlist,
@@ -818,29 +818,71 @@ impl Workshop {
         Ok(())
     }
 
-    /// RAM of the profile's writable regions (one region for Fuse 48K),
-    /// read while paused. `(base, bytes)`.
-    fn read_ram(&self, session: &mut FinderSession) -> Result<(u32, Vec<u8>), String> {
-        let span = write_allowlist(self.profile_id)
-            .first()
-            .copied()
-            .ok_or("this machine has no writable memory map")?;
-        let (start, end) = (span.start, span.end);
-        let mut out = Vec::with_capacity((end - u64::from(start)) as usize);
-        let mut at = u64::from(start);
-        while at < end {
-            let n = (end - at).min(1024) as usize;
-            let r = session
-                .backend()
-                .read(at, n)
-                .map_err(|e| format!("memory could not be read ({e})"))?;
-            if r.bytes.len() != n {
+    /// The profile's writable regions: what a scratch state is checked by.
+    fn ram(&self) -> RamMap {
+        RamMap(write_allowlist(self.profile_id))
+    }
+
+    /// Every byte of [`Self::ram`], read while paused.
+    fn read_ram(
+        &self,
+        mut read: impl FnMut(u32, usize) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let ram = self.ram();
+        if ram.is_empty() {
+            return Err("this machine has no writable memory map".into());
+        }
+        let mut out = Vec::with_capacity(ram.len());
+        for (address, _, n) in ram.reads(SAMPLE_CHUNK) {
+            let bytes = read(address, n)?;
+            if bytes.len() != n {
                 return Err("memory could not be read whole".into());
             }
-            out.extend_from_slice(&r.bytes);
-            at += n as u64;
+            out.extend_from_slice(&bytes);
         }
-        Ok((start, out))
+        Ok(out)
+    }
+
+    /// One chunk of the running sample, the next one in turn.
+    fn sample_chunk(&mut self, read: impl FnOnce(u32, usize) -> Option<Vec<u8>>) {
+        let ram = self.ram();
+        let reads = ram.reads(SAMPLE_CHUNK);
+        if reads.is_empty() {
+            return;
+        }
+        let k = self.next_chunk % reads.len();
+        let (address, at, n) = reads[k];
+        let (buf, done) = self
+            .live
+            .get_or_insert_with(|| (vec![0; ram.len()], vec![false; reads.len()]));
+        if let Some(bytes) = read(address, n).filter(|b| b.len() == n) {
+            buf[at..at + n].copy_from_slice(&bytes);
+            done[k] = true;
+        }
+        self.next_chunk = (k + 1) % reads.len();
+    }
+
+    /// The check bytes for a save: the paused RAM against the running
+    /// sample, with what was edited in this session.
+    fn check_bytes(&self, after: &[u8]) -> Option<Vec<(u32, u8)>> {
+        let ram = self.ram();
+        let (sample, done) = self.live.as_ref()?;
+        // Places not sampled yet count as unchanged (never as live).
+        let mut before = after.to_vec();
+        for ((_, at, n), _) in ram
+            .reads(SAMPLE_CHUNK)
+            .into_iter()
+            .zip(done)
+            .filter(|(_, d)| **d)
+        {
+            before[at..at + n].copy_from_slice(&sample[at..at + n]);
+        }
+        let edited: Vec<u32> = self
+            .originals
+            .iter()
+            .flat_map(|(&a, o)| (0..o.bytes.len() as u32).map(move |k| a + k))
+            .collect();
+        state_op::verification_set(ram, &before, after, &edited)
     }
 
     fn paused(session: &mut FinderSession) -> bool {
@@ -888,27 +930,16 @@ impl Workshop {
     /// responsive; a whole-RAM read before a pause measured 567 ms).
     fn sample_now(&mut self, session: &mut FinderSession) {
         self.last_sample = Some(Instant::now());
-        let Some(span) = write_allowlist(self.profile_id).first().copied() else {
-            return;
-        };
         if !matches!(session.backend().is_paused(), Ok(false)) {
             return;
         }
-        let total = (span.end - u64::from(span.start)) as usize;
-        let chunks = total.div_ceil(SAMPLE_CHUNK);
-        let (buf, done) = self
-            .live
-            .get_or_insert_with(|| (vec![0; total], vec![false; chunks]));
-        let k = self.next_chunk % chunks;
-        let at = k * SAMPLE_CHUNK;
-        let n = SAMPLE_CHUNK.min(total - at);
-        if let Ok(r) = session.backend().read(u64::from(span.start) + at as u64, n)
-            && r.bytes.len() == n
-        {
-            buf[at..at + n].copy_from_slice(&r.bytes);
-            done[k] = true;
-        }
-        self.next_chunk = (k + 1) % chunks;
+        self.sample_chunk(|address, n| {
+            session
+                .backend()
+                .read(u64::from(address), n)
+                .ok()
+                .map(|r| r.bytes)
+        });
     }
 
     /// W4 §7 Save, at exactly the paused frame: paused, freezes released;
@@ -924,7 +955,12 @@ impl Workshop {
         if let Err(why) = self.ready(session) {
             return refused(EV, &why);
         }
-        let Some((sample, done)) = self.live.clone().filter(|(_, d)| d.iter().any(|&x| x)) else {
+        let Some(sampled) = self
+            .live
+            .as_ref()
+            .filter(|(_, d)| d.iter().any(|&x| x))
+            .map(|(bytes, _)| bytes.len())
+        else {
             return refused(
                 EV,
                 "EmuWiz has not yet seen the game running in this session, so it cannot pick \
@@ -933,20 +969,18 @@ impl Workshop {
             );
         };
         let released = self.release_for_state(session);
-        let (base, after) = match self.read_ram(session) {
-            Ok((b, r)) if r.len() == sample.len() => (b, r),
+        let after = match self.read_ram(|address, n| {
+            session
+                .backend()
+                .read(u64::from(address), n)
+                .map(|r| r.bytes)
+                .map_err(|e| format!("memory could not be read ({e})"))
+        }) {
+            Ok(r) if r.len() == sampled => r,
             Ok(_) => return refused(EV, "memory could not be read whole"),
             Err(why) => return refused(EV, &why),
         };
-        // Places not sampled yet count as unchanged (never as live).
-        let mut before = after.clone();
-        for (k, _) in done.iter().enumerate().filter(|(_, d)| **d) {
-            let at = k * SAMPLE_CHUNK;
-            let end = (at + SAMPLE_CHUNK).min(before.len());
-            before[at..end].copy_from_slice(&sample[at..end]);
-        }
-        let edited: Vec<u32> = self.originals.keys().copied().collect();
-        let Some(set) = state_op::verification_set(base, &before, &after, &edited) else {
+        let Some(set) = self.check_bytes(&after) else {
             return refused(
                 EV,
                 "the game hardly changed its memory while EmuWiz watched it run, so a restore \
@@ -2163,6 +2197,97 @@ mod tests {
         assert_eq!(w.last_set.get(&a).map(number), Some(7));
         assert_eq!(w.seen.get(&a), None);
         assert_eq!(w.put_back.get(&a), None);
+    }
+
+    /// A 48K machine's whole RAM, as the sampler and a save read it.
+    fn ram_at(memory: &[u8]) -> impl Fn(u32, usize) -> Vec<u8> + '_ {
+        |a, n| memory[a as usize..a as usize + n].to_vec()
+    }
+
+    /// The running sample of `before`, one whole turn, then the check bytes
+    /// for a save at `after`.
+    fn check_bytes_for(w: &mut Workshop, before: &[u8], after: &[u8]) -> Option<Vec<(u32, u8)>> {
+        for _ in 0..48 {
+            w.sample_chunk(|a, n| Some(ram_at(before)(a, n)));
+        }
+        let paused = w.read_ram(|a, n| Ok(ram_at(after)(a, n))).unwrap();
+        w.check_bytes(&paused)
+    }
+
+    #[test]
+    fn a_game_that_changes_only_one_region_can_be_saved_and_is_checked_there() {
+        for (start, end) in [(0x4000, 0x8000), (0x8000, 0xc000), (0xc000, 0x1_0000)] {
+            let before = vec![0u8; 0x1_0000];
+            let mut after = before.clone();
+            for a in (start..end).step_by(0x100) {
+                after[a] = 5;
+            }
+            let set = check_bytes_for(&mut idle(), &before, &after)
+                .unwrap_or_else(|| panic!("{start:#x}: refused"));
+            assert_eq!(set.len(), state_op::MAX_CHECK_BYTES);
+            assert!(
+                set.iter()
+                    .all(|&(a, v)| (start..end).contains(&(a as usize)) && v == 5),
+                "{set:x?}"
+            );
+        }
+        // Nothing changed anywhere: still refused.
+        let quiet = vec![0u8; 0x1_0000];
+        assert_eq!(check_bytes_for(&mut idle(), &quiet, &quiet), None);
+    }
+
+    #[test]
+    fn live_bytes_of_every_region_are_checked_not_only_the_first() {
+        let before = vec![0u8; 0x1_0000];
+        let mut after = before.clone();
+        for a in (0x4000..0x1_0000).step_by(0x40) {
+            after[a] = 1;
+        }
+        let set = check_bytes_for(&mut idle(), &before, &after).unwrap();
+        for page in [0x4000u32, 0x8000, 0xc000] {
+            let n = set.iter().filter(|(a, _)| a & 0xc000 == page).count();
+            assert!(n >= 8, "{page:#x}: {n} of {}", set.len());
+        }
+    }
+
+    #[test]
+    fn every_edited_byte_is_checked_in_any_region() {
+        let mut w = idle();
+        for (a, n) in [(0x4001, 1), (0x85cc, 1), (0xc000, 2), (0xfffe, 2)] {
+            w.originals.insert(
+                a,
+                Original {
+                    bytes: vec![0; n],
+                    at: SystemTime::now(),
+                },
+            );
+        }
+        let before = vec![0u8; 0x1_0000];
+        let mut after = before.clone();
+        // Live only in the first region; the edits themselves did not change
+        // between the sample and the pause.
+        for a in (0x4100..0x8000).step_by(0x100) {
+            after[a] = 1;
+        }
+        let set = check_bytes_for(&mut w, &before, &after).unwrap();
+        let checked: Vec<u32> = set.iter().take(6).map(|(a, _)| *a).collect();
+        assert_eq!(checked, [0x4001, 0x85cc, 0xc000, 0xc001, 0xfffe, 0xffff]);
+    }
+
+    #[test]
+    fn places_not_sampled_yet_are_never_live() {
+        // Only the first chunk was seen: the rest differs from the zeroed
+        // buffer, and that must not count as a change.
+        let memory = vec![7u8; 0x1_0000];
+        let mut w = idle();
+        w.sample_chunk(|a, n| Some(ram_at(&memory)(a, n)));
+        let paused = w.read_ram(|a, n| Ok(ram_at(&memory)(a, n))).unwrap();
+        assert_eq!(w.check_bytes(&paused), None);
+        // A short read is refused whole; a failed one is not taken.
+        assert!(w.read_ram(|_, n| Ok(vec![0; n - 1])).is_err());
+        let mut w = idle();
+        w.sample_chunk(|_, _| None);
+        assert!(w.live.as_ref().unwrap().1.iter().all(|d| !d));
     }
 
     /// W5: a workshop bound to a real (scratch) store and content file.

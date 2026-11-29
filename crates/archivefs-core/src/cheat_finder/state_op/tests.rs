@@ -170,14 +170,18 @@ fn a_save_is_confirmed_by_a_new_settled_file_at_the_exact_slot_path() {
 
 #[test]
 fn the_verification_set_puts_edits_first_spreads_live_bytes_and_needs_enough() {
-    let base = 0x4000;
+    const PAGE: [Span; 1] = [Span {
+        start: 0x4000,
+        end: 0x4100,
+    }];
+    let (ram, base) = (RamMap(&PAGE), 0x4000);
     let before = vec![0u8; 0x100];
     let mut after = before.clone();
     for i in (0..0x100).step_by(2) {
         after[i] = 1;
     }
     after[0x10] = 9;
-    let set = verification_set(base, &before, &after, &[0x4010, 0x4011]).unwrap();
+    let set = verification_set(ram, &before, &after, &[0x4010, 0x4011]).unwrap();
     assert_eq!(set.len(), MAX_CHECK_BYTES);
     assert_eq!(
         &set[..2],
@@ -187,8 +191,41 @@ fn the_verification_set_puts_edits_first_spreads_live_bytes_and_needs_enough() {
     assert!(set[2..].iter().all(|&(a, v)| (a - base) % 2 == 0 && v == 1));
     // Spread over the whole range, not the first 30.
     assert!(set.last().unwrap().0 > base + 0xc0, "{set:x?}");
+    // Many edits: all are checked, with room kept for live bytes.
+    let many: Vec<u32> = (0x4000..0x4018).collect();
+    let set = verification_set(ram, &before, &after, &many).unwrap();
+    assert_eq!(set.len(), MAX_CHECK_BYTES);
+    assert!(many.iter().all(|e| set.iter().any(|(a, _)| a == e)));
     // Too little live state: no set (nothing would prove a restore).
     let mut quiet = before.clone();
     quiet[5] = 1;
-    assert_eq!(verification_set(base, &before, &quiet, &[0x4010]), None);
+    assert_eq!(verification_set(ram, &before, &quiet, &[0x4010]), None);
+}
+
+#[test]
+fn regions_that_do_not_touch_are_read_and_addressed_by_themselves() {
+    const APART: [Span; 2] = [
+        Span {
+            start: 0x1000,
+            end: 0x1003,
+        },
+        Span {
+            start: 0x9000,
+            end: 0x9002,
+        },
+    ];
+    let ram = RamMap(&APART);
+    assert_eq!(ram.len(), 5);
+    assert_eq!(
+        ram.reads(2),
+        vec![(0x1000, 0, 2), (0x1002, 2, 1), (0x9000, 3, 2)],
+        "no read crosses a region's end"
+    );
+    assert_eq!(ram.index(0x1002), Some(2));
+    assert_eq!(ram.index(0x1003), None);
+    assert_eq!(ram.index(0x9001), Some(4));
+    assert_eq!(
+        ram.addresses().collect::<Vec<_>>(),
+        vec![0x1000, 0x1001, 0x1002, 0x9000, 0x9001]
+    );
 }
