@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn url_user_info_split_headers_and_more_names_are_redacted() {
         let r = redact_credentials(
-            "fetch https://alice:pw1@dav.example/x and ftp://bob@h.example\n\
+            "fetch https://alice:pw@dav.example/x and ftp://bob@h.example\n\
              Authorization:\n\
              Bearer abc.def\n\
              after the header\n\
@@ -295,9 +295,7 @@ mod tests {
              cfg api_key = k1\n\
              pwd=p2\n",
         );
-        for secret in [
-            "alice", "pw1", "bob", "abc.def", "hunter3", "t1", "k1", "p2",
-        ] {
+        for secret in ["alice", "pw", "bob", "abc.def", "hunter3", "t1", "k1", "p2"] {
             assert!(!r.contains(secret), "{secret}: {r}");
         }
         assert!(r.contains("https://[removed]@dav.example/x"), "{r}");
