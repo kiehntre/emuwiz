@@ -535,20 +535,15 @@ mod audit_population {
         let w = world(0);
         // No platform, Arcade, or no catalogue: the games-only folder walk.
         assert_eq!(
-            super::super::super::audit_targets_for(None, &w.folder, Some(&w.db), false),
+            super::super::super::audit_targets_for(None, &w.folder, Some(&w.db), None),
             AuditTargets::FolderWalkGamesOnly
         );
         assert_eq!(
-            super::super::super::audit_targets_for(Some("Arcade"), &w.folder, Some(&w.db), false),
+            super::super::super::audit_targets_for(Some("Arcade"), &w.folder, Some(&w.db), None),
             AuditTargets::FolderWalkGamesOnly
         );
         assert_eq!(
-            super::super::super::audit_targets_for(
-                Some("Game Boy Advance"),
-                &w.folder,
-                None,
-                false
-            ),
+            super::super::super::audit_targets_for(Some("Game Boy Advance"), &w.folder, None, None),
             AuditTargets::FolderWalkGamesOnly
         );
         // A platform with a catalogue uses exactly its rows.
@@ -556,7 +551,7 @@ mod audit_population {
             Some("Game Boy Advance"),
             &w.folder,
             Some(&w.db),
-            false,
+            None,
         ) else {
             panic!("a catalogued platform audits its catalogue rows");
         };
@@ -564,7 +559,7 @@ mod audit_population {
         assert_eq!(targets.catalogue_rows_unavailable, 0);
         // A different platform has no rows here: an empty population, not a walk.
         let AuditTargets::Catalogue(none) =
-            super::super::super::audit_targets_for(Some("SNES"), &w.folder, Some(&w.db), false)
+            super::super::super::audit_targets_for(Some("SNES"), &w.folder, Some(&w.db), None)
         else {
             panic!("an assigned platform never silently becomes a folder walk");
         };
@@ -595,7 +590,7 @@ mod audit_population {
             Some("Game Boy Advance"),
             &w.folder,
             Some(&w.db),
-            false,
+            None,
         ) else {
             panic!("catalogue targets");
         };

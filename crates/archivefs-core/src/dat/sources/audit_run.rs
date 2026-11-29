@@ -1317,7 +1317,10 @@ fn collect_loose_file_evidence(
             });
         let mut count = super::audit_targets::RemoteCount::default();
         for path in &skipped {
-            count.add(std::fs::metadata(path).map_or(0, |m| m.len()));
+            count.add(
+                std::fs::metadata(path)
+                    .map_or(0, |m| super::audit_targets::read_volume(path, m.len())),
+            );
         }
         if remote != RemoteFiles::Confirmed(count) {
             scan.files = kept;

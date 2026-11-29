@@ -937,7 +937,10 @@ pub fn check_candidates_with(
             if !read_remote {
                 out.remote.push(RemoteCandidate {
                     archive_id: candidate.archive_id,
-                    bytes: metadata.len(),
+                    bytes: crate::dat::sources::audit_targets::read_volume(
+                        &candidate.path,
+                        metadata.len(),
+                    ),
                 });
                 continue;
             }

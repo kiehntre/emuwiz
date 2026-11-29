@@ -63,7 +63,7 @@ pub struct AuditPopulation {
     /// Files on network or archive-mounted storage that were not read
     /// ([`RemoteFiles`]). Neither failed nor unmatched: simply not checked.
     pub remote_skipped: usize,
-    /// Their size on disk.
+    /// What checking them can read ([`read_volume`]).
     pub remote_skipped_bytes: u64,
 }
 
@@ -102,12 +102,26 @@ impl RemoteFiles {
     }
 }
 
-/// The bytes of remote storage reading the game `path` reads, its disc
+/// How many bytes one check of a file of `len` bytes can read. An archive is
+/// read as a file and again for its members, a file with a removable header
+/// once more without it.
+pub fn read_volume(path: &Path, len: u64) -> u64 {
+    let twice = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["zip", "7z", "nes", "unh", "fds", "lnx", "lyx", "a78"]
+                .contains(&extension.to_ascii_lowercase().as_str())
+        });
+    len.saturating_mul(if twice { 2 } else { 1 })
+}
+
+/// The bytes of remote storage checking the game `path` reads, its disc
 /// tracks included; `None` when it reads none. A remote disc sheet is opened
 /// for its tracks only with `open_remote`.
 pub fn remote_cost(path: &Path, open_remote: bool) -> Option<u64> {
     use crate::identity_source::hashing::is_remote;
-    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| read_volume(path, m.len()));
     let own = is_remote(path);
     let tracks: Vec<PathBuf> = if own && !open_remote {
         Vec::new()
@@ -123,7 +137,8 @@ pub fn remote_cost(path: &Path, open_remote: bool) -> Option<u64> {
     (own || !tracks.is_empty()).then(|| read + if own { size(path) } else { 0 })
 }
 
-/// Games on network or archive-mounted storage, and their size on disk.
+/// Games on network or archive-mounted storage, and how many bytes checking
+/// them can read ([`read_volume`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct RemoteCount {
     pub games: usize,

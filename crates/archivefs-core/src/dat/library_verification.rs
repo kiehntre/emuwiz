@@ -22,6 +22,7 @@ use super::sources::audit_run::{
 };
 use super::sources::audit_targets::{
     AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, catalogue_audit_targets_with,
+    read_volume,
 };
 use crate::Database;
 use crate::database::PersistedArchive;
@@ -694,14 +695,18 @@ fn preview_verification(
         // Last, so only games this check could otherwise read are counted.
         if crate::identity_source::hashing::is_remote(&path) {
             if !reads_remote(row.id) {
-                preview.remote_skipped.add(metadata.len());
+                preview
+                    .remote_skipped
+                    .add(read_volume(&path, metadata.len()));
                 preview.exclusions.push(VerificationExclusion {
                     path,
                     reason: REMOTE_NOT_READ.into(),
                 });
                 continue;
             }
-            preview.remote_included.add(metadata.len());
+            preview
+                .remote_included
+                .add(read_volume(&path, metadata.len()));
             remote_files.insert(path.clone());
         }
         preview.bytes += metadata.len();

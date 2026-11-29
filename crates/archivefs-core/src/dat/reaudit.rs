@@ -235,7 +235,12 @@ impl ReauditPlan {
             current: self.current,
             not_applicable: self.not_applicable(),
             skipped: self.skipped(),
-            skipped_remote: self.remote_skipped().games,
+            // Saved results here, like the other counts; a game can have several.
+            skipped_remote: self
+                .blocked
+                .iter()
+                .filter(|blocked| blocked.block == ReauditBlock::RemoteStorage)
+                .count(),
             eligible: self.games(),
             not_reached: self.games(),
             ..Default::default()
@@ -1207,7 +1212,11 @@ fn run_set(
         group_only: false,
         settled_notes: Vec::new(),
     };
-    let reads_remote = set.iter().any(|item| item.remote);
+    let remote: BTreeSet<i64> = set
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect();
     let mut plain_retry_used = false;
     loop {
         if rows.is_empty() {
@@ -1276,8 +1285,22 @@ fn run_set(
                     }
                     !(own || beside)
                 });
-                // Never a second remote read the person did not confirm.
-                let retrying = !reads_remote && (dropped_now > 0 || !plain_retry_used);
+                // Never a second remote read the person did not confirm: when
+                // a file changed, only the local games are tried again.
+                let retrying = dropped_now > 0 || (remote.is_empty() && !plain_retry_used);
+                if dropped_now > 0 {
+                    rows.retain(|id, path| {
+                        let again = !remote.contains(id);
+                        if !again {
+                            outcome.dropped.push((
+                                *id,
+                                path.clone(),
+                                "Another file checked with it changed, so it was not read again; check it again later".into(),
+                            ));
+                        }
+                        again
+                    });
+                }
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }
@@ -1693,7 +1716,11 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
-    let reads_remote = set.iter().any(|item| item.remote);
+    let remote: BTreeSet<i64> = set
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect();
     let mut plain_retry_used = false;
     let screen = loop {
         if rows.is_empty() {
@@ -1746,8 +1773,22 @@ fn run_pool_set(
                     !(own || beside)
                 });
                 let dropped_now = before - rows.len();
-                // Never a second remote read the person did not confirm.
-                let retrying = !reads_remote && (dropped_now > 0 || !plain_retry_used);
+                // Never a second remote read the person did not confirm: when
+                // a file changed, only the local games are tried again.
+                let retrying = dropped_now > 0 || (remote.is_empty() && !plain_retry_used);
+                if dropped_now > 0 {
+                    rows.retain(|id, path| {
+                        let again = !remote.contains(id);
+                        if !again {
+                            outcome.dropped.push((
+                                *id,
+                                path.clone(),
+                                "Another file checked with it changed, so it was not read again; check it again later".into(),
+                            ));
+                        }
+                        again
+                    });
+                }
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }

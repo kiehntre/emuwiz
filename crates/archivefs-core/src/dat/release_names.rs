@@ -287,19 +287,28 @@ fn language_code(code: &str) -> Option<&'static str> {
 fn is_publisher(text: &str) -> bool {
     let words: Vec<&str> = text.split(',').map(str::trim).collect();
     let first = text.split(' ').next().unwrap_or("");
-    all(&words, region_word).is_none()
+    let version = first
+        .strip_prefix('v')
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    !version
+        && all(&words, region_word).is_none()
         && all(&words, language_code).is_none()
         && ![
             "alt",
             "beta",
+            "debug",
             "demo",
             "hack",
+            "kiosk",
             "pirate",
+            "preview",
+            "program",
             "promo",
             "proto",
             "prototype",
             "rev",
             "sample",
+            "test",
             "unl",
         ]
         .contains(&first)
@@ -572,6 +581,7 @@ mod tests {
             ("Game (1994-08-12) (Beta)", "Game (USA)"),
             ("Game (Demo) (1995) (Rev 1)", "Game (Demo)"),
             ("Game (1994) (Japan)", "Game (USA)"),
+            ("Game (1994) (v1.1)", "Game (USA)"),
         ] {
             assert!(!same(a, b), "{a} | {b}");
         }
