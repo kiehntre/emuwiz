@@ -58,14 +58,14 @@ not PlayStation or PlayStation 2). For now each disc track must be 64 MiB or
 smaller, a cautious limit rather than a compatibility finding: reading backwards
 in a zipped track starts again at its beginning, which can pause a game. A larger
 Saturn disc can be prepared as a verified copy from the game's own page instead.
-
-Unusual ZIPs: a cartridge ZIP with data before or after it can be played. A zipped CD32 or
-Saturn disc must have its directory exactly where its end record says; data before, after or
-between its parts is refused, for direct play and for preparation alike, on any storage.
 A `.7z` whose file list is itself compressed, as most with several files are,
 is not opened. It needs save folders outside the game's own folder. Floppy and
 other writable disk images are not mounted, because games save into them.
 Cheats and multi-disc play are not available this way.
+
+Unusual ZIPs: a cartridge ZIP with data before or after it can be played. A zipped CD32 or
+Saturn disc must have its directory exactly where its end record says; data before, after or
+between its parts is refused, for direct play and for preparation alike, on any storage.
 
 For the implementation reference, see the [launch module](../crates/archivefs-core/src/launch/mod.rs)
 and [adapter support matrix](ADAPTER_SUPPORT_MATRIX.md).
