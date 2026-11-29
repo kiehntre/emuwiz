@@ -22,6 +22,7 @@ fn file(id: i64, platform: &str, stem: &str) -> GameInput {
         path: format!("/games/{id}-{stem}.zip").into(),
         platform: Some(platform.into()),
         missing: false,
+        size: None,
         verified: Vec::new(),
     }
 }
@@ -472,7 +473,7 @@ fn copies_are_not_editions_and_nothing_is_dropped() {
     assert_eq!(work.file_count(), 3);
     let europe = work.edition_of(9).unwrap();
     assert_eq!(work.edition_of(1), Some(europe));
-    assert_eq!(work.editions[europe].extra_copies(), 1);
+    assert_eq!(work.editions[europe].checked_copies(), 1);
     assert_eq!(work.editions[europe].content.len(), 1);
     // One edition with two copies is still one row.
     let alone = index_with(
@@ -582,7 +583,7 @@ fn arcade_evidence() -> Evidence {
             ArcadeSetFile {
                 set_name: set.into(),
                 complete,
-                dependencies: true,
+                dependencies: Some(true),
             },
         );
         evidence.arcade_sets.insert(
@@ -1000,7 +1001,7 @@ fn arcade_family(sets: &[(&str, &str, &str)]) -> (Vec<GameInput>, Evidence) {
             ArcadeSetFile {
                 set_name: set.to_string(),
                 complete: true,
-                dependencies: true,
+                dependencies: Some(true),
             },
         );
         evidence.arcade_sets.insert(
@@ -1323,7 +1324,7 @@ fn arcade_playability_comes_before_every_preference() {
     // MAME not asked: the catalogue audit's own dependencies count instead.
     evidence.installed_mame = None;
     evidence.arcade_checks.clear();
-    evidence.arcade_files.get_mut(&2).unwrap().dependencies = false;
+    evidence.arcade_files.get_mut(&2).unwrap().dependencies = Some(false);
     assert_eq!(shown(&evidence).0, "Zed (US) [zedu]");
 }
 
@@ -1443,4 +1444,404 @@ fn file_lookups_stop_when_asked_or_late_and_never_give_half_an_answer() {
     done.set(0);
     let late = check_sets(sets(), Instant::now(), &|| false, look);
     assert_eq!((late, done.get()), (Err(Unfinished::Late), 0));
+}
+
+fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
+    let path = std::path::PathBuf::from(path);
+    GameInput {
+        id,
+        file_stem: path.file_stem().unwrap().to_string_lossy().into_owned(),
+        path,
+        platform: Some(platform.into()),
+        missing: false,
+        size: Some(size),
+        verified: Vec::new(),
+    }
+}
+
+fn suggested(games: &[GameInput], evidence: &Evidence) -> EditionIndex {
+    let off = index_with(games, evidence, Options::default());
+    let on = index_with(
+        games,
+        evidence,
+        Options {
+            suggested: true,
+            ..Options::default()
+        },
+    );
+    // What the catalogues say is never changed by suggestions.
+    for work in &off.works {
+        let first = work.editions[0].first_game();
+        let same = on.work(first).unwrap();
+        assert_eq!(
+            (same.kind, shown_names(same)),
+            (work.kind, shown_names(work))
+        );
+    }
+    let files: usize = on.works.iter().map(Work::file_count).sum();
+    assert_eq!(
+        files + on.alone.len(),
+        games.len(),
+        "no file is lost or repeated"
+    );
+    on
+}
+
+fn together(index: &EditionIndex, left: i64, right: i64) -> bool {
+    index.work_index(left).is_some() && index.work_index(left) == index.work_index(right)
+}
+
+fn evidence_of(index: &EditionIndex, game: i64) -> FileEvidence {
+    index
+        .work(game)
+        .unwrap()
+        .editions
+        .iter()
+        .flat_map(|edition| &edition.files)
+        .find(|file| file.game == game)
+        .unwrap()
+        .evidence
+}
+
+#[test]
+fn same_name_files_are_copies_by_name_and_never_called_identical() {
+    let gb = "Game Boy Advance";
+    let mut games = vec![
+        sized(1, gb, "/a/No Region Name.gba", 10),
+        sized(2, gb, "/b/no region  name.gba", 10),
+        sized(3, gb, "/c/No Region Name.zip", 7),
+        sized(4, gb, "/d/Other Name.gba", 10),
+        sized(5, gb, "/e/No Region Name.gba", 10),
+    ];
+    games[4].missing = true;
+    games.insert(0, games[4].clone());
+    games.pop();
+    let on = suggested(&games, &Evidence::default());
+    let work = on.work(1).unwrap();
+    assert!(work.kind == WorkKind::Suggested && work.work_ref.is_none());
+    assert_eq!(
+        (work.editions.len(), work.file_count(), work.missing_count()),
+        (1, 4, 1)
+    );
+    assert_eq!(
+        work.editions[0].first_game(),
+        1,
+        "a missing record never leads"
+    );
+    assert_eq!(evidence_of(&on, 2), FileEvidence::SameNameAndSize);
+    assert_eq!(evidence_of(&on, 5), FileEvidence::SameNameAndSize);
+    assert_eq!(evidence_of(&on, 3), FileEvidence::SuspectedCopy);
+    assert_eq!(work.editions[0].checked_copies(), 0);
+    assert_eq!(on.alone_reason(4), Some(Alone::UnclearName));
+    assert_eq!(on.systems[gb].missing, 1);
+    // Spectrum, Arcade and files with no system stay out.
+    for system in ["ZX Spectrum", "Arcade"] {
+        let games = [
+            sized(1, system, "/a/Same.tap", 9),
+            sized(2, system, "/b/Same.tap", 9),
+        ];
+        assert!(suggested(&games, &Evidence::default()).works.is_empty());
+    }
+}
+
+#[test]
+fn files_the_catalogues_know_differ_are_not_called_copies() {
+    let mut games = [
+        sized(1, "Atari ST", "/a/Same.st", 9),
+        sized(2, "Atari ST", "/b/Same.st", 9),
+    ];
+    for (game, sha1) in games.iter_mut().zip(["aa", "bb"]) {
+        game.verified = vec![VerifiedEntry {
+            source_id: "unlinked".into(),
+            game_name: format!("Same {sha1}"),
+            rom_name: None,
+            sha1: Some(sha1.into()),
+        }];
+    }
+    let on = suggested(&games, &Evidence::default());
+    assert_eq!(evidence_of(&on, 1), FileEvidence::SuggestedName);
+    assert_eq!(evidence_of(&on, 2), FileEvidence::SuggestedName);
+}
+
+#[test]
+fn a_copy_of_a_verified_file_joins_it_by_name_and_size_only() {
+    let names = ["Zed (USA, Europe)", "Zed (Japan)"];
+    let mut games = all_verified(&names);
+    games[0].file_stem = "Zed Classic (NA)".into();
+    games[0].size = Some(50);
+    games.push(sized(10, "Game Boy", "/m/Zed Classic (NA).gb", 50));
+    games.push(sized(11, "Game Boy", "/m/x/Zed Classic (NA).gb", 51));
+    games.push(sized(12, "Game Boy", "/n/Zed (NA).gb", 4));
+    let on = suggested(&games, &family(&names));
+    assert!(together(&on, 1, 10) && together(&on, 1, 12));
+    assert!(!together(&on, 1, 11), "another size, and another title");
+    assert_eq!(evidence_of(&on, 10), FileEvidence::SameNameAndSize);
+    let work = on.work(1).unwrap();
+    assert_eq!(work.edition_of(10), work.edition_of(1));
+    assert_eq!(work.editions[work.edition_of(1).unwrap()].content.len(), 1);
+    assert_eq!(work.kind, WorkKind::Catalogue);
+}
+
+#[test]
+fn short_regions_and_copy_numbers_are_read() {
+    let games = [
+        sized(1, "N64", "/a/Worms (U) [!].z64", 1),
+        sized(2, "N64", "/a/Worms (U) [!] (copy 1).z64", 1),
+        sized(3, "N64", "/a/Worms (E) [!].z64", 2),
+        sized(4, "N64", "/a/Worms 2 (JU).z64", 2),
+        sized(5, "N64", "/a/Worms (copy that).z64", 2),
+    ];
+    let on = suggested(&games, &Evidence::default());
+    assert!(together(&on, 1, 2) && together(&on, 1, 3));
+    assert!(!together(&on, 1, 4) && !together(&on, 1, 5));
+    assert_eq!(evidence_of(&on, 2), FileEvidence::SuspectedCopy);
+    assert_eq!(shown_names(on.work(1).unwrap()), ["Worms (E) [!]"]);
+    assert_eq!(edition_tokens("Zed (NA, Rev 1)").regions, ["North America"]);
+    assert!(edition_tokens("Zed (NA)").languages.is_empty());
+    assert_eq!(
+        edition_tokens("Zed (English Translated)").class,
+        EditionClass::Translation
+    );
+}
+
+#[test]
+fn whdload_names_group_variants_and_nothing_else() {
+    let names = [
+        "BaseJumpers_v2.1b_1799",
+        "BaseJumpers_v2.1b_CD32",
+        "BaseJumpers_v1.0_AGA_1MB_De_0012",
+        "BaseJumpers2_v1.0_0013",
+        "BaseJumpers_v1.0_DataDisk_0014",
+        "BaseJumpers",
+    ];
+    let mut games: Vec<GameInput> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| sized(at as i64 + 1, "Amiga", &format!("/a/{name}.lha"), at as u64))
+        .collect();
+    games.push(sized(9, "Amiga", "/b/BaseJumpers_v2.1b_1799.hdf", 99));
+    let on = suggested(&games, &Evidence::default());
+    assert!(together(&on, 1, 2) && together(&on, 1, 3) && together(&on, 1, 9));
+    for other in [4, 5, 6] {
+        assert!(!together(&on, 1, other), "{other}");
+    }
+    assert_eq!(evidence_of(&on, 9), FileEvidence::SuspectedCopy);
+}
+
+#[test]
+fn computer_sets_group_inside_their_game_folder_only() {
+    let x = "Sharp X68000";
+    let games = [
+        sized(1, x, "/r/Ys (Falcom)/Ys [FD].zip", 1),
+        sized(2, x, "/r/Ys (Falcom)/Ys [FD] [Set 1].zip", 2),
+        sized(3, x, "/r/Ys (Falcom)/Ys (demo) [HD] [a].zip", 3),
+        sized(4, x, "/r/Ys (Falcom)/Ys [extras].zip", 4),
+        sized(5, x, "/r/Ys (Falcom)/Ys (Vol. 2) [FD].zip", 5),
+        sized(6, x, "/r/Ys (Other)/Ys [CT].zip", 6),
+        sized(7, x, "/other/Ys (Falcom)/Ys [FD].zip", 1),
+    ];
+    let on = suggested(&games, &Evidence::default());
+    for same in [2, 3, 4, 7] {
+        assert!(together(&on, 1, same), "{same}");
+    }
+    assert!(!together(&on, 1, 5) && !together(&on, 1, 6));
+    assert_eq!(evidence_of(&on, 7), FileEvidence::SameNameAndSize);
+    let work = on.work(1).unwrap();
+    assert_eq!(shown_names(work), ["Ys [FD]"]);
+    assert_eq!(
+        work.not_chosen(work.edition_of(4).unwrap()),
+        Some("Not shown first: extras, not the game itself")
+    );
+}
+
+#[test]
+fn catalogue_links_suggest_by_entry_name_and_contradictions_join_nothing() {
+    let nes = "NES";
+    let entries = [
+        entry("Akumajou (Japan)", None),
+        entry("Castle (USA)", Some("Akumajou (Japan)")),
+        entry("Pocket GT (USA)", None),
+        entry("Pocket GT (Japan)", None),
+    ];
+    let mut evidence = Evidence {
+        name_catalogues: Some(HashMap::from([(
+            nes.to_string(),
+            vec![Catalogue::from_games("N".into(), &entries)],
+        )])),
+        ..Evidence::default()
+    };
+    let games = [
+        sized(1, nes, "/a/Akumajou (Japan).zip", 1),
+        sized(2, nes, "/a/Castle (USA).zip", 2),
+        sized(3, nes, "/a/Castle (USA) (Beta).zip", 3),
+        sized(4, nes, "/a/Pocket GT (USA).zip", 4),
+        sized(5, nes, "/a/Pocket GT (Japan).zip", 5),
+        sized(6, nes, "/a/Pocket GT (Europe).zip", 6),
+    ];
+    let on = suggested(&games, &evidence);
+    assert!(together(&on, 1, 2) && together(&on, 1, 3));
+    let work = on.work(1).unwrap();
+    assert!(work.kind == WorkKind::Suggested && work.work_ref.is_none());
+    assert_eq!(evidence_of(&on, 2), FileEvidence::SuggestedName);
+    assert!(!together(&on, 4, 5));
+    assert_eq!(on.alone_reason(6), Some(Alone::Ambiguous));
+    // Two catalogues that disagree settle nothing.
+    let other = [
+        entry("Castle (USA)", None),
+        entry("Castle (Alt)", Some("Castle (USA)")),
+    ];
+    evidence
+        .name_catalogues
+        .as_mut()
+        .unwrap()
+        .get_mut(nes)
+        .unwrap()
+        .push(Catalogue::from_games("M".into(), &other));
+    let on = suggested(&games, &evidence);
+    assert!(!together(&on, 1, 2));
+    assert_eq!(on.alone_reason(2), Some(Alone::Ambiguous));
+}
+
+#[test]
+fn a_record_of_a_missing_file_is_never_the_version_shown_while_one_is_there() {
+    let mut games = vec![
+        sized(1, "PSX", "/a/Zed (Europe).chd", 1),
+        sized(2, "PSX", "/a/Zed (Japan).chd", 2),
+        sized(3, "PSX", "/a/Yak (NA) (Disc 1 of 2).chd", 3),
+        sized(4, "PSX", "/b/Yak (NA) (Disc 1 of 2).chd", 3),
+        sized(5, "PSX", "/a/Yak (NA) (Disc 2 of 2).chd", 4),
+        sized(6, "PSX", "/a/Yak (JP).chd", 5),
+        sized(7, "PSX", "/a/Gone (JP).chd", 5),
+        sized(8, "PSX", "/a/Gone (NA).chd", 5),
+    ];
+    for at in [0, 6, 7] {
+        games[at].missing = true;
+    }
+    let on = suggested(&games, &Evidence::default());
+    assert_eq!(shown_names(on.work(1).unwrap()), ["Zed (Japan)"]);
+    assert_eq!(on.work(1).unwrap().available_editions(), 1);
+    // Two files of one name and size stand for one disc, not a conflict.
+    let yak = on.work(3).unwrap();
+    assert!(!yak.editions[yak.edition_of(3).unwrap()].duplicate_disc);
+    assert_eq!(on.work(7).unwrap().available_editions(), 0);
+}
+
+#[test]
+fn a_choice_waits_quietly_while_its_game_has_no_other_version() {
+    let names = ["Zed (Europe)", "Zed (USA)"];
+    let dat = family(&names);
+    let all = all_verified(&names);
+    let on = index_with(&all, &dat, Options::default());
+    let work = on.work(1).unwrap();
+    let (work_ref, edition) = pin_for(work, work.edition_of(2).unwrap()).unwrap();
+    let pin = preferences::Pin {
+        id: "pin-1".into(),
+        work: work_ref,
+        edition,
+        created_at: String::new(),
+    };
+    let alone = build_index(&all[1..], &dat, Options::default(), &[pin.clone()]);
+    assert!(alone.pin_problems.is_empty());
+    let gone = build_index(&all[..1], &dat, Options::default(), &[pin]);
+    assert_eq!(gone.pin_problems.len(), 1);
+}
+
+#[test]
+fn dependencies_that_were_not_settled_are_uncertain_not_missing() {
+    let mut evidence = arcade_evidence();
+    for file in evidence.arcade_files.values_mut() {
+        file.dependencies = None;
+    }
+    let file = evidence
+        .arcade_files
+        .values()
+        .find(|file| file.complete)
+        .unwrap();
+    assert_eq!(arcade_runs(&evidence, file), Some(Playability::Uncertain));
+}
+
+#[test]
+fn installed_catalogues_are_read_for_names_by_the_system_their_header_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut sources = HashMap::new();
+    for (id, header, body) in [
+        (
+            "nes",
+            "Nintendo - Nintendo Entertainment System",
+            r#"<game name="A (Japan)"><rom name="a" size="1" crc="00000001"/></game><game name="B (USA)" cloneof="A (Japan)"><rom name="b" size="1" crc="00000002"/></game>"#,
+        ),
+        (
+            "flat",
+            "Nintendo - Game Boy",
+            r#"<game name="C"><rom name="c" size="1" crc="00000003"/></game>"#,
+        ),
+        (
+            "tosec",
+            "Nintendo - Game Boy - TOSEC",
+            r#"<game name="D"/><game name="E" cloneof="D"/>"#,
+        ),
+    ] {
+        let path = folder.path().join(format!("{id}.dat"));
+        std::fs::write(&path, format!(r#"<?xml version="1.0"?><datafile><header><name>{header}</name></header>{body}</datafile>"#)).unwrap();
+        sources.insert(
+            id.to_string(),
+            crate::dat::configured_catalogues::ConfiguredCatalogue {
+                reference: crate::dat::catalogue_selection::CatalogueRef::local(id),
+                source_id: id.into(),
+                display_name: id.into(),
+                path,
+                kind: crate::dat::sources::DatSourceKind::File,
+                sha256: None,
+                revision: None,
+            },
+        );
+    }
+    let systems = std::collections::HashSet::from(["NES".to_string(), "Game Boy".to_string()]);
+    let mut notes = Vec::new();
+    let found = load::load_name_catalogues(&sources, &systems, &mut notes, &|| false).unwrap();
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["NES"]);
+    assert!(load::load_name_catalogues(&sources, &systems, &mut notes, &|| true).is_none());
+    assert!(notes.is_empty());
+}
+
+#[test]
+fn a_missing_verified_file_never_outranks_a_playable_copy_by_name() {
+    let names = ["Zed (Europe)", "Zed (Japan)"];
+    let mut games = all_verified(&names);
+    games[0].missing = true;
+    games[0].size = Some(50);
+    games.push(sized(10, "Game Boy", "/m/Zed (USA).gb", 9));
+    // Both checked files gone: the playable one by name is shown.
+    games[1].missing = true;
+    let on = suggested_only(&games, &family(&names));
+    let work = on.work(1).unwrap();
+    assert_eq!(shown_names(work), ["Zed (USA)"]);
+    assert!(!work.editions[work.shown()[0]].files[0].missing);
+    // A copy of a missing checked file leads its version, as a name only.
+    games.push(sized(
+        11,
+        "Game Boy",
+        &format!("/m/{}.gb", games[0].file_stem),
+        50,
+    ));
+    let on = suggested_only(&games, &family(&names));
+    let work = on.work(1).unwrap();
+    let edition = &work.editions[work.edition_of(1).unwrap()];
+    assert_eq!(edition.first_game(), 11);
+    assert_eq!(edition.evidence, FileEvidence::SameNameAndSize);
+    assert!(
+        edition.content.is_empty(),
+        "nothing to check a saved choice against"
+    );
+}
+
+fn suggested_only(games: &[GameInput], evidence: &Evidence) -> EditionIndex {
+    index_with(
+        games,
+        evidence,
+        Options {
+            suggested: true,
+            ..Options::default()
+        },
+    )
 }

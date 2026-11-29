@@ -639,3 +639,25 @@ fn virgin_source_binding_refuses_changed_root_and_changed_catalogue_epoch() {
     assert!(db.confirm_source_rebind(&review).is_err());
     assert!(db.source_binding(source.id).unwrap().is_none());
 }
+
+#[test]
+fn storage_that_is_away_or_replaced_is_not_confirmed() {
+    use crate::catalogue_health::storage_not_confirmed;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("games");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.zip"), b"game").unwrap();
+    let mut db = Database::open_or_create(temp.path().join("db")).unwrap();
+    let config = config(vec![root.clone()], temp.path());
+    scan_and_persist(&mut db, &config, "initial").unwrap();
+    assert!(storage_not_confirmed(&db).unwrap().is_empty());
+    let away = temp.path().join("away");
+    fs::rename(&root, &away).unwrap();
+    assert_eq!(storage_not_confirmed(&db).unwrap(), [root.clone()]);
+    // An empty folder where the storage was is not that storage.
+    fs::create_dir(&root).unwrap();
+    assert_eq!(storage_not_confirmed(&db).unwrap(), [root.clone()]);
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&away, &root).unwrap();
+    assert!(storage_not_confirmed(&db).unwrap().is_empty());
+}

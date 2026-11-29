@@ -31,6 +31,8 @@ pub enum EditionClass {
     /// A hack, crack, trainer or other modification.
     Hack,
     Pirate,
+    /// Manuals, scans or music that come with a game.
+    Extras,
 }
 
 impl EditionClass {
@@ -42,6 +44,7 @@ impl EditionClass {
             Self::Translation => "Fan translation",
             Self::Hack => "Hack or modified copy",
             Self::Pirate => "Pirate release",
+            Self::Extras => "Extras, not the game itself",
         }
     }
 }
@@ -85,6 +88,7 @@ const USUALLY_ENGLISH: &[&str] = &[
     "Europe",
     "World",
     "USA",
+    "North America",
     "United Kingdom",
     "Australia",
     "Canada",
@@ -112,7 +116,7 @@ impl EditionTokens {
 }
 
 /// Top-level `(…)` and `[…]` groups as (start, end, inner text, bracketed).
-fn groups(name: &str) -> Vec<(usize, usize, &str, bool)> {
+pub(super) fn groups(name: &str) -> Vec<(usize, usize, &str, bool)> {
     let mut found = Vec::new();
     let mut open: Option<(usize, u8, u8, usize)> = None;
     for (at, byte) in name.bytes().enumerate() {
@@ -223,6 +227,14 @@ fn is_flag(inner: &str, flag: &str) -> bool {
     rest.is_empty() || rest.starts_with(' ')
 }
 
+/// A dump flag that is still the same release: `[!]`, `[a]`, `[b2]`, `[o1]`.
+pub(super) fn is_dump_flag(inner: &str) -> bool {
+    inner == "!"
+        || ["a", "b", "f", "o", "u", "v"]
+            .iter()
+            .any(|flag| is_flag(inner, flag))
+}
+
 fn read_bracket(inner: &str, tokens: &mut EditionTokens) {
     let translation = inner
         .strip_prefix("tr ")
@@ -244,7 +256,14 @@ fn read_bracket(inner: &str, tokens: &mut EditionTokens) {
             return;
         }
     }
-    if inner == "!" {
+    if inner.eq_ignore_ascii_case("extras") {
+        tokens.class = EditionClass::Extras;
+    } else if inner
+        .strip_prefix("Set ")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    {
+        tokens.alternate = true;
+    } else if inner == "!" {
         tokens.good_dump = true;
     } else if ["cr", "h", "t", "m"]
         .iter()
@@ -286,6 +305,22 @@ fn tosec_country(code: &str) -> Option<&'static str> {
         "KR" => "Korea",
         "CN" => "China",
         "TW" => "Taiwan",
+        _ => return None,
+    })
+}
+
+/// Short region codes: `(NA)`, and the GoodTools letters and their pairs.
+fn short_regions(token: &str) -> Option<&'static [&'static str]> {
+    Some(match token {
+        "NA" => &["North America"],
+        "U" => &["USA"],
+        "E" => &["Europe"],
+        "J" => &["Japan"],
+        "W" => &["World"],
+        "UE" => &["USA", "Europe"],
+        "JU" => &["Japan", "USA"],
+        "JE" => &["Japan", "Europe"],
+        "JUE" => &["Japan", "USA", "Europe"],
         _ => return None,
     })
 }
@@ -335,6 +370,9 @@ fn read_word(token: &str, tokens: &mut EditionTokens) {
         tokens.class = tokens.class.max(EditionClass::Pirate);
     } else if lower == "hack" {
         tokens.class = tokens.class.max(EditionClass::Hack);
+    } else if lower == "english translated" {
+        tokens.class = tokens.class.max(EditionClass::Translation);
+        tokens.translation_language = Some("en".into());
     } else if lower == "alt" || lower.starts_with("alt ") {
         tokens.alternate = true;
     } else if lower.contains("virtual console")
@@ -383,6 +421,10 @@ pub fn edition_tokens(name: &str) -> EditionTokens {
         for token in inner.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             if matches!(token, "UK" | "United Kingdom") {
                 note(&mut tokens.regions, "United Kingdom");
+            } else if let Some(regions) = short_regions(token) {
+                for region in regions {
+                    note(&mut tokens.regions, region);
+                }
             } else if let Some(region) = recognized_region(token) {
                 note(&mut tokens.regions, region);
             } else if let Some(parsed) = revision(token) {

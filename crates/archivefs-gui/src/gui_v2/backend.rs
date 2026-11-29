@@ -1345,6 +1345,11 @@ pub(super) fn load_library_with_catalogues(
             std::fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         });
+    // Unknown is never treated as missing: every mark then counts as unconfirmed.
+    library.set_storage_not_confirmed(
+        &archivefs_core::catalogue_health::storage_not_confirmed(&database)
+            .unwrap_or_else(|_| vec!["/".into()]),
+    );
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
@@ -1365,19 +1370,9 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].saved_hashes = Some(hashes);
         }
     }
-    let verified_by: std::collections::HashSet<&str> = dat_evidence
-        .exact_entries
-        .values()
-        .flatten()
-        .map(|entry| entry.source_id.as_str())
-        .collect();
     library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
         database: path.to_path_buf(),
-        catalogues: sources
-            .iter()
-            .filter(|(id, _)| verified_by.contains(id.as_str()))
-            .map(|(id, source)| (id.clone(), source.clone()))
-            .collect(),
+        catalogues: sources.clone(),
         verified: dat_evidence.exact_entries,
     }));
     // Other saved DAT evidence, shown as such; never a verification.

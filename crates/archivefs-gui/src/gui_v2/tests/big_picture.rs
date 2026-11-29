@@ -351,6 +351,7 @@ fn a_missing_game_is_labelled_and_a_recording_cannot_be_launched() {
     app.artwork.index = Some(Arc::new(MediaIndex::default()));
     app.loaded = true;
     assert!(app.library.games[1].is_preservation_only(), "fixture kind");
+    app.filter.show_missing = true;
     app.enter_big_picture(&context);
     let strings = text(&settle(&context, &mut app));
     assert!(

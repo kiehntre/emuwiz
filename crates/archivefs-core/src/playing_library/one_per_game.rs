@@ -101,6 +101,7 @@ pub fn region_rank(tokens: &EditionTokens, arcade: bool) -> usize {
         .iter()
         .map(|region| match region.as_str() {
             "United Kingdom" => 0,
+            "North America" => 2, // ranked with USA
             other => REGION_ORDER
                 .iter()
                 .position(|known| *known == other)

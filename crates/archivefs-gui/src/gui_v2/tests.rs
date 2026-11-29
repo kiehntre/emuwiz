@@ -4453,6 +4453,7 @@ fn gui_v2_catalogue_projection_reconciles_aliases_unknowns_and_missing_rows() {
     assert_eq!(
         library
             .filter(&Filter {
+                show_missing: true,
                 platform: "Amiga".into(),
                 ..Default::default()
             })
@@ -7758,7 +7759,16 @@ fn a_replaced_old_row_leaves_the_game_list_but_stays_as_history() {
     for kept in [2, 3, 4, 5, 6, 7, 8] {
         assert!(ids.contains(&kept), "{kept} must stay visible: {ids:?}");
     }
-    assert_eq!(library.filter(&Filter::default()).len(), 7);
+    assert_eq!(
+        library.filter(&Filter::default()).len(),
+        5,
+        "3 and 6 are missing"
+    );
+    let with_missing = Filter {
+        show_missing: true,
+        ..Filter::default()
+    };
+    assert_eq!(library.filter(&with_missing).len(), 7);
     assert_eq!(
         library.platforms.values().sum::<usize>(),
         7,

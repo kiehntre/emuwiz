@@ -85,6 +85,7 @@ fn install(app: &mut App, view: ViewPreferences) {
         )
         .unwrap(),
     );
+    app.one_per_game.current = app.library.edition_sources.clone();
     app.one_per_game.version += 1;
 }
 
@@ -301,10 +302,12 @@ fn suggested_choices_last_for_the_session_and_write_nothing() {
     assert!(rows(&mut app, &context).contains(&5));
     let layout = frame(&context, &mut app, SIZE);
     assert!(text_pos(&layout, "Suggested · 2 versions +").is_some());
-    app.one_per_game.change_session(at, Some(6));
+    app.one_per_game.change_session(at, Some(6), &context);
+    settle(&mut app);
     assert!(rows(&mut app, &context).contains(&6));
     assert!(!rows(&mut app, &context).contains(&5));
-    app.one_per_game.change_session(at, None);
+    app.one_per_game.change_session(at, None, &context);
+    settle(&mut app);
     assert!(rows(&mut app, &context).contains(&5));
     assert!(!settings.exists());
 }
@@ -415,7 +418,7 @@ fn an_arcade_set_shows_the_catalogue_and_the_installed_mame_apart() {
             ArcadeSetFile {
                 set_name,
                 complete: true,
-                dependencies: true,
+                dependencies: Some(true),
             },
         );
     }
@@ -547,4 +550,125 @@ fn turning_the_view_off_or_reloading_stops_the_work_without_failing_it() {
     let library = app.library.clone();
     app.one_per_game.poll(&library);
     assert!(!app.one_per_game.busy() && app.one_per_game.failed.is_none());
+}
+
+fn with_missing(app: &mut App, ids: &[i64], away: &[std::path::PathBuf]) {
+    let sources = app.library.edition_sources.clone();
+    let mut library = library();
+    library.edition_sources = sources;
+    for id in ids {
+        let at = library.by_id[id];
+        library.games[at].archive.last_verified_missing_at = Some("2026-11-19".into());
+        library.games[at].attention = true;
+    }
+    library.set_storage_not_confirmed(away);
+    app.library = Arc::new(library);
+    let view = app.one_per_game.view;
+    install(app, view);
+}
+
+#[test]
+fn missing_games_are_hidden_until_asked_for_and_never_shown_first() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    with_missing(&mut app, &[1, 4], &[]);
+    let mut ids = rows(&mut app, &context);
+    ids.sort();
+    assert_eq!(
+        ids,
+        [2, 5, 6],
+        "the preferred version is missing, so another leads"
+    );
+    let layout = frame(&context, &mut app, SIZE);
+    assert!(text_pos(&layout, "2 missing games hidden").is_some());
+    press(&context, &mut app, "Show missing games");
+    let mut ids = rows(&mut app, &context);
+    ids.sort();
+    assert_eq!(ids, [2, 4, 5, 6]);
+    // Every game list keeps its records, and All Games hides them too.
+    app.one_per_game.view.enabled = false;
+    assert_eq!(app.browse_play_indices().len(), 6);
+    app.filter.show_missing = false;
+    assert_eq!(app.browse_play_indices().len(), 4);
+    app.filter.readiness = crate::gui_v2::library::ReadinessFilter::NeedsAttention;
+    assert!(app.filter.shows_missing());
+    let mut attention: Vec<i64> = app
+        .library
+        .filter(&app.filter)
+        .iter()
+        .map(|at| app.library.games[*at].archive.id)
+        .collect();
+    attention.sort();
+    assert_eq!(attention, [1, 4], "Needs attention still lists them");
+    // A saved view without the choice hides them; the choice is kept when made.
+    let saved = serde_json::to_string(&Filter::default()).unwrap();
+    assert!(!saved.contains("show_missing"));
+    let shown = serde_json::to_string(&Filter {
+        show_missing: true,
+        ..Filter::default()
+    })
+    .unwrap();
+    assert!(serde_json::from_str::<Filter>(&shown).unwrap().show_missing);
+}
+
+#[test]
+fn games_on_storage_that_is_away_are_not_hidden_as_missing() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), Default::default());
+    with_missing(&mut app, &[1, 4], &[]);
+    assert_eq!(app.library.filter(&Filter::default()).len(), 4);
+    let path = app.library.game(1).unwrap().archive.absolute_path.clone();
+    with_missing(&mut app, &[1, 4], &[path]);
+    assert_eq!(app.library.filter(&Filter::default()).len(), 5);
+    with_missing(&mut app, &[1, 4], &["/".into()]);
+    assert_eq!(app.library.filter(&Filter::default()).len(), 6);
+    assert!(app.library.known_missing.is_empty());
+}
+
+#[test]
+fn the_versions_button_is_reached_and_pressed_with_the_keyboard() {
+    for list in [false, true] {
+        let context = egui::Context::default();
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+        app.filter.list = list;
+        frame(&context, &mut app, SIZE);
+        app.browse_play.focus_game = Some(1);
+        frame(&context, &mut app, SIZE);
+        frame(&context, &mut app, SIZE);
+        let key = |app: &mut App, key: egui::Key| {
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into())),
+                        events: vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |context| app.show(context),
+                );
+            }
+        };
+        // Card, then its star and its versions button, in either order.
+        let opened = (1..=2).any(|_| {
+            key(&mut app, egui::Key::Tab);
+            let focused = app.browse_play.focused_card.map(|(_, game)| game);
+            assert_eq!(focused, Some(1), "focus stays on the same card");
+            // Only a focused versions button is pressed; the star is left alone.
+            let id = app.browse_play.focused_card.unwrap().0;
+            if Some(id) != app.one_per_game.badge_focus {
+                return false;
+            }
+            key(&mut app, egui::Key::Space);
+            rows(&mut app, &context).len() == 6
+        });
+        assert!(opened, "list {list}");
+    }
 }

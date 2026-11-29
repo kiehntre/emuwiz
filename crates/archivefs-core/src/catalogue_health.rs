@@ -40,6 +40,14 @@ pub struct SourceRootBinding {
     pub filesystem_id: Vec<u8>,
 }
 impl SourceRootBinding {
+    /// The same filesystem and folder. A disk's device number may change with a
+    /// restart; its own identity does not.
+    fn same_storage(&self, other: &Self) -> bool {
+        self == other
+            || (self.filesystem_id.iter().any(|byte| *byte != 0)
+                && (self.inode, self.filesystem_type, &self.filesystem_id)
+                    == (other.inode, other.filesystem_type, &other.filesystem_id))
+    }
     pub fn inspect(path: &Path) -> Option<Self> {
         BoundRoot::open(path).map(|root| root.binding)
     }
@@ -200,6 +208,42 @@ pub struct PathObservation {
     pub modified: Option<i64>,
     pub(crate) binding: Vec<(u64, u64)>,
     pub(crate) modified_ns: Option<i64>,
+}
+
+/// Folders whose storage cannot be shown to be there now: a source that is
+/// not available or not the storage it was bound to, and remembered nested
+/// mounts that are gone or replaced. A saved Missing mark beneath one is not
+/// confirmed now. Read-only.
+pub fn storage_not_confirmed(database: &Database) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for source in database.initial_scan_coverage(&[])? {
+        if source.state == ScanCoverageState::Removed {
+            continue;
+        }
+        let bound = match database.catalogue_source_binding(source.source_id)? {
+            Some((json, _)) => serde_json::from_str::<SourceRootBinding>(&json)
+                .ok()
+                .map(Some),
+            None => Some(None),
+        };
+        let root = path_probe::BoundRoot::open(&source.root)
+            .filter(|root| match &bound {
+                Some(Some(bound)) => root.binding.same_storage(bound),
+                Some(None) => true,
+                None => false,
+            })
+            .filter(|_| fs::read_dir(&source.root).is_ok());
+        match root {
+            Some(root) => found.extend(
+                database
+                    .preview_unproven_nested_boundaries(source.source_id, &root)?
+                    .into_iter()
+                    .map(|(path, _)| path),
+            ),
+            None => found.push(source.root),
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn source_root_identity(path: &Path) -> Option<(u64, u64)> {

@@ -118,6 +118,12 @@ pub fn apply_pins(index: &mut EditionIndex, pins: &[Pin]) {
                 .all(|wanted| content.contains(wanted))
         });
         match matching.as_slice() {
+            // Nothing else to choose from now; the choice is kept.
+            [] if pin
+                .edition
+                .content
+                .iter()
+                .all(|wanted| index.single_content.contains(wanted)) => {}
             [] => problem(no_match_reason(index, pin)),
             [(at, edition)] => {
                 let work = &index.works[*at];
@@ -361,9 +367,44 @@ fn change(
     if let Some(document) = &document {
         back_up(path, &document.bytes, generation - 1)?;
     }
-    crate::atomic_write_text(path, &contents).map_err(|error| error.to_string())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(text)?;
+    replace(path, contents.as_bytes()).map_err(text)?;
     load_at(path)
+}
+
+/// Replaces the file, never readable by anyone else at any moment.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temporary = tempfile_in(parent)?;
+    let written = temporary
+        .1
+        .write_all(bytes)
+        .and_then(|()| temporary.1.sync_all())
+        .and_then(|()| std::fs::rename(&temporary.0, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary.0);
+    }
+    written?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// A new, empty, private file. Only called while the lock is held.
+fn tempfile_in(folder: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    for attempt in 0..100 {
+        let path = folder.join(format!(".editions-{}-{attempt}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Keeps the replaced file. Only files this function names are pruned.
@@ -407,7 +448,8 @@ fn back_up(path: &Path, bytes: &[u8], generation: u64) -> Result<(), String> {
                 && name.ends_with("Z.json")
         })
         .collect();
-    names.sort();
+    // By when they were made: a restored file can have a lower generation.
+    names.sort_by(|left, right| (&left[9..], left).cmp(&(&right[9..], right)));
     for old in &names[..names.len().saturating_sub(BACKUPS_KEPT)] {
         let _ = std::fs::remove_file(folder.join(old));
     }

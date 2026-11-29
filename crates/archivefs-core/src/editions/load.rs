@@ -1,5 +1,5 @@
 //! Reads what grouping needs. Nothing is written and nothing is hashed. No game
-//! file is opened; of a zip that holds a set's files, only its file list is read.
+//! file is opened; of a zip that holds a set's files, only its list of entries is read.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use super::arcade::{Holdings, InstalledMame, SetFiles, parse_sha1};
 use super::{ArcadeSet, ArcadeSetFile, Catalogue, Evidence};
 use crate::dat::configured_catalogues::ConfiguredCatalogue;
+use crate::dat::dependency::DependencyState;
+use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
 use crate::dat::model::DatEcosystem;
 use crate::dat::set::SetState;
 use crate::{Database, Result};
@@ -118,11 +120,13 @@ pub fn load_evidence(
             let file = ArcadeSetFile {
                 set_name: result.game_name,
                 complete,
-                dependencies: matches!(
-                    result.dependency_state,
-                    crate::dat::dependency::DependencyState::Satisfied
-                        | crate::dat::dependency::DependencyState::NotApplicable
-                ),
+                dependencies: match result.dependency_state {
+                    DependencyState::Satisfied | DependencyState::NotApplicable => Some(true),
+                    DependencyState::NotEvaluated
+                    | DependencyState::EvidenceUnavailable
+                    | DependencyState::Ambiguous => None,
+                    _ => Some(false),
+                },
             };
             // Two audits that name different sets settle nothing.
             match evidence.arcade_files.get(&archive) {
@@ -179,6 +183,103 @@ pub fn load_evidence(
         }
     }
     Ok(evidence)
+}
+
+/// Longest reading catalogues for names may take.
+const NAMES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The installed catalogues that link releases, by the systems in `platforms`
+/// their own headers name. Only their entry names and links are used, and
+/// only to suggest. `None` when asked to stop; whole or with a note otherwise.
+pub fn load_name_catalogues(
+    sources: &HashMap<String, ConfiguredCatalogue>,
+    platforms: &HashSet<String>,
+    notes: &mut Vec<String>,
+    cancelled: &(dyn Fn() -> bool + '_),
+) -> Option<HashMap<String, Vec<Catalogue>>> {
+    let deadline = std::time::Instant::now() + NAMES_TIMEOUT;
+    let mut found: HashMap<String, Vec<Catalogue>> = HashMap::new();
+    let mut read: HashSet<&Path> = HashSet::new();
+    let mut ordered: Vec<&ConfiguredCatalogue> = sources.values().collect();
+    ordered.sort_by(|left, right| left.source_id.cmp(&right.source_id));
+    for source in ordered {
+        if cancelled() {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            notes.push(
+                "Reading the catalogues took too long, so no links are suggested from their names."
+                    .into(),
+            );
+            return Some(HashMap::new());
+        }
+        if !source.path.is_file() || !publishes_links(source) || !read.insert(&source.path) {
+            continue;
+        }
+        let Some(header) = header_name(&source.path) else {
+            continue;
+        };
+        let names = [header, source.display_name.clone()];
+        let DatPlatformIdentity::Resolved { platform, .. } =
+            dat_platform_from_catalogue_names(&names[..1], None)
+        else {
+            continue;
+        };
+        let systems: Vec<&String> = platforms
+            .iter()
+            .filter(|system| {
+                **system == platform
+                    || crate::platform::equivalent_platform_ids(&platform)
+                        .contains(&system.as_str())
+            })
+            .collect();
+        if systems.is_empty() || names[0].contains("TOSEC") {
+            continue;
+        }
+        let Ok(outcome) = crate::dat::parsers::parse_dat_file(&source.path, Default::default())
+        else {
+            continue;
+        };
+        if matches!(
+            outcome.dat.source.ecosystem,
+            DatEcosystem::Tosec
+                | DatEcosystem::MAMEArcade
+                | DatEcosystem::MAMESoftwareList
+                | DatEcosystem::FBNeo
+        ) {
+            continue;
+        }
+        let catalogue = Catalogue::from_games(names[0].clone(), &outcome.dat.games);
+        if !catalogue.links() {
+            continue;
+        }
+        for system in systems {
+            found
+                .entry(system.clone())
+                .or_default()
+                .push(catalogue.clone());
+        }
+    }
+    Some(found)
+}
+
+/// The catalogue's own name, from the first few KB only.
+fn header_name(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    crate::launch::process_spawn::open_regular_file_nonblocking(path)
+        .ok()?
+        .take(8192)
+        .read_to_end(&mut head)
+        .ok()?;
+    let head = String::from_utf8_lossy(&head);
+    let name = if let Some((_, rest)) = head.split_once("<name>") {
+        rest.split_once("</name>")?.0
+    } else {
+        head.split_once("name \"")?.1.split_once('"')?.0
+    };
+    let name = name.replace("&amp;", "&");
+    (!name.trim().is_empty()).then(|| name.trim().to_string())
 }
 
 /// The few facts read from one stored MAME set record.

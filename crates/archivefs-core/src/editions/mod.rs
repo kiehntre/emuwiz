@@ -19,6 +19,7 @@
 
 pub mod arcade;
 pub mod load;
+mod names;
 pub mod preferences;
 pub mod tokens;
 
@@ -50,8 +51,9 @@ pub struct VerifiedEntry {
 pub struct ArcadeSetFile {
     pub set_name: String,
     pub complete: bool,
-    /// The catalogue audit found every set it depends on.
-    pub dependencies: bool,
+    /// Whether the catalogue audit found every set it depends on. `None`:
+    /// it could not tell.
+    pub dependencies: Option<bool>,
 }
 
 /// One library file, as the library already knows it.
@@ -63,7 +65,9 @@ pub struct GameInput {
     /// Orders copies of one edition; nothing else.
     pub path: std::path::PathBuf,
     pub platform: Option<String>,
+    /// Its file was not there when last checked: a record, not a copy.
     pub missing: bool,
+    pub size: Option<u64>,
     pub verified: Vec<VerifiedEntry>,
 }
 
@@ -122,6 +126,14 @@ impl Catalogue {
             disc_totals,
         }
     }
+
+    /// Whether it links any releases at all.
+    fn links(&self) -> bool {
+        self.entries
+            .iter()
+            .enumerate()
+            .any(|(at, entry)| entry.root != at)
+    }
 }
 
 /// MAME's own facts about one set.
@@ -147,6 +159,9 @@ pub struct Evidence {
     /// MAME is set up or it could not be asked.
     pub installed_mame: Option<String>,
     pub arcade_checks: HashMap<String, arcade::ArcadeCheck>,
+    /// Installed catalogues by system, to suggest links for files whose name
+    /// is an entry's name. `None` until asked for.
+    pub name_catalogues: Option<HashMap<String, Vec<Catalogue>>>,
     /// Problems worth telling the user: a catalogue that could not be read.
     pub notes: Vec<String>,
 }
@@ -177,8 +192,11 @@ pub enum FileEvidence {
     ArcadeSet,
     /// Grouped by name only.
     SuggestedName,
-    /// Same name as another copy. Not checked.
+    /// Same name as another file. Contents not compared.
     SuspectedCopy,
+    /// Same name and size as another file. Still not proof: contents not
+    /// compared.
+    SameNameAndSize,
 }
 
 /// Why a file is shown on its own.
@@ -277,10 +295,16 @@ impl Edition {
         self.files[0].game
     }
 
-    /// Files beyond one per part.
-    pub fn extra_copies(&self) -> usize {
-        let parts: BTreeSet<&str> = self.files.iter().map(|file| file.part.as_str()).collect();
-        self.files.len() - parts.len()
+    /// Checked files beyond one per part. Copies by name are not counted: their
+    /// contents were not compared.
+    pub fn checked_copies(&self) -> usize {
+        let checked = || {
+            self.files
+                .iter()
+                .filter(|file| file.evidence <= FileEvidence::ArcadeSet)
+        };
+        let parts: BTreeSet<&str> = checked().map(|file| file.part.as_str()).collect();
+        checked().count() - parts.len()
     }
 }
 
@@ -315,6 +339,23 @@ impl Work {
             .iter()
             .map(|edition| edition.files.len())
             .sum()
+    }
+
+    /// Records of files that are no longer there.
+    pub fn missing_count(&self) -> usize {
+        self.editions
+            .iter()
+            .flat_map(|edition| &edition.files)
+            .filter(|file| file.missing)
+            .count()
+    }
+
+    /// Versions with at least one file that is there.
+    pub fn available_editions(&self) -> usize {
+        self.editions
+            .iter()
+            .filter(|edition| edition.files.iter().any(|file| !file.missing))
+            .count()
     }
 
     /// Files that are in the group by name only.
@@ -420,6 +461,7 @@ impl Work {
                 EditionClass::Translation => "Not shown first: fan translation",
                 EditionClass::Hack => "Not shown first: hack or modified copy",
                 EditionClass::Pirate => "Not shown first: pirate release",
+                EditionClass::Extras => "Not shown first: extras, not the game itself",
             },
             Criterion::Language if language_rank(&self.editions[edition].tokens) == 1 => {
                 "Not shown first: language not stated"
@@ -460,6 +502,8 @@ pub struct SystemCounts {
     pub ties: usize,
     /// Files grouped with another file, by how EmuWiz knows them.
     pub grouped: BTreeMap<FileEvidence, usize>,
+    /// Records of files that are no longer there, included in `files`.
+    pub missing: usize,
     /// Files on their own, by reason.
     pub alone: BTreeMap<Alone, usize>,
 }
@@ -468,6 +512,8 @@ pub struct SystemCounts {
 pub struct EditionIndex {
     pub works: Vec<Work>,
     by_game: HashMap<i64, usize>,
+    /// Checked contents of files whose game has no other linked version here.
+    single_content: BTreeSet<String>,
     alone: HashMap<i64, Alone>,
     pub systems: BTreeMap<String, SystemCounts>,
     /// Saved choices that do not apply now, and why.
@@ -496,6 +542,7 @@ impl EditionIndex {
         for counts in self.systems.values_mut() {
             *counts = SystemCounts {
                 files: counts.files,
+                missing: counts.missing,
                 alone: std::mem::take(&mut counts.alone),
                 ..SystemCounts::default()
             };
@@ -540,6 +587,8 @@ struct Draft<'a> {
     title: String,
     work_ref: Option<WorkRef>,
     placed: Vec<Placed<'a>>,
+    /// Why its only file is shown on its own, when nothing joins it.
+    alone: Alone,
 }
 
 /// Systems whose names are never used to suggest a group.
@@ -557,17 +606,6 @@ fn fold(text: &str) -> String {
         .to_lowercase()
 }
 
-/// The game a file name suggests, or `None` when it does not say enough.
-fn suggested_key(stem: &str, tokens: &EditionTokens) -> Option<String> {
-    if tokens.title.is_empty() {
-        return None;
-    }
-    if let Some(key) = tokens::tosec_key(stem) {
-        return Some(format!("t\u{0}{key}"));
-    }
-    (!tokens.regions.is_empty()).then(|| format!("c\u{0}{}", fold(&tokens.title)))
-}
-
 /// Groups the library. Pure: no file, database or network access.
 pub fn build_index(
     games: &[GameInput],
@@ -580,7 +618,9 @@ pub fn build_index(
     let mut unplaced: Vec<(&GameInput, Alone)> = Vec::new();
     for game in games {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
-        index.systems.entry(system.to_string()).or_default().files += 1;
+        let counts = index.systems.entry(system.to_string()).or_default();
+        counts.files += 1;
+        counts.missing += usize::from(game.missing);
         let Some(platform) = game.platform.as_deref() else {
             unplaced.push((game, Alone::NoPlatform));
             continue;
@@ -598,7 +638,7 @@ pub fn build_index(
         }
     }
     if options.suggested {
-        unplaced = place_suggested(unplaced, &mut drafts);
+        unplaced = place_suggested(unplaced, evidence, &mut drafts);
     }
     for (game, reason) in unplaced {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
@@ -625,15 +665,24 @@ pub fn build_index(
             draft.kind = WorkKind::Suggested;
             draft.work_ref = None;
         }
+        if draft.kind != WorkKind::Arcade && (draft.work_ref.is_none() || draft.placed.len() == 1) {
+            index.single_content.extend(
+                draft
+                    .placed
+                    .iter()
+                    .filter_map(|placed| placed.content.clone()),
+            );
+        }
         if draft.placed.len() == 1 {
             let game = draft.placed[0].input;
-            index.alone.insert(game.id, Alone::OnlyEdition);
+            let reason = draft.alone;
+            index.alone.insert(game.id, reason);
             *index
                 .systems
                 .entry(draft.platform)
                 .or_default()
                 .alone
-                .entry(Alone::OnlyEdition)
+                .entry(reason)
                 .or_default() += 1;
             continue;
         }
@@ -696,6 +745,7 @@ fn place_arcade<'a>(
                 root_id: None,
             }),
             placed: Vec::new(),
+            alone: Alone::OnlyEdition,
         });
     draft.placed.push(Placed {
         input: game,
@@ -727,7 +777,12 @@ fn place_arcade<'a>(
 /// could be asked; the catalogue's completeness only otherwise.
 fn arcade_runs(evidence: &Evidence, file: &ArcadeSetFile) -> Option<Playability> {
     if evidence.installed_mame.is_none() {
-        return (!file.dependencies).then_some(Playability::Incomplete);
+        return match file.dependencies {
+            Some(true) => None,
+            Some(false) => Some(Playability::Incomplete),
+            None if file.complete => Some(Playability::Uncertain),
+            None => None,
+        };
     }
     let check = evidence.arcade_checks.get(&file.set_name)?;
     Some(if check.can_play() {
@@ -790,6 +845,7 @@ fn place_verified<'a>(
                 root_id: root.id.clone().filter(|_| root_tokens.disc.is_none()),
             }),
             placed: Vec::new(),
+            alone: Alone::OnlyEdition,
         });
     draft.placed.push(Placed {
         input: game,
@@ -818,96 +874,268 @@ fn place_verified<'a>(
     Ok(())
 }
 
-/// Adds name-only groups. Returns the files still on their own.
-fn place_suggested<'a>(
-    unplaced: Vec<(&'a GameInput, Alone)>,
-    drafts: &mut BTreeMap<String, Draft<'a>>,
-) -> Vec<(&'a GameInput, Alone)> {
-    // The catalogue families each name could mean.
-    let mut families: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-    for (key, draft) in drafts.iter() {
-        if draft.kind != WorkKind::Catalogue {
-            continue;
-        }
-        for placed in &draft.placed {
-            if let Some(name) = suggested_key(&placed.display, &placed.tokens) {
-                families
-                    .entry((draft.platform.clone(), name))
-                    .or_default()
-                    .insert(key.clone());
-            }
+/// Where a file name points, from the files the catalogues already placed.
+#[derive(Default)]
+struct Placements {
+    /// By game title: every group it could mean.
+    titles: HashMap<(String, String), BTreeSet<String>>,
+    /// By a catalogue's main release.
+    roots: HashMap<(String, String), BTreeSet<String>>,
+    /// By whole file name and size: checked files with that name.
+    files: HashMap<(String, String, u64), BTreeSet<(String, String)>>,
+}
+
+impl Placements {
+    fn title(&mut self, platform: &str, title: Option<&String>, group: &str) {
+        if let Some(title) = title {
+            self.titles
+                .entry((platform.to_string(), title.clone()))
+                .or_default()
+                .insert(group.to_string());
         }
     }
+
+    fn of(drafts: &BTreeMap<String, Draft<'_>>) -> Self {
+        let mut found = Self::default();
+        for (key, draft) in drafts {
+            let (WorkKind::Catalogue, Some(work)) = (draft.kind, &draft.work_ref) else {
+                continue;
+            };
+            let at = |text: &str| (draft.platform.clone(), text.to_string());
+            found
+                .roots
+                .entry(at(&work.root))
+                .or_default()
+                .insert(key.clone());
+            for placed in &draft.placed {
+                let title = names::title_key(&placed.display, &placed.tokens);
+                found.title(&draft.platform, title.as_ref(), key);
+                if let Some(size) = placed.input.size {
+                    let hint = names::name_hint(placed.input, &draft.platform);
+                    found
+                        .files
+                        .entry((draft.platform.clone(), hint.copy, size))
+                        .or_default()
+                        .insert((key.clone(), placed.edition.clone()));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// What the installed catalogues say about a name on one system.
+enum NamedEntry {
+    Unknown,
+    /// The main release of its game.
+    Root(String),
+    /// Catalogues link it to different games.
+    Contradicted,
+}
+
+fn named_entry(evidence: &Evidence, platform: &str, stem: &str) -> NamedEntry {
+    let Some(catalogues) = evidence
+        .name_catalogues
+        .as_ref()
+        .and_then(|by_system| by_system.get(platform))
+    else {
+        return NamedEntry::Unknown;
+    };
+    let roots: BTreeSet<String> = catalogues
+        .iter()
+        .filter_map(|catalogue| {
+            let at = (*catalogue.by_name.get(stem)?)?;
+            let root = &catalogue.entries[catalogue.entries[at].root];
+            Some(edition_tokens(&root.name).edition_key)
+        })
+        .collect();
+    match roots.len() {
+        0 => NamedEntry::Unknown,
+        1 => NamedEntry::Root(roots.into_iter().next().unwrap_or_default()),
+        _ => NamedEntry::Contradicted,
+    }
+}
+
+/// Adds name-only groups. Returns the files still on their own.
+///
+/// In order: a name and size a checked file also has; a name that is a
+/// catalogue entry's name, with that catalogue's own links; a title; and last
+/// the whole name. A name the catalogues split between games joins none.
+fn place_suggested<'a>(
+    unplaced: Vec<(&'a GameInput, Alone)>,
+    evidence: &Evidence,
+    drafts: &mut BTreeMap<String, Draft<'a>>,
+) -> Vec<(&'a GameInput, Alone)> {
+    let mut placements = Placements::of(drafts);
     let mut left = Vec::new();
+    let mut titled = Vec::new();
+    let mut eligible = Vec::new();
     for (game, reason) in unplaced {
-        let platform = match game.platform.as_deref() {
+        match game.platform.as_deref() {
             Some(platform)
                 if matches!(reason, Alone::NotVerified | Alone::NoLinks)
                     && !no_suggestions(platform) =>
             {
-                platform
+                eligible.push((game, platform));
             }
-            _ => {
-                left.push((game, reason));
-                continue;
-            }
-        };
-        let tokens = edition_tokens(&game.file_stem);
-        let Some(name) = suggested_key(&game.file_stem, &tokens) else {
-            left.push((game, Alone::UnclearName));
-            continue;
-        };
-        let target = match families.get(&(platform.to_string(), name.clone())) {
-            Some(found) if found.len() > 1 => {
-                left.push((game, Alone::Ambiguous));
-                continue;
-            }
-            Some(found) => found.iter().next().cloned().unwrap_or_default(),
-            None => format!("s\u{0}{platform}\u{0}{name}"),
-        };
-        let draft = drafts.entry(target).or_insert_with(|| Draft {
-            kind: WorkKind::Suggested,
-            platform: platform.to_string(),
-            title: tokens.title.clone(),
-            work_ref: None,
-            placed: Vec::new(),
+            _ => left.push((game, reason)),
+        }
+    }
+    // A file that is there describes its group; a record of a missing file
+    // only joins it.
+    eligible.sort_by_key(|(game, _)| game.missing);
+    for (game, platform) in eligible {
+        let hint = names::name_hint(game, platform);
+        let same_file = game.size.and_then(|size| {
+            placements
+                .files
+                .get(&(platform.to_string(), hint.copy.clone(), size))
         });
-        let edition = fold(&tokens.edition_key);
-        let same_name = draft
-            .placed
-            .iter()
-            .find(|placed| fold(&placed.edition) == edition);
-        let evidence = if same_name.is_some_and(|placed| placed.tokens.disc == tokens.disc) {
-            FileEvidence::SuspectedCopy
-        } else {
-            FileEvidence::SuggestedName
-        };
-        draft.placed.push(Placed {
-            input: game,
-            edition: same_name.map_or_else(
-                || tokens.edition_key.clone(),
-                |placed| placed.edition.clone(),
+        match same_file {
+            Some(found) if found.len() == 1 => {
+                if let Some((group, edition)) = found.first().cloned() {
+                    add_by_name(drafts, group, Some(edition), game, platform, hint, None);
+                }
+                continue;
+            }
+            Some(_) => {
+                titled.push((game, platform, hint, true));
+                continue;
+            }
+            None => {}
+        }
+        match named_entry(evidence, platform, &game.file_stem) {
+            NamedEntry::Root(root) => {
+                let group = match placements.roots.get(&(platform.to_string(), root.clone())) {
+                    Some(found) if found.len() == 1 => found.first().cloned(),
+                    Some(_) => None,
+                    None => Some(format!("s\u{0}{platform}\u{0}l\u{0}{root}")),
+                };
+                match group {
+                    Some(group) => {
+                        placements.title(platform, hint.game.as_ref(), &group);
+                        add_by_name(
+                            drafts,
+                            group,
+                            None,
+                            game,
+                            platform,
+                            hint,
+                            Some(Alone::OnlyEdition),
+                        );
+                    }
+                    None => titled.push((game, platform, hint, true)),
+                }
+            }
+            NamedEntry::Contradicted => titled.push((game, platform, hint, true)),
+            NamedEntry::Unknown => titled.push((game, platform, hint, false)),
+        }
+    }
+    for (game, platform, hint, ambiguous) in titled {
+        let groups = hint.game.as_ref().and_then(|title| {
+            placements
+                .titles
+                .get(&(platform.to_string(), title.clone()))
+        });
+        let whole_name = format!("s\u{0}{platform}\u{0}n\u{0}{}", hint.copy);
+        let (group, alone) = match (&hint.game, groups) {
+            _ if ambiguous => (whole_name, Alone::Ambiguous),
+            (_, Some(found)) if found.len() > 1 => (whole_name, Alone::Ambiguous),
+            (_, Some(found)) => (
+                found.first().cloned().unwrap_or(whole_name),
+                Alone::OnlyEdition,
             ),
-            display: tokens.edition_key.clone(),
-            part: fold(&game.file_stem),
-            disc_total: None,
-            is_parent: false,
-            tokens,
-            evidence,
-            complete: true,
-            runs: None,
-            bad_dump: false,
-            content: None,
-        });
+            (Some(title), None) => (format!("s\u{0}{platform}\u{0}{title}"), Alone::OnlyEdition),
+            (None, None) => (whole_name, Alone::UnclearName),
+        };
+        add_by_name(drafts, group, None, game, platform, hint, Some(alone));
     }
     left
 }
 
+/// Adds one file to a group by its name. `edition`: the one it is a copy of.
+fn add_by_name<'a>(
+    drafts: &mut BTreeMap<String, Draft<'a>>,
+    group: String,
+    edition: Option<String>,
+    game: &'a GameInput,
+    platform: &str,
+    hint: names::NameHint,
+    alone: Option<Alone>,
+) {
+    let draft = drafts.entry(group).or_insert_with(|| Draft {
+        kind: WorkKind::Suggested,
+        platform: platform.to_string(),
+        title: hint.tokens.title.clone(),
+        work_ref: None,
+        placed: Vec::new(),
+        alone: alone.unwrap_or(Alone::OnlyEdition),
+    });
+    let wanted = fold(&hint.tokens.edition_key);
+    let same_edition: Vec<&Placed<'_>> = draft
+        .placed
+        .iter()
+        .filter(|placed| match &edition {
+            Some(edition) => placed.edition == *edition,
+            None => fold(&placed.edition) == wanted,
+        })
+        .collect();
+    let copy_of = |placed: &&&Placed<'_>| {
+        placed.tokens.disc == hint.tokens.disc && !known_different(placed.input, game)
+    };
+    let same_size = same_edition.iter().filter(copy_of).find(|placed| {
+        game.size.is_some()
+            && placed.input.size == game.size
+            && fold(&placed.input.file_stem) == fold(&game.file_stem)
+    });
+    let same_name = same_size.or_else(|| same_edition.iter().find(copy_of));
+    let file_evidence = match (same_size, same_name) {
+        (Some(_), _) => FileEvidence::SameNameAndSize,
+        (None, Some(_)) => FileEvidence::SuspectedCopy,
+        (None, None) => FileEvidence::SuggestedName,
+    };
+    let placed = Placed {
+        input: game,
+        edition: same_edition
+            .first()
+            .map(|placed| placed.edition.clone())
+            .unwrap_or_else(|| hint.tokens.edition_key.clone()),
+        display: hint.tokens.edition_key.clone(),
+        part: same_name
+            .map(|placed| placed.part.clone())
+            .unwrap_or_else(|| fold(&game.file_stem)),
+        disc_total: None,
+        is_parent: false,
+        tokens: hint.tokens,
+        evidence: file_evidence,
+        complete: true,
+        runs: None,
+        bad_dump: false,
+        content: None,
+    };
+    draft.placed.push(placed);
+}
+
+/// Both were checked against a catalogue, and their contents differ.
+fn known_different(left: &GameInput, right: &GameInput) -> bool {
+    let sums = |game: &GameInput| -> BTreeSet<String> {
+        game.verified
+            .iter()
+            .filter_map(|entry| entry.sha1.as_deref())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let (left, right) = (sums(left), sums(right));
+    !left.is_empty() && !right.is_empty() && left.is_disjoint(&right)
+}
+
 fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
-    // Name-only files never outrank a checked one, whatever the group is called.
+    // Name-only files never outrank a checked one that is there, whatever the
+    // group is called.
     let names_compete = draft
         .placed
         .iter()
+        .filter(|placed| !placed.input.missing)
         .all(|placed| placed.evidence > FileEvidence::ArcadeSet);
     let mut by_edition: BTreeMap<String, Vec<Placed<'_>>> = BTreeMap::new();
     for placed in draft.placed {
@@ -965,21 +1193,21 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             .map(|disc| (disc.number, disc.side))
             .unwrap_or_default()
     };
-    // Verified files lead, then discs in order, then the files on disk first,
-    // then a stable order. Copies are all kept.
+    // Files that are there lead, then verified files, then discs in order, then
+    // a stable order. Records of missing files and copies are all kept.
     placed.sort_by(|left, right| {
         (
+            left.input.missing,
             left.evidence,
             disc_order(&left.tokens.disc),
             &left.part,
-            left.input.missing,
             &left.input.path,
         )
             .cmp(&(
+                right.input.missing,
                 right.evidence,
                 disc_order(&right.tokens.disc),
                 &right.part,
-                right.input.missing,
                 &right.input.path,
             ))
     });
@@ -990,12 +1218,17 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
         .collect();
     // Different files that claim one disc are never silently resolved.
     let mut claims: BTreeMap<(u32, Option<char>), BTreeSet<&str>> = BTreeMap::new();
-    for file in &own {
+    let any_here = own.iter().any(|file| !file.input.missing);
+    for file in own.iter().filter(|file| !any_here || !file.input.missing) {
         if let Some(disc) = &file.tokens.disc {
             let by = if lead <= FileEvidence::ArcadeSet {
                 file.part.as_str()
             } else {
-                // Two files of one name are not known to be the same disc.
+                // Two files of one name and size stand for one disc here; other
+                // files of one name are not known to be the same disc.
+                if file.evidence == FileEvidence::SameNameAndSize {
+                    continue;
+                }
                 file.input.path.to_str().unwrap_or(&file.part)
             };
             claims
@@ -1046,7 +1279,11 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
         Playability::Incomplete
     };
     let mut content: Vec<String> = Vec::new();
-    for file in &own {
+    // A missing file never speaks for an edition that another file stands for.
+    for file in own
+        .iter()
+        .filter(|file| !file.input.missing || lead <= FileEvidence::ArcadeSet)
+    {
         match &file.content {
             Some(anchor) if !content.contains(anchor) => content.push(anchor.clone()),
             _ => {}

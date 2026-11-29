@@ -681,6 +681,7 @@ pub(in crate::gui_v2) mod tests {
             dat_state: None,
             dat_proof_invalidated: false,
             attention: missing,
+            storage_not_confirmed: false,
             screenscraper: None,
             search: title.to_lowercase(),
         }

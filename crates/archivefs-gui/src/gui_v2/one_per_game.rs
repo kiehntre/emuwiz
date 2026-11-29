@@ -70,6 +70,8 @@ enum Outcome {
     Built(Box<Result<Built, String>>),
     /// A choice was saved or forgotten, and the index with it applied.
     Saved(Result<(Saved, Arc<EditionIndex>), String>),
+    /// A choice for this session, applied.
+    Chosen(Arc<EditionIndex>),
 }
 
 struct Job {
@@ -104,6 +106,8 @@ pub(super) struct State {
     message: Option<String>,
     counts_open: bool,
     settings: Option<Result<PathBuf, String>>,
+    /// The versions button the keyboard is on.
+    pub badge_focus: Option<egui::Id>,
 }
 
 impl State {
@@ -113,7 +117,7 @@ impl State {
             .filter(|built| {
                 self.current
                     .as_ref()
-                    .is_none_or(|current| Arc::ptr_eq(current, &built.sources))
+                    .is_some_and(|current| Arc::ptr_eq(current, &built.sources))
             })
             .map(|built| &built.index)
     }
@@ -223,6 +227,11 @@ impl State {
                 }
                 self.message = None;
             }
+            Outcome::Chosen(index) => {
+                if let Some(built) = &mut self.built {
+                    built.index = index;
+                }
+            }
             Outcome::Saved(Err(error)) => {
                 self.message = Some(format!("Your choice was not saved. {error}"));
             }
@@ -259,8 +268,10 @@ impl State {
     }
 
     /// A suggested group's choice: this session only.
-    fn change_session(&mut self, work: usize, game: Option<i64>) {
-        let Some(built) = &mut self.built else { return };
+    fn change_session(&mut self, work: usize, game: Option<i64>, context: &egui::Context) {
+        let (Some(built), None) = (&self.built, &self.job) else {
+            return;
+        };
         for file in built.index.works[work]
             .editions
             .iter()
@@ -274,8 +285,19 @@ impl State {
             .as_ref()
             .map(|saved| saved.pins.clone())
             .unwrap_or_default();
-        built.index = with_choices(&built.index, &pins, &self.session);
-        self.version += 1;
+        let index = built.index.clone();
+        let session = self.session.clone();
+        let wake = context.clone();
+        let (sender, receiver) = channel();
+        super::backend::spawn_worker(move || {
+            let _ = sender.send(Outcome::Chosen(with_choices(&index, &pins, &session)));
+            wake.request_repaint();
+        });
+        self.job = Some(Job {
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+            sources: None,
+        });
     }
 
     fn toggle_expanded(&mut self, work: &Work) {
@@ -361,6 +383,7 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
             path: game.archive.absolute_path.clone(),
             platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
             missing: game.archive.last_verified_missing_at.is_some(),
+            size: game.archive.size_bytes,
             verified: sources
                 .verified
                 .get(&game.archive.id)
@@ -383,16 +406,22 @@ fn mame_setup(library: &Library) -> Option<load::MameSetup> {
                 .map(|folder| folder.join("mame"))
                 .find(|file| file.is_file())
         })?;
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // The folders with most sets first; a set's CHD folder is beside them.
+    let mut folders: HashMap<&std::path::Path, usize> = HashMap::new();
     for game in &library.games {
-        if roots.len() < 16
-            && game.platform.eq_ignore_ascii_case("arcade")
+        if game.platform.eq_ignore_ascii_case("arcade")
             && let Some(parent) = game.archive.absolute_path.parent()
-            && !roots.iter().any(|root| root == parent)
         {
-            roots.push(parent.to_path_buf());
+            *folders.entry(parent).or_default() += 1;
         }
     }
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_key(|(folder, sets)| (std::cmp::Reverse(*sets), *folder));
+    let mut roots: Vec<PathBuf> = folders
+        .into_iter()
+        .take(64)
+        .map(|(folder, _)| folder.to_path_buf())
+        .collect();
     roots.extend(crate::arcade_mame_probe::configured_extra_rompaths().0);
     Some(load::MameSetup { executable, roots })
 }
@@ -435,6 +464,28 @@ fn build(
                 return Err("stopped".into());
             }
             Arc::new(loaded)
+        }
+    };
+    let evidence = match options.suggested && evidence.name_catalogues.is_none() {
+        false => evidence,
+        true => {
+            let mut with_names = Evidence::clone(&evidence);
+            let systems: HashSet<String> = library
+                .games
+                .iter()
+                .filter(|game| game.platform != UNKNOWN_PLATFORM)
+                .map(|game| game.platform.clone())
+                .collect();
+            with_names.name_catalogues = load::load_name_catalogues(
+                &sources.catalogues,
+                &systems,
+                &mut with_names.notes,
+                &|| stop.load(Ordering::Relaxed),
+            );
+            if stop.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            Arc::new(with_names)
         }
     };
     let loaded_ms = started.elapsed().as_millis();
@@ -558,11 +609,16 @@ fn count(value: usize, one: &str, many: &str) -> String {
 
 /// The button on a game's card: how many versions there are.
 fn badge_text(work: &Work, expanded: bool) -> String {
-    let what = if work.editions.len() == 1 {
-        count(work.file_count(), "file", "files")
-    } else {
-        count(work.editions.len(), "version", "versions")
+    let missing = work.missing_count();
+    let here = work.file_count() - missing;
+    let mut what = match work.available_editions() {
+        0 => "Missing".to_string(),
+        1 => count(here, "file", "files"),
+        editions => count(editions, "version", "versions"),
     };
+    if here > 0 && missing > 0 {
+        what.push_str(&format!(", {} missing", thousands(missing)));
+    }
     let prefix = if work.is_tie() {
         "Tie · "
     } else if work.chosen.is_some() {
@@ -707,7 +763,10 @@ fn evidence_text(evidence: FileEvidence) -> &'static str {
         FileEvidence::Verified => "Verified against its catalogue",
         FileEvidence::ArcadeSet => "Arcade set audit (contents not verified)",
         FileEvidence::SuggestedName => "Grouped by name only",
-        FileEvidence::SuspectedCopy => "Same name as another file (not checked)",
+        FileEvidence::SuspectedCopy => "Same name as another file (contents not compared)",
+        FileEvidence::SameNameAndSize => {
+            "Same name and size as another file (contents not compared)"
+        }
     }
 }
 
@@ -825,7 +884,7 @@ impl App {
             ui.menu_button("Options", |ui| {
                 ui.set_min_width(330.0);
                 ui.checkbox(&mut view.suggested, "Also suggest groups by name");
-                ui.small("Off by default. Nothing in a suggested group is checked, and its choices last until you close EmuWiz. Arcade and ZX Spectrum games are never grouped by name.");
+                ui.small("Off by default. These groups come from file names, installed catalogues' names and file sizes; contents are never compared, so they are not proof of anything. Their choices last until you close EmuWiz. Arcade and ZX Spectrum games are never grouped by name.");
                 ui.add_space(theme::SPACE_XS);
                 ui.checkbox(
                     &mut view.prefer_english_translations,
@@ -836,23 +895,33 @@ impl App {
             if ui.button("Counts by system").clicked() {
                 self.one_per_game.counts_open = true;
             }
-            if self.one_per_game.built.is_none() && self.one_per_game.busy() {
+            if self.one_per_game.index().is_none() && self.one_per_game.busy() {
                 ui.spinner();
                 ui.label("Working out which files are the same game…");
-            } else if let Some((_, error)) = &self.one_per_game.failed {
+            } else if let Some((_, error)) =
+                self.one_per_game.failed.as_ref().filter(|(sources, _)| {
+                    self.one_per_game
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, sources))
+                })
+            {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
                     format!("Showing all games: editions could not be worked out ({error})."),
                 );
             }
         });
-        if self.one_per_game.view.enabled && !scoped {
-            self.edition_notices(ui);
-        }
         if self.one_per_game.view != before {
             self.one_per_game.version += 1;
             self.browse_play_reset_scroll();
             self.preferences_dirty = Some(std::time::Instant::now());
+        }
+    }
+
+    pub(super) fn edition_notices_bar(&mut self, ui: &mut egui::Ui) {
+        if self.one_per_game.view.enabled && self.collections.scoped().is_none() {
+            self.edition_notices(ui);
         }
     }
 
@@ -863,7 +932,9 @@ impl App {
         if let Some(message) = &state.message {
             ui.colored_label(warn, message);
         }
-        let Some(built) = &state.built else { return };
+        let Some(built) = state.index().and(state.built.as_ref()) else {
+            return;
+        };
         match &built.saved {
             Err(error) => {
                 ui.colored_label(
@@ -932,6 +1003,9 @@ impl App {
                     "Show every version"
                 }
             ));
+        if response.has_focus() {
+            self.one_per_game.badge_focus = Some(response.id);
+        }
         if response.clicked() {
             self.one_per_game.toggle_expanded(work);
         }
@@ -988,10 +1062,16 @@ impl App {
                 RichText::new(format!(
                     "Versions: {} in {}",
                     work.editions.len(),
-                    count(work.file_count(), "file", "files")
+                    count(work.file_count() - work.missing_count(), "file", "files")
                 ))
                 .strong(),
             );
+            if work.missing_count() > 0 {
+                ui.label(format!(
+                    "Also {} of files that were missing when last checked. They are not versions to play.",
+                    count(work.missing_count(), "record", "records")
+                ));
+            }
             ui.add(egui::Label::new(group_text(work, &evidence)).wrap());
             ui.add(egui::Label::new(work.reason()).wrap());
             if let Some(problem) = index
@@ -1017,7 +1097,13 @@ impl App {
             {
                 reset = true;
             }
-            for (at, edition) in work.editions.iter().enumerate() {
+            let shown_first = work.shown();
+            let order = shown_first
+                .iter()
+                .copied()
+                .chain((0..work.editions.len()).filter(|at| !shown_first.contains(at)));
+            for at in order {
+                let edition = &work.editions[at];
                 ui.push_id(at, |ui| {
                     ui.separator();
                     let shown = work.shown().contains(&at);
@@ -1027,9 +1113,23 @@ impl App {
                     let mut lines = Vec::new();
                     lines.push(edition_facts(edition));
                     lines.push(evidence_text(edition.evidence).to_string());
-                    let copies = edition.extra_copies();
+                    for evidence in [FileEvidence::SameNameAndSize, FileEvidence::SuspectedCopy] {
+                        let files = edition
+                            .files
+                            .iter()
+                            .filter(|file| file.evidence == evidence && !file.missing)
+                            .count();
+                        if files > 0 && edition.evidence != evidence {
+                            lines.push(format!("{}: {}", thousands(files), evidence_text(evidence)));
+                        }
+                    }
+                    let copies = edition.checked_copies();
                     if copies > 0 {
                         lines.push(count(copies, "extra copy", "extra copies"));
+                    }
+                    let missing = edition.files.iter().filter(|file| file.missing).count();
+                    if missing > 0 && missing < edition.files.len() {
+                        lines.push(count(missing, "record of a missing file", "records of missing files"));
                     }
                     if edition.duplicate_disc {
                         lines.push("Duplicate disc: two files claim the same disc".into());
@@ -1043,7 +1143,7 @@ impl App {
                         Playability::DoesNotRun => {
                             lines.push("The installed MAME does not run it".into());
                         }
-                        Playability::Unavailable => lines.push("Not available now".into()),
+                        Playability::Unavailable => lines.push("Its files were missing when last checked".into()),
                     }
                     ui.add(egui::Label::new(RichText::new(lines.join(" · ")).small()).wrap());
                     if work.kind == WorkKind::Arcade {
@@ -1060,7 +1160,10 @@ impl App {
                             WorkKind::Suggested => Ok(()),
                             _ => preferences::pin_for(work, at).map(|_| ()),
                         };
-                        if work.chosen != Some(at) && work.editions.len() > 1 {
+                        if edition.playability != Playability::Unavailable
+                            && work.chosen != Some(at)
+                            && work.editions.len() > 1
+                        {
                             let button = ui.add_enabled(
                                 idle && can.is_ok(),
                                 egui::Button::new("Choose this version"),
@@ -1083,7 +1186,11 @@ impl App {
                                 Some(disc) => format!("Open disc {}", disc.number),
                                 None => "Open".into(),
                             };
-                            if file.evidence == FileEvidence::SuspectedCopy {
+                            if file.missing {
+                                name.push_str(" (file missing)");
+                            } else if file.evidence == FileEvidence::SameNameAndSize {
+                                name.push_str(" (same name and size)");
+                            } else if file.evidence == FileEvidence::SuspectedCopy {
                                 name.push_str(" (same name)");
                             }
                             if ui
@@ -1096,7 +1203,27 @@ impl App {
                             }
                         }
                         if edition.files.len() > 24 {
-                            ui.small(format!("and {} more", edition.files.len() - 24));
+                            let more = &edition.files[24..];
+                            ui.menu_button(format!("{} more", more.len()), |ui| {
+                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                    for file in more {
+                                        let Some(other) = library.game(file.game) else {
+                                            continue;
+                                        };
+                                        let path = other.archive.absolute_path.display();
+                                        if ui
+                                            .add_enabled(
+                                                file.game != id,
+                                                egui::Button::new(path.to_string()),
+                                            )
+                                            .clicked()
+                                        {
+                                            open = Some(file.game);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
                         }
                     });
                 });
@@ -1112,14 +1239,15 @@ impl App {
                 }
                 Err(_) if work.kind == WorkKind::Suggested => {
                     let game = work.editions[at].first_game();
-                    self.one_per_game.change_session(work_at, Some(game));
+                    self.one_per_game
+                        .change_session(work_at, Some(game), ui.ctx());
                 }
                 Err(why) => self.one_per_game.message = Some(why.into()),
             }
         } else if reset {
             match &work.work_ref {
                 Some(work) => self.one_per_game.change_pin(work.clone(), None, ui.ctx()),
-                None => self.one_per_game.change_session(work_at, None),
+                None => self.one_per_game.change_session(work_at, None, ui.ctx()),
             }
         }
         if let Some(game) = open {
@@ -1173,7 +1301,7 @@ impl App {
                     ui.label("Not worked out yet.");
                     return;
                 };
-                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart.");
+                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart. A missing record is a file that was gone when last checked; it is included in Files and Rows, and hidden in the list unless you show missing games.");
                 for note in &notes {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
                 }
@@ -1213,6 +1341,7 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
             for heading in [
                 "System",
                 "Files",
+                "Missing records",
                 "Rows",
                 "Catalogue families",
                 "MAME families",
@@ -1221,6 +1350,7 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
                 "Verified files",
                 "Arcade sets",
                 "By name",
+                "Copies by name",
                 "On their own",
             ] {
                 ui.strong(heading);
@@ -1233,6 +1363,7 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
                 let grouped = |evidence| counts.grouped.get(&evidence).copied().unwrap_or(0);
                 for value in [
                     counts.files,
+                    counts.missing,
                     counts.rows,
                     counts.catalogue_families,
                     counts.arcade_families,
@@ -1240,7 +1371,8 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
                     counts.ties,
                     grouped(FileEvidence::Verified),
                     grouped(FileEvidence::ArcadeSet),
-                    grouped(FileEvidence::SuggestedName) + grouped(FileEvidence::SuspectedCopy),
+                    grouped(FileEvidence::SuggestedName),
+                    grouped(FileEvidence::SuspectedCopy) + grouped(FileEvidence::SameNameAndSize),
                 ] {
                     ui.label(thousands(value));
                 }
