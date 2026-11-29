@@ -269,6 +269,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             {
                 app.go(Route::Section(Section::Emulators));
             }
+            if ui
+                .button("Open Save Manager")
+                .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                .clicked()
+            {
+                app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+            }
             // Restoring happens in the established Save Vault, in its own
             // window; this page stays read-only.
             if ui

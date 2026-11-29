@@ -122,6 +122,7 @@ mod routes;
 mod saturn_manifest;
 mod save_compatibility;
 mod save_continuity_page;
+mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;

@@ -790,11 +790,12 @@ pub(super) enum ToolPage {
     FolderCheck,
     Relocation,
     MemoryCards,
+    SaveManager,
     GameRecovery,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -819,6 +820,7 @@ impl ToolPage {
         Self::FolderCheck,
         Self::Relocation,
         Self::MemoryCards,
+        Self::SaveManager,
         Self::GameRecovery,
     ];
 
@@ -848,6 +850,7 @@ impl ToolPage {
             Self::FolderCheck => "Organise my games",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
+            Self::SaveManager => "Save Manager",
             Self::GameRecovery => "Game recovery",
         }
     }
@@ -911,6 +914,9 @@ impl ToolPage {
             Self::Relocation => {
                 "Preview moving one game file to another library folder or drive, and see every recorded move with its true recovery state. Moving is disabled in this build."
             }
+            Self::SaveManager => {
+                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it. Originals are only read."
+            }
             Self::MemoryCards => {
                 "See the saves on PS1 and PS2 memory cards, back a card up, and copy single saves in and out. A card is never changed: every result is a separate file."
             }
@@ -946,6 +952,7 @@ impl ToolPage {
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
             Self::MemoryCards => Section::Saves,
+            Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
         }
     }
@@ -975,6 +982,7 @@ impl ToolPage {
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
             Self::MemoryCards => "Saves & States",
+            Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
         }
     }
