@@ -186,6 +186,12 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_result(&mut self, game: i64, result: Guidance) {
+        self.game = Some(game);
+        self.result = Some(result);
+    }
+
     /// This panel's finished result for `game`, if it has one.
     pub(super) fn result_for(&self, game: i64) -> Option<&Guidance> {
         (self.game == Some(game))

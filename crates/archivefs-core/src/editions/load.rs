@@ -31,6 +31,33 @@ pub struct MameSetup {
     pub roots: Vec<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unfinished {
+    Stopped,
+    Late,
+}
+
+/// Every set's check, or none: half a check would rank the rest of a family on
+/// nothing.
+pub(super) fn check_sets<'s, T>(
+    sets: impl Iterator<Item = &'s str>,
+    deadline: std::time::Instant,
+    cancelled: &(dyn Fn() -> bool + '_),
+    mut check: impl FnMut(&str) -> T,
+) -> std::result::Result<HashMap<String, T>, Unfinished> {
+    let mut checks = HashMap::new();
+    for set in sets {
+        if cancelled() {
+            return Err(Unfinished::Stopped);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Unfinished::Late);
+        }
+        checks.insert(set.to_string(), check(set));
+    }
+    Ok(checks)
+}
+
 /// Reads the catalogues the verified files point at, and MAME's own data.
 /// `cancelled` is asked between catalogues.
 pub fn load_evidence(
@@ -127,25 +154,22 @@ pub fn load_evidence(
                 Ok(installed) => {
                     let holdings = Holdings::new(&observed, &setup.roots);
                     let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
-                    let mut checks = HashMap::new();
-                    let mut whole = true;
-                    for file in evidence.arcade_files.values() {
-                        if cancelled() {
-                            return Ok(evidence);
+                    let checks = check_sets(
+                        evidence
+                            .arcade_files
+                            .values()
+                            .map(|file| file.set_name.as_str()),
+                        deadline,
+                        cancelled,
+                        |set| installed.check_set(set, &holdings),
+                    );
+                    match checks {
+                        Ok(checks) => {
+                            evidence.arcade_checks = checks;
+                            evidence.installed_mame = Some(installed.version);
                         }
-                        if std::time::Instant::now() >= deadline {
-                            whole = false;
-                            break;
-                        }
-                        let check = installed.check_set(&file.set_name, &holdings);
-                        checks.insert(file.set_name.clone(), check);
-                    }
-                    // Half a check would rank the rest of a family on nothing.
-                    if whole {
-                        evidence.arcade_checks = checks;
-                        evidence.installed_mame = Some(installed.version);
-                    } else {
-                        evidence.notes.push("Checking arcade files against the installed MAME took too long, so arcade versions are ranked by the catalogue's completeness only.".into());
+                        Err(Unfinished::Stopped) => return Ok(evidence),
+                        Err(Unfinished::Late) => evidence.notes.push("Checking arcade files against the installed MAME took too long, so arcade versions are ranked by the catalogue's completeness only.".into()),
                     }
                 }
                 Err(error) => evidence.notes.push(format!(

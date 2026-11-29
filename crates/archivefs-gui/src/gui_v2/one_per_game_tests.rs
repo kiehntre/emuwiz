@@ -479,7 +479,24 @@ fn a_disproved_match_leaves_one_per_game_at_once() {
     assert!(app.one_per_game.index().is_some());
     app.forget_edition_match(4);
     assert!(app.one_per_game.index().is_some(), "nothing to forget");
-    app.forget_edition_match(1);
+    Arc::make_mut(&mut app.library)
+        .games
+        .iter_mut()
+        .find(|game| game.archive.id == 1)
+        .unwrap()
+        .mark_dat_exact(Some("Test Catalogue"));
+    let stale = crate::gui_v2::game_verification_guidance::explain(
+        app.library.game(1).unwrap(),
+        true,
+        true,
+        1,
+        archivefs_core::dat::library_identity_summary::DatProvenanceFreshness::Stale,
+        Ok(&[]),
+        None,
+    );
+    app.review.verification_guidance.set_result(1, stale);
+    app.forget_disproved_dat_match(1);
+    assert!(app.library.game(1).unwrap().dat_exact.is_none());
     assert!(
         app.one_per_game.index().is_none(),
         "the old index is not shown"

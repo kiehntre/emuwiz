@@ -1427,3 +1427,20 @@ fn a_group_only_names_make_is_suggested_even_around_a_verified_file() {
     assert_eq!(shown_names(work), ["Zed (Europe)"]);
     assert!(work.reason().contains("only version verified"));
 }
+
+#[test]
+fn file_lookups_stop_when_asked_or_late_and_never_give_half_an_answer() {
+    use super::load::{Unfinished, check_sets};
+    use std::time::{Duration, Instant};
+    let sets = || ["a", "b", "c"].into_iter();
+    let later = Instant::now() + Duration::from_secs(60);
+    let done = std::cell::Cell::new(0);
+    let look = |_: &str| done.set(done.get() + 1);
+    assert_eq!(check_sets(sets(), later, &|| false, look).unwrap().len(), 3);
+    done.set(0);
+    let stopped = check_sets(sets(), later, &|| done.get() == 1, look);
+    assert_eq!((stopped, done.get()), (Err(Unfinished::Stopped), 1));
+    done.set(0);
+    let late = check_sets(sets(), Instant::now(), &|| false, look);
+    assert_eq!((late, done.get()), (Err(Unfinished::Late), 0));
+}
