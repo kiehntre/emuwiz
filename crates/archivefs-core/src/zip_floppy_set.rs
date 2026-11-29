@@ -345,6 +345,7 @@ mod tests {
 
     #[test]
     fn staging_writes_every_disk_and_a_per_game_playlist_then_cleans_up() {
+        let _serial = crate::launch::execution::tests::staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let zip = zip_with(
             dir.path(),
