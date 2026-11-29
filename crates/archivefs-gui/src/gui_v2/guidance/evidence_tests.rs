@@ -368,10 +368,29 @@ fn unsupported_and_read_only_pass_through_and_nothing_more() {
 
 #[test]
 fn cheats_none_known_only_after_a_finished_lookup() {
-    let c = |n| CheatGuidanceEvidence { known_cheats: n }.facts();
+    let c = |n| {
+        CheatGuidanceEvidence {
+            known_cheats: n,
+            ..Default::default()
+        }
+        .facts()
+    };
     assert_eq!(kinds(&c(Some(0))), BTreeSet::from([K::CheatsNoneKnown]));
     assert!(c(Some(4)).is_empty());
     assert!(c(None).is_empty());
+}
+
+#[test]
+fn cheat_finder_read_only_only_on_its_own_page() {
+    let finder = CheatGuidanceEvidence {
+        finder_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        kinds(&finder.facts()),
+        BTreeSet::from([K::CheatFinderReadOnly])
+    );
+    assert!(CheatGuidanceEvidence::default().facts().is_empty());
 }
 
 #[test]
@@ -427,6 +446,7 @@ fn busy_page() -> PageGuidanceEvidence {
         },
         cheats: CheatGuidanceEvidence {
             known_cheats: Some(0),
+            finder_open: true,
         },
         operation: OperationGuidanceEvidence {
             outcome: Some(OperationOutcome::RepairCompleted {
@@ -544,7 +564,8 @@ fn the_coverage_table_matches_what_the_adapters_emit() {
 #[test]
 fn coverage_report_is_complete_and_honest() {
     let report = report(super::catalogue::CATALOGUE);
-    assert_eq!(report.scripts.len(), 82);
+    // 82, plus the Cheat Finder page's script.
+    assert_eq!(report.scripts.len(), 83);
     // Unsupported claims: nothing marked available/simple without a source.
     for kind in ALL_KINDS {
         let row = coverage_of(*kind);

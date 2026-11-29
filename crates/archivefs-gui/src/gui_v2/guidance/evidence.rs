@@ -234,14 +234,20 @@ impl ArtworkGuidanceEvidence {
 pub(crate) struct CheatGuidanceEvidence {
     /// Known cheats for the selected game, once the lookup finished.
     pub(crate) known_cheats: Option<u64>,
+    /// The Cheat Finder page is the page shown (its route, not a guess).
+    pub(crate) finder_open: bool,
 }
 
 impl CheatGuidanceEvidence {
     pub(crate) fn facts(&self) -> Vec<GuidanceFact> {
-        match self.known_cheats {
+        let mut facts = match self.known_cheats {
             Some(0) => vec![F::CheatsNoneKnown],
             _ => Vec::new(),
+        };
+        if self.finder_open {
+            facts.push(F::CheatFinderReadOnly);
         }
+        facts
     }
 }
 

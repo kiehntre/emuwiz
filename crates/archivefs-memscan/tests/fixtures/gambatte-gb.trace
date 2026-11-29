@@ -1,0 +1,15 @@
+# Structure only: block starts/lengths, frames per read, reply time and
+# counter addresses measured in the 2026-11-23 spike. No memory contents:
+# every byte the replay serves is synthetic (testing::synthetic_byte).
+# Source: suite2-gambatte-sml.json: 5 blocks, sizes {4096, 8192, 16384},
+# runs 0x0-0xa000 and 0xc000-0xe000. The per-block split (16K,16K,8K | 4K,4K)
+# is the only split consistent with those counts, sizes and runs.
+name gambatte-gb
+identity synthetic-gb 00000002
+running_frames_per_read 0   # not measured
+reply_us 0   # not measured per reply
+block 0x0000 0x4000
+block 0x4000 0x4000
+block 0x8000 0x2000
+block 0xc000 0x1000
+block 0xd000 0x1000

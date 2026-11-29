@@ -1,0 +1,20 @@
+# Structure only: block starts/lengths, frames per read, reply time and
+# counter addresses measured in the 2026-11-23 spike. No memory contents:
+# every byte the replay serves is synthetic (testing::synthetic_byte).
+# Source: suite2-mgba-sml.json: 9 blocks, sizes {1,127,128,160,4096,8192,16384},
+# runs 0x0-0xa000, 0xc000-0xe000, 0xfe00-0xfea0, 0xff00-0x10000; total 49568.
+# The split below is the only one consistent with those figures. Counter +1 at 0xffac.
+name mgba-gb
+identity synthetic-gb 00000002
+running_frames_per_read 0   # not measured
+reply_us 0   # not measured per reply
+counter 0xffac 1 le
+block 0x0000 0x4000
+block 0x4000 0x4000
+block 0x8000 0x2000
+block 0xc000 0x1000
+block 0xd000 0x1000
+block 0xfe00 0xa0
+block 0xff00 0x80
+block 0xff80 0x7f
+block 0xffff 0x1
