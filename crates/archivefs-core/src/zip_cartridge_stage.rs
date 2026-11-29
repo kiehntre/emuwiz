@@ -50,7 +50,9 @@ pub fn is_zipped_cartridge_request(content: &Path, platform_id: &str) -> bool {
 /// Whether `zip` holds exactly one ROM member that `platform_id`'s zipped
 /// cartridge staging would accept: `None` when staging does not apply to that
 /// system (not a `.zip`, or not a loose-cartridge platform), otherwise
-/// whether [`select_zip_cartridge_member`] selects a member. Reads only the
+/// whether [`select_zip_cartridge_member`] selects a member (also `None` for
+/// an odd ZIP on remote storage, which is not read whole to find out). Reads
+/// only the
 /// central directory; nothing is decompressed or written.
 pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     if !is_zipped_cartridge_request(zip, platform_id) {
@@ -58,7 +60,7 @@ pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> 
     }
     // Pages ask on every frame, and the ZIP may be remote.
     type Key = (PathBuf, String, u64, Option<std::time::SystemTime>);
-    type Answers = HashMap<Key, (bool, Instant)>;
+    type Answers = HashMap<Key, (Option<bool>, Instant)>;
     static ANSWERS: OnceLock<Mutex<Answers>> = OnceLock::new();
     let Ok(metadata) = std::fs::symlink_metadata(zip) else {
         return Some(false);
@@ -73,16 +75,24 @@ pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> 
     if let Some((fits, at)) = answers.lock().ok().and_then(|map| map.get(&key).copied())
         && at.elapsed() < ANSWER_LIFETIME
     {
-        return Some(fits);
+        return fits;
     }
-    let fits = member_fits(zip, platform_id)?;
+    let fits = member_fits(zip, platform_id);
     if let Ok(mut map) = answers.lock() {
         if map.len() >= ANSWER_LIMIT {
             map.clear();
         }
         map.insert(key, (fits, Instant::now()));
     }
-    Some(fits)
+    fits
+}
+
+/// Whether a chosen system's staging may be asked for this ZIP: its member
+/// fits, or the ZIP could not be looked into without reading all of it (an odd
+/// ZIP on remote storage), which staging itself does when the game is played.
+pub fn zip_cartridge_may_fit(zip: &Path, platform_id: &str) -> bool {
+    is_zipped_cartridge_request(zip, platform_id)
+        && zip_cartridge_member_fits(zip, platform_id) != Some(false)
 }
 
 fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
@@ -90,8 +100,9 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);
     };
-    let Ok(mut archive) = crate::zip_open::open_zip(file) else {
-        return Some(false);
+    let mut archive = match crate::zip_open::open_zip(file) {
+        Ok(archive) => archive,
+        Err(error) => return (!crate::zip_open::is_unsearched(&error)).then_some(false),
     };
     if platform == IdentityPlatform::Amiga {
         return Some(

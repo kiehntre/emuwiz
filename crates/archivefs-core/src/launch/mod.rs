@@ -614,8 +614,8 @@ pub use vita3k_installed::{
 };
 pub use vita3k_library::{
     Vita3kLibraryLaunchError, Vita3kLibraryLaunchRequest, Vita3kLibraryResolution, VpkEvidence,
-    VpkRefusal, VpkRefusalKind, inspect_vpk, is_vpk, preflight_and_launch_vita3k_library,
-    resolve_vpk, resolve_vpk_against,
+    VpkRefusal, VpkRefusalKind, inspect_vpk, inspect_vpk_whole, is_vpk,
+    preflight_and_launch_vita3k_library, resolve_vpk, resolve_vpk_against,
 };
 pub use xemu_command::{
     XEMU_SUPPORTED_PLATFORM_ID, XemuCommand, XemuCommandPlan, XemuCommandSelection,

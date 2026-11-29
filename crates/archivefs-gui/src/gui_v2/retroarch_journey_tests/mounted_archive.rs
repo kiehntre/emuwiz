@@ -21,6 +21,9 @@ const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
 const REAL_PLAY: &str = "EMUWIZ_REAL_PLAY";
 /// Name of the game when its folder must not be listed.
 const REAL_NAME: &str = "EMUWIZ_REAL_NAME";
+/// Set for the second session of a real play: a new EmuWiz and a new RetroArch
+/// over what the first one saved.
+const AGAIN: &str = "EMUWIZ_MOUNTED_ARCHIVE_AGAIN";
 const IN_PLACE: &str = "EMUWIZ_REAL_IN_PLACE";
 /// A folder (bound read-only over the game's folder once the profile exists)
 /// the game is played from in place, so the file keeps the inode and
@@ -223,7 +226,7 @@ fn profile(case: &Case, root: &Path, tools: &Tools, real: Option<&Path>) -> Veri
             "audio_driver = \"null\"\ninput_driver = \"x\"\ninput_joypad_driver = \"null\"\n\
              input_autodetect_enable = \"false\"\npause_nonactive = \"false\"\n\
              network_cmd_enable = \"true\"\nnetwork_cmd_port = \"55399\"\n\
-             content_history_path = \"{0}/history.lpl\"\nscreenshot_directory = \"{0}/shots\"\n\
+             content_history_path = \"{0}/history.lpl\"\nscreenshot_directory = \"{0}/shots\"\nvideo_gpu_screenshot = \"false\"\n\
              video_threaded = \"false\"\nmenu_driver = \"rgui\"\n\
              cache_directory = \"{0}/unpacked\"\n",
             root.display()
@@ -349,6 +352,16 @@ fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("{text}");
+    if real.is_some() {
+        let output = child.env(AGAIN, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && text.contains("journey mounted-archive: ok"),
+            "second session: {text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!("second session: {text}");
+    }
     println!("archive before {stat_before:?}, after {:?}", stat());
     assert_eq!(contents(), before, "the archive changed");
     if in_place.is_none() {
@@ -442,7 +455,8 @@ fn child_entry() {
         seen: Vec::new(),
     };
     blue.paint();
-    if prepared {
+    let again = std::env::var_os(AGAIN).is_some();
+    if prepared && !again {
         prepare_from_the_game_page(&mut blue, &archive);
     }
     if std::env::var_os(CHOSEN).is_none() {
@@ -462,7 +476,11 @@ fn child_entry() {
     blue.guard_executables(&root);
     if case.core == "mednafen_saturn" {
         // EmuWiz never picks a Saturn core itself.
-        blue.click("Use Sega - Saturn (Beetle Saturn)");
+        let choose = "Use Sega - Saturn (Beetle Saturn)";
+        blue.wait_until(|b| b.shown(choose) || b.shown("! Ready with warnings"), 45);
+        if blue.shown(choose) {
+            blue.click(choose);
+        }
         blue.wait_until(|b| b.shown("! Ready with warnings"), 45);
     }
     assert!(play_mounts().is_empty(), "readiness never mounts");
@@ -600,19 +618,54 @@ fn play_for_real(blue: &mut Blue, root: &Path, prepared: bool) {
         );
     }
     blue.wait_until(|b| b.shown("Stop RetroArch"), 45);
-    let until = Instant::now() + Duration::from_secs(20);
+    let again = std::env::var_os(AGAIN).is_some();
+    // The second session is loaded over a different moment of the game.
+    let until = Instant::now() + Duration::from_secs(if again { 8 } else { 20 });
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         blue.paint();
     }
-    command("SCREENSHOT");
-    std::thread::sleep(Duration::from_secs(2));
-    command("SAVE_STATE");
-    std::thread::sleep(Duration::from_secs(3));
-    println!("screenshots: {:?}", files(&root.join("shots")));
+    let shots = root.join("shots");
+    // The picture one frame after the paused state.
+    let shot = |frame: bool| {
+        let before = files(&shots);
+        if frame {
+            command("FRAMEADVANCE");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        command("SCREENSHOT");
+        std::thread::sleep(Duration::from_secs(3));
+        let new = files(&shots)
+            .into_iter()
+            .find(|file| !before.contains(file))
+            .expect("a screenshot was taken");
+        image::open(shots.join(&new.0)).unwrap().to_rgb8()
+    };
+    let kept = root.join("saved-moment.png");
+    let saves = root.join("retroarch/saves");
+    command("PAUSE_TOGGLE");
+    std::thread::sleep(Duration::from_secs(1));
+    if again {
+        let other = shot(false);
+        command("LOAD_STATE");
+        std::thread::sleep(Duration::from_secs(3));
+        let loaded = shot(true);
+        let saved = image::open(&kept).unwrap().to_rgb8();
+        assert!(
+            other != saved,
+            "the second session was elsewhere before loading"
+        );
+        assert!(loaded == saved, "the loaded state shows the saved moment");
+        println!("second session: the saved moment was loaded");
+    } else {
+        command("SAVE_STATE");
+        std::thread::sleep(Duration::from_secs(3));
+        shot(true).save(&kept).unwrap();
+    }
+    println!("screenshots: {:?}", files(&shots));
     if let Some(keep) = std::env::var_os(REAL).map(PathBuf::from) {
-        for (name, _) in files(&root.join("shots")) {
-            fs::copy(root.join("shots").join(&name), keep.join(&name)).unwrap();
+        for (name, _) in files(&shots) {
+            fs::copy(shots.join(&name), keep.join(&name)).unwrap();
         }
     }
     command("QUIT");
@@ -639,6 +692,14 @@ fn play_for_real(blue: &mut Blue, root: &Path, prepared: bool) {
             .any(|word| line.contains(word))
         }) {
             println!("retroarch: {line}");
+        }
+        if again {
+            let log = String::from_utf8_lossy(&log).into_owned();
+            let quiet = !log.contains("Skipping SRAM load");
+            assert!(
+                quiet || files(&saves).is_empty(),
+                "the first session's backup memory was not loaded"
+            );
         }
     }
     let states = files(&root.join("retroarch/states"));

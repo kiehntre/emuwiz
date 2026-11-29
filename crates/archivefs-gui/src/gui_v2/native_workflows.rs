@@ -960,6 +960,9 @@ impl NativeWorkflows {
                     && !trial_systems.iter().any(|system| {
                         crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
+                            || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
+                                path, system,
+                            )
                             || crate::emulator_setup::prepared_media::for_game(path, Some(system))
                                 .is_some()
                     })

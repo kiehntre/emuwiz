@@ -1867,6 +1867,19 @@ fn add_zip_cartridge_unavailable(
     );
 }
 
+/// What a ZIP that did not open says: a routine check that stopped looking is
+/// not evidence that the ZIP is invalid.
+fn unopened_zip(error: &zip::result::ZipError) -> (IdentityStatus, String) {
+    if crate::zip_open::is_unsearched(error) {
+        (
+            IdentityStatus::ResourceLimitReached,
+            format!("ZIP not checked: {error}"),
+        )
+    } else {
+        (IdentityStatus::Invalid, format!("invalid ZIP: {error}"))
+    }
+}
+
 /// Identity for a ZIP holding exactly one cartridge ROM of the trusted
 /// platform. The member's decompressed bytes go through the same checks as a
 /// loose ROM (via an anonymous, bounded temporary copy); the resulting SHA-256
@@ -1907,11 +1920,8 @@ fn inspect_zip_cartridge_rom(
     let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
-            add_zip_cartridge_unavailable(
-                report,
-                IdentityStatus::Invalid,
-                &format!("invalid ZIP: {error}"),
-            );
+            let (status, message) = unopened_zip(&error);
+            add_zip_cartridge_unavailable(report, status, &message);
             return;
         }
     };
@@ -2841,11 +2851,8 @@ fn inspect_zip_iso(report: &mut GameIdentityReport, trusted: &TrustedRoots, max_
     let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
-            add_unavailable(
-                report,
-                IdentityStatus::Invalid,
-                &format!("invalid ZIP: {error}"),
-            );
+            let (status, message) = unopened_zip(&error);
+            add_unavailable(report, status, &message);
             return;
         }
     };
@@ -2973,11 +2980,8 @@ fn inspect_zip_xex(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
     let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
-            add_unavailable(
-                report,
-                IdentityStatus::Invalid,
-                &format!("invalid ZIP: {error}"),
-            );
+            let (status, message) = unopened_zip(&error);
+            add_unavailable(report, status, &message);
             return;
         }
     };
@@ -3308,11 +3312,8 @@ fn inspect_zip_xbe(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
     let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
-            add_unavailable(
-                report,
-                IdentityStatus::Invalid,
-                &format!("invalid ZIP: {error}"),
-            );
+            let (status, message) = unopened_zip(&error);
+            add_unavailable(report, status, &message);
             return;
         }
     };

@@ -46,7 +46,7 @@ use super::disc_zip::{
     SourceIdentity, inspect_disc_zip,
 };
 use crate::dat::archive::hash::hash_member_stream;
-use crate::dat::archive::zip::{ZipMemberError, ZipMemberRequest, copy_zip_member_into};
+use crate::dat::archive::zip::{ZipMemberError, ZipMemberRequest, copy_named_zip_member_once};
 use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
 use crate::safe_read::{TrustedRoots, open_directory_no_symlinks};
 
@@ -2378,7 +2378,7 @@ impl PreparedMediaStore {
             // it was when this preparation started.
             self.still_there().map_err(PrepareError::Store)?;
             let mut output = create_new_file(&media.join(&member.name), 0o600).map_err(io)?;
-            let copy = copy_zip_member_into(
+            let copy = copy_named_zip_member_once(
                 source,
                 trusted,
                 &archive_limits,

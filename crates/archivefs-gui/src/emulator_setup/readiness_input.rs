@@ -634,10 +634,10 @@ impl ReadinessSources<'_> {
             && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
                 &identity_status
             && let Some(path) = focused
-            && archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(
+            && archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
                 path,
                 &resolved.platform_id,
-            ) == Some(true)
+            )
         {
             // The same extraction for a zipped cartridge the unverified lane
             // resolved (a try, a remembered or a saved choice): staging still

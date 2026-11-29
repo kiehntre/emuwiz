@@ -36,6 +36,10 @@ pub enum VpkRefusalKind {
     NotVpkExtension,
     NotRegularFile,
     Unreadable,
+    /// Nothing is known of it: its directory was not found near its end, and
+    /// its storage is not read whole unless the person asks
+    /// ([`inspect_vpk_whole`]).
+    NotSearched,
     NotAPackage,
     MissingParam,
     InvalidParam,
@@ -82,6 +86,19 @@ fn safe_title_id(id: &str) -> bool {
 
 /// Reads only the ZIP directory and the one `sce_sys/param.sfo` member.
 pub fn inspect_vpk(path: &Path) -> Result<VpkEvidence, VpkRefusal> {
+    inspect_vpk_with(path, crate::zip_open::open_zip)
+}
+
+/// [`inspect_vpk`] because the person asked: an unusual package may be read
+/// whole to find its directory. Every check is the same.
+pub fn inspect_vpk_whole(path: &Path) -> Result<VpkEvidence, VpkRefusal> {
+    inspect_vpk_with(path, crate::zip_open::open_zip_for_use)
+}
+
+fn inspect_vpk_with(
+    path: &Path,
+    open: fn(fs::File) -> zip::result::ZipResult<zip::ZipArchive<fs::File>>,
+) -> Result<VpkEvidence, VpkRefusal> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     if !is_vpk(path) {
         return Err(refuse(
@@ -112,7 +129,10 @@ pub fn inspect_vpk(path: &Path) -> Result<VpkEvidence, VpkRefusal> {
         ));
     }
     let identity = CapturedFileIdentity::capture(&handle);
-    let mut archive = crate::zip_open::open_zip(file).map_err(|e| {
+    let mut archive = open(file).map_err(|e| {
+        if crate::zip_open::is_unsearched(&e) {
+            return refuse(VpkRefusalKind::NotSearched, e.to_string());
+        }
         refuse(
             VpkRefusalKind::NotAPackage,
             format!("not a readable ZIP: {e}"),
@@ -292,7 +312,7 @@ pub fn preflight_and_launch_vita3k_library(
     roots: &Vita3kProfileDiscoveryRoots,
 ) -> Result<WatchedProcess, Vita3kLibraryLaunchError> {
     use Vita3kLibraryLaunchError as E;
-    let fresh = inspect_vpk(&request.vpk.path).map_err(E::Package)?;
+    let fresh = inspect_vpk_whole(&request.vpk.path).map_err(E::Package)?;
     if fresh != request.vpk {
         return Err(E::PackageChanged(
             "the .vpk changed since Play was offered".into(),

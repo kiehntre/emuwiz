@@ -205,6 +205,49 @@ fn play_starts_the_installed_title() {
     ));
 }
 
+/// On storage with no identity an unusual package is not read whole until the
+/// person asks, and then plays exactly as it would elsewhere.
+#[test]
+fn an_unusual_package_on_remote_storage_is_read_only_when_asked_and_still_plays() {
+    let f = fixture();
+    licensed_install(&f, "PCSE00001");
+    let vpk = vpk_in(&f, "PCSE00001");
+    let plain = fs::read(&vpk).unwrap();
+    crate::zip_open::NO_IDENTITY.with(|set| set.set(true));
+    assert!(inspect_vpk(&vpk).is_ok(), "an ordinary package");
+    let mut prefixed = b"something before it".to_vec();
+    prefixed.extend(&plain);
+    fs::write(&vpk, prefixed).unwrap();
+    assert!(inspect_vpk(&vpk).is_ok(), "found from its end");
+    let mut far = plain.clone();
+    far.extend(vec![0_u8; 40 << 20]);
+    fs::write(&vpk, far).unwrap();
+    assert_eq!(
+        inspect_vpk(&vpk).unwrap_err().kind,
+        VpkRefusalKind::NotSearched
+    );
+    let evidence = inspect_vpk_whole(&vpk).unwrap();
+    let Vita3kLibraryResolution::Installed { entry, .. } = resolve_vpk(&evidence, &f.roots) else {
+        panic!("not installed");
+    };
+    let request = Vita3kLibraryLaunchRequest {
+        vpk: evidence,
+        entry: *entry,
+    };
+    assert!(wait(
+        preflight_and_launch_vita3k_library(&request, &f.roots).unwrap()
+    ));
+    let mut cut = plain;
+    cut.truncate(cut.len() - 9);
+    fs::write(&vpk, cut).unwrap();
+    assert_eq!(
+        inspect_vpk_whole(&vpk).unwrap_err().kind,
+        VpkRefusalKind::NotAPackage
+    );
+    assert!(preflight_and_launch_vita3k_library(&request, &f.roots).is_err());
+    crate::zip_open::NO_IDENTITY.with(|set| set.set(false));
+}
+
 #[test]
 fn a_changed_or_replaced_package_is_refused_at_click() {
     let f = fixture();

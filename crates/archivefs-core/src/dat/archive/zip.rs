@@ -107,9 +107,10 @@ impl ZipArchiveSource {
 
         let preflight = preflight_zip(&mut file, len, &limits, cancel).map_err(map_preflight)?;
         let archive =
-            construct_archive(file).map_err(|error| ArchiveMemberSourceError::Corrupt {
-                detail: format!("ZIP parser refused archive after preflight: {error}"),
-            })?;
+            construct_archive(file, len.saturating_sub(preflight.central_directory_offset))
+                .map_err(|error| ArchiveMemberSourceError::Corrupt {
+                    detail: format!("ZIP parser refused archive after preflight: {error}"),
+                })?;
         if archive.len() > preflight.entry_count
             || archive.central_directory_start() != preflight.central_directory_offset
         {
@@ -532,6 +533,37 @@ pub(crate) fn copy_zip_member_into(
     })
 }
 
+/// [`copy_zip_member_into`] for a caller that throws the output away on any
+/// error: the named member is decoded once, checked while it is written,
+/// instead of once to check it and again to write it. Every check is the same;
+/// only a failed copy differs, as it may leave a partial output behind.
+pub(crate) fn copy_named_zip_member_once(
+    path: &Path,
+    trusted: &TrustedRoots,
+    limits: &ArchiveLimits,
+    cancel: &AtomicBool,
+    request: &ZipMemberRequest,
+    output: &mut File,
+) -> Result<ZipMemberCopy, ZipMemberError> {
+    let m = output
+        .metadata()
+        .map_err(|e| ZipMemberError::Open(e.to_string()))?;
+    if !m.is_file() || m.len() != 0 {
+        return Err(ZipMemberError::Open(
+            "owned member output must be an empty regular file".into(),
+        ));
+    }
+    if !request.require_exact_name {
+        return Err(ZipMemberError::Missing);
+    }
+    stream_zip_member_passes(path, trusted, limits, cancel, request, true, || {
+        output
+            .try_clone()
+            .map(DurableOutput)
+            .map_err(|e| ZipMemberError::Open(e.to_string()))
+    })
+}
+
 fn copy_zip_member_with(
     path: &Path,
     trusted: &TrustedRoots,
@@ -579,6 +611,20 @@ fn stream_zip_member_with<W: Write>(
     limits: &ArchiveLimits,
     cancel: &AtomicBool,
     request: &ZipMemberRequest,
+    create_output: impl FnOnce() -> Result<W, ZipMemberError>,
+) -> Result<ZipMemberCopy, ZipMemberError> {
+    stream_zip_member_passes(path, trusted, limits, cancel, request, false, create_output)
+}
+
+/// `once`: the member is chosen by its exact name, so it need not be decoded
+/// beforehand to find out which one it is.
+fn stream_zip_member_passes<W: Write>(
+    path: &Path,
+    trusted: &TrustedRoots,
+    limits: &ArchiveLimits,
+    cancel: &AtomicBool,
+    request: &ZipMemberRequest,
+    once: bool,
     create_output: impl FnOnce() -> Result<W, ZipMemberError>,
 ) -> Result<ZipMemberCopy, ZipMemberError> {
     if request.sha1.is_none() && request.crc32.is_none() {
@@ -662,6 +708,15 @@ fn stream_zip_member_with<W: Write>(
         ) {
             return Err(ZipMemberError::BoundsExceeded("compression ratio"));
         }
+        if once {
+            matches.push((
+                entry.clone(),
+                name.to_string(),
+                String::new(),
+                String::new(),
+            ));
+            continue;
+        }
         let hashed = decode_hash_entry(&mut source.file, entry, limits, cancel)?;
         let sha1 = hashed.0;
         let crc32 = hashed.1;
@@ -696,9 +751,23 @@ fn stream_zip_member_with<W: Write>(
     }
     let (entry, member_name, sha1, crc32) = matches.pop().unwrap();
     let mut output = create_output()?;
+    // Never more than the size the ZIP states, whatever it decodes to.
+    let mut stated = *limits;
+    stated.max_member_logical_bytes = entry.logical_size;
     let (staged_sha1, staged_crc32) =
-        decode_entry_to(&mut source.file, &entry, limits, cancel, &mut output)?;
-    if staged_sha1 != sha1 || staged_crc32 != crc32 {
+        decode_entry_to(&mut source.file, &entry, &stated, cancel, &mut output)?;
+    let agrees = if once {
+        // (`decode_entry_to` has held it to the ZIP's own size and CRC-32.)
+        let matches = |wanted: &Option<String>, found: &str| {
+            wanted
+                .as_deref()
+                .is_none_or(|wanted| wanted.eq_ignore_ascii_case(found))
+        };
+        matches(&request.sha1, &staged_sha1) && matches(&request.crc32, &staged_crc32)
+    } else {
+        staged_sha1 == sha1 && staged_crc32 == crc32
+    };
+    if !agrees {
         return Err(ZipMemberError::BadChecksum);
     }
     output
@@ -1085,10 +1154,11 @@ fn read_bounded_with_crc<R: Read>(
     Ok((buffer, total, crc.finish()))
 }
 
-fn construct_archive(file: File) -> zip::result::ZipResult<ZipArchive<File>> {
+fn construct_archive(file: File, directory: u64) -> zip::result::ZipResult<ZipArchive<File>> {
     #[cfg(test)]
     ZIP_ARCHIVE_NEW_CALLS.with(|calls| calls.set(calls.get() + 1));
-    crate::zip_open::open_zip(file)
+    // Preflight has checked the directory, whose parse is read twice at most.
+    crate::zip_open::open_zip_within(file, directory.saturating_mul(2).saturating_add(1 << 20))
 }
 
 fn decode_and_hash_member(
@@ -2032,6 +2102,74 @@ mod tests {
         assert_eq!(body, b"payload");
         assert_eq!(bytes(&foreign), b"foreign");
         assert_eq!(bytes(&path), before);
+    }
+
+    /// The one-pass copy refuses whatever the two-pass copy refuses.
+    #[test]
+    fn a_one_pass_copy_answers_as_the_two_pass_copy_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.zip");
+        write_zip(
+            &path,
+            &[
+                ("member.bin", b"payload", CompressionMethod::Deflated),
+                ("other.bin", b"another", CompressionMethod::Stored),
+            ],
+        );
+        let damaged = dir.path().join("damaged.zip");
+        let mut broken = bytes(&path);
+        let at = broken.windows(7).position(|w| w == b"another").unwrap();
+        broken[at] ^= 1;
+        std::fs::write(&damaged, broken).unwrap();
+        let run = |zip: &Path, name: &str, size: u64, crc: &str, once: bool, cancelled: bool| {
+            let request = ZipMemberRequest {
+                require_exact_name: true,
+                member_name: Some(name.into()),
+                size_bytes: Some(size),
+                sha1: None,
+                crc32: Some(crc.into()),
+            };
+            let mut output = tempfile::tempfile().unwrap();
+            let copy = if once {
+                copy_named_zip_member_once
+            } else {
+                copy_zip_member_into
+            };
+            let result = copy(
+                zip,
+                &trusted(dir.path()),
+                &ArchiveLimits::default(),
+                &AtomicBool::new(cancelled),
+                &request,
+                &mut output,
+            );
+            let mut body = Vec::new();
+            output.seek(std::io::SeekFrom::Start(0)).unwrap();
+            output.read_to_end(&mut body).unwrap();
+            result.map(|copy| (copy, body))
+        };
+        let crc = |body: &[u8]| {
+            let mut crc = crate::identity_source::hashing::Crc32::new();
+            crc.update(body);
+            format!("{:08x}", crc.finish())
+        };
+        let (good, other) = (crc(b"payload"), crc(b"another"));
+        let ok = run(&path, "member.bin", 7, &good, true, false).unwrap();
+        assert_eq!(ok.1, b"payload");
+        for (zip, name, size, crc, cancelled) in [
+            (&path, "member.bin", 7, good.as_str(), false),
+            (&path, "member.bin", 7, "00000000", false),
+            (&path, "member.bin", 8, good.as_str(), false),
+            (&path, "MEMBER.bin", 7, good.as_str(), false),
+            (&path, "member.bin", 7, good.as_str(), true),
+            (&damaged, "other.bin", 7, other.as_str(), false),
+        ] {
+            assert_eq!(
+                run(zip, name, size, crc, true, cancelled),
+                run(zip, name, size, crc, false, cancelled),
+                "{name} {size} {crc} {cancelled}"
+            );
+        }
     }
 
     #[test]

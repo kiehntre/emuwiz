@@ -1,5 +1,5 @@
 //! Selection-bound Vita `.vpk` check worker and readiness note.
-use crate::launch_readiness_page::vita3k::Context;
+use crate::launch_readiness_page::vita3k::{Context, READ_WHOLE};
 use archivefs_core::launch::is_vpk;
 use eframe::egui;
 use std::{
@@ -33,13 +33,17 @@ impl Controller {
             .cloned()
     }
 
-    fn start(&mut self, path: PathBuf, ctx: egui::Context) {
+    fn start(&mut self, path: PathBuf, whole: bool, ctx: egui::Context) {
         self.path = Some(path.clone());
         self.context = None;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some((path.clone(), rx));
         std::thread::spawn(move || {
-            let _ = tx.send(Context::inspect(path));
+            let _ = tx.send(if whole {
+                Context::inspect_whole(path)
+            } else {
+                Context::inspect(path)
+            });
             crate::emulator_setup::answers::arrived(&ctx);
             ctx.request_repaint();
         });
@@ -87,7 +91,7 @@ impl Controller {
             return;
         };
         if self.receiver.is_none() && self.context.is_none() {
-            self.start(path.into(), ui.ctx().clone());
+            self.start(path.into(), false, ui.ctx().clone());
         }
         let relevant = is_vpk(path) || self.context.as_ref().is_some_and(|c| c.extracted_folder);
         if !relevant {
@@ -107,7 +111,14 @@ impl Controller {
                 )
                 .clicked()
             {
-                self.start(path.into(), ui.ctx().clone());
+                self.start(path.into(), false, ui.ctx().clone());
+            }
+            // Never by itself: on remote storage this downloads the package.
+            if self.receiver.is_none()
+                && self.context.as_ref().is_some_and(Context::not_searched)
+                && ui.button(READ_WHOLE).clicked()
+            {
+                self.start(path.into(), true, ui.ctx().clone());
             }
         });
     }
