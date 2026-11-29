@@ -137,6 +137,8 @@ struct SavedState {
     file: SlotFile,
     /// The verification set: address and value at the save.
     set: Vec<(u32, u8)>,
+    /// All of [`Workshop::ram`] at the save.
+    ram: Vec<u8>,
     at: Instant,
 }
 
@@ -597,15 +599,28 @@ impl Workshop {
             return;
         };
         let a = last.address;
-        if self
-            .originals
-            .get(&a)
-            .is_some_and(|o| o.bytes == last.before)
-        {
+        let earlier = self.undo.iter().rev().find(|d| d.address == a);
+        // While an earlier change can still be taken back, the place may be
+        // given an edited value again: its original stays known.
+        let untouched = earlier.is_none()
+            && self
+                .originals
+                .get(&a)
+                .is_some_and(|o| o.bytes == last.before);
+        // A set value is kept only if it is what the place holds now; a
+        // freeze or the game may have written it since.
+        let holds = value_of(&last.before).map(|v| (number(&v), v.width()));
+        match earlier.map(|d| d.value) {
+            Some(v) if holds == Some((number(&v), v.width())) => {
+                self.last_set.insert(a, v);
+                self.last_kind.insert(a, KIND_SET_ONCE);
+            }
+            _ => {
+                self.last_set.remove(&a);
+            }
+        }
+        if untouched {
             self.originals.remove(&a);
-            self.last_set.remove(&a);
-        } else if let Some(prev) = self.undo.iter().rev().find(|d| d.address == a) {
-            self.last_set.insert(a, prev.value);
         }
         // The answer, and the freeze's put-back count, were for the value
         // just taken back: the earlier one needs its own.
@@ -895,20 +910,47 @@ impl Workshop {
         state_op::verification_set(ram, &before, after, edited)
     }
 
-    /// How many check bytes do not read as recorded now (an unreadable one
-    /// counts), in few reads.
+    /// How many check bytes read otherwise than recorded, in few reads.
+    /// `Err`: some could not be read, so nothing can be said.
     fn differing(
         &self,
         set: &[(u32, u8)],
         mut read: impl FnMut(u32, usize) -> Option<Vec<u8>>,
-    ) -> usize {
+    ) -> Result<usize, String> {
         let mut now = BTreeMap::new();
         for (start, n) in state_op::set_reads(self.ram(), set, SAMPLE_CHUNK) {
-            if let Some(bytes) = read(start, n).filter(|b| b.len() == n) {
-                now.extend((start..).zip(bytes));
-            }
+            let bytes = read(start, n)
+                .filter(|b| b.len() == n)
+                .ok_or("memory could not be read whole")?;
+            now.extend((start..).zip(bytes));
         }
-        set.iter().filter(|(a, v)| now.get(a) != Some(v)).count()
+        Ok(set.iter().filter(|(a, v)| now.get(a) != Some(v)).count())
+    }
+
+    /// What a restore of `saved` is confirmed by: the bytes recorded at the
+    /// save, and every byte edited now, with the value the save holds there.
+    fn restore_set(&self, saved: &SavedState) -> Result<Vec<(u32, u8)>, String> {
+        let ram = self.ram();
+        let mut set = saved.set.clone();
+        for a in self.edited()? {
+            if set.iter().any(|(s, _)| *s == a) {
+                continue;
+            }
+            let v = ram
+                .index(a)
+                .and_then(|i| saved.ram.get(i))
+                .ok_or_else(|| format!("the saved value at {a:#06x} is not known"))?;
+            set.push((a, *v));
+        }
+        if set.len() > state_op::MAX_SET_BYTES {
+            return Err(format!(
+                "{} bytes cannot all be checked after a restore (at most {}): restore some \
+                 originals first",
+                set.len(),
+                state_op::MAX_SET_BYTES
+            ));
+        }
+        Ok(set)
     }
 
     fn paused(session: &mut FinderSession) -> bool {
@@ -916,7 +958,13 @@ impl Workshop {
     }
 
     /// Releases every freeze (§7: before any save or restore) and says so.
-    fn release_for_state(&mut self, session: &mut FinderSession) -> Option<String> {
+    /// Takes what will be checked, so that it is settled (or refused) before
+    /// anything is released.
+    fn release_for_state<T>(
+        &mut self,
+        session: &mut FinderSession,
+        _checked: &T,
+    ) -> Option<String> {
         let n = session.release_all();
         self.frozen.clear();
         (n > 0).then(|| format!("Stopped holding {n} values first."))
@@ -1004,7 +1052,7 @@ impl Workshop {
                 );
             }
         };
-        let released = self.release_for_state(session);
+        let released = self.release_for_state(session, &edited);
         let after = match self.read_ram(|address, n| {
             session
                 .backend()
@@ -1037,7 +1085,7 @@ impl Workshop {
                 .ok()
                 .map(|r| r.bytes)
         });
-        if moved > 0 {
+        if moved != Ok(0) {
             return refused(
                 EV,
                 "the game's memory moved during the save, so the state is not used; save \
@@ -1060,6 +1108,7 @@ impl Workshop {
         self.state = Some(SavedState {
             file,
             set,
+            ram: after,
             at: Instant::now(),
         });
         ok(text, json)
@@ -1086,7 +1135,11 @@ impl Workshop {
                 &format!("changing values is off for this session ({why})"),
             );
         }
-        let released = self.release_for_state(session);
+        let set = match self.restore_set(&saved) {
+            Ok(set) => set,
+            Err(why) => return refused(EV, &format!("{why}. Nothing was restored")),
+        };
+        let released = self.release_for_state(session, &set);
         if !Self::paused(session) {
             return refused(EV, "pause the game first");
         }
@@ -1102,6 +1155,10 @@ impl Workshop {
                 .ok()
                 .map(|r| r.bytes)
         });
+        let differing = match differing {
+            Ok(n) => n,
+            Err(why) => return refused(EV, &why),
+        };
         if differing < MIN_DIFFERING {
             return refused(
                 EV,
@@ -1110,7 +1167,7 @@ impl Workshop {
             );
         }
         let retry = self.state_unknown;
-        match session.load_state(&saved.set, retry, BATCH_TIMEOUT) {
+        match session.load_state(&set, retry, BATCH_TIMEOUT) {
             Ok(()) => {
                 let cleared = self.originals.len();
                 self.originals.clear();
@@ -1128,7 +1185,7 @@ impl Workshop {
                      saved.",
                     released.map(|r| r + " ").unwrap_or_default(),
                     saved.at.elapsed().as_secs(),
-                    saved.set.len()
+                    set.len()
                 );
                 if cleared > 0 {
                     text.push_str(
@@ -2238,6 +2295,119 @@ mod tests {
         assert_eq!(w.put_back.get(&a), None);
     }
 
+    #[test]
+    fn an_edited_place_stays_known_until_every_change_is_taken_back() {
+        let a = 0x85cc;
+        let mut w = idle();
+        // Holds 5: set to 7, back to 5, then to 9.
+        w.originals.insert(
+            a,
+            Original {
+                bytes: vec![5],
+                at: SystemTime::now(),
+            },
+        );
+        for (before, value) in [(5, 7), (7, 5), (5, 9)] {
+            w.undo.push(Done {
+                address: a,
+                before: vec![before],
+                value: Value::U8(value),
+            });
+        }
+        w.last_set.insert(a, Value::U8(9));
+        // The first undo writes 5, the original; the second writes 7 again.
+        w.took_back();
+        w.took_back();
+        assert_eq!(w.last_set.get(&a).map(number), Some(7));
+        assert!(w.edited().unwrap().contains(&a), "7 is an edit");
+        assert_eq!(w.originals[&a].bytes, [5], "and can still be put back");
+        w.took_back();
+        assert!(w.edited().unwrap().is_empty());
+        assert!(w.last_set.is_empty() && w.undo.is_empty());
+    }
+
+    #[test]
+    fn undo_never_leaves_a_set_value_that_is_not_in_memory() {
+        let a = 0x85cc;
+        // (changes made as before/value, does a set value remain)
+        for (changes, remains) in [
+            // A freeze wrote 9 in between (freezes are not in the undo list).
+            (vec![(9, 8)], None),
+            (vec![(5, 7), (9, 8)], None),
+            // The game wrote 6 in between.
+            (vec![(5, 7), (6, 9)], None),
+            // Only sets: the earlier one is in memory again.
+            (vec![(5, 7), (7, 9)], Some(7)),
+        ] {
+            let mut w = idle();
+            w.originals.insert(
+                a,
+                Original {
+                    bytes: vec![5],
+                    at: SystemTime::now(),
+                },
+            );
+            w.last_kind.insert(a, KIND_FREEZE);
+            for &(before, value) in &changes {
+                w.undo.push(Done {
+                    address: a,
+                    before: vec![before],
+                    value: Value::U8(value),
+                });
+                w.last_set.insert(a, Value::U8(value));
+            }
+            w.took_back();
+            assert_eq!(w.last_set.get(&a).map(number), remains, "{changes:?}");
+            if remains.is_some() {
+                assert_eq!(w.last_kind.get(&a), Some(&KIND_SET_ONCE));
+            }
+            assert!(w.edited().unwrap().contains(&a), "{changes:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_also_checks_what_was_edited_after_the_save() {
+        let mut w = idle();
+        let ram = w.ram();
+        let mut memory = vec![0u8; ram.len()];
+        memory[ram.index(0xfffe).unwrap()] = 0x21;
+        memory[ram.index(0xffff).unwrap()] = 0x43;
+        let saved = SavedState {
+            file: SlotFile {
+                path: PathBuf::new(),
+                sha256: [0; 32],
+                len: 1,
+            },
+            set: (0x4000..0x4020).map(|a| (a, 1)).collect(),
+            ram: memory,
+            at: Instant::now(),
+        };
+        let edit = |w: &mut Workshop, a: u32, n: usize| {
+            w.originals.insert(
+                a,
+                Original {
+                    bytes: vec![0xee; n],
+                    at: SystemTime::now(),
+                },
+            );
+        };
+        assert_eq!(w.restore_set(&saved).unwrap(), saved.set, "nothing edited");
+        // Edited after the save, at the top; one that the set has already.
+        edit(&mut w, 0xfffe, 2);
+        edit(&mut w, 0x4003, 1);
+        let set = w.restore_set(&saved).unwrap();
+        assert_eq!(set[..32], saved.set[..]);
+        assert_eq!(set[32..], [(0xfffe, 0x21), (0xffff, 0x43)], "as saved");
+        // More than one read-back can hold: refused, nothing cut.
+        for k in 0..126 {
+            edit(&mut w, 0x9000 + k, 1);
+        }
+        assert_eq!(w.restore_set(&saved).unwrap().len(), 160);
+        edit(&mut w, 0xb000, 1);
+        let why = w.restore_set(&saved).unwrap_err();
+        assert!(why.contains("restore some originals"), "{why}");
+    }
+
     /// A 48K machine's whole RAM, as the sampler and a save read it.
     fn ram_at(memory: &[u8]) -> impl Fn(u32, usize) -> Vec<u8> + '_ {
         |a, n| memory[a as usize..a as usize + n].to_vec()
@@ -2348,12 +2518,18 @@ mod tests {
         // A wrong value at the highest edit is seen by the plain reads too.
         let top = *w.edited().unwrap().last().unwrap() as usize;
         assert!(top > 0xc000, "{top:#x}");
-        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&after)(a, n))), 0);
+        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&after)(a, n))), Ok(0));
         let mut wrong = after.clone();
         wrong[top] ^= 0x55;
-        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&wrong)(a, n))), 1);
-        // An unreadable place never counts as holding its value.
-        assert_eq!(w.differing(&set, |_, _| None), set.len());
+        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&wrong)(a, n))), Ok(1));
+        // One block that cannot be read, or comes back short, says nothing:
+        // it is not a change (which would let a restore start) and not a
+        // match (which would let a save be trusted).
+        let block = |a: u32| a & !0x3ff == 0xc000;
+        let unread = |a: u32, n: usize| (!block(a)).then(|| ram_at(&after)(a, n));
+        assert!(w.differing(&set, unread).is_err());
+        let short = |a: u32, n: usize| Some(ram_at(&after)(a, n - usize::from(block(a))));
+        assert!(w.differing(&set, short).is_err());
         // More than can be read back in one write: refused, nothing cut.
         for k in 0..130 {
             edit(&mut w, 0x4001 + k * 3, 1);

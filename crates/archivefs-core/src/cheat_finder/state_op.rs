@@ -43,6 +43,8 @@ const LIVE_BYTES: usize = MAX_CHECK_BYTES / 2;
 /// More edited bytes than this cannot be read back in the one write that
 /// confirms a restore ([`BATCH_TEXT_LIMIT`]): such a save is refused.
 pub const MAX_EDITED_BYTES: usize = 144;
+/// The most check bytes one read-back holds.
+pub const MAX_SET_BYTES: usize = MAX_EDITED_BYTES + LIVE_BYTES;
 /// §7: a restore is offered only when at least 4 of them differ now.
 pub const MIN_DIFFERING: usize = 4;
 
