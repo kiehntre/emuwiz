@@ -31,6 +31,8 @@ pub mod storage;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::prepared_copy_for_tests;
 
 pub use bulk::{BulkCandidate, BulkItemPlan, BulkPlan, Queue, QueueState};
 pub use capability::{

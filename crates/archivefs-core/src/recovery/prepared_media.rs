@@ -2698,6 +2698,43 @@ pub fn is_prepared_launch(content: &Path) -> bool {
     })
 }
 
+/// What Cheat Finder says about a prepared copy.
+pub const FINDER_REFUSAL: &str = "This game is a copy EmuWiz prepared from a ZIP. Cheat Finder \
+     cannot yet check that the ZIP is unchanged before it starts a game, so it does not start \
+     prepared copies. Nothing was started. Play the game normally instead.";
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the stores [`finder_refusal`] knows, in place of the profile's.
+    pub(crate) static FINDER_STORES: std::cell::RefCell<Option<Vec<PreparedMediaStore>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// TEMPORARY, until Cheat Finder asks [`source_refusal`] itself: refuses any
+/// file that is in (or links into) a folder of prepared copies. Every Cheat
+/// Finder session asks this before it does anything; normal launches do not.
+pub fn finder_refusal(content: &Path) -> Option<String> {
+    let resolved = fs::canonicalize(content).ok();
+    let inside = |path: &Path| {
+        #[cfg(test)]
+        if let Some(stores) = FINDER_STORES.with(|stores| stores.borrow().clone()) {
+            return finder_refusal_in(&stores, path);
+        }
+        launch_refusal(path).is_some() || is_prepared_launch(path)
+    };
+    (inside(content) || resolved.as_deref().is_some_and(inside)).then(|| FINDER_REFUSAL.into())
+}
+
+#[cfg(test)]
+fn finder_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> bool {
+    stores.iter().any(|store| {
+        !matches!(
+            store.check_launch_path(content),
+            LaunchPathCheck::NotPreparedMedia
+        )
+    })
+}
+
 /// [`launch_refusal`] over an explicit list of stores.
 pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
     stores

@@ -429,6 +429,10 @@ pub enum FinderStartError {
     /// cannot be used ([`resolve_core_info`]). Found before anything is
     /// created or started.
     CoreInfo(String),
+    /// TEMPORARY: the game is a prepared copy
+    /// ([`crate::recovery::prepared_media::finder_refusal`]). Found before
+    /// anything is created or started.
+    PreparedCopy(String),
     /// RetroArch started but the session could not be set up; it was stopped.
     Connect {
         error: archivefs_memscan::BackendError,
@@ -446,7 +450,7 @@ impl fmt::Display for FinderStartError {
             Self::Config(m) => write!(f, "finder config: {m}"),
             Self::Spawn { error, .. } => write!(f, "could not start RetroArch: {error}"),
             Self::Bus(m) => write!(f, "private D-Bus: {m}"),
-            Self::CoreInfo(m) => write!(f, "{m}"),
+            Self::CoreInfo(m) | Self::PreparedCopy(m) => write!(f, "{m}"),
             Self::Connect { error, stop, .. } => {
                 write!(
                     f,
@@ -1239,6 +1243,9 @@ pub struct FinderSession {
 
 impl FinderSession {
     pub fn start(launch: FinderLaunch) -> Result<Self, FinderStartError> {
+        if let Some(why) = crate::recovery::prepared_media::finder_refusal(&launch.content) {
+            return Err(FinderStartError::PreparedCopy(why));
+        }
         // Read once, before anything runs: the hash is of what is parsed.
         let seed_read = read_seed_once(launch.seed_config.as_deref());
         let seed_before = seed_read.hash.clone();
