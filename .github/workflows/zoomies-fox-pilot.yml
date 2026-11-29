@@ -48,3 +48,10 @@ jobs:
         run: |
           source scripts/ci-test-shard-args.sh
           time cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}"
+      - name: Resources used
+        if: always()
+        run: |
+          cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.max || true
+          grep -E 'usage_usec|throttled_usec|nr_throttled' /sys/fs/cgroup/cpu.stat || true
+          cat /sys/fs/cgroup/pids.peak || true
+          df -h . | tail -1
