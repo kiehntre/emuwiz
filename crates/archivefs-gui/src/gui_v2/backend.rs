@@ -1,9 +1,6 @@
 //! The presentation's I/O boundary. Only this worker opens catalogue/config files.
 use super::{
-    library::{
-        Detail, DuplicateGroup, DuplicateMember, DuplicateReport, Filter, Game, Library,
-        SharedLibrary,
-    },
+    library::{Detail, DuplicateReport, Filter, Game, Library, SharedLibrary},
     problems::ProblemSummary,
     routes::Route,
 };
