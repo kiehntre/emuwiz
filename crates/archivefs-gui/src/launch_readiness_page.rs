@@ -6699,10 +6699,10 @@ fn show_amiga_whdload_launch_action(
 /// Cheats, pokes and multi-disc playlists are not supported for a zipped
 /// cartridge: launch would refuse the ZIP, so readiness says so up front.
 const ZIPPED_NO_EXTRAS_NOTE: &str =
-    "Cheats and pokes aren't supported for zipped games yet; plain Play works.";
+    "Cheats and pokes aren't supported for games inside an archive yet; plain Play works.";
 
 pub(crate) fn is_zipped_cartridge_request(request: &RetroArchLaunchRequest) -> bool {
-    archivefs_core::zip_cartridge_stage::is_zipped_cartridge_request(
+    archivefs_core::archive_mount_stage::is_staged_request(
         &request.selected_content_path,
         &request.expected_platform_id,
     )

@@ -958,7 +958,7 @@ impl NativeWorkflows {
                     .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
                 if archive
                     && !trial_systems.iter().any(|system| {
-                        archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
+                        crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
                     })
                 {
