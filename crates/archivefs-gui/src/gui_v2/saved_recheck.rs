@@ -81,6 +81,9 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
             "saved before EmuWiz recorded which file and catalogue were checked"
         }
         SavedDatEvidenceStatus::FileChanged => "the file changed after it was checked",
+        SavedDatEvidenceStatus::ContentUnconfirmed => {
+            "its storage cannot show whether the file changed after the check"
+        }
         SavedDatEvidenceStatus::FileUnavailable => {
             "the file is missing or its drive is not connected"
         }
@@ -101,6 +104,9 @@ pub(super) fn block_text(block: ReauditBlock) -> &'static str {
             "the saved result came from a catalogue for another system, so there is nothing to check"
         }
         ReauditBlock::LeftOutOfThisRun => "left out of this run",
+        ReauditBlock::CheckIndividually => {
+            "it is on network or archive-mounted storage, which is never read in bulk (check it from its own page)"
+        }
     }
 }
 

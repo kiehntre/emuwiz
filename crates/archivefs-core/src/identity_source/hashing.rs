@@ -34,6 +34,7 @@
 //! Nothing is authenticated with them and no security decision rests on them, so
 //! their cryptographic weakness is irrelevant to this use.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,6 +206,75 @@ impl FileFingerprint {
     }
 }
 
+/// Whether `path` is on storage that cannot show a replaced file: no
+/// filesystem identity of its own, or no change time (FUSE, network). There a
+/// [`FileFingerprint`] that agrees is not proof of unchanged content (on
+/// Ratarmount an inode is only the order files were looked up in), and one
+/// that differs only in device and inode is no sign of a change either.
+/// A path that cannot be examined counts as weak.
+pub fn storage_is_weak(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    crate::recovery::prepared_media::filesystem_id(path).is_none()
+        || std::fs::metadata(path).map_or(true, |m| m.ctime() == 0 && m.ctime_nsec() == 0)
+}
+
+/// A file on weak storage whose content this process has read in full.
+#[derive(Clone, PartialEq, Eq)]
+struct SessionRead {
+    hashes: LocalHashes,
+    /// The mount instance it was read from; never reused by the kernel.
+    mount_id: u64,
+    read_at: String,
+}
+
+/// What this process read on weak storage. Never saved: after a restart
+/// nothing vouches for those files until they are read again.
+static SESSION_READS: std::sync::Mutex<BTreeMap<PathBuf, SessionRead>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The mount instance `path` is on. `None` where the kernel cannot tell one
+/// mount from the next at the same place, or `path` is itself a symlink.
+fn mount_instance(path: &Path) -> Option<u64> {
+    if !crate::catalogue_health::mount_ids_are_unique()
+        || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+    {
+        return None;
+    }
+    crate::catalogue_health::directory_mount(path)
+        .ok()
+        .map(|mount| mount.mount_id)
+}
+
+/// The content of a file on weak storage as this process last read it, and
+/// when, while no change is detectable since: the same metadata on the same
+/// mount. The file can still change undetectably afterwards, so this says
+/// what was read, never what will be read, and settles nothing for Play.
+pub fn session_read(path: &Path) -> Option<(LocalHashes, String)> {
+    let held = || SESSION_READS.lock().unwrap_or_else(|e| e.into_inner());
+    // The storage is asked without the lock: a stalled mount must not hold
+    // up every other read.
+    let read = held().get(path).cloned()?;
+    if read.hashes.fingerprint.still_current() && mount_instance(path) == Some(read.mount_id) {
+        return Some((read.hashes, read.read_at));
+    }
+    // A change was seen: a later return to the old metadata proves nothing.
+    // A newer read made meanwhile is kept.
+    let mut reads = held();
+    if reads.get(path) == Some(&read) {
+        reads.remove(path);
+    }
+    None
+}
+
+/// Forgets every session read, as a restart does.
+#[cfg(test)]
+pub(crate) fn forget_session_reads_under(root: &Path) {
+    SESSION_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| !path.starts_with(root));
+}
+
 /// A computed set of local hashes, with the fingerprint they describe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalHashes {
@@ -349,6 +419,7 @@ pub fn hash_file_reporting(
     use sha1::Sha1;
     use sha1::digest::Digest;
 
+    let mount = mount_instance(path);
     let before = FileFingerprint::observe(path).ok_or_else(|| HashRefusal::NotReadable {
         code: "unreadable",
         detail: format!("{} is not a readable regular file", path.display()),
@@ -439,13 +510,37 @@ pub fn hash_file_reporting(
         return Err(HashRefusal::ChangedWhileReading);
     }
 
-    Ok(LocalHashes {
+    let hashes = LocalHashes {
         fingerprint: before,
         crc32: crc.finish_hex(),
         md5: hex(&md5.finalize()),
         sha1: hex(&sha1.finalize()),
         bytes_hashed: total,
-    })
+    };
+    if storage_is_weak(path) {
+        let mount = mount.filter(|mount| mount_instance(path) == Some(*mount));
+        let mut reads = SESSION_READS.lock().unwrap_or_else(|e| e.into_inner());
+        match mount {
+            Some(mount_id) if total == hashes.fingerprint.size_bytes => {
+                reads.insert(
+                    path.to_path_buf(),
+                    SessionRead {
+                        hashes: hashes.clone(),
+                        mount_id,
+                        read_at: crate::format_unix_timestamp_utc(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_secs() as i64),
+                        ),
+                    },
+                );
+            }
+            _ => {
+                reads.remove(path);
+            }
+        }
+    }
+    Ok(hashes)
 }
 
 #[cfg(test)]

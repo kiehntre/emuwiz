@@ -178,10 +178,62 @@ pub(super) struct Game {
     /// the Library's earlier current match no longer holds. The database is
     /// unchanged; the next Library load re-derives everything from it.
     pub dat_proof_invalidated: bool,
+    /// What checks found for this game, whose storage cannot show whether
+    /// its file was replaced since. Display only, never `dat_exact`.
+    pub weak_storage: Option<archivefs_core::WeakStorageMatch>,
     pub attention: bool,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
     pub(super) search: String,
+}
+
+pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
+pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
+pub(super) const NOT_MATCHED: &str = "Not matched";
+
+fn weak_storage_label(outcome: archivefs_core::WeakStorageOutcome) -> &'static str {
+    use archivefs_core::WeakStorageOutcome as O;
+    match outcome {
+        O::VerifiedThisSession => VERIFIED_THIS_SESSION,
+        O::PreviouslyMatched => PREVIOUSLY_MATCHED,
+        O::NotMatched => NOT_MATCHED,
+    }
+}
+
+/// How many games each kind of verification covers, counted when the
+/// Library loads. A game is in at most one group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerificationCounts {
+    pub verified: usize,
+    pub this_session: usize,
+    pub previously_matched: usize,
+}
+
+impl VerificationCounts {
+    pub fn of(games: &[Game]) -> Self {
+        let mut counts = Self::default();
+        for game in games {
+            match game.dat_identity_summary() {
+                "Verified" => counts.verified += 1,
+                VERIFIED_THIS_SESSION => counts.this_session += 1,
+                PREVIOUSLY_MATCHED => counts.previously_matched += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// "12 verified · 1 verified this session · 25 previously matched".
+    pub fn text(self) -> String {
+        let mut text = format!("{} verified", self.verified);
+        if self.this_session > 0 {
+            text += &format!(" · {} verified this session", self.this_session);
+        }
+        if self.previously_matched > 0 {
+            text += &format!(" · {} previously matched", self.previously_matched);
+        }
+        text
+    }
 }
 
 impl Game {
@@ -214,6 +266,7 @@ impl Game {
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,
+            weak_storage: None,
             attention,
             screenscraper: None,
             search,
@@ -281,8 +334,54 @@ impl Game {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
             Some(LibraryDatState::Ambiguous) => "Ambiguous match",
             Some(LibraryDatState::NoMatch) => "No catalogue match",
-            None => "Not checked",
+            None => match &self.weak_storage {
+                Some(found) => weak_storage_label(found.outcome),
+                None => "Not checked",
+            },
         }
+    }
+
+    /// This game with a session verification that no longer holds turned
+    /// back into an earlier match. Reads file metadata: not for a UI frame.
+    pub fn with_session_check_now(&self) -> Self {
+        let mut game = self.clone();
+        if game.weak_storage.as_ref().is_some_and(|found| {
+            found.outcome == archivefs_core::WeakStorageOutcome::VerifiedThisSession
+        }) && archivefs_core::identity_source::hashing::session_read(&game.archive.absolute_path)
+            .is_none()
+        {
+            game.lose_session_verification();
+        }
+        game
+    }
+
+    pub fn lose_session_verification(&mut self) {
+        if let Some(found) = &mut self.weak_storage
+            && found.outcome == archivefs_core::WeakStorageOutcome::VerifiedThisSession
+        {
+            found.outcome = archivefs_core::WeakStorageOutcome::PreviouslyMatched;
+        }
+    }
+
+    /// What the weak-storage status shown for this game means, for a tooltip.
+    pub fn weak_storage_note(&self) -> Option<String> {
+        use archivefs_core::WeakStorageOutcome as O;
+        let found = self.weak_storage.as_ref()?;
+        if self.dat_identity_summary() != weak_storage_label(found.outcome) {
+            return None;
+        }
+        let day = found.checked_at.get(..10).unwrap_or(&found.checked_at);
+        Some(match found.outcome {
+            O::VerifiedThisSession => format!(
+                "Last verified {day}: its content was read since EmuWiz started and matches a catalogue exactly. It is on network or archive-mounted storage, which cannot show every later change, so this is not a guarantee that the file stays the same. After EmuWiz restarts, or a change is seen, it returns to Previously matched."
+            ),
+            O::PreviouslyMatched => format!(
+                "Last verified {day}: its content matched a catalogue exactly then. It is on network or archive-mounted storage, which cannot show whether the file was replaced since, so this is not a current verification. Re-check this game to read it again."
+            ),
+            O::NotMatched => format!(
+                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. Re-check with another catalogue if you have one."
+            ),
+        })
     }
 
     pub fn identity_summary(&self) -> &'static str {
@@ -296,7 +395,11 @@ impl Game {
         {
             return "Mismatch";
         }
-        if self.dat_exact.is_some() || self.dat_state.is_some() || self.dat_proof_invalidated {
+        if self.dat_exact.is_some()
+            || self.dat_state.is_some()
+            || self.dat_proof_invalidated
+            || self.weak_storage.is_some()
+        {
             if self.dat_exact.is_none()
                 && !self.dat_proof_invalidated
                 && self.dat_state == Some(archivefs_core::LibraryDatState::NoMatch)
@@ -353,6 +456,7 @@ pub(super) struct Library {
     pub sources: usize,
     pub load_ms: u128,
     pub scan_warning: Option<String>,
+    pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
     pub scan_note: Option<String>,
     /// Superseded rows, preserved for provenance and Advanced details.
@@ -949,7 +1053,10 @@ pub(super) type SharedLibrary = Arc<Library>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Game, canonical_platform_name};
+    use super::{
+        Game, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION, VerificationCounts,
+        canonical_platform_name,
+    };
     use archivefs_core::PersistedArchive;
 
     #[test]
@@ -964,9 +1071,8 @@ mod tests {
         assert_eq!(canonical_platform_name(Some("DOS")), "DOS");
     }
 
-    #[test]
-    fn identity_summary_does_not_promote_missing_evidence_to_verified() {
-        let archive = PersistedArchive {
+    fn fixture_archive() -> PersistedArchive {
+        PersistedArchive {
             id: 7,
             source_folder_id: 1,
             relative_path: "unknown.zip".into(),
@@ -982,8 +1088,12 @@ mod tests {
             last_seen_at: "fixture".into(),
             last_verified_missing_at: None,
             identity_report: None,
-        };
-        let game = Game::from_archive(archive);
+        }
+    }
+
+    #[test]
+    fn identity_summary_does_not_promote_missing_evidence_to_verified() {
+        let game = Game::from_archive(fixture_archive());
         assert_eq!(
             game.identity_summary(),
             "Platform recognised · Game not yet identified"
@@ -991,6 +1101,48 @@ mod tests {
         assert_eq!(
             game.status(),
             "Platform recognised · Game not yet identified"
+        );
+    }
+
+    #[test]
+    fn a_weak_storage_match_is_never_shown_as_plain_verified() {
+        use archivefs_core::{WeakStorageMatch, WeakStorageOutcome as O};
+        let with = |outcome| {
+            let mut game = Game::from_archive(fixture_archive());
+            game.weak_storage = Some(WeakStorageMatch {
+                outcome,
+                checked_at: "2026-11-20T10:00:00Z".into(),
+            });
+            game
+        };
+        let mut games = Vec::new();
+        for (outcome, label, says) in [
+            (
+                O::VerifiedThisSession,
+                VERIFIED_THIS_SESSION,
+                "not a guarantee",
+            ),
+            (O::PreviouslyMatched, PREVIOUSLY_MATCHED, "Re-check"),
+            (O::NotMatched, NOT_MATCHED, "no entry"),
+        ] {
+            let game = with(outcome);
+            assert_eq!(game.dat_identity_summary(), label);
+            assert_eq!(game.identity_summary(), label);
+            assert!(!game.identified && !game.has_current_dat_verification());
+            let note = game.weak_storage_note().unwrap();
+            assert!(note.contains("2026-11-20") && note.contains(says), "{note}");
+            games.push(game);
+        }
+        // A current result always speaks instead.
+        let mut exact = with(O::PreviouslyMatched);
+        exact.mark_dat_exact(None);
+        assert_eq!(exact.dat_identity_summary(), "Verified");
+        assert!(exact.weak_storage_note().is_none());
+        games.push(exact);
+        let counts = VerificationCounts::of(&games);
+        assert_eq!(
+            counts.text(),
+            "1 verified · 1 verified this session · 1 previously matched"
         );
     }
 

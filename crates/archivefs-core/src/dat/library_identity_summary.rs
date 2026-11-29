@@ -739,8 +739,10 @@ pub enum DiscFileState {
     /// The very object that was hashed.
     Unchanged,
     /// Same path, size and modification time, but another device or inode -
-    /// what a remounted network or FUSE drive reports. Not proof of a change,
-    /// but the content is no longer known: it must be re-checked.
+    /// what a remounted network or FUSE drive reports - or any agreement at
+    /// all on storage where that proves nothing
+    /// ([`crate::identity_source::hashing::storage_is_weak`]). Not proof of a
+    /// change, but the content is no longer known: it must be re-checked.
     IdentityUncertain(std::path::PathBuf),
     /// Size, modification or change time differ: the file was rewritten or
     /// replaced.
@@ -760,7 +762,11 @@ impl DiscFileState {
             return Self::Missing(recorded.path.clone());
         };
         if &now == recorded {
-            return Self::Unchanged;
+            return if crate::identity_source::hashing::storage_is_weak(&recorded.path) {
+                Self::IdentityUncertain(recorded.path.clone())
+            } else {
+                Self::Unchanged
+            };
         }
         let same_content_stamp = now.size_bytes == recorded.size_bytes
             && now.modified_unix_seconds == recorded.modified_unix_seconds
@@ -782,7 +788,7 @@ impl DiscFileState {
         match self {
             Self::Unchanged => None,
             Self::IdentityUncertain(path) => Some(format!(
-                "{} looks unchanged but is a different file system object (was the drive remounted?); re-check the disc to confirm its content",
+                "{} looks unchanged, but its storage cannot confirm that (was the drive remounted, or is it a network or archive mount?); re-check it to confirm its content",
                 path.display()
             )),
             Self::Changed(path) => Some(format!(

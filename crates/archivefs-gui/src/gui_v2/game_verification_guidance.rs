@@ -40,6 +40,7 @@ impl Action {
         if game.dat_exact.is_some()
             || game.dat_state.is_some()
             || game.dat_proof_invalidated
+            || game.weak_storage.is_some()
             || guidance.is_some_and(|guidance| guidance.action == Self::Recheck)
         {
             Self::Recheck
@@ -302,6 +303,8 @@ fn load(
             freshness,
         ))
     })();
+    // A session verification holds only while no change is detectable.
+    let game = &game.with_session_check_now();
     match result {
         Ok((catalogues, checks, freshness)) => explain(
             game,
@@ -516,6 +519,9 @@ pub(super) fn explain(
             "An exact DAT match was saved, but current file and catalogue freshness has not been established here. Re-check before relying on it as current verification. Catalogue installation and a later library scan cannot renew an earlier audit.",
             Action::Recheck,
         );
+    }
+    if let Some(note) = game.weak_storage_note() {
+        return guidance(game.dat_identity_summary(), note, Action::Recheck);
     }
     match game.dat_state {
         Some(LibraryDatState::NoMatch) => guidance(

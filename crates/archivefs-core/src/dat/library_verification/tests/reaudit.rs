@@ -401,9 +401,95 @@ fn storage_without_identity_never_settles_a_system_for_play() {
     .unwrap();
     pretend(None);
     assert!(system(2).is_none(), "never launch evidence");
-    // Known gap: the library still lists it as current, because the saved
-    // proof and the metadata agree. Only reading the content would tell.
-    assert_eq!(f.statuses()[&2], Status::Current);
+    // Nor is it listed as current: its earlier match is history only, and
+    // so is the first game's, whose content did not change.
+    use crate::database::WeakStorageOutcome as Outcome;
+    let outcome = |id: i64| {
+        f.evidence()
+            .weak_storage
+            .get(&id)
+            .map(|found| found.outcome)
+    };
+    let never_evidence = |id: i64| {
+        let evidence = f.evidence();
+        assert!(!evidence.exact.contains_key(&id));
+        assert!(!evidence.states.contains_key(&id));
+        assert!(!evidence.exact_hashes.contains_key(&id));
+        assert!(!evidence.current_hashes.contains_key(&id));
+        assert!(!evidence.verified_systems.contains_key(&id));
+    };
+    for id in [1, 2] {
+        assert_eq!(f.statuses()[&id], Status::ContentUnconfirmed);
+        assert_eq!(outcome(id), Some(Outcome::PreviouslyMatched));
+        never_evidence(id);
+    }
+
+    // A changed inode (a remount) does not lose that history either.
+    renumber(&path, &body(0));
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // A size that differs is a change, whatever the storage.
+    let resize = |by: i64| {
+        conn.execute(
+            "UPDATE archives SET size_bytes = size_bytes + ?1 WHERE id = 1",
+            [by],
+        )
+        .unwrap();
+    };
+    f.sized();
+    resize(1);
+    let catalogues = f.configured();
+    let status = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .saved_dat_evidence_status_for(&catalogues, 1)
+            .unwrap()[0]
+            .status
+    };
+    assert_eq!(status(), Status::FileChanged);
+    resize(-1);
+    assert_eq!(status(), Status::ContentUnconfirmed);
+
+    // Never read in bulk.
+    let plan = f.plan();
+    assert_eq!((plan.games(), plan.blocked.len()), (0, 2));
+    assert!(
+        plan.blocked
+            .iter()
+            .all(|b| b.block == crate::dat::reaudit::ReauditBlock::CheckIndividually)
+    );
+
+    // One game, when asked, is read by content. A match then holds for this
+    // session, but is never evidence for anything else.
+    let check = |id| {
+        let one = crate::dat::reaudit::plan_reaudit_for_game(&f.db, &catalogues, id).unwrap();
+        let report = f
+            .reaudit_with(&one, 10, &AtomicBool::new(false), &|_| {})
+            .unwrap();
+        (report.verified, report.no_match)
+    };
+    let forget = || crate::identity_source::hashing::forget_session_reads_under(&f.root);
+    assert_eq!(check(1), (1, 0));
+    assert_eq!(outcome(1), Some(Outcome::VerifiedThisSession));
+    never_evidence(1);
+    // After a restart it is history again.
+    forget();
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // A detectable change ends it for good, even if it goes away again.
+    assert_eq!(check(1), (1, 0));
+    renumber(&path, &body(0));
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // So does another mount at the same place with the same metadata.
+    assert_eq!(check(1), (1, 0));
+    assert_eq!(outcome(1), Some(Outcome::VerifiedThisSession));
+    crate::catalogue_health::test_mounts::simulate(&path);
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+
+    // Replaced content is found out, and stays so after a restart.
+    assert_eq!(check(2), (0, 1));
+    assert_eq!(outcome(2), Some(Outcome::NotMatched));
+    never_evidence(2);
+    forget();
+    assert_eq!(outcome(2), Some(Outcome::NotMatched));
 }
 
 #[test]

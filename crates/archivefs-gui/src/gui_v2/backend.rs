@@ -1423,6 +1423,11 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].verified_system = Some(system);
         }
     }
+    for (archive_id, found) in dat_evidence.weak_storage {
+        if let Some(index) = library.by_id.get(&archive_id).copied() {
+            library.games[index].weak_storage = Some(found);
+        }
+    }
     for (archive_id, hashes) in dat_evidence.current_hashes {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].saved_hashes = Some(hashes);
@@ -1442,6 +1447,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
+    library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
         "gui_v2 library: {} games, {} ms",

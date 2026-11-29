@@ -152,7 +152,22 @@ impl super::App {
         let Some(game) = self.library.game(id) else {
             return;
         };
-        if !disproves_library_match(game, self.review.verification_guidance.result_for(id)) {
+        let panel = self.review.verification_guidance.result_for(id);
+        // The panel saw a change since this session's check of the file.
+        if game.dat_identity_summary() == super::library::VERIFIED_THIS_SESSION
+            && panel.is_some_and(|panel| {
+                panel.reason == super::library::PREVIOUSLY_MATCHED
+                    || classify(game, panel) == ProofCheck::Invalidated
+            })
+        {
+            let library = std::sync::Arc::make_mut(&mut self.library);
+            if let Some(game) = library.games.iter_mut().find(|game| game.archive.id == id) {
+                game.lose_session_verification();
+            }
+            library.verification = super::library::VerificationCounts::of(&library.games);
+            return;
+        }
+        if !disproves_library_match(game, panel) {
             return;
         }
         let library = std::sync::Arc::make_mut(&mut self.library);
@@ -162,6 +177,7 @@ impl super::App {
             game.saved_hashes = None;
             game.dat_proof_invalidated = true;
         }
+        library.verification = super::library::VerificationCounts::of(&library.games);
     }
 }
 

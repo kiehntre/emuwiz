@@ -99,6 +99,10 @@ pub enum ReauditBlock {
     /// The person limited this run to fewer games; this one waits for the
     /// next run.
     LeftOutOfThisRun,
+    /// The file is on storage that cannot show whether it changed (a network
+    /// or archive mount). Never read in bulk: only a check of that one game,
+    /// asked for by the person, reads it again.
+    CheckIndividually,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,7 +257,7 @@ pub fn plan_reaudit(
     let rows = db
         .saved_dat_evidence_status(catalogues)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues))
+    Ok(plan_from_rows(rows, catalogues, false))
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -266,12 +270,13 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues))
+    Ok(plan_from_rows(rows, catalogues, true))
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+    one_game: bool,
 ) -> ReauditPlan {
     let mut plan = ReauditPlan {
         saved_rows: rows.len(),
@@ -289,6 +294,8 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
+            S::ContentUnconfirmed if !one_game => Some(ReauditBlock::CheckIndividually),
+            S::ContentUnconfirmed => None,
             S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };
         let block = block.or_else(|| {
@@ -307,6 +314,10 @@ fn plan_from_rows(
             std::fs::symlink_metadata(&row.path)
                 .is_err()
                 .then_some(ReauditBlock::FileUnavailable)
+        });
+        let block = block.or_else(|| {
+            (!one_game && crate::identity_source::hashing::storage_is_weak(&row.path))
+                .then_some(ReauditBlock::CheckIndividually)
         });
         if let Some(block) = block {
             plan.blocked.push(ReauditBlocked {

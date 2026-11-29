@@ -37,6 +37,9 @@ fn status_text(status: SavedDatEvidenceStatus) -> &'static str {
         SavedDatEvidenceStatus::Current => "current",
         SavedDatEvidenceStatus::MissingProof => "saved before proof was recorded",
         SavedDatEvidenceStatus::FileChanged => "file changed since it was checked",
+        SavedDatEvidenceStatus::ContentUnconfirmed => {
+            "previously matched; its storage cannot show whether the file changed"
+        }
         SavedDatEvidenceStatus::FileUnavailable => "file missing or storage not connected",
         SavedDatEvidenceStatus::CatalogueChanged => "catalogue changed since it was checked",
         SavedDatEvidenceStatus::CatalogueUnavailable => "catalogue not available",
@@ -53,6 +56,9 @@ fn block_text(block: ReauditBlock) -> &'static str {
         ReauditBlock::FileUnavailable => "file missing or storage not connected",
         ReauditBlock::DoesNotApply => "saved result does not apply to this game",
         ReauditBlock::LeftOutOfThisRun => "left out of this run by --limit",
+        ReauditBlock::CheckIndividually => {
+            "on network or archive-mounted storage: never read in bulk, check it from its own page"
+        }
     }
 }
 
