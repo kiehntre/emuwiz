@@ -38,6 +38,9 @@ use archivefs_core::launch::{
 pub(crate) enum SystemBasis {
     /// The file's own header, structure or system-specific format.
     Media,
+    /// A current SHA-1 or SHA-256 match to a catalogue of exactly the
+    /// recorded system ([`Established::verified_system`]).
+    Verified,
     /// The person's own (saved) system choice.
     Chosen,
     /// A one-launch "Try anyway" for a system the person picked on the
@@ -60,6 +63,17 @@ pub(crate) enum Outcome {
     },
     /// Not a case this lane handles; the existing review block applies.
     NotApplicable,
+}
+
+/// What is known about exactly this file besides its recorded system.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Established {
+    /// The system a current verified catalogue match gives this unchanged
+    /// file. Read from saved evidence for this launch only.
+    pub(crate) verified_system: Option<&'static str>,
+    /// The one game inside this archive is itself media of the recorded
+    /// system, by the rules a loose file is held to.
+    pub(crate) member_shows_system: bool,
 }
 
 /// Platform sources that come from the file's own bytes or an established
@@ -93,6 +107,9 @@ pub(crate) fn warning_text_with_header(
     let name = archivefs_core::platform::platform_by_id(platform_id)
         .map_or(platform_id, |p| p.display_name);
     match basis {
+        SystemBasis::Verified => format!(
+            "Verified by a catalogue: this file is an exact match for a {name} game. EmuWiz has no check of its own for this format, so the match identifies the file; it does not promise the game starts."
+        ),
         SystemBasis::Remembered if header_agrees => format!(
             "Game not identified: you chose to remember {name} as the launch choice for this unchanged file, and the file's own header says it is a {name} game. EmuWiz could not confirm which game it is; your choice is not identification, and it stops applying if the file changes."
         ),
@@ -128,6 +145,10 @@ pub(crate) fn warning_text_with_header(
 /// need confirmation (a folder-only guess): a manual system choice, the
 /// file's own evidence and a one-time try all come first, and it passes the
 /// same format, content and media checks as a try.
+///
+/// `established` can only answer a system that would otherwise need the
+/// person's confirmation, or word the warning truthfully: the format, content,
+/// archive and contradiction checks all come first and are unchanged.
 pub(crate) fn resolve(
     path: &Path,
     platform_hint: &str,
@@ -135,6 +156,7 @@ pub(crate) fn resolve(
     content_platform: Option<IdentityPlatform>,
     trial: Option<&'static str>,
     remembered: Option<&'static str>,
+    established: Established,
 ) -> Outcome {
     // A manual system choice saved after a try was pressed outranks that try
     // (the try is a one-launch guess; the choice is the person's decision).
@@ -145,6 +167,7 @@ pub(crate) fn resolve(
         platform_source,
         content_platform,
         trial,
+        established,
     );
     // No system recorded at all (owner decision 2026-11-10): a remembered
     // choice answers that exactly as it answers a folder guess.
@@ -157,7 +180,14 @@ pub(crate) fn resolve(
     };
     match (outcome, remembered) {
         (outcome, Some(system)) if remembered_applies(&outcome) => {
-            match resolve_for(path, system, None, content_platform, Some(system)) {
+            match resolve_for(
+                path,
+                system,
+                None,
+                content_platform,
+                Some(system),
+                Established::default(),
+            ) {
                 // A choice remembered before the folder rule existed is not
                 // applied; a contradiction is still explained.
                 Outcome::Allowed(..) if !remembering_allowed(path, system) => outcome,
@@ -177,6 +207,7 @@ fn resolve_for(
     platform_source: Option<&str>,
     content_platform: Option<IdentityPlatform>,
     trial: Option<&'static str>,
+    established: Established,
 ) -> Outcome {
     let Some(platform) =
         trial.or_else(|| archivefs_core::canonical_platform_for_alias(platform_hint))
@@ -243,11 +274,15 @@ fn resolve_for(
     if trial.is_some() {
         return Outcome::Allowed(identity, SystemBasis::Trial);
     }
+    if established.verified_system == Some(platform) {
+        return Outcome::Allowed(identity, SystemBasis::Verified);
+    }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
         return Outcome::Allowed(identity, SystemBasis::Chosen);
     }
     if zx_tape
         || media == MediaSystemEvidence::Agrees
+        || established.member_shows_system
         || platform_source.is_some_and(source_is_media_evidence)
     {
         return Outcome::Allowed(identity, SystemBasis::Media);
@@ -300,7 +335,7 @@ pub(crate) fn trial_systems(
         })
         .filter(|id| {
             matches!(
-                resolve_for(path, id, None, None, Some(id)),
+                resolve_for(path, id, None, None, Some(id), Established::default()),
                 Outcome::Allowed(..)
             )
         })
@@ -362,6 +397,28 @@ pub(crate) fn trial_systems(
 pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
     archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
         .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
+}
+
+/// Shown once a system is settled, when Play cannot open the game's archive.
+const ARCHIVE_PLAY_NOTE: &str = "EmuWiz cannot open this archive for launch from here yet, so it has no game file to start. Extracting the game first works today. The file itself is not the problem.";
+
+/// Why a ZIP or 7z has nothing to start, when neither extraction nor mounting
+/// applies to it: the explanation a try's card gives before the try.
+pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'static str> {
+    let archive = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
+    let system = plan.platform_id.as_deref()?;
+    (archive
+        && !plan.candidates.is_empty()
+        && plan
+            .candidates
+            .iter()
+            .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
+        && archive_member_fits(path, system) != Some(true)
+        && crate::emulator_setup::prepared_media::for_game(path, Some(system)).is_none())
+    .then_some(ARCHIVE_PLAY_NOTE)
 }
 
 /// A system a folder name suggests for a file EmuWiz cannot tell apart from
@@ -582,6 +639,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// The rule without any established evidence, as most tests need it.
+    fn resolve(
+        path: &Path,
+        hint: &str,
+        source: Option<&str>,
+        content: Option<IdentityPlatform>,
+        trial: Option<&'static str>,
+        remembered: Option<&'static str>,
+    ) -> Outcome {
+        super::resolve(
+            path,
+            hint,
+            source,
+            content,
+            trial,
+            remembered,
+            Established::default(),
+        )
+    }
 
     const FOLDER: Option<&str> = Some("folder_alias");
     const MANUAL: Option<&str> = Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
@@ -1311,6 +1388,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_archive_play_cannot_open_is_explained_once_its_system_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = zip_one(dir.path(), "Game.zip", "Game.tap", &[1u8; 64]);
+        let without = |path: &Path| {
+            let mut candidate = retroarch_candidate(path);
+            candidate.content.resolved_path = None;
+            let mut plan = plan_with(vec![candidate]);
+            plan.platform_id = Some("Commodore 64".into());
+            plan
+        };
+        assert_eq!(
+            archive_play_note(&without(&path), &path),
+            Some(ARCHIVE_PLAY_NOTE)
+        );
+        // Nothing to explain when something can be started, when the archive
+        // is one EmuWiz opens, or when the file is not an archive.
+        let ready = plan_with(vec![retroarch_candidate(&path)]);
+        assert_eq!(archive_play_note(&ready, &path), None);
+        let opens = zip_one(dir.path(), "Cart.zip", "Cart.md", &md_rom(b""));
+        let mut plan = without(&opens);
+        plan.platform_id = Some("MegaDrive".into());
+        assert_eq!(archive_play_note(&plan, &opens), None);
+        let loose = dir.path().join("Game.tap");
+        assert_eq!(archive_play_note(&without(&loose), &loose), None);
+    }
+
     fn standalone_candidate(path: &Path) -> archivefs_core::launch::LaunchCandidate {
         archivefs_core::launch::LaunchCandidate {
             target: archivefs_core::launch::LaunchTarget::Standalone {
@@ -1539,5 +1643,86 @@ mod tests {
         assert!(!text.contains("Sega Pico folder"), "{text}");
         assert_eq!(folder_hint_caution(&silent, "Sega Pico"), None);
         assert!(folder_hint_caution(&silent, "MegaDrive").is_some());
+    }
+
+    #[test]
+    fn a_verified_match_to_the_recorded_system_replaces_the_prompt_and_the_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |path: &Path, hint, source, content, trial, system| {
+            super::resolve(
+                path,
+                hint,
+                source,
+                content,
+                trial,
+                None,
+                Established {
+                    verified_system: system,
+                    member_shows_system: false,
+                },
+            )
+        };
+        let zx = archivefs_core::launch::unverified_media::ZX_PLATFORM;
+        let dsk = write(&dir, "Game.dsk", &[0u8; 4096]);
+        assert_eq!(
+            with(&dsk, zx, FOLDER, None, None, None),
+            Outcome::NeedsConfirmation(zx)
+        );
+        assert_eq!(
+            allowed(&with(&dsk, zx, FOLDER, None, None, Some(zx))),
+            Some(SystemBasis::Verified)
+        );
+        // Another system's match settles nothing.
+        assert_eq!(
+            with(&dsk, zx, FOLDER, None, None, Some("Amstrad CPC")),
+            Outcome::NeedsConfirmation(zx)
+        );
+        // The file's own content still wins over any match.
+        let nes = write(&dir, "Renamed.zip", b"PK\x03\x04rest");
+        assert!(matches!(
+            with(
+                &nes,
+                "SNES",
+                FOLDER,
+                Some(IdentityPlatform::Nes),
+                None,
+                Some("SNES")
+            ),
+            Outcome::Contradicted { .. }
+        ));
+        // A format the system does not list is never offered.
+        let odd = write(&dir, "Game.xyz", &[0u8; 64]);
+        assert_eq!(
+            with(&odd, zx, FOLDER, None, None, Some(zx)),
+            Outcome::NotApplicable
+        );
+        // A one-time try stays a try.
+        assert_eq!(
+            allowed(&with(&dsk, zx, FOLDER, None, Some(zx), Some(zx))),
+            Some(SystemBasis::Trial)
+        );
+        let text = warning_text(zx, SystemBasis::Verified);
+        assert!(text.starts_with("Verified by a catalogue") && !text.contains("not identified"));
+    }
+
+    #[test]
+    fn an_archived_game_that_shows_its_system_is_media_and_still_not_identified() {
+        let dir = tempfile::tempdir().unwrap();
+        let zx = archivefs_core::launch::unverified_media::ZX_PLATFORM;
+        let dsk = write(&dir, "Game.dsk", &[0u8; 4096]);
+        let outcome = super::resolve(
+            &dsk,
+            zx,
+            FOLDER,
+            None,
+            None,
+            None,
+            Established {
+                verified_system: None,
+                member_shows_system: true,
+            },
+        );
+        assert_eq!(allowed(&outcome), Some(SystemBasis::Media));
+        assert!(warning_text(zx, SystemBasis::Media).starts_with("Game not identified"));
     }
 }

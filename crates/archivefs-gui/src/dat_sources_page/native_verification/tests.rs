@@ -409,7 +409,7 @@ fn preview_alone_offers_no_assignment_and_a_confirmed_compatible_verification_do
     game.scan();
     let mut c = Controller::default();
     c.select(fixture_selection(&game, "SNES"));
-    c.start_preview(fixture_inventory(&game, None), game.database.clone());
+    c.start_preview(fixture_inventory(&game, None), game.database.clone(), false);
     finish(&mut c);
     assert!(c.preview.is_some(), "{:?}", c.error);
     assert!(
@@ -442,7 +442,11 @@ fn an_incompatible_or_disagreeing_catalogue_can_never_be_offered_for_assignment(
     for (selected, assigned) in [("Game Boy Color", None), ("SNES", Some("NES"))] {
         let mut c = Controller::default();
         c.select(fixture_selection(&game, selected));
-        c.start_preview(fixture_inventory(&game, assigned), game.database.clone());
+        c.start_preview(
+            fixture_inventory(&game, assigned),
+            game.database.clone(),
+            false,
+        );
         finish(&mut c);
         assert!(
             c.preview.is_none(),
@@ -454,4 +458,86 @@ fn an_incompatible_or_disagreeing_catalogue_can_never_be_offered_for_assignment(
         assert!(c.assignable().is_none(), "{selected}/{assigned:?}");
         assert_eq!(c.completions(), 0);
     }
+}
+
+fn screen(ctx: &egui::Context, c: &mut Controller, f: &Fixture) -> String {
+    frame(ctx, c, f, vec![])
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Check Games on a real FUSE mount: the first check and a later re-check
+/// skip the mounted game; including it is a separate, confirmed step.
+#[test]
+fn a_mounted_game_is_skipped_until_it_is_included_and_confirmed() {
+    let f = Fixture::new();
+    let remote = f.db.parent().unwrap().join("roms/remote");
+    let game = remote.join("far.gb");
+    let Some(_mount) =
+        crate::remote_fixture::mount(f.db.parent().unwrap(), &remote, &[("far.gb", b"abcd")])
+    else {
+        return;
+    };
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute("INSERT INTO archives(id,source_folder_id,relative_path,absolute_path_cached,file_name_cached,archive_kind,display_name,normalized_name,first_seen_at,last_seen_at,created_at,updated_at) VALUES(2,1,?1,?2,?1,'direct_game_image','Far','far','now','now','now','now')",rusqlite::params![b"remote/far.gb".as_slice(),game.as_os_str().as_bytes()]).unwrap();
+    conn.execute("INSERT INTO platform_assignments(archive_id,platform,source,is_current,assigned_at) VALUES(2,'Game Boy','manual',1,'now')",[]).unwrap();
+    let ctx = egui::Context::default();
+    let mut c = Controller::default();
+    c.select(f.selection.clone());
+    for _first_check_then_recheck in 0..2 {
+        c.start_preview(f.inventory.clone(), f.db.clone(), false);
+        finish(&mut c);
+        let text = screen(&ctx, &mut c, &f);
+        assert!(text.contains("1 eligible games"), "{text}");
+        assert!(
+            text.contains("Skipped: 1 on network or archive-mounted storage (4 bytes)"),
+            "{text}"
+        );
+        click(&ctx, &mut c, &f, "Confirm verification");
+        finish(&mut c);
+        let totals = c.totals.as_ref().unwrap();
+        assert_eq!(
+            (
+                totals.verified,
+                totals.no_match,
+                totals.errors,
+                totals.remote_skipped
+            ),
+            (1, 0, 0, 1)
+        );
+        let text = screen(&ctx, &mut c, &f);
+        assert!(text.contains("Verification complete"), "{text}");
+        assert!(text.contains("Not checked: 0 · Errors: 0"), "{text}");
+        assert!(
+            text.contains("Skipped: 1 on network or archive-mounted storage."),
+            "{text}"
+        );
+        assert!(!crate::remote_fixture::was_read(&game));
+        c.totals = None;
+    }
+    // Including it only previews again: count and size, nothing read.
+    c.start_preview(f.inventory.clone(), f.db.clone(), false);
+    finish(&mut c);
+    click(&ctx, &mut c, &f, "Include them…");
+    finish(&mut c);
+    let text = screen(&ctx, &mut c, &f);
+    assert!(
+        text.contains("1 of these games (4 bytes) are on network or archive-mounted storage"),
+        "{text}"
+    );
+    assert!(!crate::remote_fixture::was_read(&game));
+    click(
+        &ctx,
+        &mut c,
+        &f,
+        "Confirm verification, reading 4 bytes from remote storage",
+    );
+    finish(&mut c);
+    assert_eq!(c.totals.as_ref().unwrap().verified, 2);
 }

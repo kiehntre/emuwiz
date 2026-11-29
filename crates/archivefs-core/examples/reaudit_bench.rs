@@ -617,6 +617,7 @@ fn profile(database: &Path, games: usize) {
             .iter()
             .map(|i| (i.archive_id, i.path.clone()))
             .collect(),
+        Default::default(),
     )
     .unwrap();
     time("preview_set", t);

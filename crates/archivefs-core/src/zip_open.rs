@@ -49,7 +49,8 @@ thread_local! {
     pub(crate) static NO_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the filesystem an open file is on reports no identity.
+/// Whether the filesystem an open file is on reports no identity, or is a
+/// network one (some do report one).
 fn no_identity(file: &File) -> bool {
     #[cfg(test)]
     if NO_IDENTITY.with(std::cell::Cell::get) {
@@ -58,8 +59,16 @@ fn no_identity(file: &File) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: zeroed is a valid initial value for this plain C struct.
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open and `stats` is writable and sized.
-    unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stats) != 0 || stats.f_fsid == 0 }
+    // SAFETY: zeroed is a valid initial value for this plain C struct.
+    let mut kind: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open and both are writable and sized.
+    let read = unsafe {
+        libc::fstatvfs(file.as_raw_fd(), &mut stats) == 0
+            && libc::fstatfs(file.as_raw_fd(), &mut kind) == 0
+    };
+    !read
+        || stats.f_fsid == 0
+        || crate::identity_source::hashing::is_network_type(kind.f_type as u32)
 }
 
 /// Fails once more than its allowance has been read.

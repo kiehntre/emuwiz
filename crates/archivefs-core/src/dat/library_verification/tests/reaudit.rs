@@ -291,6 +291,213 @@ fn a_file_changed_after_the_save_is_not_current() {
     assert_eq!(f.plan().games(), 2);
 }
 
+/// Another object at the same path with the same size and modification time:
+/// what a remounted or renumbered FUSE drive shows, unchanged or replaced.
+fn renumber(path: &Path, bytes: &[u8]) {
+    let before = std::fs::metadata(path).unwrap();
+    let staged = path.with_extension("renumbered");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&staged)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    std::fs::rename(&staged, path).unwrap();
+    let after = std::fs::metadata(path).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(after.ino(), before.ino());
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+}
+
+#[test]
+fn a_loose_game_with_another_inode_is_verified_again_only_by_its_content() {
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+    let mut other = body(1);
+    other[0] ^= 1;
+    renumber(&f.root.join("g0000.tap"), &body(0));
+    renumber(&f.root.join("g0001.tap"), &other);
+    // Metadata cannot tell the unchanged game from the replaced one: neither
+    // is current, neither is recorded as changed content, nothing is lost.
+    let statuses = f.statuses();
+    assert_eq!(statuses[&1], Status::FileChanged);
+    assert_eq!(statuses[&2], Status::FileChanged);
+    assert_eq!(statuses[&3], Status::Current);
+    let e = f.evidence();
+    assert!(!e.exact.contains_key(&1) && !e.exact.contains_key(&2));
+    assert!(f.history().iter().all(|h| h.2 == "verified_single_match"));
+    // Only those two are read again; content alone decides.
+    assert_eq!(f.plan().games(), 2);
+    let report = f.reaudit(10);
+    assert_eq!((report.verified, report.no_match), (1, 1));
+    assert_eq!(f.statuses()[&1], Status::Current);
+    let e = f.evidence();
+    assert_eq!(e.states.get(&1), Some(&LibraryDatState::Verified));
+    assert_eq!(e.states.get(&2), Some(&LibraryDatState::NoMatch));
+    assert_eq!(report.contradictions[0].archive_id, 2);
+}
+
+/// A match made on storage like a Ratarmount mount: no filesystem
+/// identity, inode numbers given in lookup order.
+#[test]
+fn storage_without_identity_never_settles_a_system_for_play() {
+    use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    let pretend = |id: Option<u64>| {
+        FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+                path.extension()
+                    .is_some_and(|e| e == "tap")
+                    .then_some(Filesystem { device: 1, id })
+            }));
+        });
+    };
+    let f = Fixture::legacy_library(2);
+    f.reaudit(10);
+    let system = |id: i64| f.evidence().verified_systems.get(&id).cloned();
+    pretend(Some(7));
+    let path = f.root.join("g0000.tap");
+    let held = system(1).expect("a local match settles it");
+    assert_eq!(held.current_for(&path), Some("ZX Spectrum"));
+    // The same match on weak storage does not, nor one held from before.
+    pretend(None);
+    assert!(system(1).is_none());
+    assert_eq!(held.current_for(&path), None);
+    pretend(Some(7));
+    assert!(system(1).is_some());
+
+    // A replaced game whose whole recorded stamp is the one such storage
+    // shows (measured on Ratarmount: same inode, size and time, no ctime).
+    let mut other = body(1);
+    other[0] ^= 1;
+    let replaced = f.root.join("g0001.tap");
+    renumber(&replaced, &other);
+    let now = crate::identity_source::hashing::FileFingerprint::observe(&replaced).unwrap();
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT facts_json FROM library_dat_identities WHERE archive_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    facts["audit_file"] = serde_json::to_value(&now).unwrap();
+    conn.execute(
+        "UPDATE library_dat_identities SET facts_json = ?1 WHERE archive_id = 2",
+        [serde_json::to_vec(&facts).unwrap()],
+    )
+    .unwrap();
+    pretend(None);
+    assert!(system(2).is_none(), "never launch evidence");
+    // Nor is it listed as current: its earlier match is history only, and
+    // so is the first game's, whose content did not change.
+    use crate::database::WeakStorageOutcome as Outcome;
+    let outcome = |id: i64| {
+        f.evidence()
+            .weak_storage
+            .get(&id)
+            .map(|found| found.outcome)
+    };
+    let never_evidence = |id: i64| {
+        let evidence = f.evidence();
+        assert!(!evidence.exact.contains_key(&id));
+        assert!(!evidence.states.contains_key(&id));
+        assert!(!evidence.exact_hashes.contains_key(&id));
+        assert!(!evidence.current_hashes.contains_key(&id));
+        assert!(!evidence.verified_systems.contains_key(&id));
+    };
+    for id in [1, 2] {
+        assert_eq!(f.statuses()[&id], Status::ContentUnconfirmed);
+        assert_eq!(outcome(id), Some(Outcome::PreviouslyMatched));
+        never_evidence(id);
+    }
+
+    // A changed inode (a remount) does not lose that history either.
+    renumber(&path, &body(0));
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // A size that differs is a change, whatever the storage.
+    let resize = |by: i64| {
+        conn.execute(
+            "UPDATE archives SET size_bytes = size_bytes + ?1 WHERE id = 1",
+            [by],
+        )
+        .unwrap();
+    };
+    f.sized();
+    resize(1);
+    let catalogues = f.configured();
+    let status = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .saved_dat_evidence_status_for(&catalogues, 1)
+            .unwrap()[0]
+            .status
+    };
+    assert_eq!(status(), Status::FileChanged);
+    resize(-1);
+    assert_eq!(status(), Status::ContentUnconfirmed);
+
+    // Never read in bulk.
+    let plan = f.plan();
+    assert_eq!((plan.games(), plan.blocked.len()), (0, 2));
+    assert!(
+        plan.blocked
+            .iter()
+            .all(|b| b.block == crate::dat::reaudit::ReauditBlock::RemoteStorage)
+    );
+
+    // One game, when asked, is read by content. A match then holds for this
+    // session, but is never evidence for anything else.
+    let check = |id| {
+        let one = crate::dat::reaudit::plan_reaudit_for_game(&f.db, &catalogues, id).unwrap();
+        let report = f
+            .reaudit_with(&one, 10, &AtomicBool::new(false), &|_| {})
+            .unwrap();
+        (report.verified, report.no_match)
+    };
+    // A kernel that cannot tell mounts apart never grants a session.
+    let session = if crate::catalogue_health::mount_ids_are_unique() {
+        Outcome::VerifiedThisSession
+    } else {
+        Outcome::PreviouslyMatched
+    };
+    let forget = || crate::identity_source::hashing::forget_session_reads_under(&f.root);
+    assert_eq!(check(1), (1, 0));
+    assert_eq!(outcome(1), Some(session));
+    never_evidence(1);
+    // After a restart it is history again.
+    forget();
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // A detectable change ends it for good, even if it goes away again.
+    assert_eq!(check(1), (1, 0));
+    renumber(&path, &body(0));
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+    // So does another mount at the same place with the same metadata.
+    assert_eq!(check(1), (1, 0));
+    assert_eq!(outcome(1), Some(session));
+    crate::catalogue_health::test_mounts::simulate(&path);
+    assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
+
+    // Replaced content is found out, and stays so after a restart.
+    assert_eq!(check(2), (0, 1));
+    assert_eq!(outcome(2), Some(Outcome::NotMatched));
+    never_evidence(2);
+    forget();
+    assert_eq!(outcome(2), Some(Outcome::NotMatched));
+}
+
 #[test]
 fn a_catalogue_replaced_during_a_run_never_lends_its_old_identity() {
     let f = Fixture::legacy_library(3);
@@ -1312,7 +1519,7 @@ mod first_matching {
     impl Fixture {
         /// The person's catalogues: the Spectrum list (system chosen), two
         /// Game Boy lists, nothing for the NES.
-        fn registry(&self) -> DatSourceRegistry {
+        pub(super) fn registry(&self) -> DatSourceRegistry {
             let mut registry = DatSourceRegistry::default();
             let mut spectrum = DatSourceEntry::new(
                 "synthetic".into(),
@@ -1412,7 +1619,7 @@ mod first_matching {
         }
     }
 
-    fn inputs_for<'a>(
+    pub(super) fn inputs_for<'a>(
         registry: &'a DatSourceRegistry,
         f: &'a Fixture,
     ) -> CatalogueInventoryInputs<'a> {
@@ -2151,6 +2358,125 @@ mod first_matching {
             );
         }
 
+        /// One file listed by two catalogues under different names: verified
+        /// as the same file only when the names cannot mean different
+        /// releases. Each catalogue's row keeps its own name, and the name to
+        /// show or rename to is not chosen for the person.
+        #[test]
+        fn compatible_names_of_one_file_verify_it_and_real_conflicts_do_not() {
+            let mut c = c64();
+            let listed = |names: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+                names
+                    .iter()
+                    .map(|(n, body)| (n.to_string(), tape(body)))
+                    .collect()
+            };
+            c.dats[0].2 = listed(&[
+                ("Elevator Action (USA, Europe)", "elevator"),
+                ("Racer (USA)", "racer"),
+                ("Game (USA) (Rev 1)", "revised"),
+                ("Title One (USA)", "titled"),
+                ("Hacked (USA)", "hacked"),
+                ("Counted (Europe) (En,Fr,De)", "counted"),
+                ("Miscounted (Europe) (En,Fr)", "miscounted"),
+                ("Dumped (USA)", "dumped"),
+                ("Built (USA) (Proto 1)", "built"),
+                ("Other (USA) (SGB Enhanced)", "other contents"),
+                ("Weaker (USA)", "weaker"),
+            ]);
+            c.dats[1].2 = listed(&[
+                ("Elevator Action (1991)(Taito)(EU-US)", "elevator"),
+                ("Racer (1991)(Pub)(JP)", "racer"),
+                ("Game (1991)(Pub)(US)", "revised"),
+                ("Title Two (1991)(Pub)(US)", "titled"),
+                ("Hacked (1991)(Pub)(US)[h]", "hacked"),
+                ("Counted (1991)(Pub)(EU)(M3)", "counted"),
+                ("Miscounted (1991)(Pub)(EU)(M4)", "miscounted"),
+                ("Dumped (1991)(Pub)(US)[b]", "dumped"),
+                ("Built (1991)(Pub)(US)(proto)[Proto 2]", "built"),
+                ("Other (1991)(Pub)(US)[SGB Enhanced]", "other file"),
+                ("Weaker (1991)(Pub)(US)", "weaker"),
+            ]);
+            c.dats[2].2 = listed(&[("Unrelated Misc", "misc")]);
+            c.dats[3].2 = listed(&[("Unrelated Sports", "sports")]);
+            c.write();
+            // The second catalogue lists this one by MD5 alone.
+            let second = c.f.dir.path().join("c64-arcade.dat");
+            let listing = std::fs::read_to_string(&second).unwrap();
+            let strong = format!("sha1=\"{}\"", sha1(&tape("weaker")));
+            assert!(listing.contains(&strong));
+            std::fs::write(
+                &second,
+                listing.replace(&strong, "md5=\"513e9187fd9bb2c1255b25b83b3c61f2\""),
+            )
+            .unwrap();
+            for (id, name, body) in [
+                (11, "elevator.tap", "elevator"),
+                (12, "racer.tap", "racer"),
+                (13, "revised.tap", "revised"),
+                (14, "titled.tap", "titled"),
+                (15, "hacked.tap", "hacked"),
+                (16, "miscounted.tap", "miscounted"),
+                (17, "dumped.tap", "dumped"),
+                (18, "built.tap", "built"),
+                (19, "weaker.tap", "weaker"),
+                (21, "counted.tap", "counted"),
+                (22, "other.tap", "other contents"),
+            ] {
+                c.f.add(id, name, Some(&tape(body)), Some(C64));
+            }
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let rows: Vec<(i64, String)> = c
+                .identity_rows()
+                .into_iter()
+                .filter(|(id, ..)| *id >= 11)
+                .map(|(id, source, ..)| (id, source))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    (11, "c64-adventure".into()),
+                    (11, "c64-arcade".into()),
+                    (21, "c64-adventure".into()),
+                    (21, "c64-arcade".into()),
+                    // The other catalogue names it alike but lists other
+                    // contents: only the one that has these bytes matches.
+                    (22, "c64-adventure".into()),
+                ],
+                "only the compatible names verify"
+            );
+            let notes: BTreeMap<i64, String> =
+                c.f.notes()
+                    .into_iter()
+                    .map(|n| (n.archive_id, n.reason))
+                    .collect();
+            for id in 12..=19 {
+                assert!(notes[&id].contains("disagree"), "{id}: {notes:?}");
+            }
+            let registry = c.registry();
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                &registry, &c.f,
+            ));
+            let db = Database::open_read_only(&c.f.db).unwrap();
+            let evidence = db.current_library_dat_evidence(&configured).unwrap();
+            assert!(evidence.exact.contains_key(&11) && !evidence.exact.contains_key(&12));
+            let named = db
+                .library_dat_identities_for_item(11)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| row.canonical.canonical_dat_name)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(named.len(), 2, "both names are kept: {named:?}");
+            let names = db
+                .verified_dat_names_for_archives(&[11], &configured)
+                .unwrap();
+            assert!(
+                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("disagree on the name")),
+                "{:?}",
+                names[&11].name
+            );
+        }
+
         #[test]
         fn a_not_listed_result_stops_holding_when_the_game_or_catalogues_change() {
             let c = c64();
@@ -2524,3 +2850,6 @@ fn one_game_recheck_after_a_rename_and_its_undo_keeps_only_matching_proof() {
         .is_none()
     );
 }
+
+#[path = "reaudit/remote.rs"]
+mod remote;
