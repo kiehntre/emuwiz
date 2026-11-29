@@ -164,7 +164,7 @@ mod tests {
         let file = Path::new("/net-hang-test/a");
         assert_eq!(gate.ask(file, || 1), Some(1));
         let started = Instant::now();
-        assert_eq!(gate.ask(file, move || drop(held.recv())), None);
+        assert_eq!(gate.ask(file, move || held.recv().is_ok()), None);
         // Nothing more is asked of it, by this gate or another.
         for _ in 0..50 {
             assert_eq!(gate.ask(file, || 1), None);

@@ -692,7 +692,7 @@ fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
         std::time::Duration::from_secs(5),
     );
     let (release, held) = std::sync::mpsc::channel::<()>();
-    assert_eq!(gate.ask(&root, move || drop(held.recv())), None);
+    assert_eq!(gate.ask(&root, move || held.recv().is_ok()), None);
     assert_eq!(
         storage_findings(&db, &gate).unwrap()[0].state,
         FolderState::NotResponding
