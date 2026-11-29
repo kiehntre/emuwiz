@@ -33,9 +33,10 @@ use crate::{MountBackend, RatarmountBackend};
 /// Prefix of the private mount folders, `<prefix><owner pid>-<random>`.
 pub const MOUNT_PREFIX: &str = "emuwiz-play-mount-";
 const CACHE_LIMIT: usize = 256;
-/// Reading backwards in a ZIP member starts again at its beginning, at about
-/// 190 MB/s (measured): a larger track would freeze the game for a second or
-/// more. Such a disc is prepared as a copy instead (`recovery`).
+/// Reading backwards in a ZIP member starts again at its beginning, so a large
+/// track can pause the game. This is a cautious limit for direct Play taken
+/// from one measurement (about 190 MB/s), not a claim that larger discs cannot
+/// work; they need a prepared copy, which `recovery` makes for CD32 only so far.
 const MAX_ZIPPED_TRACK_BYTES: u64 = 64 * 1024 * 1024;
 /// How long a "does not fit" answer, which a read error can also cause, and
 /// the search for Ratarmount are remembered.

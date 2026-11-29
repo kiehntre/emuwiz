@@ -324,9 +324,15 @@ pub(crate) fn trial_systems(
         .collect();
     let only_fitting = zipped.contains(&Some(true));
     let mut zipped = zipped.into_iter();
-    systems.retain(|_| match zipped.next().flatten() {
+    // A zipped cue/bin disc also looks like one cartridge `.bin`: that never
+    // displaces the recorded system or one that would mount the disc.
+    systems.retain(|(id, _)| match zipped.next().flatten() {
         Some(fits) => fits,
-        None => !only_fitting,
+        None => {
+            !only_fitting
+                || recorded == Some(*id)
+                || archivefs_core::archive_mount_stage::mounted_member_fits(path, id) == Some(true)
+        }
     });
     // A mounted archive's file name says less (a cue sheet or `.bin` names no
     // system): it only rules out a system that would refuse it.
@@ -868,7 +874,7 @@ mod tests {
             let mut writer = zip::ZipWriter::new(std::fs::File::create(&disc).unwrap());
             let cue: &[u8] =
                 b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
-            for (name, bytes) in [("d.cue", cue), ("d.bin", &[0u8; 2352 * 4])] {
+            for (name, bytes) in [("d.cue", cue), ("d.bin", &[7u8; 2352 * 4])] {
                 writer
                     .start_file(name, zip::write::SimpleFileOptions::default())
                     .unwrap();
@@ -878,6 +884,10 @@ mod tests {
         }
         let systems = trial_systems(&disc, Some("PSX"), &|_| true);
         assert_eq!(systems.first(), Some(&"PSX"), "{systems:?}");
+        if archivefs_core::archive_mount_stage::mounted_member_fits(&disc, "Saturn") == Some(true) {
+            let systems = trial_systems(&disc, Some("Saturn"), &|_| true);
+            assert_eq!(systems.first(), Some(&"Saturn"), "{systems:?}");
+        }
         // An unreadable ZIP would be refused by every cartridge staging, so
         // no cartridge system is offered for it.
         let broken = write(&dir, "Broken (USA).zip", b"PK\x03\x04rest-of-archive");

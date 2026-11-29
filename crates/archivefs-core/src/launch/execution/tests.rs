@@ -2572,6 +2572,7 @@ fn retroarch_verbose_leaves_settings_untouched() {
 #[test]
 fn a_7z_game_reaches_the_emulator_through_a_private_read_only_mount() {
     use crate::archive_mount_stage::tests::{tools_available, write_7z};
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !tools_available() {
         return;
     }
@@ -2642,6 +2643,7 @@ fn a_7z_game_of_a_system_its_rom_check_cannot_name_still_launches() {
     use crate::archive_mount_stage::tests::{tools_available, write_7z};
     use crate::launch::evidence_bridge::launch_platform_id;
     use crate::zip_cartridge_stage::staging_platform;
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let named = |id: &str| launch_platform_id(staging_platform(id)) == Some(id);
     for id in ["Sega Pico", "Pokemon Mini", "PC Engine"] {
         assert!(!named(id), "{id}");

@@ -1597,8 +1597,9 @@ pub fn zipped_cartridge_save_findings(
         {
             findings.push(format!(
                 "RetroArch sorts saves into a folder named after the game's folder (`{key}` \
-                 is not explicitly false), so saves for a zipped cartridge would land in a \
-                 per-launch emuwiz-zip-rom-* folder and never be found again; turn it off in \
+                 is not explicitly false), so saves for a game in an archive would land in a \
+                 per-launch folder (emuwiz-zip-rom-* or emuwiz-play-mount-*) and never be \
+                 found again; turn it off in \
                  RetroArch first"
             ));
         }
@@ -1646,7 +1647,7 @@ pub fn zipped_cartridge_save_findings(
                 if !fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
                     findings.push(format!(
                         "RetroArch's `{key}` folder {} does not exist, so RetroArch would \
-                         ignore it and saves for a zipped cartridge would be lost; create \
+                         ignore it and saves for a game in an archive would be lost; create \
                          the folder first",
                         dir.display()
                     ));
@@ -1693,7 +1694,7 @@ pub fn zipped_cartridge_save_findings(
     if overrides_found {
         findings.push(
             "RetroArch has per-core or per-game override settings, which are not \
-             read; saves for a zipped cartridge cannot be proven safe"
+             read; saves for a game in an archive cannot be proven safe"
                 .into(),
         );
     }

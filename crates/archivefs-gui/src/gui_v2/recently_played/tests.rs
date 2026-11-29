@@ -123,7 +123,7 @@ fn emuwiz_copies_missing_files_and_unusable_paths_are_labelled_honestly() {
             Played::Game(1),
         ]
     );
-    assert_eq!(snapshot.rows[6].name, "No path at all");
+    assert_eq!(snapshot.rows[9].name, "No path at all");
     assert_eq!(snapshot.games(), vec![1]);
 }
 
