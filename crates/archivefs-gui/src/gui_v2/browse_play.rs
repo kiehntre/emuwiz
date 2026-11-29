@@ -2115,7 +2115,12 @@ impl App {
                     }
                     false
                 }
-                None => false,
+                None => {
+                    if let Some(route) = workflows.take_card_play_route(ui.ctx(), id) {
+                        this.go(route);
+                    }
+                    false
+                }
             }
         };
         if details {
