@@ -318,17 +318,21 @@ pub(crate) fn trial_systems(
     // cartridge systems whose staging would accept that member (a Sega Pico
     // `.md` is not an Atari 2600 game), and drop cartridge systems that would
     // refuse it at launch anyway.
-    let fits: Vec<Option<bool>> = systems
+    let zipped: Vec<Option<bool>> = systems
         .iter()
-        .map(|(id, _)| archive_member_fits(path, id))
+        .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
         .collect();
-    if fits.contains(&Some(true)) {
-        let mut fits = fits.into_iter();
-        systems.retain(|_| fits.next() == Some(Some(true)));
-    } else {
-        let mut fits = fits.into_iter();
-        systems.retain(|_| fits.next() != Some(Some(false)));
-    }
+    let only_fitting = zipped.contains(&Some(true));
+    let mut zipped = zipped.into_iter();
+    systems.retain(|_| match zipped.next().flatten() {
+        Some(fits) => fits,
+        None => !only_fitting,
+    });
+    // A mounted archive's file name says less (a cue sheet or `.bin` names no
+    // system): it only rules out a system that would refuse it.
+    systems.retain(|(id, _)| {
+        archivefs_core::archive_mount_stage::mounted_member_fits(path, id) != Some(false)
+    });
     let mut systems: Vec<&'static str> = systems.into_iter().map(|(id, _)| id).collect();
     // The system a folder suggests is listed first (a hint orders, never
     // decides); a recorded system still comes before it.
@@ -857,6 +861,23 @@ mod tests {
         let systems = trial_systems(&zip, Some("SNES"), &|_| true);
         assert_eq!(systems.first(), Some(&"SNES"), "{systems:?}");
         assert!(!systems.contains(&"NES"), "{systems:?}");
+        // A zipped cue/bin names no system: the recorded one, whose emulator
+        // takes a ZIP itself, is not displaced by one that would mount it.
+        let disc = dir.path().join("Disc (USA).zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&disc).unwrap());
+            let cue: &[u8] =
+                b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+            for (name, bytes) in [("d.cue", cue), ("d.bin", &[0u8; 2352 * 4])] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                std::io::Write::write_all(&mut writer, bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let systems = trial_systems(&disc, Some("PSX"), &|_| true);
+        assert_eq!(systems.first(), Some(&"PSX"), "{systems:?}");
         // An unreadable ZIP would be refused by every cartridge staging, so
         // no cartridge system is offered for it.
         let broken = write(&dir, "Broken (USA).zip", b"PK\x03\x04rest-of-archive");

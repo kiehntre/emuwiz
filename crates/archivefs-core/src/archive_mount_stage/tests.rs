@@ -82,6 +82,13 @@ fn exactly_one_game_of_the_system_is_selected() {
     assert!(mounted_member(&path, "SNES").is_err());
     write_7z(&path, &[("a.md", ROM), ("b.md", b"other")]);
     assert!(mounted_member(&path, "MegaDrive").is_err());
+    // Writable disk images and a spelling cores refuse, on cartridge systems.
+    for (name, platform) in [("a.atr", "Atari 8-bit"), ("a.fds", "NES"), ("a.unh", "NES")] {
+        write_7z(&path, &[(name, ROM)]);
+        assert!(mounted_member(&path, platform).is_err(), "{name}");
+    }
+    write_7z(&path, &[("a.nes", ROM)]);
+    assert!(mounted_member(&path, "NES").is_ok());
     fs::write(&path, b"not a 7z").unwrap();
     assert!(mounted_member(&path, "MegaDrive").is_err());
     // A disc ZIP must hold the whole disc its sheet names.
@@ -95,6 +102,79 @@ fn exactly_one_game_of_the_system_is_selected() {
     );
     write_zip(&disc, &[("d.cue", cue)]);
     assert!(mounted_member(&disc, "Saturn").is_err());
+    // Too large to seek in: pseudo-random bytes, so no compression limit hits.
+    let sectors = MAX_ZIPPED_TRACK_BYTES as usize / 2352 + 1;
+    let mut state = 1u32;
+    let bin: Vec<u8> = (0..sectors * 2352)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut writer = zip::ZipWriter::new(fs::File::create(&disc).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [("d.cue", cue), ("d.bin", &bin)] {
+        writer.start_file(name, stored).unwrap();
+        std::io::Write::write_all(&mut writer, bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    let refused = mounted_member(&disc, "Saturn").unwrap_err();
+    assert!(refused.contains("too large to read smoothly"), "{refused}");
+}
+
+/// Needs no FUSE, so it also runs where the real-mount tests are skipped.
+#[test]
+fn the_mount_is_asked_for_read_only_without_an_index_and_unmounted_plainly() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("g.7z");
+    write_7z(&archive, &[("g.md", ROM)]);
+    let fake = dir.path().join("fake-ratarmount");
+    fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = RatarmountBackend::new(fake.to_str().unwrap());
+    assert!(matches!(
+        stage_with(&archive, "MegaDrive", |_| true, &backend, base.path()),
+        Err(StageZipError::Refused(_))
+    ));
+    let args = fs::read_to_string(dir.path().join("fake-ratarmount.args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[..4], ["--index-file", ":memory:", "-o", "ro"]);
+    assert_eq!(args[4], archive.to_str().unwrap());
+    assert!(args[5].contains(MOUNT_PREFIX));
+    assert_eq!(args.len(), 6);
+    let commands = crate::UNMOUNT_COMMANDS;
+    assert_eq!(commands[0], ("fusermount3", &["-u"][..]));
+    assert_eq!(commands[1], ("fusermount", &["-u"][..]));
+    assert_eq!(commands[2], ("umount", &[][..]));
+}
+
+#[test]
+fn a_mount_an_emulator_was_started_with_is_not_swept() {
+    let base = tempfile::tempdir().unwrap();
+    let gone = base
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("{MOUNT_PREFIX}4294967294-x"));
+    fs::create_dir(&gone).unwrap();
+    let mut emulator = std::process::Command::new("sh")
+        .args(["-c", "read line", "sh"])
+        .arg(gone.join("g.md"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sweep_unused_mounts(base.path());
+    let kept = gone.exists();
+    drop(emulator.stdin.take());
+    emulator.wait().unwrap();
+    assert!(kept, "its game was still running");
+    sweep_unused_mounts(base.path());
+    assert!(!gone.exists());
 }
 
 #[test]
@@ -172,6 +252,34 @@ fn spectrum_tapes_and_valid_snapshots_mount_but_disks_do_not() {
         Err(StageZipError::Refused(_))
     ));
     assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+}
+
+/// The launch-time check of each extracted member: `EMUWIZ_MEMBER_LIST` names
+/// a file of `system<TAB>path` lines; prints `ok|no<TAB>system<TAB>path`.
+#[test]
+#[ignore = "needs EMUWIZ_MEMBER_LIST"]
+fn launch_checks_of_listed_members() {
+    use crate::launch::evidence_bridge::canonical_identity_from_game_report;
+    use crate::launch::{CanonicalIdentityStatus, unverified_media};
+    let list = fs::read_to_string(std::env::var_os("EMUWIZ_MEMBER_LIST").unwrap()).unwrap();
+    for (platform, path) in list.lines().filter_map(|line| line.split_once('\t')) {
+        let path = Path::new(path);
+        let keyed = unverified_media::platform_media_identity_fresh(path, platform).is_some();
+        let rom = supported_loose_rom_format(path, staging_platform(platform)).is_none()
+            || matches!(
+                canonical_identity_from_game_report(
+                    &crate::game_identity::inspect_catalogued_game_identity(path, Some(platform))
+                )
+                .0,
+                CanonicalIdentityStatus::Resolved(id) if id.platform_id == platform
+            );
+        let ok = keyed && rom && structure_ok(path, platform);
+        println!(
+            "{}\t{platform}\t{}",
+            if ok { "ok" } else { "no" },
+            path.display()
+        );
+    }
 }
 
 /// Coverage of a real library: `EMUWIZ_7Z_LIST` names a file of

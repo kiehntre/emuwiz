@@ -1489,7 +1489,7 @@ pub fn zipped_cartridge_save_findings(
 
     if request_profile.profile_kind != ProfileKind::Native {
         return vec![
-            "a zipped cartridge can only be launched with a native RetroArch \
+            "a game inside an archive can only be launched with a native RetroArch \
              installation, because an AppImage or Flatpak launcher may exit while \
              the game is still running"
                 .into(),
@@ -1526,8 +1526,8 @@ pub fn zipped_cartridge_save_findings(
         });
         if !established {
             findings.push(format!(
-                "RetroArch has no explicit absolute `{key}` set, so saves for a zipped \
-                 cartridge would be written to a temporary folder and lost; set it in \
+                "RetroArch has no explicit absolute `{key}` set, so saves for a game \
+                 inside an archive would be written to a temporary folder and lost; set it in \
                  RetroArch first"
             ));
         }
@@ -1810,7 +1810,7 @@ pub fn prepare_retroarch_launch_with_playlist(
             staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
                 preflight_error(
                     LaunchPreflightErrorKind::ContentRequiresMount,
-                    format!("zipped cartridge cannot be launched: {detail}"),
+                    format!("the game inside this archive cannot be launched: {detail}"),
                 )
             })?;
             let mut staged_request = request.clone();
@@ -1833,12 +1833,15 @@ pub fn prepare_retroarch_launch_with_playlist(
                 // A loose ROM this system's own check reads is decided by
                 // that check alone, so a mounted one is too: it must pass,
                 // and is then held to its full verified key.
+                // Systems that check cannot name (Sega Pico, Pokemon Mini,
+                // PC Engine) keep the member's own key, as a zipped one does.
+                let checked_by =
+                    crate::zip_cartridge_stage::staging_platform(&request.expected_platform_id);
                 if staged.is_mounted()
-                    && crate::game_identity::supported_loose_rom_format(
-                        staged.path(),
-                        crate::zip_cartridge_stage::staging_platform(&request.expected_platform_id),
-                    )
-                    .is_some()
+                    && super::evidence_bridge::launch_platform_id(checked_by)
+                        == Some(request.expected_platform_id.as_str())
+                    && crate::game_identity::supported_loose_rom_format(staged.path(), checked_by)
+                        .is_some()
                 {
                     let report = inspect_catalogued_game_identity(
                         staged.path(),

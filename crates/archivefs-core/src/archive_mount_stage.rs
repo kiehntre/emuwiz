@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
@@ -32,6 +33,13 @@ use crate::{MountBackend, RatarmountBackend};
 /// Prefix of the private mount folders, `<prefix><owner pid>-<random>`.
 pub const MOUNT_PREFIX: &str = "emuwiz-play-mount-";
 const CACHE_LIMIT: usize = 256;
+/// Reading backwards in a ZIP member starts again at its beginning, at about
+/// 190 MB/s (measured): a larger track would freeze the game for a second or
+/// more. Such a disc is prepared as a copy instead (`recovery`).
+const MAX_ZIPPED_TRACK_BYTES: u64 = 64 * 1024 * 1024;
+/// How long a "does not fit" answer, which a read error can also cause, and
+/// the search for Ratarmount are remembered.
+const RECHECK: Duration = Duration::from_secs(5);
 
 /// Whether `path` is an archive this route mounts for `platform_id`: a `.7z`
 /// on a cartridge system or the ZX Spectrum, or a `.zip` on a disc system that reads cue sheets.
@@ -56,17 +64,20 @@ pub fn is_archive_mount_request(path: &Path, platform_id: &str) -> bool {
 
 /// Whether the archive member `name` is a game file this route hands over.
 fn is_game(name: &Path, platform_id: &str) -> bool {
+    let extension = name
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if platform_id == ZX_PLATFORM {
         // Tapes and snapshots only: the emulator loads them whole. Disk
         // formats (dsk, trd, scl) are written to.
-        return name
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                matches!(value.to_ascii_lowercase().as_str(), "tap" | "tzx" | "z80")
-            });
+        return matches!(extension.as_str(), "tap" | "tzx" | "z80");
     }
-    supported_loose_rom_format(name, staging_platform(platform_id)).is_some()
+    // Disk images on cartridge systems are written to as well, and cores
+    // refuse the `.unh` spelling, which a mount cannot rename.
+    !matches!(extension.as_str(), "atr" | "atx" | "xfd" | "fds" | "unh")
+        && supported_loose_rom_format(name, staging_platform(platform_id)).is_some()
 }
 
 /// Whether the mounted game passes its system's own structure check, where
@@ -89,7 +100,7 @@ pub fn is_staged_request(path: &Path, platform_id: &str) -> bool {
 
 /// The one game file inside `path` that would be launched, with its size, or
 /// why there is none. Reads only the archive's own directory (and a disc
-/// ZIP's cue sheet): no game data, so a remote archive is not downloaded.
+/// ZIP's cue sheet), never game data.
 pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), String> {
     let (name, size) = if path
         .extension()
@@ -102,6 +113,13 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
             &AtomicBool::new(false),
         )
         .map_err(|refusal| format!("not one complete cue/bin disc: {refusal}"))?;
+        if disc
+            .members
+            .iter()
+            .any(|member| member.size_bytes > MAX_ZIPPED_TRACK_BYTES)
+        {
+            return Err("one of its disc tracks is too large to read smoothly from a ZIP".into());
+        }
         (disc.cue_name().to_string(), disc.members[0].size_bytes)
     } else {
         let parent = path
@@ -145,11 +163,11 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
 /// installed. The archive listing is cached by (path, size, mtime, system).
 pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     type Key = (PathBuf, u64, Option<std::time::SystemTime>, String);
-    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<Key, (bool, Instant)>>> = OnceLock::new();
     if !is_archive_mount_request(path, platform_id) {
         return None;
     }
-    if !crate::command_available(&ratarmount_program()) {
+    if !ratarmount_installed() {
         return Some(false);
     }
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -162,17 +180,67 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
         platform_id.to_string(),
     );
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().ok().and_then(|map| map.get(&key).copied()) {
-        return Some(hit);
+    if let Some((fits, at)) = cache.lock().ok().and_then(|map| map.get(&key).copied())
+        && (fits || at.elapsed() < RECHECK)
+    {
+        return Some(fits);
     }
     let fits = mounted_member(path, platform_id).is_ok();
     if let Ok(mut map) = cache.lock() {
         if map.len() >= CACHE_LIMIT {
             map.clear();
         }
-        map.insert(key, fits);
+        map.insert(key, (fits, Instant::now()));
     }
     Some(fits)
+}
+
+/// Whether Ratarmount can be run; asked while drawing, so briefly remembered.
+fn ratarmount_installed() -> bool {
+    static ANSWER: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
+    let answer = ANSWER.get_or_init(Default::default);
+    let mut answer = answer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((installed, at)) = *answer
+        && at.elapsed() < RECHECK
+    {
+        return installed;
+    }
+    let installed = crate::command_available(&ratarmount_program());
+    *answer = Some((installed, Instant::now()));
+    installed
+}
+
+/// Where private mounts are made. Unit tests use their own folder, so they
+/// never sweep mounts of a real EmuWiz.
+pub(crate) fn mount_base() -> PathBuf {
+    #[cfg(test)]
+    {
+        let base = std::env::temp_dir().join(format!("emuwiz-unit-mounts-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("unit test mount base");
+        base
+    }
+    #[cfg(not(test))]
+    std::env::temp_dir()
+}
+
+/// Whether some process of this user was started with a file inside `root`:
+/// an emulator that loaded its game and closed the file still counts.
+fn named_by_a_process(root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut inside = root.as_os_str().as_bytes().to_vec();
+    inside.push(b'/');
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    processes.filter_map(Result::ok).any(|entry| {
+        std::fs::read(entry.path().join("cmdline")).is_ok_and(|arguments| {
+            arguments
+                .split(|byte| *byte == 0)
+                .any(|argument| argument.starts_with(&inside))
+        })
+    })
 }
 
 /// The configured Ratarmount, or the plain command when there is no config.
@@ -223,10 +291,18 @@ fn release(root: &Path) -> bool {
 
 /// Releases mounts no launch holds any more: those of an EmuWiz that is gone,
 /// and leftovers of this one. The plain unmount refuses while an
-/// emulator still has a file open, so a running game is never cut off.
+/// emulator still has a file open, and one started with a file inside keeps
+/// its mount even when it has closed it.
 fn sweep_unused_mounts(base: &Path) {
     use std::os::unix::fs::MetadataExt;
+    // The mount table, and the paths emulators are started with, are real ones.
+    let Ok(base) = base.canonicalize() else {
+        return;
+    };
     let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let Ok(mounted) = crate::current_mount_paths() else {
         return;
     };
     // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -246,11 +322,13 @@ fn sweep_unused_mounts(base: &Path) {
         } else {
             !Path::new(&format!("/proc/{owner}")).exists()
         };
-        if unowned
-            && std::fs::symlink_metadata(entry.path())
-                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
-        {
-            release(&entry.path());
+        let root = entry.path();
+        // A mount whose Ratarmount died cannot be examined, only listed.
+        let ours = mounted.contains(&root)
+            || std::fs::symlink_metadata(&root)
+                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid);
+        if unowned && ours && !named_by_a_process(&root) {
+            release(&root);
         }
     }
 }
@@ -269,7 +347,7 @@ pub fn stage_archive_mount_for_launch(
         platform_id,
         accept,
         &RatarmountBackend::new(ratarmount_program()),
-        &std::env::temp_dir(),
+        &mount_base(),
     )
 }
 

@@ -89,6 +89,9 @@ fn emuwiz_copies_missing_files_and_unusable_paths_are_labelled_honestly() {
         r#"
         {"path": "/tmp/emuwiz-zip-rom-AbC123/Tetris.gb"},
         {"path": "/elsewhere/emuwiz-zip-rom-AbC123/Tetris.gb"},
+        {"path": "/tmp/emuwiz-play-mount-12-AbC123/Tetris.gb"},
+        {"path": "/tmp/emuwiz-play-mount-12-AbC123/Folder/Tetris.gb"},
+        {"path": "/elsewhere/emuwiz-play-mount-12-AbC123/Tetris.gb"},
         {"path": "/data/amiga-hdf-working/94d21bd3/Zak.hdf"},
         {"path": "/scratch/home/data/amiga-hdf-working/8d5b948c/1943.hdf"},
         {"path": "/gone/Old.gb"},
@@ -96,7 +99,11 @@ fn emuwiz_copies_missing_files_and_unusable_paths_are_labelled_honestly() {
         {"label": "No path at all"},
         {"path": "/fixture/gb/Tetris.gb"}
         "#,
-        &["/gone/Old.gb", "/elsewhere/emuwiz-zip-rom-AbC123/Tetris.gb"],
+        &[
+            "/gone/Old.gb",
+            "/elsewhere/emuwiz-zip-rom-AbC123/Tetris.gb",
+            "/elsewhere/emuwiz-play-mount-12-AbC123/Tetris.gb",
+        ],
     );
     let played: Vec<_> = snapshot.rows.iter().map(|row| row.played.clone()).collect();
     assert_eq!(
@@ -104,6 +111,9 @@ fn emuwiz_copies_missing_files_and_unusable_paths_are_labelled_honestly() {
         vec![
             Played::TemporaryCopy,
             // The prefix alone, outside the temp folder, proves nothing.
+            Played::FileMissing,
+            Played::TemporaryCopy,
+            Played::TemporaryCopy,
             Played::FileMissing,
             Played::AmigaWorkingCopy,
             Played::AmigaWorkingCopy,

@@ -10053,12 +10053,15 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+/// Ordinary unmounts, in the order tried: never lazy, never forced.
+const UNMOUNT_COMMANDS: [(&str, &[&str]); 3] = [
+    ("fusermount3", &["-u"]),
+    ("fusermount", &["-u"]),
+    ("umount", &[]),
+];
+
 fn unmount_path(path: &Path) -> Result<()> {
-    for (program, options) in [
-        ("fusermount3", &["-u"][..]),
-        ("fusermount", &["-u"]),
-        ("umount", &[]),
-    ] {
+    for (program, options) in UNMOUNT_COMMANDS {
         let mut args: Vec<&std::ffi::OsStr> = options.iter().map(AsRef::as_ref).collect();
         args.push(path.as_os_str());
         match run_command_os(program, &args) {

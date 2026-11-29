@@ -11,6 +11,8 @@ use super::*;
 
 const CHILD: &str = "gui_v2::retroarch_journey_tests::mounted_archive::child_entry";
 const MARK: &str = "EMUWIZ_MOUNTED_ARCHIVE_JOURNEY";
+/// Set when the profile's game already has a system the person chose.
+const CHOSEN: &str = "EMUWIZ_MOUNTED_ARCHIVE_CHOSEN";
 const REAL: &str = "EMUWIZ_MOUNTED_ARCHIVE_REAL";
 /// Folder of BIOS files a real play needs (copied into the profile).
 const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
@@ -239,12 +241,25 @@ fn play_mounts() -> Vec<String> {
 }
 
 fn run(index: usize, real: Option<&Path>) {
+    run_with(index, real, false);
+}
+
+fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
     let case = &CASES[index];
     let Some(tools) = tools() else { return };
     let owned = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(owned.path()).unwrap().join("profile");
     let fixture = profile(case, &root, &tools, real);
     let archive = archive_path(case, &root);
+    if chosen {
+        let mut db = archivefs_core::Database::open_or_create(&fixture.database_path).unwrap();
+        let id = db
+            .find_archive_id_by_absolute_path(&archive)
+            .unwrap()
+            .unwrap();
+        db.set_manual_platform_for_archives(&[id], case.system)
+            .unwrap();
+    }
     let before = fs::read(&archive).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
@@ -258,6 +273,9 @@ fn run(index: usize, real: Option<&Path>) {
         .env(ROOT, &root)
         .env(MARK, "1")
         .env(CASE, index.to_string());
+    if chosen {
+        child.env(CHOSEN, "1");
+    }
     if real.is_some() {
         child
             .env(REAL, real.unwrap().parent().unwrap())
@@ -287,6 +305,13 @@ fn a_7z_game_plays_from_a_read_only_mount_in_blue() {
 #[test]
 fn a_7z_spectrum_tape_plays_from_a_read_only_mount_in_blue() {
     run(1, None);
+}
+
+/// The existing bulk assignment (Classic view, CLI) is enough: no per-game
+/// try is asked for once the person has chosen the system.
+#[test]
+fn a_game_with_a_chosen_system_needs_no_try() {
+    run_with(1, None, true);
 }
 
 #[test]
@@ -338,17 +363,21 @@ fn child_entry() {
         seen: Vec::new(),
     };
     blue.paint();
-    blue.wait_until(|b| b.shown(&try_once), 60);
-    assert!(
-        !blue.shown(super::super::native_workflows::ARCHIVE_TRY_NOTE),
-        "an archive Play can mount is not called unopenable"
-    );
-    // A folder guess still needs the person, and nothing is mounted to look.
-    assert!(!blue.shown(PLAY));
-    assert!(play_mounts().is_empty());
+    if std::env::var_os(CHOSEN).is_none() {
+        blue.wait_until(|b| b.shown(&try_once), 60);
+        assert!(
+            !blue.shown(super::super::native_workflows::ARCHIVE_TRY_NOTE),
+            "an archive Play can mount is not called unopenable"
+        );
+        // A folder guess still needs the person, and nothing is mounted to look.
+        assert!(!blue.shown(PLAY));
+        assert!(play_mounts().is_empty());
+        blue.guard_executables(&root);
+        blue.click(&try_once);
+    }
+    blue.wait_until(|b| b.shown("Launch recipe"), 60);
+    assert!(!blue.shown(&try_once));
     blue.guard_executables(&root);
-    blue.click(&try_once);
-    blue.wait_until(|b| b.shown("Launch recipe"), 45);
     if case.core == "mednafen_saturn" {
         // EmuWiz never picks a Saturn core itself.
         blue.click("Use Sega - Saturn (Beetle Saturn)");

@@ -238,15 +238,18 @@ pub(super) struct Context {
 impl Context {
     fn emuwiz_copy(&self, path: &Path) -> Option<Played> {
         let parent = path.parent()?;
-        if parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.starts_with(ZIP_STAGE_PREFIX)
+        // A game may be in a folder of its archive, so any level of a mount.
+        let real_temp = self.temp_dir.canonicalize().ok();
+        if parent.ancestors().any(|folder| {
+            let name = folder.file_name().and_then(|name| name.to_str());
+            let ours = name.is_some_and(|name| {
+                (folder == parent && name.starts_with(ZIP_STAGE_PREFIX))
                     || name.starts_with(archivefs_core::archive_mount_stage::MOUNT_PREFIX)
-            })
-            && parent.parent() == Some(self.temp_dir.as_path())
-        {
+            });
+            ours && folder
+                .parent()
+                .is_some_and(|base| base == self.temp_dir || Some(base) == real_temp.as_deref())
+        }) {
             return Some(Played::TemporaryCopy);
         }
         let in_root = self.amiga_roots.iter().any(|root| path.starts_with(root));

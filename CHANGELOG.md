@@ -16,7 +16,7 @@ guessing at intent, dates, or scope.
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
-  zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
+  small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
 - Unmounting with `fusermount3` or `fusermount` now passes `-u`; before, only `umount` worked.
 - Check Games and DAT verification no longer keep results from another system's catalogue.
   - A result is saved only when the catalogue is for the game's system.

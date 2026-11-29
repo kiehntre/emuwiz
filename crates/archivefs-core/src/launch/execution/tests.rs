@@ -2608,7 +2608,11 @@ fn a_7z_game_reaches_the_emulator_through_a_private_read_only_mount() {
 
     // Another archive in its place is refused before anything is mounted.
     write_7z(&archive, &[("Game (USA).md", b"a different rom entirely")]);
-    assert!(launch().is_err());
+    let replaced = launch().err().expect("refused");
+    assert!(
+        format!("{replaced:?}").contains("IdentityUnresolved"),
+        "{replaced:?}"
+    );
     // Save folders RetroArch would not keep refuse the launch, as for a ZIP.
     write_7z(&archive, &[("Game (USA).md", rom)]);
     ready.request.expected_game_key = unverified_key(&archive);
@@ -2619,5 +2623,57 @@ fn a_7z_game_reaches_the_emulator_through_a_private_read_only_mount() {
         &ready.environment,
         None,
     );
-    assert!(refused.is_err());
+    let refused = refused.err().expect("refused");
+    assert!(
+        format!("{refused:?}").contains("the game inside this archive cannot be launched"),
+        "{refused:?}"
+    );
+    let base = crate::archive_mount_stage::mount_base();
+    assert!(
+        fs::read_dir(base).unwrap().next().is_none(),
+        "the refused launch released its mount"
+    );
+}
+
+/// A ROM check that cannot return these systems' own names must not decide:
+/// such a game keeps its own key instead of always being refused.
+#[test]
+fn a_7z_game_of_a_system_its_rom_check_cannot_name_still_launches() {
+    use crate::archive_mount_stage::tests::{tools_available, write_7z};
+    use crate::launch::evidence_bridge::launch_platform_id;
+    use crate::zip_cartridge_stage::staging_platform;
+    let named = |id: &str| launch_platform_id(staging_platform(id)) == Some(id);
+    for id in ["Sega Pico", "Pokemon Mini", "PC Engine"] {
+        assert!(!named(id), "{id}");
+    }
+    for id in ["Sega 32X", "SNES", "MegaDrive", "N64"] {
+        assert!(named(id), "{id}");
+    }
+    if !tools_available() {
+        return;
+    }
+    let mut ready = build_ready_fixture("mounted-7z-pico");
+    write_zip_test_config(&ready, "");
+    let archive = ready.fixture.path("content/Game.7z");
+    write_7z(
+        &archive,
+        &[("Game (Japan).md", b"synthetic pico rom bytes")],
+    );
+    ready.request.selected_content_path = archive.clone();
+    ready.request.expected_platform_id = "Sega Pico".into();
+    ready.request.expected_game_key = unverified_key(&archive);
+    let prepared = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    );
+    if let Err(error) = &prepared {
+        assert!(
+            !format!("{error:?}").contains("ROM check"),
+            "refused by a check it cannot pass: {error:?}"
+        );
+    } else if let Ok(mut process) = prepared {
+        wait_for_exit(&mut process);
+    }
 }
