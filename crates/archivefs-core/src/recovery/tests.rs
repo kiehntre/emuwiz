@@ -5279,7 +5279,7 @@ fn weak_link(lab: &Lab, zip: &Path) {
     std::fs::write(link, json.to_string()).unwrap();
 }
 
-fn refusal(lab: &Lab, content: &Path) -> Option<String> {
+fn start_refusal(lab: &Lab, content: &Path) -> Option<String> {
     super::prepared_media::source_refusal_in(std::slice::from_ref(&lab.store), content)
 }
 
@@ -5296,7 +5296,7 @@ fn an_unchanged_zip_with_another_inode_keeps_its_prepared_copy() {
     let extracted = written();
     weak_link(&lab, &zip);
     assert_eq!(lab.store.prepared_for_source(&zip), Some(copy.clone()));
-    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
     assert_eq!(written(), extracted, "nothing was extracted again");
     let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
     let ready = report.finding(FindingCode::PreparedCopyReady).unwrap();
@@ -5322,7 +5322,7 @@ fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
     assert_eq!(after.len(), before.len());
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     weak_link(&lab, &zip);
-    let why = refusal(&lab, &copy.launch_path).expect("not launched");
+    let why = start_refusal(&lab, &copy.launch_path).expect("not launched");
     assert!(why.contains("different contents"), "{why}");
     let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
     assert!(report.finding(FindingCode::PreparedCopyReady).is_none());
@@ -5334,7 +5334,7 @@ fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
         serde_json::from_str(&std::fs::read_to_string(&link).unwrap()).unwrap();
     json["source"]["inode"] = after.ino().into();
     std::fs::write(link, json.to_string()).unwrap();
-    assert!(refusal(&lab, &copy.launch_path).is_some());
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
 
     // A ZIP that cannot be checked refuses too.
     let bytes = vec![0_u8; before.len() as usize];
@@ -5346,7 +5346,7 @@ fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
         .set_modified(before.modified().unwrap())
         .unwrap();
     assert!(
-        refusal(&lab, &copy.launch_path)
+        start_refusal(&lab, &copy.launch_path)
             .unwrap()
             .contains("could not be checked")
     );
@@ -5356,17 +5356,17 @@ fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
 fn a_prepared_copy_whose_zip_cannot_be_established_is_not_started() {
     let lab = Lab::new();
     let (zip, copy) = weak_saturn_source(&lab);
-    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
     let link = lab.store.source_link_path(&zip);
     let saved = std::fs::read(&link).unwrap();
     std::fs::write(&link, b"{").unwrap();
-    assert!(refusal(&lab, &copy.launch_path).is_some());
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
     std::fs::write(&link, saved).unwrap();
-    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
     let aside = zip.with_extension("aside");
     std::fs::rename(&zip, &aside).unwrap();
-    assert!(refusal(&lab, &copy.launch_path).is_some());
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
     std::fs::rename(&aside, &zip).unwrap();
     std::fs::remove_dir_all(link.parent().unwrap()).unwrap();
-    assert!(refusal(&lab, &copy.launch_path).is_some());
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
 }
