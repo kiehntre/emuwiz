@@ -2170,6 +2170,12 @@ mod first_matching {
                 ("Game (USA) (Rev 1)", "revised"),
                 ("Title One (USA)", "titled"),
                 ("Hacked (USA)", "hacked"),
+                ("Counted (Europe) (En,Fr,De)", "counted"),
+                ("Miscounted (Europe) (En,Fr)", "miscounted"),
+                ("Dumped (USA)", "dumped"),
+                ("Built (USA) (Proto 1)", "built"),
+                ("Other (USA) (SGB Enhanced)", "other contents"),
+                ("Weaker (USA)", "weaker"),
             ]);
             c.dats[1].2 = listed(&[
                 ("Elevator Action (1991)(Taito)(EU-US)", "elevator"),
@@ -2177,16 +2183,38 @@ mod first_matching {
                 ("Game (1991)(Pub)(US)", "revised"),
                 ("Title Two (1991)(Pub)(US)", "titled"),
                 ("Hacked (1991)(Pub)(US)[h]", "hacked"),
+                ("Counted (1991)(Pub)(EU)(M3)", "counted"),
+                ("Miscounted (1991)(Pub)(EU)(M4)", "miscounted"),
+                ("Dumped (1991)(Pub)(US)[b]", "dumped"),
+                ("Built (1991)(Pub)(US)(proto)[Proto 2]", "built"),
+                ("Other (1991)(Pub)(US)[SGB Enhanced]", "other file"),
+                ("Weaker (1991)(Pub)(US)", "weaker"),
             ]);
             c.dats[2].2 = listed(&[("Unrelated Misc", "misc")]);
             c.dats[3].2 = listed(&[("Unrelated Sports", "sports")]);
             c.write();
+            // The second catalogue lists this one by MD5 alone.
+            let second = c.f.dir.path().join("c64-arcade.dat");
+            let listing = std::fs::read_to_string(&second).unwrap();
+            let strong = format!("sha1=\"{}\"", sha1(&tape("weaker")));
+            assert!(listing.contains(&strong));
+            std::fs::write(
+                &second,
+                listing.replace(&strong, "md5=\"513e9187fd9bb2c1255b25b83b3c61f2\""),
+            )
+            .unwrap();
             for (id, name, body) in [
                 (11, "elevator.tap", "elevator"),
                 (12, "racer.tap", "racer"),
                 (13, "revised.tap", "revised"),
                 (14, "titled.tap", "titled"),
                 (15, "hacked.tap", "hacked"),
+                (16, "miscounted.tap", "miscounted"),
+                (17, "dumped.tap", "dumped"),
+                (18, "built.tap", "built"),
+                (19, "weaker.tap", "weaker"),
+                (21, "counted.tap", "counted"),
+                (22, "other.tap", "other contents"),
             ] {
                 c.f.add(id, name, Some(&tape(body)), Some(C64));
             }
@@ -2199,7 +2227,15 @@ mod first_matching {
                 .collect();
             assert_eq!(
                 rows,
-                vec![(11, "c64-adventure".into()), (11, "c64-arcade".into())],
+                vec![
+                    (11, "c64-adventure".into()),
+                    (11, "c64-arcade".into()),
+                    (21, "c64-adventure".into()),
+                    (21, "c64-arcade".into()),
+                    // The other catalogue names it alike but lists other
+                    // contents: only the one that has these bytes matches.
+                    (22, "c64-adventure".into()),
+                ],
                 "only the compatible names verify"
             );
             let notes: BTreeMap<i64, String> =
@@ -2207,7 +2243,7 @@ mod first_matching {
                     .into_iter()
                     .map(|n| (n.archive_id, n.reason))
                     .collect();
-            for id in 12..=15 {
+            for id in 12..=19 {
                 assert!(notes[&id].contains("disagree"), "{id}: {notes:?}");
             }
             let registry = c.registry();

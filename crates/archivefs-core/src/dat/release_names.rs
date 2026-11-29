@@ -431,6 +431,17 @@ mod tests {
                 "Schiffe Versenken (1998)(Infogrames)(EU)(M4)",
             ),
             ("Game (Europe) (M3)", "Game (1991)(Pub)(EU)(M5)"),
+            ("Game (Europe) (De)", "Game (1991)(Pub)(EU)(fr)"),
+            // The new notations never reach past a region or a revision.
+            (
+                "Game (USA) (SGB Enhanced)",
+                "Game (1991)(Pub)(JP)[SGB Enhanced]",
+            ),
+            (
+                "Game (Europe) (En,Fr,De) (Rev 1)",
+                "Game (1991)(Pub)(EU)(M3)",
+            ),
+            ("Game (USA) (Pub) (Rev 1)", "Game (1991)(Pub)(US)"),
             // A publisher, prototype or collection the other does not name.
             ("Centipede (USA) (Majesco)", "Centipede (1995)(Accolade)"),
             (
