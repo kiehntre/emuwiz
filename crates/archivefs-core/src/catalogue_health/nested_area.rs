@@ -204,7 +204,9 @@ fn mount_table_entry_in(
         if fields.len() < 5 || tail.len() < 2 {
             continue;
         }
-        if fields[2] != wanted_device || unescape(fields[4]) != mount_point.as_os_str().as_bytes() {
+        if fields[2] != wanted_device
+            || unescape_mount_field(fields[4]) != mount_point.as_os_str().as_bytes()
+        {
             continue;
         }
         let entry = (tail[0].to_string(), tail[1].to_string());
@@ -220,7 +222,7 @@ fn mount_table_entry_in(
 
 /// Reverses the kernel's octal escaping of spaces, tabs, newlines and
 /// backslashes in mountinfo paths.
-fn unescape(field: &str) -> Vec<u8> {
+pub(crate) fn unescape_mount_field(field: &str) -> Vec<u8> {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

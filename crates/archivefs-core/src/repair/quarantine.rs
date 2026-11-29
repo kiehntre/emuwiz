@@ -893,6 +893,11 @@ fn reprove_entry_against_survivor(
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    super::duplicate_storage::check_keeper_before_move(
+        &super::duplicate_storage::StorageMap::load(),
+        survivor_path,
+        &entry.source_path,
+    )?;
     let proof = prove_duplicate_content(
         &entry.source_path,
         survivor_path,

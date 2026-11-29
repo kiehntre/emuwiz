@@ -301,7 +301,11 @@ impl ProblemSummary {
                     title: format!("{} identical copies were found", group.members.len()),
                     category: Category::Duplicates,
                     severity: Severity::Warning,
-                    state: ProblemState::Current,
+                    state: if report.from_previous_check {
+                        ProblemState::NeedsEvidence
+                    } else {
+                        ProblemState::Current
+                    },
                     kind: ProblemKind::DuplicateGroup,
                     primary: Some(
                         ProblemAction::new("Review duplicates", Route::Section(Section::Duplicates))
@@ -309,7 +313,12 @@ impl ProblemSummary {
                     ),
                     secondary: None,
                     affected: group.members.iter().map(|member| member.title.as_str()).collect::<Vec<_>>().join(", "),
-                    location: "Current duplicate candidates".into(),
+                    location: if report.from_previous_check {
+                        "Duplicate candidates from the previous check"
+                    } else {
+                        "Current duplicate candidates"
+                    }
+                    .into(),
                     why: "Keeping multiple byte-for-byte copies makes it harder to know which file to use and wastes space.".into(),
                     action: "Review the duplicate group. EmuWiz will not remove anything from this page.".into(),
                     safety: "Read-only until an existing duplicate-quarantine plan is explicitly reviewed and approved.".into(),
@@ -724,6 +733,9 @@ pub(in crate::gui_v2) mod tests {
         let library = Library::new(Vec::new());
         let report = DuplicateReport {
             files_examined: 2,
+            storage: Default::default(),
+            from_previous_check: false,
+            matched: Default::default(),
             exact_groups: Vec::new(),
             groups: vec![super::super::library::DuplicateGroup {
                 exact_index: 0,
@@ -1135,6 +1147,9 @@ pub(in crate::gui_v2) mod tests {
             ProblemKind::DuplicateGroup => {
                 let report = DuplicateReport {
                     files_examined: 2,
+                    storage: Default::default(),
+                    from_previous_check: false,
+                    matched: Default::default(),
                     exact_groups: Vec::new(),
                     groups: vec![super::super::library::DuplicateGroup {
                         exact_index: 0,
