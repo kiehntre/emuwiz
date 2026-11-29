@@ -1938,6 +1938,53 @@ impl PreparedMediaStore {
         Ok(store.summary_of(&receipt))
     }
 
+    /// Why a launch may not use this copy for its ZIP. Asked only when the
+    /// person presses Play. Where metadata is weak, the ZIP's own index (the
+    /// name, size and CRC-32 of every member, and its cue sheet) is read and
+    /// must still describe the prepared set; the game data is not read. Any
+    /// linked ZIP that cannot be checked refuses. This shows that the index
+    /// is unchanged, not that every byte of the ZIP is.
+    fn source_refusal(&self, set_id: &str) -> Option<String> {
+        for entry in fs::read_dir(self.sources_dir()).ok()?.flatten() {
+            let Ok(link) = read_json::<SourceLink>(&entry.path()) else {
+                continue;
+            };
+            let Ok(metadata) = fs::symlink_metadata(&link.source_path) else {
+                continue;
+            };
+            let now = SourceIdentity::of(&metadata);
+            if link.set_id != set_id
+                || !metadata_is_weak(&link.source_path, &metadata)
+                || now.size_bytes != link.source.size_bytes
+                || now.modified_ns != link.source.modified_ns
+            {
+                continue;
+            }
+            let checked = inspect_disc_zip(
+                &link.source_path,
+                &TrustedRoots::none(),
+                &DiscSetLimits::default(),
+                &AtomicBool::new(false),
+            );
+            match checked {
+                Ok(found) if set_id_of(&found.fingerprint) == set_id => {}
+                Ok(_) => {
+                    return Some(format!(
+                        "{} no longer holds the disc this copy was prepared from (same size and date, different contents); prepare it again",
+                        link.source_path.display()
+                    ));
+                }
+                Err(refusal) => {
+                    return Some(format!(
+                        "{} could not be checked against its prepared copy ({refusal:?})",
+                        link.source_path.display()
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether a launch may start `content`. A path outside the store is not
     /// this module's business; a path inside it must be the launch file of a
     /// set that passes the quick check.
@@ -2618,8 +2665,18 @@ pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Optio
         .iter()
         .find_map(|store| match store.check_launch_path(content) {
             LaunchPathCheck::Refused(detail) => Some(detail),
-            LaunchPathCheck::NotPreparedMedia | LaunchPathCheck::Verified(_) => None,
+            LaunchPathCheck::Verified(summary) => store.source_refusal(&summary.set_id),
+            LaunchPathCheck::NotPreparedMedia => None,
         })
+}
+
+/// Whether the file's filesystem gives nothing that would reveal a replaced
+/// file: no identity of its own (FUSE, network) or no change time. Path, size
+/// and modification time are then not proof of unchanged content, whether or
+/// not the inode happens to be the same.
+pub fn metadata_is_weak(source: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    filesystem_id(source).is_none() || (metadata.ctime() == 0 && metadata.ctime_nsec() == 0)
 }
 
 pub(crate) fn filesystem_id(path: &Path) -> Option<u64> {

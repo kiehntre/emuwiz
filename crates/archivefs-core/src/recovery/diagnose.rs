@@ -238,7 +238,12 @@ pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> Rec
                     }) => match (state, summary) {
                         (SetState::Ready, Some(summary)) => {
                             if ready.is_some() {
-                                findings.push(prepared_ready_finding(&summary));
+                                findings.push(prepared_ready_finding(
+                                    &summary,
+                                    std::fs::symlink_metadata(&subject.path).is_ok_and(|m| {
+                                        super::prepared_media::metadata_is_weak(&subject.path, &m)
+                                    }),
+                                ));
                             } else {
                                 plan = Some(context.store.plan(&inspection));
                             }
@@ -581,7 +586,10 @@ fn disc_refusal_finding(refusal: &DiscSetRefusal) -> Finding {
     }
 }
 
-fn prepared_ready_finding(summary: &super::prepared_media::PreparedSetSummary) -> Finding {
+fn prepared_ready_finding(
+    summary: &super::prepared_media::PreparedSetSummary,
+    weak_source: bool,
+) -> Finding {
     let mut evidence = vec![Evidence::new(
         EvidenceSource::PreparedReceipt,
         format!(
@@ -599,14 +607,28 @@ fn prepared_ready_finding(summary: &super::prepared_media::PreparedSetSummary) -
             ),
         ));
     }
+    let mut explanation = format!(
+        "EmuWiz prepared this disc earlier. The game starts from {}.",
+        summary.launch_path.display()
+    );
+    if weak_source {
+        explanation.push_str(
+            " This ZIP is on storage that cannot show whether a file was replaced. Its index (names, sizes and CRC-32) still matches the copy; its contents were not read again, so this is not a full verification. Play checks the index again.",
+        );
+    }
     Finding {
         code: FindingCode::PreparedCopyReady,
-        title: "A verified copy of the disc files is ready".into(),
-        explanation: format!(
-            "EmuWiz prepared this disc earlier. The game starts from {}.",
-            summary.launch_path.display()
-        ),
-        confidence: Confidence::High,
+        title: if weak_source {
+            "A prepared copy matches this ZIP's index".into()
+        } else {
+            "A verified copy of the disc files is ready".into()
+        },
+        explanation,
+        confidence: if weak_source {
+            Confidence::Medium
+        } else {
+            Confidence::High
+        },
         blocking: Blocking::Nothing,
         evidence,
         actions: vec![

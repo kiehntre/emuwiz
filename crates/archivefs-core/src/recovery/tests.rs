@@ -5098,8 +5098,7 @@ fn a_disc_without_the_saturn_header_is_never_published() {
             &lab.cancel,
             &|_| {},
         )
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     assert!(
         format!("{error:?}").contains("Saturn system header"),
         "{error:?}"
@@ -5216,7 +5215,11 @@ fn a_changing_inode_is_tolerated_only_where_the_filesystem_has_no_identity() {
 #[test]
 fn a_copy_prepared_as_another_system_is_not_reused_for_saturn() {
     let lab = Lab::new();
-    let zip = saturn_zip(&lab, |_| {});
+    // A disc that passes both label checks.
+    let zip = saturn_zip(&lab, |files| {
+        let label = 16 * 2352 + 16 + 8;
+        files[0].1[label..label + 4].copy_from_slice(b"CDTV");
+    });
     let prepare = |platform: &str| {
         lab.store.prepare(
             &zip,
@@ -5228,9 +5231,123 @@ fn a_copy_prepared_as_another_system_is_not_reused_for_saturn() {
         )
     };
     prepare("AmigaCD32").unwrap();
-    let error = prepare("Saturn").err().expect("refused");
+    let error = prepare("Saturn").expect_err("refused");
     assert!(
         format!("{error:?}").contains("already prepared as"),
         "{error:?}"
+    );
+}
+
+/// A prepared Saturn ZIP on a filesystem that, like a FUSE mount, has no
+/// identity, no meaningful change time and inodes that come and go.
+fn weak_saturn_source(lab: &Lab) -> (PathBuf, crate::recovery::PreparedSetSummary) {
+    super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|path| {
+            (path.extension().is_some_and(|e| e == "zip")
+                || path.file_name().is_some_and(|name| name == "games"))
+            .then_some(super::prepared_media::Filesystem {
+                device: 1,
+                id: None,
+            })
+        }));
+    });
+    let zip = saturn_zip(lab, |_| {});
+    lab.store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    let copy = lab.store.prepared_for_source(&zip).expect("linked");
+    (zip, copy)
+}
+
+/// The record as that filesystem would have left it: another inode, and the
+/// change time it reports for the file that is there now.
+fn weak_link(lab: &Lab, zip: &Path) {
+    let now = std::fs::metadata(zip).unwrap();
+    let link = lab.store.source_link_path(zip);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&link).unwrap()).unwrap();
+    assert!(json["filesystem_id"].is_null());
+    json["source"]["inode"] = (now.ino() + 1).into();
+    json["source"]["changed_ns"] = (now.ctime() * 1_000_000_000 + now.ctime_nsec()).into();
+    std::fs::write(link, json.to_string()).unwrap();
+}
+
+fn refusal(lab: &Lab, content: &Path) -> Option<String> {
+    super::prepared_media::launch_refusal_in(std::slice::from_ref(&lab.store), content)
+}
+
+#[test]
+fn an_unchanged_zip_with_another_inode_keeps_its_prepared_copy() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    let written = || {
+        std::fs::metadata(&copy.launch_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let extracted = written();
+    weak_link(&lab, &zip);
+    assert_eq!(lab.store.prepared_for_source(&zip), Some(copy.clone()));
+    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    assert_eq!(written(), extracted, "nothing was extracted again");
+    let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
+    let ready = report.finding(FindingCode::PreparedCopyReady).unwrap();
+    assert_ne!(ready.confidence, Confidence::High);
+    assert!(ready.explanation.contains("not a full verification"));
+    assert!(!ready.title.contains("verified"));
+}
+
+#[test]
+fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    let before = std::fs::metadata(&zip).unwrap();
+    // Another disc: one byte of the data track differs, with a correct index.
+    saturn_zip(&lab, |files| files[0].1[2352 * 20 + 100] ^= 1);
+    std::fs::File::options()
+        .write(true)
+        .open(&zip)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let after = std::fs::metadata(&zip).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    weak_link(&lab, &zip);
+    let why = refusal(&lab, &copy.launch_path).expect("not launched");
+    assert!(why.contains("different contents"), "{why}");
+    let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
+    assert!(report.finding(FindingCode::PreparedCopyReady).is_none());
+    assert_ne!(report.verdict, RecoveryVerdict::PlayableFromPreparedCopy);
+
+    // The same inode proves nothing there either.
+    let link = lab.store.source_link_path(&zip);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&link).unwrap()).unwrap();
+    json["source"]["inode"] = after.ino().into();
+    std::fs::write(link, json.to_string()).unwrap();
+    assert!(refusal(&lab, &copy.launch_path).is_some());
+
+    // A ZIP that cannot be checked refuses too.
+    let bytes = vec![0_u8; before.len() as usize];
+    std::fs::write(&zip, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&zip)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    assert!(
+        refusal(&lab, &copy.launch_path)
+            .unwrap()
+            .contains("could not be checked")
     );
 }

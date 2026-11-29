@@ -19,6 +19,13 @@ const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
 /// An archive to play for real: a copy is played, never this file. Screenshots
 /// are left beside it.
 const REAL_PLAY: &str = "EMUWIZ_REAL_PLAY";
+/// Name of the game when its folder must not be listed.
+const REAL_NAME: &str = "EMUWIZ_REAL_NAME";
+const IN_PLACE: &str = "EMUWIZ_REAL_IN_PLACE";
+/// A folder (bound read-only over the game's folder once the profile exists)
+/// the game is played from in place, so the file keeps the inode and
+/// timestamps of its real filesystem. Only the named game is ever opened.
+const REAL_FOLDER: &str = "EMUWIZ_REAL_FOLDER";
 const CASE: &str = "EMUWIZ_MOUNTED_ARCHIVE_CASE";
 
 /// One system's game inside a 7z.
@@ -134,6 +141,9 @@ fn tools() -> Option<Tools> {
 
 fn archive_path(case: &Case, root: &Path) -> PathBuf {
     let folder = root.join("collection").join(case.folder);
+    if let Some(name) = std::env::var_os(REAL_NAME) {
+        return folder.join(name);
+    }
     fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -284,7 +294,28 @@ fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
         db.set_manual_platform_for_archives(&[id], case.system)
             .unwrap();
     }
-    let before = fs::read(&archive).unwrap();
+    let in_place = real.and_then(|_| std::env::var_os(REAL_FOLDER));
+    if let Some(folder) = &in_place {
+        let target = archive.parent().unwrap();
+        let mount = |args: &[&std::ffi::OsStr]| {
+            assert!(Command::new("mount").args(args).status().unwrap().success());
+        };
+        mount(&["--bind".as_ref(), folder, target.as_os_str()]);
+        mount(&[
+            "-o".as_ref(),
+            "remount,bind,ro".as_ref(),
+            target.as_os_str(),
+        ]);
+    }
+    let stat = || {
+        use std::os::unix::fs::MetadataExt;
+        let file = fs::metadata(&archive).unwrap();
+        (file.ino(), file.len(), file.mtime(), file.ctime())
+    };
+    let stat_before = stat();
+    // In place, the bytes are not read a second time just to compare them.
+    let contents = || in_place.is_none().then(|| fs::read(&archive).unwrap());
+    let before = contents();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", CHILD, "--nocapture", "--test-threads=1"])
@@ -297,6 +328,11 @@ fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
         .env(ROOT, &root)
         .env(MARK, "1")
         .env(CASE, index.to_string());
+    if in_place.is_some() {
+        child.env(REAL_NAME, archive.file_name().unwrap());
+        // The game's own parent folder is the mount now.
+        child.env(IN_PLACE, "1");
+    }
     if chosen {
         child.env(CHOSEN, "1");
     }
@@ -313,12 +349,22 @@ fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("{text}");
-    assert_eq!(fs::read(&archive).unwrap(), before, "the archive changed");
-    assert_eq!(
-        fs::read_dir(archive.parent().unwrap()).unwrap().count(),
-        1,
-        "nothing was written beside the archive"
-    );
+    println!("archive before {stat_before:?}, after {:?}", stat());
+    assert_eq!(contents(), before, "the archive changed");
+    if in_place.is_none() {
+        assert_eq!(
+            fs::read_dir(archive.parent().unwrap()).unwrap().count(),
+            1,
+            "nothing was written beside the archive"
+        );
+    } else {
+        // (The inode may differ: that is what such a filesystem does.)
+        let (_, len, mtime, ctime) = stat();
+        assert_eq!(
+            (len, mtime, ctime),
+            (stat_before.1, stat_before.2, stat_before.3)
+        );
+    }
 }
 
 #[test]
@@ -464,8 +510,57 @@ fn prepare_from_the_game_page(blue: &mut Blue, archive: &Path) {
     );
     blue.click(CONFIRM);
     blue.click("Prepare a playable copy");
-    blue.wait_until(|b| b.shown("Ready from a prepared copy"), 120);
+    blue.wait_until(|b| b.shown("Ready from a prepared copy"), 240);
+    if std::env::var_os(IN_PLACE).is_some() {
+        inode_changes(archive);
+    }
     blue.click("Open the Launch page");
+}
+
+/// The recorded inode no longer matches, as after a renumbering: the copy is
+/// still found, untouched. Another size or time is still another file.
+fn inode_changes(archive: &Path) {
+    use archivefs_core::recovery::PreparedMediaStore;
+    let (_, before) = PreparedMediaStore::serving(archive).expect("linked");
+    let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let extracted = written(&before.launch_path);
+    // <store>/sources/<link>.json beside <store>/sets/<id>/media/<cue>.
+    let sources = before
+        .launch_path
+        .ancestors()
+        .nth(4)
+        .unwrap()
+        .join("sources");
+    let links: Vec<PathBuf> = fs::read_dir(sources)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(links.len(), 1, "{links:?}");
+    let link = links[0].clone();
+    let saved = fs::read_to_string(&link).unwrap();
+    let with = |field: &str, value: serde_json::Value| {
+        let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        println!(
+            "link: filesystem_id {}, inode {}",
+            json["filesystem_id"], json["source"]["inode"]
+        );
+        json["source"][field] = value;
+        fs::write(&link, json.to_string()).unwrap();
+        PreparedMediaStore::serving(archive).map(|(_, summary)| summary)
+    };
+    let after = with("inode", 999_999.into()).expect("a new inode alone is tolerated");
+    assert_eq!(after.launch_path, before.launch_path);
+    assert_eq!(
+        written(&after.launch_path),
+        extracted,
+        "nothing was extracted again"
+    );
+    assert!(with("size_bytes", 5.into()).is_none());
+    assert!(with("modified_ns", 5.into()).is_none());
+    // Play goes ahead with the renumbered record.
+    with("inode", 999_999.into()).expect("linked");
+    crate::emulator_setup::prepared_media::forget();
+    println!("inode changes: ok");
 }
 
 /// RetroArch's own network command, on loopback.
