@@ -139,7 +139,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         duplicate_job: None,
         problem_summary: None,
         problem_summary_job: None,
-        duplicate_ignored: std::collections::HashSet::new(),
+        duplicate_review: Default::default(),
         problem_selected: None,
         problem_filter: super::problems::ProblemFilter::default(),
         problem_nav: Default::default(),
@@ -2881,6 +2881,9 @@ fn gui_v2_duplicate_badge_keeps_separate_files_visible() {
     app.indices = vec![0, 1];
     app.duplicate_report = Some(DuplicateReport {
         files_examined: 2,
+        storage: Default::default(),
+        from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![DuplicateGroup {
             exact_index: 0,
@@ -8864,6 +8867,9 @@ fn the_duplicate_group_context_survives_a_page_switch_and_return() {
     let mut app = problem_app_with_library(&context);
     app.duplicate_report = Some(super::library::DuplicateReport {
         files_examined: 2,
+        storage: Default::default(),
+        from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![super::library::DuplicateGroup {
             exact_index: 0,

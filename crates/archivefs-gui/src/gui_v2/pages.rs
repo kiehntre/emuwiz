@@ -1,12 +1,11 @@
 //! Paint-only pages: layout, in-memory projections and explicit user intents.
-use super::DUPLICATE_SCAN_TITLE;
 use super::{
     App,
     activity::Phase,
     artwork::Picture,
     backend::Command,
     imagery::{EmptyArt, empty_state},
-    library::{DuplicateGroup, Game, Library, media_kind_label},
+    library::{Game, Library, media_kind_label},
     media_sources::{Kind, Source},
     onboarding,
     problems::{Category, Problem, ProblemFilter, Severity},
@@ -1821,6 +1820,17 @@ impl App {
         }
     }
 
+    /// The current result a duplicate problem names. Found by its SHA-256: the
+    /// position in the list changes when a moved group leaves it.
+    pub(super) fn duplicate_index_of(&self, problem_id: &str) -> Option<usize> {
+        let sha = problem_id.strip_prefix("duplicate-")?.split_once('-')?.1;
+        self.duplicate_report
+            .as_ref()?
+            .exact_groups
+            .iter()
+            .position(|group| group.sha256 == sha)
+    }
+
     fn duplicate_badge(&mut self, ui: &mut egui::Ui, game: &Game) {
         let Some((count, _key)) = self.duplicate_report.as_ref().and_then(|report| {
             report.groups.iter().find_map(|group| {
@@ -2281,134 +2291,10 @@ impl App {
     }
 
     fn duplicates(&mut self, ui: &mut egui::Ui) {
-        self.duplicates_content(ui);
+        self.duplicates_page(ui);
     }
 
-    fn duplicates_content(&mut self, ui: &mut egui::Ui) {
-        self.duplicates_hero(ui);
-        self.equivalent_duplicates_section(ui);
-        ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
-        if self.duplicate_report.is_none() {
-            if let Some(job) = self
-                .duplicate_job
-                .and_then(|id| self.activity.jobs.get(&id))
-            {
-                // The Activity model owns this job, so leaving and returning
-                // shows the same one instead of starting another.
-                if super::job_card::show(ui, job, false).cancel {
-                    job.request_cancel();
-                }
-            } else {
-                if let Some(last) = self
-                    .activity
-                    .jobs
-                    .values()
-                    .rev()
-                    .find(|job| job.title == DUPLICATE_SCAN_TITLE)
-                    .filter(|job| matches!(job.phase, Phase::Failed | Phase::Cancelled))
-                {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        super::job_card::show(ui, last, true);
-                        if last.phase == Phase::Failed {
-                            ui.label("You can try again; nothing was changed.");
-                            ui.collapsing("Details", |ui| {
-                                ui.label(&last.technical);
-                            });
-                        }
-                    });
-                }
-                let clicked = if ui.available_width() < 560.0 {
-                    self.duplicate_narrow_empty_state(ui)
-                } else {
-                    empty_state(
-                        ui,
-                        &mut self.imagery,
-                        // The hero above already shows Mr Wiz: once per screen.
-                        EmptyArt::Glyph("console"),
-                        "Nothing has been compared yet",
-                        "Mr Wiz compares file evidence and verified hashes, not filenames alone. Finding duplicates never deletes anything; results are reviewed before any recoverable quarantine.",
-                        Some("Find duplicates"),
-                    )
-                };
-                if clicked {
-                    self.start_duplicate_scan();
-                }
-            }
-            return;
-        }
-        let report = self.duplicate_report.clone().unwrap_or_default();
-        ui.label(format!(
-            "{} files examined · {} exact groups",
-            report.files_examined,
-            report.groups.len()
-        ));
-        let focus = self
-            .problem_nav
-            .duplicate_focus
-            .clone()
-            .filter(|sha| report.groups.iter().any(|group| &group.sha256 == sha));
-        if focus.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Showing the group from Problems & Repair.");
-                if ui.button("Show all groups").clicked() {
-                    self.problem_nav.duplicate_focus = None;
-                }
-            });
-        }
-        for (index, group) in report.groups.iter().enumerate() {
-            let key = format!("{}:{}", group.sha256, index);
-            if self.duplicate_ignored.contains(&key) {
-                continue;
-            }
-            if focus.as_ref().is_some_and(|sha| sha != &group.sha256) {
-                continue;
-            }
-            ui.push_id(("duplicate-group", &group.sha256), |ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading(format!("{} · {} copies", group.kind, group.members.len()));
-                if let Some(readiness) = self.duplicate_readiness(group) {
-                    ui.label(RichText::new(readiness).strong().color(
-                        if readiness.starts_with("Blocked") {
-                            theme::warning(ui)
-                        } else if readiness.starts_with("Review") {
-                            theme::accent(ui)
-                        } else {
-                            theme::success(ui)
-                        },
-                    ));
-                }
-                ui.label(format!("{} bytes · {}", group.size_bytes, group.sha256));
-                for member in &group.members {
-                    ui.label(format!("{} · {} · {} bytes", member.title, member.path.display(), member.size_bytes));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Keep both").clicked() { self.duplicate_ignored.insert(key.clone()); }
-                    if ui.button("Ignore group").clicked() { self.duplicate_ignored.insert(key.clone()); }
-                    if self.duplicate_readiness(group).is_none_or(|readiness| readiness.starts_with("Exact duplicate"))
-                        && ui.button("Quarantine duplicate").clicked()
-                    {
-                        self.go(Route::Section(Section::Problems));
-                    }
-                });
-                ui.label(if self.duplicate_readiness(group).is_some_and(|readiness| readiness.starts_with("Blocked")) {
-                    "This group is blocked from automatic action; review the evidence before deciding what to do."
-                } else {
-                    "Quarantine is recoverable and must be reviewed in Problems & Repair; there is no delete action here."
-                });
-                });
-            });
-        }
-    }
-
-    fn duplicate_readiness(&self, group: &DuplicateGroup) -> Option<&'static str> {
-        self.duplicate_report
-            .as_ref()
-            .and_then(|report| report.exact_groups.get(group.exact_index))
-            .map(|group| &group.readiness)
-            .map(duplicate_readiness_label)
-    }
-
-    fn duplicates_hero(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn duplicates_hero(&mut self, ui: &mut egui::Ui) {
         let wide = ui.available_width() >= 620.0;
         egui::Frame::new()
             .fill(theme::card_fill(ui))
@@ -2490,7 +2376,7 @@ impl App {
         ui.add_space(theme::SPACE_SM);
     }
 
-    fn duplicate_narrow_empty_state(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn duplicate_narrow_empty_state(&mut self, ui: &mut egui::Ui) -> bool {
         let mut clicked = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -2799,8 +2685,7 @@ impl App {
                         if problem.category == Category::Duplicates
                             && self.repair_preview.is_none()
                             && self.repair_job.is_none()
-                            && self.duplicate_report.is_some()
-                            && let Some(index) = problem.id.strip_prefix("duplicate-").and_then(|id| id.split('-').next()).and_then(|id| id.parse::<usize>().ok())
+                            && let Some(index) = self.duplicate_index_of(&problem.id)
                             && ui.button("Preview safe quarantine").clicked()
                         {
                             self.start_duplicate_preview(index);
@@ -2817,7 +2702,7 @@ impl App {
         });
     }
 
-    fn duplicate_preview(
+    pub(super) fn duplicate_preview(
         &mut self,
         ui: &mut egui::Ui,
         preview: &super::backend::DuplicateRepairPreview,
@@ -2825,13 +2710,13 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.heading("Repair preview: quarantine duplicate files");
             ui.label("EmuWiz will move only the redundant byte-identical copies into its recoverable quarantine. It will not delete the retained copy or alter unrelated files.");
-            ui.label(format!("{} file(s) will change · {} byte(s) · retained copy: {}", preview.proposals.len(), preview.group.reclaimable_bytes, preview.group.recommendation.retained_path().map_or("unknown".into(), |path| path.display().to_string())));
+            ui.label(format!("{} file(s) will move · {} · retained copy: {}", preview.proposals.len(), super::equivalent_duplicates::bytes(preview.group.reclaimable_bytes), preview.group.recommendation.retained_path().map_or("unknown".into(), |path| path.display().to_string())));
             for proposal in &preview.proposals {
                 if let archivefs_core::repair::RepairAction::MovePath { destination } = &proposal.action {
                     ui.label(format!("Move {} -> {}", proposal.source_path.display(), destination.display()));
                 }
             }
-            ui.label("The transaction journal records the move; nothing is deleted.");
+            ui.label("The transaction journal records the move; nothing is deleted and no disk space is freed while the files are in quarantine.");
             ui.label(super::quarantine_confirm::UNDO_NOT_PROMISED);
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "Confirm quarantine") { self.repair_confirm = true; }
