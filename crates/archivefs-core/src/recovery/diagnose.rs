@@ -863,9 +863,10 @@ fn saturn_route_findings(host: &HostFacts) -> Vec<Finding> {
         actions: Vec::new(),
     }];
     // Beside each installation that has Beetle Saturn, if any has it.
+    let has_beetle = found.iter().any(|(_, stem)| *stem == "mednafen_saturn");
     let present = found
         .iter()
-        .filter(|(_, stem)| *stem == "mednafen_saturn")
+        .filter(|(_, stem)| !has_beetle || *stem == "mednafen_saturn")
         .find_map(|(installation, _)| {
             let system = installation.system_directory.as_deref()?;
             SATURN_FIRMWARE

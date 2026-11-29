@@ -1204,6 +1204,12 @@ pub(crate) fn spawn_retroarch_guarded(
     {
         return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
     }
+    // Starting now: the ZIP the copy came from must still be that disc.
+    if let Some(detail) =
+        crate::recovery::prepared_media::source_refusal(&command.selection.content_path)
+    {
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
+    }
     let mut backend_stamps = None;
     let current_snapshot = if let Some(expected_key) = &command.unverified_game_key {
         // An unverified launch must still be the same accepted file now (the

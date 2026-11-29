@@ -655,7 +655,7 @@ impl State {
         };
         // Comparing reads the whole file. Systems prepared only when the
         // person chooses a game (Saturn, possibly remote) wait for the button.
-        let wanted = compares_unasked(&target.path, target.platform.as_deref())
+        let wanted = reads_unasked(&target.path, target.platform.as_deref())
             && self.job.is_none()
             && self
                 .report
@@ -919,8 +919,8 @@ fn unavailable_report(target: &Target, detail: &str) -> RecoveryReport {
     }
 }
 
-/// Whether showing a game may read its whole file to find an earlier copy.
-fn compares_unasked(path: &std::path::Path, platform: Option<&str>) -> bool {
+/// Whether merely showing a game may open its file.
+pub(super) fn reads_unasked(path: &std::path::Path, platform: Option<&str>) -> bool {
     archivefs_core::recovery::bulk_preparation_may_apply(path, platform)
 }
 
@@ -2003,13 +2003,13 @@ mod storage_card_tests {
 
 #[cfg(test)]
 mod saturn_tests {
-    use super::compares_unasked;
+    use super::reads_unasked;
     use std::path::Path;
 
     #[test]
-    fn showing_a_saturn_game_never_reads_its_whole_zip() {
+    fn showing_a_saturn_game_never_opens_its_zip() {
         let zip = Path::new("/g/Game.zip");
-        assert!(!compares_unasked(zip, Some("Saturn")));
-        assert!(compares_unasked(zip, Some("AmigaCD32")));
+        assert!(!reads_unasked(zip, Some("Saturn")));
+        assert!(reads_unasked(zip, Some("AmigaCD32")));
     }
 }

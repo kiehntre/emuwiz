@@ -1938,24 +1938,41 @@ impl PreparedMediaStore {
         Ok(store.summary_of(&receipt))
     }
 
-    /// Why a launch may not use this copy for its ZIP. Asked only when the
-    /// person presses Play. Where metadata is weak, the ZIP's own index (the
-    /// name, size and CRC-32 of every member, and its cue sheet) is read and
-    /// must still describe the prepared set; the game data is not read. Any
-    /// linked ZIP that cannot be checked refuses. This shows that the index
-    /// is unchanged, not that every byte of the ZIP is.
+    /// Why a launch may not use this copy for its ZIP. Where metadata is
+    /// weak, the ZIP's own index (the name, size and CRC-32 of every member,
+    /// and its cue sheet) is read and must still describe the prepared set;
+    /// the game data is not read. Every such linked ZIP must pass, and at
+    /// least one linked ZIP must be the unchanged file; anything that cannot
+    /// be established refuses. A pass on weak storage shows that the index is
+    /// unchanged, not that every byte of the ZIP is.
     fn source_refusal(&self, set_id: &str) -> Option<String> {
-        for entry in fs::read_dir(self.sources_dir()).ok()?.flatten() {
-            let Ok(link) = read_json::<SourceLink>(&entry.path()) else {
+        let unreadable =
+            |error: std::io::Error| format!("which ZIP this copy belongs to is unknown: {error}");
+        let entries = match fs::read_dir(self.sources_dir()) {
+            Ok(entries) => entries,
+            Err(error) => return Some(unreadable(error)),
+        };
+        let mut confirmed = false;
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => return Some(unreadable(error)),
+            };
+            let Ok(link) = read_json::<SourceLink>(&path) else {
                 continue;
             };
             let Ok(metadata) = fs::symlink_metadata(&link.source_path) else {
                 continue;
             };
             let now = SourceIdentity::of(&metadata);
-            if link.set_id != set_id
-                || !metadata_is_weak(&link.source_path, &metadata)
-                || now.size_bytes != link.source.size_bytes
+            if link.set_id != set_id {
+                continue;
+            }
+            if !metadata_is_weak(&link.source_path, &metadata) {
+                confirmed |= link.source.same_file_across_runs(&now);
+                continue;
+            }
+            if now.size_bytes != link.source.size_bytes
                 || now.modified_ns != link.source.modified_ns
             {
                 continue;
@@ -1967,7 +1984,7 @@ impl PreparedMediaStore {
                 &AtomicBool::new(false),
             );
             match checked {
-                Ok(found) if set_id_of(&found.fingerprint) == set_id => {}
+                Ok(found) if set_id_of(&found.fingerprint) == set_id => confirmed = true,
                 Ok(_) => {
                     return Some(format!(
                         "{} no longer holds the disc this copy was prepared from (same size and date, different contents); prepare it again",
@@ -1982,7 +1999,10 @@ impl PreparedMediaStore {
                 }
             }
         }
-        None
+        (!confirmed).then(|| {
+            "the ZIP this copy was prepared from is not there, or has changed; prepare it again"
+                .into()
+        })
     }
 
     /// Whether a launch may start `content`. A path outside the store is not
@@ -2649,7 +2669,25 @@ pub(crate) fn launch_refusal_judged(
     launch_refusal_in(stores, content)
 }
 
-/// [`launch_refusal`] over an explicit list of stores.
+/// Why a prepared copy may not be started for the ZIP it came from. Asked at
+/// the moment of starting only (never by a page or a readiness check), because
+/// on weak storage it reads the ZIP's index: see
+/// [`PreparedMediaStore::source_refusal`].
+pub fn source_refusal(content: &Path) -> Option<String> {
+    source_refusal_in(&PreparedMediaStore::known_for_profile(), content)
+}
+
+/// [`source_refusal`] over an explicit list of stores.
+pub fn source_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
+    stores
+        .iter()
+        .find_map(|store| match store.check_launch_path(content) {
+            LaunchPathCheck::Verified(summary) => store.source_refusal(&summary.set_id),
+            LaunchPathCheck::Refused(detail) => Some(detail),
+            LaunchPathCheck::NotPreparedMedia => None,
+        })
+}
+
 /// Whether `content` is the launch file of a verified prepared copy.
 pub fn is_prepared_launch(content: &Path) -> bool {
     PreparedMediaStore::known_for_profile().iter().any(|store| {
@@ -2660,13 +2698,13 @@ pub fn is_prepared_launch(content: &Path) -> bool {
     })
 }
 
+/// [`launch_refusal`] over an explicit list of stores.
 pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
     stores
         .iter()
         .find_map(|store| match store.check_launch_path(content) {
             LaunchPathCheck::Refused(detail) => Some(detail),
-            LaunchPathCheck::Verified(summary) => store.source_refusal(&summary.set_id),
-            LaunchPathCheck::NotPreparedMedia => None,
+            LaunchPathCheck::NotPreparedMedia | LaunchPathCheck::Verified(_) => None,
         })
 }
 

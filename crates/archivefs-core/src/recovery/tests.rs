@@ -5280,7 +5280,7 @@ fn weak_link(lab: &Lab, zip: &Path) {
 }
 
 fn refusal(lab: &Lab, content: &Path) -> Option<String> {
-    super::prepared_media::launch_refusal_in(std::slice::from_ref(&lab.store), content)
+    super::prepared_media::source_refusal_in(std::slice::from_ref(&lab.store), content)
 }
 
 #[test]
@@ -5350,4 +5350,23 @@ fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
             .unwrap()
             .contains("could not be checked")
     );
+}
+
+#[test]
+fn a_prepared_copy_whose_zip_cannot_be_established_is_not_started() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    let link = lab.store.source_link_path(&zip);
+    let saved = std::fs::read(&link).unwrap();
+    std::fs::write(&link, b"{").unwrap();
+    assert!(refusal(&lab, &copy.launch_path).is_some());
+    std::fs::write(&link, saved).unwrap();
+    assert_eq!(refusal(&lab, &copy.launch_path), None);
+    let aside = zip.with_extension("aside");
+    std::fs::rename(&zip, &aside).unwrap();
+    assert!(refusal(&lab, &copy.launch_path).is_some());
+    std::fs::rename(&aside, &zip).unwrap();
+    std::fs::remove_dir_all(link.parent().unwrap()).unwrap();
+    assert!(refusal(&lab, &copy.launch_path).is_some());
 }
