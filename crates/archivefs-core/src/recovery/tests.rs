@@ -5023,3 +5023,139 @@ mod disk_identity_tests {
         println!("real ext4 filesystems checked against their UUIDs: {checked}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Saturn
+// ---------------------------------------------------------------------------
+
+fn saturn_zip(lab: &Lab, change: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> PathBuf {
+    let mut files = crate::synthetic_media::saturn_disc_set("Synthetic Saturn (World)");
+    change(&mut files);
+    let borrowed: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let path = lab.root.join("games/Synthetic Saturn (World).zip");
+    std::fs::write(&path, crate::synthetic_media::stored_zip(&borrowed)).unwrap();
+    path
+}
+
+fn diagnose_saturn(lab: &Lab, path: &Path, host: &HostFacts) -> RecoveryReport {
+    diagnose(
+        &RecoverySubject::new(path, Some("Saturn")).with_platform_source(Some("folder_alias")),
+        &RecoveryContext {
+            store: &lab.store,
+            trusted: &lab.trusted,
+            limits: DiscSetLimits::default(),
+            host,
+            cancel: &lab.cancel,
+        },
+    )
+}
+
+#[test]
+fn a_saturn_disc_is_prepared_whole_and_its_zip_is_untouched() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    let before = std::fs::read(&zip).unwrap();
+    let outcome = lab
+        .store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    drop(outcome);
+    let copy = lab.store.prepared_for_source(&zip).expect("linked");
+    assert_eq!(copy.platform_id, "Saturn");
+    assert_eq!(copy.file_count, 3);
+    assert!(copy.launch_path.extension().is_some_and(|e| e == "cue"));
+    for (name, bytes) in crate::synthetic_media::saturn_disc_set("Synthetic Saturn (World)") {
+        assert_eq!(
+            std::fs::read(copy.directory.join("media").join(&name)).unwrap(),
+            bytes,
+            "{name}"
+        );
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), before);
+}
+
+#[test]
+fn a_disc_without_the_saturn_header_is_never_published() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |files| files[0].1[16..31].fill(b'X'));
+    let error = lab
+        .store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{error:?}").contains("Saturn system header"),
+        "{error:?}"
+    );
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+}
+
+#[test]
+fn saturn_is_prepared_one_game_at_a_time_and_never_in_bulk() {
+    let zip = Path::new("/g/Game.zip");
+    assert!(super::diagnose::preparation_may_apply(zip, Some("Saturn")));
+    assert!(!super::diagnose::bulk_preparation_may_apply(
+        zip,
+        Some("Saturn")
+    ));
+    assert!(super::diagnose::bulk_preparation_may_apply(
+        zip,
+        Some("AmigaCD32")
+    ));
+    assert!(!super::diagnose::preparation_may_apply(zip, Some("PSX")));
+    assert!(!super::diagnose::preparation_may_apply(
+        Path::new("/g/Game.chd"),
+        Some("Saturn")
+    ));
+}
+
+#[test]
+fn saturn_diagnosis_names_the_core_and_bios_and_calls_a_small_disc_optional() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    let system = lab.root.join("retroarch-system");
+    let host = |stems: &[&str]| HostFacts {
+        retroarch: vec![RetroArchHost {
+            label: "Native RetroArch".into(),
+            system_directory: Some(system.clone()),
+            core_stems: stems.iter().map(|stem| stem.to_string()).collect(),
+        }],
+        retroarch_discovered: true,
+    };
+    let report = diagnose_saturn(&lab, &zip, &host(&["puae"]));
+    assert!(report.finding(FindingCode::EmulatorRouteMissing).is_some());
+
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn"]));
+    let bios = report.finding(FindingCode::FirmwareMissing).unwrap();
+    assert_eq!(bios.blocking, Blocking::Launch);
+    let disc = report.finding(FindingCode::DiscSetInsideZip).unwrap();
+    assert_eq!(disc.blocking, Blocking::Nothing, "{disc:?}");
+    // Another core can start without it, so nothing is claimed to block.
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn", "yabause"]));
+    let bios = report.finding(FindingCode::FirmwareMissing).unwrap();
+    assert_eq!(bios.blocking, Blocking::Nothing);
+
+    std::fs::write(system.join("mpr-17933.bin"), b"synthetic, not firmware").unwrap();
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn"]));
+    assert!(report.finding(FindingCode::FirmwarePresent).is_some());
+    assert!(report.finding(FindingCode::FirmwareMissing).is_none());
+    let text = format!("{report:?}");
+    assert!(!text.contains("CD32"), "{text}");
+}

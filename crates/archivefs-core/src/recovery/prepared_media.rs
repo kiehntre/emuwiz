@@ -718,6 +718,21 @@ fn read_disc_facts(file: &mut File, mode: CueTrackMode) -> Option<DiscFacts> {
     })
 }
 
+/// Whether the data track starts with the Sega Saturn system header.
+fn has_saturn_header(file: &mut File, mode: CueTrackMode) -> bool {
+    use crate::saturn_boot_evidence::{SATURN_SYSTEM_ID_BYTES, parse_saturn_system_id};
+    let offset = match mode {
+        CueTrackMode::Mode1Cooked => 0,
+        CueTrackMode::Mode1Raw => 16,
+        CueTrackMode::Mode2Raw => 24,
+        CueTrackMode::Audio => return false,
+    };
+    let mut header = [0_u8; SATURN_SYSTEM_ID_BYTES];
+    file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut header).is_ok()
+        && parse_saturn_system_id(&header).is_some_and(|fact| fact.hardware_id_recognized)
+}
+
 fn is_riff_wave(file: &mut File) -> bool {
     let mut header = [0_u8; 12];
     file.seek(SeekFrom::Start(0)).is_ok()
@@ -2405,6 +2420,18 @@ impl PreparedMediaStore {
                 disc.as_ref()
                     .map_or("(none)", |facts| facts.system_identifier.as_str())
             )));
+        }
+
+        // Likewise a Saturn disc must carry the Saturn system header.
+        if platform_id == super::capability::SATURN
+            && !sheet.first_data_track().is_some_and(|(cue_file, mode)| {
+                open_existing_no_follow(&media.join(&cue_file.name))
+                    .is_ok_and(|mut handle| has_saturn_header(&mut handle, mode))
+            })
+        {
+            return Err(PrepareError::Verification(
+                "the disc does not carry the Sega Saturn system header".into(),
+            ));
         }
 
         // The ZIP must still be the file that was inspected.

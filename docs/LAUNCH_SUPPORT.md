@@ -56,7 +56,8 @@ the ZX Spectrum (`.tap`, `.tzx`, `.z80`), and a `.zip` holding one complete
 cue/bin disc on CD systems whose emulators do not take a `.zip` themselves (so
 not PlayStation or PlayStation 2). For now each disc track must be 64 MiB or
 smaller, a cautious limit rather than a compatibility finding: reading backwards
-in a zipped track starts again at its beginning, which can pause a game.
+in a zipped track starts again at its beginning, which can pause a game. A larger
+Saturn disc can be prepared as a verified copy from the game's own page instead.
 A `.7z` whose file list is itself compressed, as most with several files are,
 is not opened. It needs save folders outside the game's own folder. Floppy and
 other writable disk images are not mounted, because games save into them.

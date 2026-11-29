@@ -31,7 +31,10 @@ struct Case {
     info: &'static str,
 }
 
-const CASES: [Case; 4] = [
+/// The disc case that is prepared as a copy first (Saturn, no mount).
+const PREPARED: usize = 4;
+
+const CASES: [Case; 5] = [
     Case {
         folder: "sega32x",
         system: "Sega 32X",
@@ -63,6 +66,16 @@ const CASES: [Case; 4] = [
         folder: "saturn",
         system: "Sega Saturn",
         member: "",
+        core: "mednafen_saturn",
+        core_name: "Beetle Saturn",
+        info: "display_name = \"Sega - Saturn (Beetle Saturn)\"\nsystemname = \"Saturn\"\n\
+               supported_extensions = \"ccd|chd|cue|toc|m3u\"\ndatabase = \"Sega - Saturn\"\n",
+    },
+    // The same system, its ZIP prepared as a copy the Launch page starts.
+    Case {
+        folder: "saturn",
+        system: "Sega Saturn",
+        member: "Synthetic (World).cue",
         core: "mednafen_saturn",
         core_name: "Beetle Saturn",
         info: "display_name = \"Sega - Saturn (Beetle Saturn)\"\nsystemname = \"Saturn\"\n\
@@ -134,6 +147,17 @@ fn profile(case: &Case, root: &Path, tools: &Tools, real: Option<&Path>) -> Veri
     fs::create_dir_all(&folder).unwrap();
     if let Some(real) = real {
         fs::copy(real, folder.join(real.file_name().unwrap())).unwrap();
+    } else if case.core == "mednafen_saturn" {
+        let files = archivefs_core::synthetic_media::saturn_disc_set("Synthetic (World)");
+        let borrowed: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        fs::write(
+            folder.join("Synthetic (World).zip"),
+            archivefs_core::synthetic_media::stored_zip(&borrowed),
+        )
+        .unwrap();
     } else {
         let rom = root.join(case.member);
         fs::write(&rom, case.bytes()).unwrap();
@@ -319,6 +343,13 @@ fn a_7z_spectrum_snapshot_plays_from_a_read_only_mount_in_blue() {
     run(2, None);
 }
 
+/// A zipped Saturn disc is prepared from its page, once, and Play starts the
+/// copy; the ZIP stays as it was and nothing is mounted.
+#[test]
+fn a_zipped_saturn_disc_is_prepared_and_played_in_blue() {
+    run(PREPARED, None);
+}
+
 /// Opt-in: `EMUWIZ_REAL_PLAY=<game.7z>` with a private X display.
 #[test]
 #[ignore = "real RetroArch: needs EMUWIZ_REAL_PLAY and a private DISPLAY"]
@@ -334,7 +365,9 @@ fn child_entry() {
         return;
     };
     let root = PathBuf::from(root);
-    let case = &CASES[std::env::var(CASE).unwrap().parse::<usize>().unwrap()];
+    let index = std::env::var(CASE).unwrap().parse::<usize>().unwrap();
+    let prepared = index == PREPARED;
+    let case = &CASES[index];
     let try_once = format!("Try once as {}", case.system);
     let fixture = VerifiedGameFixture::reopen(&root).unwrap();
     let archive = archive_path(case, &root);
@@ -363,6 +396,9 @@ fn child_entry() {
         seen: Vec::new(),
     };
     blue.paint();
+    if prepared {
+        prepare_from_the_game_page(&mut blue, &archive);
+    }
     if std::env::var_os(CHOSEN).is_none() {
         blue.wait_until(|b| b.shown(&try_once), 60);
         assert!(
@@ -386,7 +422,7 @@ fn child_entry() {
     assert!(play_mounts().is_empty(), "readiness never mounts");
     blue.click(PLAY);
     if std::env::var_os(REAL).is_some() {
-        play_for_real(&mut blue, &root);
+        play_for_real(&mut blue, &root, prepared);
     } else {
         let recorded = root.join("retroarch/record/args.txt");
         blue.wait_until(|_| recorded.exists(), 45);
@@ -395,8 +431,11 @@ fn child_entry() {
             .lines()
             .find(|arg| arg.ends_with(case.member))
             .unwrap_or_else(|| panic!("the game inside is handed over: {args}"));
-        assert!(handed.contains(archivefs_core::archive_mount_stage::MOUNT_PREFIX));
-        assert!(!args.contains(".7z"), "{args}");
+        assert_eq!(
+            handed.contains(archivefs_core::archive_mount_stage::MOUNT_PREFIX),
+            !prepared
+        );
+        assert!(!args.contains(".7z") && !args.contains(".zip"), "{args}");
     }
     blue.wait_until(|_| play_mounts().is_empty(), 45);
     for _ in 0..5 {
@@ -404,6 +443,24 @@ fn child_entry() {
     }
     assert!(!blue.saw("could not be launched"), "{:?}", blue.seen);
     println!("journey mounted-archive: ok");
+}
+
+/// Prepares the copy from the game's own page, with its confirmation.
+fn prepare_from_the_game_page(blue: &mut Blue, archive: &Path) {
+    const CONFIRM: &str = "Yes, create these new files. My game file stays as it is.";
+    blue.app.router.current = Route::Game(blue.game);
+    blue.wait_until(|b| b.shown("Open game recovery"), 45);
+    blue.click("Open game recovery");
+    blue.wait_until(|b| b.shown("Prepare a playable copy"), 60);
+    blue.click("Prepare a playable copy");
+    assert!(
+        crate::emulator_setup::prepared_media::for_game(archive, Some("Saturn")).is_none(),
+        "nothing is prepared without the confirmation"
+    );
+    blue.click(CONFIRM);
+    blue.click("Prepare a playable copy");
+    blue.wait_until(|b| b.shown("Ready from a prepared copy"), 120);
+    blue.click("Open the Launch page");
 }
 
 /// RetroArch's own network command, on loopback.
@@ -432,14 +489,16 @@ fn files(dir: &Path) -> Vec<(String, u64)> {
 }
 
 /// Plays for a few seconds, saves, quits, and reports what is where.
-fn play_for_real(blue: &mut Blue, root: &Path) {
-    blue.wait_until(|_| !play_mounts().is_empty(), 45);
-    let mounts = play_mounts();
-    println!("mounted while playing: {mounts:?}");
-    assert!(
-        mounts.len() == 1 && mounts[0].contains(" ro,"),
-        "{mounts:?}"
-    );
+fn play_for_real(blue: &mut Blue, root: &Path, prepared: bool) {
+    if !prepared {
+        blue.wait_until(|_| !play_mounts().is_empty(), 45);
+        let mounts = play_mounts();
+        println!("mounted while playing: {mounts:?}");
+        assert!(
+            mounts.len() == 1 && mounts[0].contains(" ro,"),
+            "{mounts:?}"
+        );
+    }
     blue.wait_until(|b| b.shown("Stop RetroArch"), 45);
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until {
@@ -460,7 +519,7 @@ fn play_for_real(blue: &mut Blue, root: &Path) {
     std::thread::sleep(Duration::from_millis(500));
     command("QUIT");
     blue.wait_until(
-        |b| b.saw("RetroArch exited") || play_mounts().is_empty(),
+        |b| b.saw("RetroArch exited") || (!prepared && play_mounts().is_empty()),
         45,
     );
     for (name, _) in files(&root.join("logs")) {

@@ -37,7 +37,8 @@ pub use capability::{
     CAPABILITY_MATRIX, CapabilityRow, CapabilityStatus, capability_matrix_markdown, capability_rows,
 };
 pub use diagnose::{
-    HostFacts, RecoveryContext, RetroArchHost, diagnose, may_apply, preparation_may_apply,
+    HostFacts, RecoveryContext, RetroArchHost, bulk_preparation_may_apply, diagnose, may_apply,
+    preparation_may_apply,
 };
 pub use disc_zip::{DiscSetInspection, DiscSetLimits, DiscSetRefusal, inspect_disc_zip};
 pub use model::{

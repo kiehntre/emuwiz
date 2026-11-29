@@ -175,7 +175,7 @@ impl App {
                         .filter_map(|game| {
                             let platform =
                                 archivefs_core::canonical_platform_for_alias(&game.platform)?;
-                            archivefs_core::recovery::preparation_may_apply(
+                            archivefs_core::recovery::bulk_preparation_may_apply(
                                 &game.archive.absolute_path,
                                 Some(platform),
                             )
