@@ -74,6 +74,7 @@ mod media_sets;
 mod media_sets_tool;
 mod media_sources;
 mod memory_cards;
+mod save_editor;
 mod missing_review;
 mod mod_discovery;
 mod mods;
