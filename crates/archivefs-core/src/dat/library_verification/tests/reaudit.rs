@@ -291,6 +291,121 @@ fn a_file_changed_after_the_save_is_not_current() {
     assert_eq!(f.plan().games(), 2);
 }
 
+/// Another object at the same path with the same size and modification time:
+/// what a remounted or renumbered FUSE drive shows, unchanged or replaced.
+fn renumber(path: &Path, bytes: &[u8]) {
+    let before = std::fs::metadata(path).unwrap();
+    let staged = path.with_extension("renumbered");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&staged)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    std::fs::rename(&staged, path).unwrap();
+    let after = std::fs::metadata(path).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(after.ino(), before.ino());
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+}
+
+#[test]
+fn a_loose_game_with_another_inode_is_verified_again_only_by_its_content() {
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+    let mut other = body(1);
+    other[0] ^= 1;
+    renumber(&f.root.join("g0000.tap"), &body(0));
+    renumber(&f.root.join("g0001.tap"), &other);
+    // Metadata cannot tell the unchanged game from the replaced one: neither
+    // is current, neither is recorded as changed content, nothing is lost.
+    let statuses = f.statuses();
+    assert_eq!(statuses[&1], Status::FileChanged);
+    assert_eq!(statuses[&2], Status::FileChanged);
+    assert_eq!(statuses[&3], Status::Current);
+    let e = f.evidence();
+    assert!(!e.exact.contains_key(&1) && !e.exact.contains_key(&2));
+    assert!(f.history().iter().all(|h| h.2 == "verified_single_match"));
+    // Only those two are read again; content alone decides.
+    assert_eq!(f.plan().games(), 2);
+    let report = f.reaudit(10);
+    assert_eq!((report.verified, report.no_match), (1, 1));
+    assert_eq!(f.statuses()[&1], Status::Current);
+    let e = f.evidence();
+    assert_eq!(e.states.get(&1), Some(&LibraryDatState::Verified));
+    assert_eq!(e.states.get(&2), Some(&LibraryDatState::NoMatch));
+    assert_eq!(report.contradictions[0].archive_id, 2);
+}
+
+/// A match made on storage like a Ratarmount mount: no filesystem
+/// identity, inode numbers given in lookup order.
+#[test]
+fn storage_without_identity_never_settles_a_system_for_play() {
+    use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    let pretend = |id: Option<u64>| {
+        FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+                path.extension()
+                    .is_some_and(|e| e == "tap")
+                    .then_some(Filesystem { device: 1, id })
+            }));
+        });
+    };
+    let f = Fixture::legacy_library(2);
+    f.reaudit(10);
+    let system = |id: i64| f.evidence().verified_systems.get(&id).cloned();
+    pretend(Some(7));
+    let path = f.root.join("g0000.tap");
+    let held = system(1).expect("a local match settles it");
+    assert_eq!(held.current_for(&path), Some("ZX Spectrum"));
+    // The same match on weak storage does not, nor one held from before.
+    pretend(None);
+    assert!(system(1).is_none());
+    assert_eq!(held.current_for(&path), None);
+    pretend(Some(7));
+    assert!(system(1).is_some());
+
+    // A replaced game whose whole recorded stamp is the one such storage
+    // shows (measured on Ratarmount: same inode, size and time, no ctime).
+    let mut other = body(1);
+    other[0] ^= 1;
+    let replaced = f.root.join("g0001.tap");
+    renumber(&replaced, &other);
+    let now = crate::identity_source::hashing::FileFingerprint::observe(&replaced).unwrap();
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT facts_json FROM library_dat_identities WHERE archive_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    facts["audit_file"] = serde_json::to_value(&now).unwrap();
+    conn.execute(
+        "UPDATE library_dat_identities SET facts_json = ?1 WHERE archive_id = 2",
+        [serde_json::to_vec(&facts).unwrap()],
+    )
+    .unwrap();
+    pretend(None);
+    assert!(system(2).is_none(), "never launch evidence");
+    // Known gap: the library still lists it as current, because the saved
+    // proof and the metadata agree. Only reading the content would tell.
+    assert_eq!(f.statuses()[&2], Status::Current);
+}
+
 #[test]
 fn a_catalogue_replaced_during_a_run_never_lends_its_old_identity() {
     let f = Fixture::legacy_library(3);

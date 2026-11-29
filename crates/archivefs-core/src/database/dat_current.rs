@@ -32,12 +32,21 @@ pub struct VerifiedSystem {
     stamp: FileStamp,
 }
 
-/// Device, inode, size, modification and change times of a file.
+/// Device, inode, size, modification and change times of a file, where the
+/// storage keeps them honestly.
 type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
 
 fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(path).ok()?;
+    // Storage that reports no identity of its own or no change time (FUSE,
+    // network) can show a replaced file with this very stamp, so there a
+    // stamp says nothing about the content.
+    if (m.ctime() == 0 && m.ctime_nsec() == 0)
+        || crate::recovery::prepared_media::filesystem_id(path).is_none()
+    {
+        return None;
+    }
     m.is_file().then(|| {
         (
             m.dev(),
