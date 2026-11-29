@@ -280,7 +280,7 @@ fn print_remote(skipped: RemoteCount, included: RemoteCount) {
     }
     if included.games > 0 {
         println!(
-            "Of these, on network or archive-mounted storage: {} games, at most {} to read.",
+            "Of these, on network or archive-mounted storage: {} games, about {} to read.",
             included.games,
             included.size_text()
         );

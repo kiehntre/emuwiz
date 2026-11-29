@@ -623,13 +623,13 @@ fn links_count_as_what_they_lead_to() {
 
 /// Archives are read as files and again for their members.
 #[test]
-fn an_archive_counts_for_both_of_its_reads() {
+fn an_archive_counts_for_each_of_its_reads() {
     let w = World::new(false).unwrap();
     let path = w.remote.join("p.zip");
     std::fs::write(&path, b"not read").unwrap();
-    assert_eq!(remote_cost(&path, true), Some(16));
+    assert_eq!(remote_cost(&path, true), Some(24));
     let outcome = folder(&w, &w.f.root, &AuditTargets::FolderWalk).unwrap();
-    assert_eq!(outcome.population.remote_skipped_bytes, BYTES + 16);
+    assert_eq!(outcome.population.remote_skipped_bytes, BYTES + 24);
 }
 
 /// Two saved results of one remote game are one game to include, and no

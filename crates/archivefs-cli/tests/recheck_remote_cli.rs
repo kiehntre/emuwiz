@@ -169,7 +169,7 @@ fn bulk_checks_skip_mounted_games_until_they_are_included_and_confirmed() {
 
     // Included, it still needs the count and the size repeated.
     let include = ["dat", "recheck", "--unchecked", "--include-remote"];
-    assert!(w.ok(&include).contains("1 games, at most 4 bytes to read"));
+    assert!(w.ok(&include).contains("1 games, about 4 bytes to read"));
     for wrong in [
         vec![],
         vec!["--confirm-remote", "1:5"],

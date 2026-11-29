@@ -204,7 +204,7 @@ impl ReauditPlan {
         }
     }
 
-    /// Games on such storage this plan reads, and at most how much: what the
+    /// Games on such storage this plan reads, and how much: what the
     /// person has to confirm. Matching against a set of catalogues can read
     /// a game twice for each of them (once to compare, once to save).
     pub fn remote_included(&self) -> RemoteCount {

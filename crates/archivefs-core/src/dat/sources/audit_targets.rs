@@ -103,17 +103,19 @@ impl RemoteFiles {
 }
 
 /// How many bytes one check of a file of `len` bytes can read. An archive is
-/// read as a file and again for its members, a file with a removable header
-/// once more without it.
+/// read as a file and again for its members, and a file or member with a
+/// removable header once more without it.
 pub fn read_volume(path: &Path, len: u64) -> u64 {
-    let twice = path
+    let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["zip", "7z", "nes", "unh", "fds", "lnx", "lyx", "a78"]
-                .contains(&extension.to_ascii_lowercase().as_str())
-        });
-    len.saturating_mul(if twice { 2 } else { 1 })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    len.saturating_mul(match extension.as_str() {
+        "zip" | "7z" | "rar" | "lha" | "lzh" => 3,
+        "nes" | "unh" | "fds" | "lnx" | "lyx" | "a78" => 2,
+        _ => 1,
+    })
 }
 
 /// The bytes of remote storage checking the game `path` reads, its disc
