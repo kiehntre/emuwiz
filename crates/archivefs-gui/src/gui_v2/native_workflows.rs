@@ -7,6 +7,10 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod interrupted_installs;
+#[cfg(test)]
+mod interrupted_installs_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
 mod cemu_stop_tests;
@@ -61,6 +65,7 @@ pub(super) struct NativeWorkflows {
     romm_title_setting_error: Option<String>,
     romm_title_token_draft: Option<String>,
     native_romm: native_romm::State,
+    interrupted_installs: interrupted_installs::State,
     selected: Option<PathBuf>,
     catalogue_identity_report: Option<archivefs_core::game_identity::GameIdentityReport>,
     selected_game: Option<i64>,
@@ -542,6 +547,7 @@ impl NativeWorkflows {
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
+            interrupted_installs: Default::default(),
             native_romm: native_romm::State::default(),
             selected: None,
             catalogue_identity_report: None,
