@@ -2159,7 +2159,10 @@ mod first_matching {
         fn compatible_names_of_one_file_verify_it_and_real_conflicts_do_not() {
             let mut c = c64();
             let listed = |names: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
-                names.iter().map(|(n, body)| (n.to_string(), tape(body))).collect()
+                names
+                    .iter()
+                    .map(|(n, body)| (n.to_string(), tape(body)))
+                    .collect()
             };
             c.dats[0].2 = listed(&[
                 ("Elevator Action (USA, Europe)", "elevator"),
