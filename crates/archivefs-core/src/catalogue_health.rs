@@ -14,6 +14,7 @@ pub use crate::database::forget_missing::{
 };
 pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
+pub(crate) use nested_area::unescape_mount_field;
 pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
 #[cfg(test)]
 pub(crate) use path_probe::test_mounts;

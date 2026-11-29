@@ -29,6 +29,7 @@ mod doctor_launch_check;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod environment;
@@ -459,7 +460,7 @@ pub(super) struct App {
     duplicate_job: Option<u64>,
     problem_summary: Option<Arc<problems::ProblemSummary>>,
     problem_summary_job: Option<u64>,
-    duplicate_ignored: std::collections::HashSet<String>,
+    duplicate_review: duplicates_page::State,
     problem_selected: Option<String>,
     problem_filter: problems::ProblemFilter,
     problem_nav: problem_actions::ProblemNav,
@@ -610,7 +611,7 @@ impl App {
             duplicate_job: None,
             problem_summary: None,
             problem_summary_job: None,
-            duplicate_ignored: std::collections::HashSet::new(),
+            duplicate_review: Default::default(),
             problem_selected: None,
             problem_filter: problems::ProblemFilter::default(),
             problem_nav: Default::default(),
@@ -871,6 +872,16 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Checked against what the library said before.
+        self.forget_duplicate_results();
+        // A move still waiting was judged against that library too.
+        if let Some(cancel) = self
+            .repair_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            .and_then(|job| job.cancel.as_ref())
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
         // Remembered pages may name a game by an older catalogue
@@ -1447,12 +1458,19 @@ impl App {
         let Some(report) = self.duplicate_report.as_ref() else {
             return;
         };
-        let Some(group) = report.exact_groups.get(index).cloned() else {
+        let Some(group) = report.exact_groups.get(index) else {
             return;
         };
+        // The person's own choice of copy to keep, when they made one.
+        let group = self.duplicate_review.effective(group);
+        let matched = report.matched.clone();
+        if let Some(reason) = duplicates_page::library_refusal(&group, &self.library) {
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Preparing the duplicate quarantine preview",
-            Route::Section(Section::Problems),
+            Route::Section(Section::Duplicates),
             false,
         );
         self.repair_preview = None;
@@ -1461,6 +1479,8 @@ impl App {
             id,
             Command::PrepareDuplicateRepair {
                 group: Box::new(group),
+                library: self.library.clone(),
+                matched,
             },
         );
     }
@@ -1468,9 +1488,19 @@ impl App {
         if self.repair_job.is_some() {
             return;
         }
+        if self.load_job.is_some() {
+            self.repair_result =
+                Some("Nothing was moved: your library is being read. Try again after.".into());
+            return;
+        }
         let Some(preview) = self.repair_preview.clone() else {
             return;
         };
+        if let Some(reason) = duplicates_page::library_refusal(&preview.group, &self.library) {
+            self.forget_duplicate_results();
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Applying the approved duplicate quarantine",
             Route::Section(Section::History),
@@ -1488,6 +1518,7 @@ impl App {
             id,
             Command::ApplyDuplicateRepair {
                 preview: Box::new(preview),
+                library: self.library.clone(),
                 cancel,
             },
         );
@@ -2153,7 +2184,8 @@ impl App {
                         self.load_job = None;
                         self.scan_job = None;
                     }
-                    if self.problem_summary_job == Some(id) {
+                    let wanted_summary = self.problem_summary_job == Some(id);
+                    if wanted_summary {
                         self.problem_summary_job = None;
                     }
                     match outcome {
@@ -2307,12 +2339,14 @@ impl App {
                                         ),
                                         activity::Settled::Done,
                                     );
+                                    self.forget_duplicate_results();
                                     self.duplicate_report = Some(report);
-                                    self.problem_summary = None;
                                 }
                                 Payload::ProblemSummary(summary) => {
-                                    self.problem_summary_job = None;
-                                    self.problem_summary = Some(summary);
+                                    // One built from results dropped since is not shown.
+                                    if wanted_summary {
+                                        self.problem_summary = Some(summary);
+                                    }
                                 }
                                 Payload::DuplicatePreview(preview) => {
                                     self.repair_preview = Some(*preview);
@@ -2507,9 +2541,12 @@ impl App {
                             }
                             if self.repair_job == Some(id) {
                                 self.repair_job = None;
+                                // Refused or uncertain: no earlier result stands.
+                                self.forget_duplicate_results();
                             }
                             if self.undo_job.as_ref().is_some_and(|job| job.id == id) {
                                 self.undo_job = None;
+                                self.forget_duplicate_results();
                             }
                             if self.missing.job == Some(id) {
                                 self.missing_failed(&error);
