@@ -19,6 +19,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
         None => "Media",
     }
 }
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -177,9 +178,9 @@ pub(super) struct Game {
     /// unchanged; the next Library load re-derives everything from it.
     pub dat_proof_invalidated: bool,
     pub attention: bool,
-    /// Its storage cannot be shown to be there now, so a saved Missing mark is
+    /// Why its storage cannot be relied on now; a saved Missing mark is then
     /// not confirmed.
-    pub storage_not_confirmed: bool,
+    pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
     pub(super) search: String,
@@ -215,7 +216,7 @@ impl Game {
             dat_state: None,
             dat_proof_invalidated: false,
             attention,
-            storage_not_confirmed: false,
+            storage: None,
             screenscraper: None,
             search,
         }
@@ -223,7 +224,29 @@ impl Game {
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
     /// storage that is away are not this.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some() && !self.storage_not_confirmed
+        self.archive.last_verified_missing_at.is_some() && self.storage.is_none()
+    }
+    /// Its storage is not connected or not answering.
+    pub fn storage_away(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(FolderState::Away | FolderState::NotResponding)
+        )
+    }
+    /// Not there now, but not known to be gone: its storage is away, or its
+    /// Missing mark cannot be confirmed.
+    pub fn unavailable(&self) -> bool {
+        self.storage_away()
+            || self.storage.is_some() && self.archive.last_verified_missing_at.is_some()
+    }
+    /// Why it is not there now, if it is not.
+    pub fn not_here(&self) -> Option<&'static str> {
+        match self.storage {
+            Some(FolderState::Away) => Some("Storage not connected"),
+            Some(FolderState::NotResponding) => Some("Storage not responding"),
+            Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
+            _ => self.known_missing().then_some("Missing file"),
+        }
     }
     /// A preservation-only record (an RZX gameplay recording): shown and
     /// kept, never offered for play.
@@ -354,6 +377,8 @@ pub(super) struct Library {
     pub(super) by_platform: BTreeMap<String, Vec<usize>>,
     /// Games known to be missing, by system.
     pub(super) known_missing: BTreeMap<String, usize>,
+    /// Games that are not there now but not known to be gone, by system.
+    pub(super) unavailable: BTreeMap<String, usize>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -479,7 +504,7 @@ impl Library {
                 .or_default() += 1;
             library.attention += usize::from(game.attention);
         }
-        library.set_storage_not_confirmed(&[]);
+        library.set_storage(&[]);
         for (index, game) in library.historical.iter().enumerate() {
             if let Some(link) = links.get(&game.archive.id) {
                 library.historical_links.insert(
@@ -521,23 +546,24 @@ impl Library {
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
-    /// The source folders that hold a game marked missing.
-    pub fn sources_with_missing(&self) -> std::collections::HashSet<i64> {
-        self.games
-            .iter()
-            .filter(|game| game.archive.last_verified_missing_at.is_some())
-            .map(|game| game.archive.source_folder_id)
-            .collect()
-    }
-    /// Marks games on storage that cannot be shown to be there now.
-    pub fn set_storage_not_confirmed(&mut self, folders: &[std::path::PathBuf]) {
+    /// Marks games on storage that cannot be relied on now.
+    pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
+        self.unavailable.clear();
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
-            game.storage_not_confirmed = folders.iter().any(|folder| path.starts_with(folder));
-            if game.known_missing() {
-                *self.known_missing.entry(game.platform.clone()).or_default() += 1;
-            }
+            // Away wins over not confirmed.
+            game.storage = findings
+                .iter()
+                .filter(|finding| path.starts_with(&finding.folder))
+                .map(|finding| finding.state)
+                .min_by_key(|state| *state == FolderState::NotConfirmed);
+            let counts = match game.not_here() {
+                None => continue,
+                Some(_) if game.known_missing() => &mut self.known_missing,
+                Some(_) => &mut self.unavailable,
+            };
+            *counts.entry(game.platform.clone()).or_default() += 1;
         }
     }
     /// [`Self::filter`] over `members` only, in title order: walks the members,

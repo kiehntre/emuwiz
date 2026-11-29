@@ -641,8 +641,9 @@ fn virgin_source_binding_refuses_changed_root_and_changed_catalogue_epoch() {
 }
 
 #[test]
-fn storage_that_is_away_or_replaced_is_not_confirmed() {
-    use crate::catalogue_health::storage_not_confirmed;
+fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
+    use crate::bounded_paths::PathGate;
+    use crate::catalogue_health::{FolderState, storage_findings};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("games");
     fs::create_dir(&root).unwrap();
@@ -650,25 +651,56 @@ fn storage_that_is_away_or_replaced_is_not_confirmed() {
     let mut db = Database::open_or_create(temp.path().join("db")).unwrap();
     let config = config(vec![root.clone()], temp.path());
     scan_and_persist(&mut db, &config, "initial").unwrap();
-    let wanted = HashSet::from([db.load_archives().unwrap()[0].source_folder_id]);
-    assert!(storage_not_confirmed(&db, &wanted).unwrap().is_empty());
+    let states = |db: &Database| -> Vec<(PathBuf, FolderState)> {
+        storage_findings(db, &PathGate::new())
+            .unwrap()
+            .into_iter()
+            .map(|finding| (finding.folder, finding.state))
+            .collect()
+    };
+    assert!(states(&db).is_empty());
     let away = temp.path().join("away");
     fs::rename(&root, &away).unwrap();
-    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root.clone()]);
+    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
     // An empty folder where the storage was is not that storage.
     fs::create_dir(&root).unwrap();
-    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root.clone()]);
-    fs::remove_dir(&root).unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
+    // Other storage with files in it is there, but not the recorded one.
+    fs::write(root.join("other.zip"), b"other").unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::NotConfirmed)]);
+    fs::remove_dir_all(&root).unwrap();
     fs::rename(&away, &root).unwrap();
-    assert!(storage_not_confirmed(&db, &wanted).unwrap().is_empty());
-    // Never bound: nothing shows this folder is the storage. Not asked: skipped.
+    assert!(states(&db).is_empty());
+    // The recorded storage may be empty: its missing marks stand.
+    fs::rename(root.join("a.zip"), temp.path().join("a.zip")).unwrap();
+    assert!(states(&db).is_empty());
+    // Never bound: with files in it unconfirmed, empty as good as away.
     db.connection
         .execute("DELETE FROM source_scan_bindings", [])
         .unwrap();
-    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root]);
-    assert!(
-        storage_not_confirmed(&db, &HashSet::new())
-            .unwrap()
-            .is_empty()
+    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
+    fs::rename(temp.path().join("a.zip"), root.join("a.zip")).unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::NotConfirmed)]);
+    // Storage that hangs is given up and said so; the load goes on.
+    let table = format!(
+        "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - nfs4 server:/x rw\n",
+        root.display()
     );
+    let gate = PathGate::with(
+        crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+    );
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&root, move || drop(held.recv())), None);
+    assert_eq!(
+        storage_findings(&db, &gate).unwrap()[0].state,
+        FolderState::NotResponding
+    );
+    drop(release);
+    // A source taken out of the library is not looked at.
+    db.connection
+        .execute("UPDATE source_folders SET removed_from_config_at='now'", [])
+        .unwrap();
+    assert!(states(&db).is_empty());
 }

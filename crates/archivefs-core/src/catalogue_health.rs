@@ -211,39 +211,78 @@ pub struct PathObservation {
     pub(crate) modified_ns: Option<i64>,
 }
 
-/// Folders whose storage cannot be shown to be there now: a source that is
-/// not available or not the storage it was bound to, and remembered nested
-/// mounts that are gone or replaced. A saved Missing mark beneath one is not
-/// confirmed now. Only the `wanted` sources are looked at. Read-only.
-pub fn storage_not_confirmed(
+/// Why a folder's storage cannot be relied on now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderState {
+    /// Not there, or only the empty place where it is mounted.
+    Away,
+    /// It did not answer in time.
+    NotResponding,
+    /// Something is there, but nothing shows it is the storage the library
+    /// recorded.
+    NotConfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderFinding {
+    pub folder: PathBuf,
+    pub state: FolderState,
+}
+
+fn is_empty_folder(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut names| names.next().is_none())
+}
+
+/// Sources, and remembered mounts inside them, whose storage is away or cannot
+/// be shown to be the recorded one now. A saved Missing mark beneath one is not
+/// confirmed now. Read-only; storage that does not answer is not waited for.
+pub fn storage_findings(
     database: &Database,
-    wanted: &std::collections::HashSet<i64>,
-) -> Result<Vec<PathBuf>> {
+    gate: &crate::bounded_paths::PathGate,
+) -> Result<Vec<FolderFinding>> {
     let mut found = Vec::new();
     for source in database.initial_scan_coverage(&[])? {
-        if source.state == ScanCoverageState::Removed || !wanted.contains(&source.source_id) {
+        if source.state == ScanCoverageState::Removed {
             continue;
         }
-        // A source never bound to its storage cannot be told from an empty
-        // mount point.
         let bound = database
             .catalogue_source_binding(source.source_id)?
             .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
-        let root = path_probe::BoundRoot::open(&source.root)
-            .filter(|root| {
-                bound
-                    .as_ref()
-                    .is_some_and(|bound| root.binding.same_storage(bound))
-            })
-            .filter(|_| fs::read_dir(&source.root).is_ok());
-        match root {
-            Some(root) => found.extend(
-                database
-                    .preview_unproven_nested_boundaries(source.source_id, &root)?
-                    .into_iter()
-                    .map(|(path, _)| path),
-            ),
-            None => found.push(source.root),
+        let path = source.root.clone();
+        let root = gate.ask(&source.root, move || {
+            let root = path_probe::BoundRoot::open(&path)?;
+            fs::read_dir(&path).ok()?;
+            // A source never bound to its storage, or bound to another, cannot
+            // be told from an empty mount point while nothing is in it.
+            let same = bound.is_some_and(|bound| root.binding.same_storage(&bound));
+            if !same && is_empty_folder(&path) {
+                return None;
+            }
+            Some((std::sync::Arc::new(root), same))
+        });
+        let (root, state) = match root {
+            None => (None, Some(FolderState::NotResponding)),
+            Some(None) => (None, Some(FolderState::Away)),
+            Some(Some((root, true))) => (Some(root), None),
+            Some(Some((root, false))) => (Some(root), Some(FolderState::NotConfirmed)),
+        };
+        if let Some(state) = state {
+            let folder = source.root.clone();
+            found.push(FolderFinding { folder, state });
+        }
+        let Some(root) = root else { continue };
+        for (folder, expected) in database.remembered_nested_mounts(source.source_id, &root)? {
+            let (root, path) = (root.clone(), folder.clone());
+            let state = gate.ask(&folder, move || match root.nested_state(&path) {
+                Ok(state) if state.is_mount_root() => {
+                    (expected.as_ref() != Some(&state.binding)).then_some(FolderState::NotConfirmed)
+                }
+                Ok(_) if !is_empty_folder(&path) => Some(FolderState::NotConfirmed),
+                Ok(_) | Err(_) => Some(FolderState::Away),
+            });
+            if let Some(state) = state.unwrap_or(Some(FolderState::NotResponding)) {
+                found.push(FolderFinding { folder, state });
+            }
         }
     }
     Ok(found)

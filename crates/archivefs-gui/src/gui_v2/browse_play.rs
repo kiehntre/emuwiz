@@ -552,29 +552,46 @@ impl App {
         if self.collections.scoped().is_some() {
             return;
         }
-        let missing: usize = match self.filter.platform.as_str() {
-            "" => library.known_missing.values().sum(),
-            platform => library.known_missing.get(platform).copied().unwrap_or(0),
+        let here = |counts: &std::collections::BTreeMap<String, usize>| -> usize {
+            match self.filter.platform.as_str() {
+                "" => counts.values().sum(),
+                platform => counts.get(platform).copied().unwrap_or(0),
+            }
         };
-        if missing == 0 && !self.filter.show_missing {
+        let (missing, unavailable) = (here(&library.known_missing), here(&library.unavailable));
+        if missing == 0 && unavailable == 0 && !self.filter.show_missing {
             return;
         }
         ui.horizontal_wrapped(|ui| {
             let changed = ui
                 .checkbox(&mut self.filter.show_missing, "Show missing games")
                 .on_hover_text(
-                    "Games whose files were gone when EmuWiz last scanned their folder. Their records and saved information are kept either way. Files on storage that is not connected are not hidden.",
+                    "Games whose files were gone when EmuWiz last scanned their folder. Their records and saved information are kept either way. Files on storage that is not connected are not hidden. The numbers are for the whole library or the chosen system; a search does not change them.",
                 )
                 .changed();
+            let scope = match self.filter.platform.as_str() {
+                "" => "in all systems",
+                platform => &format!("in {platform}"),
+            };
             let games = format!(
                 "{} missing {}",
                 thousands(missing),
                 if missing == 1 { "game" } else { "games" }
             );
-            ui.small(match self.filter.shows_missing() {
-                true => format!("{games} included"),
-                false => format!("{games} hidden"),
-            });
+            let shown = match self.filter.shows_missing() {
+                true => "included",
+                false => "hidden",
+            };
+            ui.small(format!("{games} {shown} {scope}"));
+            if unavailable > 0 {
+                ui.small(format!(
+                    "· {} on storage not available now, still listed",
+                    thousands(unavailable)
+                ))
+                .on_hover_text(
+                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded. These games are not counted as missing.",
+                );
+            }
             if changed {
                 self.browse_play_reset_scroll();
                 self.interacted = true;

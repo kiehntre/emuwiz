@@ -2,6 +2,7 @@ use super::*;
 use crate::gui_v2::backend::Preferences;
 use crate::gui_v2::library::Filter;
 use crate::gui_v2::tests::{archive, fixture, frame, text, text_bounds, text_pos};
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use archivefs_core::dat::model::DatGameEntry;
 use archivefs_core::editions::Catalogue;
 
@@ -579,7 +580,15 @@ fn with_missing(app: &mut App, ids: &[i64], away: &[std::path::PathBuf]) {
         library.games[at].archive.last_verified_missing_at = Some("2026-11-19".into());
         library.games[at].attention = true;
     }
-    library.set_storage_not_confirmed(away);
+    library.set_storage(
+        &away
+            .iter()
+            .map(|folder| FolderFinding {
+                folder: folder.clone(),
+                state: FolderState::Away,
+            })
+            .collect::<Vec<_>>(),
+    );
     app.library = Arc::new(library);
     let view = app.one_per_game.view;
     install(app, view);
@@ -599,7 +608,7 @@ fn missing_games_are_hidden_until_asked_for_and_never_shown_first() {
         "the preferred version is missing, so another leads"
     );
     let layout = frame(&context, &mut app, SIZE);
-    assert!(text_pos(&layout, "2 missing games hidden").is_some());
+    assert!(text_pos(&layout, "2 missing games hidden in all systems").is_some());
     press(&context, &mut app, "Show missing games");
     let mut ids = rows(&mut app, &context);
     ids.sort();
@@ -643,6 +652,30 @@ fn games_on_storage_that_is_away_are_not_hidden_as_missing() {
     with_missing(&mut app, &[1, 4], &["/".into()]);
     assert_eq!(app.library.filter(&Filter::default()).len(), 6);
     assert!(app.library.known_missing.is_empty());
+    assert_eq!(app.library.unavailable.values().sum::<usize>(), 6);
+    let game = app.library.game(1).unwrap();
+    assert_eq!(game.not_here(), Some("Storage not connected"));
+    // There, but not shown to be the recorded storage: only a marked file is
+    // not available; nothing is called missing, and what is there is used.
+    let mut library = library();
+    let at = library.by_id[&1];
+    library.games[at].archive.last_verified_missing_at = Some("2026-11-19".into());
+    library.set_storage(&[FolderFinding {
+        folder: "/".into(),
+        state: FolderState::NotConfirmed,
+    }]);
+    assert_eq!(library.games[at].not_here(), Some("Storage not confirmed"));
+    assert!(!library.games[at].known_missing());
+    assert_eq!(library.game(2).unwrap().not_here(), None);
+    assert_eq!(library.filter(&Filter::default()).len(), 6);
+    // Away wins over not confirmed, whatever the order.
+    let away = [FolderState::NotConfirmed, FolderState::NotResponding].map(|state| FolderFinding {
+        folder: "/".into(),
+        state,
+    });
+    library.set_storage(&away);
+    let words = "Storage not responding";
+    assert_eq!(library.game(2).unwrap().not_here(), Some(words));
 }
 
 #[test]

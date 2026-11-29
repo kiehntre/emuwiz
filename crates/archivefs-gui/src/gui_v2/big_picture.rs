@@ -379,9 +379,12 @@ fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
 fn tile_badge(game: &Game) -> Option<(&'static str, Color32)> {
     if game.is_preservation_only() {
         Some(("Not playable", blue::SECONDARY_TEXT))
-    } else if game.archive.last_verified_missing_at.is_some()
-        || game.archive.last_known_health == "missing"
-    {
+    } else if let Some(why) = game.not_here() {
+        match game.known_missing() {
+            true => Some((why, blue::BAD_TEXT)),
+            false => Some((why, blue::WARN)),
+        }
+    } else if game.archive.last_known_health == "missing" && game.storage.is_none() {
         Some(("Missing file", blue::BAD_TEXT))
     } else if game.attention {
         Some(("Needs attention", blue::WARN))

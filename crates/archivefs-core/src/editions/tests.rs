@@ -22,6 +22,7 @@ fn file(id: i64, platform: &str, stem: &str) -> GameInput {
         path: format!("/games/{id}-{stem}.zip").into(),
         platform: Some(platform.into()),
         missing: false,
+        unavailable: false,
         size: None,
         virtual_path: false,
         verified: Vec::new(),
@@ -534,7 +535,7 @@ fn discs_stay_with_their_edition_and_incomplete_never_displaces_complete() {
     assert_eq!(shown_names(work), ["Zed (USA)"]);
     assert_eq!(
         work.not_chosen(work.edition_of(1).unwrap()),
-        Some("Not shown first: files are missing")
+        Some("Not shown first: files are missing or not available")
     );
     // Two different files for one name-only disc: said, never picked.
     let twice = [
@@ -1455,6 +1456,7 @@ fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
         path,
         platform: Some(platform.into()),
         missing: false,
+        unavailable: false,
         size: Some(size),
         virtual_path: false,
         verified: Vec::new(),
@@ -1503,6 +1505,39 @@ fn evidence_of(index: &EditionIndex, game: i64) -> FileEvidence {
         .find(|file| file.game == game)
         .unwrap()
         .evidence
+}
+
+#[test]
+fn a_copy_that_can_be_reached_leads_and_storage_that_is_away_is_not_missing() {
+    let gba = "Game Boy Advance";
+    let mut games = vec![
+        sized(1, gba, "/a/Zed (USA).gba", 10),
+        sized(2, gba, "/b/Zed (USA).gba", 10),
+        sized(3, gba, "/c/Zed (USA).gba", 10),
+        sized(4, gba, "/d/Zed (Japan).gba", 10),
+    ];
+    (games[0].missing, games[0].unavailable) = (true, true);
+    games[1].missing = true;
+    let on = suggested(&games, &Evidence::default());
+    let work = on.work(1).unwrap();
+    let counts = |work: &Work| {
+        (
+            work.here_count(),
+            work.unavailable_count(),
+            work.missing_count(),
+        )
+    };
+    assert_eq!(counts(work), (2, 1, 1));
+    let usa = work.edition_of(1).unwrap();
+    let order: Vec<i64> = work.editions[usa].files.iter().map(|f| f.game).collect();
+    assert_eq!(order, [3, 1, 2], "there, then away, then gone");
+    let counts = &on.systems[gba];
+    assert_eq!((counts.missing, counts.unavailable), (1, 1));
+    // Nothing of the preferred version can be reached: the other one leads.
+    (games[2].missing, games[2].unavailable) = (true, true);
+    let on = suggested(&games, &Evidence::default());
+    let work = on.work(1).unwrap();
+    assert_eq!(work.shown(), [work.edition_of(4).unwrap()]);
 }
 
 #[test]

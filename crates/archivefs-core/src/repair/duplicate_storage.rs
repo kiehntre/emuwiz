@@ -204,6 +204,15 @@ impl StorageMap {
         Some(found)
     }
 
+    pub fn mount_points(&self) -> impl Iterator<Item = &Path> {
+        self.mounts.iter().map(|mount| mount.point.as_path())
+    }
+
+    /// Where the mount a path is on is mounted, by name alone.
+    pub fn mount_point_of(&self, path: &Path) -> Option<&Path> {
+        self.mount_of(path).map(|mount| mount.point.as_path())
+    }
+
     /// The storage class of a path, by name alone: nothing is opened.
     pub fn class_of(&self, path: &Path) -> StorageClass {
         match self.mount_of(path) {

@@ -65,8 +65,11 @@ pub struct GameInput {
     /// Orders copies of one edition; nothing else.
     pub path: std::path::PathBuf,
     pub platform: Option<String>,
-    /// Its file was not there when last checked: a record, not a copy.
+    /// Its file is not there now: a record, not a copy.
     pub missing: bool,
+    /// Only with `missing`: its storage is away or not confirmed, so the file
+    /// is not known to be gone.
+    pub unavailable: bool,
     pub size: Option<u64>,
     /// In a mounted archive or remote folder, as the duplicate check sees it.
     /// Such a copy is never shown before another copy of the same part.
@@ -271,7 +274,9 @@ pub struct EditionFile {
     /// copies of each other.
     pub part: String,
     pub disc: Option<DiscToken>,
+    /// Not there now; `unavailable` when it is not known to be gone.
     pub missing: bool,
+    pub unavailable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -346,11 +351,23 @@ impl Work {
 
     /// Records of files that are no longer there.
     pub fn missing_count(&self) -> usize {
-        self.editions
-            .iter()
-            .flat_map(|edition| &edition.files)
-            .filter(|file| file.missing)
+        self.files()
+            .filter(|file| file.missing && !file.unavailable)
             .count()
+    }
+
+    /// Files on storage that is away or not confirmed.
+    pub fn unavailable_count(&self) -> usize {
+        self.files().filter(|file| file.unavailable).count()
+    }
+
+    /// Files that are there.
+    pub fn here_count(&self) -> usize {
+        self.files().filter(|file| !file.missing).count()
+    }
+
+    fn files(&self) -> impl Iterator<Item = &EditionFile> {
+        self.editions.iter().flat_map(|edition| &edition.files)
     }
 
     /// Versions with at least one file that is there.
@@ -452,7 +469,7 @@ impl Work {
             Criterion::Playable if self.editions[edition].playability == Playability::Uncertain => {
                 "Not shown first: files differ from what the installed MAME expects, or were not checked"
             }
-            Criterion::Playable => "Not shown first: files are missing",
+            Criterion::Playable => "Not shown first: files are missing or not available",
             Criterion::DumpQuality => "Not shown first: marked as a bad or uncertain copy",
             Criterion::EnglishTranslation => {
                 "Not shown first: you prefer a verified English translation"
@@ -507,6 +524,8 @@ pub struct SystemCounts {
     pub grouped: BTreeMap<FileEvidence, usize>,
     /// Records of files that are no longer there, included in `files`.
     pub missing: usize,
+    /// Files on storage that is away or not confirmed, included in `files`.
+    pub unavailable: usize,
     /// Files on their own, by reason.
     pub alone: BTreeMap<Alone, usize>,
 }
@@ -546,6 +565,7 @@ impl EditionIndex {
             *counts = SystemCounts {
                 files: counts.files,
                 missing: counts.missing,
+                unavailable: counts.unavailable,
                 alone: std::mem::take(&mut counts.alone),
                 ..SystemCounts::default()
             };
@@ -623,7 +643,8 @@ pub fn build_index(
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
         let counts = index.systems.entry(system.to_string()).or_default();
         counts.files += 1;
-        counts.missing += usize::from(game.missing);
+        counts.missing += usize::from(game.missing && !game.unavailable);
+        counts.unavailable += usize::from(game.unavailable);
         let Some(platform) = game.platform.as_deref() else {
             unplaced.push((game, Alone::NoPlatform));
             continue;
@@ -1230,7 +1251,10 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
     // a stable order. Records of missing files and copies are all kept.
     placed.sort_by(|left, right| {
         (
-            left.input.missing,
+            (
+                left.input.missing,
+                left.input.missing && !left.input.unavailable,
+            ),
             left.evidence,
             disc_order(&left.tokens.disc),
             &left.part,
@@ -1238,7 +1262,10 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             &left.input.path,
         )
             .cmp(&(
-                right.input.missing,
+                (
+                    right.input.missing,
+                    right.input.missing && !right.input.unavailable,
+                ),
                 right.evidence,
                 disc_order(&right.tokens.disc),
                 &right.part,
@@ -1347,6 +1374,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
                 part: file.part,
                 disc: file.tokens.disc,
                 missing: file.input.missing,
+                unavailable: file.input.unavailable,
             })
             .collect(),
     }

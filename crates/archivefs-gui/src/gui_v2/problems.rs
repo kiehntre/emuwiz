@@ -370,6 +370,10 @@ impl ProblemSummary {
 
 /// Whether the recorded object exists. An arcade set is a folder, not a file.
 fn path_is_present(game: &Game) -> bool {
+    // Storage that is away or not answering is not asked again.
+    if game.storage_away() {
+        return false;
+    }
     if archivefs_core::archive_kind_is_directory_item(&game.archive.archive_kind) {
         game.archive.absolute_path.is_dir()
     } else {
@@ -382,11 +386,12 @@ fn file_problem(game: &Game) -> Problem {
     let mame = proves_mame(game);
     // A missing file whose folder is also gone usually means a drive that is not
     // connected; a missing file in a folder that is there is a file that moved.
-    let folder_reachable = game
-        .archive
-        .absolute_path
-        .parent()
-        .is_some_and(std::path::Path::is_dir);
+    let folder_reachable = !game.storage_away()
+        && game
+            .archive
+            .absolute_path
+            .parent()
+            .is_some_and(std::path::Path::is_dir);
     let kind = if mame {
         ProblemKind::FileMame
     } else if present {
@@ -690,7 +695,7 @@ pub(in crate::gui_v2) mod tests {
             dat_state: None,
             dat_proof_invalidated: false,
             attention: missing,
-            storage_not_confirmed: false,
+            storage: None,
             screenscraper: None,
             search: title.to_lowercase(),
         }

@@ -412,7 +412,8 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
                 .unwrap_or_default(),
             path: game.archive.absolute_path.clone(),
             platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
-            missing: game.archive.last_verified_missing_at.is_some(),
+            missing: game.not_here().is_some(),
+            unavailable: game.unavailable(),
             size: game.archive.size_bytes,
             virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
             verified: sources
@@ -479,7 +480,7 @@ fn build(
             let missing: HashSet<i64> = library
                 .games
                 .iter()
-                .filter(|game| game.archive.last_verified_missing_at.is_some())
+                .filter(|game| game.not_here().is_some())
                 .map(|game| game.archive.id)
                 .collect();
             let loaded = load::load_evidence(
@@ -655,15 +656,22 @@ fn count(value: usize, one: &str, many: &str) -> String {
 
 /// The button on a game's card: how many versions there are.
 fn badge_text(work: &Work, expanded: bool) -> String {
-    let missing = work.missing_count();
-    let here = work.file_count() - missing;
+    let (here, missing, unavailable) = (
+        work.here_count(),
+        work.missing_count(),
+        work.unavailable_count(),
+    );
     let mut what = match work.available_editions() {
+        0 if unavailable > 0 => "Not available now".to_string(),
         0 => "Missing".to_string(),
         1 => count(here, "file", "files"),
         editions => count(editions, "version", "versions"),
     };
     if here > 0 && missing > 0 {
         what.push_str(&format!(", {} missing", thousands(missing)));
+    }
+    if here > 0 && unavailable > 0 {
+        what.push_str(&format!(", {} not available", thousands(unavailable)));
     }
     let prefix = if work.is_tie() {
         "Tie · "
@@ -1110,7 +1118,7 @@ impl App {
                 RichText::new(format!(
                     "Versions: {} in {}",
                     work.editions.len(),
-                    count(work.file_count() - work.missing_count(), "file", "files")
+                    count(work.here_count(), "file", "files")
                 ))
                 .strong(),
             );
@@ -1118,6 +1126,12 @@ impl App {
                 ui.label(format!(
                     "Also {} of files that were missing when last checked. They are not versions to play.",
                     count(work.missing_count(), "record", "records")
+                ));
+            }
+            if work.unavailable_count() > 0 {
+                ui.label(format!(
+                    "Also {} on storage that is not connected, not responding or not confirmed.",
+                    count(work.unavailable_count(), "file", "files")
                 ));
             }
             ui.add(egui::Label::new(group_text(work, &evidence)).wrap());
@@ -1176,7 +1190,11 @@ impl App {
                     if copies > 0 {
                         lines.push(count(copies, "extra copy", "extra copies"));
                     }
-                    let missing = edition.files.iter().filter(|file| file.missing).count();
+                    let missing = edition
+                        .files
+                        .iter()
+                        .filter(|file| file.missing && !file.unavailable)
+                        .count();
                     if missing > 0 && missing < edition.files.len() {
                         lines.push(count(missing, "record of a missing file", "records of missing files"));
                     }
@@ -1188,11 +1206,18 @@ impl App {
                         Playability::Uncertain => {
                             lines.push("Files differ from what the installed MAME expects, or were not checked".into());
                         }
-                        Playability::Incomplete => lines.push("Files are missing".into()),
+                        Playability::Incomplete => lines.push("Files are missing or not available".into()),
                         Playability::DoesNotRun => {
                             lines.push("The installed MAME does not run it".into());
                         }
-                        Playability::Unavailable => lines.push("Its files were missing when last checked".into()),
+                        Playability::Unavailable
+                            if edition.files.iter().any(|file| file.unavailable) =>
+                        {
+                            lines.push("Its storage is not connected, not responding or not confirmed".into());
+                        }
+                        Playability::Unavailable => {
+                            lines.push("Its files were missing when last checked".into());
+                        }
                     }
                     ui.add(egui::Label::new(RichText::new(lines.join(" · ")).small()).wrap());
                     if work.kind == WorkKind::Arcade {
@@ -1235,8 +1260,8 @@ impl App {
                                 Some(disc) => format!("Open disc {}", disc.number),
                                 None => "Open".into(),
                             };
-                            if file.missing {
-                                name.push_str(" (file missing)");
+                            if let Some(why) = other.not_here() {
+                                name.push_str(&format!(" ({})", why.to_lowercase()));
                             } else if in_mounted_archive(
                                 storage.class_of(&other.archive.absolute_path),
                             ) {
@@ -1354,7 +1379,7 @@ impl App {
                     ui.label("Not worked out yet.");
                     return;
                 };
-                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart. A missing record is a file that was gone when last checked; it is included in Files and Rows. The list hides it unless you show missing games or its storage is not connected.");
+                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart. A missing record is a file that was gone when last checked; it is included in Files and Rows. The list hides it unless you show missing games. Files on storage that is not connected, not responding or not confirmed are not counted as missing and stay listed; point at a system to see how many.");
                 for note in &notes {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
                 }
@@ -1412,7 +1437,10 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
             let mut systems: Vec<_> = index.systems.iter().collect();
             systems.sort_by_key(|(name, counts)| (std::cmp::Reverse(counts.files), *name));
             for (name, counts) in systems {
-                ui.label(name);
+                ui.label(name).on_hover_text(format!(
+                    "{} not available now: storage not connected, not responding or not confirmed",
+                    count(counts.unavailable, "file", "files")
+                ));
                 let grouped = |evidence| counts.grouped.get(&evidence).copied().unwrap_or(0);
                 for value in [
                     counts.files,
