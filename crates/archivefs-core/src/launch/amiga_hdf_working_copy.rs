@@ -57,14 +57,22 @@ pub const ROOT_OVERRIDE_ENV: &str = "EMUWIZ_AMIGA_HDF_WORKING_DIR";
 pub const MIN_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const KEEP_NOTE_NAME: &str = "README-KEEP.txt";
-const KEEP_NOTE: &str = "EmuWiz Amiga HDF working copies.\n\nEach folder holds a private, writable copy of an Amiga hard-disk game and the\nsaves the game wrote into it. This is not a cache: deleting it deletes those saves.\nThe original game files are never changed.\n";
+const KEEP_NOTE: &str = "EmuWiz working copies.\n\nEach folder holds a private, writable copy of a game and the saves\nthe game wrote into it. This is not a cache: deleting it deletes those saves.\nThe original game files are never changed.\n";
 
 fn reserve_bytes(total: u64) -> u64 {
     MIN_RESERVE_BYTES.max(total / 20)
 }
 
-fn enough_space(available: u64, total: u64, size: u64) -> bool {
-    available >= size.saturating_add(reserve_bytes(total))
+fn enough_space(available: u64, size: u64, reserve: u64) -> bool {
+    available >= size.saturating_add(reserve)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The drive tests see: (available, total). Roomy by default, so a test
+    /// does not depend on how full the machine running it happens to be.
+    static TEST_DRIVE: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((1 << 50, 1 << 50)) };
 }
 
 /// (available, total) bytes on the filesystem holding `directory`.
@@ -85,6 +93,10 @@ fn space(directory: &Path) -> Result<(u64, u64), String> {
         value.into()
     }
     let unit = widen(stats.f_frsize);
+    #[cfg(test)]
+    if unit > 0 {
+        return Ok(TEST_DRIVE.get());
+    }
     Ok((
         widen(stats.f_bavail).saturating_mul(unit),
         widen(stats.f_blocks).saturating_mul(unit),
@@ -125,23 +137,23 @@ fn open_original(original: &Path) -> Result<(File, u64), String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(original)
-        .map_err(|e| format!("cannot open the hard-disk image: {e}"))?;
+        .map_err(|e| format!("cannot open the game image: {e}"))?;
     let metadata = file
         .metadata()
-        .map_err(|e| format!("cannot read the hard-disk image: {e}"))?;
+        .map_err(|e| format!("cannot read the game image: {e}"))?;
     if !metadata.file_type().is_file() {
-        return Err("the hard-disk image is not a regular file".into());
+        return Err("the game image is not a regular file".into());
     }
     if metadata.len() == 0 || metadata.len() > MAX_HDF_BYTES {
         return Err(format!(
-            "the hard-disk image size ({} bytes) is outside the supported range",
+            "the game image size ({} bytes) is outside the supported range",
             metadata.len()
         ));
     }
     Ok((file, metadata.len()))
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
+pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(format!(
@@ -369,6 +381,17 @@ pub fn working_copy_for(original: &Path, root: &Path) -> Result<PathBuf, String>
     working_copy_in(original, root, &[], &[], &[], &mut |_| Ok(()))
 }
 
+/// Free space kept when copying a game of at most a few megabytes: the
+/// hard-disk rule's 5% of a large drive would refuse a floppy that fits.
+const SMALL_GAME_RESERVE: u64 = 1024 * 1024 * 1024;
+
+/// [`working_copy_for`] for a cartridge or floppy.
+pub(super) fn small_working_copy_for(original: &Path, root: &Path) -> Result<PathBuf, String> {
+    working_copy_keeping(original, root, &[], &[], &[], &mut |_| Ok(()), &|_| {
+        SMALL_GAME_RESERVE
+    })
+}
+
 /// What one storage folder says about a game's copy.
 enum Probe {
     Found(PathBuf),
@@ -415,18 +438,38 @@ pub fn working_copy_in(
     identities: &[FolderIdentity],
     before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    working_copy_keeping(
+        original,
+        root,
+        earlier_roots,
+        must_exist,
+        identities,
+        before_first_copy,
+        &reserve_bytes,
+    )
+}
+
+fn working_copy_keeping(
+    original: &Path,
+    root: &Path,
+    earlier_roots: &[PathBuf],
+    must_exist: &[PathBuf],
+    identities: &[FolderIdentity],
+    before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
+    reserve: &dyn Fn(u64) -> u64,
+) -> Result<PathBuf, String> {
     let name = original
         .file_name()
-        .ok_or_else(|| "the hard-disk image has no file name".to_string())?
+        .ok_or_else(|| "the game image has no file name".to_string())?
         .to_owned();
     let (mut file, size) = open_original(original)?;
     let mut bytes = Vec::with_capacity(size as usize);
     (&mut file)
         .take(size + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read the hard-disk image: {e}"))?;
+        .map_err(|e| format!("cannot read the game image: {e}"))?;
     if bytes.len() as u64 != size {
-        return Err("the hard-disk image changed while it was being read".into());
+        return Err("the game image changed while it was being read".into());
     }
     let digest = Sha256::digest(&bytes);
     let prefix: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
@@ -515,11 +558,11 @@ pub fn working_copy_in(
     // Clear those whose writer is gone, then check there is room.
     remove_abandoned_partials(&dir);
     let (available, total) = space(&dir)?;
-    if !enough_space(available, total, size) {
+    if !enough_space(available, size, reserve(total)) {
         return Err(format!(
             "not enough free space for this game's private working copy: it needs {} MiB and {} MiB must stay free, but only {} MiB is free in {}. Free some space or set {ROOT_OVERRIDE_ENV} to a folder on a bigger drive.",
             size.div_ceil(1024 * 1024),
-            reserve_bytes(total) / (1024 * 1024),
+            reserve(total) / (1024 * 1024),
             available / (1024 * 1024),
             dir.display()
         ));
@@ -616,7 +659,7 @@ pub fn redirect_arguments(
             arguments[*index] = working_copy.as_os_str().to_owned();
             Ok(())
         }
-        _ => Err("the emulator command does not name the hard-disk image exactly once".into()),
+        _ => Err("the emulator command does not name the game image exactly once".into()),
     }
 }
 
@@ -1304,13 +1347,41 @@ mod tests {
     fn space_check_keeps_a_reserve_of_2_gib_or_5_percent() {
         const GIB: u64 = 1024 * 1024 * 1024;
         // Small drive: the 2 GiB floor applies.
-        assert!(enough_space(10 + 2 * GIB, 20 * GIB, 10));
-        assert!(!enough_space(9 + 2 * GIB, 20 * GIB, 10));
+        assert!(enough_space(10 + 2 * GIB, 10, reserve_bytes(20 * GIB)));
+        assert!(!enough_space(9 + 2 * GIB, 10, reserve_bytes(20 * GIB)));
         // 1.5 TiB drive (like the owner's system drive): 5% (~77 GiB) applies.
         let total = 1536 * GIB;
-        assert!(!enough_space(70 * GIB, total, GIB));
-        assert!(enough_space(total / 20 + GIB, total, GIB));
-        assert!(!enough_space(u64::MAX - 1, u64::MAX, u64::MAX));
+        assert!(!enough_space(70 * GIB, GIB, reserve_bytes(total)));
+        assert!(enough_space(total / 20 + GIB, GIB, reserve_bytes(total)));
+        let full = reserve_bytes(u64::MAX);
+        assert!(!enough_space(u64::MAX - 1, u64::MAX, full));
+    }
+
+    /// The refusal itself, on a drive like the owner's nearly full one.
+    #[test]
+    fn a_nearly_full_drive_refuses_a_hard_disk_game_but_not_a_floppy() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let src = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = original(src.path(), b"image");
+        TEST_DRIVE.set((60 * GIB, 1536 * GIB));
+        let error = working_copy_for(&path, data.path()).unwrap_err();
+        assert!(error.contains("not enough free space"), "{error}");
+        let chosen = tempfile::tempdir().unwrap();
+        let error = validate_chosen(chosen.path(), None, None).unwrap_err();
+        assert!(error.contains("must stay free"), "{error}");
+        let copy = small_working_copy_for(&path, data.path()).unwrap();
+        // An existing copy is still used, whatever is free now.
+        TEST_DRIVE.set((0, 1536 * GIB));
+        assert_eq!(working_copy_for(&path, data.path()).unwrap(), copy);
+        std::fs::remove_file(&copy).unwrap();
+        TEST_DRIVE.set((GIB, 1536 * GIB));
+        let error = small_working_copy_for(&path, data.path()).unwrap_err();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
+            0
+        );
     }
 
     #[test]

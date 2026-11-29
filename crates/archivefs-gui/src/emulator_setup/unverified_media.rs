@@ -315,6 +315,7 @@ pub(crate) fn trial_systems(
         .filter(|id| {
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
                 || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
+                || archivefs_core::zip_cartridge_stage::is_computer_archive(path, id)
         })
         .filter(|id| has_route(id))
         // A format the system's route explicitly does not start (Amiga IPF
@@ -357,7 +358,12 @@ pub(crate) fn trial_systems(
         .iter()
         .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
         .collect();
-    let only_fitting = zipped.contains(&Some(true));
+    // A home computer's cartridge (`.rom`, `.crt`) shares its extension with
+    // other systems, so it fits without ruling any of them out.
+    let only_fitting = systems.iter().zip(&zipped).any(|((id, _), fits)| {
+        *fits == Some(true)
+            && archivefs_core::zip_cartridge_stage::computer_cartridge_formats(id).is_none()
+    });
     let mut zipped = zipped.into_iter();
     // A zipped cue/bin disc also looks like one cartridge `.bin`: that never
     // displaces the recorded system or one that would mount the disc.

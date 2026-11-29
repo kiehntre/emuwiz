@@ -166,6 +166,66 @@ impl SevenZArchiveSource {
             .map(|member| (member.name.as_str(), member.logical_size))
     }
 
+    /// The whole contents of the members at `wanted` (positions in
+    /// [`Self::member_metadata`]), each at most `max_member` bytes. Every
+    /// other member is decoded past and dropped, within the archive's limits.
+    pub(crate) fn read_members(
+        &mut self,
+        wanted: &[usize],
+        max_member: u64,
+    ) -> Result<std::collections::BTreeMap<usize, Vec<u8>>, String> {
+        let members = self.members.clone();
+        let limits = self.limits;
+        let mut cursor = 0usize;
+        let mut total = 0u64;
+        let mut read = std::collections::BTreeMap::new();
+        let mut failed: Option<String> = None;
+        let outcome = self.reader.for_each_entries(|entry, stream| {
+            let Some(meta) = members.get(cursor) else {
+                return Ok(true);
+            };
+            if meta.name != entry.name() {
+                failed = Some(format!("member order mismatch at index {cursor}"));
+                return Ok(false);
+            }
+            let index = cursor;
+            cursor += 1;
+            total = total.saturating_add(meta.logical_size);
+            if total > limits.max_archive_logical_bytes {
+                failed = Some("the archive is too large".into());
+                return Ok(false);
+            }
+            let mut bounded = stream.take(meta.logical_size.saturating_add(1));
+            let copied = if wanted.contains(&index) && meta.logical_size <= max_member {
+                let mut bytes = Vec::new();
+                let copied = std::io::copy(&mut bounded, &mut bytes);
+                read.insert(index, bytes);
+                copied
+            } else {
+                std::io::copy(&mut bounded, &mut std::io::sink())
+            };
+            match copied {
+                Ok(copied) if copied == meta.logical_size => Ok(true),
+                Ok(_) => {
+                    failed = Some(format!("{} is not the size it declares", meta.name));
+                    Ok(false)
+                }
+                Err(error) => {
+                    failed = Some(format!("{} could not be read: {error}", meta.name));
+                    Ok(false)
+                }
+            }
+        });
+        if let Some(failed) = failed {
+            return Err(failed);
+        }
+        outcome.map_err(|error| format!("the 7z archive could not be read: {error:?}"))?;
+        if wanted.iter().any(|index| !read.contains_key(index)) {
+            return Err("a file in the 7z archive could not be read".into());
+        }
+        Ok(read)
+    }
+
     /// Opens `path` under `trusted`, preflights the header, and validates the
     /// archive up to decode.
     ///

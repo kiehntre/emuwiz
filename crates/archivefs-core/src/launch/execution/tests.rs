@@ -1573,6 +1573,10 @@ fn only_cartridge_platform_zips_count_as_zipped_cartridges() {
     assert!(zipped(Path::new("/r/g.ZIP"), "MegaDrive"));
     // A zipped Amiga floppy game stages its IPF disks the same way.
     assert!(zipped(Path::new("/r/g.zip"), "Amiga"));
+    // Home computers with zipped cartridges.
+    for platform in ["MSX", "MSX2", "Commodore 64"] {
+        assert!(zipped(Path::new("/r/g.zip"), platform), "{platform}");
+    }
     for platform in ["Arcade", "MAME", "PlayStation", "GameCube"] {
         assert!(!zipped(Path::new("/r/g.zip"), platform), "{platform}");
     }

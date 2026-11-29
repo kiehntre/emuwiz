@@ -119,6 +119,8 @@ pub mod fsuae_adf_local;
 pub mod fsuae_command;
 pub mod fsuae_execution;
 pub mod fuse_command;
+pub mod game_working_copy;
+pub mod pc8801_disk_saves;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
@@ -357,7 +359,7 @@ pub use execution::{
     LAUNCH_STDERR_CAPTURE_LIMIT, LaunchCommandFacts, LaunchContentIdentity, LaunchExecutionError,
     LaunchExitReport, LaunchPreflightError, LaunchPreflightErrorKind, LaunchSpawnError,
     LaunchedRetroArchProcess, PreparedRetroArchLaunch, RetroArchLaunchRequest,
-    apply_zipped_cartridge_save_safety, preflight_and_launch_retroarch,
+    apply_pc8801_save_safety, apply_zipped_cartridge_save_safety, preflight_and_launch_retroarch,
     preflight_and_launch_retroarch_with_playlist, preflight_retroarch_launch,
     preflight_retroarch_launch_with_playlist, prepare_retroarch_launch_with_playlist,
     spawn_retroarch, zipped_cartridge_save_findings,

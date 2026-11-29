@@ -137,7 +137,7 @@ fn natural_key(value: &str) -> Vec<(u8, u64, String)> {
 }
 
 /// Orders validated stems; `None` when they do not name one game.
-fn boot_order(stems: &[&str]) -> Option<Vec<usize>> {
+pub(crate) fn boot_order(stems: &[&str]) -> Option<Vec<usize>> {
     let mut order: Vec<usize> = (0..stems.len()).collect();
     if stems.len() == 1 {
         return Some(order);

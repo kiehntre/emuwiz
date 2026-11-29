@@ -1768,6 +1768,10 @@ impl ReadinessSources<'_> {
                 &mut plan,
                 &discovery.zipped_save_findings,
             );
+            archivefs_core::launch::apply_pc8801_save_safety(
+                &mut plan,
+                &discovery.pc8801_save_findings,
+            );
         }
         archivefs_core::launch::cemu_readiness::apply_cemu_readiness(
             &mut plan,

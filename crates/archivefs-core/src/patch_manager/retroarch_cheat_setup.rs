@@ -73,6 +73,10 @@ pub struct RetroArchCheatSetupDiscovery {
     /// per frame; the launch re-runs the full check itself.
     #[serde(skip_serializing)]
     pub zipped_save_findings: Vec<(ProfileRef, Vec<String>)>,
+    /// The same for a PC-8801 disk game, whose saves the core may discard
+    /// ([`crate::launch::pc8801_disk_saves`]).
+    #[serde(skip_serializing)]
+    pub pc8801_save_findings: Vec<(ProfileRef, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -319,12 +323,30 @@ pub fn discover_retroarch_cheat_setup_profiles_with_core_directory_override(
             )
         })
         .collect();
+    let pc8801_save_findings = report
+        .profiles
+        .iter()
+        .map(|profile| {
+            let profile_ref = ProfileRef {
+                profile_kind: profile.profile_kind,
+                scope: profile.scope,
+            };
+            let findings = crate::launch::pc8801_disk_saves::findings(
+                &report,
+                &profile_ref,
+                environment,
+                None,
+            );
+            (profile_ref, findings)
+        })
+        .collect();
     Ok(RetroArchCheatSetupDiscovery {
         schema_version: RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
         profiles,
         diagnostics: report.diagnostics.clone(),
         environment: report,
         zipped_save_findings,
+        pc8801_save_findings,
     })
 }
 
