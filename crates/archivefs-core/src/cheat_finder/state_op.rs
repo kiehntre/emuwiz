@@ -15,6 +15,7 @@
 //! So a restore is confirmed only by reading back, paused, in one atomic
 //! exchange with the canary, the verification set recorded at the save.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::protocol::{MemoryReply, Request, Status};
-use crate::cheat_finder::write::{Canary, SessionIdentity, Span};
+use crate::cheat_finder::write::{BATCH_TEXT_LIMIT, Canary, SessionIdentity, Span};
 use crate::cheat_finder::write_op::identity_check;
 
 /// The slot every finder session uses (forced in its generated config;
@@ -33,9 +34,15 @@ pub const STATE_SLOT: u32 = 0;
 /// How long a save may take to appear and settle.
 pub const SAVE_WAIT: Duration = Duration::from_secs(3);
 const SAVE_POLL: Duration = Duration::from_millis(100);
-/// §7: the verification set holds at least 8 and at most 32 bytes.
+/// §7: the verification set holds at least 8 bytes, and 32 unless more are
+/// needed: every edited byte is checked, with at least [`LIVE_BYTES`] places
+/// the game itself changed, if there are that many.
 pub const MIN_CHECK_BYTES: usize = 8;
 pub const MAX_CHECK_BYTES: usize = 32;
+const LIVE_BYTES: usize = MAX_CHECK_BYTES / 2;
+/// More edited bytes than this cannot be read back in the one write that
+/// confirms a restore ([`BATCH_TEXT_LIMIT`]): such a save is refused.
+pub const MAX_EDITED_BYTES: usize = 144;
 /// §7: a restore is offered only when at least 4 of them differ now.
 pub const MIN_DIFFERING: usize = 4;
 
@@ -186,6 +193,26 @@ pub(crate) fn load_state(
     timeout: Duration,
 ) -> Result<(), StateFailure> {
     let timeout = timeout.min(BATCH_TIMEOUT);
+    // One write: the read-back cannot be split by a frame. One that does not
+    // fit could be, so it is refused before anything is loaded.
+    let mut asks = vec![
+        Request::GetStatus,
+        Request::ReadCoreMemory {
+            address: bound.canary.address,
+            len: bound.canary.bytes.len() as u32,
+        },
+    ];
+    asks.extend(
+        set.iter()
+            .map(|&(address, _)| Request::ReadCoreMemory { address, len: 1 }),
+    );
+    asks.push(Request::GetStatus);
+    if asks.iter().map(|r| r.line().len()).sum::<usize>() > BATCH_TEXT_LIMIT {
+        return Err(StateFailure::Refused(
+            "the saved check bytes do not fit in one read, so a restore could not be confirmed"
+                .into(),
+        ));
+    }
     check(link, bound, timeout)?;
     let mut replies = Vec::new();
     let fail = |why: String, replies: Vec<String>| StateFailure::Serious {
@@ -204,19 +231,6 @@ pub(crate) fn load_state(
         }
         Err(e) => return Err(fail(format!("no load reply: {e}"), replies)),
     }
-    // One write: the read-back cannot be split by a frame.
-    let mut asks = vec![
-        Request::GetStatus,
-        Request::ReadCoreMemory {
-            address: bound.canary.address,
-            len: bound.canary.bytes.len() as u32,
-        },
-    ];
-    asks.extend(
-        set.iter()
-            .map(|&(address, _)| Request::ReadCoreMemory { address, len: 1 }),
-    );
-    asks.push(Request::GetStatus);
     if let Err(e) = link.send(&asks) {
         return Err(fail(
             format!("the read-back could not be sent: {e}"),
@@ -331,35 +345,78 @@ impl RamMap {
     }
 }
 
+/// The game hardly changed its memory, so nothing would prove a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooQuiet;
+
+/// Every edited byte in order, or why they cannot all be checked.
+pub fn edited_bytes(
+    ram: RamMap,
+    edited: impl IntoIterator<Item = u32>,
+) -> Result<BTreeSet<u32>, String> {
+    let all: BTreeSet<u32> = edited.into_iter().collect();
+    if let Some(a) = all.iter().find(|a| ram.index(**a).is_none()) {
+        return Err(format!(
+            "the change at {a:#06x} is outside the memory a restore is checked by"
+        ));
+    }
+    if all.len() > MAX_EDITED_BYTES {
+        return Err(format!(
+            "{} changed bytes cannot all be checked after a restore (at most \
+             {MAX_EDITED_BYTES}): restore some originals first",
+            all.len()
+        ));
+    }
+    Ok(all)
+}
+
 /// §7: the verification set from two reads of the same regions with the game
-/// run in between: places that changed are live game state. The edited places
-/// come first, then evenly spread live bytes, at most [`MAX_CHECK_BYTES`] in
-/// all, each with its value in `after`. `None` when fewer than
-/// [`MIN_CHECK_BYTES`] are found.
+/// run in between: places that changed are live game state. Every edited
+/// place comes first, then evenly spread live bytes, each with its value in
+/// `after`.
 pub fn verification_set(
     ram: RamMap,
     before: &[u8],
     after: &[u8],
-    edited: &[u32],
-) -> Option<Vec<(u32, u8)>> {
+    edited: &BTreeSet<u32>,
+) -> Result<Vec<(u32, u8)>, TooQuiet> {
     let at = |a: u32| ram.index(a).and_then(|i| after.get(i).copied());
     let mut set: Vec<(u32, u8)> = edited
         .iter()
         .filter_map(|&a| at(a).map(|v| (a, v)))
-        // Room is kept for the live bytes a set needs.
-        .take(MAX_CHECK_BYTES - MIN_CHECK_BYTES / 2)
         .collect();
     let live: Vec<(u32, u8)> = ram
         .addresses()
         .zip(before.iter().zip(after))
         .filter(|(_, (x, y))| x != y)
         .map(|(a, (_, &y))| (a, y))
-        .filter(|(a, _)| !set.iter().any(|(e, _)| e == a))
+        .filter(|(a, _)| !edited.contains(a))
         .collect();
     // Evenly spread over all live bytes: as many as there is room for.
-    let take = (MAX_CHECK_BYTES - set.len()).min(live.len());
+    let room = MAX_CHECK_BYTES.saturating_sub(set.len()).max(LIVE_BYTES);
+    let take = room.min(live.len());
     set.extend((0..take).map(|k| live[k * live.len() / take]));
-    (set.len() >= MIN_CHECK_BYTES && live.len() >= MIN_CHECK_BYTES / 2).then_some(set)
+    if set.len() < MIN_CHECK_BYTES || live.len() < MIN_CHECK_BYTES / 2 {
+        return Err(TooQuiet);
+    }
+    Ok(set)
+}
+
+/// Reads that cover every place in the set: one per memory block of at most
+/// `most` bytes that holds any, so many places cost few round trips.
+pub fn set_reads(ram: RamMap, set: &[(u32, u8)], most: usize) -> Vec<(u32, usize)> {
+    ram.reads(most)
+        .into_iter()
+        .filter_map(|(start, _, n)| {
+            let inside = || {
+                set.iter()
+                    .map(|(a, _)| *a)
+                    .filter(|a| (start..start + n as u32).contains(a))
+            };
+            let (first, last) = (inside().min()?, inside().max()?);
+            Some((first, (last - first) as usize + 1))
+        })
+        .collect()
 }
 
 #[cfg(test)]

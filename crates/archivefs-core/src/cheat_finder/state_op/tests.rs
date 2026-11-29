@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::time::Duration;
 
 use super::*;
 use crate::cheat_finder::retroarch_stdin::link::BoundedPipe;
-use crate::cheat_finder::write::TEST_PROFILE;
+use crate::cheat_finder::write::{BATCH_TEXT_LIMIT, TEST_PROFILE};
 
 const SESSION: &str = "session-0123456789abcdef";
 /// The identity check's replies (as before every write).
@@ -181,7 +182,7 @@ fn the_verification_set_puts_edits_first_spreads_live_bytes_and_needs_enough() {
         after[i] = 1;
     }
     after[0x10] = 9;
-    let set = verification_set(ram, &before, &after, &[0x4010, 0x4011]).unwrap();
+    let set = verification_set(ram, &before, &after, &[0x4010, 0x4011].into()).unwrap();
     assert_eq!(set.len(), MAX_CHECK_BYTES);
     assert_eq!(
         &set[..2],
@@ -191,15 +192,13 @@ fn the_verification_set_puts_edits_first_spreads_live_bytes_and_needs_enough() {
     assert!(set[2..].iter().all(|&(a, v)| (a - base) % 2 == 0 && v == 1));
     // Spread over the whole range, not the first 30.
     assert!(set.last().unwrap().0 > base + 0xc0, "{set:x?}");
-    // Many edits: all are checked, with room kept for live bytes.
-    let many: Vec<u32> = (0x4000..0x4018).collect();
-    let set = verification_set(ram, &before, &after, &many).unwrap();
-    assert_eq!(set.len(), MAX_CHECK_BYTES);
-    assert!(many.iter().all(|e| set.iter().any(|(a, _)| a == e)));
     // Too little live state: no set (nothing would prove a restore).
     let mut quiet = before.clone();
     quiet[5] = 1;
-    assert_eq!(verification_set(ram, &before, &quiet, &[0x4010]), None);
+    assert_eq!(
+        verification_set(ram, &before, &quiet, &[0x4010].into()),
+        Err(TooQuiet)
+    );
 }
 
 #[test]
@@ -228,4 +227,152 @@ fn regions_that_do_not_touch_are_read_and_addressed_by_themselves() {
         ram.addresses().collect::<Vec<_>>(),
         vec![0x1000, 0x1001, 0x1002, 0x9000, 0x9001]
     );
+}
+
+fn spectrum() -> RamMap {
+    RamMap(crate::cheat_finder::write::write_allowlist(
+        "spectrum-48k-fuse",
+    ))
+}
+
+/// `n` edited bytes: pairs at both sides of each region's edge, the lowest
+/// and the highest place, then the rest at 0x8000 and above.
+fn edits(n: usize) -> BTreeSet<u32> {
+    let mut e: BTreeSet<u32> = [
+        0x4000, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xbffe, 0xbfff, 0xc000, 0xc001, 0xfffe, 0xffff,
+    ]
+    .into();
+    let mut a = 0x9001;
+    while e.len() < n {
+        e.insert(a);
+        a += 0x61;
+    }
+    assert_eq!(e.len(), n);
+    e
+}
+
+/// A saved memory (every place the running sample saw change is live) and
+/// the set for `n` edits in it.
+fn saved_with(n: usize) -> (Vec<u8>, BTreeSet<u32>, Vec<(u32, u8)>) {
+    let ram = spectrum();
+    let before: Vec<u8> = vec![0; ram.len()];
+    let mut after = before.clone();
+    for i in (0..after.len()).step_by(0x35) {
+        after[i] = 3;
+    }
+    let e = edits(n);
+    for a in &e {
+        after[ram.index(*a).unwrap()] = 9;
+    }
+    let all = edited_bytes(ram, e.iter().copied()).unwrap();
+    let set = verification_set(ram, &before, &after, &all).unwrap();
+    (after, e, set)
+}
+
+/// The finder restores; RetroArch holds `memory` afterwards.
+fn restore(set: &[(u32, u8)], memory: &[u8]) -> (Result<(), StateFailure>, String) {
+    let mut out = format!("{PRE}LOAD_STATE_SLOT 0{PAUSED}{PAUSED}READ_CORE_MEMORY 0 F3 AF 11 FF\n");
+    for (a, _) in set {
+        let v = memory[spectrum().index(*a).unwrap()];
+        out.push_str(&format!("READ_CORE_MEMORY {a:x} {v:02X}\n"));
+    }
+    out.push_str(PAUSED);
+    let (mut l, stdin, _out) = link(&out);
+    let (id, c) = (identity(), canary());
+    let b = Bound {
+        profile_id: TEST_PROFILE,
+        identity: &id,
+        canary: &c,
+        machine_from_content: false,
+    };
+    let r = load_state(&mut l, &b, set, Duration::from_millis(500));
+    (r, sent(l, stdin))
+}
+
+#[test]
+fn every_edited_byte_is_checked_however_many_there_are() {
+    // 17 and 33: just past the two old limits.
+    for n in [16, 17, 20, 32, 33, 40, 100, MAX_EDITED_BYTES] {
+        let (_, e, set) = saved_with(n);
+        let left_out: Vec<u32> = e
+            .iter()
+            .copied()
+            .filter(|e| !set.iter().any(|(a, v)| a == e && *v == 9))
+            .collect();
+        assert!(left_out.is_empty(), "{n} edits, not checked: {left_out:x?}");
+        let live = set.iter().filter(|(a, _)| !e.contains(a)).count();
+        assert!(live >= LIVE_BYTES, "{n} edits: {live} live bytes");
+        assert_eq!(set.len(), n + live);
+        let mut places: Vec<u32> = set.iter().map(|(a, _)| *a).collect();
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(places.len(), set.len(), "no place twice");
+    }
+}
+
+#[test]
+fn a_wrong_restore_at_any_edited_place_is_detected() {
+    for n in [17, 33, MAX_EDITED_BYTES] {
+        let (memory, e, set) = saved_with(n);
+        let (r, _) = restore(&set, &memory);
+        assert_eq!(r, Ok(()), "{n} edits, restored right");
+        for wrong in e.iter().copied() {
+            let mut memory = memory.clone();
+            memory[spectrum().index(wrong).unwrap()] = 8;
+            match restore(&set, &memory).0 {
+                Err(StateFailure::Serious { reason, .. }) => assert!(
+                    reason.contains(&format!("{wrong:#06x} does not hold")),
+                    "{reason}"
+                ),
+                other => panic!("{n} edits, {wrong:#06x} wrong: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn more_edits_than_one_read_back_can_hold_are_refused_not_cut() {
+    let ram = spectrum();
+    let most = edits(MAX_EDITED_BYTES);
+    assert_eq!(edited_bytes(ram, most.iter().copied()).unwrap(), most);
+    let over = edits(MAX_EDITED_BYTES + 1);
+    let why = edited_bytes(ram, over.iter().copied()).unwrap_err();
+    assert!(why.contains("145") && why.contains("144"), "{why}");
+    // A place outside the checked memory cannot be checked: refused too.
+    for a in [0x3fff, 0x1_0000] {
+        let why = edited_bytes(ram, [0x85cc, a]).unwrap_err();
+        assert!(why.contains(&format!("{a:#06x}")), "{why}");
+    }
+    // The largest set fits the one write that confirms a restore.
+    let (memory, _, set) = saved_with(MAX_EDITED_BYTES);
+    let (r, text) = restore(&set, &memory);
+    assert_eq!(r, Ok(()));
+    let read_back = &text[text.find("LOAD_STATE_SLOT 0\nGET_STATUS\n").unwrap() + 29..];
+    assert!(
+        read_back.len() < BATCH_TEXT_LIMIT - 32,
+        "{}",
+        read_back.len()
+    );
+    // A set that does not fit is refused before anything is loaded.
+    let large: Vec<(u32, u8)> = (0xc000..0xc000 + 200).map(|a| (a, 0)).collect();
+    let (r, text) = restore(&large, &memory);
+    assert!(matches!(r, Err(StateFailure::Refused(_))), "{r:?}");
+    assert_eq!(text, "", "nothing sent");
+}
+
+#[test]
+fn the_set_is_read_in_few_reads_that_cover_all_of_it() {
+    let ram = spectrum();
+    let (_, _, set) = saved_with(MAX_EDITED_BYTES);
+    let reads = set_reads(ram, &set, 1024);
+    assert!(reads.len() <= 48, "{}", reads.len());
+    for (a, _) in &set {
+        assert!(
+            reads.iter().any(|&(s, n)| (s..s + n as u32).contains(a)),
+            "{a:#06x}"
+        );
+    }
+    for &(s, n) in &reads {
+        assert_eq!(s & 0xc000, (s + n as u32 - 1) & 0xc000, "crosses no region");
+    }
 }

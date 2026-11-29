@@ -862,11 +862,26 @@ impl Workshop {
         self.next_chunk = (k + 1) % reads.len();
     }
 
+    /// Every byte changed in this session and not put back, or why they
+    /// cannot all be checked after a restore.
+    fn edited(&self) -> Result<BTreeSet<u32>, String> {
+        state_op::edited_bytes(
+            self.ram(),
+            self.originals
+                .iter()
+                .flat_map(|(&a, o)| (0..o.bytes.len() as u32).map(move |k| a + k)),
+        )
+    }
+
     /// The check bytes for a save: the paused RAM against the running
-    /// sample, with what was edited in this session.
-    fn check_bytes(&self, after: &[u8]) -> Option<Vec<(u32, u8)>> {
+    /// sample, with everything edited in this session.
+    fn check_bytes(
+        &self,
+        after: &[u8],
+        edited: &BTreeSet<u32>,
+    ) -> Result<Vec<(u32, u8)>, state_op::TooQuiet> {
         let ram = self.ram();
-        let (sample, done) = self.live.as_ref()?;
+        let (sample, done) = self.live.as_ref().ok_or(state_op::TooQuiet)?;
         // Places not sampled yet count as unchanged (never as live).
         let mut before = after.to_vec();
         for ((_, at, n), _) in ram
@@ -877,12 +892,23 @@ impl Workshop {
         {
             before[at..at + n].copy_from_slice(&sample[at..at + n]);
         }
-        let edited: Vec<u32> = self
-            .originals
-            .iter()
-            .flat_map(|(&a, o)| (0..o.bytes.len() as u32).map(move |k| a + k))
-            .collect();
-        state_op::verification_set(ram, &before, after, &edited)
+        state_op::verification_set(ram, &before, after, edited)
+    }
+
+    /// How many check bytes do not read as recorded now (an unreadable one
+    /// counts), in few reads.
+    fn differing(
+        &self,
+        set: &[(u32, u8)],
+        mut read: impl FnMut(u32, usize) -> Option<Vec<u8>>,
+    ) -> usize {
+        let mut now = BTreeMap::new();
+        for (start, n) in state_op::set_reads(self.ram(), set, SAMPLE_CHUNK) {
+            if let Some(bytes) = read(start, n).filter(|b| b.len() == n) {
+                now.extend((start..).zip(bytes));
+            }
+        }
+        set.iter().filter(|(a, v)| now.get(a) != Some(v)).count()
     }
 
     fn paused(session: &mut FinderSession) -> bool {
@@ -968,6 +994,16 @@ impl Workshop {
                  pause where you want to save. Nothing was saved and the game did not move",
             );
         };
+        // Before anything is released or sent: all edits must be checkable.
+        let edited = match self.edited() {
+            Ok(e) => e,
+            Err(why) => {
+                return refused(
+                    EV,
+                    &format!("{why}. Nothing was saved and the game did not move"),
+                );
+            }
+        };
         let released = self.release_for_state(session);
         let after = match self.read_ram(|address, n| {
             session
@@ -980,7 +1016,7 @@ impl Workshop {
             Ok(_) => return refused(EV, "memory could not be read whole"),
             Err(why) => return refused(EV, &why),
         };
-        let Some(set) = self.check_bytes(&after) else {
+        let Ok(set) = self.check_bytes(&after, &edited) else {
             return refused(
                 EV,
                 "the game hardly changed its memory while EmuWiz watched it run, so a restore \
@@ -994,16 +1030,19 @@ impl Workshop {
         };
         // Still paused and no frame run since `after`: the set must read the
         // same now, or the save is not trusted.
-        for &(a, v) in &set {
-            let same = matches!(session.backend().read(u64::from(a), 1),
-                                Ok(r) if r.bytes == [v]);
-            if !same {
-                return refused(
-                    EV,
-                    "the game's memory moved during the save, so the state is not used; save \
-                     again",
-                );
-            }
+        let moved = self.differing(&set, |a, n| {
+            session
+                .backend()
+                .read(u64::from(a), n)
+                .ok()
+                .map(|r| r.bytes)
+        });
+        if moved > 0 {
+            return refused(
+                EV,
+                "the game's memory moved during the save, so the state is not used; save \
+                 again",
+            );
         }
         let sha: String = file.sha256[..8]
             .iter()
@@ -1056,13 +1095,13 @@ impl Workshop {
             Ok(_) => return refused(EV, "the saved state's file changed, so it is not used"),
             Err(why) => return refused(EV, &format!("the saved state's file: {why}")),
         }
-        let differing = saved
-            .set
-            .iter()
-            .filter(|&&(a, v)| {
-                !matches!(session.backend().read(u64::from(a), 1), Ok(r) if r.bytes == [v])
-            })
-            .count();
+        let differing = self.differing(&saved.set, |a, n| {
+            session
+                .backend()
+                .read(u64::from(a), n)
+                .ok()
+                .map(|r| r.bytes)
+        });
         if differing < MIN_DIFFERING {
             return refused(
                 EV,
@@ -2206,12 +2245,16 @@ mod tests {
 
     /// The running sample of `before`, one whole turn, then the check bytes
     /// for a save at `after`.
-    fn check_bytes_for(w: &mut Workshop, before: &[u8], after: &[u8]) -> Option<Vec<(u32, u8)>> {
+    fn check_bytes_for(
+        w: &mut Workshop,
+        before: &[u8],
+        after: &[u8],
+    ) -> Result<Vec<(u32, u8)>, state_op::TooQuiet> {
         for _ in 0..48 {
             w.sample_chunk(|a, n| Some(ram_at(before)(a, n)));
         }
         let paused = w.read_ram(|a, n| Ok(ram_at(after)(a, n))).unwrap();
-        w.check_bytes(&paused)
+        w.check_bytes(&paused, &w.edited().unwrap())
     }
 
     #[test]
@@ -2223,7 +2266,7 @@ mod tests {
                 after[a] = 5;
             }
             let set = check_bytes_for(&mut idle(), &before, &after)
-                .unwrap_or_else(|| panic!("{start:#x}: refused"));
+                .unwrap_or_else(|_| panic!("{start:#x}: refused"));
             assert_eq!(set.len(), state_op::MAX_CHECK_BYTES);
             assert!(
                 set.iter()
@@ -2233,7 +2276,10 @@ mod tests {
         }
         // Nothing changed anywhere: still refused.
         let quiet = vec![0u8; 0x1_0000];
-        assert_eq!(check_bytes_for(&mut idle(), &quiet, &quiet), None);
+        assert_eq!(
+            check_bytes_for(&mut idle(), &quiet, &quiet),
+            Err(state_op::TooQuiet)
+        );
     }
 
     #[test]
@@ -2275,6 +2321,48 @@ mod tests {
     }
 
     #[test]
+    fn a_session_with_many_edits_checks_all_of_them_or_refuses_the_save() {
+        let edit = |w: &mut Workshop, a: u32, n: usize| {
+            w.originals.insert(
+                a,
+                Original {
+                    bytes: vec![0; n],
+                    at: SystemTime::now(),
+                },
+            );
+        };
+        let before = vec![0u8; 0x1_0000];
+        let mut after = before.clone();
+        for a in (0x4000..0x1_0000).step_by(0x40) {
+            after[a] = 1;
+        }
+        // 20 two-byte edits, most of them above 0x8000: 40 edited bytes.
+        let mut w = idle();
+        for k in 0..20 {
+            edit(&mut w, 0x7ffe - 2 + k * 0x601, 2);
+        }
+        let set = check_bytes_for(&mut w, &before, &after).unwrap();
+        for a in w.edited().unwrap() {
+            assert!(set.iter().any(|(s, _)| *s == a), "{a:#06x} is not checked");
+        }
+        // A wrong value at the highest edit is seen by the plain reads too.
+        let top = *w.edited().unwrap().last().unwrap() as usize;
+        assert!(top > 0xc000, "{top:#x}");
+        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&after)(a, n))), 0);
+        let mut wrong = after.clone();
+        wrong[top] ^= 0x55;
+        assert_eq!(w.differing(&set, |a, n| Some(ram_at(&wrong)(a, n))), 1);
+        // An unreadable place never counts as holding its value.
+        assert_eq!(w.differing(&set, |_, _| None), set.len());
+        // More than can be read back in one write: refused, nothing cut.
+        for k in 0..130 {
+            edit(&mut w, 0x4001 + k * 3, 1);
+        }
+        let why = w.edited().unwrap_err();
+        assert!(why.contains("restore"), "{why}");
+    }
+
+    #[test]
     fn places_not_sampled_yet_are_never_live() {
         // Only the first chunk was seen: the rest differs from the zeroed
         // buffer, and that must not count as a change.
@@ -2282,7 +2370,10 @@ mod tests {
         let mut w = idle();
         w.sample_chunk(|a, n| Some(ram_at(&memory)(a, n)));
         let paused = w.read_ram(|a, n| Ok(ram_at(&memory)(a, n))).unwrap();
-        assert_eq!(w.check_bytes(&paused), None);
+        assert_eq!(
+            w.check_bytes(&paused, &BTreeSet::new()),
+            Err(state_op::TooQuiet)
+        );
         // A short read is refused whole; a failed one is not taken.
         assert!(w.read_ram(|_, n| Ok(vec![0; n - 1])).is_err());
         let mut w = idle();
