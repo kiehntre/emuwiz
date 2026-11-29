@@ -750,6 +750,9 @@ pub struct ExactDuplicateScanReport {
     /// Regular files on comparable storage whose size was compared.
     pub files_examined: usize,
     pub storage: ScanStorageSummary,
+    /// Every path whose surroundings the scan read for dependencies, hard links
+    /// and paths that ended in no group included.
+    pub matched: Vec<PathBuf>,
 }
 
 impl ExactDuplicateScanReport {
@@ -1152,12 +1155,13 @@ fn scan_on(
     progress.phase("Building results", "groups", None);
     // Descriptors and links near a match count even when they are not
     // candidates.
-    let matched: Vec<&Path> = sha256_buckets
+    let matched: Vec<PathBuf> = sha256_buckets
         .values()
         .filter(|bucket| bucket.paths.len() > 1)
-        .flat_map(|bucket| bucket.paths.iter().map(PathBuf::as_path))
+        .flat_map(|bucket| bucket.paths.iter().cloned())
         .collect();
-    let Some(dependencies) = Dependencies::read(matched.into_iter(), candidates, map, &stop) else {
+    let subjects = matched.iter().map(PathBuf::as_path);
+    let Some(dependencies) = Dependencies::read(subjects, candidates, map, &stop) else {
         return Err(ScanCancelled);
     };
     let ownership = &dependencies.ownership;
@@ -1333,6 +1337,7 @@ fn scan_on(
         excluded,
         files_examined,
         storage: summary,
+        matched,
     })
 }
 
@@ -1413,8 +1418,7 @@ pub fn build_exact_duplicate_group_proposals_in(
         &StorageMap::load(),
         group,
         trusted_root,
-        library,
-        nearby,
+        (library, nearby),
         cache,
         trusted,
         cancel,
@@ -1424,8 +1428,7 @@ pub fn build_exact_duplicate_group_proposals_in(
 fn refuse_if_needed_where_it_is(
     map: &StorageMap,
     group: &ExactDuplicateGroup,
-    library: &[PathBuf],
-    nearby: &[PathBuf],
+    (library, nearby): (&[PathBuf], &[PathBuf]),
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
@@ -1473,8 +1476,7 @@ fn proposals_on(
     map: &StorageMap,
     group: &ExactDuplicateGroup,
     trusted_root: &Path,
-    library: &[PathBuf],
-    nearby: &[PathBuf],
+    surroundings: (&[PathBuf], &[PathBuf]),
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
@@ -1547,7 +1549,7 @@ fn proposals_on(
         });
     }
     // Last, so nothing that appeared while the files were read is missed.
-    refuse_if_needed_where_it_is(map, group, library, nearby, cancel)?;
+    refuse_if_needed_where_it_is(map, group, surroundings, cancel)?;
     Ok(proposals)
 }
 

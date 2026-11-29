@@ -95,6 +95,8 @@ struct Mount {
     fstype: String,
     id: u64,
     parent: u64,
+    /// Its parent is not in the table: where the walk starts.
+    top: bool,
 }
 
 /// The kernel mount table, read once per check.
@@ -135,7 +137,7 @@ impl StorageMap {
     }
 
     pub fn from_mountinfo(table: &str) -> Self {
-        let mut mounts = Vec::new();
+        let mut mounts: Vec<Mount> = Vec::new();
         for line in table.lines() {
             let Some((before, after)) = line.split_once(" - ") else {
                 continue;
@@ -163,7 +165,12 @@ impl StorageMap {
                 fstype: fstype.to_string(),
                 id,
                 parent,
+                top: false,
             });
+        }
+        let ids: std::collections::BTreeSet<u64> = mounts.iter().map(|mount| mount.id).collect();
+        for mount in &mut mounts {
+            mount.top = mount.parent == mount.id || !ids.contains(&mount.parent);
         }
         Self { mounts }
     }
@@ -171,22 +178,24 @@ impl StorageMap {
     /// The mount a path is on, by name alone: from the root down, as the kernel
     /// walks, so a mount covered by a later one above it is never reached.
     fn mount_of(&self, path: &Path) -> Option<&Mount> {
+        let on_path: Vec<&Mount> = self
+            .mounts
+            .iter()
+            .rev()
+            .filter(|mount| path.starts_with(&mount.point))
+            .collect();
         let next = |current: Option<&Mount>| {
-            self.mounts
+            on_path
                 .iter()
-                .rev()
-                .filter(|mount| path.starts_with(&mount.point))
+                .copied()
                 .filter(|mount| match current {
                     Some(current) => mount.parent == current.id && mount.id != current.id,
-                    None => {
-                        mount.parent == mount.id
-                            || self.mounts.iter().all(|other| other.id != mount.parent)
-                    }
+                    None => mount.top,
                 })
                 .min_by_key(|mount| mount.point.components().count())
         };
         let mut found = next(None)?;
-        for _ in 0..self.mounts.len() {
+        for _ in 0..on_path.len() {
             let Some(deeper) = next(Some(found)) else {
                 break;
             };
@@ -212,6 +221,18 @@ impl StorageMap {
                 }
             }
         }
+    }
+
+    /// Whether the mount may show a file of another local disk under a second
+    /// path: a pool or a bind filesystem. Archive and cloud mounts do not.
+    pub(super) fn may_show_local_files(&self, path: &Path) -> bool {
+        self.mount_of(path).is_none_or(|mount| {
+            [
+                "merger", "union", "mhdd", "bind", "gluster", "overlay", "snapraid",
+            ]
+            .iter()
+            .any(|kind| mount.fstype.contains(kind))
+        })
     }
 
     /// Facts about one regular file on comparable storage. A virtual mount is

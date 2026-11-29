@@ -137,11 +137,6 @@ pub(super) fn build_report(
         .iter()
         .map(|game| (game.archive.absolute_path.as_path(), game))
         .collect();
-    let matched = report
-        .groups
-        .iter()
-        .flat_map(|group| group.members.iter().map(|member| member.path.clone()))
-        .collect();
     let mut groups = Vec::new();
     let mut exact_groups = Vec::new();
     for mut group in report.groups {
@@ -191,7 +186,7 @@ pub(super) fn build_report(
         exact_groups,
         storage: report.storage,
         from_previous_check: false,
-        matched: Arc::new(matched),
+        matched: Arc::new(report.matched),
     }
 }
 

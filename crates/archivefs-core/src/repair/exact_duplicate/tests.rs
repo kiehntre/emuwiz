@@ -1881,8 +1881,7 @@ fn a_mount_that_appears_or_a_weaker_keeper_is_refused_at_proposal_time() {
             map,
             &chosen,
             temp.path(),
-            &[],
-            &[],
+            (&[], &[]),
             &mut DuplicateHashCache::new(),
             &trusted_for(temp.path()),
             None,
@@ -2021,4 +2020,18 @@ fn a_sheet_beside_another_matched_file_is_read_again_before_a_move() {
     let error = propose(&[other]).unwrap_err();
     assert!(error.contains("Game.m3u"), "{error}");
     assert!(copy.is_file());
+}
+
+#[test]
+fn a_hard_linked_match_is_kept_among_the_places_to_read_again() {
+    let temp = room();
+    let a = put(temp.path(), "x/one/A.chd", b"one");
+    let hard = temp.path().join("downloads-A.chd");
+    std::fs::hard_link(&a, &hard).unwrap();
+    let report = scan(&[a.clone(), hard.clone()], temp.path());
+    assert!(report.groups.is_empty());
+    assert_eq!(
+        report.matched.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&a, &hard])
+    );
 }

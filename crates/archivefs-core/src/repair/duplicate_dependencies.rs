@@ -25,6 +25,10 @@ const PAIRED_EXTENSIONS: &[(&str, &str)] = &[
 const MAX_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
 /// A link through more links than this is not followed further.
 const MAX_LINK_HOPS: usize = 16;
+/// A sheet or playlist beyond these is not understood rather than read.
+const MAX_LINE_BYTES: usize = 4096;
+const MAX_REFERENCES: usize = 4096;
+const MAX_SHEETS_PER_DESCRIPTOR: usize = 256;
 
 fn lower_extension(path: &Path) -> String {
     path.extension()
@@ -61,33 +65,105 @@ fn key(path: &Path) -> String {
     clean(path).to_string_lossy().to_lowercase()
 }
 
-/// Every path `link` leads through, by name, and its real target when no step
-/// is on remote or unknown storage.
-pub(super) fn link_targets(link: &Path, map: &StorageMap) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut at = link.to_path_buf();
-    for _ in 0..MAX_LINK_HOPS {
-        let Ok(target) = std::fs::read_link(&at) else {
-            if let Ok(real) = std::fs::canonicalize(link)
-                && !found.contains(&real)
-            {
-                found.push(real);
-            }
-            return found;
+/// Where a name leads, following linked files and linked folders as the kernel
+/// does but looking at each step only while it is on comparable storage.
+enum Leads {
+    /// The real file.
+    To(PathBuf),
+    /// Nothing is there; this is where it would be.
+    Nowhere(PathBuf),
+    /// Into storage that is not looked at, under this name.
+    Away(PathBuf),
+    /// It is there, but where it leads is not known.
+    Unknown,
+}
+
+struct Trail {
+    /// Every name passed on the way, after each link.
+    names: Vec<PathBuf>,
+    end: Leads,
+}
+
+fn follow(path: &Path, map: &StorageMap) -> Trail {
+    let mut names = Vec::new();
+    let mut at = PathBuf::from("/");
+    let mut hops = 0;
+    let parts = |path: &Path| -> Vec<std::ffi::OsString> {
+        path.components()
+            .rev()
+            .map(|part| part.as_os_str().to_os_string())
+            .collect()
+    };
+    let rest = |at: &Path, left: &[std::ffi::OsString]| {
+        let mut full = at.to_path_buf();
+        full.extend(left.iter().rev());
+        clean(&full)
+    };
+    if !path.is_absolute() {
+        return Trail {
+            names,
+            end: Leads::Unknown,
         };
-        let Some(parent) = at.parent() else {
-            return found;
-        };
-        at = clean(&parent.join(target));
-        if found.contains(&at) {
-            return found;
-        }
-        found.push(at.clone());
-        if !map.class_of(&at).is_comparable() {
-            return found;
-        }
     }
-    found
+    let mut left = parts(path);
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => {
+                at = PathBuf::from("/");
+                continue;
+            }
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(Component::Normal(_)) => {}
+            _ => continue,
+        }
+        let next = at.join(&part);
+        let end = if !map.class_of(&next).is_comparable() {
+            Leads::Away(rest(&next, &left))
+        } else {
+            match std::fs::symlink_metadata(&next) {
+                Ok(facts) if !facts.is_symlink() => {
+                    at = next;
+                    continue;
+                }
+                Ok(_) => match std::fs::read_link(&next) {
+                    Ok(target) if hops < MAX_LINK_HOPS => {
+                        hops += 1;
+                        left.extend(parts(&target));
+                        if target.is_absolute() {
+                            at = PathBuf::from("/");
+                        }
+                        names.push(rest(&at, &left));
+                        continue;
+                    }
+                    _ => Leads::Unknown,
+                },
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) || error.raw_os_error() == Some(libc::ENAMETOOLONG) =>
+                {
+                    Leads::Nowhere(rest(&next, &left))
+                }
+                Err(_) => Leads::Unknown,
+            }
+        };
+        return Trail { names, end };
+    }
+    Trail {
+        names,
+        end: Leads::To(at),
+    }
+}
+
+fn file_key(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
 }
 
 /// A folder's descriptors and links, or `None` when it cannot all be listed.
@@ -156,7 +232,10 @@ fn reference(text: &str) -> Option<Reference> {
     }
     let mut spellings = vec![text.to_string()];
     let mut rest = text;
-    while let Some((before, _)) = rest.rsplit_once(char::is_whitespace) {
+    // After the name come at most a few words.
+    while spellings.len() < 16
+        && let Some((before, _)) = rest.rsplit_once(char::is_whitespace)
+    {
         rest = before.trim_end();
         spellings.push(rest.to_string());
     }
@@ -167,7 +246,10 @@ fn reference(text: &str) -> Option<Reference> {
 }
 
 fn references(extension: &str, text: &str) -> Vec<Reference> {
-    let lines = text.split(['\n', '\r']).map(str::trim);
+    let lines = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| line.len() <= MAX_LINE_BYTES);
     let after_word = |line: &str, words: &[&str]| -> Option<Reference> {
         let end = line.find(|c: char| c.is_whitespace() || c == '"')?;
         let (word, rest) = line.split_at(end);
@@ -224,6 +306,9 @@ struct Unclear {
 #[derive(Default)]
 pub(super) struct Ownership {
     owners: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// File names wanted from storage that is not looked at: a pool there may
+    /// show a local file under another folder, but never under another name.
+    elsewhere: BTreeMap<String, BTreeSet<PathBuf>>,
     unclear: Vec<Unclear>,
 }
 
@@ -237,6 +322,9 @@ impl Ownership {
     /// The descriptors that need, or may need, this file.
     pub(super) fn of(&self, path: &Path) -> BTreeSet<PathBuf> {
         let mut owners = self.owners.get(&key(path)).cloned().unwrap_or_default();
+        if let Some(more) = self.elsewhere.get(&file_key(path)) {
+            owners.extend(more.iter().cloned());
+        }
         let disc_file = DISC_FILE_EXTENSIONS.contains(&lower_extension(path).as_str());
         for unclear in &self.unclear {
             if (unclear.everything || disc_file)
@@ -254,7 +342,14 @@ impl Ownership {
         is_descriptor(path) || !self.of(path).is_empty()
     }
 
-    fn read_descriptor(&mut self, path: &Path, owner: &Path, map: &StorageMap) -> Vec<PathBuf> {
+    /// Records what a descriptor needs and returns the sheets it names.
+    fn read_descriptor(
+        &mut self,
+        path: &Path,
+        owner: &Path,
+        map: &StorageMap,
+        stop: &dyn Fn() -> bool,
+    ) -> Vec<PathBuf> {
         let extension = lower_extension(path);
         for (companion, descriptor) in PAIRED_EXTENSIONS {
             if *descriptor == extension {
@@ -273,9 +368,17 @@ impl Ownership {
             return Vec::new();
         };
         let found = references(&extension, &text);
-        let mut certain = utf8 && (!found.is_empty() || is_playlist(path));
+        let whole = found.len() <= MAX_REFERENCES
+            && text
+                .split(['\n', '\r'])
+                .all(|line| line.trim().len() <= MAX_LINE_BYTES);
+        let mut certain = utf8 && whole && (!found.is_empty() || is_playlist(path));
         let mut named = Vec::new();
-        for reference in found {
+        let mut sheets = Vec::new();
+        for reference in found.into_iter().take(MAX_REFERENCES) {
+            if stop() {
+                return sheets;
+            }
             let mut candidates = Vec::new();
             for spelling in &reference.spellings {
                 for text in [spelling.clone(), spelling.replace('\\', "/")] {
@@ -298,15 +401,28 @@ impl Ownership {
             let mut present = false;
             let mut reached = Vec::new();
             for candidate in &candidates {
-                match resolved(candidate, map) {
-                    Reached::Nothing => {}
-                    Reached::Unknown => {
+                let trail = follow(candidate, map);
+                reached.extend(trail.names);
+                match trail.end {
+                    Leads::To(real) => {
+                        present = true;
+                        if is_descriptor(&real) || is_descriptor(candidate) {
+                            sheets.push(clean(candidate));
+                            sheets.push(real.clone());
+                        }
+                        reached.push(real);
+                    }
+                    Leads::Nowhere(path) => reached.push(path),
+                    Leads::Away(name) => {
+                        certain = false;
+                        self.elsewhere
+                            .entry(file_key(&name))
+                            .or_default()
+                            .insert(owner.to_path_buf());
+                    }
+                    Leads::Unknown => {
                         present = true;
                         certain = false;
-                    }
-                    Reached::Paths(paths) => {
-                        present |= std::fs::symlink_metadata(candidate).is_ok();
-                        reached.extend(paths);
                     }
                 }
             }
@@ -329,7 +445,7 @@ impl Ownership {
         if !certain {
             self.unclear(folder, path, owner);
         }
-        named
+        sheets
     }
 
     fn unclear(&mut self, folder: PathBuf, descriptor: &Path, owner: &Path) {
@@ -340,20 +456,25 @@ impl Ownership {
         });
     }
 
-    fn add(&mut self, descriptor: &Path, map: &StorageMap) {
-        // A descriptor on remote storage is not opened: see `descriptor_text`.
-        let mut seen = BTreeSet::from([descriptor.to_path_buf()]);
+    /// Reads a descriptor and the sheets it leads to, each once.
+    fn add(&mut self, descriptor: &Path, map: &StorageMap, stop: &dyn Fn() -> bool) {
+        let mut seen = BTreeSet::from([clean(descriptor)]);
         let mut waiting = vec![descriptor.to_path_buf()];
         while let Some(path) = waiting.pop() {
-            for named in self.read_descriptor(&path, descriptor, map) {
-                // A playlist of sheets needs what the sheets need.
-                if is_descriptor(&named)
-                    && map.class_of(&named).is_comparable()
-                    && std::fs::symlink_metadata(&named).is_ok()
-                    && seen.insert(named.clone())
-                {
-                    waiting.push(named);
+            if stop() {
+                return;
+            }
+            for sheet in self.read_descriptor(&path, descriptor, map, stop) {
+                if !is_descriptor(&sheet) || seen.contains(&sheet) {
+                    continue;
                 }
+                if seen.len() >= MAX_SHEETS_PER_DESCRIPTOR {
+                    let folder = descriptor.parent().unwrap_or(Path::new("/"));
+                    self.unclear(folder.to_path_buf(), descriptor, descriptor);
+                    return;
+                }
+                seen.insert(sheet.clone());
+                waiting.push(sheet);
             }
         }
     }
@@ -363,60 +484,17 @@ fn latin1(text: &str) -> Option<Vec<u8>> {
     text.chars().map(|c| u8::try_from(c).ok()).collect()
 }
 
-/// Where a name really leads, through linked files and linked folders.
-enum Reached {
-    Nothing,
-    Paths(Vec<PathBuf>),
-    /// It is there, but where it leads is not known.
-    Unknown,
-}
-
-fn resolved(candidate: &Path, map: &StorageMap) -> Reached {
-    // The kernel resolves `..` after following links, so both readings count.
-    if !map.class_of(&clean(candidate)).is_comparable() {
-        return Reached::Nothing;
-    }
-    if std::fs::symlink_metadata(candidate).is_ok() {
-        let mut paths = link_targets(candidate, map);
-        if paths.iter().any(|path| !map.class_of(path).is_comparable()) {
-            return Reached::Paths(paths);
-        }
-        return match std::fs::canonicalize(candidate) {
-            Ok(real) => {
-                paths.push(real);
-                Reached::Paths(paths)
-            }
-            Err(_) => Reached::Unknown,
-        };
-    }
-    // Not there (or spelled differently): where it would be.
-    match (candidate.parent(), candidate.file_name()) {
-        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
-            Ok(real) => Reached::Paths(vec![real.join(name)]),
-            Err(_) => Reached::Nothing,
-        },
-        _ => Reached::Nothing,
-    }
-}
-
 /// A descriptor's text, and whether it is certain. `None`: not readable here.
 fn descriptor_text(path: &Path, map: &StorageMap) -> Option<(String, bool)> {
-    if !map.class_of(path).is_comparable() {
+    let Leads::To(real) = follow(path, map).end else {
         return None;
-    }
-    if std::fs::symlink_metadata(path).ok()?.is_symlink()
-        && link_targets(path, map)
-            .iter()
-            .any(|target| !map.class_of(target).is_comparable())
-    {
-        return None;
-    }
+    };
     // Never open a FIFO or device.
-    if !std::fs::metadata(path).ok()?.is_file() {
+    if !std::fs::symlink_metadata(&real).ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    std::fs::File::open(real)
         .ok()?
         .take(MAX_DESCRIPTOR_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -437,6 +515,8 @@ fn descriptor_text(path: &Path, map: &StorageMap) -> Option<(String, bool)> {
 pub(super) struct Dependencies {
     pub(super) ownership: Ownership,
     links: BTreeMap<PathBuf, PathBuf>,
+    /// Links into a pool, by the file name they lead to.
+    pooled: BTreeMap<String, PathBuf>,
 }
 
 impl Dependencies {
@@ -486,26 +566,43 @@ impl Dependencies {
             if stop() {
                 return None;
             }
-            ownership.add(descriptor, map);
+            ownership.add(descriptor, map, stop);
         }
         let mut targets = BTreeMap::new();
+        let mut pooled = BTreeMap::new();
         for link in &links {
             if stop() {
                 return None;
             }
-            for target in link_targets(link, map) {
+            let trail = follow(link, map);
+            for target in trail.names {
                 targets.entry(target).or_insert_with(|| link.clone());
             }
+            match trail.end {
+                Leads::To(real) => {
+                    targets.entry(real).or_insert_with(|| link.clone());
+                }
+                Leads::Away(name) if map.may_show_local_files(&name) => {
+                    pooled
+                        .entry(file_key(&name))
+                        .or_insert_with(|| link.clone());
+                }
+                _ => {}
+            }
         }
-        Some(Self {
+        // A descriptor whose reading was stopped is not complete.
+        (!stop()).then_some(Self {
             ownership,
             links: targets,
+            pooled,
         })
     }
 
-    /// A link that leads to this file.
+    /// A link that leads to this file, or through a pool to one of its name.
     pub(super) fn linked_from(&self, path: &Path) -> Option<&PathBuf> {
-        self.links.get(path)
+        self.links
+            .get(path)
+            .or_else(|| self.pooled.get(&file_key(path)))
     }
 }
 
@@ -648,6 +745,103 @@ mod tests {
         );
         put(temp.path(), b"games/psx/Game.m3u", line.as_bytes());
         assert!(covered(&disc));
+    }
+
+    /// `name` under `root` is a pool; everything else is local.
+    fn pool(root: &Path, kind: &str) -> StorageMap {
+        StorageMap::from_mountinfo(&format!(
+            "1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 0:5 / {}/pool rw - {kind} p rw\n",
+            root.display()
+        ))
+    }
+
+    #[test]
+    fn a_name_that_leads_into_a_pool_protects_the_file_behind_it() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let map = pool(temp.path(), "fuse.mergerfs");
+        let check = |subject: &Path, library: &[PathBuf]| {
+            Dependencies::read([subject].into_iter(), library, &map, &|| false).unwrap()
+        };
+        let disc = put(temp.path(), b"local/psx/.multi/Disc 1.chd", b"x");
+        let line = format!("{}/pool/psx/.multi/Disc 1.chd\n", temp.path().display());
+        let near = put(temp.path(), b"local/psx/Game.m3u", line.as_bytes());
+        assert!(check(&disc, &[]).ownership.covers(&disc));
+        std::fs::remove_file(near).unwrap();
+        // From a playlist in quite another folder.
+        let far = put(temp.path(), b"lists/a/b/Game.m3u", line.as_bytes());
+        assert!(check(&disc, &[far]).ownership.covers(&disc));
+
+        // Through a linked folder, from a sheet.
+        let track = put(temp.path(), b"local/cd/store/t.iso", b"x");
+        symlink(
+            temp.path().join("pool/cd/store"),
+            temp.path().join("local/cd/disc"),
+        )
+        .unwrap();
+        put(
+            temp.path(),
+            b"local/cd/Game.cue",
+            b"FILE \"disc/t.iso\" BINARY\n",
+        );
+        assert!(check(&track, &[]).ownership.covers(&track));
+
+        // A library link into the pool; one into an archive mount is no local file.
+        let rom = put(temp.path(), b"local/n64/Game.z64", b"x");
+        let link = temp.path().join("link.z64");
+        symlink(temp.path().join("pool/n64/Game.z64"), &link).unwrap();
+        let links = [link.clone()];
+        assert_eq!(check(&rom, &links).linked_from(&rom), Some(&link));
+        let remote = pool(temp.path(), "fuse.rclone");
+        let found =
+            Dependencies::read([rom.as_path()].into_iter(), &links, &remote, &|| false).unwrap();
+        assert_eq!(found.linked_from(&rom), None);
+    }
+
+    #[test]
+    fn odd_playlists_and_sheets_end_quickly_and_protect() {
+        let temp = tempfile::tempdir().unwrap();
+        let disc = put(temp.path(), b"a/Disc.chd", b"x");
+        let names = ["a/A.m3u", "b/B.m3u", "c/C.m3u"];
+        for name in names {
+            let body: String = names
+                .iter()
+                .filter(|other| **other != name)
+                .map(|other| format!("../{other}\n"))
+                .collect();
+            put(temp.path(), name.as_bytes(), body.as_bytes());
+        }
+        // A linked folder that contains itself gives endless spellings.
+        std::os::unix::fs::symlink(".", temp.path().join("a/loop")).unwrap();
+        put(temp.path(), b"a/L.m3u", b"loop/L.m3u\nloop/loop/L.m3u\n");
+        put(
+            temp.path(),
+            b"a/Big.cue",
+            format!("FILE {}\n", "a ".repeat(300_000)).as_bytes(),
+        );
+        put(
+            temp.path(),
+            b"a/Many.m3u",
+            "x.chd\n".repeat(100_000).as_bytes(),
+        );
+        let started = std::time::Instant::now();
+        assert!(covered(&disc));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        // Stopping stops, also in the middle of a descriptor.
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 5
+        };
+        assert!(
+            Dependencies::read(
+                [disc.as_path()].into_iter(),
+                &[],
+                &StorageMap::load(),
+                &stop
+            )
+            .is_none()
+        );
     }
 
     #[test]
