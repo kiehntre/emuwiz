@@ -15,6 +15,14 @@ pub(super) struct NameHint {
     pub game: Option<String>,
 }
 
+impl NameHint {
+    pub fn is_whdload(&self) -> bool {
+        self.game
+            .as_deref()
+            .is_some_and(|game| game.starts_with("w\u{0}"))
+    }
+}
+
 pub(super) fn name_hint(game: &GameInput, platform: &str) -> NameHint {
     let stem = without_copy_number(&game.file_stem);
     let mut tokens = edition_tokens(stem);

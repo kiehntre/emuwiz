@@ -592,7 +592,7 @@ struct Draft<'a> {
 }
 
 /// Systems whose names are never used to suggest a group.
-fn no_suggestions(platform: &str) -> bool {
+pub fn no_suggestions(platform: &str) -> bool {
     // Arcade sets are grouped by MAME data only. ZX Spectrum name grouping
     // waits for catalogue identification (owner decision 2026-11-28).
     platform.eq_ignore_ascii_case("arcade") || platform.eq_ignore_ascii_case("zx spectrum")
@@ -879,6 +879,8 @@ fn place_verified<'a>(
 struct Placements {
     /// By game title: every group it could mean.
     titles: HashMap<(String, String), BTreeSet<String>>,
+    /// By whole WHDLoad name: groups with a checked file of that name.
+    whdload: HashMap<(String, String), BTreeSet<String>>,
     /// By a catalogue's main release.
     roots: HashMap<(String, String), BTreeSet<String>>,
     /// By whole file name and size: checked files with that name.
@@ -910,8 +912,18 @@ impl Placements {
             for placed in &draft.placed {
                 let title = names::title_key(&placed.display, &placed.tokens);
                 found.title(&draft.platform, title.as_ref(), key);
+                let hint = names::name_hint(placed.input, &draft.platform);
+                // A WHDLoad name is the file's own; the catalogue names it
+                // otherwise.
+                if hint.is_whdload() {
+                    found.title(&draft.platform, hint.game.as_ref(), key);
+                    found
+                        .whdload
+                        .entry((draft.platform.clone(), hint.copy.clone()))
+                        .or_default()
+                        .insert(key.clone());
+                }
                 if let Some(size) = placed.input.size {
-                    let hint = names::name_hint(placed.input, &draft.platform);
                     found
                         .files
                         .entry((draft.platform.clone(), hint.copy, size))
@@ -1040,7 +1052,19 @@ fn place_suggested<'a>(
         let whole_name = format!("s\u{0}{platform}\u{0}n\u{0}{}", hint.copy);
         let (group, alone) = match (&hint.game, groups) {
             _ if ambiguous => (whole_name, Alone::Ambiguous),
-            (_, Some(found)) if found.len() > 1 => (whole_name, Alone::Ambiguous),
+            (_, Some(found)) if found.len() > 1 => {
+                // Other versions of it are checked apart: only its own name
+                // can say which.
+                let own = placements
+                    .whdload
+                    .get(&(platform.to_string(), hint.copy.clone()))
+                    .filter(|own| hint.is_whdload() && own.len() == 1)
+                    .and_then(|own| own.first().cloned());
+                match own {
+                    Some(group) => (group, Alone::OnlyEdition),
+                    None => (whole_name, Alone::Ambiguous),
+                }
+            }
             (_, Some(found)) => (
                 found.first().cloned().unwrap_or(whole_name),
                 Alone::OnlyEdition,

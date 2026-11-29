@@ -186,7 +186,7 @@ pub fn load_evidence(
 }
 
 /// Longest reading catalogues for names may take.
-const NAMES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const NAMES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// The installed catalogues that link releases, by the systems in `platforms`
 /// their own headers name. Only their entry names and links are used, and
@@ -233,7 +233,7 @@ pub fn load_name_catalogues(
                         .contains(&system.as_str())
             })
             .collect();
-        if systems.is_empty() || names[0].contains("TOSEC") {
+        if systems.is_empty() || names[0].contains("TOSEC") || !says_links(&source.path) {
             continue;
         }
         let Ok(outcome) = crate::dat::parsers::parse_dat_file(&source.path, Default::default())
@@ -261,6 +261,31 @@ pub fn load_name_catalogues(
         }
     }
     Some(found)
+}
+
+/// Whether the file names any parent at all. Most catalogues do not, and need
+/// not be parsed.
+fn says_links(path: &Path) -> bool {
+    use std::io::Read;
+    const WORD: &[u8] = b"cloneof";
+    let Ok(mut file) = crate::launch::process_spawn::open_regular_file_nonblocking(path) else {
+        return false;
+    };
+    let mut buffer = vec![0; 1 << 20];
+    let mut kept = 0;
+    loop {
+        match file.read(&mut buffer[kept..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => {
+                let end = kept + read;
+                if buffer[..end].windows(WORD.len()).any(|word| word == WORD) {
+                    return true;
+                }
+                kept = end.min(WORD.len() - 1);
+                buffer.copy_within(end - kept..end, 0);
+            }
+        }
+    }
 }
 
 /// The catalogue's own name, from the first few KB only.

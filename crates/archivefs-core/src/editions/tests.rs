@@ -1845,3 +1845,29 @@ fn suggested_only(games: &[GameInput], evidence: &Evidence) -> EditionIndex {
         },
     )
 }
+
+#[test]
+fn a_whdload_file_joins_the_checked_one_with_its_name() {
+    let mut games = vec![
+        verified(1, "Amiga", "w", "Base Jumpers"),
+        verified(2, "Amiga", "w", "Base Jumpers 2.1"),
+        sized(3, "Amiga", "/a/BaseJumpers_v1.0.hdf", 9),
+        sized(4, "Amiga", "/a/BaseJumpers_v2.1.hdf", 9),
+        sized(5, "Amiga", "/a/BaseJumpers_v3.0.hdf", 9),
+    ];
+    games[0].file_stem = "BaseJumpers_v1.0".into();
+    games[1].file_stem = "BaseJumpers_v2.1".into();
+    let flat = Evidence {
+        catalogues: HashMap::from([(
+            "w".to_string(),
+            Catalogue::from_games(
+                "W".into(),
+                &[entry("Base Jumpers", None), entry("Base Jumpers 2.1", None)],
+            ),
+        )]),
+        ..Evidence::default()
+    };
+    let on = suggested(&games, &flat);
+    assert!(together(&on, 1, 3) && together(&on, 2, 4) && !together(&on, 1, 2));
+    assert_eq!(on.alone_reason(5), Some(Alone::Ambiguous));
+}

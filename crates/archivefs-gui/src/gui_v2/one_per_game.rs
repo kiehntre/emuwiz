@@ -473,7 +473,10 @@ fn build(
             let systems: HashSet<String> = library
                 .games
                 .iter()
-                .filter(|game| game.platform != UNKNOWN_PLATFORM)
+                .filter(|game| {
+                    game.platform != UNKNOWN_PLATFORM
+                        && !archivefs_core::editions::no_suggestions(&game.platform)
+                })
                 .map(|game| game.platform.clone())
                 .collect();
             with_names.name_catalogues = load::load_name_catalogues(
