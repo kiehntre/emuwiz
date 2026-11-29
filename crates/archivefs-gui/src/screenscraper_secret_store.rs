@@ -379,19 +379,34 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Writes a script to run, from a process of its own. If this process
+    /// wrote it, a process another test starts at that moment would hold a
+    /// copy of the writable descriptor until it execs, and running the script
+    /// meanwhile fails with "Text file busy" (ETXTBSY).
+    fn write_script(path: &Path, body: &str) {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), body.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+
     fn fake_store() -> (tempfile::TempDir, SecretStore) {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("secret-tool");
         let record = root.path().join("record");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$1\" in\n store) cat > '{}' ;;\n lookup) cat '{}' 2>/dev/null ;;\n clear) rm -f '{}' ;;\nesac\n",
-                record.display(), record.display(), record.display()
+                record.display(),
+                record.display(),
+                record.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         (root, SecretStore::new(&script))
     }
 
@@ -453,12 +468,10 @@ mod tests {
     fn service_failure_after_clear_is_not_reported_as_verified_removal() {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("secret-tool");
-        std::fs::write(
+        write_script(
             &script,
             "#!/bin/sh\ncase \"$1\" in\n lookup) echo service-unavailable >&2; exit 1 ;;\n clear) exit 0 ;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let store = SecretStore::new(&script);
         assert_eq!(store.load().unwrap_err(), StoreError::Failed);
         assert_eq!(store.forget().unwrap_err(), StoreError::Failed);
