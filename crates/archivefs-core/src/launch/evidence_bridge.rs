@@ -715,6 +715,38 @@ pub fn launch_content_ref_for_zipped_cartridge(
 /// Provenance text marking content that must be extracted before launch.
 pub const ZIPPED_CARTRIDGE_PROVENANCE: &str = "zipped cartridge: its single verified ROM member is extracted to a private temporary file when you press Play";
 
+/// Provenance text marking content Play mounts read-only (nothing unpacked).
+pub const MOUNTED_ARCHIVE_PROVENANCE: &str =
+    "archived game: the archive is mounted read-only when you press Play; nothing is unpacked";
+
+/// Content served from a temporary place for one launch: RetroArch only, and
+/// only with save folders of its own.
+pub fn is_staged_provenance(provenance: &str) -> bool {
+    matches!(
+        provenance,
+        ZIPPED_CARTRIDGE_PROVENANCE | MOUNTED_ARCHIVE_PROVENANCE
+    )
+}
+
+/// The launch content of an archive the caller found mountable for its
+/// system ([`crate::archive_mount_stage::mounted_member_fits`]).
+pub fn launch_content_ref_for_mounted_archive(path: &Path) -> LaunchContentRef {
+    let disc = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    LaunchContentRef {
+        kind: Some(if disc {
+            LaunchContentKind::OpticalDisc
+        } else {
+            LaunchContentKind::Cartridge
+        }),
+        container: Some(LaunchContainerKind::PlainFile),
+        resolved_path: Some(path.to_path_buf()),
+        requires_mount: false,
+        provenance: MOUNTED_ARCHIVE_PROVENANCE.to_string(),
+    }
+}
+
 pub fn launch_content_ref_from_archive_record(
     record: &ArchiveRecord,
     resolved_member_path: Option<&Path>,

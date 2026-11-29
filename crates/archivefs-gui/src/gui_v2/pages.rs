@@ -411,6 +411,9 @@ impl App {
                 }
             });
         });
+        // Just above the status bar, on every page except the finder's own:
+        // a running (or closing) Cheat Finder session is never hidden.
+        self.cheat_finder_banner(context);
         // Classic: the header spans the window. Simple: the sidebar runs the
         // full height and the header starts beside it, so it is added first.
         if !self.simple.simple_navigation() {
@@ -718,6 +721,7 @@ impl App {
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
+                        Route::CheatFinder(game) => self.cheat_finder(ui, game),
                         Route::Section(Section::Check) => self.check_games(ui, None),
                         Route::QuickRename => self.quick_rename(ui),
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
@@ -877,6 +881,7 @@ impl App {
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
             Route::Section(Section::Emulators) => GuidancePage::EmulatorSetup,
+            Route::CheatFinder(_) => GuidancePage::CheatFinder,
             // No page-specific guidance: show none rather than an unrelated tip.
             _ => return None,
         };
@@ -899,6 +904,7 @@ impl App {
             Route::Section(Section::Activity) => {
                 context.evidence.jobs_running = Some(self.activity.running());
             }
+            Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}
         }
         Some(context)
@@ -3623,6 +3629,40 @@ impl App {
     }
 
     fn mods_page(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
+        let now = std::time::Instant::now();
+        if self.mods.poll_finder_offer(now) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(id) = game_id.filter(|id| self.mods.finder_offer_needed(*id, now)) {
+            // Read only, no process: does the launched core match a finder
+            // profile? The launch request is looked up here (in memory);
+            // the file checks run on their own thread. An answer is kept for
+            // this game; "could not tell yet" (the game's launch check has
+            // not finished) is asked again after a short wait.
+            let revalidate = self.mods.take_finder_offer_revalidate(id);
+            match self.finder_launch_request(ui.ctx(), id, revalidate) {
+                Ok(request) => {
+                    self.mods.start_finder_offer_check(id, move || {
+                        crate::gui_v2::cheat_finder_page::launch::resolve_launch(request)
+                            .ok()
+                            .map(|paths| {
+                                !matches!(
+                                    archivefs_core::cheat_finder::profiles::for_core(&paths.core),
+                                    archivefs_core::cheat_finder::profiles::CoreProfiles::NoProfile
+                                )
+                            })
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(_) => {
+                    self.mods.set_finder_offer(id, None, now);
+                    ui.ctx()
+                        .request_repaint_after(crate::gui_v2::mods::FINDER_OFFER_RETRY);
+                }
+            }
+        }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self
             .native_workflows

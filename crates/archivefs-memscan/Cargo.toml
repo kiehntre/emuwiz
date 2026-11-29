@@ -1,0 +1,9 @@
+[package]
+name = "archivefs-memscan"
+version.workspace = true
+edition.workspace = true
+description = "Emulator-agnostic, read-only memory snapshot and scan engine for the EmuWiz Cheat Finder"
+
+# No dependencies on purpose: the engine does no I/O and knows nothing about
+# emulators. Transports and adapters live in archivefs-core.
+[dependencies]

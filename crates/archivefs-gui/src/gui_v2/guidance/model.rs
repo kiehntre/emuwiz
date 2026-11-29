@@ -185,6 +185,8 @@ pub(crate) enum GuidancePage {
     Settings,
     /// Added with the design scripts (29); no GUI route maps to it yet.
     Duplicates,
+    /// The Cheat Finder page (Find a value), outside the numbered design set.
+    CheatFinder,
 }
 
 /// A next step Mr Wiz can *offer*. Typed identifiers only: the engine never
@@ -385,6 +387,8 @@ pub(crate) enum FactKind {
     LaunchFailed,
     NoGameSelected,
     CheatsNoneKnown,
+    /// The Cheat Finder page is open for a game (its search only reads).
+    CheatFinderReadOnly,
     PatchBaseMismatch,
     PatchRevisionMismatchKnown,
     ConversionPreviewAvailable,
@@ -513,6 +517,7 @@ impl FactKind {
             },
             Self::NoGameSelected => F::NoGameSelected,
             Self::CheatsNoneKnown => F::CheatsNoneKnown,
+            Self::CheatFinderReadOnly => F::CheatFinderReadOnly,
             Self::PatchBaseMismatch => F::PatchBaseMismatch,
             Self::PatchRevisionMismatchKnown => F::PatchRevisionMismatchKnown,
             Self::ConversionPreviewAvailable => F::ConversionPreviewAvailable {
@@ -646,6 +651,7 @@ pub(crate) enum GuidanceFact {
     },
     NoGameSelected,
     CheatsNoneKnown,
+    CheatFinderReadOnly,
     PatchBaseMismatch,
     PatchRevisionMismatchKnown,
     ConversionPreviewAvailable {
@@ -754,6 +760,7 @@ impl GuidanceFact {
             F::LaunchFailed { .. } => K::LaunchFailed,
             F::NoGameSelected => K::NoGameSelected,
             F::CheatsNoneKnown => K::CheatsNoneKnown,
+            F::CheatFinderReadOnly => K::CheatFinderReadOnly,
             F::PatchBaseMismatch => K::PatchBaseMismatch,
             F::PatchRevisionMismatchKnown => K::PatchRevisionMismatchKnown,
             F::ConversionPreviewAvailable { .. } => K::ConversionPreviewAvailable,

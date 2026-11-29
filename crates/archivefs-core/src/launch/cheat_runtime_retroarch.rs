@@ -572,7 +572,7 @@ pub fn preflight_and_launch_retroarch_with_cheats(
     launch_id: &str,
 ) -> Result<RetroArchCheatLaunch, RetroArchCheatLaunchError> {
     if !cheats.selections.is_empty()
-        && crate::zip_cartridge_stage::is_zipped_cartridge_request(
+        && crate::archive_mount_stage::is_staged_request(
             &request.selected_content_path,
             &request.expected_platform_id,
         )
@@ -580,7 +580,7 @@ pub fn preflight_and_launch_retroarch_with_cheats(
         return Err(RetroArchCheatLaunchError::Preflight(
             super::execution::LaunchPreflightError {
                 kind: super::execution::LaunchPreflightErrorKind::ContentRequiresMount,
-                detail: "cheats are not supported for a zipped cartridge".into(),
+                detail: "cheats are not supported for a game inside an archive".into(),
             },
         ));
     }
