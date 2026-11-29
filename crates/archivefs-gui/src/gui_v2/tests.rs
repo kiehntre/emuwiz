@@ -93,6 +93,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
         big_picture: None,
@@ -3486,6 +3487,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             classic_view: false,
             ui_scale: 1.0,
             collection_sort: Default::default(),
+            one_per_game: Default::default(),
         },
     )
     .unwrap();

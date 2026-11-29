@@ -3303,6 +3303,8 @@ impl App {
                 self.go(Route::Game(other));
             }
         }
+        ui.add_space(theme::SPACE_SM);
+        self.editions_panel(ui, game);
         // Amiga format, machine and readiness; links only, never Play.
         if super::amiga_game::machine(game).is_some() {
             ui.add_space(theme::SPACE_SM);

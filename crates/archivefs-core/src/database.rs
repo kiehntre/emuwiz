@@ -102,6 +102,7 @@ mod amiga_adf_identity_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_inventory;
+mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
 mod gdi_disc_tests;
@@ -3156,7 +3157,7 @@ fn now_unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn now_utc_string() -> String {
+pub(crate) fn now_utc_string() -> String {
     format_unix_timestamp_utc(now_unix_seconds())
 }
 

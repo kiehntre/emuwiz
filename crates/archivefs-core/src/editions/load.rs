@@ -1,0 +1,221 @@
+//! Reads what grouping needs. Nothing is written and nothing is hashed. No game
+//! file is opened; of a BIOS or device zip only its file list is read.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use super::arcade::{Holdings, InstalledMame, SetFiles, parse_sha1};
+use super::{ArcadeSet, ArcadeSetFile, Catalogue, Evidence};
+use crate::dat::configured_catalogues::ConfiguredCatalogue;
+use crate::dat::model::DatEcosystem;
+use crate::dat::set::SetState;
+use crate::{Database, Result};
+
+/// TOSEC publishes no links between releases, so its catalogues are not read.
+fn publishes_links(catalogue: &ConfiguredCatalogue) -> bool {
+    !catalogue
+        .display_name
+        .to_ascii_uppercase()
+        .contains("TOSEC")
+}
+
+/// The MAME EmuWiz launches, and the folders it would search.
+#[derive(Debug, Clone)]
+pub struct MameSetup {
+    pub executable: std::path::PathBuf,
+    pub roots: Vec<std::path::PathBuf>,
+}
+
+/// Reads the catalogues the verified files point at, and MAME's own data.
+/// `cancelled` is asked between catalogues.
+pub fn load_evidence(
+    database: &Path,
+    sources: &HashMap<String, ConfiguredCatalogue>,
+    wanted: &HashSet<String>,
+    mame: Option<&MameSetup>,
+    missing: &HashSet<i64>,
+    cancelled: &(dyn Fn() -> bool + '_),
+) -> Result<Evidence> {
+    let mut evidence = Evidence::default();
+    let mut wanted: Vec<&String> = wanted.iter().collect();
+    wanted.sort();
+    for id in wanted {
+        if cancelled() {
+            return Ok(evidence);
+        }
+        let Some(source) = sources.get(id).filter(|source| publishes_links(source)) else {
+            continue;
+        };
+        match crate::dat::parsers::parse_dat_file(&source.path, Default::default()) {
+            Ok(outcome) => {
+                if matches!(
+                    outcome.dat.source.ecosystem,
+                    DatEcosystem::Tosec | DatEcosystem::MAMEArcade
+                ) {
+                    continue;
+                }
+                let name = outcome
+                    .dat
+                    .source
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| source.display_name.clone());
+                evidence
+                    .catalogues
+                    .insert(id.clone(), Catalogue::from_games(name, &outcome.dat.games));
+            }
+            Err(error) => evidence.notes.push(format!(
+                "{} could not be read, so its games are not grouped: {error}",
+                source.display_name
+            )),
+        }
+    }
+    if cancelled() {
+        return Ok(evidence);
+    }
+    let database = Database::open_read_only(database)?;
+    let mut conflicting = HashSet::new();
+    for (state, complete) in [(SetState::Complete, true), (SetState::Incomplete, false)] {
+        for result in database.set_audit_results_by_state(&state)? {
+            let Some(archive) = result.archive_id else {
+                continue;
+            };
+            if result.stale || result.ecosystem != Some(DatEcosystem::MAMEArcade) {
+                continue;
+            }
+            let file = ArcadeSetFile {
+                set_name: result.game_name,
+                complete,
+                dependencies: matches!(
+                    result.dependency_state,
+                    crate::dat::dependency::DependencyState::Satisfied
+                        | crate::dat::dependency::DependencyState::NotApplicable
+                ),
+            };
+            // Two audits that name different sets settle nothing.
+            match evidence.arcade_files.get(&archive) {
+                Some(existing) if *existing != file => {
+                    conflicting.insert(archive);
+                }
+                _ => {
+                    evidence.arcade_files.insert(archive, file);
+                }
+            }
+        }
+    }
+    for archive in conflicting {
+        evidence.arcade_files.remove(&archive);
+    }
+    if !evidence.arcade_files.is_empty() {
+        let (sets, mut observed) = database.arcade_edition_sets()?;
+        evidence.arcade_sets = sets;
+        // Only sets the library holds now can provide a file.
+        let held: HashSet<&str> = evidence
+            .arcade_files
+            .iter()
+            .filter(|(id, _)| !missing.contains(id))
+            .map(|(_, file)| file.set_name.as_str())
+            .collect();
+        observed.retain(|set, _| held.contains(set.as_str()));
+        if let Some(setup) = mame {
+            match InstalledMame::query(&setup.executable, cancelled) {
+                Ok(installed) => {
+                    let holdings = Holdings::new(&observed, &setup.roots);
+                    evidence.arcade_checks = evidence
+                        .arcade_files
+                        .values()
+                        .map(|file| {
+                            (
+                                file.set_name.clone(),
+                                installed.check_set(&file.set_name, &holdings),
+                            )
+                        })
+                        .collect();
+                    evidence.installed_mame = Some(installed.version);
+                }
+                Err(error) => evidence.notes.push(format!(
+                    "The installed MAME could not be checked, so arcade versions are ranked by the catalogue's completeness only: {error}"
+                )),
+            }
+        }
+    }
+    Ok(evidence)
+}
+
+/// The few facts read from one stored MAME set record.
+#[derive(serde::Deserialize)]
+pub(crate) struct StoredSet {
+    logical_set_name: String,
+    description: Option<String>,
+    manufacturer: Option<String>,
+    clone_of: Option<String>,
+    #[serde(default)]
+    is_bios: bool,
+    #[serde(default)]
+    is_device: bool,
+    #[serde(default)]
+    dat_version: String,
+    #[serde(default)]
+    members: Vec<StoredMember>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredMember {
+    name: String,
+    checksum: Option<String>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    current_name: Option<String>,
+    #[serde(default)]
+    observed_sha1: Option<String>,
+}
+
+impl StoredSet {
+    /// The set's own files, as they were found.
+    pub(crate) fn observed(&self) -> SetFiles {
+        self.members
+            .iter()
+            .filter(|member| matches!(member.kind.as_str(), "Present" | "Extra"))
+            .map(|member| {
+                (
+                    member.current_name.as_ref().unwrap_or(&member.name).clone(),
+                    member.observed_sha1.as_deref().and_then(parse_sha1),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn into_set(self) -> (String, ArcadeSet) {
+        // Every member's catalogue checksum, or no anchor at all.
+        let mut members: Vec<String> = self
+            .members
+            .iter()
+            .filter_map(|member| {
+                let checksum = member.checksum.as_deref()?.trim();
+                (!checksum.is_empty())
+                    .then(|| format!("{} {}", member.name, checksum.to_ascii_lowercase()))
+            })
+            .collect();
+        members.sort();
+        let content = (!members.is_empty() && members.len() == self.members.len()).then(|| {
+            Sha256::digest(members.join("\n").as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        });
+        (
+            self.logical_set_name,
+            ArcadeSet {
+                description: self.description,
+                manufacturer: self.manufacturer,
+                clone_of: self.clone_of.filter(|parent| !parent.trim().is_empty()),
+                is_game: !self.is_bios && !self.is_device,
+                mame_version: self.dat_version,
+                content,
+            },
+        )
+    }
+}

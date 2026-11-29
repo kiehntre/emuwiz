@@ -18,6 +18,8 @@ pub struct CurrentLibraryDatEvidence {
     /// verdict (the same unchanged-file and current-source rules as above).
     /// Absent when two current rows disagree. Hashes only: never proof.
     pub current_hashes: HashMap<i64, crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// The catalogue entries behind each exact match in `exact`.
+    pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
 }
 
 /// Why one saved DAT row does, or does not, count as current evidence.
@@ -333,6 +335,20 @@ impl Database {
                         }
                     })
                     .or_insert(label);
+                // Only a match that names one entry says which release it is.
+                if let [entry] = saved.matched_entries.as_slice() {
+                    let entry = crate::editions::VerifiedEntry {
+                        source_id: source_id.clone(),
+                        game_name: entry.game_name.clone(),
+                        rom_name: entry.rom_name.clone(),
+                        sha1: saved.audited_hashes.sha1.clone(),
+                    };
+                    result
+                        .exact_entries
+                        .entry(archive_id)
+                        .or_default()
+                        .push(entry);
+                }
                 let hashes = &saved.audited_hashes;
                 match result.exact_hashes.get(&archive_id) {
                     None if !conflicting_hashes.contains(&archive_id) => {

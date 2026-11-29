@@ -1,0 +1,472 @@
+use super::*;
+use crate::gui_v2::backend::Preferences;
+use crate::gui_v2::library::Filter;
+use crate::gui_v2::tests::{archive, fixture, frame, text, text_bounds, text_pos};
+use archivefs_core::dat::model::DatGameEntry;
+use archivefs_core::editions::Catalogue;
+
+const SIZE: [f32; 2] = [1280.0, 800.0];
+const EUROPE: &str = "Zed (Europe)";
+const USA: &str = "Zed (USA)";
+const JAPAN: &str = "Biozed (Japan) (Ja)";
+
+/// 1 Europe (preferred), 2 USA, 3 Japan: one verified family. 4 another game.
+/// 5 and 6: unverified, alike by name only.
+fn library() -> Library {
+    let names = [
+        EUROPE,
+        USA,
+        JAPAN,
+        "Alpha (USA)",
+        "Yak (USA)",
+        "Yak (Japan)",
+    ];
+    let mut library = Library::new(
+        names
+            .iter()
+            .enumerate()
+            .map(|(at, name)| archive(at as i64 + 1, name, Some("SNES")))
+            .collect(),
+    );
+    library.edition_sources = Some(Arc::new(Sources {
+        verified: (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    vec![VerifiedEntry {
+                        source_id: "c".into(),
+                        game_name: names[id as usize - 1].into(),
+                        rom_name: None,
+                        sha1: Some(format!("{id:040}")),
+                    }],
+                )
+            })
+            .collect(),
+        ..Sources::default()
+    }));
+    library
+}
+
+fn evidence() -> Evidence {
+    let entry = |name: &str, parent: Option<&str>| DatGameEntry {
+        name: name.into(),
+        clone_of: parent.map(str::to_string),
+        ..DatGameEntry::default()
+    };
+    Evidence {
+        catalogues: HashMap::from([(
+            "c".to_string(),
+            Catalogue::from_games(
+                "Test Catalogue".into(),
+                &[
+                    entry(EUROPE, None),
+                    entry(USA, Some(EUROPE)),
+                    entry(JAPAN, Some(EUROPE)),
+                ],
+            ),
+        )]),
+        ..Evidence::default()
+    }
+}
+
+fn install(app: &mut App, view: ViewPreferences) {
+    app.one_per_game.view = view;
+    let sources = app.library.edition_sources.clone().unwrap();
+    let path = app.one_per_game.settings_path();
+    app.one_per_game.built = Some(
+        build(
+            &app.library,
+            sources,
+            Some(Arc::new(evidence())),
+            view.options(),
+            path,
+            &app.one_per_game.session.clone(),
+            &AtomicBool::new(false),
+        )
+        .unwrap(),
+    );
+    app.one_per_game.version += 1;
+}
+
+fn app_at(context: &egui::Context, settings: &std::path::Path, view: ViewPreferences) -> App {
+    let mut app = fixture(context);
+    app.simple.enabled = true;
+    app.library = Arc::new(library());
+    app.loaded = true;
+    app.router.current = Route::BrowsePlay;
+    app.one_per_game.settings = Some(Ok(settings.to_path_buf()));
+    install(&mut app, view);
+    app
+}
+
+const ON: ViewPreferences = ViewPreferences {
+    enabled: true,
+    suggested: false,
+    prefer_english_translations: false,
+};
+
+fn rows(app: &mut App, context: &egui::Context) -> Vec<i64> {
+    let base = app.browse_play_indices();
+    let rows = app.one_per_game_rows(context, base);
+    rows.iter()
+        .map(|at| app.library.games[*at].archive.id)
+        .collect()
+}
+
+fn settle(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.one_per_game.busy() {
+        assert!(std::time::Instant::now() < deadline);
+        let library = app.library.clone();
+        app.one_per_game.poll(&library);
+        std::thread::yield_now();
+    }
+}
+
+fn press(context: &egui::Context, app: &mut App, label: &str) {
+    context.style_mut(|style| style.animation_time = 0.0);
+    frame(context, app, SIZE);
+    let layout = frame(context, app, SIZE);
+    let point = text_bounds(&layout, label)
+        .first()
+        .unwrap_or_else(|| panic!("{label} not shown: {:?}", text(&layout)))
+        .center();
+    for pressed in [true, false] {
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into())),
+                events: vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |context| {
+                app.show(context);
+            },
+        );
+    }
+}
+
+#[test]
+fn all_games_is_the_default_and_lists_exactly_what_it_did() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    assert!(!ViewPreferences::default().enabled && !ViewPreferences::default().suggested);
+    let mut app = app_at(&context, &folder.path().join("p.json"), Default::default());
+    let base = app.browse_play_indices();
+    let shown = app.one_per_game_rows(&context, base.clone());
+    assert!(Arc::ptr_eq(&base, &shown));
+    assert_eq!(shown.len(), 6);
+    let layout = frame(&context, &mut app, SIZE);
+    assert!(text_pos(&layout, "One per Game").is_some());
+    assert!(text_pos(&layout, "versions").is_none());
+}
+
+#[test]
+fn one_row_per_game_and_every_version_one_click_away() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    let mut ids = rows(&mut app, &context);
+    ids.sort();
+    assert_eq!(ids, [1, 4, 5, 6], "suggested groups are off");
+    press(&context, &mut app, "3 versions +");
+    let mut ids = rows(&mut app, &context);
+    let lead = ids.iter().position(|id| *id == 1).unwrap();
+    let mut beside = ids[lead + 1..lead + 3].to_vec();
+    beside.sort();
+    assert_eq!(beside, [2, 3], "the other versions follow their game");
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    press(&context, &mut app, "3 versions –");
+    assert_eq!(rows(&mut app, &context).len(), 4);
+    // Both layouts draw it.
+    app.filter.list = true;
+    let tall = [1280.0, 1200.0];
+    frame(&context, &mut app, tall);
+    let layout = frame(&context, &mut app, tall);
+    assert!(
+        text_pos(&layout, "3 versions +").is_some(),
+        "{:?}",
+        text(&layout)
+    );
+}
+
+#[test]
+fn search_finds_a_game_by_any_of_its_versions() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    app.filter.search = "biozed".into();
+    assert_eq!(rows(&mut app, &context), [3]);
+    app.filter.search = "zed".into();
+    assert_eq!(rows(&mut app, &context), [1]);
+    // A second search never loses what expanding shows.
+    let index = app.one_per_game.index().unwrap().clone();
+    app.one_per_game.toggle_expanded(index.work(1).unwrap());
+    app.filter.search = "biozed".into();
+    let mut ids = rows(&mut app, &context);
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3]);
+}
+
+#[test]
+fn the_projection_keeps_every_game_reachable_and_never_repeats_one() {
+    let library = library();
+    let sources = library.edition_sources.clone().unwrap();
+    for suggested in [false, true] {
+        let options = Options {
+            suggested,
+            ..Options::default()
+        };
+        let index = build_index(&inputs(&library, &sources), &evidence(), options, &[]);
+        let base = library.filter(&Filter::default());
+        let all: HashSet<i64> = index.works.iter().map(work_key).collect();
+        let (shown, _) = project(&base, &library, &index, &HashSet::new());
+        assert_eq!(shown.len(), if suggested { 3 } else { 4 });
+        let (mut shown, _) = project(&base, &library, &index, &all);
+        shown.sort();
+        let mut every = base;
+        every.sort();
+        assert_eq!(shown, every);
+    }
+}
+
+#[test]
+fn a_choice_is_saved_shown_reset_and_survives_a_restart() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let settings = folder.path().join("edition_preferences.json");
+    let mut app = app_at(&context, &settings, ON);
+    let index = app.one_per_game.index().unwrap().clone();
+    let work = index.work(1).unwrap();
+    let japan = work.edition_of(3).unwrap();
+    let (work, edition) = preferences::pin_for(work, japan).unwrap();
+    app.one_per_game
+        .change_pin(work.clone(), Some(edition), &context);
+    settle(&mut app);
+    assert_eq!(
+        rows(&mut app, &context)
+            .iter()
+            .filter(|id| **id <= 3)
+            .collect::<Vec<_>>(),
+        [&3]
+    );
+    let layout = frame(&context, &mut app, SIZE);
+    assert!(text_pos(&layout, "Chosen · 3 versions +").is_some());
+    // A restart.
+    let mut again = app_at(&context, &settings, ON);
+    assert!(rows(&mut again, &context).contains(&3));
+    again.one_per_game.change_pin(work, None, &context);
+    settle(&mut again);
+    assert!(rows(&mut again, &context).contains(&1));
+    assert!(!rows(&mut again, &context).contains(&3));
+}
+
+#[test]
+fn an_unreadable_settings_file_is_said_and_left_alone() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let settings = folder.path().join("edition_preferences.json");
+    std::fs::write(&settings, "{broken").unwrap();
+    let mut app = app_at(&context, &settings, ON);
+    let layout = frame(&context, &mut app, SIZE);
+    let shown = text(&layout).join(" ");
+    assert!(shown.contains("could not be read"), "{shown}");
+    let index = app.one_per_game.index().unwrap().clone();
+    let (work, edition) = preferences::pin_for(index.work(1).unwrap(), 0).unwrap();
+    app.one_per_game.change_pin(work, Some(edition), &context);
+    settle(&mut app);
+    assert!(app.one_per_game.message.is_some());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{broken");
+}
+
+#[test]
+fn suggested_choices_last_for_the_session_and_write_nothing() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let settings = folder.path().join("edition_preferences.json");
+    let view = ViewPreferences {
+        suggested: true,
+        ..ON
+    };
+    let mut app = app_at(&context, &settings, view);
+    let at = app.one_per_game.index().unwrap().work_index(6).unwrap();
+    assert!(rows(&mut app, &context).contains(&5));
+    let layout = frame(&context, &mut app, SIZE);
+    assert!(text_pos(&layout, "Suggested · 2 versions +").is_some());
+    app.one_per_game.change_session(at, Some(6));
+    assert!(rows(&mut app, &context).contains(&6));
+    assert!(!rows(&mut app, &context).contains(&5));
+    app.one_per_game.change_session(at, None);
+    assert!(rows(&mut app, &context).contains(&5));
+    assert!(!settings.exists());
+}
+
+#[test]
+fn game_details_lists_every_version_with_its_evidence_in_every_mode() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    for view in [ViewPreferences::default(), ON] {
+        let mut app = app_at(&context, &folder.path().join("p.json"), view);
+        let game = app.library.game(2).unwrap().clone();
+        let mut strings = Vec::new();
+        let output = context.run(egui::RawInput::default(), |context| {
+            #[allow(deprecated)]
+            egui::CentralPanel::default().show(context, |ui| app.editions_panel(ui, &game));
+        });
+        strings.extend(text(&output));
+        let all = strings.join("\n");
+        for wanted in [
+            "Versions: 3 in 3 files",
+            "linked as one game by the catalogue Test Catalogue",
+            EUROPE,
+            USA,
+            JAPAN,
+            "Language not stated",
+            "Verified against its catalogue",
+            "Shown first because of its region: Europe.",
+            "Not shown first: another language",
+            "Choose this version",
+        ] {
+            assert!(all.contains(wanted), "{wanted}: {all}");
+        }
+        assert!(!all.contains("English"), "{all}");
+    }
+}
+
+#[test]
+fn favourites_and_big_picture_list_exact_files() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    // Big Picture and collections read this list, not the projection.
+    assert_eq!(app.browse_play_indices().len(), 6);
+}
+
+#[test]
+fn the_view_is_remembered_and_a_damaged_one_is_all_games() {
+    let mut saved = Preferences::default();
+    let text = serde_json::to_string(&saved).unwrap();
+    assert!(!text.contains("one_per_game"));
+    saved.one_per_game = ON;
+    let text = serde_json::to_string(&saved).unwrap();
+    let back: Preferences = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.one_per_game, ON);
+    let back: Preferences = serde_json::from_str(r#"{"one_per_game":{"later":1}}"#).unwrap();
+    assert_eq!(back.one_per_game, ViewPreferences::default());
+}
+
+#[test]
+fn counts_add_up_and_keep_evidence_apart() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    let index = app.one_per_game.index().unwrap().clone();
+    let counts = &index.systems["SNES"];
+    assert_eq!((counts.files, counts.rows), (6, 4));
+    assert_eq!(counts.grouped[&FileEvidence::Verified], 3);
+    assert_eq!(counts.alone.values().sum::<usize>(), 3);
+    app.one_per_game.counts_open = true;
+    frame(&context, &mut app, SIZE);
+    let layout = frame(&context, &mut app, SIZE);
+    for heading in [
+        "Catalogue families",
+        "Verified files",
+        "Arcade sets",
+        "By name",
+    ] {
+        assert!(text_pos(&layout, heading).is_some(), "{heading}");
+    }
+    press(&context, &mut app, "Close");
+    assert!(!app.one_per_game.counts_open);
+}
+
+#[test]
+fn an_arcade_set_shows_the_catalogue_and_the_installed_mame_apart() {
+    use archivefs_core::editions::arcade::ArcadeCheck;
+    use archivefs_core::editions::{ArcadeSet, ArcadeSetFile};
+    let library = Library::new(
+        (1..=2)
+            .map(|id| archive(id, &format!("set{id}"), Some("Arcade")))
+            .collect(),
+    );
+    let mut evidence = Evidence::default();
+    for (id, description, parent) in [(1, "Zed (Japan)", None), (2, "Zed (World)", Some("zed1"))] {
+        let set_name = format!("zed{id}");
+        evidence.arcade_sets.insert(
+            set_name.clone(),
+            ArcadeSet {
+                description: Some(description.into()),
+                clone_of: parent.map(str::to_string),
+                is_game: true,
+                mame_version: "0.174".into(),
+                ..ArcadeSet::default()
+            },
+        );
+        evidence.arcade_files.insert(
+            id,
+            ArcadeSetFile {
+                set_name,
+                complete: true,
+                dependencies: true,
+            },
+        );
+    }
+    let sources = Sources::default();
+    let panel = |evidence: &Evidence| {
+        let index = build_index(
+            &inputs(&library, &sources),
+            evidence,
+            Options::default(),
+            &[],
+        );
+        let work = &index.works[0];
+        let edition = &work.editions[work.shown()[0]];
+        (edition.name.clone(), arcade_text(evidence, edition))
+    };
+    let (name, text) = panel(&evidence);
+    assert!(name.contains("World"), "{name}");
+    assert!(text.contains("MAME 0.174 catalogue: every file of the set is here."));
+    assert!(text.contains("Installed MAME: not checked."), "{text}");
+    evidence.installed_mame = Some("0.264".into());
+    evidence.arcade_checks.insert(
+        "zed2".into(),
+        ArcadeCheck {
+            known: true,
+            runnable: true,
+            uses: ["zed1".to_string()].into(),
+            ..ArcadeCheck::default()
+        },
+    );
+    let (name, text) = panel(&evidence);
+    assert!(name.contains("World"));
+    for wanted in [
+        "Installed MAME 0.264: the files it needs were found. EmuWiz has not started it.",
+        "Also needs files from: zed1. Keep those sets.",
+    ] {
+        assert!(text.contains(wanted), "{text}");
+    }
+    assert!(!text.to_lowercase().contains("verified"));
+    evidence.arcade_checks.insert(
+        "zed1".into(),
+        ArcadeCheck {
+            known: true,
+            runnable: true,
+            ..ArcadeCheck::default()
+        },
+    );
+    evidence
+        .arcade_checks
+        .insert("zed2".into(), ArcadeCheck::default());
+    assert!(
+        panel(&evidence).0.contains("Japan"),
+        "a set this MAME does not know is not shown first"
+    );
+}

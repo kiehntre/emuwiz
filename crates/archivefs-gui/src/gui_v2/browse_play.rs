@@ -466,12 +466,14 @@ impl App {
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         self.browse_play_scope_bar(ui);
+        self.one_per_game_bar(ui);
         self.batch_selection
             .retain(|id| library.by_id.contains_key(&id));
         self.browse_play_batch_controls(ui, &library);
         ui.add_space(theme::SPACE_XS);
         self.browse_play_systems(ui, &library, !sort_in_toolbar);
         let indices = self.browse_play_indices();
+        let indices = self.one_per_game_rows(ui.ctx(), indices);
         self.library_selection_shortcuts(ui.ctx(), &indices);
         self.browse_play_sort_note(ui, &library, &indices);
         self.library_selection_bar(ui, &indices);
@@ -523,6 +525,7 @@ impl App {
         self.browse_play_batch_window(ui.ctx());
         self.collection_dialogs(ui.ctx());
         self.surprise_me_window(ui.ctx());
+        self.edition_counts_window(ui.ctx());
     }
 
     fn browse_play_batch_controls(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
@@ -712,6 +715,10 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    pub(super) fn browse_play_reset_scroll(&mut self) {
+        self.browse_play.reset_scroll = true;
     }
 
     /// Drop every readiness answer whose inputs moved: the library snapshot
@@ -1763,6 +1770,10 @@ impl App {
                     child.new_child(egui::UiBuilder::new().max_rect(grid_star_rect(rect)));
                 let star = self.favourite_star(&mut over_cover, id, &game.title);
                 self.note_focused_star(star, id);
+                let mut on_cover =
+                    child.new_child(egui::UiBuilder::new().max_rect(edition_badge_rect(rect)));
+                let badge = self.edition_badge(&mut on_cover, id);
+                self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
             let response = response
@@ -1846,7 +1857,12 @@ impl App {
             );
             self.picture_tile(&mut child, game, Kind::Cover, LIST_COVER_SIZE);
             self.note_cover_problem(game, note);
-            let text_width = (inner.width() - LIST_COVER_SIZE.x - 44.0).max(80.0);
+            let badge_room = if self.has_edition_badge(id) {
+                EDITION_BADGE_WIDTH
+            } else {
+                0.0
+            };
+            let text_width = (inner.width() - LIST_COVER_SIZE.x - 44.0 - badge_room).max(80.0);
             child.vertical(|ui| {
                 ui.set_width(text_width);
                 ui.add(
@@ -1872,6 +1888,8 @@ impl App {
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
+                let badge = self.edition_badge(&mut child, id);
+                self.note_focused_star(badge, id);
                 let star = self.favourite_star(&mut child, id, &game.title);
                 self.note_focused_star(star, id);
             }
@@ -2031,6 +2049,7 @@ impl App {
                                 Self::play_row(self, ui, game, inner - 12.0, tight);
                             }
                             ui.add_space(theme::SPACE_LG);
+                            self.edition_summary(ui, game);
                             ui.label(RichText::new("More for this game").strong());
                             for (label, route) in browse_play_contextual_routes(id) {
                                 ui.push_id(("v2_browse_play_action", id, label), |ui| {
@@ -2244,6 +2263,18 @@ fn grid_star_rect(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(
         egui::pos2(mark.left() - 1.0 - 28.0, rect.top() + CARD_PAD),
         egui::vec2(28.0, 28.0),
+    )
+}
+
+/// Room the list keeps for a game's versions button.
+const EDITION_BADGE_WIDTH: f32 = 160.0;
+
+/// Over the top left of the cover, clear of the star, the selection tick and
+/// a placeholder's name.
+fn edition_badge_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.left() + CARD_PAD + 4.0, rect.top() + CARD_PAD + 24.0),
+        egui::vec2(rect.width() - 2.0 * CARD_PAD - 72.0, 24.0),
     )
 }
 

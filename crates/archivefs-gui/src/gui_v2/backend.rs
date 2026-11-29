@@ -60,6 +60,13 @@ pub(super) struct Preferences {
         skip_serializing_if = "super::collections::CollectionSort::is_default"
     )]
     pub collection_sort: super::collections::CollectionSort,
+    /// Browse & Play's All Games / One per Game choice. All Games is not
+    /// written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "super::one_per_game::ViewPreferences::is_default"
+    )]
+    pub one_per_game: super::one_per_game::ViewPreferences,
 }
 
 fn default_ui_scale() -> f32 {
@@ -85,6 +92,7 @@ impl Default for Preferences {
             classic_view: false,
             ui_scale: 1.0,
             collection_sort: Default::default(),
+            one_per_game: Default::default(),
         }
     }
 }
@@ -1357,6 +1365,21 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].saved_hashes = Some(hashes);
         }
     }
+    let verified_by: std::collections::HashSet<&str> = dat_evidence
+        .exact_entries
+        .values()
+        .flatten()
+        .map(|entry| entry.source_id.as_str())
+        .collect();
+    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
+        database: path.to_path_buf(),
+        catalogues: sources
+            .iter()
+            .filter(|(id, _)| verified_by.contains(id.as_str()))
+            .map(|(id, source)| (id.clone(), source.clone()))
+            .collect(),
+        verified: dat_evidence.exact_entries,
+    }));
     // Other saved DAT evidence, shown as such; never a verification.
     for (archive_id, state) in dat_evidence.states {
         if let Some(index) = library.by_id.get(&archive_id).copied() {

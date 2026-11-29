@@ -1,0 +1,1178 @@
+//! One per Game: the view switch, the projected list, choosing a version,
+//! the Editions panel and the per-system counts.
+//!
+//! The grouping is core's (`archivefs_core::editions`). This module runs it in
+//! the background and draws it. All Games is the default and is never changed
+//! by anything here; every file of a game stays one click away.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+
+use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
+use archivefs_core::editions::preferences::{self, EditionRef, Pin, Saved};
+use archivefs_core::editions::{
+    Edition, EditionIndex, Evidence, FileEvidence, GameInput, Options, VerifiedEntry, Work,
+    WorkKind, WorkRef, build_index, language_text, load,
+};
+use archivefs_core::playing_library::one_per_game::{ElectionPreferences, Playability};
+use eframe::egui::{self, RichText};
+
+use super::browse_play::thousands;
+use super::library::{Game, Library, UNKNOWN_PLATFORM};
+use super::{App, Route};
+use crate::theme;
+
+/// What a library load already knows that grouping needs. One per load.
+#[derive(Debug, Default)]
+pub(super) struct Sources {
+    pub database: PathBuf,
+    pub verified: HashMap<i64, Vec<VerifiedEntry>>,
+    pub catalogues: HashMap<String, ConfiguredCatalogue>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct ViewPreferences {
+    pub enabled: bool,
+    pub suggested: bool,
+    pub prefer_english_translations: bool,
+}
+
+impl ViewPreferences {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn options(self) -> Options {
+        Options {
+            suggested: self.suggested,
+            election: ElectionPreferences {
+                prefer_english_translations: self.prefer_english_translations,
+            },
+        }
+    }
+}
+
+type SavedResult = Result<Saved, String>;
+
+struct Built {
+    sources: Arc<Sources>,
+    evidence: Arc<Evidence>,
+    options: Options,
+    saved: SavedResult,
+    index: Arc<EditionIndex>,
+}
+
+enum Outcome {
+    Built(Box<Result<Built, String>>),
+    /// A choice was saved or forgotten, and the index with it applied.
+    Saved(Result<(Saved, Arc<EditionIndex>), String>),
+}
+
+struct Job {
+    receiver: Receiver<Outcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct Projection {
+    base: Arc<Vec<usize>>,
+    version: u64,
+    rows: Arc<Vec<usize>>,
+    leads: Arc<HashSet<i64>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub view: ViewPreferences,
+    built: Option<Built>,
+    job: Option<Job>,
+    failed: Option<(Arc<Sources>, String)>,
+    /// Session-only choices in suggested groups: the chosen game.
+    session: HashSet<i64>,
+    expanded: HashSet<i64>,
+    /// Moves when the index or what is expanded changes.
+    version: u64,
+    projection: Option<Projection>,
+    message: Option<String>,
+    counts_open: bool,
+    settings: Option<Result<PathBuf, String>>,
+}
+
+impl State {
+    fn index(&self) -> Option<&Arc<EditionIndex>> {
+        self.built.as_ref().map(|built| &built.index)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn settings_path(&mut self) -> Result<PathBuf, String> {
+        self.settings
+            .get_or_insert_with(preferences::default_path)
+            .clone()
+    }
+
+    /// Starts the background work when what it would be made from changed.
+    fn ensure(&mut self, library: &Arc<Library>, context: &egui::Context) {
+        let Some(sources) = library.edition_sources.clone() else {
+            return;
+        };
+        let options = self.view.options();
+        if self.job.is_some()
+            || self
+                .failed
+                .as_ref()
+                .is_some_and(|(failed, _)| Arc::ptr_eq(failed, &sources))
+            || self.built.as_ref().is_some_and(|built| {
+                Arc::ptr_eq(&built.sources, &sources) && built.options == options
+            })
+        {
+            return;
+        }
+        let evidence = self
+            .built
+            .as_ref()
+            .filter(|built| Arc::ptr_eq(&built.sources, &sources))
+            .map(|built| built.evidence.clone());
+        let path = self.settings_path();
+        let session = self.session.clone();
+        let library = library.clone();
+        let wake = context.clone();
+        let (sender, receiver) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        super::backend::spawn_worker(move || {
+            let built = build(&library, sources, evidence, options, path, &session, &stop);
+            let _ = sender.send(Outcome::Built(Box::new(built)));
+            wake.request_repaint();
+        });
+        self.job = Some(Job { receiver, cancel });
+    }
+
+    pub(super) fn poll(&mut self, library: &Arc<Library>) {
+        let Some(job) = &self.job else { return };
+        let outcome = match job.receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                self.message = Some("Working out editions stopped unexpectedly.".into());
+                if let Some(sources) = &library.edition_sources {
+                    self.failed = Some((sources.clone(), "stopped".into()));
+                }
+                return;
+            }
+        };
+        self.job = None;
+        self.version += 1;
+        match outcome {
+            Outcome::Built(built) => match *built {
+                Ok(built) => {
+                    self.failed = None;
+                    self.built = Some(built);
+                }
+                Err(error) => {
+                    if let Some(sources) = &library.edition_sources {
+                        self.failed = Some((sources.clone(), error));
+                    }
+                }
+            },
+            Outcome::Saved(Ok((saved, index))) => {
+                if let Some(built) = &mut self.built {
+                    built.saved = Ok(saved);
+                    built.index = index;
+                }
+                self.message = None;
+            }
+            Outcome::Saved(Err(error)) => {
+                self.message = Some(format!("Your choice was not saved. {error}"));
+            }
+        }
+    }
+
+    /// Saves or forgets one game's choice, off the UI thread.
+    fn change_pin(&mut self, work: WorkRef, edition: Option<EditionRef>, context: &egui::Context) {
+        let (Some(built), None) = (&self.built, &self.job) else {
+            return;
+        };
+        let index = built.index.clone();
+        let session = self.session.clone();
+        let path = self.settings_path();
+        let wake = context.clone();
+        let (sender, receiver) = channel();
+        super::backend::spawn_worker(move || {
+            let saved = path.and_then(|path| match &edition {
+                Some(edition) => preferences::set_at(&path, &work, edition),
+                None => preferences::clear_at(&path, &work),
+            });
+            let outcome = saved.map(|saved| {
+                let index = with_choices(&index, &saved.pins, &session);
+                (saved, index)
+            });
+            let _ = sender.send(Outcome::Saved(outcome));
+            wake.request_repaint();
+        });
+        self.job = Some(Job {
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    /// A suggested group's choice: this session only.
+    fn change_session(&mut self, work: usize, game: Option<i64>) {
+        let Some(built) = &mut self.built else { return };
+        for file in built.index.works[work]
+            .editions
+            .iter()
+            .flat_map(|edition| &edition.files)
+        {
+            self.session.remove(&file.game);
+        }
+        self.session.extend(game);
+        let pins = built
+            .saved
+            .as_ref()
+            .map(|saved| saved.pins.clone())
+            .unwrap_or_default();
+        built.index = with_choices(&built.index, &pins, &self.session);
+        self.version += 1;
+    }
+
+    fn toggle_expanded(&mut self, work: &Work) {
+        let key = work_key(work);
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.version += 1;
+    }
+
+    /// `base` with one row per game. `None` while the view is off or not
+    /// worked out yet: the caller shows every game.
+    pub(super) fn project(
+        &mut self,
+        base: &Arc<Vec<usize>>,
+        library: &Library,
+    ) -> Option<Arc<Vec<usize>>> {
+        if !self.view.enabled {
+            self.projection = None;
+            return None;
+        }
+        let built = self.built.as_ref()?;
+        if !library
+            .edition_sources
+            .as_ref()
+            .is_some_and(|sources| Arc::ptr_eq(sources, &built.sources))
+        {
+            return None;
+        }
+        if let Some(projection) = &self.projection
+            && Arc::ptr_eq(&projection.base, base)
+            && projection.version == self.version
+        {
+            return Some(projection.rows.clone());
+        }
+        let (rows, leads) = project(base, library, &built.index, &self.expanded);
+        let rows = Arc::new(rows);
+        self.projection = Some(Projection {
+            base: base.clone(),
+            version: self.version,
+            rows: rows.clone(),
+            leads: Arc::new(leads),
+        });
+        Some(rows)
+    }
+
+    fn is_lead(&self, game: i64) -> bool {
+        self.projection
+            .as_ref()
+            .is_some_and(|projection| projection.leads.contains(&game))
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn work_key(work: &Work) -> i64 {
+    work.editions
+        .iter()
+        .flat_map(|edition| &edition.files)
+        .map(|file| file.game)
+        .min()
+        .unwrap_or_default()
+}
+
+fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
+    library
+        .games
+        .iter()
+        .map(|game| GameInput {
+            id: game.archive.id,
+            file_stem: game
+                .archive
+                .absolute_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: game.archive.absolute_path.clone(),
+            platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
+            missing: game.archive.last_verified_missing_at.is_some(),
+            verified: sources
+                .verified
+                .get(&game.archive.id)
+                .cloned()
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The MAME EmuWiz launches, or the one on the search path, and where it would
+/// look for a set.
+fn mame_setup(library: &Library) -> Option<load::MameSetup> {
+    use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+    let executable = EmulatorPathOverrides::load()
+        .executable(OverridableEmulator::Mame)
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|folder| folder.is_absolute())
+                .map(|folder| folder.join("mame"))
+                .find(|file| file.is_file())
+        })?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for game in &library.games {
+        if roots.len() < 16
+            && game.platform.eq_ignore_ascii_case("arcade")
+            && let Some(parent) = game.archive.absolute_path.parent()
+            && !roots.iter().any(|root| root == parent)
+        {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots.extend(crate::arcade_mame_probe::configured_extra_rompaths().0);
+    Some(load::MameSetup { executable, roots })
+}
+
+fn build(
+    library: &Library,
+    sources: Arc<Sources>,
+    evidence: Option<Arc<Evidence>>,
+    options: Options,
+    path: Result<PathBuf, String>,
+    session: &HashSet<i64>,
+    stop: &AtomicBool,
+) -> Result<Built, String> {
+    let started = std::time::Instant::now();
+    let evidence = match evidence {
+        Some(evidence) => evidence,
+        None => {
+            let wanted: HashSet<String> = sources
+                .verified
+                .values()
+                .flatten()
+                .map(|entry| entry.source_id.clone())
+                .collect();
+            let missing: HashSet<i64> = library
+                .games
+                .iter()
+                .filter(|game| game.archive.last_verified_missing_at.is_some())
+                .map(|game| game.archive.id)
+                .collect();
+            let loaded = load::load_evidence(
+                &sources.database,
+                &sources.catalogues,
+                &wanted,
+                mame_setup(library).as_ref(),
+                &missing,
+                &|| stop.load(Ordering::Relaxed),
+            )
+            .map_err(|error| error.to_string())?;
+            if stop.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            Arc::new(loaded)
+        }
+    };
+    let loaded_ms = started.elapsed().as_millis();
+    let saved = path.and_then(|path| preferences::load_at(&path));
+    let pins = saved
+        .as_ref()
+        .map(|saved| saved.pins.clone())
+        .unwrap_or_default();
+    let mut index = build_index(&inputs(library, &sources), &evidence, options, &pins);
+    apply_session(&mut index, session);
+    index.recount();
+    log::debug!(
+        "gui_v2 one per game: {} games in {} groups; evidence {loaded_ms} ms, total {} ms",
+        library.games.len(),
+        index.works.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(Built {
+        sources,
+        evidence,
+        options,
+        saved,
+        index: Arc::new(index),
+    })
+}
+
+fn apply_session(index: &mut EditionIndex, session: &HashSet<i64>) {
+    for game in session {
+        if let Some(at) = index.work_index(*game)
+            && index.works[at].kind == WorkKind::Suggested
+        {
+            index.works[at].chosen = index.works[at].edition_of(*game);
+        }
+    }
+}
+
+fn with_choices(index: &EditionIndex, pins: &[Pin], session: &HashSet<i64>) -> Arc<EditionIndex> {
+    let mut index = index.clone();
+    preferences::apply_pins(&mut index, pins);
+    apply_session(&mut index, session);
+    index.recount();
+    Arc::new(index)
+}
+
+/// One row per game from the games that match the view, keeping its order.
+/// A game whose shown version does not match, but another version does, is
+/// listed by the version that matches. Expanded games list every file.
+fn project(
+    base: &[usize],
+    library: &Library,
+    index: &EditionIndex,
+    expanded: &HashSet<i64>,
+) -> (Vec<usize>, HashSet<i64>) {
+    let mut in_base = vec![false; library.games.len()];
+    for at in base {
+        in_base[*at] = true;
+    }
+    let mut leads_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut rows = Vec::with_capacity(base.len());
+    let mut leads = HashSet::new();
+    for at in base {
+        let id = library.games[*at].archive.id;
+        let Some(work_at) = index.work_index(id) else {
+            rows.push(*at);
+            continue;
+        };
+        let work = &index.works[work_at];
+        let shown = leads_of.entry(work_at).or_insert_with(|| {
+            let position = |game: &i64| library.by_id.get(game).copied();
+            let mut shown: Vec<usize> = work
+                .shown()
+                .into_iter()
+                .filter_map(|edition| {
+                    work.editions[edition]
+                        .files
+                        .iter()
+                        .filter_map(|file| position(&file.game))
+                        .find(|found| in_base[*found])
+                })
+                .collect();
+            if shown.is_empty() {
+                // The first of its other versions that matches.
+                shown.extend(
+                    work.editions
+                        .iter()
+                        .flat_map(|edition| &edition.files)
+                        .filter_map(|file| position(&file.game))
+                        .find(|found| in_base[*found]),
+                );
+            }
+            shown
+        });
+        if !shown.contains(at) || leads.contains(&id) {
+            continue;
+        }
+        rows.push(*at);
+        leads.insert(id);
+        let last = shown
+            .iter()
+            .all(|lead| leads.contains(&library.games[*lead].archive.id));
+        if last && expanded.contains(&work_key(work)) {
+            rows.extend(
+                work.editions
+                    .iter()
+                    .flat_map(|edition| &edition.files)
+                    .filter_map(|file| library.by_id.get(&file.game).copied())
+                    .filter(|file| !shown.contains(file)),
+            );
+        }
+    }
+    (rows, leads)
+}
+
+fn count(value: usize, one: &str, many: &str) -> String {
+    format!(
+        "{} {}",
+        thousands(value),
+        if value == 1 { one } else { many }
+    )
+}
+
+/// The button on a game's card: how many versions there are.
+fn badge_text(work: &Work, expanded: bool) -> String {
+    let what = if work.editions.len() == 1 {
+        count(work.file_count(), "file", "files")
+    } else {
+        count(work.editions.len(), "version", "versions")
+    };
+    let prefix = if work.is_tie() {
+        "Tie · "
+    } else if work.chosen.is_some() {
+        "Chosen · "
+    } else if work.kind == WorkKind::Suggested {
+        "Suggested · "
+    } else {
+        ""
+    };
+    format!("{prefix}{what} {}", if expanded { "–" } else { "+" })
+}
+
+/// What tells one version apart, in a few words.
+fn edition_facts(edition: &Edition) -> String {
+    let tokens = &edition.tokens;
+    let mut facts = Vec::new();
+    if !tokens.regions.is_empty() {
+        facts.push(tokens.regions.join(", "));
+    }
+    facts.push(language_text(tokens));
+    if let Some(revision) = tokens.revision {
+        let mut text = format!("Revision {}", revision.major);
+        if revision.minor > 0 {
+            text.push_str(&format!(".{}", revision.minor));
+        }
+        if revision.letter.is_ascii_alphabetic() {
+            text.push(revision.letter);
+        }
+        facts.push(text);
+    }
+    facts.push(tokens.class.label().into());
+    if tokens.rerelease {
+        facts.push("Re-release".into());
+    }
+    if tokens.alternate {
+        facts.push("Alternate".into());
+    }
+    if edition.bad_dump || tokens.bad_dump {
+        facts.push("Marked as a bad or uncertain copy".into());
+    }
+    facts.join(" · ")
+}
+
+fn short_facts(edition: &Edition) -> String {
+    edition
+        .tokens
+        .regions
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "Another version".into())
+}
+
+/// The catalogue's answer and the installed MAME's, kept apart.
+fn arcade_text(evidence: &Evidence, edition: &Edition) -> String {
+    let Some(file) = evidence.arcade_files.get(&edition.first_game()) else {
+        return String::new();
+    };
+    let catalogue = evidence
+        .arcade_sets
+        .get(&file.set_name)
+        .map_or("", |set| set.mame_version.as_str());
+    let mut text = format!(
+        "MAME {catalogue} catalogue: {}.",
+        if file.complete {
+            "every file of the set is here"
+        } else {
+            "files of the set are missing"
+        }
+    );
+    let Some(version) = &evidence.installed_mame else {
+        text.push_str(" Installed MAME: not checked.");
+        return text;
+    };
+    text.push_str(&format!(" Installed MAME {version}: "));
+    let Some(check) = evidence.arcade_checks.get(&file.set_name) else {
+        text.push_str("not checked.");
+        return text;
+    };
+    if !check.known {
+        text.push_str("does not know this set.");
+        return text;
+    }
+    if !check.runnable {
+        text.push_str("not a game it can run.");
+    } else if check.not_working {
+        text.push_str("says this set does not work.");
+    } else if check.seen_failing {
+        text.push_str("this set did not start in an earlier check.");
+    } else if !check.has_files() {
+        let mut missing = Vec::new();
+        if check.missing_roms > 0 {
+            missing.push(count(check.missing_roms, "ROM", "ROMs"));
+        }
+        if !check.missing_disks.is_empty() {
+            missing.push(format!("disk image {}", check.missing_disks.join(", ")));
+        }
+        text.push_str(&format!(
+            "it needs files that were not found ({}).",
+            missing.join("; ")
+        ));
+    } else {
+        let differing = check.differing_roms + check.differing_chips;
+        text.push_str(if differing > 0 {
+            "it starts with a warning, because files differ from the ones it lists. EmuWiz has not started it."
+        } else if check.unchecked.is_empty() {
+            "the files it needs were found. EmuWiz has not started it."
+        } else {
+            "nothing it needs is known to be missing. EmuWiz has not started it."
+        });
+        if check.imperfect {
+            text.push_str(" MAME marks it as imperfect.");
+        }
+    }
+    let list = |sets: &std::collections::BTreeSet<String>| {
+        sets.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !check.unchecked.is_empty() {
+        text.push_str(&format!(
+            " There but not checked: {}.",
+            list(&check.unchecked)
+        ));
+    }
+    if check.disks_present > 0 {
+        text.push_str(" Disk image contents are not checked.");
+    }
+    if !check.uses.is_empty() {
+        text.push_str(&format!(
+            " Also needs files from: {}. Keep those sets.",
+            list(&check.uses)
+        ));
+    }
+    text
+}
+
+fn evidence_text(evidence: FileEvidence) -> &'static str {
+    match evidence {
+        FileEvidence::Verified => "Verified against its catalogue",
+        FileEvidence::ArcadeSet => "Arcade set audit (contents not verified)",
+        FileEvidence::SuggestedName => "Grouped by name only",
+        FileEvidence::SuspectedCopy => "Same name as another file (not checked)",
+    }
+}
+
+fn group_text(work: &Work, evidence: &Evidence) -> String {
+    match (work.kind, &work.work_ref) {
+        (WorkKind::Catalogue, Some(work)) => format!(
+            "These versions are linked as one game by the catalogue {}. Verified means the file's contents match; the link itself is the catalogue's.",
+            work.catalogue
+        ),
+        (WorkKind::Arcade, _) => {
+            let version = evidence
+                .arcade_sets
+                .values()
+                .map(|set| set.mame_version.as_str())
+                .next()
+                .unwrap_or_default();
+            format!(
+                "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
+            )
+        }
+        _ => "Suggested group: the names look alike. Nothing here was checked.".into(),
+    }
+}
+
+impl App {
+    /// The list Browse & Play draws: every game, or one row per game.
+    /// Favourites and collections list the exact copies they were made of.
+    pub(super) fn one_per_game_rows(
+        &mut self,
+        context: &egui::Context,
+        base: Arc<Vec<usize>>,
+    ) -> Arc<Vec<usize>> {
+        if !self.one_per_game.view.enabled || self.collections.scoped().is_some() {
+            return base;
+        }
+        let library = self.library.clone();
+        self.one_per_game.ensure(&library, context);
+        self.one_per_game.project(&base, &library).unwrap_or(base)
+    }
+
+    /// All Games / One per Game, and its options.
+    pub(super) fn one_per_game_bar(&mut self, ui: &mut egui::Ui) {
+        let before = self.one_per_game.view;
+        let scoped = self.collections.scoped().is_some();
+        ui.horizontal_wrapped(|ui| {
+            let view = &mut self.one_per_game.view;
+            ui.label("View:");
+            for (value, text, hint) in [
+                (false, "All Games", "Every file in your library, one row each."),
+                (
+                    true,
+                    "One per Game",
+                    "One row per game. Every other version stays available under it.",
+                ),
+            ] {
+                if ui
+                    .add(egui::Button::new(text).selected(view.enabled == value))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    view.enabled = value;
+                }
+            }
+            if !view.enabled {
+                return;
+            }
+            if scoped {
+                ui.label("Favourites and collections always list the exact files in them.");
+                return;
+            }
+            ui.menu_button("Options", |ui| {
+                ui.set_min_width(330.0);
+                ui.checkbox(&mut view.suggested, "Also suggest groups by name");
+                ui.small("Off by default. Nothing in a suggested group is checked, and its choices last until you close EmuWiz. Arcade and ZX Spectrum games are never grouped by name.");
+                ui.add_space(theme::SPACE_XS);
+                ui.checkbox(
+                    &mut view.prefer_english_translations,
+                    "Prefer a verified English translation",
+                );
+                ui.small("Off by default. Only when your library has no official English release of the game and the translation is verified and complete.");
+            });
+            if ui.button("Counts by system").clicked() {
+                self.one_per_game.counts_open = true;
+            }
+            if self.one_per_game.built.is_none() && self.one_per_game.busy() {
+                ui.spinner();
+                ui.label("Working out which files are the same game…");
+            } else if let Some((_, error)) = &self.one_per_game.failed {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Showing all games: editions could not be worked out ({error})."),
+                );
+            }
+        });
+        if self.one_per_game.view.enabled && !scoped {
+            self.edition_notices(ui);
+        }
+        if self.one_per_game.view != before {
+            self.one_per_game.version += 1;
+            self.browse_play_reset_scroll();
+            self.preferences_dirty = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Saved choices that do not apply, and settings that cannot be read.
+    fn edition_notices(&mut self, ui: &mut egui::Ui) {
+        let state = &self.one_per_game;
+        let warn = ui.visuals().warn_fg_color;
+        if let Some(message) = &state.message {
+            ui.colored_label(warn, message);
+        }
+        let Some(built) = &state.built else { return };
+        match &built.saved {
+            Err(error) => {
+                ui.colored_label(
+                    warn,
+                    format!(
+                        "Your saved versions could not be read, so the automatic choice is shown. The file was left as it is. ({error})"
+                    ),
+                );
+            }
+            Ok(saved) if saved.read_only => {
+                ui.label("Your saved versions were made by a newer EmuWiz. They apply, but cannot be changed here.");
+            }
+            Ok(_) => {}
+        }
+        let problems = &built.index.pin_problems;
+        if !problems.is_empty() {
+            let text = match problems.as_slice() {
+                [one] => format!(
+                    "Your saved version needs attention: {}. {}",
+                    one.pin.edition.name, one.reason
+                ),
+                _ => format!(
+                    "{} need attention. See Counts by system.",
+                    count(problems.len(), "saved version", "saved versions")
+                ),
+            };
+            ui.colored_label(warn, text);
+        }
+    }
+
+    /// The card's versions button, or which version an expanded row is.
+    /// Returns the button so a focused one counts as focus on its card.
+    pub(super) fn edition_badge(&mut self, ui: &mut egui::Ui, game: i64) -> Option<egui::Response> {
+        if !self.one_per_game.view.enabled || self.collections.scoped().is_some() {
+            return None;
+        }
+        let index = self.one_per_game.index()?.clone();
+        let work = index.work(game)?;
+        if !self.one_per_game.is_lead(game) {
+            let edition = &work.editions[work.edition_of(game)?];
+            ui.add(
+                egui::Label::new(
+                    RichText::new(short_facts(edition))
+                        .size(theme::METADATA_SIZE)
+                        .background_color(ui.visuals().extreme_bg_color),
+                )
+                .selectable(false),
+            )
+            .on_hover_text(edition_facts(edition));
+            return None;
+        }
+        let expanded = self.one_per_game.expanded.contains(&work_key(work));
+        let response = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(badge_text(work, expanded)).size(theme::METADATA_SIZE),
+                )
+                .small(),
+            )
+            .on_hover_text(format!(
+                "{}\n{}",
+                work.reason(),
+                if expanded {
+                    "Hide the other versions"
+                } else {
+                    "Show every version"
+                }
+            ));
+        if response.clicked() {
+            self.one_per_game.toggle_expanded(work);
+        }
+        Some(response)
+    }
+
+    /// Whether the list reserves room for [`Self::edition_badge`].
+    pub(super) fn has_edition_badge(&self, game: i64) -> bool {
+        self.one_per_game.view.enabled
+            && self.collections.scoped().is_none()
+            && self
+                .one_per_game
+                .index()
+                .is_some_and(|index| index.work_index(game).is_some())
+    }
+
+    /// Every version of a game, why one is shown first, and choosing another.
+    /// The same in All Games and One per Game.
+    pub(super) fn editions_panel(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let library = self.library.clone();
+        if library.edition_sources.is_none() {
+            return;
+        }
+        self.one_per_game.ensure(&library, ui.ctx());
+        let Some(built) = &self.one_per_game.built else {
+            if self.one_per_game.busy() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Looking for other versions of this game…");
+                });
+            }
+            return;
+        };
+        let (index, evidence) = (built.index.clone(), built.evidence.clone());
+        let id = game.archive.id;
+        let Some(work_at) = index.work_index(id) else {
+            if let Some(reason) = index.alone_reason(id) {
+                ui.label(RichText::new("Versions").strong());
+                ui.label(format!("No other versions shown. {}.", reason.label()));
+            }
+            return;
+        };
+        let work = &index.works[work_at];
+        let mut open = None;
+        let mut choose = None;
+        let mut reset = false;
+        let idle = !self.one_per_game.busy();
+        ui.push_id(("v2_editions", id), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Versions: {} in {}",
+                    work.editions.len(),
+                    count(work.file_count(), "file", "files")
+                ))
+                .strong(),
+            );
+            ui.add(egui::Label::new(group_text(work, &evidence)).wrap());
+            ui.add(egui::Label::new(work.reason()).wrap());
+            if let Some(problem) = index
+                .pin_problems
+                .iter()
+                .find(|problem| work.work_ref.as_ref().is_some_and(|w| w.same_work(&problem.pin.work)))
+            {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Your saved version {} is not used: {} It is kept until you choose again or reset.",
+                        problem.pin.edition.name, problem.reason
+                    ),
+                );
+                reset |= ui
+                    .add_enabled(idle, egui::Button::new("Forget the saved version"))
+                    .clicked();
+            }
+            if work.chosen.is_some()
+                && ui
+                    .add_enabled(idle, egui::Button::new("Reset to the automatic choice"))
+                    .clicked()
+            {
+                reset = true;
+            }
+            for (at, edition) in work.editions.iter().enumerate() {
+                ui.push_id(at, |ui| {
+                    ui.separator();
+                    let shown = work.shown().contains(&at);
+                    ui.add(
+                        egui::Label::new(RichText::new(&edition.name).strong()).wrap(),
+                    );
+                    let mut lines = Vec::new();
+                    lines.push(edition_facts(edition));
+                    lines.push(evidence_text(edition.evidence).to_string());
+                    let copies = edition.extra_copies();
+                    if copies > 0 {
+                        lines.push(count(copies, "extra copy", "extra copies"));
+                    }
+                    if edition.duplicate_disc {
+                        lines.push("Duplicate disc: two files claim the same disc".into());
+                    }
+                    match edition.playability {
+                        Playability::Present => {}
+                        Playability::Uncertain => {
+                            lines.push("Files differ from what the installed MAME expects, or were not checked".into());
+                        }
+                        Playability::Incomplete => lines.push("Files are missing".into()),
+                        Playability::DoesNotRun => {
+                            lines.push("The installed MAME does not run it".into());
+                        }
+                        Playability::Unavailable => lines.push("Not available now".into()),
+                    }
+                    ui.add(egui::Label::new(RichText::new(lines.join(" · ")).small()).wrap());
+                    if work.kind == WorkKind::Arcade {
+                        let text = arcade_text(&evidence, edition);
+                        ui.add(egui::Label::new(RichText::new(text).small()).wrap());
+                    }
+                    if shown {
+                        ui.small(if work.is_tie() { "Tied" } else { "Shown first" });
+                    } else if let Some(why) = work.not_chosen(at) {
+                        ui.small(why);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let can = match work.kind {
+                            WorkKind::Suggested => Ok(()),
+                            _ => preferences::pin_for(work, at).map(|_| ()),
+                        };
+                        if work.chosen != Some(at) && work.editions.len() > 1 {
+                            let button = ui.add_enabled(
+                                idle && can.is_ok(),
+                                egui::Button::new("Choose this version"),
+                            );
+                            let button = match can {
+                                Err(why) => button.on_disabled_hover_text(why),
+                                Ok(()) if work.kind == WorkKind::Suggested => button
+                                    .on_hover_text("Until you close EmuWiz: suggested groups are not saved"),
+                                Ok(()) => button,
+                            };
+                            if button.clicked() {
+                                choose = Some(at);
+                            }
+                        }
+                        for file in edition.files.iter().take(24) {
+                            let Some(other) = library.game(file.game) else {
+                                continue;
+                            };
+                            let mut name = match &file.disc {
+                                Some(disc) => format!("Open disc {}", disc.number),
+                                None => "Open".into(),
+                            };
+                            if file.evidence == FileEvidence::SuspectedCopy {
+                                name.push_str(" (same name)");
+                            }
+                            if ui
+                                .add_enabled(file.game != id, egui::Button::new(name))
+                                .on_hover_text(other.archive.absolute_path.display().to_string())
+                                .on_disabled_hover_text("This file")
+                                .clicked()
+                            {
+                                open = Some(file.game);
+                            }
+                        }
+                        if edition.files.len() > 24 {
+                            ui.small(format!("and {} more", edition.files.len() - 24));
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(message) = &self.one_per_game.message {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
+        if let Some(at) = choose {
+            match preferences::pin_for(work, at) {
+                Ok((work, edition)) => {
+                    self.one_per_game.change_pin(work, Some(edition), ui.ctx());
+                }
+                Err(_) if work.kind == WorkKind::Suggested => {
+                    let game = work.editions[at].first_game();
+                    self.one_per_game.change_session(work_at, Some(game));
+                }
+                Err(why) => self.one_per_game.message = Some(why.into()),
+            }
+        } else if reset {
+            match &work.work_ref {
+                Some(work) => self.one_per_game.change_pin(work.clone(), None, ui.ctx()),
+                None => self.one_per_game.change_session(work_at, None),
+            }
+        }
+        if let Some(game) = open {
+            self.go(Route::Game(game));
+        }
+    }
+
+    /// The selected game's line in Browse & Play.
+    pub(super) fn edition_summary(&mut self, ui: &mut egui::Ui, game: &Game) {
+        if !self.one_per_game.view.enabled || self.collections.scoped().is_some() {
+            return;
+        }
+        let Some(index) = self.one_per_game.index().cloned() else {
+            return;
+        };
+        if index.work_index(game.archive.id).is_none() {
+            return;
+        }
+        ui.add_space(theme::SPACE_SM);
+        ui.separator();
+        self.editions_panel(ui, game);
+    }
+
+    pub(super) fn edition_counts_window(&mut self, context: &egui::Context) {
+        if !self.one_per_game.counts_open {
+            return;
+        }
+        let index = self.one_per_game.index().cloned();
+        let notes = self
+            .one_per_game
+            .built
+            .as_ref()
+            .map(|built| built.evidence.notes.clone())
+            .unwrap_or_default();
+        let mut open = true;
+        let mut forget = None;
+        let mut close = false;
+        let idle = !self.one_per_game.busy();
+        egui::Window::new("One per Game by system")
+            .id(egui::Id::new("v2_edition_counts"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .vscroll(true)
+            .hscroll(true)
+            .default_width(1000.0)
+            .max_height((context.content_rect().height() - 120.0).max(200.0))
+            .show(context, |ui| {
+                close = ui.button("Close").clicked();
+                let Some(index) = &index else {
+                    ui.label("Not worked out yet.");
+                    return;
+                };
+                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart.");
+                for note in &notes {
+                    ui.colored_label(ui.visuals().warn_fg_color, note);
+                }
+                for problem in &index.pin_problems {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("{}: {}", problem.pin.edition.name, problem.reason),
+                        );
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Forget").small())
+                            .clicked()
+                        {
+                            forget = Some(problem.pin.work.clone());
+                        }
+                    });
+                }
+                for renamed in &index.renamed_pins {
+                    ui.label(format!("Catalogue renamed your chosen version: {renamed}. Its contents are unchanged."));
+                }
+                counts_table(ui, index);
+            });
+        if let Some(work) = forget {
+            self.one_per_game.change_pin(work, None, context);
+        }
+        if !open || close {
+            self.one_per_game.counts_open = false;
+        }
+    }
+}
+
+fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
+    ui.spacing_mut().interact_size.y = theme::SPACE_LG;
+    egui::Grid::new("v2_edition_counts_grid")
+        .striped(true)
+        .show(ui, |ui| {
+            for heading in [
+                "System",
+                "Files",
+                "Rows",
+                "Catalogue families",
+                "MAME families",
+                "Suggested",
+                "Ties",
+                "Verified files",
+                "Arcade sets",
+                "By name",
+                "On their own",
+            ] {
+                ui.strong(heading);
+            }
+            ui.end_row();
+            let mut systems: Vec<_> = index.systems.iter().collect();
+            systems.sort_by_key(|(name, counts)| (std::cmp::Reverse(counts.files), *name));
+            for (name, counts) in systems {
+                ui.label(name);
+                let grouped = |evidence| counts.grouped.get(&evidence).copied().unwrap_or(0);
+                for value in [
+                    counts.files,
+                    counts.rows,
+                    counts.catalogue_families,
+                    counts.arcade_families,
+                    counts.suggested_groups,
+                    counts.ties,
+                    grouped(FileEvidence::Verified),
+                    grouped(FileEvidence::ArcadeSet),
+                    grouped(FileEvidence::SuggestedName) + grouped(FileEvidence::SuspectedCopy),
+                ] {
+                    ui.label(thousands(value));
+                }
+                let alone: usize = counts.alone.values().sum();
+                ui.label(thousands(alone)).on_hover_text(
+                    counts
+                        .alone
+                        .iter()
+                        .map(|(reason, files)| format!("{}: {}", reason.label(), thousands(*files)))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+#[cfg(test)]
+#[path = "one_per_game_tests.rs"]
+mod tests;

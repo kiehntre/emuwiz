@@ -312,6 +312,9 @@ pub mod registry_parity;
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
 
+/// One per Game: editions of one game and the one to show first. Read-only.
+pub mod editions;
+
 /// Read-only "Build Playing Library" 1G1R planner over authoritatively
 /// grouped DAT families. See the module documentation for the identity
 /// rule, election contract, and apply seam.

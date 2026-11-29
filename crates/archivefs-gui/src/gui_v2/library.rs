@@ -309,6 +309,8 @@ pub(super) struct Library {
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
+    /// What One per Game reads. Absent until a library is loaded.
+    pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
