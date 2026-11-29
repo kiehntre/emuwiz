@@ -276,9 +276,9 @@ fn run_with(index: usize, real: Option<&Path>, chosen: bool) {
     if chosen {
         child.env(CHOSEN, "1");
     }
-    if real.is_some() {
+    if let Some(real) = real {
         child
-            .env(REAL, real.unwrap().parent().unwrap())
+            .env(REAL, real.parent().unwrap())
             .env("DISPLAY", std::env::var_os("DISPLAY").unwrap());
     }
     let output = child.output().unwrap();
