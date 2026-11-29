@@ -174,7 +174,7 @@ fn an_update_is_undone_from_history_after_a_confirmation() {
     h.press("Undo…");
     h.press("Yes, undo it");
     assert_eq!(std::fs::read(&dest).unwrap(), first);
-    assert!(matches!(h.state.notice, Some(Ok(_))));
+    assert!(matches!(h.state.notice, Some((_, Ok(_)))));
     h.press("Undo…");
     h.press("Yes, undo it");
     assert!(!dest.exists());
@@ -200,6 +200,7 @@ fn a_changed_file_or_a_running_retroarch_is_explained_and_left_alone() {
     h.press("Refresh cheat files");
     assert!(!h.shows("Undo…"));
     assert!(h.shows("was changed."));
+    assert!(!h.shows("RetroArch is running"));
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), edited);
 }
 

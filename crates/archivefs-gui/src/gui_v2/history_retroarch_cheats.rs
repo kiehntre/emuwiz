@@ -43,11 +43,12 @@ pub(super) struct State {
     records: Vec<CheatFileRecord>,
     warnings: Vec<String>,
     loading: Option<Receiver<(Vec<CheatFileRecord>, Vec<String>)>>,
-    undoing: Option<Receiver<Result<String, String>>>,
+    undoing: Option<(String, Receiver<Result<String, String>>)>,
     loaded_at: Option<Instant>,
     /// The run whose Undo waits for its confirmation.
     confirm: Option<String>,
-    notice: Option<Result<String, String>>,
+    /// The last Undo's run and result, shown in that record.
+    notice: Option<(String, Result<String, String>)>,
     #[cfg(test)]
     pub(super) test_source: Option<Source>,
 }
@@ -66,10 +67,11 @@ impl State {
 
     /// Applies a finished load or Undo.
     pub(super) fn poll(&mut self, context: &egui::Context) {
-        if let Some(receiver) = &self.undoing {
+        if let Some((run_id, receiver)) = &self.undoing {
+            let run_id = run_id.clone();
             match receiver.try_recv() {
                 Ok(said) => {
-                    self.notice = Some(said);
+                    self.notice = Some((run_id, said));
                     self.undoing = None;
                     self.loading = None;
                     self.ensure_fresh(context, true);
@@ -77,8 +79,9 @@ impl State {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.undoing = None;
-                    self.notice = Some(Err(
-                        "Undo stopped unexpectedly; check the list below.".into()
+                    self.notice = Some((
+                        run_id,
+                        Err("Undo stopped unexpectedly; check the file.".into()),
                     ));
                     self.ensure_fresh(context, true);
                 }
@@ -127,7 +130,7 @@ impl State {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.notice.is_none() && self.warnings.is_empty()
+        self.records.is_empty() && self.warnings.is_empty()
     }
 
     fn start_undo(&mut self, run_id: String, context: &egui::Context) {
@@ -135,7 +138,7 @@ impl State {
         self.notice = None;
         let source = self.source();
         let (sender, receiver) = mpsc::channel();
-        self.undoing = Some(receiver);
+        self.undoing = Some((run_id.clone(), receiver));
         let context = context.clone();
         std::thread::spawn(move || {
             let said = match source() {
@@ -176,15 +179,6 @@ impl State {
              there before, only while the file is exactly as EmuWiz left it and RetroArch is \
              closed. Cheats you or RetroArch changed since are never discarded.",
         );
-        match &self.notice {
-            Some(Ok(said)) => {
-                ui.label(said);
-            }
-            Some(Err(why)) => {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Not undone: {why}"));
-            }
-            None => {}
-        }
         for warning in &self.warnings {
             ui.weak(warning);
         }
@@ -217,6 +211,21 @@ impl State {
                     }
                     for line in &record.why {
                         ui.label(line);
+                    }
+                    match &self.notice {
+                        Some((run, Ok(said))) if *run == record.run_id => {
+                            ui.label(said);
+                        }
+                        // Once the record itself says why not, that stands.
+                        Some((run, Err(why)))
+                            if *run == record.run_id && record.state == UndoState::Available =>
+                        {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("Not undone: {why}"),
+                            );
+                        }
+                        _ => {}
                     }
                     ui.collapsing("Details", |ui| {
                         ui.monospace(record.destination.display().to_string());
