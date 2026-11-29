@@ -424,7 +424,8 @@ pub fn verify_expecting(
     candidates.dedup();
     let summary = &outcome.report.summary;
     let unrecognised = summary.not_in_dat + summary.no_evidence + summary.filename_only;
-    let status = if outcome.truncated || !outcome.unhashed.is_empty() {
+    let skipped = outcome.population.remote_skipped;
+    let status = if outcome.truncated || !outcome.unhashed.is_empty() || skipped > 0 {
         MatchStatus::NeedsRecheck
     } else if collection {
         // A folder holds many games: several distinct names are normal and are
@@ -455,6 +456,9 @@ pub fn verify_expecting(
         serde_json::to_string(&outcome.report).map_err(|e| e.to_string())?,
         format!("{} archive(s); {} bytes hashed; {} unreadable items", outcome.archives.len(), outcome.bytes_hashed + outcome.archive_bytes_hashed, outcome.unhashed.len()),
     ];
+    if skipped > 0 {
+        details.push(format!("{skipped} file(s) skipped: on network or archive-mounted storage, not read. Check one by choosing the file itself."));
+    }
     if imported {
         details.push("Evidence imported locally; EmuWiz did not download or vouch for it.".into());
     }

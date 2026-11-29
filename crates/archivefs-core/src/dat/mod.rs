@@ -78,6 +78,7 @@ pub mod policy;
 pub mod reaudit;
 #[cfg(test)]
 mod regression;
+pub mod release_names;
 pub mod rename_apply;
 pub mod rename_plan;
 pub mod rom_organisation;

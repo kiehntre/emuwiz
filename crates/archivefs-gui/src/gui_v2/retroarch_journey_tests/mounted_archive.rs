@@ -31,7 +31,7 @@ struct Case {
     info: &'static str,
 }
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     Case {
         folder: "sega32x",
         system: "Sega 32X",
@@ -58,6 +58,7 @@ const CASES: [Case; 4] = [
         core_name: "Fuse",
         info: ZX_INFO,
     },
+    // Appended below so the case numbers real plays use stay as they were.
     // A zipped cue/bin disc: real play only, with the owner's own BIOS.
     Case {
         folder: "saturn",
@@ -68,6 +69,15 @@ const CASES: [Case; 4] = [
         info: "display_name = \"Sega - Saturn (Beetle Saturn)\"\nsystemname = \"Saturn\"\n\
                supported_extensions = \"ccd|chd|cue|toc|m3u\"\ndatabase = \"Sega - Saturn\"\n",
     },
+    // A container other systems' tapes use too: still a try.
+    Case {
+        folder: "zxspectrum",
+        system: "ZX Spectrum",
+        member: "Synthetic (World).tzx",
+        core: "fuse",
+        core_name: "Fuse",
+        info: ZX_INFO,
+    },
 ];
 
 const ZX_INFO: &str = "display_name = \"Sinclair - ZX Spectrum (Fuse)\"\n\
@@ -76,11 +86,18 @@ const ZX_INFO: &str = "display_name = \"Sinclair - ZX Spectrum (Fuse)\"\n\
      database = \"Sinclair - ZX Spectrum\"\n";
 
 impl Case {
+    /// The game inside is itself media of its system: a valid Spectrum tape
+    /// or snapshot needs no confirmation of the folder's guess.
+    fn shows_system(&self) -> bool {
+        self.system == "ZX Spectrum" && !self.member.ends_with(".tzx")
+    }
+
     fn bytes(&self) -> Vec<u8> {
-        use archivefs_core::synthetic_media::{zx_tap, zx_z80_v1};
+        use archivefs_core::synthetic_media::{zx_tap, zx_tzx, zx_z80_v1};
         match self.member.rsplit('.').next() {
             Some("tap") => zx_tap(),
             Some("z80") => zx_z80_v1(),
+            Some("tzx") => zx_tzx(),
             _ => {
                 let mut bytes = vec![0x5A; 4096];
                 bytes[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
@@ -128,6 +145,52 @@ fn archive_path(case: &Case, root: &Path) -> PathBuf {
         .expect("the archive is in its folder")
 }
 
+/// Puts the machine's own RetroArch and one core in the profile, with a
+/// private display, no sound, no input devices and its own folders.
+pub(super) fn install_real(root: &Path, fake: &FakeRetroArch, core: &str, settings: &mut String) {
+    fs::copy(
+        format!("/usr/lib/x86_64-linux-gnu/libretro/{core}_libretro.so"),
+        fake.cores_dir.join(format!("{core}_libretro.so")),
+    )
+    .unwrap();
+    fs::remove_file(&fake.executable).unwrap();
+    fs::copy("/usr/games/retroarch", &fake.executable).unwrap();
+    *settings = settings.replace("video_driver = \"vulkan\"", "video_driver = \"gl\"");
+    fs::create_dir_all(root.join("shots")).unwrap();
+    settings.push_str(&format!(
+        "audio_driver = \"null\"\ninput_driver = \"x\"\ninput_joypad_driver = \"null\"\n\
+         input_autodetect_enable = \"false\"\npause_nonactive = \"false\"\n\
+         network_cmd_enable = \"true\"\nnetwork_cmd_port = \"55399\"\n\
+         content_history_path = \"{0}/history.lpl\"\nscreenshot_directory = \"{0}/shots\"\n\
+         video_threaded = \"false\"\nmenu_driver = \"rgui\"\n\
+         cache_directory = \"{0}/unpacked\"\n",
+        root.display()
+    ));
+    fs::create_dir_all(root.join("unpacked")).unwrap();
+    let logs = root.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    settings.push_str(&format!(
+        "log_to_file = \"true\"\nlog_to_file_timestamp = \"false\"\nlog_dir = \"{}\"\n",
+        logs.display()
+    ));
+    let system = root.join("retroarch/system");
+    fs::create_dir_all(&system).unwrap();
+    settings.push_str(&format!("system_directory = \"{}\"\n", system.display()));
+    if let Some(bios) = std::env::var_os(REAL_BIOS) {
+        for entry in fs::read_dir(bios).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+pub(super) fn real_info(fake: &FakeRetroArch, core: &str) {
+    let system = format!("/usr/share/libretro/info/{core}_libretro.info");
+    for name in [format!("{core}_libretro.info"), format!("{core}.info")] {
+        fs::copy(&system, fake.root.join("info").join(name)).unwrap();
+    }
+}
+
 fn profile(case: &Case, root: &Path, tools: &Tools, real: Option<&Path>) -> VerifiedGameFixture {
     let fixture = VerifiedGameFixture::build_at(root).unwrap();
     let folder = root.join("collection").join(case.folder);
@@ -173,56 +236,14 @@ fn profile(case: &Case, root: &Path, tools: &Tools, real: Option<&Path>) -> Veri
     let core = fake.cores_dir.join(format!("{}_libretro.so", case.core));
     let mut settings = fs::read_to_string(&fake.config).unwrap();
     if real.is_some() {
-        fs::copy(
-            format!(
-                "/usr/lib/x86_64-linux-gnu/libretro/{}_libretro.so",
-                case.core
-            ),
-            &core,
-        )
-        .unwrap();
-        fs::remove_file(&fake.executable).unwrap();
-        fs::copy("/usr/games/retroarch", &fake.executable).unwrap();
-        settings = settings.replace("video_driver = \"vulkan\"", "video_driver = \"gl\"");
-        fs::create_dir_all(root.join("shots")).unwrap();
-        settings.push_str(&format!(
-            "audio_driver = \"null\"\ninput_driver = \"x\"\ninput_joypad_driver = \"null\"\n\
-             input_autodetect_enable = \"false\"\npause_nonactive = \"false\"\n\
-             network_cmd_enable = \"true\"\nnetwork_cmd_port = \"55399\"\n\
-             content_history_path = \"{0}/history.lpl\"\nscreenshot_directory = \"{0}/shots\"\n\
-             video_threaded = \"false\"\nmenu_driver = \"rgui\"\n\
-             cache_directory = \"{0}/unpacked\"\n",
-            root.display()
-        ));
-        fs::create_dir_all(root.join("unpacked")).unwrap();
-        let logs = root.join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        settings.push_str(&format!(
-            "log_to_file = \"true\"\nlog_to_file_timestamp = \"false\"\nlog_dir = \"{}\"\n",
-            logs.display()
-        ));
-        let system = root.join("retroarch/system");
-        fs::create_dir_all(&system).unwrap();
-        settings.push_str(&format!("system_directory = \"{}\"\n", system.display()));
-        if let Some(bios) = std::env::var_os(REAL_BIOS) {
-            for entry in fs::read_dir(bios).unwrap() {
-                let entry = entry.unwrap();
-                fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
-            }
-        }
+        install_real(root, &fake, case.core, &mut settings);
     } else {
         archivefs_core::verified_game_fixture::compile_stub_core(&core, case.core_name).unwrap();
     }
     fs::write(&fake.config, settings).unwrap();
     let info = fake.root.join(format!("info/{}.info", case.core));
     if real.is_some() {
-        let system = format!("/usr/share/libretro/info/{}_libretro.info", case.core);
-        fs::copy(
-            &system,
-            fake.root.join(format!("info/{}_libretro.info", case.core)),
-        )
-        .unwrap();
-        fs::copy(&system, info).unwrap();
+        real_info(&fake, case.core);
     } else {
         fs::write(info, case.info).unwrap();
     }
@@ -307,6 +328,12 @@ fn a_7z_spectrum_tape_plays_from_a_read_only_mount_in_blue() {
     run(1, None);
 }
 
+/// A `.tzx` proves no system, inside an archive or not recorded elsewhere.
+#[test]
+fn a_7z_spectrum_tzx_keeps_its_try_in_blue() {
+    run(4, None);
+}
+
 /// The existing bulk assignment (Classic view, CLI) is enough: no per-game
 /// try is asked for once the person has chosen the system.
 #[test]
@@ -363,7 +390,7 @@ fn child_entry() {
         seen: Vec::new(),
     };
     blue.paint();
-    if std::env::var_os(CHOSEN).is_none() {
+    if std::env::var_os(CHOSEN).is_none() && !case.shows_system() {
         blue.wait_until(|b| b.shown(&try_once), 60);
         assert!(
             !blue.shown(super::super::native_workflows::ARCHIVE_TRY_NOTE),
@@ -407,12 +434,12 @@ fn child_entry() {
 }
 
 /// RetroArch's own network command, on loopback.
-fn command(text: &str) {
+pub(super) fn command(text: &str) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.send_to(text.as_bytes(), "127.0.0.1:55399").unwrap();
 }
 
-fn files(dir: &Path) -> Vec<(String, u64)> {
+pub(super) fn files(dir: &Path) -> Vec<(String, u64)> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {

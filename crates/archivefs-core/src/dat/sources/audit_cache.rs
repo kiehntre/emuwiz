@@ -251,6 +251,18 @@ impl AuditHashCache {
             }
         };
         let key = fingerprint.path.clone();
+        // Where metadata cannot show a replaced file it cannot vouch for a
+        // saved hash either; only what this process read there can.
+        if crate::identity_source::hashing::storage_is_weak(path)
+            && crate::identity_source::hashing::session_read(path).is_none_or(|(read, _)| {
+                self.entries
+                    .get(&key)
+                    .is_none_or(|entry| entry.sha1 != read.sha1)
+            })
+        {
+            self.metrics.cache_misses += 1;
+            return None;
+        }
         let Some(entry) = self.entries.get_mut(&key) else {
             self.metrics.cache_misses += 1;
             return None;

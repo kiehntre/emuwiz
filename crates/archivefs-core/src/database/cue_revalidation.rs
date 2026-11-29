@@ -12,7 +12,7 @@ use super::*;
 use crate::dat::sources::DatSourceKind;
 use crate::dat::sources::audit_cache::AuditCacheConfig;
 use crate::dat::sources::audit_run::{DatAuditRequest, run_dat_audit_with_targets};
-use crate::dat::sources::audit_targets::{AuditTargets, catalogue_audit_targets};
+use crate::dat::sources::audit_targets::{AuditTargets, RemoteFiles, catalogue_audit_targets_with};
 use crate::safe_read::TrustedRoots;
 use std::sync::atomic::AtomicBool;
 
@@ -101,7 +101,12 @@ impl Database {
             // system: the save checks one against the other.
             platform: saved.source.configured_platform.clone(),
         };
-        let targets = AuditTargets::Catalogue(catalogue_audit_targets([cue.clone()], &folder));
+        let targets = AuditTargets::Catalogue(catalogue_audit_targets_with(
+            [cue.clone()],
+            &folder,
+            // One disc the person is starting.
+            RemoteFiles::Read,
+        ));
         let outcome = match run_dat_audit_with_targets(
             &request,
             trusted,

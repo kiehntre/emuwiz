@@ -605,6 +605,56 @@ impl SevenZArchiveSource {
 }
 
 impl SevenZArchiveSource {
+    /// The complete bytes of the one member named `name`, at most
+    /// `max_bytes` long. `None` for a missing, repeated, nested, encrypted,
+    /// oversized or unreadable member, a member whose size or checksum does
+    /// not hold, or one behind more data than the logical limits allow.
+    pub(crate) fn read_member(
+        &mut self,
+        name: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<u8>> {
+        let members = self.members.clone();
+        let limits = self.limits;
+        let mut wanted = members.iter().enumerate().filter(|(_, m)| m.name == name);
+        let (target, meta) = wanted.next()?;
+        if wanted.next().is_some()
+            || meta.is_nested
+            || meta.logical_size == 0
+            || meta.logical_size > max_bytes.min(limits.max_member_logical_bytes)
+        {
+            return None;
+        }
+        // Everything up to and including it may have to be decoded.
+        let total = members[..=target]
+            .iter()
+            .try_fold(0_u64, |total, m| total.checked_add(m.logical_size))?;
+        if total > limits.max_archive_logical_bytes {
+            return None;
+        }
+        let mut cursor = 0_usize;
+        let mut bytes = None;
+        let result = self.reader.for_each_entries(|entry, stream| {
+            let index = cursor;
+            cursor += 1;
+            let in_order = members.get(index).is_some_and(|m| m.name == entry.name());
+            if !in_order || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let size = members[index].logical_size;
+            if index < target {
+                return Ok(size == 0 || drain_member(stream, size, cancel).is_ok());
+            }
+            let mut read = Vec::new();
+            if stream.take(size + 1).read_to_end(&mut read).is_ok() && read.len() as u64 == size {
+                bytes = Some(read);
+            }
+            Ok(false)
+        });
+        result.ok().and(bytes)
+    }
+
     /// Bounded-prefix content-evidence probe: the 7z counterpart to
     /// [`crate::archive_member_content_evidence::observe_zip_member_content`],
     /// reusing that module's own format-neutral result types
@@ -2379,6 +2429,34 @@ mod tests {
             "a successful open must construct the reader exactly once"
         );
         assert_eq!(source.member_count(), 1);
+    }
+
+    #[test]
+    fn one_member_is_read_whole_and_nothing_oversized_or_repeated_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_solid_copy_archive(
+            dir.path(),
+            &[
+                ("first.bin", vec![1u8; 300]),
+                ("game.tap", (0..200u8).collect()),
+                ("last.bin", vec![2u8; 50]),
+            ],
+        );
+        let read = |name: &str, max| {
+            let trusted = TrustedRoots::from_paths([dir.path().canonicalize().unwrap()]);
+            SevenZArchiveSource::open(
+                &path,
+                &trusted,
+                ArchiveLimits::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .read_member(name, max, &AtomicBool::new(false))
+        };
+        assert_eq!(read("game.tap", 200), Some((0..200u8).collect()));
+        assert_eq!(read("first.bin", 1000), Some(vec![1u8; 300]));
+        assert_eq!(read("game.tap", 199), None, "larger than allowed");
+        assert_eq!(read("absent.tap", 1000), None);
     }
 
     #[test]

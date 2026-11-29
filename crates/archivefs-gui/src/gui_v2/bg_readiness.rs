@@ -308,6 +308,7 @@ pub(super) struct Job {
     pub(super) archive: PersistedArchive,
     pub(super) catalogue_platform: String,
     pub(super) dat_exact: bool,
+    pub(super) verified_system: Option<archivefs_core::VerifiedSystem>,
     /// The game belongs to a multi-disc set. The foreground plan uses the
     /// library snapshot for that; a background check has none, so it must not
     /// answer (a disc set may need review where this would say Ready).
@@ -321,6 +322,10 @@ impl Job {
             archive: game.archive.clone(),
             catalogue_platform: game.platform.clone(),
             dat_exact: game.dat_exact.is_some(),
+            verified_system: game
+                .verified_system
+                .clone()
+                .filter(|_| game.dat_exact.is_some() && !game.dat_proof_invalidated),
             multidisc: false,
         }
     }
@@ -493,6 +498,12 @@ pub(super) fn build_input(
             .then(|| archive.platform_source.clone())
             .flatten()
     };
+    let verified_system = |p: &Path| {
+        job.verified_system
+            .as_ref()
+            .filter(|_| p == archive.absolute_path)
+            .and_then(|system| system.current_for(p))
+    };
     let cheat_workflow = None;
     let is_arcade_set_directory =
         |p: &Path| archive.archive_kind == "arcade_set_directory" && p == archive.absolute_path;
@@ -513,6 +524,7 @@ pub(super) fn build_input(
             is_arcade_set_directory: &is_arcade_set_directory,
             platform_hint: &platform_hint,
             platform_source: &platform_source,
+            verified_system: &verified_system,
             system_trial: &|_| None,
             // A saved "Remember this launch choice" is the person's lasting
             // answer for this unchanged file, so the list shows it too.

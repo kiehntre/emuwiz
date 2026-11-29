@@ -286,3 +286,110 @@ fn an_archive_member_match_carries_the_outer_files_sha1_never_the_members() {
         Some(sha1_hex(MATCHING).as_str())
     );
 }
+
+/// The system a verified match gives a game for launch: only the recorded
+/// one, only from a SHA-1 or SHA-256 match, and only while the file is the
+/// very one that was matched.
+#[test]
+fn a_verified_match_states_the_recorded_system_until_the_file_changes() {
+    let f = verified_fixture();
+    // As a scan records it; without a size no saved row is current.
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET size_bytes = ?1 WHERE id = 1",
+            [MATCHING.len() as i64],
+        )
+        .unwrap();
+    let system = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .current_library_dat_evidence(&f.configured())
+            .unwrap()
+            .verified_systems
+            .get(&1)
+            .cloned()
+    };
+    let path = f.root.join(name_on_disk(&f));
+    let before = system().expect("a current match to the recorded system");
+    assert_eq!(before.current_for(&path), Some("ZX Spectrum"));
+    assert_eq!(before.current_for(&f.dat), None, "another file");
+
+    // A row that says the match is ambiguous, weaker or for another system.
+    let edit = |change: &dyn Fn(&mut serde_json::Value)| {
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT facts_json FROM library_dat_identities WHERE archive_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut facts: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        change(&mut facts);
+        conn.execute(
+            "UPDATE library_dat_identities SET facts_json = ?1 WHERE archive_id = 1",
+            [serde_json::to_vec(&facts).unwrap()],
+        )
+        .unwrap();
+        let answer = system();
+        conn.execute(
+            "UPDATE library_dat_identities SET facts_json = ?1 WHERE archive_id = 1",
+            [bytes],
+        )
+        .unwrap();
+        answer
+    };
+    let saved = |change: &dyn Fn(
+        &mut crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    )| {
+        edit(&|facts| {
+            let mut row = serde_json::from_value(facts.clone()).unwrap();
+            change(&mut row);
+            *facts = serde_json::to_value(row).unwrap();
+        })
+    };
+    use crate::dat::library_identity_summary::DatVerificationState as V;
+    assert!(
+        saved(&|row| row.verification_state = V::VerifiedSingleMatch {
+            algorithm: "MD5".into()
+        })
+        .is_none()
+    );
+    assert!(saved(&|row| row.verification_state = V::Probable).is_none());
+    assert!(
+        saved(&|row| row.source.configured_platform = Some("Amstrad CPC".into())).is_none(),
+        "a catalogue whose system is in doubt"
+    );
+    assert!(saved(&|_| {}).is_some(), "restored");
+
+    // The game is now filed under another system.
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute(
+        "UPDATE platform_assignments SET platform = 'Amstrad CPC' WHERE archive_id = 1",
+        [],
+    )
+    .unwrap();
+    assert!(system().is_none());
+    conn.execute(
+        "UPDATE platform_assignments SET platform = 'ZX Spectrum' WHERE archive_id = 1",
+        [],
+    )
+    .unwrap();
+
+    // Rewriting the file, even with the same bytes, withdraws the answer.
+    let bytes = std::fs::read(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(before.current_for(&path), None);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(before.current_for(&path), None);
+}
+
+fn name_on_disk(f: &Fixture) -> String {
+    std::fs::read_dir(&f.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| std::fs::read(f.root.join(name)).unwrap() == MATCHING)
+        .unwrap()
+}

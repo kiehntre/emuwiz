@@ -489,6 +489,27 @@ pub fn media_system_evidence_cached(path: &Path, platform_id: &str) -> MediaSyst
     answer
 }
 
+/// What the rules for a loose Spectrum file say about the one game inside an
+/// archive, read whole: a tape that passes the strict structural validator,
+/// or a snapshot its parser accepts in a format only the Spectrum uses. A
+/// `.tzx` is a container other systems' tapes use too; inside an archive it
+/// establishes nothing.
+pub(crate) fn spectrum_member_shows_system(name: &Path, bytes: &[u8]) -> bool {
+    let extension = name
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "tap" => validate_tap(bytes).is_ok(),
+        "z80" => {
+            format_only_this_system_uses(ZX_PLATFORM, "z80")
+                && crate::zx_spectrum_snapshot::parse_z80_snapshot(bytes).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// A strong, non-shared extension listed by this system and by no other.
 fn format_only_this_system_uses(platform_id: &str, extension: &str) -> bool {
     let extension = extension.to_ascii_lowercase();

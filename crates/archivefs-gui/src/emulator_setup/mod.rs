@@ -22,6 +22,7 @@
 
 pub(crate) mod amiga_adf;
 pub(crate) mod answers;
+pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
 pub(crate) mod cemu;
 mod controller;

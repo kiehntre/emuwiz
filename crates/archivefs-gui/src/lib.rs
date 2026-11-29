@@ -18,6 +18,8 @@
 #![allow(deprecated)]
 #[cfg(test)]
 archivefs_core::install_test_environment!();
+#[cfg(test)]
+mod remote_fixture;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
