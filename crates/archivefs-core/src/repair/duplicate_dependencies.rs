@@ -486,6 +486,16 @@ fn latin1(text: &str) -> Option<Vec<u8>> {
 
 /// A descriptor's text, and whether it is certain. `None`: not readable here.
 fn descriptor_text(path: &Path, map: &StorageMap) -> Option<(String, bool)> {
+    descriptor_text_after(path, map, |_| {})
+}
+
+/// [`descriptor_text`], with a step between checking the path and opening it,
+/// where a test can swap the file.
+fn descriptor_text_after(
+    path: &Path,
+    map: &StorageMap,
+    checked: impl FnOnce(&Path),
+) -> Option<(String, bool)> {
     let Leads::To(real) = follow(path, map).end else {
         return None;
     };
@@ -493,8 +503,11 @@ fn descriptor_text(path: &Path, map: &StorageMap) -> Option<(String, bool)> {
     if !std::fs::symlink_metadata(&real).ok()?.is_file() {
         return None;
     }
+    checked(&real);
     let mut bytes = Vec::new();
-    std::fs::File::open(real)
+    // It may have become one since: this open cannot wait, and the opened file
+    // itself must be a regular one.
+    crate::safe_read::open_regular_file_nonblocking(&real, false)
         .ok()?
         .take(MAX_DESCRIPTOR_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -862,6 +875,46 @@ mod tests {
         let iso = put(temp.path(), b"m/Game.iso", b"x");
         put(temp.path(), b"m/Game.mds", b"MEDIA DESCRIPTOR");
         assert!(covered(&iso));
+    }
+
+    #[test]
+    fn a_sheet_swapped_for_a_pipe_or_link_after_its_check_is_refused_without_waiting() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let sheet = put(temp.path(), b"g.cue", b"FILE \"t.bin\" BINARY\n");
+        let other = put(temp.path(), b"other.cue", b"FILE \"u.bin\" BINARY\n");
+        assert!(descriptor_text(&sheet, &StorageMap::load()).is_some());
+
+        let pipe = sheet.clone();
+        let swap_for_pipe = move |real: &Path| {
+            assert_eq!(real, pipe);
+            std::fs::remove_file(real).unwrap();
+            let name = std::ffi::CString::new(real.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        // On its own thread, so a blocking open fails this test, not hangs it.
+        let (done, result) = mpsc::channel();
+        let path = sheet.clone();
+        std::thread::spawn(move || {
+            let map = StorageMap::load();
+            let _ = done.send(descriptor_text_after(&path, &map, swap_for_pipe));
+        });
+        let text = result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("reading a sheet swapped for a pipe must not wait for a writer");
+        assert_eq!(text, None);
+        // Not read, so it still protects what is beside it.
+        assert!(covered(&put(temp.path(), b"t.bin", b"x")));
+
+        std::fs::remove_file(&sheet).unwrap();
+        put(temp.path(), b"g.cue", b"FILE \"t.bin\" BINARY\n");
+        let text = descriptor_text_after(&sheet, &StorageMap::load(), |real| {
+            std::fs::remove_file(real).unwrap();
+            std::os::unix::fs::symlink(&other, real).unwrap();
+        });
+        assert_eq!(text, None);
     }
 
     #[test]

@@ -559,6 +559,8 @@ pub fn recommend_keeper(
         .iter()
         .filter(|member| member.needed_here().is_some())
         .collect();
+    // Counts names, not files on disk: two hard-linked names of one file that
+    // are both needed block the whole group. Over-protective on purpose.
     if needed.len() > 1 {
         let mut blocked = group.clone();
         let reason = "more than one of these copies is needed where it is: each belongs to a disc \
