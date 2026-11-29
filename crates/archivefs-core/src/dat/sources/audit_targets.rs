@@ -60,6 +60,63 @@ pub struct AuditPopulation {
     /// Known support files (artwork, manuals, metadata) the games-only walk did
     /// not hash. Zero for the legacy full walk and in catalogue mode.
     pub support_files_skipped: usize,
+    /// Files on network or archive-mounted storage that were not read
+    /// ([`RemoteFiles`]). Neither failed nor unmatched: simply not checked.
+    pub remote_skipped: usize,
+    /// Their size on disk.
+    pub remote_skipped_bytes: u64,
+}
+
+/// Whether an audit reads files on storage that cannot show a replaced file
+/// ([`crate::identity_source::hashing::storage_is_weak`]): network shares,
+/// Ratarmount and other FUSE mounts, where reading many games can mean a
+/// large download. Skipped unless the person asked for exactly those reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteFiles {
+    #[default]
+    Skip,
+    /// Only these, which the person confirmed or chose one by one.
+    Only(BTreeSet<PathBuf>),
+    /// All of them: one game the person chose, or a confirmed bulk read.
+    Read,
+}
+
+impl RemoteFiles {
+    /// Whether `path` may be read.
+    pub fn allows(&self, path: &Path) -> bool {
+        match self {
+            Self::Read => true,
+            Self::Only(paths) if paths.contains(path) => true,
+            Self::Skip | Self::Only(_) => !crate::identity_source::hashing::storage_is_weak(path),
+        }
+    }
+}
+
+/// Games on network or archive-mounted storage, and their size on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RemoteCount {
+    pub games: usize,
+    pub bytes: u64,
+}
+
+impl RemoteCount {
+    pub fn add(&mut self, bytes: u64) {
+        self.games += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// The size as shown to a person.
+    pub fn size_text(&self) -> String {
+        const MIB: f64 = (1u64 << 20) as f64;
+        let mib = self.bytes as f64 / MIB;
+        if mib >= 1024.0 {
+            format!("{:.2} GiB", mib / 1024.0)
+        } else if mib >= 1.0 {
+            format!("{mib:.1} MiB")
+        } else {
+            format!("{} bytes", self.bytes)
+        }
+    }
 }
 
 /// The catalogue-derived verification targets for one platform.
@@ -70,6 +127,8 @@ pub struct CatalogueAuditTargets {
     pub catalogue_rows: usize,
     pub catalogue_rows_unavailable: usize,
     pub companion_files: usize,
+    /// Which of `files` on remote storage are read.
+    pub remote: RemoteFiles,
 }
 
 /// What an audit run verifies.
@@ -85,16 +144,30 @@ pub enum AuditTargets {
     /// metadata, video/audio extras) are counted and not hashed. Verification
     /// paths that only care about games choose this.
     FolderWalkGamesOnly,
+    /// As [`Self::FolderWalkGamesOnly`], reading files on network and
+    /// archive-mounted storage too. Only after the person confirmed how many
+    /// files and how much data that is.
+    FolderWalkGamesOnlyWithRemote,
     /// Verify exactly these catalogue game units.
     Catalogue(CatalogueAuditTargets),
 }
 
 /// Builds the target set from catalogue row paths. Only rows inside
 /// `scan_root` count (the whole folder, or exactly the file when `scan_root`
-/// is a file). Reads at most the CUE/GDI descriptors; no game content.
+/// is a file). Reads at most the CUE/GDI descriptors; no game content, and
+/// nothing on remote storage ([`RemoteFiles::Skip`]).
 pub fn catalogue_audit_targets(
     row_paths: impl IntoIterator<Item = PathBuf>,
     scan_root: &Path,
+) -> CatalogueAuditTargets {
+    catalogue_audit_targets_with(row_paths, scan_root, RemoteFiles::Skip)
+}
+
+/// [`catalogue_audit_targets`], reading what `remote` allows.
+pub fn catalogue_audit_targets_with(
+    row_paths: impl IntoIterator<Item = PathBuf>,
+    scan_root: &Path,
+    remote: RemoteFiles,
 ) -> CatalogueAuditTargets {
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut rows = 0usize;
@@ -109,8 +182,10 @@ pub fn catalogue_audit_targets(
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => {
                 rows += 1;
-                if let Some((_, referenced)) =
-                    crate::catalogue_reconciliation::descriptor_companions(&path)
+                // A remote descriptor is not opened either: that is a read.
+                if remote.allows(&path)
+                    && let Some((_, referenced)) =
+                        crate::catalogue_reconciliation::descriptor_companions(&path)
                 {
                     for companion in referenced {
                         if std::fs::symlink_metadata(&companion).is_ok_and(|m| m.is_file()) {
@@ -134,6 +209,7 @@ pub fn catalogue_audit_targets(
         catalogue_rows: rows,
         catalogue_rows_unavailable: unavailable,
         companion_files,
+        remote,
     }
 }
 

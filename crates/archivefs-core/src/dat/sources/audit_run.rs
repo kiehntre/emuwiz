@@ -46,7 +46,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
-use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets};
+use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
 use crate::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES};
@@ -225,6 +225,12 @@ pub enum DatAuditError {
     NoCatalogue(String),
     /// There was nothing to compare.
     NothingToAudit(String),
+    /// Every file found is on network or archive-mounted storage, which a
+    /// check of many files does not read unless the person asks for it.
+    OnlyRemote {
+        files: usize,
+        bytes: u64,
+    },
     /// A DAT declared a packing-policy marker (e.g. RomVault's
     /// `<romvault forcepacking="..." />`) this crate does not recognise.
     /// Refused rather than guessed - see [`DatPackingPolicy::Unrecognized`].
@@ -243,6 +249,12 @@ impl std::fmt::Display for DatAuditError {
             Self::ScanPath(detail) => write!(f, "the folder could not be read: {detail}"),
             Self::NoCatalogue(detail) => write!(f, "no usable catalogue: {detail}"),
             Self::NothingToAudit(detail) => write!(f, "{detail}"),
+            Self::OnlyRemote { files, bytes } => write!(
+                f,
+                "nothing was read: all {files} files here ({:.2} GiB) are on network or \
+                 archive-mounted storage, which a check of many files skips",
+                *bytes as f64 / (1u64 << 30) as f64
+            ),
             Self::UnrecognizedPackingPolicy(value) => write!(
                 f,
                 "DAT declares an unrecognised packing policy (forcepacking=\"{value}\"); \
@@ -1250,9 +1262,11 @@ fn collect_loose_file_evidence(
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
-    let (scan, population) = match targets {
-        AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => {
-            let skip_support = matches!(targets, AuditTargets::FolderWalkGamesOnly);
+    let (mut scan, mut population) = match targets {
+        AuditTargets::FolderWalk
+        | AuditTargets::FolderWalkGamesOnly
+        | AuditTargets::FolderWalkGamesOnlyWithRemote => {
+            let skip_support = !matches!(targets, AuditTargets::FolderWalk);
             let scan = scan_local_files(scan_root, cancel, on_progress, skip_support)?;
             let population = AuditPopulation {
                 basis: AuditPopulationBasis::FolderWalk,
@@ -1279,14 +1293,46 @@ fn collect_loose_file_evidence(
                 catalogue_rows: catalogue.catalogue_rows,
                 catalogue_rows_unavailable: catalogue.catalogue_rows_unavailable,
                 companion_files: catalogue.companion_files,
-                support_files_skipped: 0,
+                ..AuditPopulation::default()
             };
             (scan, population)
         }
     };
+    // A check of many files never reads network or archive-mounted storage
+    // by itself. One file the person pointed at is their own choice.
+    let remote = match targets {
+        AuditTargets::Catalogue(catalogue) => catalogue.remote.clone(),
+        AuditTargets::FolderWalkGamesOnlyWithRemote => RemoteFiles::Read,
+        _ if scan_root.is_file() => RemoteFiles::Read,
+        AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => RemoteFiles::Skip,
+    };
+    if remote != RemoteFiles::Read {
+        scan.files.retain(|path| {
+            let read = remote.allows(path);
+            if !read {
+                population.remote_skipped += 1;
+                population.remote_skipped_bytes = population
+                    .remote_skipped_bytes
+                    .saturating_add(std::fs::symlink_metadata(path).map_or(0, |m| m.len()));
+            }
+            read
+        });
+        if population.remote_skipped > 0 {
+            // What was not read says nothing about what is missing.
+            scan.scan_complete = false;
+            if scan.files.is_empty() {
+                return Err(DatAuditError::OnlyRemote {
+                    files: population.remote_skipped,
+                    bytes: population.remote_skipped_bytes,
+                });
+            }
+        }
+    }
     if scan.files.is_empty() {
         return Err(DatAuditError::NothingToAudit(match targets {
-            AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => {
+            AuditTargets::FolderWalk
+            | AuditTargets::FolderWalkGamesOnly
+            | AuditTargets::FolderWalkGamesOnlyWithRemote => {
                 format!("no files were found in {}", scan_root.display())
             }
             AuditTargets::Catalogue(catalogue) => format!(

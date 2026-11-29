@@ -455,7 +455,7 @@ fn storage_without_identity_never_settles_a_system_for_play() {
     assert!(
         plan.blocked
             .iter()
-            .all(|b| b.block == crate::dat::reaudit::ReauditBlock::CheckIndividually)
+            .all(|b| b.block == crate::dat::reaudit::ReauditBlock::RemoteStorage)
     );
 
     // One game, when asked, is read by content. A match then holds for this
@@ -467,9 +467,15 @@ fn storage_without_identity_never_settles_a_system_for_play() {
             .unwrap();
         (report.verified, report.no_match)
     };
+    // A kernel that cannot tell mounts apart never grants a session.
+    let session = if crate::catalogue_health::mount_ids_are_unique() {
+        Outcome::VerifiedThisSession
+    } else {
+        Outcome::PreviouslyMatched
+    };
     let forget = || crate::identity_source::hashing::forget_session_reads_under(&f.root);
     assert_eq!(check(1), (1, 0));
-    assert_eq!(outcome(1), Some(Outcome::VerifiedThisSession));
+    assert_eq!(outcome(1), Some(session));
     never_evidence(1);
     // After a restart it is history again.
     forget();
@@ -480,7 +486,7 @@ fn storage_without_identity_never_settles_a_system_for_play() {
     assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
     // So does another mount at the same place with the same metadata.
     assert_eq!(check(1), (1, 0));
-    assert_eq!(outcome(1), Some(Outcome::VerifiedThisSession));
+    assert_eq!(outcome(1), Some(session));
     crate::catalogue_health::test_mounts::simulate(&path);
     assert_eq!(outcome(1), Some(Outcome::PreviouslyMatched));
 
@@ -1513,7 +1519,7 @@ mod first_matching {
     impl Fixture {
         /// The person's catalogues: the Spectrum list (system chosen), two
         /// Game Boy lists, nothing for the NES.
-        fn registry(&self) -> DatSourceRegistry {
+        pub(super) fn registry(&self) -> DatSourceRegistry {
             let mut registry = DatSourceRegistry::default();
             let mut spectrum = DatSourceEntry::new(
                 "synthetic".into(),
@@ -1613,7 +1619,7 @@ mod first_matching {
         }
     }
 
-    fn inputs_for<'a>(
+    pub(super) fn inputs_for<'a>(
         registry: &'a DatSourceRegistry,
         f: &'a Fixture,
     ) -> CatalogueInventoryInputs<'a> {
@@ -2844,3 +2850,6 @@ fn one_game_recheck_after_a_rename_and_its_undo_keeps_only_matching_proof() {
         .is_none()
     );
 }
+
+#[path = "reaudit/remote.rs"]
+mod remote;

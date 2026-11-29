@@ -28,6 +28,7 @@ use super::library_verification::{
 };
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
+use super::sources::audit_targets::RemoteCount;
 use crate::Database;
 use crate::database::SavedDatEvidenceStatus;
 use crate::safe_read::TrustedRoots;
@@ -45,6 +46,9 @@ pub struct ReauditItem {
     /// Why the saved result is not current; `None` for a game with no saved
     /// result yet (first-time matching, [`plan_first_matching`]).
     pub status: Option<SavedDatEvidenceStatus>,
+    /// On network or archive-mounted storage, planned because the person
+    /// asked for such games (all of them, or this one).
+    pub remote: bool,
 }
 
 /// Rows that can be checked together: one catalogue, one system.
@@ -99,10 +103,10 @@ pub enum ReauditBlock {
     /// The person limited this run to fewer games; this one waits for the
     /// next run.
     LeftOutOfThisRun,
-    /// The file is on storage that cannot show whether it changed (a network
-    /// or archive mount). Never read in bulk: only a check of that one game,
-    /// asked for by the person, reads it again.
-    CheckIndividually,
+    /// The file is on network or archive-mounted storage, which a check of
+    /// many games does not read unless the person includes such games. A
+    /// check of that one game reads it.
+    RemoteStorage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +116,7 @@ pub struct ReauditBlocked {
     pub path: PathBuf,
     pub saved_verdict: String,
     pub status: Option<SavedDatEvidenceStatus>,
+    pub size_bytes: Option<u64>,
     pub block: ReauditBlock,
 }
 
@@ -146,6 +151,9 @@ pub struct ReauditTally {
     /// Could be checked, but not now: the catalogue is unavailable, the
     /// game's system is not known, or the file cannot be reached.
     pub skipped: usize,
+    /// Those of `skipped` that are only left out because they are on network
+    /// or archive-mounted storage.
+    pub skipped_remote: usize,
     /// What a check will read: saved results that lost their proof, for a
     /// game whose system the catalogue covers.
     pub eligible: usize,
@@ -180,6 +188,28 @@ impl ReauditPlan {
             .count()
     }
 
+    /// Games left out only because they are on network or archive-mounted
+    /// storage, and the size of reading them. Not failed, not unmatched.
+    pub fn remote_skipped(&self) -> RemoteCount {
+        let mut count = RemoteCount::default();
+        self.blocked
+            .iter()
+            .filter(|blocked| blocked.block == ReauditBlock::RemoteStorage)
+            .for_each(|blocked| count.add(blocked.size_bytes.unwrap_or(0)));
+        count
+    }
+
+    /// Games on such storage this plan reads: what the person has to confirm.
+    pub fn remote_included(&self) -> RemoteCount {
+        let mut count = RemoteCount::default();
+        self.groups
+            .iter()
+            .flat_map(|group| &group.items)
+            .filter(|item| item.remote)
+            .for_each(|item| count.add(item.size_bytes.unwrap_or(0)));
+        count
+    }
+
     /// Saved results that cannot be checked now, for a reason that can change.
     pub fn skipped(&self) -> usize {
         self.blocked.len() - self.not_applicable()
@@ -192,6 +222,7 @@ impl ReauditPlan {
             current: self.current,
             not_applicable: self.not_applicable(),
             skipped: self.skipped(),
+            skipped_remote: self.remote_skipped().games,
             eligible: self.games(),
             not_reached: self.games(),
             ..Default::default()
@@ -237,6 +268,7 @@ impl ReauditPlan {
                     path: item.path,
                     saved_verdict: item.saved_verdict,
                     status: item.status,
+                    size_bytes: item.size_bytes,
                     block: ReauditBlock::LeftOutOfThisRun,
                 });
             }
@@ -249,15 +281,35 @@ impl ReauditPlan {
 
 /// Lists the saved rows that are not current evidence and groups the ones a
 /// check can cover. Opens the library read-only; reads no game content.
+/// Games on network or archive-mounted storage are left out
+/// ([`ReauditPlan::remote_skipped`]).
 pub fn plan_reaudit(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, false)
+}
+
+/// [`plan_reaudit`] with the games on network and archive-mounted storage.
+/// Running it reads them, so it is only for a person who was shown
+/// [`ReauditPlan::remote_included`] and confirmed it.
+pub fn plan_reaudit_with_remote(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, true)
+}
+
+fn plan_reaudit_of(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    include_remote: bool,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rows = db
         .saved_dat_evidence_status(catalogues)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues, false))
+    Ok(plan_from_rows(rows, catalogues, include_remote))
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -276,7 +328,7 @@ pub fn plan_reaudit_for_game(
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
-    one_game: bool,
+    include_remote: bool,
 ) -> ReauditPlan {
     let mut plan = ReauditPlan {
         saved_rows: rows.len(),
@@ -294,9 +346,7 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
-            S::ContentUnconfirmed if !one_game => Some(ReauditBlock::CheckIndividually),
-            S::ContentUnconfirmed => None,
-            S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
+            S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };
         let block = block.or_else(|| {
             catalogue
@@ -310,15 +360,15 @@ fn plan_from_rows(
         let block = block.or(platform.is_none().then_some(ReauditBlock::SystemUnknown));
         // Disconnected storage or a deleted file: nothing can be read now, and
         // the saved row is left exactly as it is.
-        let block = block.or_else(|| {
-            std::fs::symlink_metadata(&row.path)
-                .is_err()
-                .then_some(ReauditBlock::FileUnavailable)
-        });
-        let block = block.or_else(|| {
-            (!one_game && crate::identity_source::hashing::storage_is_weak(&row.path))
-                .then_some(ReauditBlock::CheckIndividually)
-        });
+        let on_disk = std::fs::symlink_metadata(&row.path).ok();
+        let block = block.or(on_disk.is_none().then_some(ReauditBlock::FileUnavailable));
+        let size_bytes = row.size_bytes.or(on_disk.map(|m| m.len()));
+        // Last, so what is left out here is exactly what including it reads.
+        // A local disc sheet with a remote track is unconfirmed too.
+        let remote = block.is_none()
+            && (row.status == S::ContentUnconfirmed
+                || crate::identity_source::hashing::storage_is_weak(&row.path));
+        let block = block.or((remote && !include_remote).then_some(ReauditBlock::RemoteStorage));
         if let Some(block) = block {
             plan.blocked.push(ReauditBlocked {
                 archive_id: row.archive_id,
@@ -326,6 +376,7 @@ fn plan_from_rows(
                 path: row.path,
                 saved_verdict: row.saved_verdict,
                 status: Some(row.status),
+                size_bytes,
                 block,
             });
             continue;
@@ -336,9 +387,10 @@ fn plan_from_rows(
             .push(ReauditItem {
                 archive_id: row.archive_id,
                 path: row.path,
-                size_bytes: row.size_bytes,
+                size_bytes,
                 saved_verdict: row.saved_verdict,
                 status: Some(row.status),
+                remote,
             });
     }
     plan.groups = groups
@@ -372,6 +424,23 @@ pub enum FirstMatchWait {
     CatalogueUnusable(String),
     /// The file is missing or its storage is not connected.
     FileUnavailable,
+    /// The file is on network or archive-mounted storage, which a check of
+    /// many games does not read unless the person includes such games.
+    RemoteStorage,
+}
+
+/// Which games first-time matching looks at.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FirstMatchScope<'a> {
+    /// Canonical platform id; games of every other system, and games with no
+    /// known system, are not looked at and not counted anywhere.
+    pub platform: Option<&'a str>,
+    /// Only this library game. The person chose it, so it is read wherever
+    /// it is, and although an earlier run listed it in no catalogue.
+    pub game: Option<i64>,
+    /// Plan games on network and archive-mounted storage too: only for a
+    /// person who then confirms [`ReauditPlan::remote_included`].
+    pub include_remote: bool,
 }
 
 /// Games that wait for the same reason on the same system.
@@ -407,6 +476,9 @@ pub struct FirstMatchPlan {
     /// Games already checked against every catalogue of their system's
     /// current catalogue set and listed in none, unchanged since. Not read.
     pub not_listed: usize,
+    /// The [`FirstMatchWait::RemoteStorage`] games, and the size of reading
+    /// them. Not failed, not unmatched.
+    pub remote_skipped: RemoteCount,
     /// Catalogues installed for a system that the check cannot use for it
     /// (not a game list for that system, say), with why: `(system,
     /// catalogue, reason)`. The rest of the system's catalogues are used.
@@ -452,6 +524,7 @@ impl FirstMatchPlan {
                         path: item.path,
                         saved_verdict: item.saved_verdict,
                         status: item.status,
+                        size_bytes: item.size_bytes,
                         block: ReauditBlock::LeftOutOfThisRun,
                     });
                 }
@@ -512,6 +585,26 @@ pub fn plan_first_matching_for(
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     only: Option<&str>,
 ) -> Result<FirstMatchPlan, String> {
+    plan_first_matching_in(
+        database_path,
+        catalogues,
+        for_platform,
+        resolve,
+        FirstMatchScope {
+            platform: only,
+            ..Default::default()
+        },
+    )
+}
+
+/// [`plan_first_matching`] for the games `scope` names.
+pub fn plan_first_matching_in(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    scope: FirstMatchScope<'_>,
+) -> Result<FirstMatchPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     // (game, catalogue, catalogue digest) a previous run tried and saved
@@ -537,7 +630,9 @@ pub fn plan_first_matching_for(
             .platform
             .as_deref()
             .and_then(crate::canonical_platform_for_alias);
-        if only.is_some_and(|only| platform != Some(only)) {
+        if scope.platform.is_some_and(|only| platform != Some(only))
+            || scope.game.is_some_and(|only| archive.id != only)
+        {
             continue;
         }
         let saved_here = saved.get(&archive.id);
@@ -590,15 +685,15 @@ pub fn plan_first_matching_for(
         }
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
-        if archive.last_verified_missing_at.is_some()
-            || std::fs::symlink_metadata(&archive.absolute_path).is_err()
-        {
+        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
         }
         // Read against this very catalogue set before, listed in none, and
         // nothing about the game, its system or the set has changed since.
         if !pool.is_empty()
+            && scope.game.is_none()
             && not_listed.get(&archive.id).is_some_and(|record| {
                 record.holds(
                     &archive.absolute_path,
@@ -610,6 +705,16 @@ pub fn plan_first_matching_for(
             })
         {
             first.not_listed += 1;
+            continue;
+        }
+        // Last, so what is left out here is exactly what including it reads.
+        let remote = crate::identity_source::hashing::storage_is_weak(&archive.absolute_path);
+        let size_bytes = archive.size_bytes.or(on_disk.map(|m| m.len()));
+        if remote && !scope.include_remote && scope.game.is_none() {
+            first.remote_skipped.add(size_bytes.unwrap_or(0));
+            *waiting
+                .entry((Some(platform.to_string()), FirstMatchWait::RemoteStorage))
+                .or_insert(0) += 1;
             continue;
         }
         if saved_here.is_some() {
@@ -625,9 +730,10 @@ pub fn plan_first_matching_for(
             .push(ReauditItem {
                 archive_id: archive.id,
                 path: archive.absolute_path,
-                size_bytes: archive.size_bytes,
+                size_bytes,
                 saved_verdict: String::new(),
                 status: None,
+                remote,
             });
     }
     first.plan.groups = groups
@@ -1021,6 +1127,18 @@ fn sets(items: &[ReauditItem], limits: ReauditLimits) -> Vec<&[ReauditItem]> {
     out
 }
 
+/// The rows on network or archive-mounted storage the plan was confirmed
+/// with. A row that is on such storage by the time it is read, but was not
+/// when it was planned, is skipped.
+fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
+    group
+        .items
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect()
+}
+
 struct SetOutcome {
     totals: Option<VerificationTotals>,
     /// Rows dropped before the saved attempt, with the reason.
@@ -1076,6 +1194,7 @@ fn run_set(
                 database_path.to_path_buf(),
                 group.platform.clone(),
                 rows.clone(),
+                remote_rows(group),
             )
         });
         let preview = match attempt {
@@ -1448,6 +1567,7 @@ fn screen_pool(
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     rows.clone(),
+                    remote_rows(group),
                     &library,
                 )
             })
@@ -1669,6 +1789,7 @@ fn run_pool_set(
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     chosen.clone(),
+                    remote_rows(group),
                 )
             })
             .and_then(|preview| {

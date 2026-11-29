@@ -123,9 +123,17 @@ impl Release {
             return None;
         }
         let groups = groups(&name[start..])?;
-        let year = groups
-            .iter()
-            .position(|(round, text)| *round && is_year(text));
+        // The year stands first, or after a `(demo ...)`. A date anywhere
+        // else (`(Proto) (1994-08-12)`) is said about the release, and what
+        // follows it is no publisher.
+        let mut round = groups.iter().enumerate().filter(|(_, (round, _))| *round);
+        let first = round
+            .next()
+            .filter(|(_, (_, text))| !text.to_ascii_lowercase().starts_with("demo"))
+            .or_else(|| round.next());
+        let year = first
+            .filter(|(_, (_, text))| is_year(text))
+            .map(|(at, _)| at);
         for (index, (round, text)) in groups.iter().enumerate() {
             let lower = text.to_ascii_lowercase();
             if !*round {
@@ -175,6 +183,14 @@ impl Release {
             let codes: Vec<&str> = group.split('-').collect();
             if let Some(found) = all(&codes, country_code) {
                 self.regions.extend(found.into_iter().map(String::from));
+                return;
+            }
+            // A country not listed here is still a country, never a language.
+            if codes
+                .iter()
+                .all(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()))
+            {
+                self.markers.insert(group.to_string());
                 return;
             }
         }
@@ -307,7 +323,7 @@ fn fold_title(title: &str) -> String {
         }
     }
     let lower = plain.nfc().collect::<String>().to_lowercase();
-    let lower = lower.replace('&', " and ");
+    let lower = lower.replace('&', " and ").replace('+', " plus ");
     let (head, rest) = lower.split_once(" - ").unwrap_or((&lower, ""));
     let article = ["the", "a", "an"]
         .into_iter()
@@ -316,7 +332,21 @@ fn fold_title(title: &str) -> String {
         Some((word, head)) => format!("{word} {head} {rest}"),
         None => format!("{head} {rest}"),
     };
-    joined.chars().filter(|c| c.is_alphanumeric()).collect()
+    // Numbers stay apart (`1-10` is not `110`).
+    let mut folded = String::new();
+    let mut apart = false;
+    for c in joined.chars() {
+        if !c.is_alphanumeric() {
+            apart = true;
+            continue;
+        }
+        if apart && c.is_numeric() && folded.ends_with(char::is_numeric) {
+            folded.push('-');
+        }
+        folded.push(c);
+        apart = false;
+    }
+    folded
 }
 
 #[cfg(test)]
@@ -402,6 +432,22 @@ mod tests {
                 "Pocket Bomber Man (1998)(Hudson)(EU-US)",
             ),
             ("Game (Japan)", "Game (USA)"),
+            // A country this list does not know is not a language.
+            ("Game (USA)", "Game (1991)(Pub)(PL)"),
+            ("Game (Japan)", "Game (1991)(Pub)(NO)"),
+            ("Game (USA)", "Game (1991)(Pub)(PT)"),
+            ("Game (USA)", "Game (1991)(Pub)(EU-FI)"),
+            // A date that is not the year-and-publisher form hides nothing.
+            ("Game (USA) (1994-08-12) (Beta)", "Game (USA)"),
+            ("Game (USA) (1995) (Rev 1)", "Game (USA)"),
+            ("Game (Proto) (1994-08-12) (Unl)", "Game (Proto)"),
+            (
+                "Game (USA) (Proto) (1994-08-12)",
+                "Game (USA) (Proto) (1994-09-01)",
+            ),
+            // Symbols and numbers that tell titles apart.
+            ("Game + (USA)", "Game (USA)"),
+            ("Game 1-10 (USA)", "Game 110 (USA)"),
             // Another edition.
             ("Game (USA) (Rev 1)", "Game (1991)(Pub)(US)"),
             ("Game (USA) (Rev 1)", "Game (USA) (Rev 2)"),

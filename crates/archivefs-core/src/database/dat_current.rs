@@ -164,6 +164,8 @@ pub enum WeakStorageOutcome {
     PreviouslyMatched,
     /// The last check of its content found no match.
     NotMatched,
+    /// The last check found more than one fitting entry, or no exact one.
+    NeedsReview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,15 +212,6 @@ fn weak_storage_match(
                 .is_some_and(|s| s.eq_ignore_ascii_case(&sha1))
         })
         .collect();
-    if about.iter().any(|(_, row)| {
-        matches!(
-            row.verification_state,
-            DatVerificationState::AmbiguousMultipleCandidates { .. }
-                | DatVerificationState::Conflicting { .. }
-        )
-    }) {
-        return None;
-    }
     let last = |wanted: fn(&DatVerificationState) -> bool| {
         about
             .iter()
@@ -227,6 +220,22 @@ fn weak_storage_match(
             .max()
     };
     let verified = last(|state| matches!(state, DatVerificationState::VerifiedSingleMatch { .. }));
+    let unsettled = last(|state| {
+        matches!(
+            state,
+            DatVerificationState::AmbiguousMultipleCandidates { .. }
+                | DatVerificationState::Conflicting { .. }
+        )
+    })
+    .or_else(|| {
+        last(|state| matches!(state, DatVerificationState::Probable)).filter(|_| verified.is_none())
+    });
+    if let Some(checked_at) = unsettled {
+        return Some(WeakStorageMatch {
+            outcome: WeakStorageOutcome::NeedsReview,
+            checked_at,
+        });
+    }
     // A disc is more than the one file read here (its sheet).
     let read = read.filter(|_| {
         about.iter().any(|(_, row)| {

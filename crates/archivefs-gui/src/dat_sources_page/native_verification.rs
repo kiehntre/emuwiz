@@ -5,6 +5,7 @@ use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
 use archivefs_core::dat::catalogue_selection::resolve_catalogue;
 use archivefs_core::dat::library_verification::{
     VerificationPreview, VerificationTotals, preview_library_verification,
+    preview_library_verification_with_remote,
 };
 use std::sync::mpsc::{self, Receiver};
 
@@ -171,7 +172,12 @@ impl Controller {
             self.completions += 1;
         }
     }
-    fn start_preview(&mut self, inventory: CatalogueInventorySnapshot, database: PathBuf) {
+    fn start_preview(
+        &mut self,
+        inventory: CatalogueInventorySnapshot,
+        database: PathBuf,
+        include_remote: bool,
+    ) {
         // Never while a search or a correction runs: that work's result
         // (and its Undo) would be dropped with it.
         if self.other_systems.busy() {
@@ -191,12 +197,12 @@ impl Controller {
             let result = resolve_catalogue(&selection.catalogue, inventory.inputs())
                 .map_err(|e| e.to_string())
                 .and_then(|resolved| {
-                    preview_library_verification(
-                        resolved,
-                        database,
-                        selection.platform,
-                        selection.collection,
-                    )
+                    let preview = if include_remote {
+                        preview_library_verification_with_remote
+                    } else {
+                        preview_library_verification
+                    };
+                    preview(resolved, database, selection.platform, selection.collection)
                 })
                 .map(Box::new);
             let _ = sender.send(Message::Preview(result));
@@ -265,12 +271,18 @@ impl Controller {
             ui.colored_label(theme::WARNING, error);
         }
         if let Some(t) = &self.totals {
-            ui.strong(if t.errors > 0 || t.not_checked > 0 {
+            ui.strong(if t.errors > 0 || t.not_checked > t.remote_skipped {
                 "Verification finished with unchecked content"
             } else {
                 "Verification complete"
             });
-            ui.label(format!("Verified: {} · No catalogue match: {} · Ambiguous: {} · Not checked: {} · Errors: {}",t.verified,t.no_match,t.ambiguous,t.not_checked,t.errors));
+            ui.label(format!("Verified: {} · No catalogue match: {} · Ambiguous: {} · Not checked: {} · Errors: {}",t.verified,t.no_match,t.ambiguous,t.not_checked - t.remote_skipped,t.errors));
+            if t.remote_skipped > 0 {
+                ui.label(format!(
+                    "Skipped: {} on network or archive-mounted storage. They were not read, so they neither failed nor are unmatched.",
+                    t.remote_skipped
+                ));
+            }
             if let Some(withheld) = &t.save_withheld {
                 ui.label(withheld);
             }
@@ -322,19 +334,52 @@ impl Controller {
             );
         }
         let mut confirm = false;
+        let mut include_remote = None;
         if let Some(p) = &self.preview {
             ui.strong(format!(
                 "Preview: {} · {} eligible games · {} bytes",
                 p.platform, p.eligible_games, p.bytes
             ));
             // Primary action precedes technical details and exclusion rows so it stays reachable at 1024×600.
-            confirm = crate::simple_mode::primary_button(
-                ui,
-                "Confirm verification",
-                enabled && p.eligible_games > 0,
-            )
-            .clicked();
-            ui.label(format!("{} selected · {} excluded (Not checked). ZIP/7z member sizes add decoded hashing work.",p.selected_games,p.exclusions.len()));
+            let remote = p.remote_included;
+            let label = if remote.games > 0 {
+                ui.strong(format!(
+                    "{} of these games ({}) are on network or archive-mounted storage. Reading them can take long and download about that much.",
+                    remote.games,
+                    remote.size_text()
+                ));
+                format!(
+                    "Confirm verification, reading {} from remote storage",
+                    remote.size_text()
+                )
+            } else {
+                "Confirm verification".to_string()
+            };
+            confirm =
+                crate::simple_mode::primary_button(ui, &label, enabled && p.eligible_games > 0)
+                    .clicked();
+            let skipped = p.remote_skipped;
+            if skipped.games > 0 {
+                ui.label(format!(
+                    "Skipped: {} on network or archive-mounted storage ({}). They are not read, so they neither fail nor are unmatched. Check one from its own page, or include them.",
+                    skipped.games,
+                    skipped.size_text()
+                ));
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Include them…"))
+                    .clicked()
+                {
+                    include_remote = Some(true);
+                }
+            }
+            if remote.games > 0
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Leave them out"))
+                    .clicked()
+            {
+                include_remote = Some(false);
+            }
+            ui.label(format!("{} selected · {} excluded (Not checked). ZIP/7z member sizes add decoded hashing work.",p.selected_games,p.exclusions.len() - skipped.games));
             if let Some(why) = archivefs_core::dat::format_advice::nothing_eligible_explanation(p) {
                 ui.colored_label(ui.visuals().warn_fg_color, why);
             }
@@ -387,6 +432,12 @@ impl Controller {
         }
         if confirm {
             self.confirm(trusted);
+        } else if let (Some(include_remote), Some(inventory), Some(database)) =
+            (include_remote, inventory.clone(), database.clone())
+        {
+            // A new preview, so its count and size are shown before anything
+            // is read.
+            self.start_preview(inventory, database, include_remote);
         } else if crate::simple_mode::primary_button(
             ui,
             "Preview verification",
@@ -395,7 +446,7 @@ impl Controller {
         .clicked()
         {
             if let (Some(inventory), Some(database)) = (inventory, database.clone()) {
-                self.start_preview(inventory, database);
+                self.start_preview(inventory, database, false);
             }
         }
         if database.is_none() {

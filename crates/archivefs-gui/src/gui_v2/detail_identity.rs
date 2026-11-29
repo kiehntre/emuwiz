@@ -144,6 +144,61 @@ impl super::App {
         Some(identity_wording(Some(&identity), game, review.as_ref()))
     }
 
+    /// Ends "Verified this session" for games whose file or mount changed, so
+    /// list badges and Home's counts follow. A worker looks at metadata only,
+    /// for the few games read this session; nothing is read or saved.
+    pub(super) fn poll_session_checks(&mut self, context: &eframe::egui::Context) {
+        use std::sync::mpsc::{TryRecvError, channel};
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+        let (last, pending) = &mut self.session_checks;
+        match pending.as_ref().map(|receiver| receiver.try_recv()) {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(ended)) => {
+                *pending = None;
+                if !ended.is_empty() {
+                    let library = std::sync::Arc::make_mut(&mut self.library);
+                    for game in &mut library.games {
+                        if ended.contains(&game.archive.id) {
+                            game.lose_session_verification();
+                        }
+                    }
+                    library.verification = super::library::VerificationCounts::of(&library.games);
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => *pending = None,
+            None => {}
+        }
+        if self.library.verification.this_session == 0 {
+            return;
+        }
+        context.request_repaint_after(EVERY);
+        if last.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        let games: Vec<_> = self
+            .library
+            .games
+            .iter()
+            .filter(|game| game.dat_identity_summary() == super::library::VERIFIED_THIS_SESSION)
+            .map(|game| (game.archive.id, game.archive.absolute_path.clone()))
+            .collect();
+        let (sender, receiver) = channel();
+        *pending = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            let ended = games
+                .into_iter()
+                .filter(|(_, path)| {
+                    archivefs_core::identity_source::hashing::session_read(path).is_none()
+                })
+                .map(|(id, _)| id)
+                .collect();
+            let _ = sender.send(ended);
+            context.request_repaint();
+        });
+    }
+
     /// Owner-approved: once this game's own fresh check disproves its
     /// earlier current match, drop that match from the in-memory Library so
     /// its badge, counts and Game Details agree. The database and every other

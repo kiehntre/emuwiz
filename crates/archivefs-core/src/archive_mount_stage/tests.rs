@@ -283,6 +283,28 @@ fn only_a_valid_tape_or_snapshot_in_a_spectrum_archive_shows_its_system() {
         return;
     }
     assert!(member("g.z80", &snapshot, "ZX Spectrum"));
+    // Never read where a replaced archive could look unchanged.
+    {
+        use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path: &Path| {
+                path.extension()
+                    .is_some_and(|e| e == "7z")
+                    .then_some(Filesystem {
+                        device: 1,
+                        id: None,
+                    })
+            }));
+        });
+        assert!(!member("g.z80", &snapshot, "ZX Spectrum"));
+    }
     assert!(member("g.tap", &tap, "ZX Spectrum"));
     assert!(!member("g.tzx", &tzx, "ZX Spectrum"));
     assert!(!member("g.z80", b"not a snapshot", "ZX Spectrum"));

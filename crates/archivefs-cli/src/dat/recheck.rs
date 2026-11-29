@@ -17,11 +17,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use archivefs_core::dat::reaudit::{
-    FirstMatchPlan, FirstMatchWait, ReauditBlock, ReauditCatalogues, ReauditGroup, ReauditLimits,
-    ReauditPlan, ReauditProgress, ReauditReport, ReauditStop, plan_first_matching_for,
-    plan_reaudit, run_reaudit,
+    FirstMatchPlan, FirstMatchScope, FirstMatchWait, ReauditBlock, ReauditCatalogues, ReauditGroup,
+    ReauditLimits, ReauditPlan, ReauditProgress, ReauditReport, ReauditStop,
+    plan_first_matching_in, plan_reaudit, plan_reaudit_for_game, plan_reaudit_with_remote,
+    run_reaudit,
 };
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
+use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::{Config, SavedDatEvidenceStatus};
 use serde::Serialize;
@@ -56,8 +58,8 @@ fn block_text(block: ReauditBlock) -> &'static str {
         ReauditBlock::FileUnavailable => "file missing or storage not connected",
         ReauditBlock::DoesNotApply => "saved result does not apply to this game",
         ReauditBlock::LeftOutOfThisRun => "left out of this run by --limit",
-        ReauditBlock::CheckIndividually => {
-            "on network or archive-mounted storage: never read in bulk, check it from its own page"
+        ReauditBlock::RemoteStorage => {
+            "skipped, not read: on network or archive-mounted storage (--include-remote, or --game for one)"
         }
     }
 }
@@ -68,6 +70,9 @@ struct TallyJson {
     current: usize,
     not_applicable: usize,
     skipped: usize,
+    /// Those of `skipped` left out only because they are on network or
+    /// archive-mounted storage.
+    skipped_remote: usize,
     eligible: usize,
     completed: usize,
     verified: usize,
@@ -83,6 +88,7 @@ fn tally_json(tally: archivefs_core::dat::reaudit::ReauditTally) -> TallyJson {
         current: tally.current,
         not_applicable: tally.not_applicable,
         skipped: tally.skipped,
+        skipped_remote: tally.skipped_remote,
         eligible: tally.eligible,
         completed: tally.completed,
         verified: tally.verified,
@@ -105,7 +111,11 @@ fn print_tally(tally: &TallyJson, after_run: bool) {
     );
     println!(
         "  {:>7}  skipped         cannot be checked now (catalogue unavailable, system not known, file not reachable, or left out by --limit)",
-        tally.skipped
+        tally.skipped - tally.skipped_remote
+    );
+    println!(
+        "  {:>7}  remote skipped  on network or archive-mounted storage; not read, so neither failed nor unmatched",
+        tally.skipped_remote
     );
     println!(
         "  {:>7}  eligible        lost their proof and can be checked again by reading the game",
@@ -147,6 +157,9 @@ struct PlanJson {
     current: usize,
     to_check: usize,
     bytes: u64,
+    /// Games on network or archive-mounted storage: left out, and planned.
+    remote_skipped: RemoteCount,
+    remote_included: RemoteCount,
     by_reason: BTreeMap<&'static str, usize>,
     groups: Vec<GroupJson>,
     cannot_check: BTreeMap<&'static str, usize>,
@@ -224,6 +237,8 @@ fn plan_json(plan: &ReauditPlan) -> PlanJson {
         current: plan.current,
         to_check: plan.games(),
         bytes: plan.bytes(),
+        remote_skipped: plan.remote_skipped(),
+        remote_included: plan.remote_included(),
         by_reason: plan
             .by_status()
             .into_iter()
@@ -247,10 +262,73 @@ fn print_plan(plan: &PlanJson) {
     for group in &plan.groups {
         print_group(group);
     }
+    print_remote(plan.remote_skipped, plan.remote_included);
     let cannot: usize = plan.cannot_check.values().sum();
     println!("Not eligible ({cannot}), by reason:");
     for (reason, count) in &plan.cannot_check {
         println!("    {count:>7}  {reason}");
+    }
+}
+
+fn print_remote(skipped: RemoteCount, included: RemoteCount) {
+    if skipped.games > 0 {
+        println!(
+            "Skipped, not read (network or archive-mounted storage): {} games, {}. Neither failed nor unmatched; add --include-remote to list them, or --game <path> to check one.",
+            skipped.games,
+            skipped.size_text()
+        );
+    }
+    if included.games > 0 {
+        println!(
+            "Of these, on network or archive-mounted storage: {} games, {} to read.",
+            included.games,
+            included.size_text()
+        );
+    }
+}
+
+/// A bulk read of network or archive-mounted storage runs only when the
+/// person repeats the number of games and the size they were shown.
+fn confirm_remote(
+    included: RemoteCount,
+    confirmed: Option<&str>,
+    one_game: bool,
+) -> Result<(), String> {
+    if included.games == 0 || one_game {
+        return Ok(());
+    }
+    let wanted = format!("{}:{}", included.games, included.bytes);
+    if confirmed == Some(wanted.as_str()) {
+        return Ok(());
+    }
+    Err(format!(
+        "dat recheck: this would read {} games ({}) from network or archive-mounted storage. \
+         Nothing was read or changed. To do that, add --confirm-remote {wanted} (games:bytes). \
+         Leave out --include-remote to skip them.",
+        included.games,
+        included.size_text()
+    ))
+}
+
+/// The library game at `path`, for `--game`.
+fn game_id(database: &std::path::Path, path: &std::path::Path) -> Result<i64, String> {
+    let archives = archivefs_core::Database::open_read_only(database)
+        .and_then(|db| db.load_archives())
+        .map_err(|e| e.to_string())?;
+    let mut found = archives
+        .iter()
+        .filter(|archive| archive.absolute_path == path)
+        .map(|archive| archive.id);
+    match (found.next(), found.next()) {
+        (Some(id), None) => Ok(id),
+        (None, _) => Err(format!(
+            "dat recheck: {} is not in the library. Nothing was checked.",
+            path.display()
+        )),
+        _ => Err(format!(
+            "dat recheck: {} is in the library more than once. Nothing was checked.",
+            path.display()
+        )),
     }
 }
 
@@ -303,6 +381,7 @@ fn wait_text(wait: &FirstMatchWait) -> String {
         ),
         FirstMatchWait::CatalogueUnusable(why) => format!("the catalogue cannot be used: {why}"),
         FirstMatchWait::FileUnavailable => "file missing or storage not connected".into(),
+        FirstMatchWait::RemoteStorage => "skipped, not read: on network or archive-mounted storage (--include-remote, or --game for one)".into(),
     }
 }
 
@@ -314,6 +393,8 @@ struct FirstPlanJson {
     tried_before: usize,
     left_out_by_limit: usize,
     bytes: u64,
+    remote_skipped: RemoteCount,
+    remote_included: RemoteCount,
     groups: Vec<GroupJson>,
     waiting: Vec<WaitingJson>,
     not_listed: usize,
@@ -358,6 +439,8 @@ fn first_plan_json(first: &FirstMatchPlan, needs_validation: &[(String, String)]
         tried_before: first.retry.len(),
         left_out_by_limit: first.left_out(),
         bytes: first.plan.bytes(),
+        remote_skipped: first.remote_skipped,
+        remote_included: first.plan.remote_included(),
         groups: first.plan.groups.iter().map(group_json).collect(),
         not_listed: first.not_listed,
         not_eligible: first
@@ -427,6 +510,7 @@ fn print_first_plan(plan: &FirstPlanJson) {
             println!("    {}: {}: {}", n.system, n.catalogue, n.reason);
         }
     }
+    print_remote(plan.remote_skipped, plan.remote_included);
     print_needs_validation(&plan.needs_validation);
     let waiting: usize = plan.waiting.iter().map(|w| w.games).sum();
     println!("Waiting, not matched now ({waiting}):");
@@ -479,6 +563,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut database = None;
     let mut games_per_set = None;
     let mut platform = None;
+    let mut include_remote = false;
+    let mut confirmed_remote = None;
+    let mut game = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -506,6 +593,18 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "dat recheck: --platform needs a system name. Nothing was checked.",
                     )?);
             }
+            "--include-remote" => include_remote = true,
+            "--confirm-remote" => {
+                confirmed_remote = Some(
+                    args.next()
+                        .ok_or("dat recheck: --confirm-remote needs <games>:<bytes>")?,
+                );
+            }
+            "--game" => {
+                game = Some(std::path::absolute(
+                    args.next().ok_or("dat recheck: --game needs a path")?,
+                )?);
+            }
             "--database" => {
                 database = Some(PathBuf::from(
                     args.next().ok_or("dat recheck: --database needs a path")?,
@@ -514,11 +613,15 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             other => {
                 return Err(format!(
                     "dat recheck: unknown argument {other}. Nothing was checked.\n\
-                     usage: dat recheck [--unchecked [--platform <system>]] [--confirm] \
+                     usage: dat recheck [--unchecked [--platform <system>]] [--game <path>] \
+                     [--include-remote [--confirm-remote <games>:<bytes>]] [--confirm] \
                      [--limit <n>] [--games-per-set <n>] [--database <path>] [--json]\n\
                      Without --confirm this only lists what would be checked. \
                      --unchecked matches games that have no saved result yet; \
-                     --platform limits that to one system."
+                     --platform limits that to one system. \
+                     Games on network or archive-mounted storage are skipped; \
+                     --game checks one game wherever it is, and --include-remote \
+                     with --confirm-remote reads them all."
                 )
                 .into());
             }
@@ -545,6 +648,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => std::path::absolute(path)?,
         None => archivefs_core::default_database_path()?,
     };
+    if confirmed_remote.is_some() && !include_remote {
+        return Err(
+            "dat recheck: --confirm-remote is only for --include-remote. Nothing was checked."
+                .into(),
+        );
+    }
+    let game = game.map(|path| game_id(&database, &path)).transpose()?;
     let catalogues = ReauditCatalogues::load_default()?;
     if unchecked {
         return run_first_time(
@@ -556,10 +666,18 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 limit,
                 games_per_set,
                 platform,
+                game,
+                include_remote,
+                confirmed_remote,
             },
         );
     }
-    let mut plan = plan_reaudit(&database, &catalogues.configured())?;
+    let configured = catalogues.configured();
+    let mut plan = match game {
+        Some(id) => plan_reaudit_for_game(&database, &configured, id)?,
+        None if include_remote => plan_reaudit_with_remote(&database, &configured)?,
+        None => plan_reaudit(&database, &configured)?,
+    };
     if let Some(limit) = limit {
         plan = plan.truncated(limit);
     }
@@ -576,6 +694,11 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    confirm_remote(
+        plan.remote_included(),
+        confirmed_remote.as_deref(),
+        game.is_some(),
+    )?;
     if !json {
         print_plan(&summary);
     }
@@ -603,6 +726,10 @@ struct FirstTimeOptions {
     games_per_set: Option<usize>,
     /// Canonical system id from `--platform`; `None` means every system.
     platform: Option<&'static str>,
+    /// `--game`: only this library game.
+    game: Option<i64>,
+    include_remote: bool,
+    confirmed_remote: Option<String>,
 }
 
 fn run_first_time(
@@ -616,13 +743,20 @@ fn run_first_time(
         limit,
         games_per_set,
         platform,
+        game,
+        include_remote,
+        confirmed_remote,
     } = options;
-    let mut first = plan_first_matching_for(
+    let mut first = plan_first_matching_in(
         database,
         &catalogues.configured(),
         &|platform| catalogues.for_platform(platform),
         &|source_id| catalogues.resolve(source_id),
-        platform,
+        FirstMatchScope {
+            platform,
+            game,
+            include_remote,
+        },
     )?;
     if let Some(limit) = limit {
         first = first.truncated(limit);
@@ -645,6 +779,11 @@ fn run_first_time(
         }
         return Ok(());
     }
+    confirm_remote(
+        first.plan.remote_included(),
+        confirmed_remote.as_deref(),
+        game.is_some(),
+    )?;
     if !json {
         print_first_plan(&summary);
     }

@@ -1,0 +1,495 @@
+//! Checks of many games never read network or archive-mounted storage by
+//! themselves: first-time checks and re-checks, by system, by plan and by
+//! folder. Each runs on pretended weak storage, and again on a real FUSE
+//! mount of a local synthetic archive where Ratarmount is installed.
+use super::first_matching::{inputs_for, plan_with, run_with};
+use super::*;
+use crate::dat::reaudit::{
+    FirstMatchPlan, FirstMatchScope, FirstMatchWait, plan_first_matching_in, plan_reaudit_for_game,
+    plan_reaudit_with_remote,
+};
+use crate::dat::sources::audit_run::{DatAuditError, DatAuditOutcome};
+use crate::dat::sources::audit_targets::{AuditTargets, RemoteCount};
+use crate::identity_source::hashing::{forget_session_reads_under, storage_is_weak};
+use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+
+/// Game 1 is local; games 2 and 3 are on remote storage. All are listed.
+struct World {
+    f: Fixture,
+    remote: PathBuf,
+    mounted: bool,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+        if self.mounted {
+            let _ = std::process::Command::new("fusermount3")
+                .args(["-u", "-z"])
+                .arg(&self.remote)
+                .status();
+        }
+    }
+}
+
+const BYTES: u64 = 2 * "synthetic tape number 0001".len() as u64;
+
+fn pretend_remote(remote: &Path) {
+    let remote = remote.to_path_buf();
+    FILESYSTEM_OVERRIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+            Some(Filesystem {
+                device: 1,
+                id: (!path.starts_with(&remote)).then_some(7),
+            })
+        }));
+    });
+}
+
+impl World {
+    fn new(fuse: bool) -> Option<Self> {
+        let f = Fixture::new();
+        f.write_games_dat(3, "v1");
+        let remote = f.root.join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        f.add(1, "g0000.tap", Some(&body(0)), Some("ZX Spectrum"));
+        let mut w = Self {
+            f,
+            remote,
+            mounted: false,
+        };
+        if fuse {
+            w.mount()?;
+        } else {
+            for n in [1, 2] {
+                std::fs::write(w.remote.join(format!("g{n:04}.tap")), body(n)).unwrap();
+            }
+            pretend_remote(&w.remote);
+        }
+        for n in [1usize, 2] {
+            let name = format!("remote/g{n:04}.tap");
+            w.f.add(n as i64 + 1, &name, None, Some("ZX Spectrum"));
+            assert!(storage_is_weak(&w.path(n)), "{name} is not weak storage");
+        }
+        assert!(!storage_is_weak(&w.f.root.join("g0000.tap")));
+        Some(w)
+    }
+    /// A local archive of the two games, mounted with Ratarmount.
+    fn mount(&mut self) -> Option<()> {
+        use std::process::{Command, Stdio};
+        let archive = self.f.dir.path().join("games.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for n in [1, 2] {
+            zip.start_file(
+                format!("g{n:04}.tap"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(&body(n)).unwrap();
+        }
+        zip.finish().unwrap();
+        let mounted = Command::new("ratarmount")
+            .arg(&archive)
+            .arg(&self.remote)
+            .env("HOME", self.f.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        self.mounted = true;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !self.path(1).exists() {
+            let ran = mounted.as_ref().is_ok_and(|status| status.success());
+            if !ran || std::time::Instant::now() > until {
+                assert!(
+                    std::env::var_os("EMUWIZ_REQUIRE_FUSE_FIXTURE").is_none(),
+                    "the Ratarmount fixture could not be mounted: {mounted:?}"
+                );
+                eprintln!("skipped: no Ratarmount/FUSE here");
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Some(())
+    }
+    fn path(&self, n: usize) -> PathBuf {
+        self.remote.join(format!("g{n:04}.tap"))
+    }
+    /// How many remote games this process has read. A full read of a file
+    /// on weak storage is always recorded, where mounts can be told apart.
+    fn read(&self) -> usize {
+        [1, 2]
+            .into_iter()
+            .filter(|n| crate::identity_source::hashing::session_read(&self.path(*n)).is_some())
+            .count()
+    }
+    fn forget(&self) {
+        forget_session_reads_under(&self.f.root);
+    }
+    fn saved(&self) -> BTreeMap<i64, String> {
+        let conn = rusqlite::Connection::open(&self.f.db).unwrap();
+        conn.prepare("SELECT archive_id, verification_state FROM library_dat_identities")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+    fn first(&self, scope: FirstMatchScope<'_>) -> FirstMatchPlan {
+        self.f.sized();
+        let registry = self.f.registry();
+        let inputs = inputs_for(&registry, &self.f);
+        let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+        plan_first_matching_in(
+            &self.f.db,
+            &configured,
+            &|platform| {
+                crate::dat::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
+            },
+            &|id| crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs),
+            scope,
+        )
+        .unwrap()
+    }
+    fn run_first(&self, plan: &ReauditPlan) -> ReauditReport {
+        let registry = self.f.registry();
+        let cancel = AtomicBool::new(false);
+        run_with(
+            &self.f.db,
+            inputs_for(&registry, &self.f),
+            plan,
+            10,
+            &cancel,
+            &|_| {},
+        )
+    }
+    fn recheck(&self, plan: &ReauditPlan) -> ReauditReport {
+        self.f
+            .reaudit_with(plan, 10, &AtomicBool::new(false), &|_| {})
+            .unwrap()
+    }
+    fn execute(&self, preview: VerificationPreview) -> VerificationTotals {
+        preview
+            .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+            .unwrap()
+    }
+    fn preview_with_remote(&self) -> VerificationPreview {
+        preview_library_verification_with_remote(
+            self.f.resolved(),
+            self.f.db.clone(),
+            "ZX Spectrum".into(),
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn counted(games: usize, bytes: u64) -> RemoteCount {
+    RemoteCount { games, bytes }
+}
+
+/// Reads are recorded only where the kernel tells mounts apart.
+fn expected_reads(n: usize) -> usize {
+    if crate::catalogue_health::mount_ids_are_unique() {
+        n
+    } else {
+        0
+    }
+}
+
+fn on_each_storage(test: impl Fn(&World)) {
+    for fuse in [false, true] {
+        if let Some(world) = World::new(fuse) {
+            test(&world);
+        }
+    }
+}
+
+#[test]
+fn check_games_skips_remote_games_until_they_are_included() {
+    on_each_storage(|w| {
+        // A first-time check of the whole system.
+        let preview = w.f.preview();
+        assert_eq!((preview.selected_games, preview.eligible_games), (3, 1));
+        assert_eq!(preview.remote_skipped, counted(2, BYTES));
+        assert_eq!(preview.remote_included, RemoteCount::default());
+        let totals = w.execute(preview);
+        assert_eq!((totals.verified, totals.saved), (1, 1));
+        // Skipped is its own thing: not failed, not unmatched.
+        assert_eq!(
+            (totals.no_match, totals.ambiguous, totals.errors),
+            (0, 0, 0)
+        );
+        assert_eq!((totals.not_checked, totals.remote_skipped), (2, 2));
+        assert!(totals.unchecked.iter().all(|u| u.reason == REMOTE_NOT_READ));
+        assert_eq!(w.saved().into_keys().collect::<Vec<_>>(), [1]);
+        assert_eq!(w.read(), 0);
+
+        // Included, the count and the size come before any read.
+        let preview = w.preview_with_remote();
+        assert_eq!(preview.remote_included, counted(2, BYTES));
+        assert_eq!(preview.remote_skipped, RemoteCount::default());
+        assert_eq!(preview.eligible_games, 3);
+        assert_eq!(w.read(), 0);
+        let totals = w.execute(preview);
+        assert_eq!((totals.verified, totals.remote_skipped), (3, 0));
+        assert_eq!(w.read(), expected_reads(2));
+
+        // A re-check of the whole system skips them again, and leaves their
+        // saved results exactly as they were.
+        w.forget();
+        let before = w.f.dat_rows().len();
+        let totals = w.execute(w.f.preview());
+        assert_eq!((totals.verified, totals.remote_skipped), (1, 2));
+        assert_eq!(w.f.dat_rows().len(), before);
+        assert_eq!(w.read(), 0);
+    });
+}
+
+#[test]
+fn one_remote_game_can_always_be_checked() {
+    on_each_storage(|w| {
+        let one = preview_game_verification(
+            w.f.resolved(),
+            w.f.db.clone(),
+            "ZX Spectrum".into(),
+            2,
+            w.path(1),
+        )
+        .unwrap();
+        assert_eq!(w.execute(one).verified, 1);
+        assert_eq!(w.read(), expected_reads(1));
+        assert_eq!(w.saved().into_keys().collect::<Vec<_>>(), [2]);
+
+        // By plan: first-time for one game, and a re-check of one game.
+        w.forget();
+        let first = w.first(FirstMatchScope {
+            game: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(first.plan.games(), 1);
+        assert_eq!(w.run_first(&first.plan).verified, 1);
+        assert_eq!(w.read(), expected_reads(1));
+        w.forget();
+        let again = plan_reaudit_for_game(&w.f.db, &w.f.configured(), 2).unwrap();
+        assert_eq!(again.games(), 1);
+        assert_eq!(w.recheck(&again).verified, 1);
+        assert_eq!(w.read(), expected_reads(1));
+    });
+}
+
+#[test]
+fn only_remote_games_is_a_skip_not_a_failure() {
+    on_each_storage(|w| {
+        let conn = rusqlite::Connection::open(&w.f.db).unwrap();
+        conn.execute("DELETE FROM platform_assignments WHERE archive_id = 1", [])
+            .unwrap();
+        let preview = w.f.preview();
+        assert_eq!(preview.eligible_games, 0);
+        assert!(!preview.lists_none_of_these_formats());
+        let totals = w.execute(preview);
+        assert_eq!((totals.remote_skipped, totals.errors), (2, 0));
+        assert_eq!(w.read(), 0);
+    });
+}
+
+#[test]
+fn first_time_plans_skip_remote_games_until_they_are_included() {
+    on_each_storage(|w| {
+        w.f.sized();
+        let registry = w.f.registry();
+        let first = plan_with(&w.f.db, inputs_for(&registry, &w.f));
+        assert_eq!(first.plan.games(), 1);
+        assert_eq!(first.remote_skipped, counted(2, BYTES));
+        assert_eq!(first.plan.remote_included(), RemoteCount::default());
+        let waiting: Vec<_> = first.waiting.iter().map(|w| (&w.wait, w.games)).collect();
+        assert_eq!(waiting, [(&FirstMatchWait::RemoteStorage, 2)]);
+        let report = w.run_first(&first.plan);
+        assert_eq!((report.verified, report.not_checked.len()), (1, 0));
+        assert_eq!(w.read(), 0);
+
+        let first = w.first(FirstMatchScope {
+            include_remote: true,
+            ..Default::default()
+        });
+        assert_eq!(first.plan.remote_included(), counted(2, BYTES));
+        assert_eq!(first.remote_skipped, RemoteCount::default());
+        // A limit leaves games out of the confirmed count as well.
+        assert_eq!(
+            first.clone().truncated(1).plan.remote_included(),
+            counted(1, BYTES / 2)
+        );
+        assert_eq!(w.read(), 0);
+        assert_eq!(w.run_first(&first.plan).verified, 2);
+        assert_eq!(w.read(), expected_reads(2));
+    });
+}
+
+#[test]
+fn recheck_plans_skip_remote_games_until_they_are_included() {
+    on_each_storage(|w| {
+        w.execute(w.preview_with_remote());
+        w.f.strip_proof();
+        w.forget();
+        let before = w.f.dat_rows();
+
+        let plan = w.f.plan();
+        assert_eq!((plan.games(), plan.saved_rows), (1, 3));
+        assert_eq!(plan.remote_skipped(), counted(2, BYTES));
+        let tally = plan.tally();
+        assert_eq!((tally.skipped, tally.skipped_remote), (2, 2));
+        assert!(tally.is_consistent());
+        let report = w.recheck(&plan);
+        assert_eq!((report.verified, report.not_checked.len()), (1, 0));
+        assert_eq!((report.no_match, report.contradictions.len()), (0, 0));
+        let after = report.tally(&plan);
+        assert!(after.is_consistent());
+        assert_eq!((after.failed, after.skipped_remote), (0, 2));
+        assert_eq!(w.read(), 0);
+        assert_eq!(w.f.dat_rows().len(), before.len());
+
+        let plan = plan_reaudit_with_remote(&w.f.db, &w.f.configured()).unwrap();
+        assert_eq!(plan.remote_included(), counted(2, BYTES));
+        assert_eq!(plan.remote_skipped(), RemoteCount::default());
+        assert_eq!(w.read(), 0);
+        assert_eq!(w.recheck(&plan).verified, 2);
+        assert_eq!(w.read(), expected_reads(2));
+    });
+}
+
+/// The plan only covers what was remote when the person confirmed it.
+#[test]
+fn a_game_that_became_remote_after_planning_is_not_read() {
+    let w = World::new(false).unwrap();
+    FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+    let first = w.first(FirstMatchScope::default());
+    assert_eq!(first.plan.games(), 3);
+    pretend_remote(&w.remote);
+    let report = w.run_first(&first.plan);
+    assert_eq!(report.verified, 1);
+    assert_eq!(report.not_checked.len(), 2);
+    assert!(
+        report
+            .not_checked
+            .iter()
+            .all(|n| n.reason == REMOTE_NOT_READ)
+    );
+    assert_eq!(w.read(), 0);
+}
+
+/// A local disc sheet whose track is on remote storage is a remote read.
+#[test]
+fn a_local_disc_sheet_does_not_pull_in_a_remote_track() {
+    let w = World::new(false).unwrap();
+    let header = "Sega - Mega CD &amp; Sega CD";
+    std::fs::write(
+        &w.f.dat,
+        format!("<datafile><header><name>{header}</name><description>{header}</description><version>1</version><author>redump.org</author><homepage>redump.org</homepage><url>http://redump.org/</url></header><game name=\"G\"><rom name=\"G.cue\" size=\"1\" sha1=\"0000000000000000000000000000000000000001\"/><rom name=\"G.bin\" size=\"1\" sha1=\"0000000000000000000000000000000000000002\"/></game></datafile>"),
+    )
+    .unwrap();
+    // The track is its own mount: a file bound over, say.
+    let track = w.f.root.join("G.bin");
+    std::fs::write(&track, vec![0u8; 2352]).unwrap();
+    pretend_remote(&track);
+    let cue = b"FILE \"G.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    let system = crate::canonical_platform_for_alias("Sega CD").unwrap();
+    w.f.add(9, "G.cue", Some(cue), Some(system));
+    let preview =
+        preview_library_verification(w.f.resolved(), w.f.db.clone(), system.into(), None).unwrap();
+    assert_eq!(preview.eligible_games, 0);
+    assert_eq!(preview.remote_skipped, counted(1, 2352));
+    assert!(preview.targets.files.is_empty());
+    let preview = preview_library_verification_with_remote(
+        w.f.resolved(),
+        w.f.db.clone(),
+        system.into(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(preview.eligible_games, 1);
+    assert_eq!(preview.remote_included, counted(1, 2352));
+    assert!(preview.targets.files.contains(&track));
+    assert!(crate::identity_source::hashing::session_read(&track).is_none());
+}
+
+fn folder(
+    w: &World,
+    root: &Path,
+    targets: &AuditTargets,
+) -> Result<DatAuditOutcome, DatAuditError> {
+    let request =
+        w.f.resolved()
+            .to_dat_audit_request(root.to_path_buf(), DatLimits::default(), None);
+    run_dat_audit_with_targets(
+        &request,
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+        targets,
+    )
+}
+
+#[test]
+fn folder_audits_skip_remote_files_until_they_are_included() {
+    on_each_storage(|w| {
+        for walk in [AuditTargets::FolderWalk, AuditTargets::FolderWalkGamesOnly] {
+            let outcome = folder(w, &w.f.root, &walk).unwrap();
+            assert_eq!(outcome.report.summary.exact, 1);
+            assert_eq!(outcome.report.summary.not_in_dat, 0);
+            assert!(outcome.unhashed.is_empty());
+            assert_eq!(outcome.population.remote_skipped, 2);
+            assert_eq!(outcome.population.remote_skipped_bytes, BYTES);
+        }
+        assert!(matches!(
+            folder(w, &w.remote, &AuditTargets::FolderWalk),
+            Err(DatAuditError::OnlyRemote {
+                files: 2,
+                bytes: BYTES
+            })
+        ));
+        assert_eq!(w.read(), 0);
+        // One file the person pointed at.
+        let one = folder(w, &w.path(1), &AuditTargets::FolderWalk).unwrap();
+        assert_eq!(one.report.summary.exact, 1);
+        assert_eq!(w.read(), expected_reads(1));
+        // Included after confirmation.
+        let all = folder(w, &w.f.root, &AuditTargets::FolderWalkGamesOnlyWithRemote).unwrap();
+        assert_eq!(all.report.summary.exact, 3);
+        assert_eq!(all.population.remote_skipped, 0);
+        assert_eq!(w.read(), expected_reads(2));
+    });
+}
+
+/// "Identify my games": one pass over the whole library.
+#[test]
+fn identifying_many_games_lists_remote_ones_without_reading_them() {
+    use crate::folder_platform_check::{Candidate, check_candidates, check_candidates_with};
+    on_each_storage(|w| {
+        let candidates: Vec<Candidate> = [w.f.root.join("g0000.tap"), w.path(1), w.path(2)]
+            .into_iter()
+            .enumerate()
+            .map(|(n, path)| Candidate {
+                archive_id: n as i64 + 1,
+                title: format!("game {n}"),
+                path,
+                assigned: String::new(),
+                assigned_source: None,
+            })
+            .collect();
+        let (trusted, cancel) = (TrustedRoots::none(), AtomicBool::new(false));
+        let out = check_candidates(&candidates, 0, 9, &[], &trusted, &cancel, &mut |_| {});
+        assert_eq!(out.checked, 3);
+        let remote: Vec<i64> = out.remote.iter().map(|r| r.archive_id).collect();
+        assert_eq!(remote, [2, 3]);
+        assert_eq!(out.remote.iter().map(|r| r.bytes).sum::<u64>(), BYTES);
+        // Not unknown, not unreadable: there is simply no result for them.
+        assert_eq!((out.unreadable, out.missing, out.skipped), (0, 0, 0));
+        assert!(out.unknown.iter().all(|u| u.archive_id == 1));
+        let out =
+            check_candidates_with(&candidates, 0, 9, &[], &trusted, &cancel, true, &mut |_| {});
+        assert!(out.remote.is_empty());
+        assert_eq!(out.remote_read, [2, 3]);
+        assert_eq!(out.unknown.len(), 3);
+    });
+}

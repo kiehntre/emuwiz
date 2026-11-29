@@ -190,6 +190,7 @@ pub(super) struct Game {
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
 pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
 pub(super) const NOT_MATCHED: &str = "Not matched";
+const AMBIGUOUS_MATCH: &str = "Ambiguous match";
 
 fn weak_storage_label(outcome: archivefs_core::WeakStorageOutcome) -> &'static str {
     use archivefs_core::WeakStorageOutcome as O;
@@ -197,6 +198,7 @@ fn weak_storage_label(outcome: archivefs_core::WeakStorageOutcome) -> &'static s
         O::VerifiedThisSession => VERIFIED_THIS_SESSION,
         O::PreviouslyMatched => PREVIOUSLY_MATCHED,
         O::NotMatched => NOT_MATCHED,
+        O::NeedsReview => AMBIGUOUS_MATCH,
     }
 }
 
@@ -332,7 +334,7 @@ impl Game {
         use archivefs_core::LibraryDatState;
         match self.dat_state {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
-            Some(LibraryDatState::Ambiguous) => "Ambiguous match",
+            Some(LibraryDatState::Ambiguous) => AMBIGUOUS_MATCH,
             Some(LibraryDatState::NoMatch) => "No catalogue match",
             None => match &self.weak_storage {
                 Some(found) => weak_storage_label(found.outcome),
@@ -377,6 +379,9 @@ impl Game {
             ),
             O::PreviouslyMatched => format!(
                 "Last verified {day}: its content matched a catalogue exactly then. It is on network or archive-mounted storage, which cannot show whether the file was replaced since, so this is not a current verification. Re-check this game to read it again."
+            ),
+            O::NeedsReview => format!(
+                "Checked {day}: its content fits more than one catalogue entry, or none exactly. Review the evidence before relying on it."
             ),
             O::NotMatched => format!(
                 "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. Re-check with another catalogue if you have one."
@@ -1124,6 +1129,7 @@ mod tests {
             ),
             (O::PreviouslyMatched, PREVIOUSLY_MATCHED, "Re-check"),
             (O::NotMatched, NOT_MATCHED, "no entry"),
+            (O::NeedsReview, super::AMBIGUOUS_MATCH, "Review"),
         ] {
             let game = with(outcome);
             assert_eq!(game.dat_identity_summary(), label);

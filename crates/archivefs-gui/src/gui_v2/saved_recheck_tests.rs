@@ -15,6 +15,7 @@ fn item(id: i64, status: SavedDatEvidenceStatus) -> ReauditItem {
         size_bytes: Some(8 * 1024 * 1024),
         saved_verdict: "verified_single_match".into(),
         status: Some(status),
+        remote: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn plan(games: usize, blocked: usize, current: usize) -> ReauditPlan {
                 path: PathBuf::from(format!("/games/gbc/game-{n}.gbc")),
                 saved_verdict: "verified_single_match".into(),
                 status: Some(SavedDatEvidenceStatus::CatalogueUnavailable),
+                size_bytes: None,
                 block: ReauditBlock::CatalogueUnavailable,
             })
             .collect(),
@@ -66,6 +68,7 @@ fn plan_with_not_applicable(games: usize, blocked: usize, current: usize, n: usi
         path: PathBuf::from(format!("/games/pc88/disk-{i}.d88")),
         saved_verdict: "no_match".into(),
         status: Some(SavedDatEvidenceStatus::DoesNotApply),
+        size_bytes: None,
         block: ReauditBlock::DoesNotApply,
     }));
     plan.saved_rows += n;
@@ -477,4 +480,49 @@ fn when_only_inapplicable_old_results_remain_there_is_one_line_and_no_task() {
         "{text}"
     );
     assert!(!text.contains("Check "), "{text}");
+}
+
+#[test]
+fn remote_games_are_shown_as_skipped_and_included_only_by_count_and_size() {
+    let remote = |id| ReauditBlocked {
+        archive_id: id,
+        source_id: "158".into(),
+        path: PathBuf::from(format!("/games/gba/ratarmount/{id}.gba")),
+        saved_verdict: "verified_single_match".into(),
+        status: Some(SavedDatEvidenceStatus::ContentUnconfirmed),
+        size_bytes: Some(8 << 20),
+        block: ReauditBlock::RemoteStorage,
+    };
+    let mut state = State::default();
+    state.list_with(move || {
+        let mut plan = plan(2, 1, 0);
+        plan.blocked.extend([remote(901), remote(902)]);
+        plan.saved_rows += 2;
+        Ok(plan)
+    });
+    settle(&mut state);
+    let text = rendered(&mut state);
+    assert!(text.contains("• 1 cannot be checked now"), "{text}");
+    assert!(
+        text.contains("• 2 skipped: on network or archive-mounted storage (16.0 MiB), not read"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Include the 2 games on network or archive-mounted storage…"),
+        "{text}"
+    );
+    // The plan that includes them is confirmed by number and size.
+    let mut included = plan(3, 0, 0);
+    included.groups[0].items[1].remote = true;
+    included.groups[0].items[2].remote = true;
+    state.stage = Stage::Confirm(Arc::new(included));
+    let text = rendered(&mut state);
+    assert!(
+        text.contains("2 games of them (16.0 MiB) are on network or archive-mounted storage"),
+        "{text}"
+    );
+    assert!(text.contains("Start checking, reading 16.0 MiB"), "{text}");
+    // Without any, nothing about it is said.
+    state.stage = Stage::Confirm(Arc::new(plan(3, 0, 0)));
+    assert!(!rendered(&mut state).contains("archive-mounted"));
 }

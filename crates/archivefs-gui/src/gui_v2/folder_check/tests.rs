@@ -226,3 +226,38 @@ fn partial_catalogue_list_is_not_cached_and_stop_is_surfaced() {
 fn limits_say_probable_results_never_move_on_their_own() {
     assert!(KNOWN_LIMITS.contains("never moves on its own"));
 }
+
+#[test]
+fn remote_games_wait_for_their_own_confirmation() {
+    let mut state = State::default();
+    let (sender, receiver) = mpsc::channel();
+    state.receiver = Some(receiver);
+    let remote = |archive_id| fpc::RemoteCandidate {
+        archive_id,
+        bytes: 10,
+    };
+    let done = |out: RunOutput| Message::Done(Ok((Arc::new(Vec::new()), true, out)));
+    sender
+        .send(done(RunOutput {
+            checked: 3,
+            remote: vec![remote(2), remote(3)],
+            ..Default::default()
+        }))
+        .unwrap();
+    state.poll();
+    assert_eq!(state.remote.len(), 2);
+    assert!(state.unknown.is_empty() && state.unreadable == 0);
+    // Only the ones that were then read leave the list.
+    let (sender, receiver) = mpsc::channel();
+    state.receiver = Some(receiver);
+    state.rechecking = true;
+    sender
+        .send(done(RunOutput {
+            checked: 1,
+            remote_read: vec![3],
+            ..Default::default()
+        }))
+        .unwrap();
+    state.poll();
+    assert_eq!(state.remote.keys().copied().collect::<Vec<_>>(), [2]);
+}

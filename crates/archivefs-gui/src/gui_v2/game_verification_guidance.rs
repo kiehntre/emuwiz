@@ -81,13 +81,18 @@ pub(super) enum Outcome {
     /// A compatible catalogue is ready but this game has not been checked yet.
     NotCheckedYet,
     NeedsAttention,
+    /// On storage that cannot show every change; see `Game::weak_storage`.
+    VerifiedThisSession,
+    PreviouslyMatched,
 }
 
 impl Outcome {
     pub(super) fn of(reason: &str) -> Self {
         match reason {
             "Verified" => Self::Verified,
-            "No catalogue match" => Self::NotRecognised,
+            super::library::VERIFIED_THIS_SESSION => Self::VerifiedThisSession,
+            super::library::PREVIOUSLY_MATCHED => Self::PreviouslyMatched,
+            "No catalogue match" | super::library::NOT_MATCHED => Self::NotRecognised,
             "Audit not yet performed" => Self::NotCheckedYet,
             "No trusted DAT configured"
             | "Configured DAT unavailable or disabled"
@@ -103,6 +108,8 @@ impl Outcome {
     pub(super) fn headline(self) -> &'static str {
         match self {
             Self::Verified => "Verified",
+            Self::VerifiedThisSession => super::library::VERIFIED_THIS_SESSION,
+            Self::PreviouslyMatched => super::library::PREVIOUSLY_MATCHED,
             Self::NotRecognised => "Not recognised",
             Self::NeedsSetup => "Needs setup",
             Self::NotCheckedYet => "Not checked yet",
@@ -112,6 +119,12 @@ impl Outcome {
 
     pub(super) fn next_step(self) -> &'static str {
         match self {
+            Self::VerifiedThisSession => {
+                "This game's content was read and matched since EmuWiz started."
+            }
+            Self::PreviouslyMatched => {
+                "This game matched a trusted catalogue before. Re-check it to confirm its content now."
+            }
             Self::Verified => "This game's identity matched a trusted catalogue.",
             Self::NotRecognised => {
                 "The trusted catalogue for this system did not list this file. That does not mean the file is damaged."

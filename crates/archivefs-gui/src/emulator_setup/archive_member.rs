@@ -43,6 +43,7 @@ pub(crate) fn shows_system(path: &Path, platform: &str) -> bool {
     // Only the formats and systems the route mounts are ever read.
     if platform != archivefs_core::launch::unverified_media::ZX_PLATFORM
         || !stage::is_archive_mount_request(path, platform)
+        || archivefs_core::identity_source::hashing::storage_is_weak(path)
     {
         return false;
     }

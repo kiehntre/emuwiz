@@ -825,7 +825,8 @@ impl PersistedLibraryDatIdentity {
         }
     }
 
-    /// The first recorded disc file that is not unchanged, if any. A match on
+    /// The first recorded disc file that is missing or changed, otherwise the
+    /// first whose content is uncertain, if any. A match on
     /// a catalogue `.cue` that recorded no disc files is `NotRecorded`: the
     /// sheet alone is not the disc.
     pub fn disc_files_state(&self) -> DiscFileState {
@@ -840,11 +841,19 @@ impl PersistedLibraryDatIdentity {
         if sheet_match && self.archive_member.is_none() && self.disc_members.is_empty() {
             return DiscFileState::NotRecorded;
         }
-        self.disc_members
-            .iter()
-            .map(DiscFileState::of)
-            .find(|state| *state != DiscFileState::Unchanged)
-            .unwrap_or(DiscFileState::Unchanged)
+        // A file that is gone or changed decides over one that is only
+        // uncertain (every file is, on storage that cannot show a change).
+        let mut uncertain = None;
+        for state in self.disc_members.iter().map(DiscFileState::of) {
+            match state {
+                DiscFileState::Unchanged => {}
+                DiscFileState::IdentityUncertain(_) => {
+                    uncertain.get_or_insert(state);
+                }
+                worse => return worse,
+            }
+        }
+        uncertain.unwrap_or(DiscFileState::Unchanged)
     }
 
     /// Whether every recorded disc file is still the object that was hashed.

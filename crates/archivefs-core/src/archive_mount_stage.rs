@@ -202,13 +202,16 @@ const MAX_JUDGED_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether `platform_id` is the Spectrum and the one game inside the `.7z` at
 /// `path` is itself Spectrum media by the rules a loose file is held to.
-/// Decompresses that game (bounded), so never call it while drawing. It says
+/// Decompresses that game (bounded), so never call it while drawing. Never
+/// read on storage that cannot show a replaced file (network, archive mount):
+/// the answer could outlive the content. It says
 /// nothing about which game it is, and staging repeats every check at Play.
 pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
     if platform_id != ZX_PLATFORM
         || !path
             .extension()
             .is_some_and(|value| value.eq_ignore_ascii_case("7z"))
+        || crate::identity_source::hashing::storage_is_weak(path)
         || mounted_member_fits(path, platform_id) != Some(true)
     {
         return false;

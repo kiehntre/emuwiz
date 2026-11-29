@@ -20,7 +20,9 @@ use super::sources::audit_cache::AuditCacheConfig;
 use super::sources::audit_run::{
     DatAuditOutcome, DatAuditProgress, DatAuditRequest, run_dat_audit_with_targets,
 };
-use super::sources::audit_targets::{AuditTargets, CatalogueAuditTargets, catalogue_audit_targets};
+use super::sources::audit_targets::{
+    AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, catalogue_audit_targets_with,
+};
 use crate::Database;
 use crate::database::PersistedArchive;
 use crate::safe_read::TrustedRoots;
@@ -35,6 +37,9 @@ pub const NOT_IN_CATALOGUE_FORMATS: &str =
     "Format not represented by this catalogue or unsupported container";
 pub const MEMBERS_WITHOUT_RESULT: &str =
     "Archive member evidence is ambiguous, partial, weak or outside this catalogue's formats";
+/// A game on network or archive-mounted storage, skipped by a check of many
+/// games. It was not read: it neither failed nor is it unmatched.
+pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -123,6 +128,12 @@ pub struct VerificationPreview {
     pub wrong_system: usize,
     pub unknown_system: usize,
     pub outside_collection: usize,
+    /// Games on network or archive-mounted storage that would be eligible,
+    /// but are not read by this check of many games (also in `exclusions`,
+    /// as [`REMOTE_NOT_READ`]).
+    pub remote_skipped: RemoteCount,
+    /// Eligible games on such storage, read because the person asked.
+    pub remote_included: RemoteCount,
     scope: VerificationScope,
     database_path: PathBuf,
     request: DatAuditRequest,
@@ -143,7 +154,12 @@ pub struct VerificationPreview {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerificationPopulation {
     /// Every row assigned to the platform, optionally under one folder.
-    Platform { collection: Option<PathBuf> },
+    /// Games on network or archive-mounted storage are read only when the
+    /// person confirmed that (`include_remote`).
+    Platform {
+        collection: Option<PathBuf>,
+        include_remote: bool,
+    },
     /// Exactly one library row, bound to the path the person was shown. Any
     /// other row is never examined, and the preview fails rather than widen.
     Game { archive_id: i64, path: PathBuf },
@@ -151,10 +167,21 @@ pub enum VerificationPopulation {
     /// set was chosen. Rows outside the set are never examined. A row that
     /// has moved, left the library or changed system is excluded with its
     /// reason; the rest are still checked. Used by the saved-evidence
-    /// re-audit, which commits one such set at a time.
-    Rows { rows: BTreeMap<i64, PathBuf> },
+    /// re-audit, which commits one such set at a time. Of the rows on
+    /// network or archive-mounted storage only those in `remote` are read.
+    Rows {
+        rows: BTreeMap<i64, PathBuf>,
+        remote: BTreeSet<i64>,
+    },
 }
 
+fn size_of(files: &[PathBuf]) -> u64 {
+    files
+        .iter()
+        .filter_map(|file| std::fs::symlink_metadata(file).ok())
+        .map(|m| m.len())
+        .sum()
+}
 fn ext(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -304,7 +331,32 @@ pub fn preview_library_verification(
         resolved,
         database_path,
         platform,
-        VerificationPopulation::Platform { collection },
+        VerificationPopulation::Platform {
+            collection,
+            include_remote: false,
+        },
+        None,
+    )
+}
+
+/// [`preview_library_verification`] with the games on network and
+/// archive-mounted storage included. Executing it reads them, so it is only
+/// for a person who was shown [`VerificationPreview::remote_included`] and
+/// confirmed it.
+pub fn preview_library_verification_with_remote(
+    resolved: ResolvedCatalogue,
+    database_path: PathBuf,
+    platform: String,
+    collection: Option<PathBuf>,
+) -> Result<VerificationPreview, String> {
+    preview_verification(
+        resolved,
+        database_path,
+        platform,
+        VerificationPopulation::Platform {
+            collection,
+            include_remote: true,
+        },
         None,
     )
 }
@@ -317,12 +369,13 @@ pub fn preview_rows_verification(
     database_path: PathBuf,
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
+    remote: BTreeSet<i64>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         resolved,
         database_path,
         platform,
-        VerificationPopulation::Rows { rows },
+        VerificationPopulation::Rows { rows, remote },
         None,
     )
 }
@@ -335,13 +388,14 @@ pub fn preview_rows_verification_in(
     database_path: PathBuf,
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
+    remote: BTreeSet<i64>,
     library: &[PersistedArchive],
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         resolved,
         database_path,
         platform,
-        VerificationPopulation::Rows { rows },
+        VerificationPopulation::Rows { rows, remote },
         Some(library),
     )
 }
@@ -373,7 +427,7 @@ fn preview_verification(
     library: Option<&[PersistedArchive]>,
 ) -> Result<VerificationPreview, String> {
     let collection = match &population {
-        VerificationPopulation::Platform { collection } => collection.clone(),
+        VerificationPopulation::Platform { collection, .. } => collection.clone(),
         VerificationPopulation::Game { .. } | VerificationPopulation::Rows { .. } => None,
     };
     let single = match &population {
@@ -381,8 +435,15 @@ fn preview_verification(
         VerificationPopulation::Platform { .. } | VerificationPopulation::Rows { .. } => None,
     };
     let mut chosen_rows = match &population {
-        VerificationPopulation::Rows { rows } => Some(rows.clone()),
+        VerificationPopulation::Rows { rows, .. } => Some(rows.clone()),
         _ => None,
+    };
+    // Whether a row on network or archive-mounted storage may be read: the
+    // one game the person chose, or games they confirmed by count and size.
+    let reads_remote = |id: i64| match &population {
+        VerificationPopulation::Platform { include_remote, .. } => *include_remote,
+        VerificationPopulation::Game { .. } => true,
+        VerificationPopulation::Rows { remote, .. } => remote.contains(&id),
     };
     if resolved.kind != DatSourceKind::File {
         return Err("Choose one installed DAT file, not an aggregate folder.".into());
@@ -508,6 +569,8 @@ fn preview_verification(
         wrong_system: 0,
         unknown_system: 0,
         outside_collection: 0,
+        remote_skipped: RemoteCount::default(),
+        remote_included: RemoteCount::default(),
         scope: VerificationScope {
             members: membership(rows),
             eligible: BTreeMap::new(),
@@ -523,6 +586,7 @@ fn preview_verification(
         single_game: single.is_some() || chosen_rows.is_some(),
         rows_population: chosen_rows.is_some(),
     };
+    let mut remote_files = BTreeSet::new();
     preview.request.dat_path = frozen;
     preview.request.platform = Some(platform);
     for row in rows {
@@ -627,6 +691,19 @@ fn preview_verification(
             continue;
         }
         let metadata = metadata.unwrap();
+        // Last, so only games this check could otherwise read are counted.
+        if crate::identity_source::hashing::storage_is_weak(&path) {
+            if !reads_remote(row.id) {
+                preview.remote_skipped.add(metadata.len());
+                preview.exclusions.push(VerificationExclusion {
+                    path,
+                    reason: REMOTE_NOT_READ.into(),
+                });
+                continue;
+            }
+            preview.remote_included.add(metadata.len());
+            remote_files.insert(path.clone());
+        }
         preview.bytes += metadata.len();
         preview.eligible_games += 1;
         preview.fingerprints.insert(path.clone(), metadata);
@@ -653,8 +730,48 @@ fn preview_verification(
             return Err("This game could not be resolved to one file. Nothing was checked.".into());
         }
     }
-    preview.targets =
-        catalogue_audit_targets(preview.scope.eligible.keys().cloned(), Path::new("/"));
+    // A local descriptor can name a track on remote storage. Reading it is a
+    // remote read like any other, so it follows its game.
+    let mut mixed = Vec::new();
+    for (path, id) in &preview.scope.eligible {
+        let Some((_, companions)) = crate::catalogue_reconciliation::descriptor_companions(path)
+        else {
+            continue;
+        };
+        let remote: Vec<PathBuf> = companions
+            .into_iter()
+            .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
+            .filter(|file| crate::identity_source::hashing::storage_is_weak(file))
+            .collect();
+        if remote.is_empty() {
+            continue;
+        }
+        if reads_remote(*id) {
+            if !remote_files.contains(path) {
+                preview.remote_included.games += 1;
+            }
+            remote_files.extend(remote);
+        } else {
+            mixed.push((path.clone(), remote));
+        }
+    }
+    for (path, companions) in mixed {
+        preview.scope.eligible.remove(&path);
+        preview.eligible_games -= 1;
+        if let Some(metadata) = preview.fingerprints.remove(&path) {
+            preview.bytes -= metadata.len();
+        }
+        preview.remote_skipped.add(size_of(&companions));
+        preview.exclusions.push(VerificationExclusion {
+            path,
+            reason: REMOTE_NOT_READ.into(),
+        });
+    }
+    preview.targets = catalogue_audit_targets_with(
+        preview.scope.eligible.keys().cloned(),
+        Path::new("/"),
+        RemoteFiles::Only(remote_files),
+    );
     for path in &preview.targets.files {
         if !preview.fingerprints.contains_key(path) {
             let metadata = std::fs::symlink_metadata(path)
@@ -663,6 +780,11 @@ fn preview_verification(
                 return Err(format!("Unsupported companion: {}", path.display()));
             }
             preview.bytes += metadata.len();
+            if preview.targets.remote != RemoteFiles::Only(BTreeSet::new())
+                && crate::identity_source::hashing::storage_is_weak(path)
+            {
+                preview.remote_included.bytes += metadata.len();
+            }
             preview.fingerprints.insert(path.clone(), metadata);
         }
     }
@@ -677,7 +799,11 @@ pub struct VerificationTotals {
     pub verified: usize,
     pub no_match: usize,
     pub ambiguous: usize,
+    /// Every selected game without a definitive result, whatever the reason.
     pub not_checked: usize,
+    /// Those of `not_checked` that were skipped because they are on network
+    /// or archive-mounted storage: not read, so neither failed nor unmatched.
+    pub remote_skipped: usize,
     pub errors: usize,
     pub saved: usize,
     pub protected_prior: usize,
@@ -784,7 +910,22 @@ impl VerificationPreview {
             })
     }
 
-    /// The honest result of [`Self::lists_none_of_these_formats`]: the
+    /// Nothing is left to read, and only for reasons that are no failure:
+    /// formats the catalogue does not list, or games on network or
+    /// archive-mounted storage that this check skips.
+    fn reads_nothing(&self) -> bool {
+        self.lists_none_of_these_formats()
+            || (self.scope.eligible.is_empty()
+                && self.remote_skipped.games > 0
+                && self.exclusions.iter().all(|exclusion| {
+                    matches!(
+                        exclusion.reason.as_str(),
+                        NOT_IN_CATALOGUE_FORMATS | "Unrelated support file" | REMOTE_NOT_READ
+                    )
+                }))
+    }
+
+    /// The honest result of [`Self::reads_nothing`]: the
     /// catalogue is confirmed unchanged and every selected game is reported
     /// not checked with its reason. Nothing is read or saved.
     fn nothing_to_read(&self, cancel: &AtomicBool) -> Result<VerificationTotals, String> {
@@ -798,6 +939,7 @@ impl VerificationPreview {
             catalogue_sha256: self.sha256.clone(),
             unchecked: self.exclusions.clone(),
             not_checked: self.selected_games,
+            remote_skipped: self.remote_skipped.games,
             ..Default::default()
         })
     }
@@ -828,7 +970,7 @@ impl VerificationPreview {
         cancel: &AtomicBool,
         progress: &dyn Fn(DatAuditProgress),
     ) -> Result<VerificationTotals, String> {
-        if self.lists_none_of_these_formats() {
+        if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
         let evaluated =
@@ -850,7 +992,7 @@ impl VerificationPreview {
             &super::library_identity_summary::PersistedLibraryDatIdentity,
         ) -> bool,
     ) -> Result<VerificationTotals, String> {
-        if self.lists_none_of_these_formats() {
+        if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
         let evaluated =
@@ -948,7 +1090,7 @@ impl VerificationPreview {
         cancel: &AtomicBool,
         hash_cache: &Path,
     ) -> Result<Screened, String> {
-        if self.lists_none_of_these_formats() {
+        if self.reads_nothing() {
             let totals = self.nothing_to_read(cancel)?;
             return Ok(Screened {
                 findings: Vec::new(),
@@ -1068,6 +1210,7 @@ impl VerificationPreview {
             catalogue_sha256: self.sha256.clone(),
             unchecked: self.exclusions.clone(),
             not_checked: self.selected_games,
+            remote_skipped: self.remote_skipped.games,
             ..Default::default()
         };
         let mut definitive = BTreeSet::new();
