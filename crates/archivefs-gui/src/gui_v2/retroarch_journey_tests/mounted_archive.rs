@@ -619,7 +619,8 @@ fn play_for_real(blue: &mut Blue, root: &Path, prepared: bool) {
     std::thread::sleep(Duration::from_millis(500));
     command("QUIT");
     blue.wait_until(
-        |b| b.saw("RetroArch exited") || (!prepared && play_mounts().is_empty()),
+        // EmuWiz has noticed the exit: nothing is running, nothing is mounted.
+        |b| !b.shown("Stop RetroArch") && play_mounts().is_empty(),
         45,
     );
     for (name, _) in files(&root.join("logs")) {
