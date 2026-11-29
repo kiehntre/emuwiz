@@ -1,9 +1,6 @@
 //! The presentation's I/O boundary. Only this worker opens catalogue/config files.
 use super::{
-    library::{
-        Detail, DuplicateGroup, DuplicateMember, DuplicateReport, Filter, Game, Library,
-        SharedLibrary,
-    },
+    library::{Detail, DuplicateReport, Filter, Game, Library, SharedLibrary},
     problems::ProblemSummary,
     routes::Route,
 };
@@ -158,9 +155,12 @@ pub(super) enum Command {
     },
     PrepareDuplicateRepair {
         group: Box<archivefs_core::repair::ExactDuplicateGroup>,
+        library: Arc<Library>,
+        matched: Arc<Vec<PathBuf>>,
     },
     ApplyDuplicateRepair {
         preview: Box<DuplicateRepairPreview>,
+        library: Arc<Library>,
         cancel: Arc<AtomicBool>,
     },
     UndoDuplicateRepair {
@@ -378,6 +378,8 @@ pub(super) struct DuplicateRepairPreview {
     pub proposals: Vec<archivefs_core::repair::RepairProposal>,
     pub trusted_root: PathBuf,
     pub journal_dir: PathBuf,
+    /// Every file the check matched; see `DuplicateReport::matched`.
+    pub matched: Arc<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -443,6 +445,88 @@ pub(super) struct Backend {
     /// test can read the exact command the App sent. Never set in production.
     raw: Option<Sender<(u64, Command)>>,
     pub rx: Receiver<Event>,
+    /// The worker thread, owned so a test fixture can stop and join it (see
+    /// `Drop` below) instead of leaking work into the next test. Production
+    /// never joins: closing the window must not wait for a running job.
+    #[cfg_attr(not(test), allow(dead_code))]
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// [`spawn_worker`] for a configured (for example named) `thread::Builder`:
+/// `builder.spawn_worker_thread(f)` is exactly `builder.spawn(f)` in shipped
+/// builds; test builds also hand the worker the test's data scope.
+pub(crate) trait SpawnWorkerThread {
+    fn spawn_worker_thread<F, T>(self, work: F) -> std::io::Result<std::thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static;
+}
+
+impl SpawnWorkerThread for std::thread::Builder {
+    fn spawn_worker_thread<F, T>(self, work: F) -> std::io::Result<std::thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        #[cfg(test)]
+        let data_scope = archivefs_core::test_environment::current_test_data_scope();
+        self.spawn(move || {
+            #[cfg(test)]
+            archivefs_core::test_environment::enter_test_data_scope(data_scope);
+            work()
+        })
+    }
+}
+
+/// Starts a GUI v2 background worker thread. In the application this is
+/// exactly `std::thread::spawn`. In tests the worker also inherits the calling
+/// test's own data directory (`archivefs_core::test_environment::
+/// isolate_test_data`), so work a test starts reads and writes that test's
+/// library database - never one another test left in the shared test home.
+pub(crate) fn spawn_worker<F, T>(work: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    let data_scope = archivefs_core::test_environment::current_test_data_scope();
+    std::thread::spawn(move || {
+        #[cfg(test)]
+        archivefs_core::test_environment::enter_test_data_scope(data_scope);
+        work()
+    })
+}
+
+/// Test teardown: a dropped fixture stops its worker deterministically.
+/// Queued commands that never started are discarded, the wake channel is
+/// closed so the worker's loop ends, and the drop waits for the one command
+/// already running (if any) to finish, so no work outlives its test.
+#[cfg(test)]
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            // The test already failed. A command it left running (for
+            // example one blocked on a gate the test never released) may
+            // never finish, so joining could hang the whole binary instead of
+            // reporting the failure: detach, as the shipped app does.
+            return;
+        }
+        {
+            let mut queues = self
+                .queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queues.recovery.clear();
+            queues.ordinary.clear();
+        }
+        self.wake = mpsc::channel().0;
+        // A panic inside a command was already turned into an answer; a panic
+        // here would only repeat it while the test is unwinding.
+        let _ = worker.join();
+    }
 }
 
 impl Backend {
@@ -451,7 +535,7 @@ impl Backend {
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
         let worker_queues = Arc::clone(&queues);
-        std::thread::spawn(move || {
+        let worker = spawn_worker(move || {
             while tokens.recv().is_ok() {
                 // One token was sent per queued command, so there is always
                 // something to take; recovery work is taken first.
@@ -482,6 +566,7 @@ impl Backend {
             wake,
             raw: None,
             rx,
+            worker: Some(worker),
         }
     }
     /// A backend whose "worker" is the test: every command goes straight to
@@ -494,6 +579,7 @@ impl Backend {
             wake,
             raw: Some(requests),
             rx,
+            worker: None,
         }
     }
     /// A backend whose worker is gone: every command is refused before it can
@@ -507,6 +593,7 @@ impl Backend {
             wake,
             raw: None,
             rx,
+            worker: None,
         }
     }
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
@@ -769,54 +856,28 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 let _ = answers.send(Event::Progress { id, progress });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
+            // Configured game folders say what may be read, never which copy is
+            // better: no folder here is a preferred "trusted root".
             let report = archivefs_core::repair::scan_exact_duplicates_reporting(
                 &candidates,
                 &trusted,
-                &config.source_folders,
+                &[],
                 &std::collections::BTreeSet::new(),
                 Some(&cancel),
                 &mut reporter,
             )
             .map_err(|_| super::activity::CANCELLED.to_string())?;
-            let exact_groups = report.groups.clone();
-            let groups = report
-                .groups
-                .into_iter()
-                .enumerate()
-                .filter_map(|group| {
-                    let (exact_index, group) = group;
-                    let members = group
-                        .members
-                        .into_iter()
-                        .filter_map(|member| {
-                            let game = games
-                                .iter()
-                                .find(|game| game.archive.absolute_path == member.path)?;
-                            Some(DuplicateMember {
-                                path: member.path,
-                                title: game.title.clone(),
-                                platform: game.platform.clone(),
-                                size_bytes: group.size_bytes,
-                                evidence: format!("SHA-256 {}", group.sha256),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (members.len() > 1).then_some(DuplicateGroup {
-                        exact_index,
-                        kind: "Exact duplicates".into(),
-                        sha256: group.sha256,
-                        size_bytes: group.size_bytes,
-                        members,
-                    })
-                })
-                .collect();
-            Ok(Payload::Duplicates(DuplicateReport {
-                groups,
-                files_examined: report.files_examined,
-                exact_groups,
-            }))
+            Ok(Payload::Duplicates(super::duplicates_page::build_report(
+                report,
+                &games,
+                &super::duplicates_page::published_game_files(),
+            )))
         }
-        Command::PrepareDuplicateRepair { group } => {
+        Command::PrepareDuplicateRepair {
+            group,
+            library,
+            matched,
+        } => {
             let config =
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
@@ -826,13 +887,14 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 .retained_path()
                 .ok_or_else(|| "This duplicate group has no safe retained copy.".to_string())?;
             let trusted_root = trusted_root_for(retained, &config.source_folders)?;
-            let mut cache = archivefs_core::repair::DuplicateHashCache::new();
-            let proposals = archivefs_core::repair::build_exact_duplicate_group_proposals(
+            let proposals = prove_duplicate_group_now(
                 &group,
                 &trusted_root,
-                &mut cache,
+                &library,
+                &matched,
                 &trusted,
                 None,
+                &super::duplicates_page::published_game_files,
             )?;
             let journal_dir =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
@@ -842,11 +904,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     group: *group,
                     proposals,
                     trusted_root,
+                    matched,
                     journal_dir,
                 },
             )))
         }
-        Command::ApplyDuplicateRepair { preview, cancel } => {
+        Command::ApplyDuplicateRepair {
+            preview,
+            library,
+            cancel,
+        } => {
             if cancel.load(Ordering::Relaxed) {
                 return Err("The repair was cancelled before it changed anything.".into());
             }
@@ -855,56 +922,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     .map_err(|error| error.to_string())?
                     .source_folders,
             );
-            let retained = preview
-                .group
-                .recommendation
-                .retained_path()
-                .ok_or_else(|| {
-                    "The approved duplicate group no longer has a retained copy.".to_string()
-                })?;
-            std::fs::create_dir_all(&preview.journal_dir)
-                .map_err(|error| format!("Could not prepare repair history: {error}"))?;
-            let mut cache = archivefs_core::repair::DuplicateHashCache::new();
-            let mut transaction = archivefs_core::repair::build_quarantine_transaction(
-                &preview.proposals,
-                retained,
-                &preview.trusted_root,
-                0,
-                &mut cache,
-                &trusted,
-                Some(&cancel),
-            )
-            .map_err(|error| format!("The preview is no longer safe: {error}"))?;
-            let _ = answers.send(Event::Progress {
+            let record = apply_duplicate_group(
                 id,
-                progress: super::activity::JobProgress::new(
-                    "Validating the approved files",
-                    "files",
-                )
-                .with_total(transaction.entries.len() as u64),
-            });
-            let outcome = archivefs_core::repair::apply_quarantine_transaction(
-                &mut transaction,
-                retained,
-                &preview.trusted_root,
-                0,
+                &preview,
+                &library,
                 trusted,
-                &preview.journal_dir,
                 &cancel,
-                &mut cache,
-            )
-            .map_err(|error| error.to_string())?;
-            let _ = answers.send(Event::Progress {
-                id,
-                progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
-                    .with_total(outcome.transaction.entries.len() as u64)
-                    .at(outcome.transaction.applied_count() as u64),
-            });
-            Ok(Payload::DuplicateApplied(Box::new(DuplicateRepairRecord {
-                transaction: outcome.transaction,
-                trusted_root: preview.trusted_root,
-                journal_dir: preview.journal_dir,
-            })))
+                &super::duplicates_page::published_game_files,
+                answers,
+            )?;
+            Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
         Command::Block(gate) => {
@@ -1187,6 +1214,130 @@ fn more_text(count: usize) -> String {
     }
 }
 
+/// Proves a duplicate group from disk as it is now, whatever an earlier check
+/// said: the approved SHA-256 of every copy, where each copy is stored, the
+/// kept copy, disc sets and links beside a copy, and published libraries.
+pub(super) fn prove_duplicate_group_now(
+    group: &archivefs_core::repair::ExactDuplicateGroup,
+    trusted_root: &Path,
+    library: &Library,
+    matched: &[PathBuf],
+    trusted: &archivefs_core::safe_read::TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    published: &dyn Fn() -> super::duplicates_page::Published,
+) -> Result<Vec<archivefs_core::repair::RepairProposal>, String> {
+    if let Some(why) = super::duplicates_page::library_refusal(group, library) {
+        return Err(why);
+    }
+    let paths: Vec<PathBuf> = library
+        .games
+        .iter()
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    let proposals = archivefs_core::repair::build_exact_duplicate_group_proposals_in(
+        group,
+        trusted_root,
+        &paths,
+        matched,
+        &mut archivefs_core::repair::DuplicateHashCache::new(),
+        trusted,
+        cancel,
+    )?;
+    // Last: a library published while the files were read counts too.
+    let published = published().map_err(|why| {
+        format!("EmuWiz cannot tell which files your published libraries use: {why}")
+    })?;
+    if let Some(path) = group
+        .redundant_paths
+        .iter()
+        .find(|path| published.contains(*path))
+    {
+        return Err(format!(
+            "'{}' is now used by a published library, so it is not moved",
+            path.display()
+        ));
+    }
+    Ok(proposals)
+}
+
+/// Moves the redundant copies of one previewed group, after proving the whole
+/// preview again and refusing it when any file is not the one previewed.
+pub(super) fn apply_duplicate_group(
+    id: u64,
+    preview: &DuplicateRepairPreview,
+    library: &Library,
+    trusted: archivefs_core::safe_read::TrustedRoots,
+    cancel: &AtomicBool,
+    published: &dyn Fn() -> super::duplicates_page::Published,
+    answers: &Sender<Event>,
+) -> Result<DuplicateRepairRecord, String> {
+    let retained = preview
+        .group
+        .recommendation
+        .retained_path()
+        .ok_or_else(|| "The approved duplicate group no longer has a retained copy.".to_string())?;
+    std::fs::create_dir_all(&preview.journal_dir)
+        .map_err(|error| format!("Could not prepare repair history: {error}"))?;
+    let current = prove_duplicate_group_now(
+        &preview.group,
+        &preview.trusted_root,
+        library,
+        &preview.matched,
+        &trusted,
+        Some(cancel),
+        published,
+    )
+    .map_err(|error| format!("The preview is no longer safe: {error}"))?;
+    if current.len() != preview.proposals.len()
+        || current.iter().zip(&preview.proposals).any(|(now, then)| {
+            now.source_path != then.source_path
+                || now.action != then.action
+                || now.survivor_path != then.survivor_path
+                || now.expected_source_identity != then.expected_source_identity
+        })
+    {
+        return Err("The preview no longer describes these files. Preview again.".into());
+    }
+    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
+    let mut transaction = archivefs_core::repair::build_quarantine_transaction(
+        &current,
+        retained,
+        &preview.trusted_root,
+        0,
+        &mut cache,
+        &trusted,
+        Some(cancel),
+    )
+    .map_err(|error| format!("The preview is no longer safe: {error}"))?;
+    let _ = answers.send(Event::Progress {
+        id,
+        progress: super::activity::JobProgress::new("Validating the approved files", "files")
+            .with_total(transaction.entries.len() as u64),
+    });
+    let outcome = archivefs_core::repair::apply_quarantine_transaction(
+        &mut transaction,
+        retained,
+        &preview.trusted_root,
+        0,
+        trusted,
+        &preview.journal_dir,
+        cancel,
+        &mut cache,
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = answers.send(Event::Progress {
+        id,
+        progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
+            .with_total(outcome.transaction.entries.len() as u64)
+            .at(outcome.transaction.applied_count() as u64),
+    });
+    Ok(DuplicateRepairRecord {
+        transaction: outcome.transaction,
+        trusted_root: preview.trusted_root.clone(),
+        journal_dir: preview.journal_dir.clone(),
+    })
+}
+
 pub(super) fn trusted_root_for(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     roots
         .iter()
@@ -1394,16 +1545,24 @@ fn preferences_path() -> Result<PathBuf, String> {
 }
 
 pub(super) fn save_preferences(path: &Path, preferences: &Preferences) -> Result<(), String> {
-    let parent = path.parent().ok_or("No settings directory.")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err("GUI v2 settings are not a regular file; no settings were replaced.".into());
     }
     let bytes = serde_json::to_vec(preferences).map_err(|error| error.to_string())?;
+    replace_settings_file(path, &bytes)
+}
+
+/// Replaces one settings file completely or not at all; never through a link.
+pub(super) fn replace_settings_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("No settings directory.")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err("The settings file is not a regular file; it was not replaced.".into());
+    }
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     temporary
-        .write_all(&bytes)
+        .write_all(bytes)
         .map_err(|error| error.to_string())?;
     temporary
         .as_file()

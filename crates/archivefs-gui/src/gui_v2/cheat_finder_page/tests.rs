@@ -1484,3 +1484,81 @@ fn an_import_shows_the_list_again_even_when_some_rows_were_not_imported() {
         "not shown as a refusal"
     );
 }
+
+#[test]
+fn a_game_boy_number_above_255_asks_for_the_byte_order_and_then_starts() {
+    let new_page = || {
+        let mut page = FinderPage::new(7, Availability::for_launch(&core("gambatte"), &[]));
+        assert!(matches!(
+            page.act(Action::Start),
+            Some(Effect::Start { .. })
+        ));
+        page.started_as(3);
+        set_up(&mut page, 3);
+        page.act(Action::LookFor(LookingFor::Number));
+        page
+    };
+    // One byte has no order: nothing is asked.
+    let mut page = new_page();
+    page.act(Action::SetNumber("255".into()));
+    assert!(!page.needs_order());
+    assert_eq!(
+        page.act(Action::FirstSnapshot),
+        Some(Effect::Send(cmd("start u8 exact 255")))
+    );
+    for (order, line) in [
+        (NumberOrder::Little, "order little"),
+        (NumberOrder::Big, "order big"),
+    ] {
+        let mut page = new_page();
+        page.act(Action::SetNumber("256".into()));
+        assert!(page.needs_order());
+        // Never assumed: without a choice nothing is sent.
+        assert_eq!(page.act(Action::FirstSnapshot), None);
+        assert!(page.error.as_deref().unwrap().contains("how the number"));
+        assert!(!page.waiting);
+        page.act(Action::SetOrder(order));
+        assert_eq!(
+            page.act(Action::FirstSnapshot),
+            Some(Effect::Send(cmd(line)))
+        );
+        // One request at a time: the start waits for the order's reply.
+        assert_eq!(page.act(Action::FirstSnapshot), None);
+        assert_eq!(
+            page.on_event(answer(3, ok("order"))),
+            Some(Effect::Send(cmd("start u16 exact 256")))
+        );
+        assert!(page.waiting);
+        let follow = page.on_event(answer(
+            3,
+            scan(0, 9, &[("start u16 exact 256", 9)], json!([])),
+        ));
+        assert_eq!(follow, Some(Effect::Send(Command::Play)));
+        page.on_event(answer(3, ok("play")));
+        assert_eq!(page.screen, Screen::Playing);
+    }
+    // A refused order starts nothing.
+    let mut page = new_page();
+    page.act(Action::SetNumber("300".into()));
+    page.act(Action::SetOrder(NumberOrder::Big));
+    page.act(Action::FirstSnapshot);
+    let follow = page.on_event(LaneEvent::Answer {
+        session: 3,
+        request: 1,
+        result: Err("no".into()),
+    });
+    assert_eq!(follow, None);
+    assert_eq!(page.screen, Screen::Setup);
+    // The Spectrum's order is measured: nothing is asked.
+    let mut page = spectrum_page();
+    page.act(Action::Start);
+    page.started_as(1);
+    set_up(&mut page, 1);
+    page.act(Action::LookFor(LookingFor::Number));
+    page.act(Action::SetNumber("65535".into()));
+    assert!(!page.needs_order());
+    assert_eq!(
+        page.act(Action::FirstSnapshot),
+        Some(Effect::Send(cmd("start u16 exact 65535")))
+    );
+}

@@ -14,7 +14,10 @@
 //! - no process of this user has it as working folder or root, has a file
 //!   open or mapped in it, or names it in its environment (a session started
 //!   by an older build holds no lock; a RetroArch left running after the
-//!   finder was killed has its HOME there); /proc unreadable keeps it;
+//!   finder was killed has its HOME there); /proc unreadable keeps it, and so
+//!   does any live process of this user that cannot be checked: keeping a
+//!   folder nobody needs is better than removing one in use. Run with the
+//!   read-only rights to look at every process, the same check can decide;
 //! - nothing in it was modified in the last [`LEFTOVER_MIN_AGE`];
 //! - nothing is mounted inside and every folder is on its device.
 //!
@@ -52,11 +55,64 @@ pub struct Leftover {
     pub age: Duration,
 }
 
-/// A session folder that is kept, and why.
+/// What is known about a folder that is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// In use now: a session holds its lock, or a process is seen using it.
+    Active,
+    /// Not seen in use, but that it is unused is not established.
+    NotEstablished,
+    /// Not a session folder this user's Cheat Finder made.
+    NotASession,
+}
+
+impl Status {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::NotEstablished => "not established",
+            Self::NotASession => "not a session folder",
+        }
+    }
+}
+
+/// A folder that is kept, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
     pub name: String,
+    pub status: Status,
     pub reason: String,
+    /// Size and time since the newest change, if they could be read.
+    pub counts: Option<Counts>,
+    pub age: Option<Duration>,
+    /// Kept only because processes could not be checked (see
+    /// [`list_leftovers`]): a run that may check them can decide.
+    pub uncheckable: bool,
+}
+
+/// Why a folder was not offered.
+struct Refusal {
+    status: Status,
+    reason: String,
+    uncheckable: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            status: Status::NotEstablished,
+            reason,
+            uncheckable: false,
+        }
+    }
+}
+
+fn refusal(status: Status, reason: impl Into<String>) -> Refusal {
+    Refusal {
+        status,
+        reason: reason.into(),
+        uncheckable: false,
+    }
 }
 
 /// What [`list_leftovers`] found. Nothing is changed by finding it.
@@ -79,6 +135,10 @@ fn is_token(text: &str) -> bool {
 /// Lists the session folders under `parent`. A missing parent lists
 /// nothing.
 pub fn list_leftovers(parent: &Path) -> Result<Listing, String> {
+    list_among(parent, &every_process)
+}
+
+fn list_among(parent: &Path, among: Among) -> Result<Listing, String> {
     let mut listing = Listing::default();
     match fs::symlink_metadata(parent) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
@@ -101,10 +161,25 @@ pub fn list_leftovers(parent: &Path) -> Result<Listing, String> {
     }
     names.sort();
     for name in names {
-        match examine(parent, &name) {
+        match examine(parent, &name, among) {
             // The lock is released when `held` is dropped here.
             Ok((leftover, _held)) => listing.leftovers.push(leftover),
-            Err(reason) => listing.kept.push(Kept { name, reason }),
+            Err(r) => {
+                let (counts, age) = match size_and_age(&parent.join(&name)) {
+                    Some((counts, age)) if r.status != Status::NotASession => {
+                        (Some(counts), Some(age))
+                    }
+                    _ => (None, None),
+                };
+                listing.kept.push(Kept {
+                    name,
+                    status: r.status,
+                    reason: r.reason,
+                    counts,
+                    age,
+                    uncheckable: r.uncheckable,
+                });
+            }
         }
     }
     Ok(listing)
@@ -113,11 +188,15 @@ pub fn list_leftovers(parent: &Path) -> Result<Listing, String> {
 /// Removes the leftover `name` under `parent` if it still passes every
 /// check and still holds `token` (as listed). `Err`: nothing was removed.
 pub fn remove_leftover(parent: &Path, name: &str, token: &str) -> Result<Discard, String> {
+    remove_among(parent, name, token, &every_process)
+}
+
+fn remove_among(parent: &Path, name: &str, token: &str, among: Among) -> Result<Discard, String> {
     check_parent(parent)?;
     if !is_token(token) {
         return Err("the token must be the 32 hex characters the listing showed".into());
     }
-    let (leftover, held) = examine(parent, name)?;
+    let (leftover, held) = examine(parent, name, among).map_err(|r| r.reason)?;
     if leftover.token != token {
         return Err(format!(
             "{name} no longer holds the listed token; list the leftovers again"
@@ -143,23 +222,26 @@ pub fn remove_leftover(parent: &Path, name: &str, token: &str) -> Result<Discard
 
 /// Every check of the module doc. On success returns the folder's open,
 /// locked descriptor: the lock lasts as long as it.
-fn examine(parent: &Path, name: &str) -> Result<(Leftover, File), String> {
+fn examine(parent: &Path, name: &str, among: Among) -> Result<(Leftover, File), Refusal> {
     if !is_session_name(name) {
-        return Err("not a session folder name".into());
+        return Err(refusal(Status::NotASession, "not a session folder name"));
     }
     let folder = parent.join(name);
     let before = fs::symlink_metadata(&folder).map_err(|e| e.to_string())?;
     if !before.file_type().is_dir() {
-        return Err("not a real folder (a link or a file)".into());
+        return Err(refusal(
+            Status::NotASession,
+            "not a real folder (a link or a file)",
+        ));
     }
     // SAFETY: geteuid has no preconditions.
     if before.uid() != unsafe { libc::geteuid() } {
-        return Err("not owned by this user".into());
+        return Err(refusal(Status::NotASession, "not owned by this user"));
     }
     let held = open_dir(&folder)?;
     let meta = held.metadata().map_err(|e| e.to_string())?;
     if meta.dev() != before.dev() || meta.ino() != before.ino() {
-        return Err("the folder changed while it was checked".into());
+        return Err("the folder changed while it was checked".to_string().into());
     }
     // Up to three tries 100 ms apart: a process forked at this moment holds
     // a copy of a lock-holding descriptor until it execs. A running session
@@ -173,24 +255,48 @@ fn examine(parent: &Path, name: &str) -> Result<(Leftover, File), String> {
         locked = try_lock(&held)?;
     }
     if !locked {
-        return Err("in use: a running Cheat Finder session holds it".into());
+        return Err(refusal(
+            Status::Active,
+            "in use: a running Cheat Finder session holds it",
+        ));
     }
-    let token = read_marker(&folder)?;
-    if let Some(pid) = still_used_by(&folder)? {
-        return Err(format!("in use: process {pid} uses a file or folder in it"));
+    let token = read_marker(&folder).map_err(|e| refusal(Status::NotASession, e))?;
+    match still_used_by(&folder, among)? {
+        InUse::No => {}
+        InUse::By(pid) => {
+            return Err(refusal(
+                Status::Active,
+                format!("in use: process {pid} uses a file or folder in it"),
+            ));
+        }
+        InUse::CannotTell(who) => {
+            const SHOWN: usize = 8;
+            let mut list: Vec<String> = who
+                .iter()
+                .take(SHOWN)
+                .map(|(pid, name)| format!("{pid} ({name})"))
+                .collect();
+            if who.len() > SHOWN {
+                list.push(format!("and {} more", who.len() - SHOWN));
+            }
+            return Err(Refusal {
+                status: Status::NotEstablished,
+                reason: format!(
+                    "process {} cannot be checked and may be using it",
+                    list.join(", ")
+                ),
+                uncheckable: true,
+            });
+        }
     }
     let (counts, newest) = survey_tree(&folder, meta.dev())?;
-    let newest = newest.max(meta.mtime());
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
-    let age = Duration::from_secs(now.saturating_sub(newest).max(0) as u64);
+    let age = since(newest.max(meta.mtime()))?;
     if age < LEFTOVER_MIN_AGE {
         return Err(format!(
             "changed {} s ago; it may still be in use (try again later)",
             age.as_secs()
-        ));
+        )
+        .into());
     }
     Ok((
         Leftover {
@@ -202,6 +308,26 @@ fn examine(parent: &Path, name: &str) -> Result<(Leftover, File), String> {
         },
         held,
     ))
+}
+
+fn since(seconds: i64) -> Result<Duration, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    Ok(Duration::from_secs(
+        now.saturating_sub(seconds).max(0) as u64
+    ))
+}
+
+/// For showing only; decides nothing.
+fn size_and_age(folder: &Path) -> Option<(Counts, Duration)> {
+    let meta = fs::symlink_metadata(folder).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let (counts, newest) = survey_tree(folder, meta.dev()).ok()?;
+    Some((counts, since(newest.max(meta.mtime())).ok()?))
 }
 
 /// The marker's token: a regular file (not a link) of 32 hex and a newline.
@@ -226,26 +352,48 @@ fn read_marker(folder: &Path) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-/// A process of this user that may use `folder`: its working folder, root,
-/// executable, an open file or a mapped file is inside it, or its
+/// What the running processes say about a session folder.
+enum InUse {
+    No,
+    By(u32),
+    /// Live processes of this user could not be fully looked at. That they
+    /// are not seen using the folder proves nothing, so it is kept.
+    CannotTell(Vec<(u32, String)>),
+}
+
+/// Which processes are looked at: all of them, except in tests (where the
+/// computer's own processes must not decide the result).
+type Among<'a> = &'a dyn Fn(u32) -> bool;
+
+fn every_process(_: u32) -> bool {
+    true
+}
+
+/// Whether a process of this user may use `folder`: its working folder,
+/// root, executable, an open file or a mapped file is inside it, or its
 /// environment names a path inside it (a session's RetroArch has its HOME
 /// and config there, even with nothing open, e.g. after the finder itself
 /// was killed). Read from /proc; `Err` when /proc cannot be listed, so the
-/// folder is kept. Other users' processes cannot be read and are not ours
-/// to judge. This process is left out: it holds the folder open to lock it,
-/// and a session of its own would hold the lock.
+/// folder is kept. This process is left out: it holds the folder open to
+/// lock it, and a session of its own would hold the lock.
 ///
-/// Known limit: a process that runs in another mount namespace (a sandbox)
-/// sees its own paths; it is still found by its environment when the
-/// finder set the paths, as in every finder session.
-fn used_by(folder: &Path) -> Result<Option<u32>, String> {
-    use std::os::unix::ffi::OsStrExt;
-    let inside = |p: &Path| p.starts_with(folder);
-    let needle = folder.as_os_str().as_bytes();
+/// Fail closed: a live process of this user that Linux does not let us look
+/// at (ssh-agent, sshd and others forbid it) is [`InUse::CannotTell`]. When
+/// it started is not used: an older process can open a newer folder.
+/// Processes of other users that cannot be read are not ours to judge.
+///
+/// A process in another mount namespace (a container, a sandbox) is checked
+/// by every path at which its own mounts show the folder; one whose mounts
+/// do not show it cannot use it. Known limit: a folder reached through
+/// another file system layered over this one (overlay, FUSE).
+fn used_by(folder: &Path, among: Among) -> Result<InUse, String> {
+    let cannot = |e: std::io::Error| format!("cannot check running processes (/proc: {e})");
     let me = std::process::id();
-    let procs = fs::read_dir("/proc")
-        .map_err(|e| format!("cannot check running processes (/proc: {e}), so it is kept"))?;
-    for entry in procs.flatten() {
+    let our_mounts = fs::read_link("/proc/self/ns/mnt").map_err(cannot)?;
+    let place = Place::of(folder).map_err(cannot)?;
+    let mut unclear = Vec::new();
+    for entry in fs::read_dir("/proc").map_err(cannot)? {
+        let entry = entry.map_err(cannot)?;
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -253,58 +401,239 @@ fn used_by(folder: &Path) -> Result<Option<u32>, String> {
         else {
             continue;
         };
-        if pid == me {
+        if pid == me || !among(pid) {
             continue;
         }
         let base = entry.path();
-        for link in ["cwd", "root", "exe"] {
-            if fs::read_link(base.join(link)).is_ok_and(|p| inside(&p)) {
-                return Ok(Some(pid));
+        let who = match who(&base) {
+            Ok(Some(who)) => who,
+            Ok(None) => continue,
+            Err(_) => {
+                unclear.push((pid, "?".to_string()));
+                continue;
             }
-        }
-        if let Ok(fds) = fs::read_dir(base.join("fd")) {
-            for fd in fds.flatten() {
-                if fs::read_link(fd.path()).is_ok_and(|p| inside(&p)) {
-                    return Ok(Some(pid));
+        };
+        match uses(&base, folder, &place, &our_mounts) {
+            Ok(true) => return Ok(InUse::By(pid)),
+            Ok(false) => {}
+            Err(_) if !who.ours => {}
+            // It may just have ended; only then is it no user of the folder.
+            Err(_) => {
+                if !matches!(self::who(&base), Ok(None)) {
+                    unclear.push((pid, who.name));
                 }
             }
         }
-        // Mapped files and the environment: any mention of the folder's path
-        // (a prefix match is enough to keep it; it can only over-keep).
-        for file in ["maps", "environ"] {
-            if let Ok(bytes) = read_bounded(&base.join(file), 4 << 20)
-                && bytes.windows(needle.len()).any(|w| w == needle)
+    }
+    Ok(if unclear.is_empty() {
+        InUse::No
+    } else {
+        InUse::CannotTell(unclear)
+    })
+}
+
+/// Where a folder is on its file system, to find it in another process's
+/// mounts.
+struct Place {
+    device: String,
+    on_device: PathBuf,
+}
+
+struct Mount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+fn mounts(base: &Path) -> std::io::Result<Vec<Mount>> {
+    let bad = || std::io::Error::other("unreadable mountinfo line");
+    read_whole(&base.join("mountinfo"), 16 << 20)?
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let field: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+            let path = |i: usize| {
+                field
+                    .get(i)
+                    .and_then(|f| crate::mountinfo_path_for_diagnostics(f))
+                    .ok_or_else(bad)
+            };
+            Ok(Mount {
+                device: field
+                    .get(2)
+                    .map(|f| String::from_utf8_lossy(f).into_owned())
+                    .ok_or_else(bad)?,
+                root: path(3)?,
+                point: path(4)?,
+            })
+        })
+        .collect()
+}
+
+impl Place {
+    fn of(folder: &Path) -> std::io::Result<Self> {
+        let mut best: Option<Mount> = None;
+        for m in mounts(Path::new("/proc/self"))? {
+            // Of mounts at one point the last one listed is on top.
+            if folder.starts_with(&m.point)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| m.point.components().count() >= b.point.components().count())
             {
-                return Ok(Some(pid));
+                best = Some(m);
             }
         }
+        let m = best.ok_or_else(|| std::io::Error::other("the folder's mount was not found"))?;
+        let dev = fs::symlink_metadata(folder)?.dev();
+        if m.device != format!("{}:{}", libc::major(dev), libc::minor(dev)) {
+            return Err(std::io::Error::other("the folder's mount is not certain"));
+        }
+        let rest = folder.strip_prefix(&m.point).unwrap_or(folder);
+        Ok(Self {
+            device: m.device,
+            on_device: m.root.join(rest),
+        })
     }
-    Ok(None)
+
+    /// Every path at which `mounts` show the folder or something in it.
+    fn seen_at(&self, mounts: &[Mount]) -> Vec<PathBuf> {
+        mounts
+            .iter()
+            .filter(|m| m.device == self.device)
+            .filter_map(|m| match self.on_device.strip_prefix(&m.root) {
+                Ok(rest) => Some(m.point.join(rest)),
+                Err(_) if m.root.starts_with(&self.on_device) => Some(m.point.clone()),
+                Err(_) => None,
+            })
+            .collect()
+    }
+}
+
+struct Who {
+    ours: bool,
+    name: String,
+}
+
+/// Who a process is, or `None` if it has ended (gone, or a zombie with no
+/// thread left). `Err`: cannot tell.
+fn who(base: &Path) -> std::io::Result<Option<Who>> {
+    let text = match fs::read(base.join("status")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
+            .ok_or_else(|| std::io::Error::other(format!("no {name} in status")))
+    };
+    let ended = field("State")?.starts_with(['Z', 'X']);
+    if ended && matches!(field("Threads")?, "0" | "1") {
+        return Ok(None);
+    }
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() }.to_string();
+    Ok(Some(Who {
+        ours: field("Uid")?.split_whitespace().any(|id| id == me),
+        name: field("Name")?.chars().filter(|c| !c.is_control()).collect(),
+    }))
+}
+
+fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether the process uses `folder`. `Err`: not everything could be looked
+/// at, and what could be does not use it.
+fn uses(base: &Path, folder: &Path, place: &Place, our_mounts: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut problem = None;
+    let mut paths = vec![folder.to_path_buf()];
+    match fs::read_link(base.join("ns/mnt")) {
+        Ok(theirs) if theirs == our_mounts => {}
+        Ok(_) => match mounts(base) {
+            Ok(list) => {
+                paths.extend(place.seen_at(&list));
+                // Its mounts are listed below its root, open files are not.
+                if !fs::read_link(base.join("root")).is_ok_and(|r| r == Path::new("/")) {
+                    problem = Some(std::io::Error::other("its root is not its mounts' root"));
+                }
+            }
+            Err(e) => problem = Some(e),
+        },
+        Err(e) => problem = Some(e),
+    }
+    let inside = |p: &Path| paths.iter().any(|f| p.starts_with(f));
+    for link in ["cwd", "root", "exe"] {
+        match fs::read_link(base.join(link)) {
+            Ok(p) if inside(&p) => return Ok(true),
+            Ok(_) => {}
+            Err(e) => problem = Some(e),
+        }
+    }
+    match fs::read_dir(base.join("fd")) {
+        Ok(fds) => {
+            for fd in fds {
+                match fd.and_then(|fd| fs::read_link(fd.path())) {
+                    Ok(p) if inside(&p) => return Ok(true),
+                    Ok(_) => {}
+                    // Closed since the list was read.
+                    Err(e) if gone(&e) => {}
+                    Err(e) => problem = Some(e),
+                }
+            }
+        }
+        Err(e) => problem = Some(e),
+    }
+    // Mapped files and the environment: any mention of the folder's path
+    // (a prefix match is enough to keep it; it can only over-keep).
+    for file in ["maps", "environ"] {
+        match read_whole(&base.join(file), 16 << 20) {
+            Ok(bytes) => {
+                if paths.iter().any(|f| {
+                    let needle = f.as_os_str().as_bytes();
+                    bytes.windows(needle.len()).any(|w| w == needle)
+                }) {
+                    return Ok(true);
+                }
+            }
+            Err(e) => problem = Some(e),
+        }
+    }
+    match problem {
+        Some(e) => Err(e),
+        None => Ok(false),
+    }
 }
 
 /// [`used_by`], looked at up to three times 100 ms apart: a process must
-/// still use the folder at the last look. A process just forked by this one
-/// briefly holds copies of our own open descriptors (the folder lock, a
-/// marker being read) until it execs; it is not a user of the folder. A
-/// real user (RetroArch, a shell in it) is seen every time. `Err` (cannot
-/// look) keeps the folder.
-fn still_used_by(folder: &Path) -> Result<Option<u32>, String> {
-    let mut seen = None;
+/// still use the folder, or still not be possible to look at, at the last
+/// look. A process just forked by this one briefly holds copies of our own
+/// open descriptors (the folder lock, a marker being read) until it execs;
+/// it is not a user of the folder. A real user (RetroArch, a shell in it) is
+/// seen every time. `Err` (cannot look) keeps the folder.
+fn still_used_by(folder: &Path, among: Among) -> Result<InUse, String> {
+    let mut seen = InUse::No;
     for look in 0..3 {
         if look > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }
-        seen = used_by(folder)?;
-        if seen.is_none() {
-            return Ok(None);
+        seen = used_by(folder, among)?;
+        if matches!(seen, InUse::No) {
+            break;
         }
     }
     Ok(seen)
 }
 
-fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+/// The whole file; an error when it is longer than `limit`.
+fn read_whole(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("too long to read whole"));
+    }
     Ok(bytes)
 }
 

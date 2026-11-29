@@ -68,6 +68,12 @@ fn left_behind(parent: &Path) -> (String, String) {
     )
 }
 
+/// No other process: what the rest of the computer runs must not decide a
+/// test (a desktop always has processes that cannot be checked).
+fn none(_: u32) -> bool {
+    false
+}
+
 fn kept_reason<'a>(l: &'a Listing, name: &str) -> &'a str {
     &l.kept.iter().find(|k| k.name == name).unwrap().reason
 }
@@ -76,7 +82,7 @@ fn kept_reason<'a>(l: &'a Listing, name: &str) -> &'a str {
 fn a_left_behind_folder_is_listed_and_listing_changes_nothing() {
     let (_t, p) = parent();
     let (name, token) = left_behind(&p);
-    let l = list_leftovers(&p).unwrap();
+    let l = list_among(&p, &none).unwrap();
     assert_eq!(l.leftovers.len(), 1, "{l:?}");
     assert_eq!(l.leftovers[0].name, name);
     assert_eq!(l.leftovers[0].token, token);
@@ -85,7 +91,7 @@ fn a_left_behind_folder_is_listed_and_listing_changes_nothing() {
     assert!(p.join(&name).join("scratch/retroarch.log").exists());
     // Listing twice gives the same answer (apart from the age, which moves
     // on with the clock): nothing was taken or changed.
-    let again = list_leftovers(&p).unwrap();
+    let again = list_among(&p, &none).unwrap();
     let without_age = |l: &Listing| {
         let mut l = l.clone();
         for x in &mut l.leftovers {
@@ -108,11 +114,13 @@ fn a_running_session_is_never_offered() {
         .to_str()
         .unwrap()
         .to_string();
-    let l = list_leftovers(&p).unwrap();
+    let l = list_among(&p, &none).unwrap();
     assert!(l.leftovers.is_empty());
     assert!(kept_reason(&l, &name).contains("running Cheat Finder session"));
+    assert_eq!(l.kept[0].status, Status::Active);
+    assert!(l.kept[0].counts.is_some() && l.kept[0].age.is_some() && !l.kept[0].uncheckable);
     let token = fs::read_to_string(live.folder().join(MARKER)).unwrap();
-    assert!(remove_leftover(&p, &name, token.trim()).is_err());
+    assert!(remove_among(&p, &name, token.trim(), &none).is_err());
     assert!(live.folder().exists());
 }
 
@@ -128,9 +136,10 @@ fn a_recently_changed_folder_is_kept() {
         .unwrap()
         .to_string();
     drop(s);
-    let l = list_leftovers(&p).unwrap();
+    let l = list_among(&p, &none).unwrap();
     assert!(l.leftovers.is_empty());
     assert!(kept_reason(&l, &name).contains("may still be in use"));
+    assert_eq!(l.kept[0].status, Status::NotEstablished);
 }
 
 #[test]
@@ -140,11 +149,13 @@ fn a_folder_another_process_works_in_is_kept() {
     let child = Sleeper::start(|c| {
         c.current_dir(p.join(&name).join("scratch"));
     });
-    let l = list_leftovers(&p).unwrap();
-    let removed = remove_leftover(&p, &name, &token);
     let pid = child.pid();
+    let only = |p: u32| p == pid;
+    let l = list_among(&p, &only).unwrap();
+    let removed = remove_among(&p, &name, &token, &only);
     drop(child);
     assert!(kept_reason(&l, &name).contains(&format!("process {pid}")));
+    assert_eq!(l.kept[0].status, Status::Active);
     assert!(removed.is_err());
     assert!(p.join(&name).exists());
 }
@@ -159,8 +170,9 @@ fn a_process_with_its_home_in_the_folder_and_nothing_open_is_kept() {
     let child = Sleeper::start(|c| {
         c.current_dir("/").env("HOME", &home);
     });
-    let l = list_leftovers(&p).unwrap();
     let pid = child.pid();
+    let only = |p: u32| p == pid;
+    let l = list_among(&p, &only).unwrap();
     drop(child);
     assert!(
         kept_reason(&l, &name).contains(&format!("process {pid}")),
@@ -201,19 +213,19 @@ fn removal_needs_the_listed_token_and_then_removes_only_that_folder() {
     fs::write(p.join("unrelated.txt"), "keep").unwrap();
     let wrong = "0".repeat(32);
     assert!(
-        remove_leftover(&p, &name, &wrong)
+        remove_among(&p, &name, &wrong, &none)
             .unwrap_err()
             .contains("token")
     );
-    assert!(remove_leftover(&p, &name, "short").is_err());
+    assert!(remove_among(&p, &name, "short", &none).is_err());
     assert!(p.join(&name).exists());
-    match remove_leftover(&p, &name, &token).unwrap() {
+    match remove_among(&p, &name, &token, &none).unwrap() {
         Discard::Removed { files, .. } => assert_eq!(files, 2),
         other => panic!("{other:?}"),
     }
     assert!(!p.join(&name).exists());
     assert!(p.join(&other).exists() && p.join("unrelated.txt").exists());
-    let l = list_leftovers(&p).unwrap();
+    let l = list_among(&p, &none).unwrap();
     assert_eq!(l.leftovers.len(), 1);
     assert_eq!(l.leftovers[0].name, other);
 }
@@ -238,24 +250,174 @@ fn links_foreign_folders_and_bad_markers_are_kept() {
     // A name that only starts like one.
     fs::create_dir(p.join("session-xyz")).unwrap();
     age(&p);
-    let l = list_leftovers(&p).unwrap();
+    let l = list_among(&p, &none).unwrap();
     assert!(l.leftovers.is_empty(), "{l:?}");
     assert!(kept_reason(&l, "session-00000000000000aa").contains("link"));
     assert!(kept_reason(&l, "session-00000000000000bb").contains("marker"));
     assert!(kept_reason(&l, &linked).contains("marker"));
     assert!(kept_reason(&l, &bad).contains("marker"));
     assert!(kept_reason(&l, "session-xyz").contains("name"));
-    assert!(remove_leftover(&p, "session-00000000000000aa", &token).is_err());
-    assert!(remove_leftover(&p, &linked, &token).is_err());
-    assert!(remove_leftover(&p, "../x", &token).is_err());
+    assert!(l.kept.iter().all(|k| k.status == Status::NotASession));
+    assert!(remove_among(&p, "session-00000000000000aa", &token, &none).is_err());
+    assert!(remove_among(&p, &linked, &token, &none).is_err());
+    assert!(remove_among(&p, "../x", &token, &none).is_err());
     assert!(outside.path().join("precious").exists());
 }
 
 #[test]
 fn a_missing_parent_lists_nothing_and_a_shared_parent_is_refused() {
     let (_t, p) = parent();
-    assert_eq!(list_leftovers(&p.join("none")).unwrap(), Listing::default());
+    assert_eq!(
+        list_among(&p.join("none"), &none).unwrap(),
+        Listing::default()
+    );
     fs::set_permissions(&p, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(list_leftovers(&p).is_err());
+    assert!(list_among(&p, &none).is_err());
     fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A `sleep` this user may run but not read: Linux then forbids looking into
+/// the process, as it does for ssh-agent.
+fn unreadable_sleep(dir: &Path) -> PathBuf {
+    let path = dir.join("sleep");
+    fs::copy("/bin/sleep", &path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o111)).unwrap();
+    path
+}
+
+/// Waits until `pid` has exec'd (its name is `sleep`).
+fn wait_for_sleep(pid: u32) {
+    for _ in 0..100 {
+        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|n| n.trim() == "sleep") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("sleep did not start");
+}
+
+#[test]
+fn a_process_that_cannot_be_checked_keeps_the_folder_whenever_it_started() {
+    let (_t, p) = parent();
+    let bin = tempfile::tempdir().unwrap();
+    let sleep = unreadable_sleep(bin.path());
+    let start = |dir: &Path| {
+        let mut c = std::process::Command::new(&sleep);
+        c.arg("30").current_dir(dir);
+        // A process another test forks at this moment holds the copy open for
+        // writing until it execs ("text file busy").
+        let mut spawned = c.spawn();
+        for _ in 0..50 {
+            match &spawned {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            spawned = c.spawn();
+        }
+        let child = Sleeper(spawned.unwrap());
+        wait_for_sleep(child.pid());
+        // The condition under test, not a guess about it.
+        let e = fs::read_link(format!("/proc/{}/cwd", child.pid())).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        child
+    };
+    // Started before the folder exists, and not in it: still no proof.
+    let older = start(Path::new("/"));
+    let (name, token) = left_behind(&p);
+    // Really works in the folder, and cannot be seen to.
+    let inside = start(&p.join(&name).join("scratch"));
+    for child in [&older, &inside] {
+        let pid = child.pid();
+        let only = |q: u32| q == pid;
+        let l = list_among(&p, &only).unwrap();
+        assert!(l.leftovers.is_empty(), "{l:?}");
+        assert!(
+            kept_reason(&l, &name).contains(&format!("process {pid} (sleep) cannot be checked")),
+            "{l:?}"
+        );
+        assert_eq!(l.kept[0].status, Status::NotEstablished);
+        assert!(l.kept[0].uncheckable && l.kept[0].counts.unwrap().files == 2);
+        let refused = remove_among(&p, &name, &token, &only).unwrap_err();
+        assert!(refused.contains("cannot be checked"), "{refused}");
+    }
+    // The entry points people use look at every process.
+    assert!(list_leftovers(&p).unwrap().leftovers.is_empty());
+    assert!(remove_leftover(&p, &name, &token).is_err());
+    assert!(p.join(&name).join("scratch/retroarch.log").exists());
+    // Once they have ended, they no longer keep it.
+    let gone = [older.pid(), inside.pid()];
+    drop((older, inside));
+    let l = list_among(&p, &|q| gone.contains(&q)).unwrap();
+    assert_eq!(l.leftovers.len(), 1, "{l:?}");
+}
+
+#[test]
+fn a_process_that_can_be_checked_and_does_not_use_the_folder_does_not_keep_it() {
+    let (_t, p) = parent();
+    let (name, _) = left_behind(&p);
+    let child = Sleeper::start(|c| {
+        c.current_dir("/");
+    });
+    let pid = child.pid();
+    wait_for_sleep(pid);
+    let l = list_among(&p, &|q| q == pid).unwrap();
+    assert_eq!(l.leftovers.len(), 1, "{l:?}");
+    assert_eq!(l.leftovers[0].name, name);
+}
+
+#[test]
+fn an_ended_process_that_is_not_reaped_does_not_keep_the_folder() {
+    let (_t, p) = parent();
+    let (_, _) = left_behind(&p);
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    let zombie = || {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .contains("State:\tZ")
+    };
+    while !zombie() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let l = list_among(&p, &|q| q == pid);
+    child.wait().unwrap();
+    assert_eq!(l.unwrap().leftovers.len(), 1);
+}
+
+#[test]
+fn another_mount_namespace_is_judged_by_where_its_mounts_show_the_folder() {
+    let place = Place {
+        device: "8:1".into(),
+        on_device: "/home/u/cf/session-1".into(),
+    };
+    let mount = |device: &str, root: &str, point: &str| Mount {
+        device: device.into(),
+        root: root.into(),
+        point: point.into(),
+    };
+    // Not shown: another part of the disk, another disk, a longer name.
+    for m in [
+        mount("8:1", "/opt/app", "/config"),
+        mount("8:2", "/", "/"),
+        mount("8:1", "/home/u/cf/session-10", "/x"),
+    ] {
+        assert!(place.seen_at(&[m]).is_empty());
+    }
+    // Shown whole, at another path, and only a part of it.
+    for (m, at) in [
+        (mount("8:1", "/", "/"), "/home/u/cf/session-1"),
+        (mount("8:1", "/home", "/data"), "/data/u/cf/session-1"),
+        (mount("8:1", "/home/u/cf/session-1/scratch", "/s"), "/s"),
+    ] {
+        assert_eq!(place.seen_at(&[m]), [PathBuf::from(at)]);
+    }
+}
+
+#[test]
+fn a_folder_is_found_in_this_process_own_mounts() {
+    let (_t, p) = parent();
+    let place = Place::of(&p).unwrap();
+    let ours = mounts(Path::new("/proc/self")).unwrap();
+    assert!(place.seen_at(&ours).contains(&p));
 }

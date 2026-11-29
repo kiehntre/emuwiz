@@ -30,7 +30,8 @@ emuwiz-cli cheat-finder <command>
         [--script <file>]                 ... or reading them from a file
   leftovers [--scratch-parent <dir>] [--json]
                                           list session folders left by a finder that did
-                                          not close (crash, kill); changes nothing
+                                          not close (crash, kill), their size, age and
+                                          why one is kept; changes nothing
   leftovers --remove <session-...> --token <hex>
                                           remove ONE listed folder; the token must be the
                                           one the listing showed
@@ -531,7 +532,14 @@ fn leftovers_out(given: Option<PathBuf>, remove: Option<(String, String)>, json:
         let kept: Vec<_> = listing
             .kept
             .iter()
-            .map(|k| serde_json::json!({"name": k.name, "reason": k.reason}))
+            .map(|k| {
+                serde_json::json!({
+                    "name": k.name, "status": k.status.words(), "reason": k.reason,
+                    "files": k.counts.map(|c| c.files), "bytes": k.counts.map(|c| c.bytes),
+                    "age_seconds": k.age.map(|a| a.as_secs()),
+                    "uncheckable": k.uncheckable,
+                })
+            })
             .collect();
         let _ = writeln!(
             std::io::stdout(),
@@ -563,9 +571,48 @@ fn leftovers_out(given: Option<PathBuf>, remove: Option<(String, String)>, json:
         }
     }
     for k in &listing.kept {
-        let _ = writeln!(out, "  kept: {} ({})", k.name, k.reason);
+        let size = match (&k.counts, k.age) {
+            (Some(c), Some(age)) => format!(
+                "  {} files, {}, last changed {}",
+                c.files,
+                size_text(c.bytes),
+                age_text(age)
+            ),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  kept: {}{size}\n    {}: {}",
+            k.name,
+            k.status.words(),
+            k.reason
+        );
+    }
+    if listing.kept.iter().any(|k| k.uncheckable) {
+        let program = std::env::current_exe().unwrap_or_else(|_| "emuwiz-cli".into());
+        let _ = writeln!(out, "{}", maintenance_help(&program, &parent));
     }
     Ok(())
+}
+
+/// How to let the same checks look at every process. Nothing is skipped:
+/// the program still runs as this user, with two rights to read more.
+fn maintenance_help(program: &Path, parent: &Path) -> String {
+    let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    format!(
+        "\nSome programs do not let others look at them, so whether they use a folder is not known.\n\
+         To find out, close Cheat Finder and RetroArch, then run this in a terminal. It asks for\n\
+         your password and repeats every check, as you, with the right to look at all programs.\n\
+         A folder that is in use, or still cannot be checked, is kept.\n\
+         \n  sudo setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups \\\n    \
+         --bounding-set=-all,+sys_ptrace,+dac_read_search \\\n    \
+         --inh-caps=-all,+sys_ptrace,+dac_read_search \\\n    \
+         --ambient-caps=-all,+sys_ptrace,+dac_read_search \\\n    \
+         {} cheat-finder leftovers --scratch-parent {}\n\
+         \nFor a folder it then lists, add --remove and --token as shown to that same command.",
+        quoted(program),
+        quoted(parent)
+    )
 }
 
 fn describe(cmd: &Command) -> String {
@@ -654,6 +701,21 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Parsed, String> {
         parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_maintenance_command_stays_this_user_and_only_gains_reading() {
+        let help = maintenance_help(Path::new("/opt/e w/emuwiz-cli"), Path::new("/c/it's"));
+        assert!(help.contains("--reuid=$(id -u)") && help.contains("--bounding-set=-all,"));
+        for right in help.split(',').flat_map(|p| p.split_whitespace()) {
+            assert!(
+                !right.starts_with('+') || ["+sys_ptrace", "+dac_read_search"].contains(&right),
+                "{right}"
+            );
+        }
+        assert!(help.contains("'/opt/e w/emuwiz-cli' cheat-finder leftovers"));
+        assert!(help.contains(r"--scratch-parent '/c/it'\''s'"));
+        assert!(!help.contains("force"));
     }
 
     #[test]

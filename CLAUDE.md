@@ -20,6 +20,12 @@ free. Never run bare `cargo` for builds, never export a shared `CARGO_TARGET_DIR
 clean or delete a target directory you did not create. See the "Cargo builds" section of
 `AGENTS.md` for details, including shells that inherited the old shared target.
 
+New development worktrees put their target on `/mnt/nvme2` (a one-line
+`.claude/settings.local.json`; never for a worktree that already has a target). For a full
+local test pass use `scripts/emuwiz-test-lanes`; for targeted tests keep the package
+selection the worktree was built with, and keep `TMPDIR` under `/tmp`. Details:
+"Development worktrees and full local test passes" in `AGENTS.md`.
+
 ## Automatic repair and security policy
 
 The [shared policy in AGENTS.md](AGENTS.md#automatic-repair-and-security-policy)
@@ -58,6 +64,12 @@ alongside all existing project rules and task-specific restrictions:
    test results, limitations, the exact local commit SHA and independent-review
    requirements. Distinguish executed tests from reported or proposed validation;
    explain unresolved blockers without claiming completion.
+
+## Merging into main
+
+`main` requires branches to be up to date before merging (enabled 2026-11-28). If
+another PR merges first, update the next PR against `main` and let its required checks
+pass on the new head before a pinned merge. See the CI section of `AGENTS.md`.
 
 ## AI Agent Efficiency and Usage Policy
 

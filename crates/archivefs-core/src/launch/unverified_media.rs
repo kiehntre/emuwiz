@@ -547,7 +547,11 @@ pub fn platform_media_key_of_open_file(
 ) -> Option<String> {
     use std::io::{Seek, SeekFrom};
     let extension = path.extension()?.to_str()?;
-    if !platform_lists_extension(platform_id, extension) {
+    // An archive Play mounts for this system is keyed as it is stored; the
+    // game inside is held to its own key once mounted.
+    if !platform_lists_extension(platform_id, extension)
+        && !crate::archive_mount_stage::is_archive_mount_request(path, platform_id)
+    {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;

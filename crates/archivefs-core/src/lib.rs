@@ -173,7 +173,8 @@ pub mod whdload_options;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::{
-    ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome, AutomaticPlatformDetails,
+    ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
+    AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
     BulkPlatformAssignmentResult, CUSTOM_FOLDER_ALIAS_SOURCE, CatalogueStats, CompletedScanSummary,
     CueDiscCatalogue, CueDiscRevalidation, CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE,
     DatDiscOrderOutcome, DatRecheckAttempt, Database, DatabaseCheckOutcome, DatabaseCheckStatus,
@@ -185,13 +186,17 @@ pub use database::{
     JournalRecoveryReceipt, JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE,
     MAX_RETAINED_DISCOVERY_RUNS, MissingArchiveRemovalResult, PersistedArchive,
     PersistedSetAuditDependency, PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange,
-    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
-    PlatformIdentityEnrichmentSummary, PlatformProvenanceDetails, PlatformReviewItem,
-    PreservedFile, ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder,
-    RommPlatformSuggestion, SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow,
-    SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts, ScummVmScanReport,
-    SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome,
-    UpgradeBackupInspection, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatName,
+    PlatformCorrectionCandidate, PlatformCorrectionGroup, PlatformCorrectionPreview,
+    PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary, PlatformCorrectionRefusal,
+    PlatformCorrectionReview, PlatformCorrections, PlatformCorrectionsApplied,
+    PlatformCorrectionsUndone, PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
+    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
+    RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
+    SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
+    ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
+    SourceScanStatus, TopologyPersistOutcome, UpgradeBackupInspection, UpgradeBackupState,
+    VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName, WhenSomeChanged,
     apply_journal_recovery, check_database_health, default_database_path, diagnose_database,
     format_unix_timestamp_utc, inspect_upgrade_backup_evidence, inspect_upgrade_backups,
     latest_schema_version, pending_schema_migration_versions,
@@ -240,6 +245,7 @@ pub use archive_member_resolver::{
     resolve_prepared_members,
 };
 
+pub mod archive_mount_stage;
 pub mod game_identity;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
@@ -264,13 +270,13 @@ pub use library_views::{
     apply_library_view_default, classify_library_view_object, compute_view_profile_fingerprint,
     default_library_views_config_path, default_library_views_data_dir, derive_view_filename,
     edit_library_view_default, generate_library_view_id, generate_relative_link_path,
-    library_view_manifest_path, load_library_view_configs_default, load_library_view_configs_from,
-    load_library_view_manifest_at, load_library_view_manifest_default, plan_generated_file,
-    plan_library_view, preview_library_view_default, remove_library_view_default,
-    remove_library_view_symlinks, repair_library_view, repair_library_view_default,
-    resolve_library_view_identifier, resolve_romm_platform_slug, save_library_view_configs_default,
-    save_library_view_configs_to, set_library_view_enabled_default,
-    validate_library_view_destination,
+    library_view_link_targets_at, library_view_manifest_path, load_library_view_configs_default,
+    load_library_view_configs_from, load_library_view_manifest_at,
+    load_library_view_manifest_default, plan_generated_file, plan_library_view,
+    preview_library_view_default, remove_library_view_default, remove_library_view_symlinks,
+    repair_library_view, repair_library_view_default, resolve_library_view_identifier,
+    resolve_romm_platform_slug, save_library_view_configs_default, save_library_view_configs_to,
+    set_library_view_enabled_default, validate_library_view_destination,
 };
 
 /// The single authoritative platform registry and the evidence-based
@@ -6018,6 +6024,24 @@ impl RatarmountBackend {
             ratarmount_bin: ratarmount_bin.into(),
         }
     }
+
+    /// Mounts `archive` for one launch. The index stays in memory, so nothing
+    /// is ever written beside the archive.
+    pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
+        run_command_os(
+            &self.ratarmount_bin,
+            &[
+                "--index-file".as_ref(),
+                ":memory:".as_ref(),
+                // Kernel-enforced: ratarmount alone accepts an open for
+                // writing and only fails the write.
+                "-o".as_ref(),
+                "ro".as_ref(),
+                archive.as_os_str(),
+                mount_path.as_os_str(),
+            ],
+        )
+    }
 }
 
 pub struct ArchiveMountSession {
@@ -10030,9 +10054,18 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+/// Ordinary unmounts, in the order tried: never lazy, never forced.
+const UNMOUNT_COMMANDS: [(&str, &[&str]); 3] = [
+    ("fusermount3", &["-u"]),
+    ("fusermount", &["-u"]),
+    ("umount", &[]),
+];
+
 fn unmount_path(path: &Path) -> Result<()> {
-    for program in ["fusermount3", "fusermount", "umount"] {
-        match run_command(program, &[path]) {
+    for (program, options) in UNMOUNT_COMMANDS {
+        let mut args: Vec<&std::ffi::OsStr> = options.iter().map(AsRef::as_ref).collect();
+        args.push(path.as_os_str());
+        match run_command_os(program, &args) {
             Ok(()) => return Ok(()),
             Err(ArchiveFsError::ExternalCommand { .. }) => continue,
             Err(ArchiveFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {

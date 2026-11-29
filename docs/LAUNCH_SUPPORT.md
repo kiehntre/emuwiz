@@ -41,12 +41,26 @@ Before execution, EmuWiz re-inspects the relevant content, rediscovers the
 emulator environment where required, rebuilds the plan and command, and
 checks the remaining preconditions. It invokes a configured executable with
 an argument vector rather than a shell command. It does not modify emulator
-configuration, download firmware, mount archives as part of launch, or
-execute unverified content.
+configuration, download firmware, or execute unverified content.
 
 RetroArch and selected standalone emulator paths may use direct loose media.
 Archive-member, multi-disc, CHD, and other container layouts are supported
 only where the relevant identity and input projection are implemented.
+
+Through native RetroArch, Play can open a game inside an archive its emulator
+cannot read. EmuWiz mounts the archive read-only in a private folder with
+Ratarmount and releases it when the emulator closes; if EmuWiz closes first, a
+later Play from an archive releases it. Nothing is unpacked and the archive is
+never written. This covers one `.7z` game per archive on cartridge systems and
+the ZX Spectrum (`.tap`, `.tzx`, `.z80`), and a `.zip` holding one complete
+cue/bin disc on CD systems whose emulators do not take a `.zip` themselves (so
+not PlayStation or PlayStation 2). For now each disc track must be 64 MiB or
+smaller, a cautious limit rather than a compatibility finding: reading backwards
+in a zipped track starts again at its beginning, which can pause a game.
+A `.7z` whose file list is itself compressed, as most with several files are,
+is not opened. It needs save folders outside the game's own folder. Floppy and
+other writable disk images are not mounted, because games save into them.
+Cheats and multi-disc play are not available this way.
 
 For the implementation reference, see the [launch module](../crates/archivefs-core/src/launch/mod.rs)
 and [adapter support matrix](ADAPTER_SUPPORT_MATRIX.md).

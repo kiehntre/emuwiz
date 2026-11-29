@@ -266,7 +266,9 @@ fn catalogue_fits(
         .assigned_platform
         .as_deref()
         .and_then(crate::canonical_platform_for_alias)
-        .is_some_and(|p| p != platform)
+        // The same rule as recognition: equivalent ids (PC Engine and
+        // TurboGrafx-16) name one system.
+        .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
     {
         return Err("Assigned and parsed catalogue platforms disagree.".into());
     }
@@ -765,6 +767,41 @@ impl VerificationPreview {
         self.scope.eligible.keys().map(PathBuf::as_path)
     }
 
+    /// Whether this catalogue simply lists none of the selected files'
+    /// formats: nothing is eligible and every exclusion is a format or
+    /// support-file reason. Such a catalogue reads nothing and saves nothing,
+    /// but it is not a failure, so a run over several catalogues continues.
+    /// Any other reason (a missing or unreadable file, an ambiguous path)
+    /// keeps the run's ordinary refusal.
+    pub fn lists_none_of_these_formats(&self) -> bool {
+        self.scope.eligible.is_empty()
+            && !self.exclusions.is_empty()
+            && self.exclusions.iter().all(|exclusion| {
+                matches!(
+                    exclusion.reason.as_str(),
+                    NOT_IN_CATALOGUE_FORMATS | "Unrelated support file"
+                )
+            })
+    }
+
+    /// The honest result of [`Self::lists_none_of_these_formats`]: the
+    /// catalogue is confirmed unchanged and every selected game is reported
+    /// not checked with its reason. Nothing is read or saved.
+    fn nothing_to_read(&self, cancel: &AtomicBool) -> Result<VerificationTotals, String> {
+        self.validate_inputs(cancel)?;
+        Ok(VerificationTotals {
+            catalogue: format!(
+                "{} · version {}",
+                self.catalogue_name,
+                self.version.as_deref().unwrap_or("not stated")
+            ),
+            catalogue_sha256: self.sha256.clone(),
+            unchecked: self.exclusions.clone(),
+            not_checked: self.selected_games,
+            ..Default::default()
+        })
+    }
+
     fn validate_inputs(&self, cancel: &AtomicBool) -> Result<(), String> {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled. No verification results saved.".into());
@@ -791,6 +828,9 @@ impl VerificationPreview {
         cancel: &AtomicBool,
         progress: &dyn Fn(DatAuditProgress),
     ) -> Result<VerificationTotals, String> {
+        if self.lists_none_of_these_formats() {
+            return self.nothing_to_read(cancel);
+        }
         let evaluated =
             self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, true)?;
         self.persist(evaluated)
@@ -810,6 +850,9 @@ impl VerificationPreview {
             &super::library_identity_summary::PersistedLibraryDatIdentity,
         ) -> bool,
     ) -> Result<VerificationTotals, String> {
+        if self.lists_none_of_these_formats() {
+            return self.nothing_to_read(cancel);
+        }
         let evaluated =
             self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, true)?;
         for path in self.scope.eligible.keys() {
@@ -842,20 +885,47 @@ impl VerificationPreview {
             || saved.unassociated != 0
             || saved.ambiguous != 0
             || saved.negative_platform_unproven_skipped != 0
+            || saved.platform_refused != 0
         {
             // The transaction has committed. A whole-system or one-game
             // check reports that as an error, as it always has. A bounded
             // row set must not: its caller would take "error" to mean
             // nothing was saved, read the set again and stop at it forever.
-            if !self.rows_population {
+            // A no-match from a catalogue that covers only part of the
+            // game's system (an add-on catalogue a person chose) is not
+            // saved by design: it says nothing against the file. On its own
+            // that is a finished check with an explanation, not a failure.
+            let only_inapplicable_no_matches = saved.refused.is_none()
+                && saved.unassociated == 0
+                && saved.ambiguous == 0
+                && saved.platform_refused == 0;
+            if only_inapplicable_no_matches {
+                totals.save_withheld = Some(format!(
+                    "{} \"no catalogue match\" result{} not saved: this catalogue lists only part of this system's games, so a game missing from it is not evidence against the file.",
+                    saved.negative_platform_unproven_skipped,
+                    if saved.negative_platform_unproven_skipped == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    }
+                ));
+            } else if !self.rows_population {
                 return Err(format!("Verification save was incomplete: {saved:?}"));
+            } else {
+                totals.save_withheld = Some(format!(
+                    "Some results in this set were not saved ({} refused, {} not tied to one library row, {} negative results that do not apply to the game's system, {} results refused for the game's system{})",
+                    usize::from(saved.refused.is_some()),
+                    saved.unassociated + saved.ambiguous,
+                    saved.negative_platform_unproven_skipped,
+                    saved.platform_refused,
+                    saved
+                        .platform_refusals
+                        .reasons()
+                        .into_iter()
+                        .map(|(count, reason)| format!("; {count}: {reason}"))
+                        .collect::<String>()
+                ));
             }
-            totals.save_withheld = Some(format!(
-                "Some results in this set were not saved ({} refused, {} not tied to one library row, {} negative results that do not apply to the game's system)",
-                usize::from(saved.refused.is_some()),
-                saved.unassociated + saved.ambiguous,
-                saved.negative_platform_unproven_skipped
-            ));
         }
         totals.saved = saved.inserted + saved.updated;
         totals.protected_prior = saved.skipped_protected_prior_result;
@@ -878,6 +948,14 @@ impl VerificationPreview {
         cancel: &AtomicBool,
         hash_cache: &Path,
     ) -> Result<Screened, String> {
+        if self.lists_none_of_these_formats() {
+            let totals = self.nothing_to_read(cancel)?;
+            return Ok(Screened {
+                findings: Vec::new(),
+                unchecked: totals.unchecked,
+                member_hits: BTreeSet::new(),
+            });
+        }
         let evaluated = self.evaluate(
             trusted,
             cancel,
