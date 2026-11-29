@@ -572,19 +572,8 @@ impl Workshop {
             SessionState::Active,
         ) {
             Ok(_) => {
-                self.undo.pop();
+                self.took_back();
                 let a = last.address;
-                if self
-                    .originals
-                    .get(&a)
-                    .is_some_and(|o| o.bytes == last.before)
-                {
-                    self.originals.remove(&a);
-                    self.last_set.remove(&a);
-                } else if let Some(prev) = self.undo.iter().rev().find(|d| d.address == a) {
-                    self.last_set.insert(a, prev.value);
-                }
-                self.trying.remove(&a);
                 ok(
                     format!(
                         "Took back the change at {a:#06x}: it holds {} again, read back.",
@@ -600,6 +589,29 @@ impl Workshop {
             ),
             Err(why) => refused("undo-write", &why),
         }
+    }
+
+    /// The records after the last change was taken back.
+    fn took_back(&mut self) {
+        let Some(last) = self.undo.pop() else {
+            return;
+        };
+        let a = last.address;
+        if self
+            .originals
+            .get(&a)
+            .is_some_and(|o| o.bytes == last.before)
+        {
+            self.originals.remove(&a);
+            self.last_set.remove(&a);
+        } else if let Some(prev) = self.undo.iter().rev().find(|d| d.address == a) {
+            self.last_set.insert(a, prev.value);
+        }
+        // The answer, and the freeze's put-back count, were for the value
+        // just taken back: the earlier one needs its own.
+        self.seen.remove(&a);
+        self.put_back.remove(&a);
+        self.trying.remove(&a);
     }
 
     /// Why a one-off change cannot be made where a value is being held.
@@ -2127,6 +2139,30 @@ mod tests {
         w.last_kind.insert(0x8000, KIND_SET_ONCE);
         let r = w.record_seen(0x8000, Seen::Yes).unwrap();
         assert!(r.text.contains("the game changed"), "{}", r.text);
+    }
+
+    #[test]
+    fn an_answer_for_a_value_that_was_taken_back_is_not_kept() {
+        let mut w = idle();
+        let a = 0x85cc;
+        // Set to 7, then to 9; the person saw 9 change the game.
+        for (before, value) in [(6, 7), (7, 9)] {
+            w.undo.push(Done {
+                address: a,
+                before: vec![before],
+                value: Value::U8(value),
+            });
+            w.last_set.insert(a, Value::U8(value));
+        }
+        w.last_kind.insert(a, KIND_SET_ONCE);
+        w.put_back.insert(a, 1);
+        w.record_seen(a, Seen::Yes).unwrap();
+        assert_eq!(w.seen.get(&a), Some(&Seen::Yes));
+        w.took_back();
+        // 7 is set again, and nobody has said anything about 7.
+        assert_eq!(w.last_set.get(&a).map(number), Some(7));
+        assert_eq!(w.seen.get(&a), None);
+        assert_eq!(w.put_back.get(&a), None);
     }
 
     /// W5: a workshop bound to a real (scratch) store and content file.

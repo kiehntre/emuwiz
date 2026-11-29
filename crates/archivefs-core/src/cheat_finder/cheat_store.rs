@@ -83,6 +83,11 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 48;
 /// W5: the longest evidence text accepted from a file, in bytes.
 pub const MAX_EVIDENCE_BYTES: usize = 1024;
+/// The longest carried evidence: that text behind its "stage N: ".
+const MAX_CARRIED_BYTES: usize = MAX_EVIDENCE_BYTES + "stage N: ".len();
+/// A journal entry holds both sides of a game file as JSON text, which at
+/// most doubles each (quotes, backslashes and line ends), and a few names.
+const MAX_JOURNAL_BYTES: u64 = 4 * MAX_FILE_BYTES + 64 * 1024;
 /// W6 (F-w6-reverify): at most this many other core builds one cheat was
 /// re-verified on.
 pub const MAX_CORE_RECORDS: usize = 4;
@@ -347,7 +352,7 @@ impl SavedCheat {
             saved_at: n("saved_at")?,
             carried: match &v["carried_evidence"] {
                 Json::Null => None,
-                Json::String(c) if c.len() <= MAX_EVIDENCE_BYTES => Some(c.clone()),
+                Json::String(c) if c.len() <= MAX_CARRIED_BYTES => Some(c.clone()),
                 _ => return Err("cheat field carried_evidence is not valid".into()),
             },
             also_verified: match &v["verified_on_cores"] {
@@ -724,10 +729,14 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
 }
 
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    read_up_to(path, MAX_FILE_BYTES)
+}
+
+fn read_up_to(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     match open_nofollow(path) {
         Ok(f) => {
             let mut out = Vec::new();
-            f.take(MAX_FILE_BYTES + 1)
+            f.take(limit + 1)
                 .read_to_end(&mut out)
                 .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
             Ok(Some(out))
@@ -1132,7 +1141,7 @@ impl CheatStore {
             {
                 continue;
             }
-            let entry: Json = match read_bounded(&journal.join(name))
+            let entry: Json = match read_up_to(&journal.join(name), MAX_JOURNAL_BYTES)
                 .ok()
                 .flatten()
                 .and_then(|t| serde_json::from_slice(&t).ok())
@@ -1192,7 +1201,7 @@ impl CheatStore {
                 if n.contains(".tmp-") {
                     let named = names.iter().any(|j| {
                         j.ends_with(".json")
-                            && read_bounded(&journal.join(j))
+                            && read_up_to(&journal.join(j), MAX_JOURNAL_BYTES)
                                 .ok()
                                 .flatten()
                                 .is_some_and(|t| String::from_utf8_lossy(&t).contains(&n))

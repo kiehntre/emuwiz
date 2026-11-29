@@ -636,3 +636,64 @@ fn reverify_adds_a_record_for_that_cheat_only_and_keeps_its_identity_and_evidenc
     let r = store.import(&key(), text.as_bytes()).unwrap();
     assert_eq!(r.skipped.len(), 2, "{r:?}");
 }
+
+/// As many cheats as allowed, with long texts: a valid file near the limit.
+fn near_the_limit(last: &str) -> Vec<SavedCheat> {
+    (0..MAX_CHEATS)
+        .map(|i| {
+            let mut c = cheat(if i + 1 == MAX_CHEATS { last } else { "Cheat" });
+            c.evidence = "e".repeat(MAX_EVIDENCE_BYTES);
+            c.also_verified = (0..2)
+                .map(|k| CoreRecord {
+                    core_sha256: format!("{k:064x}"),
+                    evidence: "e".repeat(MAX_EVIDENCE_BYTES),
+                    at: 1,
+                })
+                .collect();
+            c
+        })
+        .collect()
+}
+
+#[test]
+fn recovery_settles_an_interrupted_update_of_a_file_near_the_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(d.path()).unwrap();
+    let path = store.game_path(&key());
+    let old = render(&key(), &near_the_limit("Old"));
+    let new = render(&key(), &near_the_limit("New"));
+    assert!(old.len() as u64 > MAX_FILE_BYTES / 2 && old.len() as u64 <= MAX_FILE_BYTES);
+    fs::write(&path, &old).unwrap();
+    let temp = format!("{}.tmp-1", path.file_name().unwrap().to_string_lossy());
+    fs::write(store.root.join("games").join(&temp), &new).unwrap();
+    interrupted(
+        &store,
+        Some(old.as_bytes()),
+        new.as_bytes(),
+        &temp,
+        "1-a-add",
+    );
+    let reopened = CheatStore::open(d.path()).unwrap();
+    assert_eq!(reopened.read_only(), None);
+    assert!(store.root.join("journal/1-a-add.json-abandoned").exists());
+    assert!(!store.root.join("games").join(&temp).exists());
+    assert_eq!(names(&reopened).last().unwrap(), "Old");
+}
+
+#[test]
+fn an_import_with_the_longest_evidence_can_be_listed_again() {
+    let d = tempfile::tempdir().unwrap();
+    let home = CheatStore::open(&d.path().join("home")).unwrap();
+    let mut c = cheat("Lives");
+    c.evidence = "e".repeat(MAX_EVIDENCE_BYTES);
+    home.add(&key(), c).unwrap();
+    let (text, _) = home.export(&key(), &[]).unwrap();
+    let away = CheatStore::open(&d.path().join("away")).unwrap();
+    away.add(&key(), cheat("Already here")).unwrap();
+    let r = away.import(&key(), text.as_bytes()).unwrap();
+    assert_eq!(r.added, vec!["Lives"]);
+    assert_eq!(names(&away), vec!["Already here", "Lives"]);
+    let got = away.list(&key()).unwrap();
+    let carried = got[1].carried.as_deref().unwrap();
+    assert_eq!(carried.len(), "stage 3: ".len() + MAX_EVIDENCE_BYTES);
+}
