@@ -1418,6 +1418,11 @@ pub(super) fn load_library_with_catalogues(
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
         }
     }
+    for (archive_id, system) in dat_evidence.verified_systems {
+        if let Some(index) = library.by_id.get(&archive_id).copied() {
+            library.games[index].verified_system = Some(system);
+        }
+    }
     for (archive_id, hashes) in dat_evidence.current_hashes {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].saved_hashes = Some(hashes);

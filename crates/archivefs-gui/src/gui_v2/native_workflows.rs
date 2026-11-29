@@ -429,6 +429,17 @@ pub(super) struct SavedFileFacts {
 }
 
 impl NativeWorkflows {
+    /// After [`Self::note_catalogue_row`]: what this game's current verified
+    /// catalogue match says its system is, when `verified` (the caller's own
+    /// current answer) holds. Read for launch only; nothing is saved.
+    pub(super) fn note_verified_system(&mut self, game: &super::library::Game, verified: bool) {
+        self.app.catalogued_verified_system = game
+            .verified_system
+            .clone()
+            .filter(|_| verified && game.dat_exact.is_some() && !game.dat_proof_invalidated)
+            .map(|system| (game.archive.absolute_path.clone(), system));
+    }
+
     /// Hand the page's own catalogue row to the launch planner (see
     /// `ArchiveFsApp::catalogued_scummvm_folder`).
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
@@ -459,6 +470,8 @@ impl NativeWorkflows {
         }
         self.app.catalogued_platform_hint = platform_hint;
         self.app.catalogued_platform_source = platform_source;
+        // Only [`Self::note_verified_system`] states one, for this row alone.
+        self.app.catalogued_verified_system = None;
         self.app.catalogued_row_health = Some((
             archive.absolute_path.clone(),
             archive.last_known_health.clone(),
@@ -510,6 +523,7 @@ impl NativeWorkflows {
 
     pub(super) fn new(context: egui::Context) -> Self {
         crate::emulator_setup::zx_snapshot::poll(&context);
+        crate::emulator_setup::archive_member::poll(&context);
         #[cfg(not(test))]
         let mut app = ArchiveFsApp::new_without_initial_load(context.clone());
         #[cfg(test)]
@@ -4412,6 +4426,11 @@ impl NativeWorkflows {
         // What the catalogue says about this file, and a one-launch choice.
         self.app.catalogued_platform_hint.hash(&mut hasher);
         self.app.catalogued_platform_source.hash(&mut hasher);
+        self.app
+            .catalogued_verified_system
+            .as_ref()
+            .and_then(|(path, system)| system.current_for(path))
+            .hash(&mut hasher);
         self.app.catalogued_row_health.hash(&mut hasher);
         self.app.catalogued_loose_content.hash(&mut hasher);
         self.app

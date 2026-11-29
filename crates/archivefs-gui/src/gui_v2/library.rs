@@ -163,6 +163,8 @@ pub(super) struct Game {
     /// A saved DAT audit found exactly one exact hash match for this game.
     /// The inner label is the DAT's ecosystem when the saved row records one.
     pub dat_exact: Option<Option<&'static str>>,
+    /// The system its current verified match establishes, for launch only.
+    pub verified_system: Option<archivefs_core::VerifiedSystem>,
     /// The audited hashes behind that exact match, from the same current
     /// evidence. Only set alongside `dat_exact`.
     pub dat_exact_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -207,6 +209,7 @@ impl Game {
             identified,
             inspection_incomplete: freshness.is_incomplete(),
             dat_exact: None,
+            verified_system: None,
             dat_exact_hashes: None,
             saved_hashes: None,
             dat_state: None,

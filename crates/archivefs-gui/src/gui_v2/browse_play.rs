@@ -2086,6 +2086,7 @@ impl App {
                 readiness::compact(&readiness::not_started_summary(), false)
             } else {
                 workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(game, game.dat_exact.is_some());
                 workflows.compact_readiness(
                     ui.ctx(),
                     id,

@@ -196,6 +196,54 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     Some(fits)
 }
 
+/// The largest game read to judge it before Play; Spectrum tapes and
+/// snapshots are far smaller.
+const MAX_JUDGED_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Whether `platform_id` is the Spectrum and the one game inside the `.7z` at
+/// `path` is itself Spectrum media by the rules a loose file is held to.
+/// Decompresses that game (bounded), so never call it while drawing. It says
+/// nothing about which game it is, and staging repeats every check at Play.
+pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
+    if platform_id != ZX_PLATFORM
+        || !path
+            .extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case("7z"))
+        || mounted_member_fits(path, platform_id) != Some(true)
+    {
+        return false;
+    }
+    let observe = || {
+        open_read_only_regular(path, &TrustedRoots::none())
+            .ok()
+            .and_then(|file| StableFileMetadata::from_file(&file).ok())
+    };
+    let before = observe();
+    let Ok((member, size)) = mounted_member(path, platform_id) else {
+        return false;
+    };
+    let (Some(name), Some(parent)) = (
+        member.to_str(),
+        path.parent().and_then(|parent| parent.canonicalize().ok()),
+    ) else {
+        return false;
+    };
+    let cancel = AtomicBool::new(false);
+    let shows = size <= MAX_JUDGED_MEMBER_BYTES
+        && SevenZArchiveSource::open(
+            path,
+            &TrustedRoots::from_paths([parent]),
+            ArchiveLimits::default(),
+            &cancel,
+        )
+        .ok()
+        .and_then(|mut source| source.read_member(name, MAX_JUDGED_MEMBER_BYTES, &cancel))
+        .is_some_and(|bytes| {
+            crate::launch::unverified_media::spectrum_member_shows_system(&member, &bytes)
+        });
+    shows && before.is_some() && observe() == before
+}
+
 /// Whether Ratarmount can be run; asked while drawing, so briefly remembered.
 fn ratarmount_installed() -> bool {
     static ANSWER: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();

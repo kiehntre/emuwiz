@@ -18,6 +18,80 @@ pub struct CurrentLibraryDatEvidence {
     /// verdict (the same unchanged-file and current-source rules as above).
     /// Absent when two current rows disagree. Hashes only: never proof.
     pub current_hashes: HashMap<i64, crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// The one system a current SHA-1 or SHA-256 match establishes, where it
+    /// is the system the game is already recorded under. Launch evidence
+    /// only: never saved, and never a platform assignment.
+    pub verified_systems: HashMap<i64, VerifiedSystem>,
+}
+
+/// A game's system as its current verified catalogue match states it, tied
+/// to the exact file object that match is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedSystem {
+    platform: &'static str,
+    stamp: FileStamp,
+}
+
+/// Device, inode, size, modification and change times of a file.
+type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    m.is_file().then(|| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            (m.mtime(), m.mtime_nsec()),
+            (m.ctime(), m.ctime_nsec()),
+        )
+    })
+}
+
+impl VerifiedSystem {
+    /// The system, while `path` is still the unchanged file that was matched;
+    /// any change to the file withdraws it at once.
+    pub fn current_for(&self, path: &std::path::Path) -> Option<&'static str> {
+        (file_stamp(path) == Some(self.stamp)).then_some(self.platform)
+    }
+
+    /// For a game filed under `recorded`, matched by `saved` (a current row).
+    /// Only a match strong enough to identify a system
+    /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
+    /// exactly the recorded one, counts; a disc's other files are not covered
+    /// by the stamp, so disc sets never do.
+    fn of(
+        saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        recorded: Option<&str>,
+        path: &std::path::Path,
+    ) -> Option<Self> {
+        let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
+        if !crate::dat::identity::identifies_system(saved)
+            || !saved.disc_members.is_empty()
+            || !names_system(saved, platform)
+        {
+            return None;
+        }
+        let stamp = file_stamp(path)?;
+        // Judged again after the stamp, so the stamp is of the matched file.
+        (saved.file_state_for_path(path) == DiscFileState::Unchanged)
+            .then_some(Self { platform, stamp })
+    }
+}
+
+/// Whether the catalogue of `saved` speaks for exactly `platform`.
+fn names_system(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    platform: &str,
+) -> bool {
+    use crate::dat::identity::{CatalogueSystems, catalogue_systems};
+    matches!(
+        catalogue_systems(&saved.source),
+        CatalogueSystems::One(one)
+            if one == platform
+                || crate::platform::equivalent_platform_ids(&one).contains(&platform)
+    )
 }
 
 /// Why one saved DAT row does, or does not, count as current evidence.
@@ -243,6 +317,7 @@ impl Database {
         let mut result = CurrentLibraryDatEvidence::default();
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
+        let mut system_unsettled = std::collections::HashSet::new();
         let mut statement = self.connection.prepare(
             "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, d.dat_ecosystem, a.absolute_path_cached \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
@@ -318,6 +393,20 @@ impl Database {
                 .entry(archive_id)
                 .and_modify(|current| *current = (*current).min(state))
                 .or_insert(state);
+            // Any ambiguous or other-system answer leaves the system unsettled.
+            let recorded = platform
+                .as_deref()
+                .and_then(crate::canonical_platform_for_alias);
+            if state == LibraryDatState::Ambiguous
+                || (state != LibraryDatState::NoMatch
+                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
+            {
+                system_unsettled.insert(archive_id);
+            } else if state == LibraryDatState::Verified
+                && let Some(system) = VerifiedSystem::of(&saved, platform.as_deref(), &path)
+            {
+                result.verified_systems.insert(archive_id, system);
+            }
             if state == LibraryDatState::Verified {
                 let label = ecosystem
                     .and_then(|text| {
@@ -346,6 +435,9 @@ impl Database {
                 }
             }
         }
+        result
+            .verified_systems
+            .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));
         Ok(result)
     }
 }
