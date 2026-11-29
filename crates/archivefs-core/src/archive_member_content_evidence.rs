@@ -63,7 +63,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use zip::ZipArchive;
 
 use crate::content_detector::ContentDetector;
 use crate::content_detector::stream_probe::{MAX_COMPLETE_INPUT_BYTES, probe_content_stream};
@@ -194,9 +193,10 @@ pub fn observe_zip_member_content(
     let file = File::open(path).map_err(|error| ArchiveContentError::Open {
         detail: error.to_string(),
     })?;
-    let mut archive = ZipArchive::new(file).map_err(|error| ArchiveContentError::Malformed {
-        detail: error.to_string(),
-    })?;
+    let mut archive =
+        crate::zip_open::open_zip(file).map_err(|error| ArchiveContentError::Malformed {
+            detail: error.to_string(),
+        })?;
 
     let total_entries = archive.len();
     let detectors = member_detectors();

@@ -226,8 +226,8 @@ pub fn stage_zip_cartridge_for_launch_checked(
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|error| refuse(format!("could not re-read the ZIP: {error}")))?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|error| refuse(format!("invalid ZIP: {error}")))?;
+    let mut archive = crate::zip_open::open_zip_for_use(file)
+        .map_err(|error| refuse(format!("invalid ZIP: {error}")))?;
     let mut seen = 0;
     let members = if platform == IdentityPlatform::Amiga {
         crate::zip_floppy_set::select_amiga_ipf_disk_set(&mut archive, &mut seen)

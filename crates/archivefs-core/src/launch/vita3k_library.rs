@@ -112,7 +112,7 @@ pub fn inspect_vpk(path: &Path) -> Result<VpkEvidence, VpkRefusal> {
         ));
     }
     let identity = CapturedFileIdentity::capture(&handle);
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+    let mut archive = crate::zip_open::open_zip(file).map_err(|e| {
         refuse(
             VpkRefusalKind::NotAPackage,
             format!("not a readable ZIP: {e}"),

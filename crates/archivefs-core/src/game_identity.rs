@@ -1904,7 +1904,7 @@ fn inspect_zip_cartridge_rom(
             return;
         }
     };
-    let mut archive = match ZipArchive::new(file) {
+    let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
             add_zip_cartridge_unavailable(
@@ -2970,7 +2970,7 @@ fn inspect_zip_xex(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
             return;
         }
     };
-    let mut archive = match ZipArchive::new(file) {
+    let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
             add_unavailable(
@@ -3305,7 +3305,7 @@ fn inspect_zip_xbe(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
             return;
         }
     };
-    let mut archive = match ZipArchive::new(file) {
+    let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
             add_unavailable(

@@ -280,7 +280,7 @@ pub fn read_single_zip_member_named(
     _outer_len: u64,
 ) -> Result<(String, Vec<u8>), ReadRefusal> {
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| ReadRefusal::Corrupt(e.to_string()))?;
+        crate::zip_open::open_zip(file).map_err(|e| ReadRefusal::Corrupt(e.to_string()))?;
     if archive.len() > MAX_ARCHIVE_MEMBERS {
         return Err(ReadRefusal::Unsafe("has too many ZIP members"));
     }

@@ -335,7 +335,7 @@ fn member_names(path: &Path) -> Result<BTreeSet<String>, String> {
         collect_files(path, path, &mut files)?;
         return Ok(files.into_iter().map(|(name, _)| name).collect());
     }
-    let mut archive = zip::ZipArchive::new(File::open(path).map_err(|e| e.to_string())?)
+    let mut archive = crate::zip_open::open_zip(File::open(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
     for index in 0..archive.len() {
@@ -949,7 +949,7 @@ fn plan_split_rebuilds(
 }
 
 fn locate_zip_members(path: &Path, index: &DatIndex) -> Result<Vec<LocatedRom>, String> {
-    let mut archive = zip::ZipArchive::new(File::open(path).map_err(|e| e.to_string())?)
+    let mut archive = crate::zip_open::open_zip(File::open(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut located = Vec::new();
     for position in 0..archive.len() {
@@ -1066,7 +1066,7 @@ fn archive_matches(path: &Path, members: &[MameRebuildMember]) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+    let Ok(mut archive) = crate::zip_open::open_zip(file) else {
         return false;
     };
     archive.len() == members.len()
@@ -1099,7 +1099,7 @@ fn read_set_member(path: &Path, member_name: &str) -> Result<Vec<u8>, String> {
         }
         fs::read(path.join(relative)).map_err(|e| e.to_string())
     } else {
-        let mut archive = zip::ZipArchive::new(File::open(path).map_err(|e| e.to_string())?)
+        let mut archive = crate::zip_open::open_zip(File::open(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         let mut source = archive.by_name(member_name).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
@@ -1130,7 +1130,7 @@ fn rebuilt_set_matches(path: &Path, members: &[MameRebuildMember]) -> bool {
 
 fn plan_zip(path: &Path, index: &DatIndex, mode: MameCollectionMode) -> Result<PlannedSet, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid ZIP: {e}"))?;
+    let mut archive = crate::zip_open::open_zip(file).map_err(|e| format!("invalid ZIP: {e}"))?;
     let mut members = Vec::new();
     let mut matches = BTreeMap::<String, Vec<(String, DatRomRef)>>::new();
     for i in 0..archive.len() {
@@ -1223,8 +1223,9 @@ fn plan_directory(
 }
 
 fn digest_for_member(archive_path: &Path, member_name: &str) -> Result<String, String> {
-    let mut archive = zip::ZipArchive::new(File::open(archive_path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let mut archive =
+        crate::zip_open::open_zip(File::open(archive_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     let mut member = archive.by_name(member_name).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     member.read_to_end(&mut bytes).map_err(|e| e.to_string())?;

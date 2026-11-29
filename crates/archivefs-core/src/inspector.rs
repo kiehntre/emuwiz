@@ -12,7 +12,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use zip::ZipArchive;
 
 use crate::{ArchiveKind, archive_kind};
 
@@ -327,10 +326,11 @@ pub fn inspect_zip_archive_with_limit(
     // front - every entry's metadata (name, sizes, compression method,
     // encryption flag) is already known after this call succeeds, before
     // any per-entry access.
-    let mut archive = ZipArchive::new(file).map_err(|error| InspectorError::Malformed {
-        path: path.to_path_buf(),
-        detail: error.to_string(),
-    })?;
+    let mut archive =
+        crate::zip_open::open_zip(file).map_err(|error| InspectorError::Malformed {
+            path: path.to_path_buf(),
+            detail: error.to_string(),
+        })?;
 
     let total_entries_in_archive = archive.len();
     let mut entries = Vec::with_capacity(total_entries_in_archive.min(limit));

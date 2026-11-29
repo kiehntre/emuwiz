@@ -211,7 +211,7 @@ pub(super) fn inspect(
             });
         }
     }
-    let mut archive = zip::ZipArchive::new(file)
+    let mut archive = crate::zip_open::open_zip(file)
         .map_err(|e| ManualViewerError::Malformed(format!("not a readable ZIP: {e}")))?;
     if archive.len() != physical.entries.len() {
         return Err(ManualViewerError::DuplicateMember {
@@ -304,7 +304,7 @@ pub(super) fn read_page_bytes(
     if !inspection.id.still_matches(&metadata) {
         return Err(ManualViewerError::SourceChanged);
     }
-    let mut archive = zip::ZipArchive::new(file)
+    let mut archive = crate::zip_open::open_zip(file)
         .map_err(|e| ManualViewerError::Malformed(format!("not a readable ZIP: {e}")))?;
     let entry = archive
         .by_index(page.member_index)
