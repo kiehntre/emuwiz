@@ -133,11 +133,7 @@ pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> 
     let platform = staging_platform(platform_id);
     if crate::floppy_set_stage::is_request(zip, platform_id) && crate::floppy_set_stage::is_7z(zip)
     {
-        return Some(
-            crate::floppy_set_stage::open_7z(zip)
-                .and_then(|archive| crate::floppy_set_stage::select_7z(&archive, platform_id))
-                .is_ok(),
-        );
+        return Some(crate::floppy_set_stage::sevenz_fits(zip, platform_id));
     }
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);
@@ -365,22 +361,28 @@ fn stage_7z_floppies(
     platform_id: &str,
     before: &StableFileMetadata,
 ) -> Result<StagedCartridge, String> {
-    use std::io::Write;
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut archive = crate::floppy_set_stage::open_7z(path)?;
-    let set = crate::floppy_set_stage::select_7z(&archive, platform_id)?;
-    let names: Vec<String> = archive
-        .member_metadata()
-        .map(|(name, _)| name.to_string())
-        .collect();
-    let wanted: Vec<usize> = set.iter().map(|(index, _)| *index).collect();
-    let contents = archive.read_members(&wanted, crate::zip_floppy_set::MAX_FLOPPY_DISK_BYTES)?;
+    let length = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if length.len() > crate::zip_floppy_set::MAX_FLOPPY_SET_BYTES {
+        return Err("the archive is larger than one floppy game may be".into());
+    }
+    // Mounted only while its disks are copied out.
+    let mount = crate::archive_mount_stage::mount_briefly(path, before)?;
+    let set = crate::floppy_set_stage::select_mounted(mount.root(), platform_id)?;
     let dir = private_folder()?;
     let mut staged = Vec::new();
-    for index in wanted {
-        let name = staged_file_name(names[index].as_bytes())
+    for (member, size) in set {
+        let name = member
+            .file_name()
+            .and_then(|name| staged_file_name(name.as_encoded_bytes()))
             .ok_or("a disk's file name is not safe to extract")?;
         let target = dir.path().join(name);
+        let from = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(mount.root().join(&member))
+            .map_err(|error| format!("a disk could not be read: {error}"))?;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -388,10 +390,14 @@ fn stage_7z_floppies(
             .custom_flags(libc::O_NOFOLLOW)
             .open(&target)
             .map_err(|error| format!("could not create the staged disk: {error}"))?;
-        out.write_all(&contents[&index])
-            .map_err(|error| format!("could not write the staged disk: {error}"))?;
+        let copied = std::io::copy(&mut from.take(size.saturating_add(1)), &mut out)
+            .map_err(|error| format!("a disk could not be copied: {error}"))?;
+        if copied != size {
+            return Err("a disk is not the size the archive lists".into());
+        }
         staged.push(target);
     }
+    drop(mount);
     if !still_same_file(path, &TrustedRoots::none(), before) {
         return Err("the archive changed while it was being read".into());
     }

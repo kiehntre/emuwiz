@@ -8,15 +8,19 @@
 //! Neo Kobe collections keep spare dumps of the same disks there, and the
 //! main dump beside it is the one taken.
 
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use crate::dat::archive::ArchiveMemberSourceError;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::safe_read::TrustedRoots;
 use crate::zip_floppy_set::{
     MAX_FLOPPY_DISK_BYTES, MAX_FLOPPY_DISKS, MAX_FLOPPY_SET_BYTES, boot_order,
 };
+
+/// The most files and folders looked at in one archive.
+const MAX_ARCHIVE_ENTRIES: usize = 256;
 
 pub const X68000: &str = "Sharp X68000";
 pub const PC_8801: &str = "NEC PC-8801";
@@ -47,36 +51,69 @@ pub(crate) fn is_7z(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
 }
 
-/// Opens a 7z under the same limits as every other 7z EmuWiz reads.
-pub(crate) fn open_7z(path: &Path) -> Result<SevenZArchiveSource, String> {
-    let parent = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .ok_or("the archive's folder could not be opened")?;
-    SevenZArchiveSource::open(
+/// Whether Play would look for a game's disks in the 7z at `path`. A packed
+/// directory (what 7-Zip normally writes) is not read here: then Play is
+/// offered and decides once the archive is mounted.
+pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> bool {
+    if !crate::archive_mount_stage::ratarmount_installed() {
+        return false;
+    }
+    let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+        return false;
+    };
+    match SevenZArchiveSource::open(
         path,
         &TrustedRoots::from_paths([parent]),
         ArchiveLimits::default(),
         &AtomicBool::new(false),
-    )
-    .map_err(|error| format!("the 7z archive could not be read safely: {error:?}"))
+    ) {
+        Ok(archive) => {
+            let entries: Vec<(&str, u64)> = archive.member_metadata().collect();
+            select(&entries, platform_id).is_ok()
+        }
+        Err(ArchiveMemberSourceError::Unsupported { .. }) => true,
+        Err(_) => false,
+    }
 }
 
-/// [`select`] over a 7z's own directory.
-pub(crate) fn select_7z(
-    archive: &SevenZArchiveSource,
+/// The set's disks inside a mounted archive, in drive order, with the sizes
+/// they were chosen by. Only plain files and folders may be there, so no name
+/// leads out of the mount.
+pub(crate) fn select_mounted(
+    root: &Path,
     platform_id: &str,
-) -> Result<Vec<(usize, &'static str)>, String> {
-    let entries: Vec<(&str, u64)> = archive.member_metadata().collect();
-    if entries.iter().any(|(name, _)| {
-        name.contains(['\\', '\0', ':'])
-            || !Path::new(name)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-    }) {
-        return Err("it holds a file with an unsafe name".into());
+) -> Result<Vec<(PathBuf, u64)>, String> {
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        let listing = std::fs::read_dir(root.join(&folder))
+            .map_err(|e| format!("the mounted archive could not be listed: {e}"))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let inside = folder.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if entries.len() + folders.len() >= MAX_ARCHIVE_ENTRIES {
+                return Err("it holds more files than one game may have".into());
+            }
+            if meta.is_dir() {
+                folders.push(inside);
+            } else if let (true, Some(name)) = (meta.is_file(), inside.to_str()) {
+                entries.push((name.to_string(), meta.len()));
+            } else {
+                return Err("it holds something that is not a plain file".into());
+            }
+        }
     }
-    select(&entries, platform_id)
+    // Folders are listed in no particular order.
+    entries.sort();
+    let names: Vec<(&str, u64)> = entries
+        .iter()
+        .map(|(n, size)| (n.as_str(), *size))
+        .collect();
+    Ok(select(&names, platform_id)?
+        .into_iter()
+        .map(|(at, _)| (PathBuf::from(&entries[at].0), entries[at].1))
+        .collect())
 }
 
 /// Drops trailing `{...}` and `[...]` notes, which follow the disk label.
@@ -95,12 +132,22 @@ fn without_notes(mut stem: &str) -> &str {
     }
 }
 
-fn is_user_disk(stem: &str) -> bool {
+fn label_says(stem: &str, words: &[&str]) -> bool {
     stem.rsplit_once(" (").is_some_and(|(_, label)| {
         label
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.eq_ignore_ascii_case("user") || word.eq_ignore_ascii_case("save"))
+            .any(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word)))
     })
+}
+
+fn is_user_disk(stem: &str) -> bool {
+    label_says(stem, &["user", "save"])
+}
+
+/// A disk named for starting the game, as Ys II's "Program disk" is beside
+/// its "Disk A", which starts nothing.
+fn is_boot_disk(stem: &str) -> bool {
+    label_says(stem, &["program", "system", "boot", "startup"]) && !is_user_disk(stem)
 }
 
 /// The set's members in drive order, as indexes into `entries`, given as
@@ -158,6 +205,13 @@ pub(crate) fn select(
         return Err("two of its disks have the same name; none was selected".into());
     }
     let mut order = order;
+    let mut boots = order.iter().enumerate();
+    if let Some((at, _)) = boots.find(|(_, disk)| is_boot_disk(stems[**disk]))
+        && !boots.any(|(_, disk)| is_boot_disk(stems[*disk]))
+    {
+        let boot = order.remove(at);
+        order.insert(0, boot);
+    }
     // A PC-8801 game asks for its user disk in drive 2 and writes to whatever
     // is there, which must not be one of its program disks.
     if platform_id == PC_8801
@@ -211,6 +265,20 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(order, [0, 2, 1]);
+        // The game starts from the disk named for it, not from "Disk A".
+        let names = [
+            "Ys II (Disk A).d88",
+            "Ys II (Disk B).d88",
+            "Ys II (Program disk).d88",
+            "Ys II (User disk).d88",
+        ];
+        let entries: Vec<(&str, u64)> = names.iter().map(|n| (*n, 348_848)).collect();
+        let order: Vec<usize> = select(&entries, PC_8801)
+            .unwrap()
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(order, [2, 3, 0, 1]);
     }
 
     #[test]
@@ -226,5 +294,19 @@ mod tests {
         assert!(!is_request(Path::new("/r/g.hdm"), X68000));
         assert!(!is_request(Path::new("/r/g.7z"), X68000));
         assert!(is_request(Path::new("/r/g.7z"), PC_8801));
+    }
+
+    #[test]
+    fn a_mounted_archive_with_a_link_in_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("alts")).unwrap();
+        std::fs::write(dir.path().join("alts/G (Disk A) [Alt 1].d88"), b"x").unwrap();
+        std::fs::write(dir.path().join("G (Disk A).d88"), b"disk").unwrap();
+        assert_eq!(
+            select_mounted(dir.path(), PC_8801).unwrap(),
+            [(PathBuf::from("G (Disk A).d88"), 4)]
+        );
+        std::os::unix::fs::symlink("/etc/hostname", dir.path().join("G (Disk B).d88")).unwrap();
+        assert!(select_mounted(dir.path(), PC_8801).is_err());
     }
 }

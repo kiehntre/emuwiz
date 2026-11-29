@@ -1969,4 +1969,4 @@ pub fn prepare_retroarch_launch_with_playlist(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

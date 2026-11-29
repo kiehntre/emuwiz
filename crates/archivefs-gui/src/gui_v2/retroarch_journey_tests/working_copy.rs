@@ -5,7 +5,7 @@
 //! The ordinary tests use synthetic games and the recording fake RetroArch.
 //! [`a_real_game_keeps_its_save`] (ignored) plays a real game twice with a
 //! private copy of a native RetroArch, pressing the keys it is given.
-use super::mounted_archive::{command, files, install_real, real_info};
+use super::mounted_archive::{command, files, install_real, real_info, tools};
 use super::*;
 
 const CHILD: &str = "gui_v2::retroarch_journey_tests::working_copy::child_entry";
@@ -18,7 +18,8 @@ const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
 /// Where a real play leaves its screenshots.
 const REAL_KEEP: &str = "EMUWIZ_REAL_KEEP";
 /// What to do in each play: `w<seconds>` waits, `s` takes a screenshot,
-/// anything else is an X key pressed once (`k:` before a key of those names).
+/// `+key` holds and `-key` releases an X key, anything else is an X key
+/// pressed once (`k:` before a key of those names).
 const REAL_KEYS: [&str; 2] = ["EMUWIZ_REAL_KEYS_1", "EMUWIZ_REAL_KEYS_2"];
 
 struct Case {
@@ -168,6 +169,20 @@ fn run(index: usize, real: Option<&Path>) {
     )
     .unwrap();
     let fake = fixture.fake_retroarch("mGBA").unwrap();
+    if real.is_some_and(|game| game.extension().is_some_and(|e| e == "7z")) {
+        let tools = tools().expect("a 7z needs ratarmount");
+        let config = fs::read_to_string(&fixture.config_path).unwrap();
+        fs::write(
+            &fixture.config_path,
+            config.replace(
+                "ratarmount_bin = \"ratarmount\"",
+                &format!("ratarmount_bin = \"{}\"", tools.ratarmount.display()),
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&tools.fusermount, root.join("retroarch/bin/fusermount3"))
+            .unwrap();
+    }
     let mut settings = fs::read_to_string(&fake.config).unwrap();
     if real.is_some() {
         install_real(&root, &fake, case.core, &mut settings);
@@ -178,8 +193,6 @@ fn run(index: usize, real: Option<&Path>) {
             "player1_b",
             "player1_x",
             "player1_y",
-            "player1_l",
-            "player1_r",
             "player1_start",
             "player1_select",
             "save_state",
@@ -208,6 +221,8 @@ fn run(index: usize, real: Option<&Path>) {
         ] {
             settings.push_str(&format!("input_{name} = \"nul\"\n"));
         }
+        // The pad buttons some cores change disks with.
+        settings.push_str("input_player1_l = \"num7\"\ninput_player1_r = \"num8\"\n");
     } else {
         let core = fake.cores_dir.join(format!("{}_libretro.so", case.core));
         archivefs_core::verified_game_fixture::compile_stub_core(&core, case.core_name).unwrap();
@@ -420,10 +435,18 @@ fn play_for_real(blue: &mut Blue, root: &Path, play: usize) {
                 blue.paint();
             }
         } else {
-            let key = step.strip_prefix("k:").unwrap_or(step);
-            for action in ["keydown", "keyup"] {
+            let (key, actions): (&str, &[&str]) =
+                match (step.strip_prefix('+'), step.strip_prefix('-')) {
+                    (Some(key), _) => (key, &["keydown"]),
+                    (_, Some(key)) => (key, &["keyup"]),
+                    _ => (
+                        step.strip_prefix("k:").unwrap_or(step),
+                        &["keydown", "keyup"],
+                    ),
+                };
+            for action in actions {
                 Command::new("/usr/bin/xdotool")
-                    .args([action, key])
+                    .args([*action, key])
                     .status()
                     .unwrap();
                 std::thread::sleep(Duration::from_millis(200));

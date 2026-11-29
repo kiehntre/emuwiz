@@ -294,6 +294,7 @@ fn redirect_into(root: &Path, content: &Path, arguments: &mut [OsString]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::execution::tests::staging_serial;
     use crate::zip_cartridge_stage::{stage_zip_cartridge_for_launch, zip_cartridge_member_fits};
     use std::fs;
     use std::io::Write;
@@ -319,6 +320,7 @@ mod tests {
 
     #[test]
     fn a_save_beside_a_zipped_msx_cartridge_survives_the_next_launch() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let source = zip(
@@ -347,6 +349,7 @@ mod tests {
 
     #[test]
     fn a_save_written_into_the_game_file_is_never_overwritten() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let source = zip(
@@ -370,6 +373,7 @@ mod tests {
 
     #[test]
     fn only_one_cartridge_of_the_system_is_taken_out() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let good = crt(b"C64 CARTRIDGE   ");
         let fits = |name: &str, members: &[(&str, &[u8])], system: &str| {
@@ -431,6 +435,7 @@ mod tests {
 
     #[test]
     fn a_floppy_set_keeps_its_saves_and_leaves_the_archive_alone() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let source = zip(
@@ -473,6 +478,7 @@ mod tests {
 
     #[test]
     fn games_sharing_a_disk_do_not_share_saves() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let one = zip(
@@ -494,6 +500,7 @@ mod tests {
 
     #[test]
     fn a_one_disk_game_gets_a_second_disk_of_its_own() {
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let source = zip(dir.path(), "Solo.zip", &[("Solo.hdm", b"solo")]);
@@ -540,6 +547,10 @@ mod tests {
     #[test]
     fn a_7z_floppy_set_is_kept_like_a_zipped_one() {
         use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        if !crate::archive_mount_stage::tests::tools_available() {
+            return;
+        }
+        let _serial = staging_serial();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
         let source = dir.path().join("Ys [FD].7z");

@@ -1254,6 +1254,11 @@ fn staged_dirs() -> Vec<PathBuf> {
 
 static STAGING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Held by every test that stages an archive: some count the staged folders.
+pub(crate) fn staging_serial() -> std::sync::MutexGuard<'static, ()> {
+    STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn zipped_cartridge_launches_from_a_private_copy_and_cleans_up_after_exit() {
     let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());

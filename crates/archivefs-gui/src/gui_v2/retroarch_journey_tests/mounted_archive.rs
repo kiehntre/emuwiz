@@ -113,13 +113,13 @@ fn tool(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-struct Tools {
-    ratarmount: PathBuf,
-    fusermount: PathBuf,
+pub(super) struct Tools {
+    pub(super) ratarmount: PathBuf,
+    pub(super) fusermount: PathBuf,
     sevenzip: PathBuf,
 }
 
-fn tools() -> Option<Tools> {
+pub(super) fn tools() -> Option<Tools> {
     let found = Path::new("/dev/fuse")
         .exists()
         .then_some(())
@@ -179,7 +179,9 @@ pub(super) fn install_real(root: &Path, fake: &FakeRetroArch, core: &str, settin
     if let Some(bios) = std::env::var_os(REAL_BIOS) {
         for entry in fs::read_dir(bios).unwrap() {
             let entry = entry.unwrap();
-            fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
+            if entry.path().is_file() {
+                fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
+            }
         }
     }
 }
