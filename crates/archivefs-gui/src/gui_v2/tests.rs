@@ -31,6 +31,8 @@ use archivefs_core::persistent_state_inventory::{
 use page_reachability::{scroll_to_text, visible_text};
 use std::{fs, path::Path, sync::atomic::Ordering};
 
+#[path = "tests/library_rename_busy.rs"]
+mod library_rename_busy;
 #[path = "tests/mame_health.rs"]
 mod mame_health_gui;
 
@@ -54,7 +56,32 @@ pub(super) fn archive(id: i64, title: &str, platform: Option<&str>) -> Persisted
     }
 }
 
+/// The calling test's own, empty library database, created through the
+/// production path inside the test's private scope (see `fixture`). A game
+/// shown from the library implies one exists, so tests of Game Details
+/// establish it rather than depend on another test creating it.
+pub(super) fn own_library_database() -> std::path::PathBuf {
+    let scope = archivefs_core::test_environment::isolate_test_data()
+        .expect("an isolated test environment");
+    let path = archivefs_core::default_database_path().unwrap();
+    assert!(path.starts_with(scope.data_dir()), "{path:?}");
+    archivefs_core::Database::open_or_create(&path).unwrap();
+    path
+}
+
+/// Renders one frame so the open game's verification-guidance worker starts,
+/// then waits for its answer. Game Details lays out differently for each
+/// answer, so a test that measures that layout must not race the worker.
+pub(super) fn settle_verification_guidance(context: &egui::Context, app: &mut App, size: [f32; 2]) {
+    frame(context, app, size);
+    app.review.verification_guidance.finish_for_test();
+}
+
 pub(super) fn fixture(context: &egui::Context) -> App {
+    // Each test gets its own library database location, and the Backend
+    // worker started below inherits it: no test can depend on, or disturb, a
+    // library database another test in this process created.
+    archivefs_core::test_environment::isolate_test_data();
     readable_style(context);
     App {
         router: Router::default(),
@@ -1682,12 +1709,14 @@ fn gui_v2_organisation_landing_shows_the_plain_english_explainer_alongside_actio
             .iter()
             .any(|value| value == "Preview Playing Library")
     );
-    assert!(!strings.iter().any(|value| value == "Rename verified games"));
+    // Stage B (owner 2026-11-26): Rename verified games is top-level,
+    // visible without expanding anything.
+    assert!(strings.iter().any(|value| value == "Rename verified games"));
     let mut strings = text(&click_label(
         &context,
         &mut app,
         [1280.0, 1800.0],
-        "Other output destinations and verified-file naming",
+        "Other output destinations",
     ));
     strings.extend(text(&scroll_page(&context, &mut app, [1280.0, 1800.0])));
     // All five existing backed actions remain accessible after expansion and scrolling.
@@ -1727,13 +1756,8 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
         let mut app = fixture(&context);
         let size = [1280.0, 2200.0];
         app.router.current = Route::Section(Section::Build);
-        if title != "Preview Playing Library" {
-            click_label(
-                &context,
-                &mut app,
-                size,
-                "Other output destinations and verified-file naming",
-            );
+        if !matches!(title, "Preview Playing Library" | "Rename verified games") {
+            click_label(&context, &mut app, size, "Other output destinations");
         }
         // Cards repeat their title as a heading. Click the last matching text,
         // which belongs to the actual action button, rather than its heading.
@@ -5065,6 +5089,8 @@ fn gui_v2_selected_saturn_game_shows_read_only_disc_manifest_boundary() {
         Some("Saturn"),
     )]));
     app.router.current = Route::Game(9);
+    own_library_database();
+    settle_verification_guidance(&context, &mut app, [1280.0, 1600.0]);
 
     let closed = scrolled_text(&context, &mut app, [1280.0, 1600.0]);
     assert!(closed.iter().any(|value| value == "Disc & ROM evidence"));
@@ -12368,4 +12394,18 @@ fn a_window_resize_requests_a_repaint_but_the_first_frame_does_not() {
     assert!(!resize_needs_repaint(Some(a), a));
     assert!(resize_needs_repaint(Some(a), egui::vec2(1800.0, 820.0)));
     assert!(resize_needs_repaint(Some(a), egui::vec2(1280.0, 1000.0)));
+}
+
+/// Stage B B5: on a short window the Organisation landing keeps Rename
+/// verified games visible as a header button.
+#[test]
+fn compact_organisation_landing_keeps_rename_visible() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::Build);
+    let output = frame(&context, &mut app, [1024.0, 520.0]);
+    assert!(organisation_label_is_visible(
+        &output,
+        "Rename verified games"
+    ));
 }

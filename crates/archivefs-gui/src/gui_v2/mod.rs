@@ -109,6 +109,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod recently_played;
@@ -1518,6 +1519,7 @@ impl App {
         if self.canonical_organisation_job.is_some() {
             return;
         }
+        self.organisation.busy_notice = None;
         self.canonical_organisation_generation =
             self.canonical_organisation_generation.wrapping_add(1);
         let generation = self.canonical_organisation_generation;

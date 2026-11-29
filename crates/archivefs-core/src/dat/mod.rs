@@ -50,6 +50,7 @@ pub mod divergence;
 pub mod duel;
 pub mod expected_inventory;
 pub mod firmware_evidence;
+pub mod format_advice;
 pub mod hash;
 pub mod header_match;
 pub mod identity;
@@ -72,6 +73,7 @@ pub mod model;
 pub mod neogeo_set;
 pub mod parser;
 pub mod parsers;
+pub mod platform_discovery;
 pub mod policy;
 pub mod reaudit;
 #[cfg(test)]

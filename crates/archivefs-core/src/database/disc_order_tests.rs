@@ -54,10 +54,17 @@ fn library_in(folder: &str, catalogue: &[(&str, &str)], library: &[(&str, &str)]
             )
         })
         .collect();
+    // The catalogue is for the library folder's system: a result is saved
+    // only where the catalogue speaks for the game's system.
+    let header = match folder {
+        "amiga" => "Commodore Amiga - Games - [ADF]",
+        "zxspectrum" => "Sinclair ZX Spectrum - Games - [TZX]",
+        _ => "Sony - PlayStation",
+    };
     fs::write(
         root.join("redump.dat"),
         format!(
-            r#"<?xml version="1.0"?><datafile><header><name>Sony - PlayStation</name><version>2026-10-01</version><author>redump.org</author></header>{body}</datafile>"#
+            r#"<?xml version="1.0"?><datafile><header><name>{header}</name><version>2026-10-01</version><author>redump.org</author></header>{body}</datafile>"#
         ),
     )
     .unwrap();
@@ -205,9 +212,16 @@ fn verified_discs_save_catalogue_order_despite_misleading_local_names() {
         "{note:?}"
     );
 
-    // Running it again changes nothing and reports no conflict.
+    assert_eq!(outcome.unchanged, 0, "the first refresh saves new order");
+
+    // Running it again changes nothing and reports no conflict. The release
+    // is still counted in `written` (the refresh covers the whole library),
+    // and `unchanged` says that this run changed none of it.
     let again = lib.audit_and_refresh();
-    assert_eq!((again.written, again.conflicts_kept), (1, 0));
+    assert_eq!(
+        (again.written, again.unchanged, again.conflicts_kept),
+        (1, 1, 0)
+    );
     assert_eq!(Library::order(&lib.sets()[0]), Library::order(&sets[0]));
 
     // Saved order is bound to the catalogue: once a rescan records a changed
@@ -626,7 +640,7 @@ fn a_second_source_naming_another_entry_contests_the_disc() {
     fs::write(
         lib.root.join("other.dat"),
         format!(
-            r#"<?xml version="1.0"?><datafile><header><name>Other</name><version>7</version></header><game name="Orbit Quest (Europe) (Disc 1)"><rom name="x.bin" size="{}" sha1="{}"/></game></datafile>"#,
+            r#"<?xml version="1.0"?><datafile><header><name>Sony - PlayStation</name><version>7</version></header><game name="Orbit Quest (Europe) (Disc 1)"><rom name="x.bin" size="{}" sha1="{}"/></game></datafile>"#,
             bytes.len(),
             sha1_hex(bytes.as_bytes())
         ),

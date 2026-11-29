@@ -18,8 +18,6 @@ use crate::{
 };
 use eframe::egui::{self, RichText};
 
-use archivefs_core::dat::rom_organisation::OrganisationMode;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum OrganisationView {
     #[default]
@@ -38,6 +36,8 @@ pub(super) enum OrganisationView {
 pub(super) struct OrganisationState {
     pub(super) r2: super::r2_rename::State,
     pub(super) view: OrganisationView,
+    /// Why a mode or scope change was refused while a job runs (job card).
+    pub(super) busy_notice: Option<String>,
     pub(super) frontend_export: crate::publisher_profile_page::PublisherProfilePageState,
     /// MAME merged reconstruction: preview, publish and Undo run as
     /// background jobs owned by the panel.
@@ -49,6 +49,7 @@ impl Default for OrganisationState {
     fn default() -> Self {
         Self {
             view: OrganisationView::Landing,
+            busy_notice: None,
             r2: Default::default(),
             frontend_export: Default::default(),
             mame_reconstruction: Default::default(),
@@ -482,6 +483,11 @@ impl App {
                             if primary(ui, "Preview Playing Library") {
                                 selected = Some(Some(PlayingLibraryDestination::Generic));
                             }
+                            // Stage B B5: on a short window Rename stays above
+                            // the fold, next to the first action.
+                            if compact && ui.button(ACTIONS[0].title).clicked() {
+                                selected = Some(ACTIONS[0].destination);
+                            }
                             if ui.button("Frontend export profiles").clicked() { self.organisation.view = OrganisationView::FrontendExport; }
                             if ui.button("Repair Review").clicked() { self.organisation.view = OrganisationView::RepairReview; }
                             if ui.button("Repair History").clicked() { self.organisation.view = OrganisationView::RepairHistory; }
@@ -490,6 +496,21 @@ impl App {
                         ui.label("A clean play-focused view made from your existing verified games.");
                         ui.label("Reads originals · Creates separate linked output · Originals preserved · Preview required · Undo available for supported operations");
                     });
+                    ui.add_space(theme::SPACE_SM);
+                    // Stage B (owner 2026-11-26): Rename verified games is a
+                    // prominent top-level feature, not inside "Other output
+                    // destinations".
+                    if !compact {
+                        let card = ACTIONS[0];
+                        widgets::workflow_card(ui, card.kind.accent(), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if primary(ui, card.title) {
+                                    selected = Some(card.destination);
+                                }
+                                ui.label(card.description);
+                            });
+                        });
+                    }
                     ui.add_space(theme::SPACE_SM);
                     for (title, explanation, button, section) in REVIEW_TASKS {
                         ui.push_id(("organisation-task", section), |ui| {
@@ -502,8 +523,8 @@ impl App {
                             });
                         });
                     }
-                    ui.collapsing("Other output destinations and verified-file naming", |ui| {
-                        for card in ACTIONS {
+                    ui.collapsing("Other output destinations", |ui| {
+                        for card in ACTIONS.into_iter().filter(|card| card.kind != CardKind::VerifiedGames) {
                             ui.push_id(card.title, |ui| {
                                 widgets::workflow_card(ui, card.kind.accent(), |ui| {
                                     ui.horizontal(|ui| {
@@ -565,6 +586,10 @@ impl App {
                     });
                     ui.label("1 Choose  ·  2 Preview  ·  3 Confirm  ·  4 Apply");
                     ui.label("MOVE changes the original file's folder. RENAME changes its name in place. LINK leaves the original untouched and creates a shortcut in a new library.");
+                    if self.canonical_organisation.uses_scope() {
+                        let busy = self.canonical_organisation_job.is_some();
+                        self.rename_scope_card(ui, busy);
+                    }
                     super::r2_rename::choice(ui,&mut self.canonical_organisation.advanced_r2_selected,
                         self.canonical_organisation_job.is_some()||self.organisation.r2.busy(),self.organisation.r2.can_choose_standard());
                     canonical_action = rom_organisation_page::show_rom_organisation_page_with_busy(
@@ -653,9 +678,7 @@ impl App {
                     // The novice "Rename verified games" intent is a real
                     // projection of the existing DAT-backed rename engine,
                     // not a generic move workflow with a friendlier label.
-                    self.canonical_organisation
-                        .set_mode(OrganisationMode::RenameInPlace);
-                    self.organisation.view = OrganisationView::VerifiedGames;
+                    self.open_rename_verified_games();
                 }
                 Some(destination) => {
                     self.playing_library.set_destination(destination);
@@ -714,12 +737,19 @@ impl App {
             if super::job_card::show(ui, job, true).cancel {
                 job.request_cancel();
             }
+            if let Some(notice) = &self.organisation.busy_notice {
+                ui.label(notice);
+            }
         });
     }
 
     pub(super) fn quick_rename(&mut self, ui: &mut egui::Ui) {
         self.organisation_job_card(ui);
         self.invalidate_changed_canonical_organisation_plan();
+        if self.canonical_organisation.uses_scope() {
+            let busy = self.canonical_organisation_job.is_some();
+            self.rename_scope_card(ui, busy);
+        }
         let action = rom_organisation_page::show_quick_rename_page_with_busy(
             ui,
             &mut self.canonical_organisation,
