@@ -650,14 +650,25 @@ fn storage_that_is_away_or_replaced_is_not_confirmed() {
     let mut db = Database::open_or_create(temp.path().join("db")).unwrap();
     let config = config(vec![root.clone()], temp.path());
     scan_and_persist(&mut db, &config, "initial").unwrap();
-    assert!(storage_not_confirmed(&db).unwrap().is_empty());
+    let wanted = HashSet::from([db.load_archives().unwrap()[0].source_folder_id]);
+    assert!(storage_not_confirmed(&db, &wanted).unwrap().is_empty());
     let away = temp.path().join("away");
     fs::rename(&root, &away).unwrap();
-    assert_eq!(storage_not_confirmed(&db).unwrap(), [root.clone()]);
+    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root.clone()]);
     // An empty folder where the storage was is not that storage.
     fs::create_dir(&root).unwrap();
-    assert_eq!(storage_not_confirmed(&db).unwrap(), [root.clone()]);
+    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root.clone()]);
     fs::remove_dir(&root).unwrap();
     fs::rename(&away, &root).unwrap();
-    assert!(storage_not_confirmed(&db).unwrap().is_empty());
+    assert!(storage_not_confirmed(&db, &wanted).unwrap().is_empty());
+    // Never bound: nothing shows this folder is the storage. Not asked: skipped.
+    db.connection
+        .execute("DELETE FROM source_scan_bindings", [])
+        .unwrap();
+    assert_eq!(storage_not_confirmed(&db, &wanted).unwrap(), [root]);
+    assert!(
+        storage_not_confirmed(&db, &HashSet::new())
+            .unwrap()
+            .is_empty()
+    );
 }

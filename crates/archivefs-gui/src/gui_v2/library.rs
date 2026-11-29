@@ -521,6 +521,14 @@ impl Library {
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
+    /// The source folders that hold a game marked missing.
+    pub fn sources_with_missing(&self) -> std::collections::HashSet<i64> {
+        self.games
+            .iter()
+            .filter(|game| game.archive.last_verified_missing_at.is_some())
+            .map(|game| game.archive.source_folder_id)
+            .collect()
+    }
     /// Marks games on storage that cannot be shown to be there now.
     pub fn set_storage_not_confirmed(&mut self, folders: &[std::path::PathBuf]) {
         self.known_missing.clear();

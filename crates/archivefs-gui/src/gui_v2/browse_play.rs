@@ -572,7 +572,7 @@ impl App {
                 if missing == 1 { "game" } else { "games" }
             );
             ui.small(match self.filter.shows_missing() {
-                true => format!("{games} listed"),
+                true => format!("{games} included"),
                 false => format!("{games} hidden"),
             });
             if changed {

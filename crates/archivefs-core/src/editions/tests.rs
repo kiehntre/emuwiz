@@ -1702,6 +1702,21 @@ fn catalogue_links_suggest_by_entry_name_and_contradictions_join_nothing() {
     let on = suggested(&games, &evidence);
     assert!(!together(&on, 1, 2));
     assert_eq!(on.alone_reason(2), Some(Alone::Ambiguous));
+    // So does one catalogue with two entries of one name; a copy number is no
+    // way round it.
+    let twice = [
+        entry("Akumajou (Japan)", None),
+        entry("Castle (USA)", Some("Akumajou (Japan)")),
+        entry("Castle (USA)", None),
+    ];
+    evidence.name_catalogues = Some(HashMap::from([(
+        nes.to_string(),
+        vec![Catalogue::from_games("N".into(), &twice)],
+    )]));
+    let mut games = games.to_vec();
+    games[1].file_stem = "Castle (USA) (copy 2)".into();
+    let on = suggested(&games, &evidence);
+    assert!(!together(&on, 1, 2) && !together(&on, 2, 3));
 }
 
 #[test]
@@ -1742,7 +1757,12 @@ fn a_choice_waits_quietly_while_its_game_has_no_other_version() {
         edition,
         created_at: String::new(),
     };
-    let alone = build_index(&all[1..], &dat, Options::default(), std::slice::from_ref(&pin));
+    let alone = build_index(
+        &all[1..],
+        &dat,
+        Options::default(),
+        std::slice::from_ref(&pin),
+    );
     assert!(alone.pin_problems.is_empty());
     let gone = build_index(&all[..1], &dat, Options::default(), &[pin]);
     assert_eq!(gone.pin_problems.len(), 1);

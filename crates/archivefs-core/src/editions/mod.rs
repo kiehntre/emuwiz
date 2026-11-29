@@ -304,7 +304,7 @@ impl Edition {
         let checked = || {
             self.files
                 .iter()
-                .filter(|file| file.evidence <= FileEvidence::ArcadeSet)
+                .filter(|file| file.evidence <= FileEvidence::ArcadeSet && !file.missing)
         };
         let parts: BTreeSet<&str> = checked().map(|file| file.part.as_str()).collect();
         checked().count() - parts.len()
@@ -956,14 +956,19 @@ fn named_entry(evidence: &Evidence, platform: &str, stem: &str) -> NamedEntry {
     else {
         return NamedEntry::Unknown;
     };
-    let roots: BTreeSet<String> = catalogues
-        .iter()
-        .filter_map(|catalogue| {
-            let at = (*catalogue.by_name.get(stem)?)?;
-            let root = &catalogue.entries[catalogue.entries[at].root];
-            Some(edition_tokens(&root.name).edition_key)
-        })
-        .collect();
+    let stem = names::without_copy_number(stem);
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for catalogue in catalogues {
+        match catalogue.by_name.get(stem) {
+            None => {}
+            // Two entries of one name: the name alone says nothing.
+            Some(None) => return NamedEntry::Contradicted,
+            Some(Some(at)) => {
+                let root = &catalogue.entries[catalogue.entries[*at].root];
+                roots.insert(edition_tokens(&root.name).edition_key);
+            }
+        }
+    }
     match roots.len() {
         0 => NamedEntry::Unknown,
         1 => NamedEntry::Root(roots.into_iter().next().unwrap_or_default()),
@@ -975,7 +980,8 @@ fn named_entry(evidence: &Evidence, platform: &str, stem: &str) -> NamedEntry {
 ///
 /// In order: a name and size a checked file also has; a name that is a
 /// catalogue entry's name, with that catalogue's own links; a title; and last
-/// the whole name. A name the catalogues split between games joins none.
+/// the whole name. A name the catalogues split between games joins none of
+/// them; files of that one name are still copies of each other by name.
 fn place_suggested<'a>(
     unplaced: Vec<(&'a GameInput, Alone)>,
     evidence: &Evidence,
@@ -1255,10 +1261,10 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             } else {
                 // Two files of one name and size stand for one disc here; other
                 // files of one name are not known to be the same disc.
-                if file.evidence == FileEvidence::SameNameAndSize {
-                    continue;
+                match file.evidence {
+                    FileEvidence::SuspectedCopy => file.input.path.to_str().unwrap_or(&file.part),
+                    _ => file.part.as_str(),
                 }
-                file.input.path.to_str().unwrap_or(&file.part)
             };
             claims
                 .entry((disc.number, disc.side))

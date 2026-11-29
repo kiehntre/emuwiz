@@ -214,24 +214,26 @@ pub struct PathObservation {
 /// Folders whose storage cannot be shown to be there now: a source that is
 /// not available or not the storage it was bound to, and remembered nested
 /// mounts that are gone or replaced. A saved Missing mark beneath one is not
-/// confirmed now. Read-only.
-pub fn storage_not_confirmed(database: &Database) -> Result<Vec<PathBuf>> {
+/// confirmed now. Only the `wanted` sources are looked at. Read-only.
+pub fn storage_not_confirmed(
+    database: &Database,
+    wanted: &std::collections::HashSet<i64>,
+) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for source in database.initial_scan_coverage(&[])? {
-        if source.state == ScanCoverageState::Removed {
+        if source.state == ScanCoverageState::Removed || !wanted.contains(&source.source_id) {
             continue;
         }
-        let bound = match database.catalogue_source_binding(source.source_id)? {
-            Some((json, _)) => serde_json::from_str::<SourceRootBinding>(&json)
-                .ok()
-                .map(Some),
-            None => Some(None),
-        };
+        // A source never bound to its storage cannot be told from an empty
+        // mount point.
+        let bound = database
+            .catalogue_source_binding(source.source_id)?
+            .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
         let root = path_probe::BoundRoot::open(&source.root)
-            .filter(|root| match &bound {
-                Some(Some(bound)) => root.binding.same_storage(bound),
-                Some(None) => true,
-                None => false,
+            .filter(|root| {
+                bound
+                    .as_ref()
+                    .is_some_and(|bound| root.binding.same_storage(bound))
             })
             .filter(|_| fs::read_dir(&source.root).is_ok());
         match root {

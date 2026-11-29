@@ -61,7 +61,7 @@ fn is_one_of(platform: &str, names: &[&str]) -> bool {
 }
 
 /// `Name (copy 1)`: a file manager's word for another copy of `Name`.
-fn without_copy_number(stem: &str) -> &str {
+pub(super) fn without_copy_number(stem: &str) -> &str {
     let Some((name, rest)) = stem.rsplit_once(" (copy ") else {
         return stem;
     };

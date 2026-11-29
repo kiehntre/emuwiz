@@ -1413,8 +1413,11 @@ pub(super) fn load_library_with_catalogues(
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     library.set_storage_not_confirmed(
-        &archivefs_core::catalogue_health::storage_not_confirmed(&database)
-            .unwrap_or_else(|_| vec!["/".into()]),
+        &archivefs_core::catalogue_health::storage_not_confirmed(
+            &database,
+            &library.sources_with_missing(),
+        )
+        .unwrap_or_else(|_| vec!["/".into()]),
     );
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),

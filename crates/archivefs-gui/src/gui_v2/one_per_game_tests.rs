@@ -711,3 +711,39 @@ fn a_fresh_start_opens_one_per_game_and_a_choice_is_restored() {
     early.restore_preferences(Preferences::default());
     assert!(!early.one_per_game.view.enabled);
 }
+
+#[test]
+fn neither_a_search_nor_a_session_choice_puts_a_missing_file_first() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
+    app.filter.show_missing = true;
+    // 1 Europe is preferred but missing; a search both match lists 2.
+    with_missing(&mut app, &[1], &[]);
+    app.filter.search = "zed".into();
+    assert_eq!(rows(&mut app, &context), [2]);
+    app.filter.search = "zed europe".into();
+    assert_eq!(
+        rows(&mut app, &context),
+        [1],
+        "the only match is still found"
+    );
+    // 3 Japan also missing: the fallback takes the one that is there.
+    with_missing(&mut app, &[1, 3], &[]);
+    app.filter.search = String::new();
+    assert!(rows(&mut app, &context).contains(&2));
+    let mut app = app_at(
+        &context,
+        &folder.path().join("p.json"),
+        ViewPreferences {
+            suggested: true,
+            ..ON
+        },
+    );
+    app.one_per_game.session.insert(5);
+    with_missing(&mut app, &[5], &[]);
+    let work = app.one_per_game.index().unwrap().work(5).unwrap();
+    assert_eq!(work.chosen, None);
+    app.filter.show_missing = true;
+    assert!(rows(&mut app, &context).contains(&6));
+}

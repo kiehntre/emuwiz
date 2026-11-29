@@ -551,7 +551,12 @@ fn apply_session(index: &mut EditionIndex, session: &HashSet<i64>) {
         if let Some(at) = index.work_index(*game)
             && index.works[at].kind == WorkKind::Suggested
         {
-            index.works[at].chosen = index.works[at].edition_of(*game);
+            // A version whose files went missing is never the one shown.
+            let work = &index.works[at];
+            let chosen = work
+                .edition_of(*game)
+                .filter(|edition| work.editions[*edition].playability != Playability::Unavailable);
+            index.works[at].chosen = chosen;
         }
     }
 }
@@ -589,28 +594,35 @@ fn project(
         let work = &index.works[work_at];
         let shown = leads_of.entry(work_at).or_insert_with(|| {
             let position = |game: &i64| library.by_id.get(game).copied();
-            let mut shown: Vec<usize> = work
+            let mut shown: Vec<(bool, usize)> = work
                 .shown()
                 .into_iter()
                 .filter_map(|edition| {
                     work.editions[edition]
                         .files
                         .iter()
-                        .filter_map(|file| position(&file.game))
-                        .find(|found| in_base[*found])
+                        .filter_map(|file| Some((file.missing, position(&file.game)?)))
+                        .find(|(_, found)| in_base[*found])
                 })
                 .collect();
-            if shown.is_empty() {
-                // The first of its other versions that matches.
-                shown.extend(
-                    work.editions
-                        .iter()
-                        .flat_map(|edition| &edition.files)
-                        .filter_map(|file| position(&file.game))
-                        .find(|found| in_base[*found]),
-                );
+            // Otherwise the first of its versions that matches; a missing file
+            // only when none that is there does.
+            if shown.iter().all(|(missing, _)| *missing)
+                && let Some(other) = work
+                    .editions
+                    .iter()
+                    .flat_map(|edition| &edition.files)
+                    .filter_map(|file| Some((file.missing, position(&file.game)?)))
+                    .filter(|(_, found)| in_base[*found])
+                    .min_by_key(|(missing, _)| *missing)
+                && (shown.is_empty() || !other.0)
+            {
+                shown = vec![other];
             }
             shown
+                .into_iter()
+                .map(|(_, found)| found)
+                .collect::<Vec<_>>()
         });
         if !shown.contains(at) || leads.contains(&id) {
             continue;
@@ -1342,7 +1354,7 @@ impl App {
                     ui.label("Not worked out yet.");
                     return;
                 };
-                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart. A missing record is a file that was gone when last checked; it is included in Files and Rows, and hidden in the list unless you show missing games.");
+                ui.label("Families come from catalogue or MAME links. Suggested groups come from names only. Verified files, arcade set audits and suggestions are counted apart. A missing record is a file that was gone when last checked; it is included in Files and Rows. The list hides it unless you show missing games or its storage is not connected.");
                 for note in &notes {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
                 }
