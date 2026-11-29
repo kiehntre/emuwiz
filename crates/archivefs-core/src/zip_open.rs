@@ -1,6 +1,6 @@
 //! Opening a ZIP without reading all of it.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use zip::ZipArchive;
 use zip::read::{ArchiveOffset, Config};
@@ -10,18 +10,51 @@ use zip::result::ZipResult;
 ///
 /// `ZipArchive::new` looks for the directory by scanning from the start of
 /// the file in case something was prepended, so it reads the whole file: a
-/// full download for a game on remote storage. The directory is looked for
-/// first where the ZIP's end record says it is; only if it is not there is the
-/// library's own search used, so every ZIP opens exactly as it did before.
+/// full download for a game on remote storage. When the last end record in
+/// the file says, without any ambiguity, exactly where the directory is, it is
+/// read from there; anything else (a prefix, a joined file, ZIP64, a signature
+/// in a comment, a damaged end) is left to the library's own search.
 pub fn open_zip<R: Read + Seek>(mut reader: R) -> ZipResult<ZipArchive<R>> {
-    let config = Config {
-        archive_offset: ArchiveOffset::Known(0),
-    };
-    if ZipArchive::with_config(config, &mut reader).is_ok() {
-        ZipArchive::with_config(config, reader)
-    } else {
-        ZipArchive::new(reader)
+    if directory_is_exact(&mut reader).unwrap_or(false) {
+        let config = Config {
+            archive_offset: ArchiveOffset::Known(0),
+        };
+        if ZipArchive::with_config(config, &mut reader).is_ok() {
+            return ZipArchive::with_config(config, reader);
+        }
     }
+    ZipArchive::new(reader)
+}
+
+/// Whether the last end-record signature in the file is a plain one-disk,
+/// non-ZIP64 record that ends the file and whose directory ends exactly where
+/// the record starts.
+fn directory_is_exact<R: Read + Seek>(reader: &mut R) -> std::io::Result<bool> {
+    const RECORD: usize = 22;
+    const LONGEST: u64 = RECORD as u64 + 0xFFFF;
+    let length = reader.seek(SeekFrom::End(0))?;
+    let start = length.saturating_sub(LONGEST);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    reader.take(LONGEST).read_to_end(&mut tail)?;
+    let Some(at) = tail.windows(4).rposition(|bytes| bytes == b"PK\x05\x06") else {
+        return Ok(false);
+    };
+    let Some(record) = tail.get(at..at + RECORD) else {
+        return Ok(false);
+    };
+    let u16_at = |i: usize| u16::from_le_bytes([record[i], record[i + 1]]);
+    let u32_at =
+        |i: usize| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+    let plain = u16_at(4) == 0
+        && u16_at(6) == 0
+        && u16_at(8) == u16_at(10)
+        && u16_at(10) != u16::MAX
+        && u32_at(12) != u32::MAX
+        && u32_at(16) != u32::MAX;
+    let ends_the_file = at + RECORD + usize::from(u16_at(20)) == tail.len();
+    let directory_end = u64::from(u32_at(12)) + u64::from(u32_at(16));
+    Ok(plain && ends_the_file && directory_end == start + at as u64)
 }
 
 #[cfg(test)]
@@ -71,6 +104,35 @@ mod tests {
             .read_to_end(&mut member)
             .unwrap();
         assert_eq!(member, b"b");
+    }
+
+    /// Whatever the library makes of an odd file, this opens the same.
+    #[test]
+    fn odd_zips_open_exactly_as_the_library_opens_them() {
+        let one = crate::synthetic_media::stored_zip(&[("one.bin", b"1")]);
+        let two = crate::synthetic_media::stored_zip(&[("two.bin", b"2"), ("more.bin", b"3")]);
+        let mut joined = one.clone();
+        joined.extend(&two);
+        let mut cut = two.clone();
+        cut.truncate(two.len() - 5);
+        let mut trailing = two.clone();
+        trailing.extend([0_u8; 9]);
+        // A second end-record signature inside the comment.
+        let mut commented = two.clone();
+        let end = commented.len();
+        commented[end - 2] = 4;
+        commented.extend(b"PK\x05\x06");
+        for bytes in [one, two, joined, cut, trailing, commented] {
+            let names = |archive: zip::result::ZipResult<zip::ZipArchive<_>>| {
+                archive
+                    .map(|a| a.file_names().map(str::to_string).collect::<Vec<_>>())
+                    .map_err(|_: zip::result::ZipError| ())
+            };
+            assert_eq!(
+                names(open_zip(Cursor::new(bytes.clone()))),
+                names(zip::ZipArchive::new(Cursor::new(bytes)))
+            );
+        }
     }
 
     #[test]
