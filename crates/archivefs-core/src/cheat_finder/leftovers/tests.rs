@@ -117,6 +117,8 @@ fn a_running_session_is_never_offered() {
     let l = list_among(&p, &none).unwrap();
     assert!(l.leftovers.is_empty());
     assert!(kept_reason(&l, &name).contains("running Cheat Finder session"));
+    assert_eq!(l.kept[0].status, Status::Active);
+    assert!(l.kept[0].counts.is_some() && l.kept[0].age.is_some() && !l.kept[0].uncheckable);
     let token = fs::read_to_string(live.folder().join(MARKER)).unwrap();
     assert!(remove_among(&p, &name, token.trim(), &none).is_err());
     assert!(live.folder().exists());
@@ -137,6 +139,7 @@ fn a_recently_changed_folder_is_kept() {
     let l = list_among(&p, &none).unwrap();
     assert!(l.leftovers.is_empty());
     assert!(kept_reason(&l, &name).contains("may still be in use"));
+    assert_eq!(l.kept[0].status, Status::NotEstablished);
 }
 
 #[test]
@@ -152,6 +155,7 @@ fn a_folder_another_process_works_in_is_kept() {
     let removed = remove_among(&p, &name, &token, &only);
     drop(child);
     assert!(kept_reason(&l, &name).contains(&format!("process {pid}")));
+    assert_eq!(l.kept[0].status, Status::Active);
     assert!(removed.is_err());
     assert!(p.join(&name).exists());
 }
@@ -253,6 +257,7 @@ fn links_foreign_folders_and_bad_markers_are_kept() {
     assert!(kept_reason(&l, &linked).contains("marker"));
     assert!(kept_reason(&l, &bad).contains("marker"));
     assert!(kept_reason(&l, "session-xyz").contains("name"));
+    assert!(l.kept.iter().all(|k| k.status == Status::NotASession));
     assert!(remove_among(&p, "session-00000000000000aa", &token, &none).is_err());
     assert!(remove_among(&p, &linked, &token, &none).is_err());
     assert!(remove_among(&p, "../x", &token, &none).is_err());
@@ -331,6 +336,8 @@ fn a_process_that_cannot_be_checked_keeps_the_folder_whenever_it_started() {
             kept_reason(&l, &name).contains(&format!("process {pid} (sleep) cannot be checked")),
             "{l:?}"
         );
+        assert_eq!(l.kept[0].status, Status::NotEstablished);
+        assert!(l.kept[0].uncheckable && l.kept[0].counts.unwrap().files == 2);
         let refused = remove_among(&p, &name, &token, &only).unwrap_err();
         assert!(refused.contains("cannot be checked"), "{refused}");
     }
@@ -376,4 +383,41 @@ fn an_ended_process_that_is_not_reaped_does_not_keep_the_folder() {
     let l = list_among(&p, &|q| q == pid);
     child.wait().unwrap();
     assert_eq!(l.unwrap().leftovers.len(), 1);
+}
+
+#[test]
+fn another_mount_namespace_is_judged_by_where_its_mounts_show_the_folder() {
+    let place = Place {
+        device: "8:1".into(),
+        on_device: "/home/u/cf/session-1".into(),
+    };
+    let mount = |device: &str, root: &str, point: &str| Mount {
+        device: device.into(),
+        root: root.into(),
+        point: point.into(),
+    };
+    // Not shown: another part of the disk, another disk, a longer name.
+    for m in [
+        mount("8:1", "/opt/app", "/config"),
+        mount("8:2", "/", "/"),
+        mount("8:1", "/home/u/cf/session-10", "/x"),
+    ] {
+        assert!(place.seen_at(&[m]).is_empty());
+    }
+    // Shown whole, at another path, and only a part of it.
+    for (m, at) in [
+        (mount("8:1", "/", "/"), "/home/u/cf/session-1"),
+        (mount("8:1", "/home", "/data"), "/data/u/cf/session-1"),
+        (mount("8:1", "/home/u/cf/session-1/scratch", "/s"), "/s"),
+    ] {
+        assert_eq!(place.seen_at(&[m]), [PathBuf::from(at)]);
+    }
+}
+
+#[test]
+fn a_folder_is_found_in_this_process_own_mounts() {
+    let (_t, p) = parent();
+    let place = Place::of(&p).unwrap();
+    let ours = mounts(Path::new("/proc/self")).unwrap();
+    assert!(place.seen_at(&ours).contains(&p));
 }
