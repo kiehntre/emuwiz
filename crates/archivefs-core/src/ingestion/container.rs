@@ -197,7 +197,7 @@ fn list_sevenz_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
 
 fn list_zip_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
     let file = File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut archive = crate::zip_open::open_zip(file).ok()?;
     let mut names = Vec::new();
     for index in 0..archive.len().min(MAX_LISTED_ENTRIES) {
         let entry = archive.by_index_raw(index).ok()?;

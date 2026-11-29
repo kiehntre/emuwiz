@@ -2838,7 +2838,7 @@ fn inspect_zip_iso(report: &mut GameIdentityReport, trusted: &TrustedRoots, max_
             return;
         }
     };
-    let mut archive = match ZipArchive::new(file) {
+    let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
             add_unavailable(

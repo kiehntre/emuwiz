@@ -960,6 +960,8 @@ impl NativeWorkflows {
                     && !trial_systems.iter().any(|system| {
                         crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
+                            || crate::emulator_setup::prepared_media::for_game(path, Some(system))
+                                .is_some()
                     })
                 {
                     ui.label(ARCHIVE_TRY_NOTE);

@@ -1088,7 +1088,7 @@ fn read_bounded_with_crc<R: Read>(
 fn construct_archive(file: File) -> zip::result::ZipResult<ZipArchive<File>> {
     #[cfg(test)]
     ZIP_ARCHIVE_NEW_CALLS.with(|calls| calls.set(calls.get() + 1));
-    ZipArchive::new(file)
+    crate::zip_open::open_zip(file)
 }
 
 fn decode_and_hash_member(

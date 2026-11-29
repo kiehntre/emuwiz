@@ -46,7 +46,7 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
             ));
         }
     };
-    let mut archive = match zip::ZipArchive::new(file) {
+    let mut archive = match crate::zip_open::open_zip(file) {
         Ok(archive) => archive,
         Err(error) => {
             return MemberPlatformObservation::Incomplete(format!(

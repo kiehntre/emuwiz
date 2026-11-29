@@ -3,8 +3,11 @@
 //! read-only; this module writes only inside a fresh private temporary
 //! directory and never touches the ZIP.
 
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use zip::ZipArchive;
 
@@ -13,6 +16,11 @@ use crate::game_identity::{
 };
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_select::{is_loose_cartridge_platform, select_zip_cartridge_member};
+
+/// How long [`zip_cartridge_member_fits`] reuses an answer for an unchanged
+/// file. Only an offer: staging decides again from the file itself.
+const ANSWER_LIFETIME: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: usize = 256;
 
 /// The cartridge format whose member rules stage `platform_id`'s ZIPs. A
 /// Sega Pico ROM is a Mega Drive-format cartridge (same header layout, `.md`
@@ -48,11 +56,41 @@ pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> 
     if !is_zipped_cartridge_request(zip, platform_id) {
         return None;
     }
+    // Pages ask on every frame, and the ZIP may be remote.
+    type Key = (PathBuf, String, u64, Option<std::time::SystemTime>);
+    type Answers = HashMap<Key, (bool, Instant)>;
+    static ANSWERS: OnceLock<Mutex<Answers>> = OnceLock::new();
+    let Ok(metadata) = std::fs::symlink_metadata(zip) else {
+        return Some(false);
+    };
+    let key = (
+        zip.to_path_buf(),
+        platform_id.to_string(),
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    let answers = ANSWERS.get_or_init(Default::default);
+    if let Some((fits, at)) = answers.lock().ok().and_then(|map| map.get(&key).copied())
+        && at.elapsed() < ANSWER_LIFETIME
+    {
+        return Some(fits);
+    }
+    let fits = member_fits(zip, platform_id)?;
+    if let Ok(mut map) = answers.lock() {
+        if map.len() >= ANSWER_LIMIT {
+            map.clear();
+        }
+        map.insert(key, (fits, Instant::now()));
+    }
+    Some(fits)
+}
+
+fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     let platform = staging_platform(platform_id);
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
+    let Ok(mut archive) = crate::zip_open::open_zip(file) else {
         return Some(false);
     };
     if platform == IdentityPlatform::Amiga {
