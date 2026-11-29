@@ -5212,3 +5212,25 @@ fn a_changing_inode_is_tolerated_only_where_the_filesystem_has_no_identity() {
     assert!(lab.store.prepared_for_source(&zip).is_none());
     super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
 }
+
+#[test]
+fn a_copy_prepared_as_another_system_is_not_reused_for_saturn() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    let prepare = |platform: &str| {
+        lab.store.prepare(
+            &zip,
+            platform,
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+    };
+    prepare("AmigaCD32").unwrap();
+    let error = prepare("Saturn").err().expect("refused");
+    assert!(
+        format!("{error:?}").contains("already prepared as"),
+        "{error:?}"
+    );
+}

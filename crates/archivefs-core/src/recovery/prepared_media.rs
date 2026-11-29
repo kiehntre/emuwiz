@@ -2078,6 +2078,12 @@ impl PreparedMediaStore {
         if fs::symlink_metadata(&final_dir).is_ok() {
             let listed = store.listed(&set_id, Some(&inspection.fingerprint));
             return match (listed.state, listed.summary) {
+                (SetState::Ready, Some(summary)) if summary.platform_id != platform_id => {
+                    Err(PrepareError::Verification(format!(
+                        "a copy of this disc is already prepared as {}; remove that copy first",
+                        crate::platform::display_name_for(&summary.platform_id)
+                    )))
+                }
                 (SetState::Ready, Some(summary)) => {
                     // Same names, sizes and ZIP checksums are not yet the
                     // same bytes: this ZIP is decoded and every member must
@@ -2597,6 +2603,16 @@ pub(crate) fn launch_refusal_judged(
 }
 
 /// [`launch_refusal`] over an explicit list of stores.
+/// Whether `content` is the launch file of a verified prepared copy.
+pub fn is_prepared_launch(content: &Path) -> bool {
+    PreparedMediaStore::known_for_profile().iter().any(|store| {
+        matches!(
+            store.check_launch_path(content),
+            LaunchPathCheck::Verified(_)
+        )
+    })
+}
+
 pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
     stores
         .iter()

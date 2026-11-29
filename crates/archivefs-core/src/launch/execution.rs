@@ -400,6 +400,19 @@ pub fn preflight_retroarch_launch(
         ));
     }
 
+    // A prepared Saturn copy is removed or replaced as a whole, so saves must
+    // not be kept beside it: the same check a game inside an archive passes.
+    if request.expected_platform_id == crate::recovery::capability::SATURN
+        && crate::recovery::prepared_media::is_prepared_launch(content_path)
+    {
+        staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
+            preflight_error(
+                LaunchPreflightErrorKind::CandidateContentUnsupported,
+                format!("the prepared copy cannot be launched: {detail}"),
+            )
+        })?;
+    }
+
     // --- 4: RetroArch-specific profile kind gate ---
     if !matches!(
         request.profile.profile_kind,

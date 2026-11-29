@@ -208,15 +208,19 @@ pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> Rec
                     .as_ref()
                     .filter(|listed| listed.state == SetState::Ready)
                     .and_then(|listed| listed.summary.clone())
+                    .filter(|summary| Some(summary.platform_id.as_str()) == platform)
                     .filter(|summary| {
                         linked
                             .as_ref()
                             .is_some_and(|linked| linked.set_id == summary.set_id)
                     });
                 let identical_copy_exists = ready.is_none()
-                    && listed
-                        .as_ref()
-                        .is_some_and(|listed| listed.state == SetState::Ready);
+                    && listed.as_ref().is_some_and(|listed| {
+                        listed.state == SetState::Ready
+                            && listed.summary.as_ref().is_some_and(|summary| {
+                                Some(summary.platform_id.as_str()) == platform
+                            })
+                    });
                 let plays_directly = platform == Some(SATURN)
                     && crate::archive_mount_stage::disc_plays_directly(&inspection);
                 findings.push(disc_set_finding(
@@ -508,7 +512,7 @@ fn disc_set_finding(
         code: FindingCode::DiscSetInsideZip,
         title: "This CD game is stored inside a ZIP".into(),
         explanation: if plays_directly {
-            "Play can start this disc straight from its ZIP with Ratarmount and RetroArch. A prepared copy is optional."
+            "This disc is small enough that Play may be able to start it straight from its ZIP, if Ratarmount and native RetroArch are set up for it. A prepared copy is then optional."
         } else {
             "The emulator needs the disc's cue sheet and track files as ordinary files next to each other. It cannot start them from inside a ZIP."
         }
@@ -836,13 +840,20 @@ fn saturn_route_findings(host: &HostFacts) -> Vec<Finding> {
             .collect(),
         actions: Vec::new(),
     }];
-    let present = found.iter().find_map(|(installation, _)| {
-        let system = installation.system_directory.as_deref()?;
-        SATURN_FIRMWARE
-            .iter()
-            .map(|name| system.join(name))
-            .find(|path| path.is_file())
-    });
+    // Beside each installation that has Beetle Saturn, if any has it.
+    let present = found
+        .iter()
+        .filter(|(_, stem)| *stem == "mednafen_saturn")
+        .find_map(|(installation, _)| {
+            let system = installation.system_directory.as_deref()?;
+            SATURN_FIRMWARE
+                .iter()
+                .map(|name| system.join(name))
+                .find(|path| path.is_file())
+        });
+    let folder_known = found
+        .iter()
+        .any(|(installation, _)| installation.system_directory.is_some());
     // Only Beetle Saturn cannot start without a BIOS file; the Launch page
     // checks the chosen core's own firmware list in any case.
     let only_beetle = found.iter().all(|(_, stem)| *stem == "mednafen_saturn");
@@ -865,8 +876,12 @@ fn saturn_route_findings(host: &HostFacts) -> Vec<Finding> {
             title: "No Saturn BIOS file was found".into(),
             explanation: "Beetle Saturn needs sega_101.bin (Japan) or mpr-17933.bin (North America and Europe) in RetroArch's system folder."
                 .into(),
-            confidence: Confidence::High,
-            blocking: if only_beetle {
+            confidence: if folder_known {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+            blocking: if only_beetle && folder_known {
                 Blocking::Launch
             } else {
                 Blocking::Nothing

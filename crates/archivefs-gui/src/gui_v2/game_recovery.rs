@@ -653,7 +653,10 @@ impl State {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let wanted = self.job.is_none()
+        // Comparing reads the whole file. Systems prepared only when the
+        // person chooses a game (Saturn, possibly remote) wait for the button.
+        let wanted = compares_unasked(&target.path, target.platform.as_deref())
+            && self.job.is_none()
             && self
                 .report
                 .as_ref()
@@ -916,6 +919,11 @@ fn unavailable_report(target: &Target, detail: &str) -> RecoveryReport {
     }
 }
 
+/// Whether showing a game may read its whole file to find an earlier copy.
+fn compares_unasked(path: &std::path::Path, platform: Option<&str>) -> bool {
+    archivefs_core::recovery::bulk_preparation_may_apply(path, platform)
+}
+
 pub(super) fn verdict_words(verdict: RecoveryVerdict) -> (&'static str, &'static str, StatusTone) {
     match verdict {
         RecoveryVerdict::PlayableFromPreparedCopy => (
@@ -925,7 +933,7 @@ pub(super) fn verdict_words(verdict: RecoveryVerdict) -> (&'static str, &'static
         ),
         RecoveryVerdict::FixableByPreparation => (
             "EmuWiz can prepare a playable copy",
-            "The game is stored in a form the emulator cannot open. EmuWiz can extract its disc files as new files and check them against the ZIP; your game file stays as it is.",
+            "The game is stored in a ZIP. EmuWiz can extract its disc files as new files and check them against the ZIP; your game file stays as it is.",
             StatusTone::Info,
         ),
         RecoveryVerdict::FixableWithYourHelp => (
@@ -1990,5 +1998,18 @@ mod storage_card_tests {
         assert!(disk_line(&unnamed).starts_with(
             "Disk without a name, UUID 6f1d2c3b-4a59-4e68-9778-a6b5c4d3e2f1, at /mnt/usb"
         ));
+    }
+}
+
+#[cfg(test)]
+mod saturn_tests {
+    use super::compares_unasked;
+    use std::path::Path;
+
+    #[test]
+    fn showing_a_saturn_game_never_reads_its_whole_zip() {
+        let zip = Path::new("/g/Game.zip");
+        assert!(!compares_unasked(zip, Some("Saturn")));
+        assert!(compares_unasked(zip, Some("AmigaCD32")));
     }
 }

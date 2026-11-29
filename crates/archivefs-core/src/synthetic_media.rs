@@ -549,9 +549,6 @@ pub fn stored_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// A synthetic CD set as collectors store CD32 games: a cue sheet, one
-/// ISO 9660 data track (system identifier `CDTV`, no files) and one WAV audio
-/// track. `title` names the three files. Not a game and not bootable.
 /// A Saturn-shaped data disc (raw Mode 1 sectors) and one audio track.
 /// Synthetic: only the header and volume descriptor are meaningful.
 pub fn saturn_disc_set(title: &str) -> Vec<(String, Vec<u8>)> {
@@ -577,6 +574,9 @@ pub fn saturn_disc_set(title: &str) -> Vec<(String, Vec<u8>)> {
     ]
 }
 
+/// A synthetic CD set as collectors store CD32 games: a cue sheet, one
+/// ISO 9660 data track (system identifier `CDTV`, no files) and one WAV audio
+/// track. `title` names the three files. Not a game and not bootable.
 pub fn cd_disc_set(title: &str) -> Vec<(String, Vec<u8>)> {
     let iso_name = format!("{title}.iso");
     let wav_name = format!("{title} (Track 2 of 2).wav");

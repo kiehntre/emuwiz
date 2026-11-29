@@ -435,6 +435,11 @@ fn child_entry() {
             handed.contains(archivefs_core::archive_mount_stage::MOUNT_PREFIX),
             !prepared
         );
+        if prepared {
+            let copy = crate::emulator_setup::prepared_media::for_game(&archive, Some("Saturn"))
+                .expect("the ZIP is linked to its prepared copy");
+            assert_eq!(Path::new(handed), copy.launch_path);
+        }
         assert!(!args.contains(".7z") && !args.contains(".zip"), "{args}");
     }
     blue.wait_until(|_| play_mounts().is_empty(), 45);
