@@ -210,7 +210,7 @@ fn directory_is_exact<R: Read + Seek>(reader: &mut R) -> std::io::Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{open_zip, open_zip_for_use};
 
     fn open<R: Read + Seek>(reader: R, search: bool) -> zip::result::ZipResult<zip::ZipArchive<R>> {
@@ -338,17 +338,21 @@ mod tests {
         assert!(read < 300 * 1024, "{read} bytes");
     }
 
+    /// The same ZIP with something between its directory and its end record.
+    pub(crate) fn gapped(mut bytes: Vec<u8>) -> Vec<u8> {
+        let end = bytes.split_off(bytes.len() - 22);
+        bytes.extend([0_u8; 300]);
+        bytes.extend(end);
+        bytes
+    }
+
     /// Valid ZIPs that are not laid out plainly.
     fn odd() -> Vec<(&'static str, Vec<u8>)> {
         let mut prefixed = vec![0x55_u8; 5000];
         prefixed.extend(zip());
         let mut trailing = zip();
         trailing.extend([0_u8; 9]);
-        // Something between the directory and the end record.
-        let mut gapped = zip();
-        let end = gapped.split_off(gapped.len() - 22);
-        gapped.extend([0_u8; 300]);
-        gapped.extend(end);
+        let gapped = gapped(zip());
         vec![
             ("prefixed", prefixed),
             ("trailing", trailing),
@@ -388,9 +392,15 @@ mod tests {
         let mut far = zip();
         far.extend(vec![0_u8; 40 << 20]);
         let blank = vec![1_u8; 40 << 20];
+        // Valid, but only a search of the whole file finds its directory.
+        let mut both = vec![0x55_u8; 40 << 20];
+        both.extend(zip());
+        let both = gapped(both);
         for (name, bytes, usable) in [
             ("cut", cut, false),
-            ("far", far, true),
+            // Too far from its end for the library, too.
+            ("far", far, false),
+            ("both", both, true),
             ("blank", blank, false),
         ] {
             let length = bytes.len() as u64;
@@ -465,8 +475,9 @@ mod tests {
             ("ordinary.zip", cartridge(0, 0), Some(true), true),
             ("prefixed.zip", cartridge(5000, 0), Some(true), true),
             ("trailing.zip", cartridge(0, 9), Some(true), true),
-            // Found only by reading more than a check may: unknown until played.
-            ("far.zip", cartridge(0, 40 << 20), None, true),
+            // Found only by searching all of it: unknown until it is played.
+            ("both.zip", gapped(cartridge(5000, 0)), None, true),
+            ("far.zip", cartridge(0, 1 << 20), None, false),
             // Its directory is fine; its game is not.
             ("damaged.zip", damaged, Some(true), false),
             ("cut.zip", cut, None, false),

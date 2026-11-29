@@ -219,9 +219,9 @@ fn an_unusual_package_on_remote_storage_is_read_only_when_asked_and_still_plays(
     prefixed.extend(&plain);
     fs::write(&vpk, prefixed).unwrap();
     assert!(inspect_vpk(&vpk).is_ok(), "found from its end");
-    let mut far = plain.clone();
-    far.extend(vec![0_u8; 40 << 20]);
-    fs::write(&vpk, far).unwrap();
+    let mut unusual = b"something before it".to_vec();
+    unusual.extend(&plain);
+    fs::write(&vpk, crate::zip_open::tests::gapped(unusual)).unwrap();
     assert_eq!(
         inspect_vpk(&vpk).unwrap_err().kind,
         VpkRefusalKind::NotSearched
