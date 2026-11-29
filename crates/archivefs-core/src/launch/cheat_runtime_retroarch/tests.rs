@@ -1232,7 +1232,7 @@ fn a_zipped_cartridge_with_cheats_is_refused_before_anything_starts() {
                 crate::launch::LaunchPreflightErrorKind::ContentRequiresMount
             );
             assert!(
-                error.detail.contains("zipped cartridge"),
+                error.detail.contains("game inside an archive"),
                 "{}",
                 error.detail
             );
@@ -1252,7 +1252,7 @@ fn the_zipped_cartridge_cheat_guard_does_not_touch_other_zips_or_empty_selection
     world.request.expected_platform_id = "Arcade".into();
     if let Err(RetroArchCheatLaunchError::Preflight(error)) = launch(&world, &selection(), &id) {
         assert!(
-            !error.detail.contains("zipped cartridge"),
+            !error.detail.contains("game inside an archive"),
             "{}",
             error.detail
         );
@@ -1265,7 +1265,7 @@ fn the_zipped_cartridge_cheat_guard_does_not_touch_other_zips_or_empty_selection
     none.selections.clear();
     if let Err(RetroArchCheatLaunchError::Preflight(error)) = launch(&world, &none, &id) {
         assert!(
-            !error.detail.contains("zipped cartridge"),
+            !error.detail.contains("game inside an archive"),
             "{}",
             error.detail
         );

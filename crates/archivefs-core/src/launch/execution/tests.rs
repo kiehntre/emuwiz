@@ -2564,3 +2564,60 @@ fn retroarch_verbose_leaves_settings_untouched() {
     assert_eq!(verbose, normal);
     assert!(String::from_utf8_lossy(&verbose).contains("log_verbosity = \"false\""));
 }
+
+// ---------------------------------------------------------------------------
+// Archive Play mounts read-only (nothing unpacked)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_7z_game_reaches_the_emulator_through_a_private_read_only_mount() {
+    use crate::archive_mount_stage::tests::{tools_available, write_7z};
+    if !tools_available() {
+        return;
+    }
+    let rom = b"synthetic mega drive rom bytes";
+    let mut ready = build_ready_fixture("mounted-7z");
+    write_zip_test_config(&ready, "");
+    let archive = ready.fixture.path("content/Game.7z");
+    write_7z(&archive, &[("Game (USA).md", rom)]);
+    ready.request.selected_content_path = archive.clone();
+    ready.request.expected_game_key = unverified_key(&archive);
+    let (path_out, bytes_out) = record_handoff(&ready);
+    let before = fs::read(&archive).unwrap();
+    let launch = || {
+        preflight_and_launch_retroarch_with_playlist(
+            &ready.request,
+            &HostReadOnlyFilesystem,
+            &ready.environment,
+            None,
+        )
+    };
+    let mut process = launch().expect("a 7z game launches from its mount");
+    let staged = process.staged_cartridge.as_ref().expect("mount travels");
+    assert!(staged.is_mounted());
+    let staged = staged.path().to_path_buf();
+    wait_for_exit(&mut process);
+    assert_eq!(
+        fs::read_to_string(&path_out).unwrap().trim(),
+        staged.to_str().unwrap(),
+        "the emulator is given the game inside the mount, never the archive"
+    );
+    assert_eq!(fs::read(&bytes_out).unwrap(), rom);
+    assert!(!staged.parent().unwrap().exists(), "released at exit");
+    assert_eq!(fs::read(&archive).unwrap(), before);
+
+    // Another archive in its place is refused before anything is mounted.
+    write_7z(&archive, &[("Game (USA).md", b"a different rom entirely")]);
+    assert!(launch().is_err());
+    // Save folders RetroArch would not keep refuse the launch, as for a ZIP.
+    write_7z(&archive, &[("Game (USA).md", rom)]);
+    ready.request.expected_game_key = unverified_key(&archive);
+    write_zip_test_config(&ready, "savefiles_in_content_dir = \"true\"\n");
+    let refused = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    );
+    assert!(refused.is_err());
+}

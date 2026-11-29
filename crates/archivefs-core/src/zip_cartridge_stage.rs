@@ -19,7 +19,7 @@ use crate::zip_cartridge_select::{is_loose_cartridge_platform, select_zip_cartri
 /// member), so its ZIP is staged under the Mega Drive member rules; the
 /// launch itself stays Sega Pico, and the Pico-versus-Mega Drive decision is
 /// the separate header check (`launch::unverified_media::is_sega_pico_rom`).
-fn staging_platform(platform_id: &str) -> IdentityPlatform {
+pub(crate) fn staging_platform(platform_id: &str) -> IdentityPlatform {
     if platform_id == crate::launch::unverified_media::SEGA_PICO_PLATFORM {
         return IdentityPlatform::MegaDrive;
     }
@@ -65,11 +65,12 @@ pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> 
 
 /// A zipped cartridge ROM (or a zipped Amiga game's disk set) extracted for
 /// one launch into a private, owner-only temporary directory outside the
-/// library. Dropping it removes the directory, so failure paths and process
-/// exit clean up. The ZIP is never modified.
+/// library, or an archive mounted there read-only (`archive_mount_stage`).
+/// Dropping it removes the directory, so failure paths and process exit clean
+/// up. The archive is never modified.
 #[derive(Debug)]
 pub struct StagedCartridge {
-    _dir: tempfile::TempDir,
+    _backing: Backing,
     path: PathBuf,
     /// For a disk set of more than one disk: the M3U playlist (beside the
     /// disks, naming them in boot order) the emulator is given instead of
@@ -77,11 +78,32 @@ pub struct StagedCartridge {
     playlist: Option<PathBuf>,
 }
 
+/// What keeps the staged file available until it is dropped.
+#[derive(Debug)]
+#[allow(dead_code)]
+enum Backing {
+    Copy(tempfile::TempDir),
+    Mount(crate::archive_mount_stage::PrivateMount),
+}
+
 impl StagedCartridge {
+    pub(crate) fn mounted(mount: crate::archive_mount_stage::PrivateMount, path: PathBuf) -> Self {
+        Self {
+            _backing: Backing::Mount(mount),
+            path,
+            playlist: None,
+        }
+    }
+
     /// The extracted ROM, or a disk set's first (boot) disk: the file the
     /// launch's identity and preflight checks are held to.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether [`Self::path`] is inside a read-only mount, not a copy.
+    pub fn is_mounted(&self) -> bool {
+        matches!(self._backing, Backing::Mount(_))
     }
 
     /// The disk-set playlist the emulator should load in place of
@@ -203,7 +225,7 @@ pub fn stage_zip_cartridge_for_launch_checked(
     }
     let path = staged.swap_remove(0);
     Ok(StagedCartridge {
-        _dir: dir,
+        _backing: Backing::Copy(dir),
         path,
         playlist,
     })

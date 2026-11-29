@@ -1,0 +1,332 @@
+//! Play-time mounting of an archive its emulator cannot open by itself.
+//!
+//! The archive is mounted read-only through the existing
+//! [`RatarmountBackend`] on a fresh private folder for one launch, and
+//! RetroArch is handed the game file inside it: nothing is unpacked to disk
+//! and the archive is never written. The result is the same
+//! [`StagedCartridge`] zipped cartridges use, so every identity, save-location
+//! and lifetime check of that route applies unchanged.
+//!
+//! Only content that is never saved *into* is accepted: cartridge ROMs, CD
+//! images and ZX Spectrum tapes and snapshots (RetroArch keeps saves and
+//! states in its own folders). Floppy systems write to the disk image and
+//! would lose those saves on a read-only mount, so they are left out.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, OnceLock};
+
+use crate::dat::archive::limits::ArchiveLimits;
+use crate::dat::archive::sevenz::SevenZArchiveSource;
+use crate::game_identity::{
+    MAX_LOOSE_ROM_BYTES, StableFileMetadata, open_read_only_regular, supported_loose_rom_format,
+};
+use crate::launch::unverified_media::{ZX_PLATFORM, platform_lists_extension};
+use crate::recovery::{DiscSetLimits, inspect_disc_zip};
+use crate::safe_read::TrustedRoots;
+use crate::zip_cartridge_select::is_loose_cartridge_platform;
+use crate::zip_cartridge_stage::{StageZipError, StagedCartridge, staging_platform};
+use crate::{MountBackend, RatarmountBackend};
+
+/// Prefix of the private mount folders, `<prefix><owner pid>-<random>`.
+pub const MOUNT_PREFIX: &str = "emuwiz-play-mount-";
+const CACHE_LIMIT: usize = 256;
+
+/// Whether `path` is an archive this route mounts for `platform_id`: a `.7z`
+/// on a cartridge system or the ZX Spectrum, or a `.zip` on a disc system that reads cue sheets.
+/// A system that takes the archive itself (arcade sets, DOS) never matches.
+/// Judged by name only; [`mounted_member`] looks inside.
+pub fn is_archive_mount_request(path: &Path, platform_id: &str) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    if platform_lists_extension(platform_id, &extension) {
+        return false;
+    }
+    match extension.as_str() {
+        "7z" => {
+            platform_id == ZX_PLATFORM || is_loose_cartridge_platform(staging_platform(platform_id))
+        }
+        "zip" => platform_lists_extension(platform_id, "cue"),
+        _ => false,
+    }
+}
+
+/// Whether the archive member `name` is a game file this route hands over.
+fn is_game(name: &Path, platform_id: &str) -> bool {
+    if platform_id == ZX_PLATFORM {
+        // Tapes and snapshots only: the emulator loads them whole. Disk
+        // formats (dsk, trd, scl) are written to.
+        return name
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "tap" | "tzx" | "z80")
+            });
+    }
+    supported_loose_rom_format(name, staging_platform(platform_id)).is_some()
+}
+
+/// Whether the mounted game passes its system's own structure check, where
+/// that check is not already part of its launch identity: tapes are validated
+/// by their key, a snapshot by its parser here.
+fn structure_ok(path: &Path, platform_id: &str) -> bool {
+    platform_id != ZX_PLATFORM
+        || !path
+            .extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case("z80"))
+        || crate::zx_spectrum_snapshot::inspect_spectrum_snapshot_file(path).is_ok()
+}
+
+/// Whether a launch request is served from a temporary place, by extraction
+/// (zipped cartridge) or by mounting. Cheats and playlists refuse both.
+pub fn is_staged_request(path: &Path, platform_id: &str) -> bool {
+    crate::zip_cartridge_stage::is_zipped_cartridge_request(path, platform_id)
+        || is_archive_mount_request(path, platform_id)
+}
+
+/// The one game file inside `path` that would be launched, with its size, or
+/// why there is none. Reads only the archive's own directory (and a disc
+/// ZIP's cue sheet): no game data, so a remote archive is not downloaded.
+pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), String> {
+    let (name, size) = if path
+        .extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+    {
+        let disc = inspect_disc_zip(
+            path,
+            &TrustedRoots::none(),
+            &DiscSetLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .map_err(|refusal| format!("not one complete cue/bin disc: {refusal}"))?;
+        (disc.cue_name().to_string(), disc.members[0].size_bytes)
+    } else {
+        let parent = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .ok_or("the archive's folder could not be opened")?;
+        let source = SevenZArchiveSource::open(
+            path,
+            &TrustedRoots::from_paths([parent]),
+            ArchiveLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .map_err(|error| format!("the 7z archive could not be read safely: {error:?}"))?;
+        let mut games = source
+            .member_metadata()
+            .filter(|(name, _)| is_game(Path::new(name), platform_id));
+        let (name, size) = games
+            .next()
+            .ok_or("it holds no game file for this system")?;
+        if games.next().is_some() {
+            return Err("it holds more than one game file".into());
+        }
+        if size == 0 || size > MAX_LOOSE_ROM_BYTES {
+            return Err("its game file is empty or too large".into());
+        }
+        (name.to_string(), size)
+    };
+    let member = PathBuf::from(&name);
+    let plain = !name.contains(['\\', '\0'])
+        && member
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+    if !plain || name.is_empty() {
+        return Err("its game file has an unsafe name".into());
+    }
+    Ok((member, size))
+}
+
+/// Whether Play could mount `path` for `platform_id`: `None` when the route
+/// does not apply, otherwise whether it holds one game and Ratarmount is
+/// installed. The archive listing is cached by (path, size, mtime, system).
+pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>, String);
+    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    if !is_archive_mount_request(path, platform_id) {
+        return None;
+    }
+    if !crate::command_available(&ratarmount_program()) {
+        return Some(false);
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Some(false);
+    };
+    let key = (
+        path.to_path_buf(),
+        metadata.len(),
+        metadata.modified().ok(),
+        platform_id.to_string(),
+    );
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok().and_then(|map| map.get(&key).copied()) {
+        return Some(hit);
+    }
+    let fits = mounted_member(path, platform_id).is_ok();
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(key, fits);
+    }
+    Some(fits)
+}
+
+/// The configured Ratarmount, or the plain command when there is no config.
+fn ratarmount_program() -> String {
+    crate::Config::load_default().map_or_else(|_| "ratarmount".into(), |c| c.ratarmount_bin)
+}
+
+/// One launch's read-only mount. Dropping it unmounts (never lazily, never by
+/// force) and removes the then-empty folder; a mount still in use is left for
+/// [`sweep_unused_mounts`] at a later launch.
+#[derive(Debug)]
+pub(crate) struct PrivateMount {
+    root: PathBuf,
+}
+
+/// Mounts of this process whose launch has ended but whose release failed.
+/// Only these are swept while this process lives: never one a launch holds.
+fn leftovers() -> &'static Mutex<HashSet<PathBuf>> {
+    static LEFTOVERS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    LEFTOVERS.get_or_init(Default::default)
+}
+
+impl Drop for PrivateMount {
+    fn drop(&mut self) {
+        if release(&self.root) {
+            return;
+        }
+        log::warn!(
+            "{} is still in use; a later launch releases it",
+            self.root.display()
+        );
+        if let Ok(mut leftovers) = leftovers().lock() {
+            leftovers.insert(self.root.clone());
+        }
+    }
+}
+
+/// Unmounts `root` and removes its empty folder; whether it is gone.
+fn release(root: &Path) -> bool {
+    let mounted = crate::current_mount_paths().map_or(true, |paths| paths.contains(root));
+    if mounted && RatarmountBackend::new("ratarmount").unmount(root).is_err() {
+        return false;
+    }
+    // Only ever an empty folder: a still-mounted one refuses.
+    let _ = std::fs::remove_dir(root);
+    !root.exists()
+}
+
+/// Releases mounts no launch holds any more: those of an EmuWiz that is gone,
+/// and leftovers of this one. The plain unmount refuses while an
+/// emulator still has a file open, so a running game is never cut off.
+fn sweep_unused_mounts(base: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(MOUNT_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        let Some(owner) = owner else { continue };
+        let unowned = if owner == std::process::id() {
+            leftovers()
+                .lock()
+                .is_ok_and(|leftovers| leftovers.contains(&entry.path()))
+        } else {
+            !Path::new(&format!("/proc/{owner}")).exists()
+        };
+        if unowned
+            && std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
+        {
+            release(&entry.path());
+        }
+    }
+}
+
+/// Mounts `archive` for one launch. `accept` is run first on the opened
+/// archive (its content-bound key); the archive must be the same unchanged
+/// file once mounted. The caller's preflight then re-checks the game file
+/// itself through the mount, exactly as for an extracted copy.
+pub fn stage_archive_mount_for_launch(
+    archive: &Path,
+    platform_id: &str,
+    accept: impl FnOnce(&mut std::fs::File) -> bool,
+) -> Result<StagedCartridge, StageZipError> {
+    stage_with(
+        archive,
+        platform_id,
+        accept,
+        &RatarmountBackend::new(ratarmount_program()),
+        &std::env::temp_dir(),
+    )
+}
+
+fn stage_with(
+    archive: &Path,
+    platform_id: &str,
+    accept: impl FnOnce(&mut std::fs::File) -> bool,
+    backend: &RatarmountBackend,
+    base: &Path,
+) -> Result<StagedCartridge, StageZipError> {
+    if !is_archive_mount_request(archive, platform_id) {
+        return Err(StageZipError::NotApplicable);
+    }
+    let refuse = StageZipError::Refused;
+    let mut file = open_read_only_regular(archive, &TrustedRoots::none()).map_err(refuse)?;
+    let before = StableFileMetadata::from_file(&file).map_err(|e| refuse(e.to_string()))?;
+    if !accept(&mut file) {
+        return Err(StageZipError::NotAccepted);
+    }
+    let (member, size) = mounted_member(archive, platform_id).map_err(refuse)?;
+    sweep_unused_mounts(base);
+    let root = tempfile::Builder::new()
+        .prefix(&format!("{MOUNT_PREFIX}{}-", std::process::id()))
+        .tempdir_in(base)
+        .map_err(|e| refuse(format!("no private folder could be made: {e}")))?
+        .keep();
+    // The mount table lists real paths.
+    let root = root.canonicalize().unwrap_or(root);
+    let mount = PrivateMount { root };
+    backend
+        .mount_for_play(archive, &mount.root)
+        .and_then(|()| backend.verify_mounted(&mount.root))
+        .map_err(|e| refuse(format!("the archive could not be mounted: {e}")))?;
+    // The file checked is the file mounted, and the game is a plain file
+    // inside the mount (no link can lead out of it).
+    let unchanged = open_read_only_regular(archive, &TrustedRoots::none())
+        .ok()
+        .and_then(|file| StableFileMetadata::from_file(&file).ok())
+        .is_some_and(|after| after == before);
+    if !unchanged {
+        return Err(refuse("the archive changed while it was mounted".into()));
+    }
+    let path = mount.root.join(&member);
+    let inside = path.canonicalize().is_ok_and(|real| real == path)
+        && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size);
+    if !inside {
+        return Err(refuse(
+            "the mounted archive does not show the game file it listed".into(),
+        ));
+    }
+    if !structure_ok(&path, platform_id) {
+        return Err(refuse(
+            "the game file inside is not a valid snapshot".into(),
+        ));
+    }
+    Ok(StagedCartridge::mounted(mount, path))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

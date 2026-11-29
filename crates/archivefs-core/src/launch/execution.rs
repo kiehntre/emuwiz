@@ -1426,7 +1426,7 @@ pub fn apply_zipped_cartridge_save_safety(
     findings_by_profile: &[(ProfileRef, Vec<String>)],
 ) {
     for candidate in &mut plan.candidates {
-        if candidate.content.provenance != super::ZIPPED_CARTRIDGE_PROVENANCE {
+        if !super::is_staged_provenance(&candidate.content.provenance) {
             continue;
         }
         let LaunchTarget::RetroArchCore { profile, .. } = &candidate.target else {
@@ -1443,7 +1443,12 @@ pub fn apply_zipped_cartridge_save_safety(
         candidate.blockers.push(super::readiness::LaunchBlocker::new(
             super::readiness::LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe,
             format!(
-                "This game is inside a ZIP, so EmuWiz plays a temporary copy that is deleted when you quit, and RetroArch's save setup would lose your saves: {}. {}",
+                "This game is inside {}, and RetroArch's save setup would lose your saves: {}. {}",
+                if candidate.content.provenance == super::MOUNTED_ARCHIVE_PROVENANCE {
+                    "an archive, which EmuWiz opens read-only for as long as you play"
+                } else {
+                    "a ZIP, so EmuWiz plays a temporary copy that is deleted when you quit"
+                },
                 findings.join("; "),
                 super::planning::RETROARCH_RECHECK_HINT
             ),
@@ -1751,14 +1756,14 @@ pub fn prepare_retroarch_launch_with_playlist(
     )>,
 ) -> Result<PreparedRetroArchLaunch, LaunchPreflightError> {
     if playlist.is_some()
-        && crate::zip_cartridge_stage::is_zipped_cartridge_request(
+        && crate::archive_mount_stage::is_staged_request(
             &request.selected_content_path,
             &request.expected_platform_id,
         )
     {
         return Err(preflight_error(
             LaunchPreflightErrorKind::ContentRequiresMount,
-            "multi-disc play is not supported for a zipped cartridge",
+            "multi-disc play is not supported for a game inside an archive",
         ));
     }
     // A zipped cartridge is extracted to a private temporary file for this
@@ -1768,19 +1773,34 @@ pub fn prepare_retroarch_launch_with_playlist(
     // re-derived through the handle staging extracts from, so the member
     // launched comes from the very archive that was checked.
     let unverified_zip = super::unverified_media::is_unverified_key(&request.expected_game_key);
-    match crate::zip_cartridge_stage::stage_zip_cartridge_for_launch_checked(
+    let accept = |file: &mut fs::File| {
+        !unverified_zip
+            || super::unverified_media::platform_media_key_of_open_file(
+                file,
+                &request.selected_content_path,
+                &request.expected_platform_id,
+            )
+            .is_some_and(|key| key == request.expected_game_key)
+    };
+    // Any other archive the emulator cannot open is mounted read-only instead
+    // of extracted; everything after this point is the same for both.
+    let staging = if crate::archive_mount_stage::is_archive_mount_request(
         &request.selected_content_path,
         &request.expected_platform_id,
-        |file| {
-            !unverified_zip
-                || super::unverified_media::platform_media_key_of_open_file(
-                    file,
-                    &request.selected_content_path,
-                    &request.expected_platform_id,
-                )
-                .is_some_and(|key| key == request.expected_game_key)
-        },
     ) {
+        crate::archive_mount_stage::stage_archive_mount_for_launch(
+            &request.selected_content_path,
+            &request.expected_platform_id,
+            accept,
+        )
+    } else {
+        crate::zip_cartridge_stage::stage_zip_cartridge_for_launch_checked(
+            &request.selected_content_path,
+            &request.expected_platform_id,
+            accept,
+        )
+    };
+    match staging {
         Ok(staged) => {
             // The staged copy is deleted at exit, so anything RetroArch would
             // write beside it (saves, states) would be lost. Only a native
@@ -1810,6 +1830,34 @@ pub fn prepare_retroarch_launch_with_playlist(
                     )
                 })?;
                 staged_request.expected_game_key = member.game_key;
+                // A loose ROM this system's own check reads is decided by
+                // that check alone, so a mounted one is too: it must pass,
+                // and is then held to its full verified key.
+                if staged.is_mounted()
+                    && crate::game_identity::supported_loose_rom_format(
+                        staged.path(),
+                        crate::zip_cartridge_stage::staging_platform(&request.expected_platform_id),
+                    )
+                    .is_some()
+                {
+                    let report = inspect_catalogued_game_identity(
+                        staged.path(),
+                        Some(&request.expected_platform_id),
+                    );
+                    match canonical_identity_from_game_report(&report).0 {
+                        CanonicalIdentityStatus::Resolved(rom)
+                            if rom.platform_id == request.expected_platform_id =>
+                        {
+                            staged_request.expected_game_key = rom.game_key;
+                        }
+                        _ => {
+                            return Err(preflight_error(
+                                LaunchPreflightErrorKind::IdentityUnresolved,
+                                "The game inside this archive did not pass this system's own ROM check.",
+                            ));
+                        }
+                    }
+                }
             }
             let mut command = preflight_retroarch_launch_with_playlist(
                 &staged_request,
@@ -1846,7 +1894,7 @@ pub fn prepare_retroarch_launch_with_playlist(
         Err(crate::zip_cartridge_stage::StageZipError::Refused(detail)) => {
             return Err(preflight_error(
                 LaunchPreflightErrorKind::ContentRequiresMount,
-                format!("zipped cartridge cannot be launched: {detail}"),
+                format!("the game inside this archive cannot be launched: {detail}"),
             ));
         }
     }

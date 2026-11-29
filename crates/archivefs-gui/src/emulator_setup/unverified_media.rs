@@ -224,6 +224,10 @@ fn resolve_for(
             content: other,
         };
     }
+    // An archive Play would mount must hold exactly one game of this system.
+    if archivefs_core::archive_mount_stage::mounted_member_fits(path, platform) == Some(false) {
+        return Outcome::NotApplicable;
+    }
     // The format must be one this system lists; otherwise nothing is offered.
     let Some(identity) =
         archivefs_core::launch::unverified_media::platform_media_identity(path, platform)
@@ -275,6 +279,7 @@ pub(crate) fn trial_systems(
         .map(|p| p.id)
         .filter(|id| {
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
+                || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
         })
         .filter(|id| has_route(id))
         // A format the system's route explicitly does not start (Amiga IPF
@@ -315,7 +320,7 @@ pub(crate) fn trial_systems(
     // refuse it at launch anyway.
     let fits: Vec<Option<bool>> = systems
         .iter()
-        .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
+        .map(|(id, _)| archive_member_fits(path, id))
         .collect();
     if fits.contains(&Some(true)) {
         let mut fits = fits.into_iter();
@@ -340,6 +345,13 @@ pub(crate) fn trial_systems(
         systems.insert(0, first);
     }
     systems
+}
+
+/// Whether the one game in this archive is one `system` would start, by
+/// extraction or by mounting; `None` when neither applies.
+pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
+    archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
+        .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
 }
 
 /// A system a folder name suggests for a file EmuWiz cannot tell apart from

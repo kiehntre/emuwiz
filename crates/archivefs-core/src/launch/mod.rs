@@ -346,9 +346,9 @@ pub use es_de_export::{
     es_de_system_for_platform,
 };
 pub use evidence_bridge::{
-    ZIPPED_CARTRIDGE_PROVENANCE, canonical_identity_from_game_report,
-    launch_content_ref_for_unmounted, launch_content_ref_for_zipped_cartridge,
-    launch_content_ref_from_archive_record,
+    MOUNTED_ARCHIVE_PROVENANCE, ZIPPED_CARTRIDGE_PROVENANCE, canonical_identity_from_game_report,
+    is_staged_provenance, launch_content_ref_for_mounted_archive, launch_content_ref_for_unmounted,
+    launch_content_ref_for_zipped_cartridge, launch_content_ref_from_archive_record,
 };
 pub use evidence_freshness::{
     EvidenceFreshness, INSPECTION_INCOMPLETE_REASON, canonical_identity_for_saved_report,

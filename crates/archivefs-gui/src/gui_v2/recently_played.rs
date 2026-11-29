@@ -77,7 +77,7 @@ impl Played {
         match self {
             Self::Game(_) => "In your Library",
             Self::Ambiguous => "Matches more than one Library entry",
-            Self::TemporaryCopy => "EmuWiz temporary copy from a ZIP; the ZIP is not recorded",
+            Self::TemporaryCopy => "Played from inside an archive; the archive is not recorded",
             Self::AmigaWorkingCopy => {
                 "EmuWiz Amiga working copy; the original file is not recorded"
             }
@@ -241,7 +241,10 @@ impl Context {
         if parent
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(ZIP_STAGE_PREFIX))
+            .is_some_and(|name| {
+                name.starts_with(ZIP_STAGE_PREFIX)
+                    || name.starts_with(archivefs_core::archive_mount_stage::MOUNT_PREFIX)
+            })
             && parent.parent() == Some(self.temp_dir.as_path())
         {
             return Some(Played::TemporaryCopy);
