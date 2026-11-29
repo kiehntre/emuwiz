@@ -1796,6 +1796,11 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn focus_library_card_for_test(&mut self, game: i64) {
+        self.browse_play.focus_game = Some(game);
+    }
+
     /// A card or list row was clicked (or activated from the keyboard). Ctrl
     /// and Shift change the multi-select set; a plain click opens the game
     /// exactly as before and empties the set.
