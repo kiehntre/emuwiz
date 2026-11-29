@@ -692,7 +692,7 @@ fn preview_verification(
         }
         let metadata = metadata.unwrap();
         // Last, so only games this check could otherwise read are counted.
-        if crate::identity_source::hashing::storage_is_weak(&path) {
+        if crate::identity_source::hashing::is_remote(&path) {
             if !reads_remote(row.id) {
                 preview.remote_skipped.add(metadata.len());
                 preview.exclusions.push(VerificationExclusion {
@@ -741,7 +741,7 @@ fn preview_verification(
         let remote: Vec<PathBuf> = companions
             .into_iter()
             .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
-            .filter(|file| crate::identity_source::hashing::storage_is_weak(file))
+            .filter(|file| crate::identity_source::hashing::is_remote(file))
             .collect();
         if remote.is_empty() {
             continue;
@@ -781,7 +781,7 @@ fn preview_verification(
             }
             preview.bytes += metadata.len();
             if preview.targets.remote != RemoteFiles::Only(BTreeSet::new())
-                && crate::identity_source::hashing::storage_is_weak(path)
+                && crate::identity_source::hashing::is_remote(path)
             {
                 preview.remote_included.bytes += metadata.len();
             }

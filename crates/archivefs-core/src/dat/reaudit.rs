@@ -28,7 +28,7 @@ use super::library_verification::{
 };
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
-use super::sources::audit_targets::RemoteCount;
+use super::sources::audit_targets::{RemoteCount, remote_cost};
 use crate::Database;
 use crate::database::SavedDatEvidenceStatus;
 use crate::safe_read::TrustedRoots;
@@ -191,23 +191,36 @@ impl ReauditPlan {
     /// Games left out only because they are on network or archive-mounted
     /// storage, and the size of reading them. Not failed, not unmatched.
     pub fn remote_skipped(&self) -> RemoteCount {
-        let mut count = RemoteCount::default();
-        self.blocked
-            .iter()
-            .filter(|blocked| blocked.block == ReauditBlock::RemoteStorage)
-            .for_each(|blocked| count.add(blocked.size_bytes.unwrap_or(0)));
-        count
+        // A game can have results from several catalogues; it is one game.
+        let mut games = BTreeMap::new();
+        for blocked in &self.blocked {
+            if blocked.block == ReauditBlock::RemoteStorage {
+                games.insert(blocked.archive_id, blocked.size_bytes.unwrap_or(0));
+            }
+        }
+        RemoteCount {
+            games: games.len(),
+            bytes: games.values().sum(),
+        }
     }
 
-    /// Games on such storage this plan reads: what the person has to confirm.
+    /// Games on such storage this plan reads, and at most how much: what the
+    /// person has to confirm. Matching against a set of catalogues can read
+    /// a game twice for each of them (once to compare, once to save).
     pub fn remote_included(&self) -> RemoteCount {
-        let mut count = RemoteCount::default();
-        self.groups
-            .iter()
-            .flat_map(|group| &group.items)
-            .filter(|item| item.remote)
-            .for_each(|item| count.add(item.size_bytes.unwrap_or(0)));
-        count
+        let mut games = BTreeSet::new();
+        let mut bytes = 0u64;
+        for group in &self.groups {
+            let reads = (2 * group.pool.len() as u64).max(1);
+            for item in group.items.iter().filter(|item| item.remote) {
+                games.insert(item.archive_id);
+                bytes = bytes.saturating_add(item.size_bytes.unwrap_or(0).saturating_mul(reads));
+            }
+        }
+        RemoteCount {
+            games: games.len(),
+            bytes,
+        }
     }
 
     /// Saved results that cannot be checked now, for a reason that can change.
@@ -364,10 +377,13 @@ fn plan_from_rows(
         let block = block.or(on_disk.is_none().then_some(ReauditBlock::FileUnavailable));
         let size_bytes = row.size_bytes.or(on_disk.map(|m| m.len()));
         // Last, so what is left out here is exactly what including it reads.
-        // A local disc sheet with a remote track is unconfirmed too.
-        let remote = block.is_none()
-            && (row.status == S::ContentUnconfirmed
-                || crate::identity_source::hashing::storage_is_weak(&row.path));
+        // A local disc sheet with a remote track is a remote read too.
+        let cost = block
+            .is_none()
+            .then(|| remote_cost(&row.path, include_remote))
+            .flatten();
+        let remote = cost.is_some();
+        let size_bytes = cost.or(size_bytes);
         let block = block.or((remote && !include_remote).then_some(ReauditBlock::RemoteStorage));
         if let Some(block) = block {
             plan.blocked.push(ReauditBlocked {
@@ -708,9 +724,11 @@ pub fn plan_first_matching_in(
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let remote = crate::identity_source::hashing::storage_is_weak(&archive.absolute_path);
-        let size_bytes = archive.size_bytes.or(on_disk.map(|m| m.len()));
-        if remote && !scope.include_remote && scope.game.is_none() {
+        let include_remote = scope.include_remote || scope.game.is_some();
+        let cost = remote_cost(&archive.absolute_path, include_remote);
+        let remote = cost.is_some();
+        let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
+        if remote && !include_remote {
             first.remote_skipped.add(size_bytes.unwrap_or(0));
             *waiting
                 .entry((Some(platform.to_string()), FirstMatchWait::RemoteStorage))
@@ -1033,14 +1051,24 @@ pub struct ReauditReport {
 impl ReauditReport {
     /// The counts after this run of `plan` (the plan that was run).
     pub fn tally(&self, plan: &ReauditPlan) -> ReauditTally {
+        let planned = plan.tally();
+        // Moved to remote storage since they were planned: skipped, not failed.
+        let remote = self
+            .not_checked
+            .iter()
+            .filter(|note| note.reason == super::library_verification::REMOTE_NOT_READ)
+            .count();
         ReauditTally {
+            eligible: planned.eligible.saturating_sub(remote),
+            skipped: planned.skipped + remote,
+            skipped_remote: planned.skipped_remote + remote,
             completed: self.verified + self.no_match + self.ambiguous,
             verified: self.verified,
             no_match: self.no_match,
             need_choice: self.ambiguous,
-            failed: self.not_checked.len(),
+            failed: self.not_checked.len() - remote,
             not_reached: self.not_reached,
-            ..plan.tally()
+            ..planned
         }
     }
 }
@@ -1179,6 +1207,7 @@ fn run_set(
         group_only: false,
         settled_notes: Vec::new(),
     };
+    let reads_remote = set.iter().any(|item| item.remote);
     let mut plain_retry_used = false;
     loop {
         if rows.is_empty() {
@@ -1247,7 +1276,8 @@ fn run_set(
                     }
                     !(own || beside)
                 });
-                let retrying = dropped_now > 0 || !plain_retry_used;
+                // Never a second remote read the person did not confirm.
+                let retrying = !reads_remote && (dropped_now > 0 || !plain_retry_used);
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }
@@ -1336,6 +1366,9 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         .enumerate()
         .find(|(_, s)| matches!(s, Seen::Unsettled(_)))
     {
+        if why == super::library_verification::REMOTE_NOT_READ {
+            return Settled::Unsettled(why.clone());
+        }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
@@ -1660,6 +1693,7 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
+    let reads_remote = set.iter().any(|item| item.remote);
     let mut plain_retry_used = false;
     let screen = loop {
         if rows.is_empty() {
@@ -1712,7 +1746,8 @@ fn run_pool_set(
                     !(own || beside)
                 });
                 let dropped_now = before - rows.len();
-                let retrying = dropped_now > 0 || !plain_retry_used;
+                // Never a second remote read the person did not confirm.
+                let retrying = !reads_remote && (dropped_now > 0 || !plain_retry_used);
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }

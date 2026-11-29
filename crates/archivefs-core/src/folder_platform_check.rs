@@ -931,8 +931,8 @@ pub fn check_candidates_with(
         }
         out.checked += 1;
         progress(out.checked);
-        if let Ok(metadata) = std::fs::symlink_metadata(&candidate.path)
-            && crate::identity_source::hashing::storage_is_weak(&candidate.path)
+        if let Ok(metadata) = std::fs::metadata(&candidate.path)
+            && crate::identity_source::hashing::is_remote(&candidate.path)
         {
             if !read_remote {
                 out.remote.push(RemoteCandidate {

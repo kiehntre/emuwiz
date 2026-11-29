@@ -4486,7 +4486,7 @@ impl DatSourcesPageState {
                 scan_root,
             } => self.start_selected_catalogue_audit(reference, scan_root),
             DatSourcesPageAction::AuditAllEnabled { scan_root } => {
-                self.start_combined_audit(scan_root, false)
+                self.start_combined_audit(scan_root, None)
             }
             DatSourcesPageAction::AuditWithRemote { confirmed } => {
                 self.audit_with_remote(confirmed)
@@ -6848,7 +6848,7 @@ impl DatSourcesPageState {
             policy: Some(policy),
             platform: canonical_platform.map(str::to_string),
         };
-        self.start_audit_request(request, id, platform_display, false);
+        self.start_audit_request(request, id, platform_display, None);
     }
 
     fn start_selected_catalogue_audit(&mut self, reference: CatalogueRef, scan_root: PathBuf) {
@@ -6884,7 +6884,7 @@ impl DatSourcesPageState {
             request,
             reference.token(),
             resolved.assigned_platform.clone(),
-            false,
+            None,
         );
     }
 
@@ -6893,7 +6893,7 @@ impl DatSourcesPageState {
         request: DatAuditRequest,
         source_id: String,
         platform_display: Option<String>,
-        read_remote: bool,
+        confirmed: Option<RemoteCount>,
     ) {
         self.remote_offer = None;
         self.last_audit_run = Some(AuditRun::One {
@@ -6925,7 +6925,7 @@ impl DatSourcesPageState {
                 request.platform.as_deref(),
                 &request.scan_root,
                 database_path.as_deref(),
-                read_remote,
+                confirmed,
             );
             let outcome = run_dat_audit_with_targets(
                 &request,
@@ -7016,8 +7016,10 @@ impl DatSourcesPageState {
                 request,
                 source_id,
                 platform_display,
-            }) => self.start_audit_request(*request, source_id, platform_display, true),
-            Some(AuditRun::Combined(scan_root)) => self.start_combined_audit(scan_root, true),
+            }) => self.start_audit_request(*request, source_id, platform_display, Some(confirmed)),
+            Some(AuditRun::Combined(scan_root)) => {
+                self.start_combined_audit(scan_root, Some(confirmed))
+            }
             None => {}
         }
     }
@@ -7026,7 +7028,7 @@ impl DatSourcesPageState {
     /// entirely from already-enabled local entries and locally validated
     /// managed *current* snapshots; it performs no check, download, or source
     /// configuration mutation.
-    fn start_combined_audit(&mut self, scan_root: PathBuf, read_remote: bool) {
+    fn start_combined_audit(&mut self, scan_root: PathBuf, confirmed: Option<RemoteCount>) {
         if self.is_busy() {
             return;
         }
@@ -7074,7 +7076,7 @@ impl DatSourcesPageState {
                 audit_cache_config(),
                 // Identify & Rename looks at games only: artwork and manuals
                 // beside them are counted, never hashed.
-                &folder_walk(read_remote),
+                &folder_walk(confirmed),
             );
             let _ = match outcome {
                 Ok(outcome) => {
@@ -8538,13 +8540,14 @@ fn checked_population_note(outcome: &DatAuditOutcome) -> String {
     }
 }
 
-fn folder_walk(read_remote: bool) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
+fn folder_walk(
+    confirmed: Option<RemoteCount>,
+) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
     use archivefs_core::dat::sources::audit_targets::AuditTargets;
-    if read_remote {
-        AuditTargets::FolderWalkGamesOnlyWithRemote
-    } else {
-        AuditTargets::FolderWalkGamesOnly
-    }
+    confirmed.map_or(
+        AuditTargets::FolderWalkGamesOnly,
+        AuditTargets::FolderWalkGamesOnlyWithRemote,
+    )
 }
 
 /// The files the last audit skipped on remote storage, and the deliberate
@@ -8596,28 +8599,28 @@ fn audit_targets_for(
     platform: Option<&str>,
     scan_root: &std::path::Path,
     database_path: Option<&std::path::Path>,
-    read_remote: bool,
+    confirmed: Option<RemoteCount>,
 ) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
     use archivefs_core::dat::sources::audit_targets::{
         AuditTargets, RemoteFiles, catalogue_audit_targets_with,
     };
     // One file the person pointed at is their own choice.
-    let remote = if read_remote || scan_root.is_file() {
+    let remote = if scan_root.is_file() {
         RemoteFiles::Read
     } else {
-        RemoteFiles::Skip
+        confirmed.map_or(RemoteFiles::Skip, RemoteFiles::Confirmed)
     };
     let (Some(platform), Some(database_path)) = (platform, database_path) else {
-        return folder_walk(read_remote);
+        return folder_walk(confirmed);
     };
     if platform == "Arcade" || !database_path.exists() {
-        return folder_walk(read_remote);
+        return folder_walk(confirmed);
     }
     let Ok(database) = archivefs_core::Database::open_read_only(database_path) else {
-        return folder_walk(read_remote);
+        return folder_walk(confirmed);
     };
     let Ok(archives) = database.load_archives() else {
-        return folder_walk(read_remote);
+        return folder_walk(confirmed);
     };
     // Only this platform's rows. A row with no platform, or another platform,
     // is not read or hashed: it could never be in this catalogue, so checking

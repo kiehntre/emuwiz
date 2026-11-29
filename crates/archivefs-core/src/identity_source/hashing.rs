@@ -218,6 +218,37 @@ pub fn storage_is_weak(path: &Path) -> bool {
         || std::fs::metadata(path).map_or(true, |m| m.ctime() == 0 && m.ctime_nsec() == 0)
 }
 
+/// Whether reading `path` (or what it links to) reads network, FUSE or
+/// archive-mounted storage, which no check of many games does by itself.
+/// Network filesystems count even where they do report an identity. A path
+/// that cannot be examined is not called remote: reading it fails.
+pub fn is_remote(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok() && (storage_is_weak(path) || on_network_filesystem(path))
+}
+
+fn on_network_filesystem(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // NFS, SMB (three generations), 9P, Ceph, AFS, Coda.
+    const NETWORK: &[u32] = &[
+        0x6969,
+        0x517b,
+        0xff53_4d42,
+        0xfe53_4d42,
+        0x0102_1997,
+        0x00c3_6400,
+        0x5346_414f,
+        0x7375_7245,
+    ];
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: zeroed is a valid initial value for this plain C struct.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and `stats` is writable and sized.
+    let read = unsafe { libc::statfs(name.as_ptr(), &mut stats) };
+    read == 0 && NETWORK.contains(&(stats.f_type as u32))
+}
+
 /// A file on weak storage whose content this process has read in full.
 #[derive(Clone, PartialEq, Eq)]
 struct SessionRead {

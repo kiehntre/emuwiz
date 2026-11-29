@@ -1265,7 +1265,7 @@ fn collect_loose_file_evidence(
     let (mut scan, mut population) = match targets {
         AuditTargets::FolderWalk
         | AuditTargets::FolderWalkGamesOnly
-        | AuditTargets::FolderWalkGamesOnlyWithRemote => {
+        | AuditTargets::FolderWalkGamesOnlyWithRemote(_) => {
             let skip_support = !matches!(targets, AuditTargets::FolderWalk);
             let scan = scan_local_files(scan_root, cancel, on_progress, skip_support)?;
             let population = AuditPopulation {
@@ -1302,21 +1302,28 @@ fn collect_loose_file_evidence(
     // by itself. One file the person pointed at is their own choice.
     let remote = match targets {
         AuditTargets::Catalogue(catalogue) => catalogue.remote.clone(),
-        AuditTargets::FolderWalkGamesOnlyWithRemote => RemoteFiles::Read,
         _ if scan_root.is_file() => RemoteFiles::Read,
+        AuditTargets::FolderWalkGamesOnlyWithRemote(count) => RemoteFiles::Confirmed(*count),
         AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => RemoteFiles::Skip,
     };
     if remote != RemoteFiles::Read {
-        scan.files.retain(|path| {
-            let read = remote.allows(path);
-            if !read {
-                population.remote_skipped += 1;
-                population.remote_skipped_bytes = population
-                    .remote_skipped_bytes
-                    .saturating_add(std::fs::symlink_metadata(path).map_or(0, |m| m.len()));
-            }
-            read
-        });
+        let (kept, skipped): (Vec<PathBuf>, Vec<PathBuf>) =
+            scan.files.iter().cloned().partition(|path| {
+                // A disc sheet goes with its tracks: without one of them it
+                // could only be judged wrongly.
+                remote.allows(path)
+                    && crate::catalogue_reconciliation::descriptor_companions(path)
+                        .is_none_or(|(_, tracks)| tracks.iter().all(|track| remote.allows(track)))
+            });
+        let mut count = super::audit_targets::RemoteCount::default();
+        for path in &skipped {
+            count.add(std::fs::metadata(path).map_or(0, |m| m.len()));
+        }
+        if remote != RemoteFiles::Confirmed(count) {
+            scan.files = kept;
+            population.remote_skipped = count.games;
+            population.remote_skipped_bytes = count.bytes;
+        }
         if population.remote_skipped > 0 {
             // What was not read says nothing about what is missing.
             scan.scan_complete = false;
@@ -1332,7 +1339,7 @@ fn collect_loose_file_evidence(
         return Err(DatAuditError::NothingToAudit(match targets {
             AuditTargets::FolderWalk
             | AuditTargets::FolderWalkGamesOnly
-            | AuditTargets::FolderWalkGamesOnlyWithRemote => {
+            | AuditTargets::FolderWalkGamesOnlyWithRemote(_) => {
                 format!("no files were found in {}", scan_root.display())
             }
             AuditTargets::Catalogue(catalogue) => format!(

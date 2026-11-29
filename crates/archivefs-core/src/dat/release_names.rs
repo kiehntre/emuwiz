@@ -153,6 +153,10 @@ impl Release {
                 Some(at) if index == at => {
                     let publisher = groups.get(at + 1).filter(|(round, _)| *round);
                     let (_, publisher) = publisher?;
+                    // A date, not the year of a year-and-publisher name.
+                    if !is_publisher(&publisher.to_ascii_lowercase()) {
+                        return None;
+                    }
                     release.year_publisher = Some((lower, publisher.to_ascii_lowercase()));
                 }
                 Some(at) if index == at + 1 => {}
@@ -276,6 +280,29 @@ fn language_code(code: &str) -> Option<&'static str> {
         "ru",
     ];
     CODES.iter().copied().find(|known| *known == code)
+}
+
+/// Whether the group after a year can be a publisher, rather than a region,
+/// a language or a marker of the release.
+fn is_publisher(text: &str) -> bool {
+    let words: Vec<&str> = text.split(',').map(str::trim).collect();
+    let first = text.split(' ').next().unwrap_or("");
+    all(&words, region_word).is_none()
+        && all(&words, language_code).is_none()
+        && ![
+            "alt",
+            "beta",
+            "demo",
+            "hack",
+            "pirate",
+            "promo",
+            "proto",
+            "prototype",
+            "rev",
+            "sample",
+            "unl",
+        ]
+        .contains(&first)
 }
 
 fn is_year(text: &str) -> bool {
@@ -536,6 +563,17 @@ mod tests {
         ] {
             same(name, "Game (USA)");
             same("Game (USA)", name);
+        }
+    }
+
+    #[test]
+    fn a_date_written_first_hides_no_marker() {
+        for (a, b) in [
+            ("Game (1994-08-12) (Beta)", "Game (USA)"),
+            ("Game (Demo) (1995) (Rev 1)", "Game (Demo)"),
+            ("Game (1994) (Japan)", "Game (USA)"),
+        ] {
+            assert!(!same(a, b), "{a} | {b}");
         }
     }
 }

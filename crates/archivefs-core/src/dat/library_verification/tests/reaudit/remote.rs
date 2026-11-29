@@ -9,8 +9,10 @@ use crate::dat::reaudit::{
     plan_reaudit_with_remote,
 };
 use crate::dat::sources::audit_run::{DatAuditError, DatAuditOutcome};
-use crate::dat::sources::audit_targets::{AuditTargets, RemoteCount};
-use crate::identity_source::hashing::{forget_session_reads_under, storage_is_weak};
+use crate::dat::sources::audit_targets::{
+    AuditTargets, RemoteCount, RemoteFiles, catalogue_audit_targets_with, remote_cost,
+};
+use crate::identity_source::hashing::{forget_session_reads_under, is_remote, storage_is_weak};
 use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
 
 /// Game 1 is local; games 2 and 3 are on remote storage. All are listed.
@@ -453,8 +455,15 @@ fn folder_audits_skip_remote_files_until_they_are_included() {
         let one = folder(w, &w.path(1), &AuditTargets::FolderWalk).unwrap();
         assert_eq!(one.report.summary.exact, 1);
         assert_eq!(w.read(), expected_reads(1));
+        // Other files or another size than were confirmed: still skipped.
+        w.forget();
+        let wrong = AuditTargets::FolderWalkGamesOnlyWithRemote(counted(2, BYTES - 1));
+        let outcome = folder(w, &w.f.root, &wrong).unwrap();
+        assert_eq!(outcome.population.remote_skipped, 2);
+        assert_eq!(w.read(), 0);
         // Included after confirmation.
-        let all = folder(w, &w.f.root, &AuditTargets::FolderWalkGamesOnlyWithRemote).unwrap();
+        let confirmed = AuditTargets::FolderWalkGamesOnlyWithRemote(counted(2, BYTES));
+        let all = folder(w, &w.f.root, &confirmed).unwrap();
         assert_eq!(all.report.summary.exact, 3);
         assert_eq!(all.population.remote_skipped, 0);
         assert_eq!(w.read(), expected_reads(2));
@@ -492,4 +501,122 @@ fn identifying_many_games_lists_remote_ones_without_reading_them() {
         assert_eq!(out.remote_read, [2, 3]);
         assert_eq!(out.unknown.len(), 3);
     });
+}
+
+const CUE: &[u8] = b"FILE \"D.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+
+/// A disc's tracks are part of what is confirmed, and nothing but the disc
+/// sheet is opened to learn them.
+#[test]
+fn a_remote_disc_is_confirmed_with_its_tracks() {
+    let w = World::new(false).unwrap();
+    let (cue, bin) = (w.remote.join("D.cue"), w.remote.join("D.bin"));
+    std::fs::write(&cue, CUE).unwrap();
+    std::fs::write(&bin, vec![0u8; 2352]).unwrap();
+    let sheet = CUE.len() as u64;
+    assert_eq!(remote_cost(&cue, false), Some(sheet));
+    assert_eq!(remote_cost(&cue, true), Some(sheet + 2352));
+    let audit = |remote: RemoteFiles| {
+        let targets = catalogue_audit_targets_with([cue.clone()], &w.f.root, remote);
+        folder(&w, &w.f.root, &AuditTargets::Catalogue(targets))
+    };
+    let only = |result: Result<DatAuditOutcome, DatAuditError>| match result {
+        Err(DatAuditError::OnlyRemote { files, bytes }) => (files, bytes),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(only(audit(RemoteFiles::Skip)), (1, sheet));
+    // Confirming the sheet finds the track, and asks for that as well.
+    let first = RemoteFiles::Confirmed(counted(1, sheet));
+    assert_eq!(only(audit(first)), (2, sheet + 2352));
+    let all = audit(RemoteFiles::Confirmed(counted(2, sheet + 2352))).unwrap();
+    assert_eq!(all.files_scanned, 2);
+
+    // Plans: the same sizes.
+    w.f.add(8, "remote/D.cue", None, Some("ZX Spectrum"));
+    let first = w.first(FirstMatchScope {
+        include_remote: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        first.plan.remote_included(),
+        counted(3, BYTES + sheet + 2352)
+    );
+}
+
+#[test]
+fn plans_include_a_local_sheet_with_its_remote_track() {
+    let w = World::new(false).unwrap();
+    let track = w.f.root.join("D.bin");
+    std::fs::write(&track, vec![0u8; 2352]).unwrap();
+    w.f.add(8, "D.cue", Some(CUE), Some("ZX Spectrum"));
+    let remote = w.remote.clone();
+    FILESYSTEM_OVERRIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+            let far = path.starts_with(&remote) || path == track;
+            Some(Filesystem {
+                device: 1,
+                id: (!far).then_some(7),
+            })
+        }));
+    });
+    let skipping = w.first(FirstMatchScope::default());
+    assert_eq!(skipping.remote_skipped, counted(3, BYTES + 2352));
+    let including = w.first(FirstMatchScope {
+        include_remote: true,
+        ..Default::default()
+    });
+    assert_eq!(including.plan.remote_included(), counted(3, BYTES + 2352));
+    // Folder audits leave the sheet out together with its track.
+    let outcome = folder(&w, &w.f.root, &AuditTargets::FolderWalk).unwrap();
+    assert_eq!(outcome.population.remote_skipped, 4);
+    assert!(outcome.report.entries.len() == 1, "{:?}", outcome.report);
+}
+
+/// A set of catalogues is read once and saved once per catalogue.
+#[test]
+fn a_set_of_catalogues_confirms_every_read_it_can_make() {
+    let w = World::new(false).unwrap();
+    std::fs::write(w.remote.join("p.gb"), b"abcd").unwrap();
+    w.f.add(8, "remote/p.gb", None, Some("Game Boy"));
+    let first = w.first(FirstMatchScope {
+        include_remote: true,
+        platform: Some("Game Boy"),
+        ..Default::default()
+    });
+    assert_eq!(first.plan.groups[0].pool.len(), 2);
+    assert_eq!(first.plan.remote_included(), counted(1, 4 * 4));
+}
+
+/// Size and storage are those of what a link leads to; a broken one is not
+/// called remote.
+#[test]
+fn links_count_as_what_they_lead_to() {
+    let w = World::new(false).unwrap();
+    let link = w.f.root.join("link.tap");
+    std::os::unix::fs::symlink(w.path(1), &link).unwrap();
+    let broken = w.f.root.join("broken.tap");
+    std::os::unix::fs::symlink(w.f.root.join("nowhere.tap"), &broken).unwrap();
+    assert!(!is_remote(&broken));
+    let outcome = folder(&w, &w.f.root, &AuditTargets::FolderWalk).unwrap();
+    // The pretended mount is found by path only; a real one follows links.
+    let linked = u64::from(is_remote(&link));
+    assert_eq!(outcome.population.remote_skipped, 2 + linked as usize);
+    assert_eq!(
+        outcome.population.remote_skipped_bytes,
+        BYTES + linked * BYTES / 2
+    );
+    assert!(
+        outcome
+            .unhashed
+            .iter()
+            .any(|u| u.path.ends_with("broken.tap"))
+    );
+    if let Some(w) = World::new(true) {
+        let link = w.f.root.join("link.tap");
+        std::os::unix::fs::symlink(w.path(1), &link).unwrap();
+        let outcome = folder(&w, &w.f.root, &AuditTargets::FolderWalk).unwrap();
+        assert_eq!(outcome.population.remote_skipped, 3);
+        assert_eq!(outcome.population.remote_skipped_bytes, BYTES / 2 * 3);
+        assert_eq!(w.read(), 0);
+    }
 }

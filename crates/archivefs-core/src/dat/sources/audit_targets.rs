@@ -77,7 +77,10 @@ pub enum RemoteFiles {
     Skip,
     /// Only these, which the person confirmed or chose one by one.
     Only(BTreeSet<PathBuf>),
-    /// All of them: one game the person chose, or a confirmed bulk read.
+    /// All of them, if they are exactly as many files and bytes as the
+    /// person confirmed. Otherwise none, and the new count is reported.
+    Confirmed(RemoteCount),
+    /// All of them: one game the person chose.
     Read,
 }
 
@@ -87,9 +90,37 @@ impl RemoteFiles {
         match self {
             Self::Read => true,
             Self::Only(paths) if paths.contains(path) => true,
-            Self::Skip | Self::Only(_) => !crate::identity_source::hashing::storage_is_weak(path),
+            Self::Skip | Self::Only(_) | Self::Confirmed(_) => {
+                !crate::identity_source::hashing::is_remote(path)
+            }
         }
     }
+
+    /// Whether the disc sheet `path` may be opened to find its tracks.
+    fn opens(&self, path: &Path) -> bool {
+        matches!(self, Self::Confirmed(_)) || self.allows(path)
+    }
+}
+
+/// The bytes of remote storage reading the game `path` reads, its disc
+/// tracks included; `None` when it reads none. A remote disc sheet is opened
+/// for its tracks only with `open_remote`.
+pub fn remote_cost(path: &Path, open_remote: bool) -> Option<u64> {
+    use crate::identity_source::hashing::is_remote;
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let own = is_remote(path);
+    let tracks: Vec<PathBuf> = if own && !open_remote {
+        Vec::new()
+    } else {
+        crate::catalogue_reconciliation::descriptor_companions(path)
+            .map(|(_, files)| files)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|file| is_remote(file))
+            .collect()
+    };
+    let read: u64 = tracks.iter().map(|file| size(file)).sum();
+    (own || !tracks.is_empty()).then(|| read + if own { size(path) } else { 0 })
 }
 
 /// Games on network or archive-mounted storage, and their size on disk.
@@ -147,7 +178,7 @@ pub enum AuditTargets {
     /// As [`Self::FolderWalkGamesOnly`], reading files on network and
     /// archive-mounted storage too. Only after the person confirmed how many
     /// files and how much data that is.
-    FolderWalkGamesOnlyWithRemote,
+    FolderWalkGamesOnlyWithRemote(RemoteCount),
     /// Verify exactly these catalogue game units.
     Catalogue(CatalogueAuditTargets),
 }
@@ -183,7 +214,7 @@ pub fn catalogue_audit_targets_with(
             Ok(metadata) if metadata.is_file() => {
                 rows += 1;
                 // A remote descriptor is not opened either: that is a read.
-                if remote.allows(&path)
+                if remote.opens(&path)
                     && let Some((_, referenced)) =
                         crate::catalogue_reconciliation::descriptor_companions(&path)
                 {

@@ -424,7 +424,7 @@ impl State {
                     let remote = plan.remote_included();
                     if remote.games > 0 {
                         ui.strong(format!(
-                            "{} of them ({}) are on network or archive-mounted storage. Reading them can take long and download about that much.",
+                            "{} of them ({}) are on network or archive-mounted storage. Reading them can take long and download up to that much.",
                             games(remote.games),
                             remote.size_text()
                         ));
