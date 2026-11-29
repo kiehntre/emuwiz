@@ -102,6 +102,12 @@ fn write_zip(path: &Path, case: &Case) {
     writer.finish().unwrap();
 }
 
+const WRITES_OFF: &str = "q88_save_to_disk_image = \"disabled\"\n";
+
+fn core_options(config: &Path) -> PathBuf {
+    config.parent().unwrap().join("config/QUASI88/QUASI88.opt")
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -234,14 +240,11 @@ fn run(index: usize, real: Option<&Path>) {
     }
     fs::write(&fake.config, settings).unwrap();
     if case.core == "quasi88" {
-        // Without this the core discards what a game saves, and Play refuses.
-        let options = fake.config.parent().unwrap().join("config/QUASI88");
-        fs::create_dir_all(&options).unwrap();
-        fs::write(
-            options.join("QUASI88.opt"),
-            "q88_save_to_disk_image = \"enabled\"\n",
-        )
-        .unwrap();
+        // Off for the core, as on a careful person's machine: EmuWiz turns it
+        // on for the kept copy alone.
+        let options = core_options(&fake.config);
+        fs::create_dir_all(options.parent().unwrap()).unwrap();
+        fs::write(options, WRITES_OFF).unwrap();
     }
     if let Some(bios) = real.and_then(|_| std::env::var_os(REAL_BIOS)) {
         copy_tree(Path::new(&bios), &root.join("retroarch/system"));
@@ -288,6 +291,17 @@ fn run(index: usize, real: Option<&Path>) {
     );
     println!("{text}");
     assert_eq!(fs::read(&archive).unwrap(), before, "the archive changed");
+    if case.core == "quasi88" {
+        let options = core_options(&fake.config);
+        let shared = fs::read_to_string(&options).unwrap();
+        assert!(shared.contains(WRITES_OFF.trim()), "{shared}");
+        let kept = fs::read_dir(options.parent().unwrap())
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .filter(|text| text.contains("q88_save_to_disk_image = \"enabled\""))
+            .count();
+        assert_eq!(kept, 1, "writes are on for the kept copy alone");
+    }
     assert_eq!(
         fs::read_dir(archive.parent().unwrap()).unwrap().count(),
         1,
@@ -456,7 +470,8 @@ fn play_for_real(blue: &mut Blue, root: &Path, play: usize) {
     command("QUIT");
     std::thread::sleep(Duration::from_millis(500));
     command("QUIT");
-    blue.wait_until(|b| b.saw("RetroArch exited"), 45);
+    // A one-off try goes back to the question once the game has ended.
+    blue.wait_until(|b| !b.shown("Stop RetroArch"), 45);
     let kept = kept_folder(root);
     println!("play {} kept files: {:?}", play + 1, files(&kept));
     let sums = Command::new("/usr/bin/find")

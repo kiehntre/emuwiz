@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use super::amiga_hdf_working_copy::{
     ensure_private_dir, redirect_arguments, small_working_copy_for,
 };
+use crate::emulator_environment::retroarch::ProfileRef;
 use crate::floppy_set_stage;
 
 /// Folder name under the EmuWiz data directory.
@@ -65,6 +66,7 @@ pub fn root() -> Result<PathBuf, String> {
 pub(crate) fn redirect_for_launch(
     platform_id: &str,
     content: &Path,
+    profile: &ProfileRef,
     arguments: &mut [OsString],
 ) -> Result<(), String> {
     if !applies(platform_id, content) {
@@ -72,7 +74,11 @@ pub(crate) fn redirect_for_launch(
     }
     let root = root()?;
     if floppy_set_stage::formats(platform_id).is_some() {
-        return redirect_set_into(&root, platform_id, content, arguments);
+        let started = redirect_set_into(&root, platform_id, content, arguments)?;
+        if platform_id == floppy_set_stage::PC_8801 {
+            super::pc8801_disk_saves::keep_writes_to(&started, profile)?;
+        }
+        return Ok(());
     }
     redirect_into(&root, content, arguments)
 }
@@ -148,7 +154,7 @@ fn create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Replaces `path` whole, so a crash never leaves half a file.
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let folder = path.parent().ok_or("no folder")?;
     let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
@@ -167,7 +173,7 @@ fn redirect_set_into(
     platform_id: &str,
     content: &Path,
     arguments: &mut [OsString],
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let folder = content.parent().ok_or("the disk has no folder")?;
     let staged_set = crate::zip_cartridge_stage::is_staged_copy(content);
     let note: SourceNote = if staged_set {
@@ -275,7 +281,9 @@ fn redirect_set_into(
         let text = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         replace(&receipt, &text).map_err(|e| format!("cannot write the receipt: {e}"))?;
     }
-    let started = if disks.len() == 1 {
+    // A PC-8801 game always starts from the set's own folder, which is what
+    // its disk writes are turned on for.
+    let started = if disks.len() == 1 && platform_id != floppy_set_stage::PC_8801 {
         set.join(&disks[0].path)
     } else {
         let name = playlist.file_name().ok_or("the disk has no name")?;
@@ -283,7 +291,8 @@ fn redirect_set_into(
         replace(&path, list.as_bytes()).map_err(|e| format!("cannot write the disk list: {e}"))?;
         path
     };
-    redirect_arguments(arguments, loaded, &started)
+    redirect_arguments(arguments, loaded, &started)?;
+    Ok(started)
 }
 
 fn redirect_into(root: &Path, content: &Path, arguments: &mut [OsString]) -> Result<(), String> {

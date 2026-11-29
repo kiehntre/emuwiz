@@ -1263,6 +1263,7 @@ pub(crate) fn spawn_retroarch_guarded(
     super::game_working_copy::redirect_for_launch(
         &command.selection.platform_id,
         &command.selection.content_path,
+        &command.selection.profile,
         &mut prepared.arguments,
     )
     .map_err(|detail| {
@@ -1414,43 +1415,6 @@ fn staged_launch_is_safe(
     }
 }
 
-/// Refuses a PC-8801 disk game whose saves the emulator would throw away.
-fn pc8801_saves_are_kept(
-    request: &RetroArchLaunchRequest,
-    content: &Path,
-    filesystem: &dyn ReadOnlyHostFilesystem,
-    environment: &DiscoveryEnvironment,
-) -> Result<(), String> {
-    if request.expected_platform_id != crate::floppy_set_stage::PC_8801 {
-        return Ok(());
-    }
-    let report = discover_retroarch_environment(filesystem, environment)
-        .map_err(|error| format!("RetroArch could not be inspected: {error}"))?;
-    let findings = super::pc8801_disk_saves::findings(
-        &report,
-        &request.profile,
-        environment,
-        content.file_stem().and_then(|stem| stem.to_str()),
-    );
-    if findings.is_empty() {
-        Ok(())
-    } else {
-        Err(findings.join("; "))
-    }
-}
-
-/// Readiness projection of [`pc8801_saves_are_kept`], from the same RetroArch
-/// scan. Pure, like [`apply_zipped_cartridge_save_safety`].
-pub fn apply_pc8801_save_safety(
-    plan: &mut super::planning::LaunchPlan,
-    findings_by_profile: &[(ProfileRef, Vec<String>)],
-) {
-    if plan.platform_id.as_deref() != Some(crate::floppy_set_stage::PC_8801) {
-        return;
-    }
-    apply_staged_save_findings(plan, findings_by_profile);
-}
-
 /// Every reason the staged-zip route is unsafe for this request; empty means
 /// safe. Problems that leave nothing else to inspect (not native, settings
 /// not found or unreadable) are reported alone.
@@ -1469,13 +1433,6 @@ fn staged_launch_findings(
 /// plan was built from), so readiness and Play agree. Pure: no file access,
 /// safe to call every frame. Other content is untouched.
 pub fn apply_zipped_cartridge_save_safety(
-    plan: &mut super::planning::LaunchPlan,
-    findings_by_profile: &[(ProfileRef, Vec<String>)],
-) {
-    apply_staged_save_findings(plan, findings_by_profile);
-}
-
-fn apply_staged_save_findings(
     plan: &mut super::planning::LaunchPlan,
     findings_by_profile: &[(ProfileRef, Vec<String>)],
 ) {
@@ -1862,16 +1819,12 @@ pub fn prepare_retroarch_launch_with_playlist(
             // install (whose child is the emulator itself, so the copy is
             // removed only after a confirmed exit) with explicit save and
             // state directories may use this route.
-            staged_launch_is_safe(request, filesystem, environment)
-                .and_then(|()| {
-                    pc8801_saves_are_kept(request, staged.path(), filesystem, environment)
-                })
-                .map_err(|detail| {
-                    preflight_error(
-                        LaunchPreflightErrorKind::ContentRequiresMount,
-                        format!("the game inside this archive cannot be launched: {detail}"),
-                    )
-                })?;
+            staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
+                preflight_error(
+                    LaunchPreflightErrorKind::ContentRequiresMount,
+                    format!("the game inside this archive cannot be launched: {detail}"),
+                )
+            })?;
             let mut staged_request = request.clone();
             staged_request.selected_content_path = staged.path().to_path_buf();
             // The ZIP's key was checked on staging's own handle (and staging

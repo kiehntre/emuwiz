@@ -421,7 +421,6 @@ pub(crate) fn cheat_discovery(
             diagnostics: Vec::new(),
         },
         zipped_save_findings: Vec::new(),
-        pc8801_save_findings: Vec::new(),
     }
 }
 
