@@ -1,0 +1,372 @@
+//! Whether two catalogue entry names can be two spellings of one release.
+//!
+//! Catalogues of one system list the same bytes under different naming
+//! conventions: `Tetris (World) (Rev 1)` in one, `Tetris Rev 1
+//! (1989)(Nintendo)(W)` in another. This comparison is asked only after each
+//! catalogue matched the same content cryptographically; it decides whether
+//! their names contradict each other, never what a file is.
+//!
+//! It only ever says "compatible" when the titles are equal and neither name
+//! carries an edition marker (revision, beta, hack, bad dump, alternate,
+//! compilation...) the other lacks. Anything it does not recognise counts as
+//! such a marker, so an unknown convention stays a disagreement.
+
+use std::collections::BTreeSet;
+
+/// Whether `a` and `b` name the same release; see the module documentation.
+pub fn compatible_release_names(a: &str, b: &str) -> bool {
+    if a == b || numbered_form_of(a, b) || numbered_form_of(b, a) {
+        return true;
+    }
+    let (Some(a), Some(b)) = (Release::parse(a), Release::parse(b)) else {
+        return false;
+    };
+    let optional_agree =
+        |x: &BTreeSet<String>, y: &BTreeSet<String>| x.is_empty() || y.is_empty() || x == y;
+    a.title == b.title
+        && a.markers == b.markers
+        && optional_agree(&a.regions, &b.regions)
+        && optional_agree(&a.languages, &b.languages)
+        && optional_agree(&a.video, &b.video)
+        // Two names of the year-and-publisher convention must agree on both.
+        && (a.year_publisher.is_none()
+            || b.year_publisher.is_none()
+            || a.year_publisher == b.year_publisher)
+        && !video_contradicts(&a, &b)
+        && !video_contradicts(&b, &a)
+}
+
+/// `numbered` is exactly `plain` with a release number in front, as some
+/// lists of the same catalogue publish it (`2921 - Game (USA)`).
+fn numbered_form_of(numbered: &str, plain: &str) -> bool {
+    let Some(prefix) = numbered
+        .strip_suffix(plain)
+        .and_then(|p| p.strip_suffix(" - "))
+    else {
+        return false;
+    };
+    let digits = prefix.strip_prefix('x').unwrap_or(prefix);
+    !plain.is_empty()
+        && prefix.len() == 4
+        && digits.len() >= 3
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A European-only video standard against a release only for 60 Hz regions.
+fn video_contradicts(video: &Release, regions: &Release) -> bool {
+    let only = |codes: &[&str]| {
+        !regions.regions.is_empty() && regions.regions.iter().all(|r| codes.contains(&r.as_str()))
+    };
+    (video.video.contains("pal") && only(&["us", "jp"]))
+        || (video.video.contains("ntsc") && only(&["eu"]))
+}
+
+#[derive(Debug, Default)]
+struct Release {
+    title: String,
+    regions: BTreeSet<String>,
+    languages: BTreeSet<String>,
+    video: BTreeSet<String>,
+    /// Everything else that is said about the release.
+    markers: BTreeSet<String>,
+    year_publisher: Option<(String, String)>,
+}
+
+impl Release {
+    fn parse(name: &str) -> Option<Self> {
+        let start = name.find(['(', '[']).unwrap_or(name.len());
+        let mut release = Self::default();
+        let mut title = name[..start].trim();
+        // A version written after the title is a marker, not part of it.
+        if let Some((head, last)) = title.rsplit_once(' ') {
+            let lower = last.to_ascii_lowercase();
+            let version = lower.strip_prefix('v').is_some_and(|v| {
+                v.starts_with(|c: char| c.is_ascii_digit())
+                    && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+            });
+            if version {
+                release.markers.insert(lower);
+                title = head.trim_end();
+            } else if let Some(head) = head
+                .strip_suffix(" Rev")
+                .filter(|_| lower.len() <= 2 && lower.chars().all(|c| c.is_ascii_alphanumeric()))
+            {
+                release.markers.insert(format!("rev {lower}"));
+                title = head.trim_end();
+            }
+        }
+        release.title = fold_title(title);
+        if release.title.is_empty() {
+            return None;
+        }
+        let groups = groups(&name[start..])?;
+        let year = groups
+            .iter()
+            .position(|(round, text)| *round && is_year(text));
+        for (index, (round, text)) in groups.iter().enumerate() {
+            let lower = text.to_ascii_lowercase();
+            if !*round {
+                if !lower.starts_with("aka ") && lower != "!" {
+                    release.markers.insert(format!("[{lower}]"));
+                }
+                continue;
+            }
+            match year {
+                // The publisher always follows the year.
+                Some(at) if index == at => {
+                    let publisher = groups.get(at + 1).filter(|(round, _)| *round);
+                    let (_, publisher) = publisher?;
+                    release.year_publisher = Some((lower, publisher.to_ascii_lowercase()));
+                }
+                Some(at) if index == at + 1 => {}
+                _ => release.note(&lower),
+            }
+        }
+        Some(release)
+    }
+
+    fn note(&mut self, group: &str) {
+        if ["ntsc", "pal"].contains(&group) {
+            self.video.insert(group.into());
+            return;
+        }
+        let words: Vec<&str> = group.split(',').map(str::trim).collect();
+        if let Some(found) = all(&words, region_word) {
+            self.regions
+                .extend(found.into_iter().flatten().map(|code| (*code).to_string()));
+            return;
+        }
+        // Two-letter codes: capitals are lost in the lowercase copy, so a
+        // code that could be a language or a country is a country only in the
+        // hyphenated, single-code convention of the year-and-publisher names.
+        if self.year_publisher.is_some() {
+            let codes: Vec<&str> = group.split('-').collect();
+            if let Some(found) = all(&codes, country_code) {
+                self.regions.extend(found.into_iter().map(String::from));
+                return;
+            }
+        }
+        let langs: Vec<&str> = words.iter().flat_map(|w| w.split('-')).collect();
+        if let Some(found) = all(&langs, language_code) {
+            self.languages.extend(found.into_iter().map(String::from));
+            return;
+        }
+        if [
+            "sgb enhanced",
+            "gb compatible",
+            "sgb enhanced, gb compatible",
+        ]
+        .contains(&group)
+        {
+            return;
+        }
+        self.markers.insert(group.to_string());
+    }
+}
+
+fn all<'a, T>(words: &[&'a str], read: impl Fn(&'a str) -> Option<T>) -> Option<Vec<T>> {
+    words.iter().map(|word| read(word)).collect()
+}
+
+fn region_word(word: &str) -> Option<&'static [&'static str]> {
+    Some(match word {
+        "usa" => &["us"],
+        "europe" => &["eu"],
+        "japan" => &["jp"],
+        "world" => &["us", "eu", "jp"],
+        "asia" => &["as"],
+        "australia" => &["au"],
+        "brazil" => &["br"],
+        "canada" => &["ca"],
+        "china" => &["cn"],
+        "france" => &["fr"],
+        "germany" => &["de"],
+        "italy" => &["it"],
+        "korea" => &["kr"],
+        "netherlands" => &["nl"],
+        "spain" => &["es"],
+        "sweden" => &["se"],
+        "taiwan" => &["tw"],
+        "united kingdom" | "uk" => &["gb"],
+        "hong kong" => &["hk"],
+        "russia" => &["ru"],
+        _ => return None,
+    })
+}
+
+fn country_code(code: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "us", "eu", "jp", "as", "au", "br", "ca", "cn", "fr", "de", "it", "kr", "nl", "es", "se",
+        "tw", "gb", "hk", "ru",
+    ];
+    CODES.iter().copied().find(|known| *known == code)
+}
+
+fn language_code(code: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "en", "fr", "de", "es", "it", "nl", "pt", "sv", "no", "da", "fi", "ja", "zh", "ko", "pl",
+        "ru",
+    ];
+    CODES.iter().copied().find(|known| *known == code)
+}
+
+fn is_year(text: &str) -> bool {
+    let year = text.split('-').next().unwrap_or("");
+    year.len() == 4
+        && (year.starts_with("19") || year.starts_with("20"))
+        && year[2..].chars().all(|c| c.is_ascii_digit() || c == 'x')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'x' || c == '-')
+}
+
+/// The `(..)` and `[..]` groups of `tail`, or `None` when they are not plain
+/// (nested, unclosed, or with other text between them).
+fn groups(tail: &str) -> Option<Vec<(bool, String)>> {
+    let mut found = Vec::new();
+    let mut rest = tail.trim_start();
+    while let Some(open) = rest.chars().next() {
+        let close = match open {
+            '(' => ')',
+            '[' => ']',
+            _ => return None,
+        };
+        let end = rest.find(close)?;
+        let text = &rest[1..end];
+        if text.is_empty() || text.contains(['(', '[']) {
+            return None;
+        }
+        found.push((open == '(', text.trim().to_string()));
+        rest = rest[end + 1..].trim_start();
+    }
+    Some(found)
+}
+
+/// Letters and digits only, lowercased, with a trailing article put back in
+/// front (`Legend of Zelda, The - Oracle` and `The Legend of Zelda - Oracle`
+/// fold alike). Letters of any script are kept.
+fn fold_title(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let (head, rest) = lower.split_once(" - ").unwrap_or((&lower, ""));
+    let article = ["the", "a", "an"]
+        .into_iter()
+        .find_map(|word| Some((word, head.strip_suffix(&format!(", {word}"))?)));
+    let joined = match article {
+        Some((word, head)) => format!("{word} {head} {rest}"),
+        None => format!("{head} {rest}"),
+    };
+    joined.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compatible_release_names as same;
+
+    #[test]
+    fn two_conventions_of_one_release_are_compatible() {
+        for (a, b) in [
+            (
+                "Elevator Action (USA, Europe)",
+                "Elevator Action (1991)(Taito)(EU-US)",
+            ),
+            (
+                "Nekketsu Koukou Soccer-bu - World Cup Hen (Japan)",
+                "Nekketsu Koukou Soccer-Bu - World Cup Hen (1991)(Technos)(JP)",
+            ),
+            (
+                "Pocket Bomberman (USA, Europe) (SGB Enhanced)",
+                "Pocket Bomber Man (1998)(Hudson)(EU-US)",
+            ),
+            (
+                "Custer's Revenge (USA)",
+                "Custer's Revenge (1982)(Mystique)(NTSC)",
+            ),
+            (
+                "Legend of X, The - Y (USA)",
+                "The Legend of X - Y (1993)(Z)(US)",
+            ),
+            (
+                "Tetris (World) (v1.1)",
+                "Tetris v1.1 (1989)(Nintendo)(JP-US-EU)",
+            ),
+            (
+                "Advanced Music Player (USA) (Unl) [b]",
+                "2921 - Advanced Music Player (USA) (Unl) [b]",
+            ),
+            (
+                "Driv3r (Europe) (Beta 1) [b]",
+                "x476 - Driv3r (Europe) (Beta 1) [b]",
+            ),
+            ("Radar (USA)", "Radar (1987)(Froggo)[aka Cruise Missile]"),
+        ] {
+            assert!(same(a, b) && same(b, a), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn titles_editions_and_regions_that_differ_stay_a_disagreement() {
+        for (a, b) in [
+            // Another title.
+            ("Radar (USA)", "Cruise Missile (1987)(Froggo)[aka Radar]"),
+            ("Pokemon - Red (USA)", "Pokemon - Blue (USA)"),
+            ("Sonic 2 (USA)", "Sonic (USA)"),
+            // Another region.
+            ("Game (USA)", "Game (1991)(Pub)(JP)"),
+            (
+                "Pocket Bomberman (Europe)",
+                "Pocket Bomber Man (1998)(Hudson)(EU-US)",
+            ),
+            ("Game (Japan)", "Game (USA)"),
+            // Another edition.
+            ("Game (USA) (Rev 1)", "Game (1991)(Pub)(US)"),
+            ("Game (USA) (Rev 1)", "Game (USA) (Rev 2)"),
+            ("Game (USA) (Beta)", "Game (1991)(Pub)(US)"),
+            ("Game (USA)", "Game (demo) (1991)(Pub)(US)"),
+            ("Game (USA) (Virtual Console)", "Game (1991)(Pub)(US)"),
+            ("Game (USA)", "Game v1.1 (1991)(Pub)(US)"),
+            ("Game (USA)", "Game Rev A (1991)(Pub)(US)"),
+            // Hacks, bad and alternate dumps, pirates, disc numbers.
+            ("Game (USA)", "Game (1991)(Pub)(US)[h]"),
+            ("Game (USA)", "Game (1991)(Pub)(US)[b]"),
+            ("Game (USA)", "Game (1991)(Pub)(US)[a]"),
+            (
+                "Asteroids (USA)",
+                "Asteroids (198x)(Atari - Sears)(NTSC)[p][no copyright]",
+            ),
+            ("Game (USA) (Disc 1)", "Game (USA) (Disc 2)"),
+            // Languages and video standards that contradict.
+            ("Game (Europe) (En,Fr)", "Game (1991)(Pub)(EU)(en-de)"),
+            ("Game (USA)", "Game (1991)(Pub)(PAL)"),
+            // One convention, another publisher or year.
+            ("Game (1991)(Pub)(US)", "Game (1991)(Other)(US)"),
+            ("Game (1991)(Pub)(US)", "Game (1992)(Pub)(US)"),
+            // Unparseable.
+            ("Game (USA", "Game (1991)(Pub)(US)"),
+            ("", "Game"),
+            ("(USA)", "(Japan)"),
+            ("2921 - Game (USA)", "Other (USA)"),
+            ("1942 - Game", "Game 2"),
+        ] {
+            assert!(!same(a, b) && !same(b, a), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn hostile_names_never_panic() {
+        for name in [
+            "",
+            "(",
+            "[",
+            ")",
+            "é(",
+            "ﬁ[é](é)",
+            "( )(1991)",
+            "v",
+            " v1",
+            "x0000 - ",
+        ] {
+            same(name, "Game (USA)");
+            same("Game (USA)", name);
+        }
+    }
+}

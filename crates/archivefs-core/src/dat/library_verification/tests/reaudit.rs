@@ -2151,6 +2151,86 @@ mod first_matching {
             );
         }
 
+        /// One file listed by two catalogues under different names: verified
+        /// as the same file only when the names cannot mean different
+        /// releases. Each catalogue's row keeps its own name, and the name to
+        /// show or rename to is not chosen for the person.
+        #[test]
+        fn compatible_names_of_one_file_verify_it_and_real_conflicts_do_not() {
+            let mut c = c64();
+            let listed = |names: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+                names.iter().map(|(n, body)| (n.to_string(), tape(body))).collect()
+            };
+            c.dats[0].2 = listed(&[
+                ("Elevator Action (USA, Europe)", "elevator"),
+                ("Racer (USA)", "racer"),
+                ("Game (USA) (Rev 1)", "revised"),
+                ("Title One (USA)", "titled"),
+                ("Hacked (USA)", "hacked"),
+            ]);
+            c.dats[1].2 = listed(&[
+                ("Elevator Action (1991)(Taito)(EU-US)", "elevator"),
+                ("Racer (1991)(Pub)(JP)", "racer"),
+                ("Game (1991)(Pub)(US)", "revised"),
+                ("Title Two (1991)(Pub)(US)", "titled"),
+                ("Hacked (1991)(Pub)(US)[h]", "hacked"),
+            ]);
+            c.dats[2].2 = listed(&[("Unrelated Misc", "misc")]);
+            c.dats[3].2 = listed(&[("Unrelated Sports", "sports")]);
+            c.write();
+            for (id, name, body) in [
+                (11, "elevator.tap", "elevator"),
+                (12, "racer.tap", "racer"),
+                (13, "revised.tap", "revised"),
+                (14, "titled.tap", "titled"),
+                (15, "hacked.tap", "hacked"),
+            ] {
+                c.f.add(id, name, Some(&tape(body)), Some(C64));
+            }
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let rows: Vec<(i64, String)> = c
+                .identity_rows()
+                .into_iter()
+                .filter(|(id, ..)| *id >= 11)
+                .map(|(id, source, ..)| (id, source))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![(11, "c64-adventure".into()), (11, "c64-arcade".into())],
+                "only the compatible names verify"
+            );
+            let notes: BTreeMap<i64, String> =
+                c.f.notes()
+                    .into_iter()
+                    .map(|n| (n.archive_id, n.reason))
+                    .collect();
+            for id in 12..=15 {
+                assert!(notes[&id].contains("disagree"), "{id}: {notes:?}");
+            }
+            let registry = c.registry();
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                &registry, &c.f,
+            ));
+            let db = Database::open_read_only(&c.f.db).unwrap();
+            let evidence = db.current_library_dat_evidence(&configured).unwrap();
+            assert!(evidence.exact.contains_key(&11) && !evidence.exact.contains_key(&12));
+            let named = db
+                .library_dat_identities_for_item(11)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| row.canonical.canonical_dat_name)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(named.len(), 2, "both names are kept: {named:?}");
+            let names = db
+                .verified_dat_names_for_archives(&[11], &configured)
+                .unwrap();
+            assert!(
+                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("disagree on the name")),
+                "{:?}",
+                names[&11].name
+            );
+        }
+
         #[test]
         fn a_not_listed_result_stops_holding_when_the_game_or_catalogues_change() {
             let c = c64();

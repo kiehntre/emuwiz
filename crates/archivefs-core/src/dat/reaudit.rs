@@ -1224,7 +1224,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
-    if distinct.len() > 1 || distinct.contains(&None) {
+    if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
             "The catalogues disagree: {}",
             named
@@ -1284,6 +1284,43 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
     Settled::NotListed(Box::new((*first).clone()))
+}
+
+/// Whether catalogues that use different names for a game name one release:
+/// every one of them matched the game by SHA-1 or SHA-256 and no two names
+/// contradict each other ([`compatible_release_names`]). Each catalogue's row
+/// keeps its own name. A weaker match or any contradiction (title, region,
+/// revision, hack, bad or alternate dump...) stays a disagreement; whether
+/// they all read the same content is checked by the caller.
+///
+/// [`compatible_release_names`]: super::release_names::compatible_release_names
+fn one_release(seen: &[Seen]) -> bool {
+    let mut names = Vec::new();
+    for answer in seen {
+        match answer {
+            Seen::Verified(identity) => {
+                let DatVerificationState::VerifiedSingleMatch { algorithm } =
+                    &identity.verification_state
+                else {
+                    return false;
+                };
+                let (true, Some(name)) = (
+                    ["SHA-1", "SHA-256"].contains(&algorithm.as_str()),
+                    identity.canonical.canonical_dat_name.as_deref(),
+                ) else {
+                    return false;
+                };
+                names.push(name);
+            }
+            Seen::Probable(_) => return false,
+            _ => {}
+        }
+    }
+    names.iter().enumerate().all(|(index, a)| {
+        names[index + 1..]
+            .iter()
+            .all(|b| super::release_names::compatible_release_names(a, b))
+    })
 }
 
 /// Whether two results were read from the same content of the same file
