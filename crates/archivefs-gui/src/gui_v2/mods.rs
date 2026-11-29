@@ -7,8 +7,12 @@
 use std::{
     path::Path,
     sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
 };
 
+use archivefs_core::cheat_finder::finder::{FinderArgs, Mode};
+use archivefs_core::cheat_finder::lane::{self, FinderLane, Refused};
+use archivefs_core::cheat_finder::profiles::Profile;
 use archivefs_core::mod_history::{ModHistory, ModReceiptSummary};
 use eframe::egui;
 
@@ -50,9 +54,390 @@ pub(super) struct ModsPageState {
     history_loaded: bool,
     history_worker: Option<Receiver<Result<ModHistory, String>>>,
     activity_id: Option<u64>,
+    /// The Cheat Finder slot: at most one session, running or closing.
+    /// Only the slot functions below put a session in or take it out.
+    finder: Option<FinderLane>,
+    /// The Cheat Finder page, kept with its session so leaving and
+    /// reopening the page shows the same search.
+    finder_page: Option<super::cheat_finder_page::FinderPage>,
+    /// The last session number given; never reused, so an event from an
+    /// earlier session can never match the current one.
+    finder_sessions: u64,
+    /// Stop was asked for the session in the slot (it is closing).
+    finder_stopping: bool,
+    /// The Activity entry for a session closed by leaving its page; it gets
+    /// the closing report.
+    finder_close_job: Option<u64>,
+    /// Whether "Find a value myself" is offered, per game: its launched
+    /// core matches a finder profile. Read only; an answer is kept for the
+    /// game, a "could not tell yet" is asked again after a short wait.
+    finder_offer: Option<(i64, FinderOffer)>,
+    /// The offer check running off the GUI thread, and for which game.
+    finder_offer_check: Option<(i64, Receiver<Option<bool>>)>,
+    /// The game the offer path last re-checked the RetroArch install for
+    /// (once per game, not on every retry).
+    finder_offer_revalidated: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinderOffer {
+    Yes,
+    No,
+    /// The launch check could not say yet; ask again from this moment.
+    RetryAt(Instant),
+}
+
+/// How long a "could not tell yet" offer check waits before it runs again.
+pub(super) const FINDER_OFFER_RETRY: Duration = Duration::from_secs(5);
+
+/// How long closing EmuWiz waits for a finder session to close: the
+/// finder's own quit and one-SIGTERM waits, plus time for a request that
+/// is still being answered.
+const FINDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ModsPageState {
+    /// Test only: puts a finder session into the slot, as G3's page will.
+    #[cfg(test)]
+    pub(super) fn set_finder_for_test(&mut self, finder: FinderLane) {
+        self.finder = Some(finder);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_finder(&self) -> bool {
+        self.finder.is_some()
+    }
+
+    /// EmuWiz is closing: close the finder session, if any, through its
+    /// normal quit path and wait for it, so RetroArch never outlives the
+    /// app unreported. Anything kept is logged, never deleted here.
+    /// Returns the line it logged (`None` when there was no session).
+    pub(super) fn shutdown_finder(&mut self) -> Option<String> {
+        let finder = self.finder.take()?;
+        if finder.ended() {
+            let text = "cheat finder: its session had already closed before EmuWiz exited";
+            log::info!("{text}");
+            return Some(text.to_string());
+        }
+        let text = match finder.shutdown(lane::close_wait() + FINDER_EXIT_WAIT) {
+            Some(closing) if closing.json["scratch_removed"] == true => {
+                let text = format!("cheat finder closed with EmuWiz: {}", closing.text);
+                log::info!("{text}");
+                text
+            }
+            Some(closing) => {
+                let text = format!("cheat finder closed with EmuWiz: {}", closing.text);
+                log::warn!("{text}");
+                text
+            }
+            None => {
+                let text = "cheat finder: still closing when EmuWiz exited; its scratch folder \
+                            is kept and will be reported as left over"
+                    .to_string();
+                log::warn!("{text}");
+                text
+            }
+        };
+        Some(text)
+    }
+
+    // ---- Cheat Finder slot (Tier A) ----
+    //
+    // The slot never holds two sessions: a start is refused while it holds
+    // one (running or closing). A session leaves the slot only after the
+    // lane has reported its end, which it sends after the normal quit path
+    // (QUIT, at most one SIGTERM, then the scratch folder discarded, or kept
+    // and reported). Stop, leaving the page and finishing all ask for that
+    // path; closing the window waits for it (`shutdown_finder`); dropping
+    // the lane asks for it too.
+
+    /// True while the slot holds a session that has not ended.
+    pub(super) fn finder_running(&self) -> bool {
+        self.finder.as_ref().is_some_and(|f| !f.ended())
+    }
+
+    /// True when the "Find a value myself" check must run for `game`: the
+    /// Cheats tab is open and it has not run for this game yet.
+    pub(super) fn finder_offer_needed(&self, game: i64, now: Instant) -> bool {
+        if self.tab != Tab::Cheats
+            || self
+                .finder_offer_check
+                .as_ref()
+                .is_some_and(|(g, _)| *g == game)
+        {
+            return false;
+        }
+        match self.finder_offer {
+            Some((g, FinderOffer::RetryAt(at))) if g == game => now >= at,
+            Some((g, _)) => g != game,
+            None => true,
+        }
+    }
+
+    /// `offered`: the check's answer, or `None` when it could not tell yet
+    /// (for example the game's launch check has not finished).
+    pub(super) fn set_finder_offer(&mut self, game: i64, offered: Option<bool>, now: Instant) {
+        let offer = match offered {
+            Some(true) => FinderOffer::Yes,
+            Some(false) => FinderOffer::No,
+            None => FinderOffer::RetryAt(now + FINDER_OFFER_RETRY),
+        };
+        self.finder_offer = Some((game, offer));
+    }
+
+    /// True once per game: the offer path may re-check the RetroArch
+    /// install before its first check for this game.
+    pub(super) fn take_finder_offer_revalidate(&mut self, game: i64) -> bool {
+        let first = self.finder_offer_revalidated != Some(game);
+        self.finder_offer_revalidated = Some(game);
+        first
+    }
+
+    /// Runs the offer `check` on its own thread; the answer is read by
+    /// [`Self::poll_finder_offer`]. Never waits. A check for another game
+    /// still running is forgotten (its answer is never used).
+    pub(super) fn start_finder_offer_check(
+        &mut self,
+        game: i64,
+        check: impl FnOnce() -> Option<bool> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cheat-finder-offer".into())
+            .spawn(move || {
+                let _ = tx.send(check());
+            });
+        match spawned {
+            Ok(_) => self.finder_offer_check = Some((game, rx)),
+            Err(e) => {
+                log::warn!("cheat finder: could not start the offer check: {e}");
+                self.set_finder_offer(game, None, Instant::now());
+            }
+        }
+    }
+
+    /// Reads a finished offer check, if any. Returns true while one is still
+    /// running (the caller repaints to look again).
+    pub(super) fn poll_finder_offer(&mut self, now: Instant) -> bool {
+        let Some((game, rx)) = &self.finder_offer_check else {
+            return false;
+        };
+        let game = *game;
+        let answer = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return true,
+            Ok(answer) => answer,
+            // The check ended without an answer: ask again later.
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.finder_offer_check = None;
+        self.set_finder_offer(game, answer, now);
+        false
+    }
+
+    fn finder_offered(&self, game: Option<i64>) -> bool {
+        matches!((self.finder_offer, game), (Some((g, FinderOffer::Yes)), Some(id)) if g == id)
+    }
+
+    /// A library reload renamed games: the running search and the offer
+    /// follow the route to the current copy.
+    pub(super) fn remap_finder_game(&mut self, resolve: impl Fn(i64) -> i64) {
+        if let Some(page) = &mut self.finder_page {
+            page.game = resolve(page.game);
+        }
+        if let Some((game, _)) = &mut self.finder_offer {
+            *game = resolve(*game);
+        }
+    }
+
+    /// True once Stop was asked for the session in the slot.
+    pub(super) fn finder_stopping(&self) -> bool {
+        self.finder_running() && self.finder_stopping
+    }
+
+    /// The game whose session is open, if any.
+    pub(super) fn finder_game(&self) -> Option<i64> {
+        self.finder_running()
+            .then(|| self.finder_page.as_ref().map(|p| p.game))
+            .flatten()
+    }
+
+    pub(super) fn finder_page(&self) -> Option<&super::cheat_finder_page::FinderPage> {
+        self.finder_page.as_ref()
+    }
+
+    /// Opens the page for `game`: the page kept for it, or a new one. Never
+    /// replaces the page of a session that is still open for another game.
+    pub(super) fn open_finder_page(
+        &mut self,
+        game: i64,
+        availability: impl FnOnce() -> super::cheat_finder_page::Availability,
+    ) -> Result<(), i64> {
+        match &self.finder_page {
+            Some(page) if page.game == game => Ok(()),
+            Some(page) if self.finder_running() => Err(page.game),
+            _ => {
+                self.finder_page = Some(super::cheat_finder_page::FinderPage::new(
+                    game,
+                    availability(),
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Drops the page so the next opening checks the launch again. Only
+    /// when no session is open.
+    pub(super) fn forget_finder_page(&mut self) {
+        if !self.finder_running() {
+            self.finder_page = None;
+        }
+    }
+
+    /// Starts a session into the empty slot.
+    fn start_finder(
+        &mut self,
+        args: FinderArgs,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<u64, String> {
+        self.start_finder_lane(|session| FinderLane::start(session, args, wake))
+    }
+
+    /// The one place a session enters the slot: refused while the slot holds
+    /// one, so it never holds two and none is dropped without its close.
+    fn start_finder_lane(&mut self, lane: impl FnOnce(u64) -> FinderLane) -> Result<u64, String> {
+        if self.finder.is_some() {
+            return Err("A Cheat Finder session is still open. Stop it first.".into());
+        }
+        self.finder_sessions += 1;
+        let session = self.finder_sessions;
+        self.finder = Some(lane(session));
+        self.finder_stopping = false;
+        Ok(session)
+    }
+
+    /// Test only: what a start does, with a lane over a fake session.
+    #[cfg(test)]
+    pub(super) fn start_finder_for_test(
+        &mut self,
+        lane: impl FnOnce(u64) -> FinderLane,
+    ) -> Result<u64, String> {
+        let started = self.start_finder_lane(lane);
+        if let (Ok(session), Some(page)) = (&started, &mut self.finder_page) {
+            page.started_as(*session);
+        }
+        started
+    }
+
+    /// Stop / leaving the page / finishing: the normal quit path. The
+    /// session stays in the slot until it reports its end.
+    pub(super) fn stop_finder(&mut self) {
+        if let Some(finder) = &mut self.finder {
+            finder.close();
+            self.finder_stopping = true;
+            // Whoever pressed Stop (the page, the leave question, "Stop it"
+            // elsewhere), the page now waits for the end.
+            if let Some(page) = &mut self.finder_page
+                && page.session == Some(finder.session())
+            {
+                page.stopping();
+            }
+        }
+    }
+
+    /// A click on the Cheat Finder page. `args` builds the start (read-only
+    /// launch check); it is called only when the page asks to start.
+    pub(super) fn finder_act(
+        &mut self,
+        action: super::cheat_finder_page::Action,
+        args: impl FnOnce(&'static Profile, Mode) -> Result<FinderArgs, String>,
+        wake: impl Fn() + Send + 'static,
+    ) {
+        let Some(page) = &mut self.finder_page else {
+            return;
+        };
+        let Some(effect) = page.act(action) else {
+            return;
+        };
+        self.apply_finder_effect(effect, args, wake);
+    }
+
+    fn apply_finder_effect(
+        &mut self,
+        effect: super::cheat_finder_page::Effect,
+        args: impl FnOnce(&'static Profile, Mode) -> Result<FinderArgs, String>,
+        wake: impl Fn() + Send + 'static,
+    ) {
+        use super::cheat_finder_page::Effect;
+        match effect {
+            Effect::Start { profile, mode } => {
+                let started = args(profile, mode).and_then(|args| self.start_finder(args, wake));
+                if let Some(page) = &mut self.finder_page {
+                    match started {
+                        Ok(session) => page.started_as(session),
+                        Err(why) => page.refused(why),
+                    }
+                }
+            }
+            Effect::Send(cmd) => {
+                let sent = match &mut self.finder {
+                    Some(finder) => finder.send(cmd),
+                    None => Err(Refused::Ended),
+                };
+                if let (Err(why), Some(page)) = (sent, &mut self.finder_page) {
+                    page.refused(match why {
+                        Refused::Starting => "The game is still starting.",
+                        Refused::Busy => "The last answer is still being worked out.",
+                        Refused::Ended | Refused::UseClose => "The game window is closed.",
+                        Refused::Closing => "The game is closing.",
+                    });
+                }
+            }
+            Effect::Close => self.stop_finder(),
+        }
+    }
+
+    /// The Activity entry that gets the closing report of the session now
+    /// closing (leaving the page with "Close the game").
+    pub(super) fn set_finder_close_job(&mut self, job: u64) {
+        self.finder_close_job = Some(job);
+    }
+
+    /// Hands the session's events to the page, runs the page's follow-up,
+    /// and empties the slot once the session has ended (its end event has
+    /// been read, so its close has finished). The end is logged (a kept
+    /// folder as a warning, with its path) and returned.
+    pub(super) fn poll_finder(&mut self) -> Option<FinderEnd> {
+        let finder = self.finder.as_mut()?;
+        let events = finder.poll();
+        let mut end = None;
+        for event in events {
+            if let Some(e) = FinderEnd::of(&event) {
+                if e.kept {
+                    log::warn!("cheat finder: {}", e.summary);
+                } else {
+                    log::info!("cheat finder: {}", e.summary);
+                }
+                end = Some(FinderEnd {
+                    job: self.finder_close_job.take(),
+                    game: self.finder_page.as_ref().map(|p| p.game),
+                    ..e
+                });
+            }
+            let follow = self
+                .finder_page
+                .as_mut()
+                .and_then(|page| page.on_event(event));
+            if let Some(effect) = follow {
+                self.apply_finder_effect(effect, |_, _| Err("not a start".into()), || {});
+            }
+        }
+        if self.finder.as_ref().is_some_and(FinderLane::ended) {
+            // Ended: the lane's thread has closed the session already, so
+            // dropping it here closes nothing twice.
+            self.finder = None;
+        }
+        end
+    }
+
     pub(super) fn poll(&mut self) -> bool {
         let local_changed = self.local.poll() | self.discovery.poll();
         let Some(worker) = &self.history_worker else {
@@ -114,6 +499,67 @@ impl ModsPageState {
 
     pub(super) fn activation_open(&self) -> bool {
         self.tab == Tab::Activation
+    }
+}
+
+/// "Find a value myself": only when the launched core matches a finder
+/// profile. Opens the Cheat Finder page; it never starts a game by itself.
+fn finder_entry(ui: &mut egui::Ui, state: &ModsPageState, game: Option<i64>) -> Option<Route> {
+    let id = game?;
+    if !state.finder_offered(game) {
+        return None;
+    }
+    ui.strong("Cheat Finder");
+    ui.label(
+        "Find the place in memory that holds something you see in the game, like your \
+         lives. It only looks: nothing in the game, its saves or its settings is changed.",
+    );
+    let label = if state.finder_game() == Some(id) {
+        "Back to my search"
+    } else {
+        "Find a value myself"
+    };
+    let open = super::pages::primary(ui, label);
+    ui.separator();
+    open.then_some(Route::CheatFinder(id))
+}
+
+/// How a session ended, for the log and the Activity list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FinderEnd {
+    /// The Activity entry waiting for it, if the page was left.
+    pub job: Option<u64>,
+    /// The game whose session it was.
+    pub game: Option<i64>,
+    /// The engine's own closing words (with the kept folder's path).
+    pub summary: String,
+    /// The folder was kept, or the engine did not say it was removed.
+    pub kept: bool,
+}
+
+impl FinderEnd {
+    fn of(event: &lane::LaneEvent) -> Option<Self> {
+        use lane::LaneEvent;
+        let (summary, kept) = match event {
+            LaneEvent::Ended { closing, .. } => (
+                closing.text.clone(),
+                closing.json["scratch_removed"] != true,
+            ),
+            LaneEvent::StartFailed { failure, .. } => match &failure.closing {
+                Some(closing) => (
+                    format!("{} {}", failure.reason, closing.text),
+                    closing.json["scratch_removed"] != true,
+                ),
+                None => (failure.reason.clone(), false),
+            },
+            _ => return None,
+        };
+        Some(Self {
+            job: None,
+            game: None,
+            summary,
+            kept,
+        })
     }
 }
 
@@ -235,6 +681,9 @@ pub(super) fn show_mods_page(
                         destination = workflows.show_texture_packs(ui, selected_game, activity).or(destination.take());
                     }
                     Tab::Cheats => {
+                        if let Some(route) = finder_entry(ui, state, game_id) {
+                            destination = Some(route);
+                        }
                         destination = workflows.show_cheats(ui, selected_game, activity).or(destination.take());
                         show_cheatbase(ui, &mut state.cheatbase, selected_game);
                     }

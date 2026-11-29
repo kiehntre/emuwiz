@@ -999,9 +999,10 @@ fn problems_guidance_is_neutral_helpful_and_evidence_driven() {
 
 #[test]
 fn every_existing_page_still_answers_and_none_repeat_browse_first() {
+    // Duplicates and Cheat Finder have no pre-engine message.
     for page in all_pages()
         .into_iter()
-        .filter(|p| *p != GuidancePage::Duplicates)
+        .filter(|p| !matches!(p, GuidancePage::Duplicates | GuidancePage::CheatFinder))
     {
         let tip = old(page, |_| {});
         if page != GuidancePage::Home {
@@ -1067,7 +1068,10 @@ fn exactly_one_legacy_message_applies_to_every_page_and_evidence_combination() {
                                         .count();
                                     // Exactly one pre-engine message applies to every page
                                     // that has one, whatever the evidence: no ties, no gaps.
-                                    let expected = usize::from(page != GuidancePage::Duplicates);
+                                    let expected = usize::from(!matches!(
+                                        page,
+                                        GuidancePage::Duplicates | GuidancePage::CheatFinder
+                                    ));
                                     assert_eq!(legacy, expected, "{page:?} {evidence:?}");
                                 }
                             }
@@ -1163,7 +1167,8 @@ fn the_catalogue_has_the_42_designed_scripts_their_variants_and_the_35_legacy_ke
     assert!(r.design_numbers_duplicated.is_empty(), "{r}");
     assert_eq!(r.design_variants, 5, "{r}");
     assert_eq!(r.legacy, 35, "{r}");
-    assert_eq!(r.total, 42 + 5 + 35);
+    // Plus the Cheat Finder page's own script, outside the numbered set.
+    assert_eq!(r.total, 42 + 5 + 35 + 1);
     // Every pre-engine message key survives with the same identity.
     for key in LEGACY_KEYS {
         let legacy = script(key);
@@ -1445,7 +1450,7 @@ fn the_voice_guide_is_respected() {
 
 // --- Helpers ----------------------------------------------------------------------------------
 
-fn all_pages() -> [GuidancePage; 24] {
+fn all_pages() -> [GuidancePage; 25] {
     use GuidancePage as P;
     [
         P::Home,
@@ -1472,6 +1477,7 @@ fn all_pages() -> [GuidancePage; 24] {
         P::Advanced,
         P::Settings,
         P::Duplicates,
+        P::CheatFinder,
     ]
 }
 
@@ -1505,4 +1511,22 @@ fn is_eligible(
 #[ignore = "development report, prints to stdout"]
 fn print_catalogue_report() {
     println!("{}", report(CATALOGUE));
+}
+
+#[test]
+fn the_cheat_finder_page_says_its_search_only_reads() {
+    let mut context = GuidanceContext::new(GuidancePage::CheatFinder);
+    // No evidence, no message: nothing is invented.
+    assert!(GuidanceState::default().select(&context).is_none());
+    super::add_cheat_finder(&mut context);
+    let tip = GuidanceState::default()
+        .select(&context)
+        .expect("the page's script applies");
+    assert!(tip.message.contains("only reads"), "{}", tip.message);
+    assert!(tip.message.contains("does not change"), "{}", tip.message);
+    // It never appears on another page.
+    let mut mods = GuidanceContext::new(GuidancePage::CheatsMods);
+    super::add_cheat_finder(&mut mods);
+    let other = GuidanceState::default().select(&mods);
+    assert!(other.is_none_or(|t| !t.message.contains("Cheat Finder only reads")));
 }

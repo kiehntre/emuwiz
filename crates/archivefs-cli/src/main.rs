@@ -84,6 +84,7 @@ use archivefs_core::{
 use serde::Serialize;
 
 mod bsfree;
+mod cheat_finder;
 mod cheat_reconcile;
 mod cheat_source;
 mod cheatbase;
@@ -125,7 +126,11 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
+            // Never panics: after the terminal closes (SIGHUP) stderr fails
+            // with EIO, and a panic here, inside a close step or a Drop,
+            // aborted the process and skipped the cleanup that was running.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{}: {}", record.level(), record.args());
         }
     }
 
@@ -175,7 +180,10 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// asked to do: deleting, clearing and switching change only its own
 /// `launch-diagnostics` folder, so starting it never opens the Undo seal
 /// store, the writer registry in the data directory or the library database.
-/// `memory-cards` likewise: it reads memory cards and creates only new files
+/// `cheat-finder` likewise: it reads a running game's memory in its own
+/// scratch session (a copy of the game, settings and saves) and writes only
+/// that session folder, which it removes again; it never opens the library
+/// database. `memory-cards` likewise: it reads memory cards and creates only new files
 /// (backups, exported saves, new cards); it never opens the library database
 /// and never writes a rename journal or seal. `recovery` likewise: it reads a
 /// game file and creates or removes only its own prepared copies.
@@ -196,6 +204,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "launch-history"
             | "saves"
             | "memory-cards"
+            | "cheat-finder"
             | "recovery"
             | "continuity"
             | "collection"
@@ -225,7 +234,10 @@ fn main() -> ExitCode {
             })
             .ok(),
         StartupRegistration::Writer => writer_gate::register_at_startup()
-            .map_err(|error| eprintln!("emuwiz-cli: {error}"))
+            .map_err(|error| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+            })
             .ok(),
     };
     if env::args().nth(1).as_deref() == Some("--r2-operator") {
@@ -234,7 +246,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("emuwiz-cli: {error}");
+            // Never panics, as in StderrLogger::log.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
             ExitCode::FAILURE
         }
     }
@@ -352,6 +366,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
+        "cheat-finder" => cheat_finder::run(args.collect())?,
         "recovery" => recovery::run(args.collect())?,
         "continuity" => continuity::run(args.collect())?,
         "collection" => collection::run(args.collect())?,
@@ -7578,6 +7593,7 @@ mod tests {
             &["inspect", "/x"],
             &["saves", "list"],
             &["memory-cards", "import", "/card", "/save", "/new"],
+            &["cheat-finder", "find", "--profile", "spectrum-48k-fuse"],
             &["recovery", "prepare", "/game.zip", "--system", "AmigaCD32"],
             &["continuity", "snapshot", "0123abcd"],
             &["collection", "reconcile", "--json"],
