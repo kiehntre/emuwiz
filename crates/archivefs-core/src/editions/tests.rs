@@ -1742,7 +1742,7 @@ fn a_choice_waits_quietly_while_its_game_has_no_other_version() {
         edition,
         created_at: String::new(),
     };
-    let alone = build_index(&all[1..], &dat, Options::default(), &[pin.clone()]);
+    let alone = build_index(&all[1..], &dat, Options::default(), std::slice::from_ref(&pin));
     assert!(alone.pin_problems.is_empty());
     let gone = build_index(&all[..1], &dat, Options::default(), &[pin]);
     assert_eq!(gone.pin_problems.len(), 1);

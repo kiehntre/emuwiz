@@ -542,7 +542,7 @@ fn turning_the_view_off_or_reloading_stops_the_work_without_failing_it() {
     let context = egui::Context::default();
     let mut app = app_at(&context, &folder.path().join("editions.json"), ON);
     let old = app.library.edition_sources.clone().unwrap();
-    let mut work = |app: &mut App| {
+    let work = |app: &mut App| {
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         app.one_per_game.job = Some(Job {
