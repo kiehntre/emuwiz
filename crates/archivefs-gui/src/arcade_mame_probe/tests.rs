@@ -1,18 +1,30 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+
+/// Writes a script to run, from a process of its own. If this process wrote
+/// it, a process another test starts at that moment would hold a copy of the
+/// writable descriptor until it execs, and running the script meanwhile fails
+/// with "Text file busy" (ETXTBSY, issue #479).
+fn write_script(path: &Path, body: &str) {
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut writer.stdin.take().unwrap(), body.as_bytes()).unwrap();
+    assert!(writer.wait().unwrap().success());
+}
 
 /// A stand-in for MAME (never the real program): answers `-listxml` with the
 /// given machine body and `-verifyroms` with the given text.
 fn fake(dir: &Path, name: &str, machine_inner: &str, mach_attrs: &str, verify: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(
+    write_script(
         &path,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$*\" in\n*-listxml*) cat <<'XML'\n<mame><machine name=\"gam\" {mach_attrs}><driver status=\"good\" emulation=\"good\"/>{machine_inner}</machine></mame>\nXML\n;;\n*-verifyroms*) cat <<'V'\n{verify}\nV\n;;\nesac\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -68,12 +80,10 @@ fn first_lookup_is_checking_off_thread_and_then_resolves_to_ready() {
     let root = tempfile::tempdir().unwrap();
     // A slow stand-in proves the first call returns immediately.
     let exe = root.path().join("slow");
-    std::fs::write(
+    write_script(
         &exe,
         "#!/bin/sh\nsleep 1\ncase \"$*\" in *-listxml*) echo '<mame><machine name=\"gam\"><driver status=\"good\" emulation=\"good\"/></machine></mame>';; *) echo 'romset gam is good';; esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let dir = set_dir(root.path());
     let started = Instant::now();
     let first = lookup_with(&exe, &dir, &[], &[]).unwrap();
@@ -165,8 +175,7 @@ fn files_unsafe_names_and_non_set_paths_are_never_probed() {
     // A stand-in that records every call: it must never run.
     let log = root.path().join("calls");
     let exe = root.path().join("spy");
-    std::fs::write(&exe, format!("#!/bin/sh\necho x >> {}\n", log.display())).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&exe, &format!("#!/bin/sh\necho x >> {}\n", log.display()));
     let file = root.path().join("gam.zip");
     std::fs::write(&file, b"z").unwrap();
     assert!(lookup_with(&exe, &file, &[], &[]).is_none());
@@ -398,8 +407,7 @@ fn peek_never_starts_a_probe() {
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls");
     let exe = root.path().join("spy");
-    std::fs::write(&exe, format!("#!/bin/sh\necho x >> {}\n", log.display())).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&exe, &format!("#!/bin/sh\necho x >> {}\n", log.display()));
     let dir = set_dir(root.path());
     let (extras, diagnostics) = (Vec::new(), Vec::new());
     assert!(lookup_inner(&exe, &dir, &extras, &diagnostics, false).is_none());
@@ -417,15 +425,13 @@ fn a_set_blocked_by_its_bios_setting_is_checked_again_once_corrected() {
     // and verify reports only a file of the non-default BIOS version missing.
     let bios = r#"<biosset name="euro"/><biosset name="us"/><rom name="sp-s2.sp1" bios="euro" size="131072"/><rom name="sp-u2.sp1" bios="us" size="131072"/>"#;
     let exe = root.path().join("m");
-    std::fs::write(
+    write_script(
         &exe,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$*\" in\n*-showconfig*) printf 'readconfig 1\\ninipath {}\\nbios \\n' ;;\n*-listxml*) cat <<'XML'\n<mame><machine name=\"gam\" romof=\"neogeo\"><driver status=\"good\" emulation=\"good\"/>{bios}</machine></mame>\nXML\n;;\n*-verifyroms*) cat <<'V'\ngam         : sp-u2.sp1 (131072 bytes) - NOT FOUND (neogeo)\nromset gam [neogeo] is bad\nV\n;;\nesac\n",
             ini.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let dir = set_dir(root.path());
     let id: Id = (exe.clone(), dir.clone(), Vec::new());
     let first = settle(&exe, &dir, &[]);
