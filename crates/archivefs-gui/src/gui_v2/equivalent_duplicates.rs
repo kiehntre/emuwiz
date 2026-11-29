@@ -424,8 +424,7 @@ impl App {
         self.equiv.optical = None;
         self.equiv.n64 = None;
         self.equiv.selected = None;
-        self.duplicate_report = None;
-        self.problem_summary = None;
+        self.forget_duplicate_results();
     }
 
     pub(super) fn equivalent_failed(&mut self, error: &str) {

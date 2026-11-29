@@ -77,7 +77,7 @@
 //! - CUE/GDI ownership: [`crate::ingestion::cue_bin::resolve_cue_all_files`]
 //!   / [`crate::ingestion::gdi::resolve_gdi_all_tracks`] - the same parsers
 //!   `playing_library::matching` uses, no second CUE/GDI parser.
-//! - M3U ownership: [`crate::platform_evidence_fusion::cue_m3u_parsing::parse_m3u_references`] -
+//! - Dependencies (sheets, playlists, links): [`super::duplicate_dependencies`] -
 //!   the same parser, no second M3U parser.
 //!
 //! What is genuinely new: grouping candidates by full-file SHA-256 without
@@ -103,11 +103,11 @@ use crate::identity_source::hashing::{
 };
 use crate::ingestion::cue_bin::resolve_cue_all_files;
 use crate::ingestion::gdi::resolve_gdi_all_tracks;
-use crate::platform_evidence_fusion::cue_m3u_parsing::{MAX_PARSE_BYTES, parse_m3u_references};
 use crate::safe_read::TrustedRoots;
 use crate::safe_read::open_bounded_read;
 
 use super::duplicate::{DuplicateHashCache, DuplicatePairClassification, prove_duplicate_content};
+use super::duplicate_dependencies::{Dependencies, Ownership, is_descriptor};
 use super::duplicate_storage::{
     FileStorage, StorageClass, StorageMap, StorageRefusal, check_keeper_before_move,
     physically_recoverable,
@@ -778,152 +778,6 @@ fn launcher_companions(path: &Path) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// Every structural launcher-to-companion relationship among `candidates`:
-/// companion path -> the set of launcher paths (CUE, GDI, or M3U) among
-/// the candidates that structurally require it. Built only from the
-/// existing CUE/GDI/M3U parsers - never from basename or directory
-/// proximity, and only among files actually present in `candidates`.
-fn build_ownership_map(candidates: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
-    let mut owners: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-    // A remote descriptor is never opened.
-    let map = StorageMap::load();
-    for candidate in candidates.iter().filter(|path| {
-        map.class_of(path).is_comparable()
-            && named_link_target(path).is_none_or(|target| map.class_of(&target).is_comparable())
-    }) {
-        if let Some(companions) = launcher_companions(candidate) {
-            for companion in companions {
-                owners
-                    .entry(companion)
-                    .or_default()
-                    .insert(candidate.clone());
-            }
-        }
-        let extension = candidate
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(str::to_ascii_lowercase);
-        if extension.as_deref() != Some("m3u") && extension.as_deref() != Some("m3u8") {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(candidate) else {
-            continue;
-        };
-        if contents.len() > MAX_PARSE_BYTES {
-            continue;
-        }
-        for reference in parse_m3u_references(candidate, &contents) {
-            let Some(resolved) = reference.resolved else {
-                continue;
-            };
-            owners
-                .entry(resolved.clone())
-                .or_default()
-                .insert(candidate.clone());
-            if let Some(disc_companions) = launcher_companions(&resolved) {
-                for disc_companion in disc_companions {
-                    owners
-                        .entry(disc_companion)
-                        .or_default()
-                        .insert(candidate.clone());
-                }
-            }
-        }
-    }
-    owners
-}
-
-/// Extensions whose file only means something together with its companions.
-const DESCRIPTOR_EXTENSIONS: &[&str] = &["cue", "gdi", "m3u", "m3u8", "ccd", "mds", "toc"];
-/// Companions tied to a same-named descriptor rather than named inside one.
-const PAIRED_EXTENSIONS: &[(&str, &str)] = &[
-    ("img", "ccd"),
-    ("sub", "ccd"),
-    ("mdf", "mds"),
-    ("bin", "toc"),
-];
-
-fn lower_extension(path: &Path) -> String {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-fn is_descriptor(path: &Path) -> bool {
-    DESCRIPTOR_EXTENSIONS.contains(&lower_extension(path).as_str())
-}
-
-/// What one folder holds that other files may depend on.
-#[derive(Default)]
-struct FolderFacts {
-    descriptors: Vec<PathBuf>,
-    /// Link target (by name) and the link itself.
-    links: Vec<(PathBuf, PathBuf)>,
-}
-
-/// The folder of `path` and the one above it (where an M3U often sits). The
-/// descriptors and links found need not be library entries themselves.
-fn nearby_folders(path: &Path) -> impl Iterator<Item = PathBuf> {
-    let parent = path.parent();
-    [parent, parent.and_then(Path::parent)]
-        .into_iter()
-        .flatten()
-        .map(Path::to_path_buf)
-        .collect::<Vec<_>>()
-        .into_iter()
-}
-
-fn folder_facts(folder: &Path) -> FolderFacts {
-    let mut facts = FolderFacts::default();
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
-            && let Some(target) = named_link_target(&path)
-        {
-            facts.links.push((target, path.clone()));
-        }
-        if is_descriptor(&path) {
-            facts.descriptors.push(path);
-        }
-    }
-    facts
-}
-
-/// Whether `path` is a disc-set descriptor, or one nearby needs it.
-fn belongs_to_set(path: &Path, owners: &BTreeMap<PathBuf, BTreeSet<PathBuf>>) -> bool {
-    if is_descriptor(path) || owners.contains_key(path) {
-        return true;
-    }
-    let extension = lower_extension(path);
-    PAIRED_EXTENSIONS
-        .iter()
-        .filter(|(companion, _)| *companion == extension)
-        .any(|(_, descriptor)| {
-            [descriptor.to_string(), descriptor.to_ascii_uppercase()]
-                .iter()
-                .any(|wanted| path.with_extension(wanted).exists())
-        })
-}
-
-/// The target a library link names, resolved by name only so a link into a
-/// remote folder is never followed.
-fn named_link_target(link: &Path) -> Option<PathBuf> {
-    let target = std::fs::read_link(link).ok()?;
-    let joined = link.parent()?.join(target);
-    let mut clean = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                clean.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => clean.push(other),
-        }
-    }
-    Some(clean)
-}
-
 /// Files this size or smaller are simply read completely.
 const SAMPLE_THRESHOLD: u64 = 256 * 1024;
 const SAMPLE_BYTES: usize = 16 * 1024;
@@ -950,12 +804,22 @@ fn middle_sample(path: &Path, size: u64, trusted: &TrustedRoots) -> Option<Vec<u
 fn multi_file_protection_for(
     group_members: &[PathBuf],
     redundant_in_group: &[PathBuf],
-    ownership: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    ownership: &Ownership,
     globally_redundant: &BTreeSet<PathBuf>,
 ) -> MultiFileProtection {
     let mut touches_multi_file = false;
 
     for member in group_members {
+        if redundant_in_group.contains(member)
+            && is_descriptor(member)
+            && launcher_companions(member).is_none()
+        {
+            return MultiFileProtection::Blocked(format!(
+                "which files '{}' needs could not be established; a copy that would move belongs \
+                 to a multi-file disc set",
+                member.display()
+            ));
+        }
         // Is this member itself a launcher with companions?
         if let Some(companions) = launcher_companions(member) {
             touches_multi_file = true;
@@ -979,7 +843,8 @@ fn multi_file_protection_for(
         }
 
         // Is this member a structural companion of something?
-        if let Some(owners) = ownership.get(member) {
+        let owners = ownership.of(member);
+        if !owners.is_empty() {
             touches_multi_file = true;
             if redundant_in_group.contains(member) {
                 if owners.len() > 1 {
@@ -990,7 +855,7 @@ fn multi_file_protection_for(
                         owners.len()
                     ));
                 }
-                for owner in owners {
+                for owner in &owners {
                     if !globally_redundant.contains(owner) {
                         return MultiFileProtection::Blocked(format!(
                             "'{}' is a required companion of '{}', which is being retained; \
@@ -1076,6 +941,26 @@ pub fn scan_exact_duplicates_reporting(
     cancel: Option<&AtomicBool>,
     progress: &mut crate::job_progress::ProgressReporter<'_>,
 ) -> Result<ExactDuplicateScanReport, ScanCancelled> {
+    scan_on(
+        &StorageMap::load(),
+        candidates,
+        trusted,
+        trusted_roots,
+        elected_paths,
+        cancel,
+        progress,
+    )
+}
+
+fn scan_on(
+    map: &StorageMap,
+    candidates: &[PathBuf],
+    trusted: &TrustedRoots,
+    trusted_roots: &[PathBuf],
+    elected_paths: &BTreeSet<PathBuf>,
+    cancel: Option<&AtomicBool>,
+    progress: &mut crate::job_progress::ProgressReporter<'_>,
+) -> Result<ExactDuplicateScanReport, ScanCancelled> {
     let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     if stop() {
         return Err(ScanCancelled);
@@ -1085,11 +970,9 @@ pub fn scan_exact_duplicates_reporting(
         "files",
         Some(candidates.len() as u64),
     );
-    let map = StorageMap::load();
     let mut excluded = Vec::new();
     let mut summary = ScanStorageSummary::default();
     let mut observed: BTreeMap<PathBuf, FileStorage> = BTreeMap::new();
-    let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     let mut objects: BTreeSet<(u64, u64)> = BTreeSet::new();
     for (position, candidate) in candidates.iter().enumerate() {
@@ -1117,9 +1000,6 @@ pub fn scan_exact_duplicates_reporting(
                     }
                     StorageRefusal::Symlink => {
                         summary.symlinks += 1;
-                        if let Some(target) = named_link_target(candidate) {
-                            links.entry(target).or_insert_with(|| candidate.clone());
-                        }
                     }
                     StorageRefusal::NotRegular | StorageRefusal::Unreadable(_) => {}
                 }
@@ -1270,23 +1150,17 @@ pub fn scan_exact_duplicates_reporting(
     }
     progress.tick(to_confirm);
     progress.phase("Building results", "groups", None);
-    // Descriptors near a match count even when they are not candidates.
-    let mut folders = BTreeSet::new();
-    let mut structure: BTreeSet<PathBuf> = candidates.iter().cloned().collect();
-    for bucket in sha256_buckets.values().filter(|b| b.paths.len() > 1) {
-        for path in &bucket.paths {
-            folders.extend(nearby_folders(path));
-        }
-    }
-    for folder in &folders {
-        let facts = folder_facts(folder);
-        structure.extend(facts.descriptors);
-        for (target, link) in facts.links {
-            links.entry(target).or_insert(link);
-        }
-    }
-    let structure: Vec<PathBuf> = structure.into_iter().collect();
-    let ownership = build_ownership_map(&structure);
+    // Descriptors and links near a match count even when they are not
+    // candidates.
+    let matched: Vec<&Path> = sha256_buckets
+        .values()
+        .filter(|bucket| bucket.paths.len() > 1)
+        .flat_map(|bucket| bucket.paths.iter().map(PathBuf::as_path))
+        .collect();
+    let Some(dependencies) = Dependencies::read(matched.into_iter(), candidates, map, &stop) else {
+        return Err(ScanCancelled);
+    };
+    let ownership = &dependencies.ownership;
 
     // First pass: every group's members, size/hash, and canonical
     // recommendation - independent of any other group.
@@ -1317,8 +1191,8 @@ pub fn scan_exact_duplicates_reporting(
                     in_trusted_root: trusted_roots.iter().any(|root| path.starts_with(root)),
                     elected_in_library: elected_paths.contains(path),
                     storage: observed.get(path)?.clone(),
-                    part_of_set: belongs_to_set(path, &ownership),
-                    linked_from: links.get(path).cloned(),
+                    part_of_set: ownership.covers(path),
+                    linked_from: dependencies.linked_from(path).cloned(),
                 })
             })
             .collect();
@@ -1375,7 +1249,7 @@ pub fn scan_exact_duplicates_reporting(
         let multi_file = multi_file_protection_for(
             &group_members,
             &draft.redundant_paths,
-            &ownership,
+            ownership,
             &globally_redundant,
         );
         let multi_file = match multi_file {
@@ -1396,12 +1270,46 @@ pub fn scan_exact_duplicates_reporting(
             (_, MultiFileProtection::Blocked(reason)) => {
                 GroupQuarantineReadiness::Blocked(reason.clone())
             }
-            (CanonicalRecommendation::RequiresUserChoice, _) => {
-                GroupQuarantineReadiness::NeedsReview(
-                    "no unique canonical copy was determined; user choice required".to_string(),
-                )
+            (recommendation, _) if recommendation.retained_path().is_some() => {
+                // Everything a person's choice may not move, a scan may not
+                // either; only a whole release moves with its set.
+                let whole = multi_file == MultiFileProtection::WholeReleaseDuplicate;
+                let kept = draft
+                    .members
+                    .iter()
+                    .find(|member| Some(member.path.as_path()) == recommendation.retained_path());
+                let refused = draft
+                    .members
+                    .iter()
+                    .filter(|member| draft.redundant_paths.contains(&member.path))
+                    .find_map(|member| {
+                        if member.elected_in_library {
+                            Some((member, "a published playing library uses it"))
+                        } else if member.linked_from.is_some() {
+                            Some((member, "a link in the library points at it"))
+                        } else if member.part_of_set && !whole {
+                            Some((member, "it belongs to a multi-file disc set"))
+                        } else if kept.is_none_or(|kept| member.storage.class < kept.storage.class)
+                        {
+                            Some((
+                                member,
+                                "it is on more dependable storage than the kept copy",
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                match refused {
+                    Some((member, why)) => GroupQuarantineReadiness::Blocked(format!(
+                        "'{}' cannot be moved because {why}",
+                        member.path.display()
+                    )),
+                    None => GroupQuarantineReadiness::Safe,
+                }
             }
-            (_, _) => GroupQuarantineReadiness::Safe,
+            (_, _) => GroupQuarantineReadiness::NeedsReview(
+                "no unique canonical copy was determined; user choice required".to_string(),
+            ),
         };
         groups.push(ExactDuplicateGroup {
             size_bytes: draft.size_bytes,
@@ -1485,6 +1393,78 @@ pub fn build_exact_duplicate_group_proposals(
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<RepairProposal>, String> {
+    build_exact_duplicate_group_proposals_in(group, trusted_root, &[], cache, trusted, cancel)
+}
+
+/// [`build_exact_duplicate_group_proposals`] that also reads what the rest of
+/// the `library` depends on now: its descriptors and links, wherever they are.
+pub fn build_exact_duplicate_group_proposals_in(
+    group: &ExactDuplicateGroup,
+    trusted_root: &Path,
+    library: &[PathBuf],
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<RepairProposal>, String> {
+    proposals_on(
+        &StorageMap::load(),
+        group,
+        trusted_root,
+        library,
+        cache,
+        trusted,
+        cancel,
+    )
+}
+
+fn refuse_if_needed_where_it_is(
+    map: &StorageMap,
+    group: &ExactDuplicateGroup,
+    library: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let now = Dependencies::read(
+        group.redundant_paths.iter().map(PathBuf::as_path),
+        library,
+        map,
+        &stop,
+    )
+    .ok_or_else(|| "stopped before anything was moved".to_string())?;
+    // Only a whole-release decision made by the scan itself may move part of a
+    // set; a person's or an evidence choice never does.
+    let whole_release = group.multi_file == MultiFileProtection::WholeReleaseDuplicate
+        && matches!(
+            group.recommendation,
+            CanonicalRecommendation::TrustedRoot(_) | CanonicalRecommendation::ElectedLibrary(_)
+        );
+    for redundant in &group.redundant_paths {
+        if let Some(link) = now.linked_from(redundant) {
+            return Err(format!(
+                "'{}' is now the target of the link '{}', so it is not moved",
+                redundant.display(),
+                link.display()
+            ));
+        }
+        if !whole_release && now.ownership.covers(redundant) {
+            return Err(format!(
+                "'{}' now belongs, or may belong, to a multi-file disc set, so it is not moved",
+                redundant.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn proposals_on(
+    map: &StorageMap,
+    group: &ExactDuplicateGroup,
+    trusted_root: &Path,
+    library: &[PathBuf],
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<RepairProposal>, String> {
     if group.readiness != GroupQuarantineReadiness::Safe {
         return Err("this group is not Safe to quarantine".to_string());
     }
@@ -1496,32 +1476,8 @@ pub fn build_exact_duplicate_group_proposals(
         sha256: group.sha256.clone(),
     };
     // Read nothing before the kept copy is known to be a real, present file.
-    let map = StorageMap::load();
     for redundant in &group.redundant_paths {
-        check_keeper_before_move(&map, retained, redundant)?;
-        // Only a whole-release decision made by the scan itself may move part
-        // of a set. However the kept copy was chosen, dependencies are read
-        // again now.
-        if group.multi_file != MultiFileProtection::WholeReleaseDuplicate {
-            let mut near = Vec::new();
-            for folder in nearby_folders(redundant) {
-                let facts = folder_facts(&folder);
-                near.extend(facts.descriptors);
-                if let Some((_, link)) = facts.links.iter().find(|(to, _)| to == redundant) {
-                    return Err(format!(
-                        "'{}' is now the target of the link '{}', so it is not moved",
-                        redundant.display(),
-                        link.display()
-                    ));
-                }
-            }
-            if belongs_to_set(redundant, &build_ownership_map(&near)) {
-                return Err(format!(
-                    "'{}' now belongs to a multi-file disc set, so it is not moved",
-                    redundant.display()
-                ));
-            }
-        }
+        check_keeper_before_move(map, retained, redundant)?;
     }
     revalidate_against_approved_evidence(retained, &approved, trusted, cancel)?;
     let mut proposals = Vec::with_capacity(group.redundant_paths.len());
@@ -1576,6 +1532,8 @@ pub fn build_exact_duplicate_group_proposals(
             survivor_path: Some(retained.to_path_buf()),
         });
     }
+    // Last, so nothing that appeared while the files were read is missed.
+    refuse_if_needed_where_it_is(map, group, library, cancel)?;
     Ok(proposals)
 }
 

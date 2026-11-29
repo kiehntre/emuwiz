@@ -35,6 +35,7 @@
 
 pub mod adapter;
 pub mod duplicate;
+pub(crate) mod duplicate_dependencies;
 pub mod duplicate_scan;
 pub mod duplicate_storage;
 pub mod exact_duplicate;
@@ -69,9 +70,9 @@ pub use exact_duplicate::{
     ExactDuplicateMember, ExactDuplicateScanReport, ExcludedCandidate, FullFileIdentity,
     FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, ScanCancelled,
     ScanStorageSummary, apply_user_choice, build_exact_duplicate_group_proposals,
-    exact_bytes_match, hash_full_file_sha256, members_share_one_name, protect_group,
-    recommend_keeper, scan_exact_duplicates, scan_exact_duplicates_reporting,
-    select_canonical_copy,
+    build_exact_duplicate_group_proposals_in, exact_bytes_match, hash_full_file_sha256,
+    members_share_one_name, protect_group, recommend_keeper, scan_exact_duplicates,
+    scan_exact_duplicates_reporting, select_canonical_copy,
 };
 pub use execute::{
     RepairApplyExecution, RepairExecutionError, RepairExecutionOptions, RepairRecoveryReport,

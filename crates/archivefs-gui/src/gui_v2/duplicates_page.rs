@@ -31,28 +31,98 @@ const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
 
 // --- building the report (worker thread) -------------------------------------
 
-/// Game files that links created by a published playing library point at,
-/// from EmuWiz's own receipts. Protective only, so an untrusted receipt counts.
-pub(super) fn published_game_files() -> BTreeSet<PathBuf> {
-    let Ok(journals) = archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-    else {
-        return BTreeSet::new();
-    };
-    archivefs_core::dat::rename_apply::seal::history_evidence(
-        &journals,
+/// The files published libraries use, or why that is not known.
+pub(super) type Published = Result<BTreeSet<PathBuf>, String>;
+
+/// Game files that a published playing library or a Library View points at,
+/// from EmuWiz's own records. Protective only, so an unsealed record counts,
+/// and a record that cannot be read or trusted is an error, never "unused".
+pub(super) fn published_game_files() -> Published {
+    let text = |error: archivefs_core::ArchiveFsError| error.to_string();
+    published_game_files_in(
+        &archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            .map_err(text)?,
         &archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs(),
+        &archivefs_core::default_library_views_data_dir().map_err(text)?,
     )
-    .into_iter()
-    .filter_map(|item| item.transaction)
-    .flat_map(|transaction| transaction.entries)
-    .filter(|entry| entry.state == EntryState::Applied)
-    .filter_map(|entry| match entry.operation {
-        TransactionOperation::CreateSymlink {
-            expected_target, ..
-        } => Some(expected_target),
-        _ => None,
-    })
-    .collect()
+}
+
+fn published_game_files_in(journals: &Path, legacy: &[PathBuf], views: &Path) -> Published {
+    use archivefs_core::dat::rename_apply::seal::{EvidenceStatus, history_evidence};
+    for folder in std::iter::once(journals).chain(legacy.iter().map(PathBuf::as_path)) {
+        let listed = std::fs::read_dir(folder)
+            .and_then(|entries| entries.collect::<Result<Vec<_>, _>>().map(drop));
+        match listed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{} could not be listed: {error}", folder.display()));
+            }
+            _ => {}
+        }
+    }
+    let mut used =
+        archivefs_core::library_view_link_targets_at(views).map_err(|error| error.to_string())?;
+    for item in history_evidence(journals, legacy) {
+        let problem = match &item.status {
+            EvidenceStatus::Corrupt(detail)
+            | EvidenceStatus::IntegrityMismatch(detail)
+            | EvidenceStatus::Unavailable(detail) => Some(detail.clone()),
+            _ => None,
+        };
+        let (Some(transaction), None) = (item.transaction, problem) else {
+            return Err(format!(
+                "the record {} cannot be trusted",
+                item.file.display()
+            ));
+        };
+        for entry in transaction.entries {
+            let started = !matches!(
+                entry.state,
+                EntryState::Planned
+                    | EntryState::PreflightPassed
+                    | EntryState::Skipped
+                    | EntryState::RolledBack
+            );
+            match entry.operation {
+                TransactionOperation::CreateSymlink {
+                    expected_target: file,
+                    ..
+                }
+                | TransactionOperation::CreateHardlink {
+                    expected_source: file,
+                    ..
+                } if started => {
+                    used.insert(file);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// What the library knows that bytes do not: groups that are never changed,
+/// and which copy the evidence points to.
+fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup {
+    if known
+        .iter()
+        .any(|game| SET_NAMED_SYSTEMS.contains(&game.platform.as_str()))
+    {
+        protect_group(
+            &mut group,
+            "arcade sets depend on each other by file name, so identical sets are kept",
+        );
+    } else if known.iter().any(|game| game.is_preservation_only()) {
+        protect_group(&mut group, "preservation recordings are always kept");
+    }
+    let same_system = known
+        .windows(2)
+        .all(|pair| pair[0].platform == pair[1].platform);
+    let verified: BTreeSet<PathBuf> = known
+        .iter()
+        .filter(|game| game.dat_exact.is_some())
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    recommend_keeper(&group, &verified, same_system)
 }
 
 /// Joins the core scan with what the library knows, protects groups whose
@@ -60,7 +130,7 @@ pub(super) fn published_game_files() -> BTreeSet<PathBuf> {
 pub(super) fn build_report(
     report: ExactDuplicateScanReport,
     games: &[Game],
-    published: &BTreeSet<PathBuf>,
+    published: &Published,
 ) -> DuplicateReport {
     let by_path: HashMap<&Path, &Game> = games
         .iter()
@@ -77,27 +147,18 @@ pub(super) fn build_report(
         if known.len() < 2 {
             continue;
         }
-        for member in &mut group.members {
-            member.elected_in_library = published.contains(&member.path);
-        }
-        let same_system = known.iter().all(|game| game.platform == known[0].platform);
-        if known
-            .iter()
-            .any(|game| SET_NAMED_SYSTEMS.contains(&game.platform.as_str()))
-        {
-            protect_group(
+        match published {
+            Ok(published) => {
+                for member in &mut group.members {
+                    member.elected_in_library = published.contains(&member.path);
+                }
+            }
+            Err(why) => protect_group(
                 &mut group,
-                "arcade sets depend on each other by file name, so identical sets are kept",
-            );
-        } else if known.iter().any(|game| game.is_preservation_only()) {
-            protect_group(&mut group, "preservation recordings are always kept");
+                &format!("EmuWiz cannot tell which files your published libraries use: {why}"),
+            ),
         }
-        let verified: BTreeSet<PathBuf> = known
-            .iter()
-            .filter(|game| game.dat_exact.is_some())
-            .map(|game| game.archive.absolute_path.clone())
-            .collect();
-        let group = recommend_keeper(&group, &verified, same_system);
+        let group = judge(group, &known);
         groups.push(DuplicateGroup {
             exact_index: exact_groups.len(),
             kind: "Exact duplicates".into(),
@@ -127,29 +188,52 @@ pub(super) fn build_report(
     }
 }
 
-/// Why the library, as it is now, does not let this group be moved.
+/// Why the library, as it is now, does not let this group be moved. Every copy
+/// must still be listed, and a suggestion must still be the one it would make.
 pub(super) fn library_refusal(
     group: &ExactDuplicateGroup,
     library: &super::library::Library,
-) -> Option<&'static str> {
-    library
-        .games
+) -> Option<String> {
+    let known: Vec<&Game> = group
+        .members
         .iter()
-        .filter(|game| {
-            group
-                .members
+        .filter_map(|member| {
+            library
+                .games
                 .iter()
-                .any(|member| member.path == game.archive.absolute_path)
+                .find(|game| game.archive.absolute_path == member.path)
         })
-        .find_map(|game| {
-            if SET_NAMED_SYSTEMS.contains(&game.platform.as_str()) {
-                Some("arcade sets depend on each other by file name, so identical sets are kept")
-            } else if game.is_preservation_only() {
-                Some("preservation recordings are always kept")
-            } else {
-                None
-            }
-        })
+        .collect();
+    if known.len() != group.members.len() {
+        return Some("the library no longer lists every copy".into());
+    }
+    let mut undecided = group.clone();
+    if !matches!(undecided.readiness, GroupQuarantineReadiness::Blocked(_)) {
+        undecided.recommendation = CanonicalRecommendation::RequiresUserChoice;
+        undecided.readiness = GroupQuarantineReadiness::NeedsReview(String::new());
+        undecided.redundant_paths.clear();
+    }
+    let now = judge(undecided, &known);
+    if let GroupQuarantineReadiness::Blocked(why) = &now.readiness {
+        // A choice the person made may stand where no suggestion is possible.
+        let refused_outright = matches!(
+            now.multi_file,
+            archivefs_core::repair::MultiFileProtection::Blocked(_)
+        );
+        if refused_outright
+            || !matches!(group.recommendation, CanonicalRecommendation::UserChosen(_))
+        {
+            return Some(why.clone());
+        }
+    }
+    if matches!(
+        group.recommendation,
+        CanonicalRecommendation::Evidence { .. }
+    ) && now.recommendation.retained_path() != group.recommendation.retained_path()
+    {
+        return Some("what the library knows about these copies has changed".into());
+    }
+    None
 }
 
 // --- ignored groups ----------------------------------------------------------
@@ -312,7 +396,7 @@ pub(super) struct Space {
 
 /// What is on screen, rebuilt only when something it depends on changes.
 #[derive(Debug, Default)]
-struct View {
+pub(super) struct View {
     /// Identity of the report it was built from.
     report: (usize, usize),
     /// Indices into the report's `groups`, filtered and sorted.
@@ -332,7 +416,7 @@ pub(super) struct State {
     system: Option<String>,
     query: String,
     page: usize,
-    view: Option<View>,
+    pub(super) view: Option<View>,
     reveal_preview: bool,
     /// Tests: where ignored groups are saved instead of the settings folder.
     pub(super) ignore_path: Option<PathBuf>,

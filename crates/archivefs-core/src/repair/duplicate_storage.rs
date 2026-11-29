@@ -107,6 +107,8 @@ const LOCAL_TYPES: &[&str] = &[
     "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "hfs", "hfsplus", "apfs", "tmpfs",
     "ramfs", "overlay", "iso9660", "udf", "squashfs", "erofs",
 ];
+/// Never a FUSE type: a pool (mergerfs) may hold remote branches, or show a
+/// local file under a second name.
 const NETWORK_TYPES: &[&str] = &[
     "nfs",
     "nfs4",
@@ -118,8 +120,6 @@ const NETWORK_TYPES: &[&str] = &[
     "virtiofs",
     "afs",
     "glusterfs",
-    "fuse.glusterfs",
-    "fuse.mergerfs",
 ];
 /// Filesystems whose files do not report the mount's own device number.
 const PER_FILE_DEVICE_TYPES: &[&str] = &["btrfs", "overlay", "zfs", "bcachefs"];
@@ -305,7 +305,7 @@ mod tests {
             ("/mnt/usb/my games/a.chd", StorageClass::Virtual),
             ("/mnt/nas/a", StorageClass::Network),
             ("/mnt/ntfs/a", StorageClass::Local),
-            ("/mnt/pool/a", StorageClass::Network),
+            ("/mnt/pool/a", StorageClass::Virtual),
             ("/proc/a", StorageClass::Unknown),
             ("/mnt/stack/a", StorageClass::Virtual),
         ] {

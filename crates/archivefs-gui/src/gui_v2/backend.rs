@@ -158,9 +158,11 @@ pub(super) enum Command {
     },
     PrepareDuplicateRepair {
         group: Box<archivefs_core::repair::ExactDuplicateGroup>,
+        library: Arc<Library>,
     },
     ApplyDuplicateRepair {
         preview: Box<DuplicateRepairPreview>,
+        library: Arc<Library>,
         cancel: Arc<AtomicBool>,
     },
     UndoDuplicateRepair {
@@ -871,7 +873,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 &super::duplicates_page::published_game_files(),
             )))
         }
-        Command::PrepareDuplicateRepair { group } => {
+        Command::PrepareDuplicateRepair { group, library } => {
             let config =
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
@@ -881,10 +883,14 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 .retained_path()
                 .ok_or_else(|| "This duplicate group has no safe retained copy.".to_string())?;
             let trusted_root = trusted_root_for(retained, &config.source_folders)?;
-            let proposals =
-                prove_duplicate_group_now(&group, &trusted_root, &trusted, None, &|| {
-                    super::duplicates_page::published_game_files()
-                })?;
+            let proposals = prove_duplicate_group_now(
+                &group,
+                &trusted_root,
+                &library,
+                &trusted,
+                None,
+                &super::duplicates_page::published_game_files,
+            )?;
             let journal_dir =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
                     .map_err(|error| error.to_string())?;
@@ -897,7 +903,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 },
             )))
         }
-        Command::ApplyDuplicateRepair { preview, cancel } => {
+        Command::ApplyDuplicateRepair {
+            preview,
+            library,
+            cancel,
+        } => {
             if cancel.load(Ordering::Relaxed) {
                 return Err("The repair was cancelled before it changed anything.".into());
             }
@@ -909,6 +919,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let record = apply_duplicate_group(
                 id,
                 &preview,
+                &library,
                 trusted,
                 &cancel,
                 &super::duplicates_page::published_game_files,
@@ -1203,28 +1214,42 @@ fn more_text(count: usize) -> String {
 pub(super) fn prove_duplicate_group_now(
     group: &archivefs_core::repair::ExactDuplicateGroup,
     trusted_root: &Path,
+    library: &Library,
     trusted: &archivefs_core::safe_read::TrustedRoots,
     cancel: Option<&AtomicBool>,
-    published: &dyn Fn() -> std::collections::BTreeSet<PathBuf>,
+    published: &dyn Fn() -> super::duplicates_page::Published,
 ) -> Result<Vec<archivefs_core::repair::RepairProposal>, String> {
-    let published = published();
+    if let Some(why) = super::duplicates_page::library_refusal(group, library) {
+        return Err(why);
+    }
+    let paths: Vec<PathBuf> = library
+        .games
+        .iter()
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    let proposals = archivefs_core::repair::build_exact_duplicate_group_proposals_in(
+        group,
+        trusted_root,
+        &paths,
+        &mut archivefs_core::repair::DuplicateHashCache::new(),
+        trusted,
+        cancel,
+    )?;
+    // Last: a library published while the files were read counts too.
+    let published = published().map_err(|why| {
+        format!("EmuWiz cannot tell which files your published libraries use: {why}")
+    })?;
     if let Some(path) = group
         .redundant_paths
         .iter()
         .find(|path| published.contains(*path))
     {
         return Err(format!(
-            "'{}' is now used by a published playing library, so it is not moved",
+            "'{}' is now used by a published library, so it is not moved",
             path.display()
         ));
     }
-    archivefs_core::repair::build_exact_duplicate_group_proposals(
-        group,
-        trusted_root,
-        &mut archivefs_core::repair::DuplicateHashCache::new(),
-        trusted,
-        cancel,
-    )
+    Ok(proposals)
 }
 
 /// Moves the redundant copies of one previewed group, after proving the whole
@@ -1232,9 +1257,10 @@ pub(super) fn prove_duplicate_group_now(
 pub(super) fn apply_duplicate_group(
     id: u64,
     preview: &DuplicateRepairPreview,
+    library: &Library,
     trusted: archivefs_core::safe_read::TrustedRoots,
     cancel: &AtomicBool,
-    published: &dyn Fn() -> std::collections::BTreeSet<PathBuf>,
+    published: &dyn Fn() -> super::duplicates_page::Published,
     answers: &Sender<Event>,
 ) -> Result<DuplicateRepairRecord, String> {
     let retained = preview
@@ -1247,6 +1273,7 @@ pub(super) fn apply_duplicate_group(
     let current = prove_duplicate_group_now(
         &preview.group,
         &preview.trusted_root,
+        library,
         &trusted,
         Some(cancel),
         published,

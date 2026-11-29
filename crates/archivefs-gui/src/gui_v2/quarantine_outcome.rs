@@ -166,7 +166,10 @@ impl super::App {
         self.repair_preview = None;
         self.repair_confirm = false;
         self.problem_summary = None;
+        // One being built now describes what is being dropped here.
+        self.problem_summary_job = None;
         self.problem_selected = None;
+        self.duplicate_review.view = None;
     }
 
     fn job_was_cancelled(&self, id: u64) -> bool {

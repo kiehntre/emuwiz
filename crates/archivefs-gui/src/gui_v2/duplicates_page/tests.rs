@@ -43,7 +43,7 @@ impl Bench {
             &BTreeSet::new(),
             None,
         );
-        build_report(scan, &self.games, &BTreeSet::new())
+        build_report(scan, &self.games, &Ok(BTreeSet::new()))
     }
 }
 
@@ -106,7 +106,7 @@ fn arcade_and_published_copies_are_protected_and_verified_evidence_is_used() {
         None,
     );
     let copy = files[3].clone();
-    let report = build_report(scan, &bench.games, &BTreeSet::from([copy]));
+    let report = build_report(scan, &bench.games, &Ok(BTreeSet::from([copy])));
     let group = report
         .exact_groups
         .iter()
@@ -276,6 +276,7 @@ fn the_suggested_copy_can_be_overridden_and_the_preview_uses_the_choice() {
         .keepers
         .insert(exact.sha256.clone(), "/gone".into());
     assert_eq!(app.duplicate_review.effective(&exact), exact);
+    app.library = Arc::new(bench.library());
     app.start_duplicate_preview(0);
     assert!(
         app.activity
@@ -289,18 +290,22 @@ fn the_suggested_copy_can_be_overridden_and_the_preview_uses_the_choice() {
 #[test]
 fn after_a_quarantine_only_groups_it_touched_leave_the_page() {
     let mut bench = Bench::new();
-    let moved = bench.add("n64/A (copy 1).z64", "N64", b"aaaa");
+    bench.add("n64/A (copy 1).z64", "N64", b"aaaa");
     bench.add("n64/A.z64", "N64", b"aaaa");
     bench.add("n64/B (copy 1).z64", "N64", b"bbbbb");
     bench.add("n64/B.z64", "N64", b"bbbbb");
     let report = bench.report();
+    // The group listed first leaves, so the other one's position changes.
+    let moved = report.exact_groups[0].members[0].path.clone();
+    let stays = report.exact_groups[1].size_bytes;
     let rest = report
         .clone()
         .without_groups_holding(&HashSet::from([moved.clone()]))
         .unwrap();
     assert_eq!(rest.groups.len(), 1);
-    assert_eq!(rest.groups[0].size_bytes, 5);
-    assert_eq!(rest.exact_groups[rest.groups[0].exact_index].size_bytes, 5);
+    assert_eq!(rest.groups[0].size_bytes, stays);
+    assert_eq!(rest.groups[0].exact_index, 0);
+    assert_eq!(rest.exact_groups[0].size_bytes, stays);
     let all = bench
         .games
         .iter()
@@ -358,14 +363,26 @@ fn a_narrow_window_shows_the_page_without_panicking() {
 use super::super::backend::{
     DuplicateRepairPreview, apply_duplicate_group, prove_duplicate_group_now,
 };
+use super::super::library::Library;
+use archivefs_core::dat::rename_apply::model::{TransactionOperation, TransactionState};
 use archivefs_core::repair::MultiFileProtection;
 use std::sync::atomic::AtomicBool;
 
-fn none() -> BTreeSet<PathBuf> {
-    BTreeSet::new()
+fn library_of(games: Vec<Game>) -> Library {
+    Library {
+        games,
+        ..Library::default()
+    }
+}
+
+fn none() -> Published {
+    Ok(BTreeSet::new())
 }
 
 impl Bench {
+    fn library(&self) -> Library {
+        library_of(self.games.clone())
+    }
     fn trusted(&self) -> TrustedRoots {
         TrustedRoots::from_paths(vec![self.temp.path().to_path_buf()])
     }
@@ -374,6 +391,7 @@ impl Bench {
             proposals: prove_duplicate_group_now(
                 group,
                 self.temp.path(),
+                &self.library(),
                 &self.trusted(),
                 None,
                 &none,
@@ -386,12 +404,13 @@ impl Bench {
     fn apply(
         &self,
         preview: &DuplicateRepairPreview,
-        published: &dyn Fn() -> BTreeSet<PathBuf>,
+        published: &dyn Fn() -> Published,
     ) -> Result<DuplicateRepairRecord, String> {
         let (answers, _rx) = std::sync::mpsc::channel();
         apply_duplicate_group(
             1,
             preview,
+            &self.library(),
             self.trusted(),
             &AtomicBool::new(false),
             published,
@@ -526,15 +545,21 @@ fn retained_groups_refuse_changed_missing_linked_and_published_files() {
     )
     .unwrap();
     let elected = published.clone();
-    let publish = move || BTreeSet::from([elected.clone()]);
+    let publish = move || Ok(BTreeSet::from([elected.clone()]));
 
     for (group, preview) in stale.iter().zip(&previews) {
         let size = group.size_bytes;
         if size == 10 {
             continue;
         }
-        let from_retained =
-            prove_duplicate_group_now(group, bench.temp.path(), &bench.trusted(), None, &publish);
+        let from_retained = prove_duplicate_group_now(
+            group,
+            bench.temp.path(),
+            &bench.library(),
+            &bench.trusted(),
+            None,
+            &publish,
+        );
         assert!(from_retained.is_err(), "size {size} must not be previewed");
         let applied = bench.apply(preview, &publish);
         assert!(applied.is_err(), "size {size} must not be moved");
@@ -614,4 +639,335 @@ fn a_refusal_a_disc_set_or_an_unmatched_receipt_drops_every_result() {
     assert!(app.repair_job.is_none());
     assert_eq!(app.activity.jobs.len(), jobs);
     assert!(app.duplicate_report.is_none() && app.repair_preview.is_none());
+}
+
+/// Presses Preview for a listed group and returns what the worker was asked.
+fn asked(app: &mut App, listed: usize) -> Option<(u64, ExactDuplicateGroup)> {
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (_answers, rx) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+    let index = app.duplicate_report.as_ref().unwrap().groups[listed].exact_index;
+    app.start_duplicate_preview(index);
+    match seen.try_recv() {
+        Ok((id, super::super::backend::Command::PrepareDuplicateRepair { group, .. })) => {
+            Some((id, *group))
+        }
+        _ => None,
+    }
+}
+
+fn finish(app: &mut App, id: u64, outcome: Result<super::super::backend::Payload, String>) {
+    let (answers, rx) = std::sync::mpsc::channel();
+    let (requests, _keep) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+    answers
+        .send(super::super::backend::Event::Finished { id, outcome })
+        .unwrap();
+    app.poll(&egui::Context::default());
+}
+
+#[test]
+fn the_preview_button_acts_on_its_own_group_after_every_move() {
+    let mut bench = Bench::new();
+    for (name, body) in [
+        ("A", &b"aaaa"[..]),
+        ("B", b"bbbbb"),
+        ("C", b"cccccc"),
+        ("D", b"dd"),
+    ] {
+        bench.pair(name, body);
+    }
+    let (_context, mut app) = app_with(bench.report(), bench.temp.path().join("i.json"));
+    app.library = Arc::new(bench.library());
+    while let Some(report) = app.duplicate_report.clone() {
+        for listed in 0..report.groups.len() {
+            let (_, group) = asked(&mut app, listed).expect("a preview is asked for");
+            assert_eq!(group.sha256, report.groups[listed].sha256);
+        }
+        // Always the first listed, so every remaining position changes.
+        let (_, group) = asked(&mut app, 0).unwrap();
+        let preview = bench.preview(&group).unwrap();
+        let record = bench.apply(&preview, &none).unwrap();
+        settle(&mut app, preview, record);
+    }
+    assert!(bench.games.len() == 8);
+}
+
+#[test]
+fn a_library_change_drops_results_and_refuses_what_it_no_longer_supports() {
+    let mut bench = Bench::new();
+    let (keep, copy) = bench.pair("A", b"aaaa");
+    bench.pair("B", b"bbbbb");
+    let report = bench.report();
+    let (_context, mut app) = app_with(report.clone(), bench.temp.path().join("i.json"));
+    let group = of_size(&app, 4).unwrap();
+    assert_eq!(group.recommendation.retained_path(), Some(keep.as_path()));
+    let preview = bench.preview(&group).unwrap();
+
+    let refuses = |games: Vec<Game>| {
+        let library = library_of(games);
+        let refused = prove_duplicate_group_now(
+            &group,
+            bench.temp.path(),
+            &library,
+            &bench.trusted(),
+            None,
+            &none,
+        );
+        let (answers, _rx) = std::sync::mpsc::channel();
+        let applied = apply_duplicate_group(
+            1,
+            &preview,
+            &library,
+            bench.trusted(),
+            &AtomicBool::new(false),
+            &none,
+            &answers,
+        );
+        refused.is_err() && applied.is_err() && copy.is_file()
+    };
+    let changed = |change: &dyn Fn(&mut Game)| {
+        let mut games = bench.games.clone();
+        let game = games
+            .iter_mut()
+            .find(|game| game.archive.absolute_path == copy)
+            .unwrap();
+        change(game);
+        games
+    };
+    assert!(
+        refuses(changed(&|game| game.platform = "Game Boy".into())),
+        "other system"
+    );
+    assert!(
+        refuses(changed(&|game| game.platform = "NeoGeo".into())),
+        "set-named"
+    );
+    let without = changed(&|_| {})
+        .into_iter()
+        .filter(|game| game.archive.absolute_path != copy)
+        .collect();
+    assert!(refuses(without), "no longer listed");
+
+    // A loaded library drops what was checked against the one before, and the
+    // Preview button refuses too.
+    app.library = Arc::new(library_of(changed(&|game| game.platform = "NeoGeo".into())));
+    let listed = (0..2)
+        .find(|at| app.duplicate_report.as_ref().unwrap().groups[*at].size_bytes == 4)
+        .unwrap();
+    assert!(asked(&mut app, listed).is_none());
+    app.repair_preview = Some(preview);
+    let id = app
+        .activity
+        .queue("Loading", Route::Section(Section::Duplicates), false);
+    app.activity.start(id);
+    app.library_loaded(id, Arc::new(bench.library()));
+    assert!(app.duplicate_report.is_none() && app.repair_preview.is_none());
+}
+
+fn link_receipt(
+    target: &Path,
+    state: EntryState,
+) -> archivefs_core::dat::rename_apply::model::RenameTransaction {
+    let mut made = super::super::quarantine_outcome::tests::partial_failure();
+    made.state = TransactionState::Applied;
+    made.entries.truncate(1);
+    made.entries[0].state = state;
+    made.entries[0].operation = TransactionOperation::CreateSymlink {
+        expected_target: target.into(),
+        destination_root: "/lib".into(),
+    };
+    made
+}
+
+#[test]
+fn published_files_come_from_real_records_and_an_unreadable_one_protects_everything() {
+    let temp = tempfile::tempdir().unwrap();
+    let (journals, legacy, views) = (
+        temp.path().join("journals"),
+        temp.path().join("legacy"),
+        temp.path().join("views"),
+    );
+    let read = || published_game_files_in(&journals, std::slice::from_ref(&legacy), &views);
+    assert_eq!(read(), Ok(BTreeSet::new()), "nothing recorded yet");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let file = legacy.join("dup-test.json");
+    let target = PathBuf::from("/games/published.z64");
+    for (state, used) in [
+        (EntryState::Planned, false),
+        (EntryState::RolledBack, false),
+        (EntryState::Applying, true),
+        (EntryState::Applied, true),
+        (EntryState::ApplyFailed, true),
+        (EntryState::RollingBack, true),
+        (EntryState::RollbackFailed, true),
+    ] {
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&link_receipt(&target, state)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read().unwrap().contains(&target), used, "{state:?}");
+    }
+    std::fs::write(&file, b"{ not a record").unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&journals, b"not a folder").unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&journals).unwrap();
+
+    // Library Views keep their own records, finished or not.
+    std::fs::create_dir_all(&views).unwrap();
+    let manifest = views.join("v.manifest.json");
+    let record = |target: &str| {
+        serde_json::json!({
+            "view_id": "v", "destination_root": "/views/v",
+            "entries": [{
+                "relative_link_path": "N64/Game.z64", "target_path": target,
+                "archive_identity": null, "created_at": "", "updated_at": "",
+                "platform": "N64", "source_folder_path": "/games",
+            }],
+        })
+        .to_string()
+    };
+    std::fs::write(&manifest, record("/games/viewed.z64")).unwrap();
+    assert!(read().unwrap().contains(Path::new("/games/viewed.z64")));
+    std::fs::write(&manifest, record("../../../games/relative.z64")).unwrap();
+    assert!(read().unwrap().contains(Path::new("/games/relative.z64")));
+    std::fs::write(&manifest, b"broken").unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::write(views.join("v.intent.json"), b"broken").unwrap();
+    assert!(read().is_err());
+
+    // Not knowing protects at the check, the preview and the move.
+    let mut bench = Bench::new();
+    let (_, copy) = bench.pair("A", b"aaaa");
+    let unknown = || -> Published { Err("unreadable".into()) };
+    let files: Vec<PathBuf> = bench
+        .games
+        .iter()
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    let scan = scan_exact_duplicates(&files, &bench.trusted(), &[], &BTreeSet::new(), None);
+    let report = build_report(scan, &bench.games, &unknown());
+    assert!(matches!(
+        report.exact_groups[0].readiness,
+        GroupQuarantineReadiness::Blocked(_)
+    ));
+    let group = bench.report().exact_groups.remove(0);
+    let preview = bench.preview(&group).unwrap();
+    assert!(
+        prove_duplicate_group_now(
+            &group,
+            bench.temp.path(),
+            &bench.library(),
+            &bench.trusted(),
+            None,
+            &unknown,
+        )
+        .is_err()
+    );
+    assert!(bench.apply(&preview, &unknown).is_err());
+    assert!(copy.is_file());
+}
+
+#[test]
+fn links_and_playlists_anywhere_in_the_library_are_read_again_for_a_retained_group() {
+    let mut bench = Bench::new();
+    bench.pair("A", b"aaaa");
+    let (_, linked) = bench.pair("B", b"bbbbb");
+    let (_, listed) = bench.pair("C", b"cccccc");
+    let link = bench.add("far/away/deep/L.z64", "N64", b"link to be");
+    let playlist = bench.add("far/away/deep/P.m3u", "N64", b"# empty\n");
+    let (_context, mut app) = app_with(bench.report(), bench.temp.path().join("i.json"));
+    let first = bench.preview(&of_size(&app, 4).unwrap()).unwrap();
+    let record = bench.apply(&first, &none).unwrap();
+    settle(&mut app, first, record);
+    let (to_linked, to_listed) = (of_size(&app, 5).unwrap(), of_size(&app, 6).unwrap());
+    let previews = [
+        bench.preview(&to_linked).unwrap(),
+        bench.preview(&to_listed).unwrap(),
+    ];
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&linked, &link).unwrap();
+    std::fs::write(&playlist, "../../../n64/C (copy 1).z64\n").unwrap();
+    for (group, preview) in [&to_linked, &to_listed].into_iter().zip(&previews) {
+        assert!(bench.preview(group).is_err());
+        assert!(bench.apply(preview, &none).is_err());
+    }
+    assert!(linked.is_file() && listed.is_file());
+}
+
+#[test]
+fn late_answers_and_failed_undo_leave_no_stale_result() {
+    let mut bench = Bench::new();
+    bench.pair("A", b"aaaa");
+    bench.pair("B", b"bbbbb");
+    let report = bench.report();
+    let (_context, mut app) = app_with(report.clone(), bench.temp.path().join("i.json"));
+    let group = of_size(&app, 4).unwrap();
+    let preview = bench.preview(&group).unwrap();
+
+    // A problem list asked for before the move, answered after it.
+    let late = app
+        .activity
+        .queue("Problems", Route::Section(Section::Problems), false);
+    app.activity.start(late);
+    app.problem_summary_job = Some(late);
+    let summary = super::super::problems::ProblemSummary::from_library(
+        &bench.library(),
+        app.duplicate_report.as_ref(),
+    );
+    let record = bench.apply(&preview, &none).unwrap();
+    settle(&mut app, preview.clone(), record.clone());
+    finish(
+        &mut app,
+        late,
+        Ok(super::super::backend::Payload::ProblemSummary(Arc::new(
+            summary,
+        ))),
+    );
+    assert!(app.problem_summary.is_none());
+
+    // Retained groups are not "current" to the problem list.
+    let kept = super::super::problems::ProblemSummary::from_library(
+        &bench.library(),
+        app.duplicate_report.as_ref(),
+    );
+    assert!(
+        kept.problems
+            .iter()
+            .filter(|problem| problem.id.starts_with("duplicate-"))
+            .all(|problem| problem.state == super::super::problems::ProblemState::NeedsEvidence)
+    );
+
+    // An Undo that fails, and an answer for an Undo no longer expected.
+    for outcome in [Err("failed".to_string()), Ok(())] {
+        app.duplicate_report = Some(report.clone());
+        app.repair_preview = Some(preview.clone());
+        let id = app
+            .activity
+            .queue("Undoing", Route::Section(Section::History), false);
+        app.activity.start(id);
+        app.undo_generation = 1;
+        match outcome {
+            Err(error) => {
+                app.undo_job = Some(super::super::duplicate_undo::DuplicateUndoJob {
+                    id,
+                    generation: 1,
+                    before: record.clone(),
+                });
+                finish(&mut app, id, Err(error));
+            }
+            Ok(()) => {
+                app.undo_job = None;
+                let result =
+                    super::super::duplicate_undo::undo(record.clone(), &AtomicBool::new(false), 9);
+                let answer = super::super::backend::Payload::DuplicateUndone(Box::new(result));
+                finish(&mut app, id, Ok(answer));
+            }
+        }
+        assert!(app.duplicate_report.is_none() && app.repair_preview.is_none());
+    }
 }

@@ -867,6 +867,8 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Checked against what the library said before.
+        self.forget_duplicate_results();
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
         // Remembered pages may name a game by an older catalogue
@@ -1377,6 +1379,7 @@ impl App {
             id,
             Command::PrepareDuplicateRepair {
                 group: Box::new(group),
+                library: self.library.clone(),
             },
         );
     }
@@ -1409,6 +1412,7 @@ impl App {
             id,
             Command::ApplyDuplicateRepair {
                 preview: Box::new(preview),
+                library: self.library.clone(),
                 cancel,
             },
         );
@@ -2074,7 +2078,8 @@ impl App {
                         self.load_job = None;
                         self.scan_job = None;
                     }
-                    if self.problem_summary_job == Some(id) {
+                    let wanted_summary = self.problem_summary_job == Some(id);
+                    if wanted_summary {
                         self.problem_summary_job = None;
                     }
                     match outcome {
@@ -2228,12 +2233,14 @@ impl App {
                                         ),
                                         activity::Settled::Done,
                                     );
+                                    self.forget_duplicate_results();
                                     self.duplicate_report = Some(report);
-                                    self.problem_summary = None;
                                 }
                                 Payload::ProblemSummary(summary) => {
-                                    self.problem_summary_job = None;
-                                    self.problem_summary = Some(summary);
+                                    // One built from results dropped since is not shown.
+                                    if wanted_summary {
+                                        self.problem_summary = Some(summary);
+                                    }
                                 }
                                 Payload::DuplicatePreview(preview) => {
                                     self.repair_preview = Some(*preview);
