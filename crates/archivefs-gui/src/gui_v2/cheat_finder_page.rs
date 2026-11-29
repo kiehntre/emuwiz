@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
-use archivefs_core::cheat_finder::profiles::{self, CoreProfiles, Profile, Support};
+use archivefs_core::cheat_finder::profiles::{self, Basis, CoreProfiles, Profile, Support};
 use archivefs_core::cheat_finder::script::{Command, parse_line};
 use serde_json::Value as Json;
 
@@ -189,6 +189,23 @@ pub(super) enum LookingFor {
     Pictures,
 }
 
+/// How a number above 255 is stored, when the profile does not know. Chosen
+/// by the person, never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NumberOrder {
+    Little,
+    Big,
+}
+
+impl NumberOrder {
+    fn command_line(self) -> &'static str {
+        match self {
+            Self::Little => "order little",
+            Self::Big => "order big",
+        }
+    }
+}
+
 /// The person's answer after "Pause and answer".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Answer {
@@ -231,6 +248,8 @@ pub(super) enum Action {
     UseAlternative,
     LookFor(LookingFor),
     SetNumber(String),
+    /// Which byte of a number above 255 comes first.
+    SetOrder(NumberOrder),
     /// "I'm playing. Take the first snapshot."
     FirstSnapshot,
     /// "Pause and answer".
@@ -340,6 +359,8 @@ pub(super) struct FinderPage {
     pub mode: Mode,
     pub looking_for: LookingFor,
     pub number: String,
+    /// Only used (and asked for) when [`FinderPage::needs_order`].
+    pub order: Option<NumberOrder>,
     /// The command that started this search; its value type is used to
     /// read "went down by exactly 1".
     search: Option<Command>,
@@ -388,6 +409,7 @@ impl FinderPage {
             mode,
             looking_for: LookingFor::Pictures,
             number: String::new(),
+            order: None,
             search: None,
             waiting: false,
             closing: false,
@@ -480,6 +502,10 @@ impl FinderPage {
                 self.number = n;
                 None
             }
+            (Action::SetOrder(o), Screen::Setup) => {
+                self.order = Some(o);
+                None
+            }
             (Action::Start, Screen::Before) => {
                 let profile = self.profile?;
                 Some(Effect::Start {
@@ -505,11 +531,23 @@ impl FinderPage {
                         }
                     },
                 };
+                let order = match (self.needs_order(), self.order) {
+                    (false, _) => None,
+                    (true, Some(order)) => Some(order),
+                    (true, None) => {
+                        self.error = Some("Choose how the number is stored first.".into());
+                        return None;
+                    }
+                };
                 let effect = self.command(&line);
                 if let Some(Effect::Send(cmd)) = effect {
                     self.search = Some(cmd);
                 }
-                effect
+                match order {
+                    // First the order; its reply sends the start.
+                    Some(order) => self.command(order.command_line()),
+                    None => effect,
+                }
             }
             (Action::PauseAndAnswer, Screen::Playing) => self.command("pause"),
             // Only on Setup and Playing: Answer and Result keep the game
@@ -536,6 +574,20 @@ impl FinderPage {
             }
             _ => None,
         }
+    }
+
+    /// The typed number needs two bytes and this game's profile does not
+    /// know their order, so the finder would refuse the search without one.
+    pub(super) fn needs_order(&self) -> bool {
+        self.looking_for == LookingFor::Number
+            && self
+                .profile
+                .is_some_and(|p| p.byte_order.1 == Basis::NotMeasured)
+            && self
+                .number
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|n| (256..=65_535).contains(&n))
     }
 
     /// `pause` or `play` whose reply keeps the screen.
@@ -690,6 +742,13 @@ impl FinderPage {
 
     fn on_reply(&mut self, sent: Option<Command>, toggling: bool, reply: &Reply) -> Option<Effect> {
         match sent {
+            // Only FirstSnapshot sends an order: now the search it was for.
+            Some(Command::Order(_)) => {
+                let start = self.search?;
+                self.waiting = true;
+                self.sent = Some(start);
+                Some(Effect::Send(start))
+            }
             Some(Command::Start { .. }) => {
                 self.read_scan(reply);
                 // The snapshot paused the game: let it run again.

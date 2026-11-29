@@ -8,8 +8,8 @@ use eframe::egui::{self, RichText};
 use super::launch::{finder_args, game_head};
 use super::{
     Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, GameState,
-    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, SETUP_STEPS, Scratch, Screen, UNDO_NOTE,
-    thousands,
+    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder, SETUP_STEPS, Scratch, Screen,
+    UNDO_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -400,6 +400,20 @@ fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
                 click(Action::SetNumber(number.clone()));
             }
         });
+        if page.needs_order() {
+            ui.label(
+                "How is the number stored? EmuWiz has not measured this for the machine. If one \
+                 way finds nothing, close the game, start again and choose the other.",
+            );
+            for (order, text) in [
+                (NumberOrder::Little, "Low byte first (little-endian)"),
+                (NumberOrder::Big, "High byte first (big-endian)"),
+            ] {
+                if ui.radio(page.order == Some(order), text).clicked() {
+                    click(Action::SetOrder(order));
+                }
+            }
+        }
     }
     if !page.waiting && primary(ui, "I'm playing. Take the first snapshot.") {
         click(Action::FirstSnapshot);
