@@ -19,7 +19,103 @@ use archivefs_core::patch_manager::{
 
 use crate::*;
 
+/// An apply, undo or adapter task that must finish before the workflow it
+/// belongs to may be discarded.
+fn cheat_workflow_in_flight(workflow: &CheatWorkflowState) -> bool {
+    matches!(
+        workflow.transaction,
+        CheatTransactionState::Applying { .. } | CheatTransactionState::NativeApplying { .. }
+    ) || matches!(workflow.duckstation.undo, NativeUndoState::Applying { .. })
+        || workflow.melonds.busy()
+        || workflow.mgba.busy()
+        || workflow.flycast.busy()
+        || workflow.rpcs3.busy()
+        || workflow.ppsspp.busy()
+}
+
 impl ArchiveFsApp {
+    /// Binds the workspace to the game Blue is showing, from Blue's own
+    /// catalogue row. Reads no library folder. A change to the game's system
+    /// discards a workflow built for the old one; a task in flight is left to
+    /// finish first.
+    pub(crate) fn open_catalogued_cheats_workspace(
+        &mut self,
+        context: &egui::Context,
+        row: &archivefs_core::PersistedArchive,
+    ) {
+        if self
+            .cheat_workflow
+            .as_ref()
+            .is_some_and(cheat_workflow_in_flight)
+        {
+            return;
+        }
+        let path = &row.absolute_path;
+        let system_changed = self
+            .catalogued_cheat_game
+            .as_ref()
+            .is_some_and(|held| held.absolute_path == *path && held.platform != row.platform);
+        if self.catalogued_cheat_game.as_ref() != Some(row) {
+            self.catalogued_cheat_game = Some(row.clone());
+        }
+        let missing = row.last_verified_missing_at.is_some();
+        if missing || system_changed {
+            if let Some(cancellation) = self
+                .cheat_workflow
+                .as_ref()
+                .and_then(|workflow| workflow.gamecube_gamehacking_cancellation.as_ref())
+            {
+                cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.cheat_workflow = None;
+        }
+        let bound = self
+            .cheat_workflow
+            .as_ref()
+            .is_some_and(|workflow| workflow.archive_path == *path);
+        if !missing && !bound {
+            self.open_cheats_mods_workspace(context, path.clone());
+        }
+    }
+
+    /// What the workspace needs to know about `path`, from the catalogue row
+    /// Blue handed over for exactly that file. Never its saved identity: the
+    /// workspace inspects the file itself. `None` for a row the last scan
+    /// found missing.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn catalogued_cheat_game_details(
+        &self,
+        path: &Path,
+    ) -> Option<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        PathBuf,
+        Option<u64>,
+    )> {
+        let row = self
+            .catalogued_cheat_game
+            .as_ref()
+            .filter(|row| row.absolute_path == path && row.last_verified_missing_at.is_none())?;
+        // The source folder is what precedes the row's relative path.
+        let source_root = path
+            .ancestors()
+            .nth(row.relative_path.components().count())
+            .filter(|root| root.join(&row.relative_path) == path)
+            .or_else(|| path.parent())
+            .unwrap_or(path)
+            .to_path_buf();
+        Some((
+            row.display_name.clone(),
+            row.normalized_name.clone(),
+            row.platform.clone(),
+            None,
+            source_root,
+            row.size_bytes,
+        ))
+    }
+
     /// Builds the routing request from facts the GUI has already observed.
     /// Installed-standalone probing is limited to the platforms where a
     /// standalone emulator competes with RetroArch for a cheat route.
@@ -153,21 +249,13 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return false;
         };
-        if matches!(
-            workflow.transaction,
-            CheatTransactionState::Applying { .. } | CheatTransactionState::NativeApplying { .. }
-        ) || matches!(workflow.duckstation.undo, NativeUndoState::Applying { .. })
+        if cheat_workflow_in_flight(workflow)
             // A RetroArch rescan briefly drops the core list; wait for it
             // rather than rebuilding twice.
             || matches!(
                 self.emulator_readiness.retroarch_profiles,
                 RetroArchProfilesState::Scanning { .. }
             )
-            || workflow.melonds.busy()
-            || workflow.mgba.busy()
-            || workflow.flycast.busy()
-            || workflow.rpcs3.busy()
-            || workflow.ppsspp.busy()
             || self.cheat_route_target_is_current_cached(workflow, context) != Some(false)
         {
             return false;

@@ -51,16 +51,9 @@ impl NativeWorkflows {
                 .clicked()
                 .then_some(Route::ReviewIdentity(game.archive.id));
         }
-        let path = game.archive.absolute_path.clone();
-        if !self
-            .app
-            .cheat_workflow
-            .as_ref()
-            .is_some_and(|w| w.archive_path == path)
-        {
-            // Existing coordinator: read-only identity/cache inspection only.
-            self.app.open_cheats_mods_workspace(ui.ctx(), path);
-        }
+        // Existing coordinator: read-only identity/cache inspection only.
+        self.app
+            .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         match self.app.cheat_workflow.as_ref() {
             Some(workflow) if workflow.archive_path == game.archive.absolute_path => {}
             Some(workflow) => {

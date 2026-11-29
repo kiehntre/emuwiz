@@ -466,7 +466,9 @@ impl ArchiveFsApp {
         // Gamer View needs the existing full-page workspace renderer.
         // Simple Mode already renders task destinations and keeps its
         // location trail and Back action when opening this workspace.
-        if self.ui_mode != GuiMode::Simple {
+        // Blue's embedded host is always in Advanced View, and opening its
+        // Cheats tab must not change the specialist interface's saved mode.
+        if !matches!(self.ui_mode, GuiMode::Simple | GuiMode::AdvancedView) {
             self.ui_mode = GuiMode::AdvancedView;
             save_gui_mode(self.ui_mode);
         }
@@ -517,26 +519,32 @@ impl ArchiveFsApp {
                 None,
                 None,
             ));
-        let record_details = match &self.state {
-            LoadState::Ready(data) => Some(data.as_ref()),
-            LoadState::Loading { previous, .. } => previous.as_deref(),
-            LoadState::Error(_) => None,
-        }
-        .and_then(|data| {
-            data.records
-                .iter()
-                .find(|record| record.mount_plan.archive.path == archive_path)
-                .map(|record| {
-                    (
-                        record.identity.display_name.clone(),
-                        record.identity.normalized_name.clone(),
-                        record.identity.platform.clone(),
-                        record.identity.region.clone(),
-                        record.identity.source_root.clone(),
-                        record.identity.size_bytes,
-                    )
+        // Blue hands over the row of the game it is showing; the specialist
+        // interface has its own loaded snapshot.
+        let record_details = self
+            .catalogued_cheat_game_details(&archive_path)
+            .or_else(|| {
+                match &self.state {
+                    LoadState::Ready(data) => Some(data.as_ref()),
+                    LoadState::Loading { previous, .. } => previous.as_deref(),
+                    LoadState::Error(_) => None,
+                }
+                .and_then(|data| {
+                    data.records
+                        .iter()
+                        .find(|record| record.mount_plan.archive.path == archive_path)
+                        .map(|record| {
+                            (
+                                record.identity.display_name.clone(),
+                                record.identity.normalized_name.clone(),
+                                record.identity.platform.clone(),
+                                record.identity.region.clone(),
+                                record.identity.source_root.clone(),
+                                record.identity.size_bytes,
+                            )
+                        })
                 })
-        });
+            });
         let Some((display_name, normalized_name, platform, region, source_root, size_bytes)) =
             record_details
         else {

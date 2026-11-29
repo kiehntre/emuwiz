@@ -1153,6 +1153,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
         launch_remember_choice: None,
         launch_remember_error: None,
         catalogued_row_health: None,
+        catalogued_cheat_game: None,
         catalogued_loose_content: None,
         refresh_generation: RefreshGeneration::INITIAL,
         snapshot_generation: Some(RefreshGeneration::INITIAL),

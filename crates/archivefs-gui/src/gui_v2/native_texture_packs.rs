@@ -102,15 +102,9 @@ impl NativeWorkflows {
                 return None;
             }
         };
-        if !self
-            .app
-            .cheat_workflow
-            .as_ref()
-            .is_some_and(|w| w.archive_path == path)
-        {
-            // Read-only: binds the game context and starts identity/profile scans.
-            self.app.open_cheats_mods_workspace(ui.ctx(), path.clone());
-        }
+        // Read-only: binds the game context and starts identity/profile scans.
+        self.app
+            .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         match self.app.cheat_workflow.as_ref() {
             Some(workflow) if workflow.archive_path == path => {}
             Some(workflow) => {

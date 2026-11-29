@@ -185,6 +185,10 @@ pub(crate) struct ArchiveFsApp {
     /// (Blue does not load the library snapshot on the Launch route). The
     /// freshest word on whether that file's last inspection completed.
     pub(crate) catalogued_row_health: Option<(PathBuf, String)>,
+    /// The catalogue row of the game Blue's Mods & Cheats pages are showing,
+    /// handed over with the page for the same reason: the embedded host has
+    /// no library snapshot of its own to look the game up in.
+    pub(crate) catalogued_cheat_game: Option<archivefs_core::PersistedArchive>,
     /// That row's path and kind when it is never mounted (loose/direct
     /// content) and not missing; launch content then follows core's shared
     /// per-kind rule (`launch_content_ref_for_unmounted`).
@@ -463,7 +467,7 @@ impl ArchiveFsApp {
             state: if initial_load {
                 start_load(context.clone(), generation, None)
             } else {
-                LoadState::Error("embedded v2 host has no legacy library snapshot".into())
+                LoadState::embedded_host()
             },
             database_state: if initial_load {
                 start_database_load(context.clone(), database_generation, None, false)
@@ -526,6 +530,7 @@ impl ArchiveFsApp {
             launch_remember_choice: None,
             launch_remember_error: None,
             catalogued_row_health: None,
+            catalogued_cheat_game: None,
             catalogued_loose_content: None,
             refresh_generation: generation,
             snapshot_generation: None,

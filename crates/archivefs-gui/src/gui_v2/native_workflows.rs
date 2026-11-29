@@ -10,6 +10,8 @@ pub(super) mod native_romm;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
 mod cemu_stop_tests;
+#[cfg(test)]
+mod fresh_session_cheats_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
@@ -2708,20 +2710,35 @@ impl NativeWorkflows {
                 super::dreamcast_ipbin::show(ui, game);
             });
         }
-        let path = game.archive.absolute_path.clone();
-        if !self
+        self.app
+            .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
+        // Same stale-target refresh as Classic's reconcile step.
+        self.app
+            .refresh_cheat_workflow_after_target_change(ui.ctx());
+        if let Some(retained) = self
             .app
             .cheat_workflow
             .as_ref()
-            .is_some_and(|workflow| workflow.archive_path == path)
+            .filter(|workflow| workflow.archive_path != game.archive.absolute_path)
         {
-            self.app.open_cheats_mods_workspace(ui.ctx(), path);
-        } else {
-            // Same stale-target refresh as Classic's reconcile step.
-            self.app
-                .refresh_cheat_workflow_after_target_change(ui.ctx());
+            // A task for another game is still running: its controls must
+            // never appear under this game's title.
+            ui.label(format!(
+                "{} is still being worked on. Its cheat controls return when you reopen that game; this game's appear when the work finishes.",
+                retained.display_name
+            ));
+            return None;
         }
         let Some(workflow) = self.app.cheat_workflow.as_ref() else {
+            if game.archive.last_verified_missing_at.is_some() {
+                crate::ui::components::banner(
+                    ui,
+                    "This game's file is missing",
+                    "The last scan could not find this game's file, so cheats cannot be matched to it. Reconnect its folder and scan it again; no files were changed.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+                return None;
+            }
             if !game.identified {
                 crate::ui::components::banner(
                     ui,
@@ -2795,7 +2812,7 @@ impl NativeWorkflows {
             &mut self.app.dolphin_texture_mod,
             &mut self.app.local_mod_package,
         );
-        let library = live
+        let mut library = live
             .map(|data| {
                 data.records
                     .iter()
@@ -2826,6 +2843,21 @@ impl NativeWorkflows {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // No loaded snapshot (a fresh session): the open game is still a game
+        // an imported cheat file can match.
+        let selected_id = game.archive.absolute_path.display().to_string();
+        if !library.iter().any(|entry| entry.game_id == selected_id) {
+            library.push(archivefs_core::patch_manager::UserCheatLibraryGame {
+                game_id: selected_id,
+                title: game.title.clone(),
+                platform: game.archive.platform.clone(),
+                region: None,
+                serial: None,
+                title_id: None,
+                crc: None,
+                content_hash: None,
+            });
+        }
         let selected_game = self.app.cheat_workflow.as_ref().map(|workflow| {
             (
                 workflow.archive_path.display().to_string(),
