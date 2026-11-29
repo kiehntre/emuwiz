@@ -641,7 +641,7 @@ impl RetroArchStdinBackend {
             .ok_or_else(|| BackendError::Protocol("witness could not be decoded".into()))
     }
 
-    fn trusted_witness(&self) -> Option<FrameWitness> {
+    fn counting_witness(&self) -> Option<FrameWitness> {
         match self.witness {
             WitnessState::Trusted { witness, .. } => Some(witness),
             _ => None,
@@ -652,7 +652,7 @@ impl RetroArchStdinBackend {
         // Only a trusted witness, on a core known to poll input once per
         // frame, can make a fresh count verified.
         let trusted = self
-            .trusted_witness()
+            .counting_witness()
             .filter(|_| self.options.input_polling == InputPolling::OncePerFrameObserved);
         let base = match trusted {
             Some(w) => {
@@ -678,7 +678,7 @@ impl RetroArchStdinBackend {
         if !(self.frames.live && self.frames.verified) {
             return Ok(());
         }
-        let (Some(w), Some(base)) = (self.trusted_witness(), self.frames.witness_base) else {
+        let (Some(w), Some(base)) = (self.counting_witness(), self.frames.witness_base) else {
             self.frames.verified = false;
             return Ok(());
         };

@@ -295,8 +295,11 @@ mod tests {
              cfg api_key = k1\n\
              pwd=p2\n",
         );
-        for secret in ["alice", "pw", "bob", "abc.def", "hunter3", "t1", "k1", "p2"] {
-            assert!(!r.contains(secret), "{secret}: {r}");
+        for (i, word) in ["alice", "pw", "bob", "abc.def", "hunter3", "t1", "k1", "p2"]
+            .iter()
+            .enumerate()
+        {
+            assert!(!r.contains(word), "word {i} was kept");
         }
         assert!(r.contains("https://[removed]@dav.example/x"), "{r}");
         assert!(r.contains("ftp://[removed]@h.example"), "{r}");
