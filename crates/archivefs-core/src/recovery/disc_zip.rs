@@ -99,6 +99,16 @@ impl SourceIdentity {
             && self.changed_ns == other.changed_ns
     }
 
+    /// [`Self::same_file_across_runs`] without the inode, for a file on a
+    /// filesystem that reports no identity of its own (FUSE, network): such
+    /// a filesystem may number the same unchanged file differently each time
+    /// the kernel forgets it. Never used for any other filesystem.
+    pub(super) fn same_but_for_inode(&self, other: &Self) -> bool {
+        self.size_bytes == other.size_bytes
+            && self.modified_ns == other.modified_ns
+            && self.changed_ns == other.changed_ns
+    }
+
     pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
         Self {
             device: metadata.dev(),

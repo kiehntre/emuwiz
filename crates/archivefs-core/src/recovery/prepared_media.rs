@@ -1019,7 +1019,7 @@ impl PreparedMediaStore {
         self.versioned().join("sources")
     }
 
-    fn source_link_path(&self, source: &Path) -> PathBuf {
+    pub(super) fn source_link_path(&self, source: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
         let digest = Sha256::digest(source.as_os_str().as_bytes());
@@ -1285,9 +1285,14 @@ impl PreparedMediaStore {
         let link: SourceLink = read_json(&store.source_link_path(source)).ok()?;
         if link.format_version != FORMAT_VERSION
             || link.source_path != source
-            || !link
+            || !(link
                 .source
                 .same_file_across_runs(&SourceIdentity::of(&metadata))
+                || link.filesystem_id.is_none()
+                    && filesystem_id(source).is_none()
+                    && link
+                        .source
+                        .same_but_for_inode(&SourceIdentity::of(&metadata)))
             || !valid_set_id(&link.set_id)
         {
             return None;
@@ -2240,7 +2245,7 @@ impl PreparedMediaStore {
             }
         }
         let now = fs::symlink_metadata(source).map_err(|_| PrepareError::SourceChanged)?;
-        if !now.is_file() || SourceIdentity::of(&now) != inspection.source {
+        if !now.is_file() || !still_the_source(source, &now, &inspection.source) {
             return Err(PrepareError::SourceChanged);
         }
         Ok(())
@@ -2436,7 +2441,7 @@ impl PreparedMediaStore {
 
         // The ZIP must still be the file that was inspected.
         let now = fs::symlink_metadata(source).map_err(|_| PrepareError::SourceChanged)?;
-        if !now.is_file() || SourceIdentity::of(&now) != inspection.source {
+        if !now.is_file() || !still_the_source(source, &now, &inspection.source) {
             return Err(PrepareError::SourceChanged);
         }
         test_hooks::fire(test_hooks::Point::BeforeReceipt);
@@ -2617,6 +2622,15 @@ pub(crate) fn filesystem_id(path: &Path) -> Option<u64> {
     // FUSE and network filesystems report 0: no identity at all, and two
     // unrelated ones would compare equal.
     Some(stats.f_fsid as u64).filter(|id| *id != 0)
+}
+
+/// Whether `source` is still the file inspected earlier in this run.
+fn still_the_source(source: &Path, now: &fs::Metadata, inspected: &SourceIdentity) -> bool {
+    let now = SourceIdentity::of(now);
+    now == *inspected
+        || (now.device == inspected.device
+            && now.same_but_for_inode(inspected)
+            && filesystem_id(source).is_none())
 }
 
 /// True only when `path` is provably absent: the name does not exist while

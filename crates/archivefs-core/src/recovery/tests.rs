@@ -5159,3 +5159,56 @@ fn saturn_diagnosis_names_the_core_and_bios_and_calls_a_small_disc_optional() {
     let text = format!("{report:?}");
     assert!(!text.contains("CD32"), "{text}");
 }
+
+#[test]
+fn a_changing_inode_is_tolerated_only_where_the_filesystem_has_no_identity() {
+    let zip_filesystem = |id: Option<u64>| {
+        super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                path.extension()
+                    .is_some_and(|e| e == "zip")
+                    .then_some(super::prepared_media::Filesystem { device: 1, id })
+            }));
+        });
+    };
+    zip_filesystem(Some(9));
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    lab.store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(lab.store.prepared_for_source(&zip).is_some());
+    let link = lab.store.source_link_path(&zip);
+    let saved = std::fs::read_to_string(&link).unwrap();
+    let rewrite = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        change(&mut json);
+        std::fs::write(&link, json.to_string()).unwrap();
+    };
+    // Another inode on a filesystem with an identity: not the same file.
+    rewrite(&|json| json["source"]["inode"] = 1.into());
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    // An identity on one side only is not enough either.
+    rewrite(&|json| {
+        json["source"]["inode"] = 1.into();
+        json["filesystem_id"] = serde_json::Value::Null;
+    });
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    // No identity on both sides: the timestamps and size decide.
+    zip_filesystem(None);
+    assert!(lab.store.prepared_for_source(&zip).is_some());
+    rewrite(&|json| {
+        json["source"]["inode"] = 1.into();
+        json["source"]["modified_ns"] = 5.into();
+        json["filesystem_id"] = serde_json::Value::Null;
+    });
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+}
