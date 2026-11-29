@@ -125,7 +125,14 @@ mod tests {
         for bytes in [one, two, joined, cut, trailing, commented] {
             let names = |archive: zip::result::ZipResult<zip::ZipArchive<_>>| {
                 archive
-                    .map(|a| a.file_names().map(str::to_string).collect::<Vec<_>>())
+                    .map(|a| {
+                        format!(
+                            "{:?}",
+                            a.file_names()
+                                .map(|n| n.map(|n| n.into_owned()).ok())
+                                .collect::<Vec<_>>()
+                        )
+                    })
                     .map_err(|_: zip::result::ZipError| ())
             };
             assert_eq!(
