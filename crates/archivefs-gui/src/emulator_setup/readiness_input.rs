@@ -650,6 +650,17 @@ impl ReadinessSources<'_> {
                 requires_mount: false,
                 provenance: archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE.to_string(),
             };
+        } else if (content.requires_mount || content.resolved_path.is_none())
+            && identity_unverified.is_some()
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && let Some(path) = focused
+            && archivefs_core::archive_mount_stage::mounted_member_fits(path, &resolved.platform_id)
+                == Some(true)
+        {
+            // Not extracted at all: Play mounts the archive read-only for as
+            // long as the emulator runs, with the same click-time checks.
+            content = archivefs_core::launch::launch_content_ref_for_mounted_archive(path);
         }
 
         if let Some((_, selected_content)) = flycast_inputs {
@@ -1708,7 +1719,7 @@ impl ReadinessSources<'_> {
         );
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
         // would be handed the ZIP itself, which its preflight refuses.
-        if content.provenance == archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE {
+        if archivefs_core::launch::is_staged_provenance(&content.provenance) {
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
@@ -1719,7 +1730,7 @@ impl ReadinessSources<'_> {
                         .blockers
                         .push(archivefs_core::launch::LaunchBlocker::new(
                             archivefs_core::launch::LaunchBlockerKind::ContentNotResolved,
-                            "a zipped cartridge launches through RetroArch only",
+                            "a game inside an archive launches through RetroArch only",
                         ));
                 }
             }
@@ -1941,6 +1952,15 @@ pub(crate) fn identity_unknown_reason(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let archive = focused.is_some_and(is_archive_container);
+    // An archive Play can mount for the recorded system is not an unsupported
+    // one: whether the system is confirmed is the only question left.
+    if let (Some(path), Some(system)) = (
+        focused,
+        hint.and_then(archivefs_core::canonical_platform_for_alias),
+    ) && archivefs_core::archive_mount_stage::mounted_member_fits(path, system) == Some(true)
+    {
+        return Reason::NotConfirmed;
+    }
     // Amiga hard-disk images (`.hdf`, started from EmuWiz's private working
     // copy: launch::amiga_hdf_working_copy) and IPF floppies (started when
     // the CAPS/SPS plugin is present: launch::amiga_caps_plugin) both take

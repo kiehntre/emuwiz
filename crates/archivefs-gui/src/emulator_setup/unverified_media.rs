@@ -224,6 +224,10 @@ fn resolve_for(
             content: other,
         };
     }
+    // An archive Play would mount must hold exactly one game of this system.
+    if archivefs_core::archive_mount_stage::mounted_member_fits(path, platform) == Some(false) {
+        return Outcome::NotApplicable;
+    }
     // The format must be one this system lists; otherwise nothing is offered.
     let Some(identity) =
         archivefs_core::launch::unverified_media::platform_media_identity(path, platform)
@@ -275,6 +279,7 @@ pub(crate) fn trial_systems(
         .map(|p| p.id)
         .filter(|id| {
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
+                || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
         })
         .filter(|id| has_route(id))
         // A format the system's route explicitly does not start (Amiga IPF
@@ -313,17 +318,27 @@ pub(crate) fn trial_systems(
     // cartridge systems whose staging would accept that member (a Sega Pico
     // `.md` is not an Atari 2600 game), and drop cartridge systems that would
     // refuse it at launch anyway.
-    let fits: Vec<Option<bool>> = systems
+    let zipped: Vec<Option<bool>> = systems
         .iter()
         .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
         .collect();
-    if fits.contains(&Some(true)) {
-        let mut fits = fits.into_iter();
-        systems.retain(|_| fits.next() == Some(Some(true)));
-    } else {
-        let mut fits = fits.into_iter();
-        systems.retain(|_| fits.next() != Some(Some(false)));
-    }
+    let only_fitting = zipped.contains(&Some(true));
+    let mut zipped = zipped.into_iter();
+    // A zipped cue/bin disc also looks like one cartridge `.bin`: that never
+    // displaces the recorded system or one that would mount the disc.
+    systems.retain(|(id, _)| match zipped.next().flatten() {
+        Some(fits) => fits,
+        None => {
+            !only_fitting
+                || recorded == Some(*id)
+                || archivefs_core::archive_mount_stage::mounted_member_fits(path, id) == Some(true)
+        }
+    });
+    // A mounted archive's file name says less (a cue sheet or `.bin` names no
+    // system): it only rules out a system that would refuse it.
+    systems.retain(|(id, _)| {
+        archivefs_core::archive_mount_stage::mounted_member_fits(path, id) != Some(false)
+    });
     let mut systems: Vec<&'static str> = systems.into_iter().map(|(id, _)| id).collect();
     // The system a folder suggests is listed first (a hint orders, never
     // decides); a recorded system still comes before it.
@@ -340,6 +355,13 @@ pub(crate) fn trial_systems(
         systems.insert(0, first);
     }
     systems
+}
+
+/// Whether the one game in this archive is one `system` would start, by
+/// extraction or by mounting; `None` when neither applies.
+pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
+    archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
+        .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
 }
 
 /// A system a folder name suggests for a file EmuWiz cannot tell apart from
@@ -845,6 +867,27 @@ mod tests {
         let systems = trial_systems(&zip, Some("SNES"), &|_| true);
         assert_eq!(systems.first(), Some(&"SNES"), "{systems:?}");
         assert!(!systems.contains(&"NES"), "{systems:?}");
+        // A zipped cue/bin names no system: the recorded one, whose emulator
+        // takes a ZIP itself, is not displaced by one that would mount it.
+        let disc = dir.path().join("Disc (USA).zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&disc).unwrap());
+            let cue: &[u8] =
+                b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+            for (name, bytes) in [("d.cue", cue), ("d.bin", &[7u8; 2352 * 4])] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                std::io::Write::write_all(&mut writer, bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let systems = trial_systems(&disc, Some("PSX"), &|_| true);
+        assert_eq!(systems.first(), Some(&"PSX"), "{systems:?}");
+        if archivefs_core::archive_mount_stage::mounted_member_fits(&disc, "Saturn") == Some(true) {
+            let systems = trial_systems(&disc, Some("Saturn"), &|_| true);
+            assert_eq!(systems.first(), Some(&"Saturn"), "{systems:?}");
+        }
         // An unreadable ZIP would be refused by every cartridge staging, so
         // no cartridge system is offered for it.
         let broken = write(&dir, "Broken (USA).zip", b"PK\x03\x04rest-of-archive");

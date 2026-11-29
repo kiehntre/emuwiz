@@ -245,6 +245,7 @@ pub use archive_member_resolver::{
     resolve_prepared_members,
 };
 
+pub mod archive_mount_stage;
 pub mod game_identity;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
@@ -6023,6 +6024,24 @@ impl RatarmountBackend {
             ratarmount_bin: ratarmount_bin.into(),
         }
     }
+
+    /// Mounts `archive` for one launch. The index stays in memory, so nothing
+    /// is ever written beside the archive.
+    pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
+        run_command_os(
+            &self.ratarmount_bin,
+            &[
+                "--index-file".as_ref(),
+                ":memory:".as_ref(),
+                // Kernel-enforced: ratarmount alone accepts an open for
+                // writing and only fails the write.
+                "-o".as_ref(),
+                "ro".as_ref(),
+                archive.as_os_str(),
+                mount_path.as_os_str(),
+            ],
+        )
+    }
 }
 
 pub struct ArchiveMountSession {
@@ -10035,9 +10054,18 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+/// Ordinary unmounts, in the order tried: never lazy, never forced.
+const UNMOUNT_COMMANDS: [(&str, &[&str]); 3] = [
+    ("fusermount3", &["-u"]),
+    ("fusermount", &["-u"]),
+    ("umount", &[]),
+];
+
 fn unmount_path(path: &Path) -> Result<()> {
-    for program in ["fusermount3", "fusermount", "umount"] {
-        match run_command(program, &[path]) {
+    for (program, options) in UNMOUNT_COMMANDS {
+        let mut args: Vec<&std::ffi::OsStr> = options.iter().map(AsRef::as_ref).collect();
+        args.push(path.as_os_str());
+        match run_command_os(program, &args) {
             Ok(()) => return Ok(()),
             Err(ArchiveFsError::ExternalCommand { .. }) => continue,
             Err(ArchiveFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {

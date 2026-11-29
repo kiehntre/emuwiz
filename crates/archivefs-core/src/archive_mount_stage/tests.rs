@@ -1,0 +1,369 @@
+//! Real mounts use ratarmount (FUSE) and are skipped, with a message, where
+//! the tools are absent.
+
+use super::*;
+use std::fs;
+
+const ROM: &[u8] = b"synthetic mega drive rom bytes";
+
+pub(crate) fn write_7z(path: &Path, files: &[(&str, &[u8])]) {
+    let mut writer = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+    // As the library's own single-game archives are stored.
+    writer.set_encrypt_header(false);
+    for (name, bytes) in files {
+        let mut entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        entry.size = bytes.len() as u64;
+        writer.push_archive_entry(entry, Some(*bytes)).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write as _;
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for (name, bytes) in files {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+pub(crate) fn tools_available() -> bool {
+    let ready = crate::command_available("ratarmount")
+        && crate::command_available("fusermount3")
+        && Path::new("/dev/fuse").exists();
+    if !ready {
+        eprintln!("skipped: ratarmount/fusermount3 or /dev/fuse unavailable");
+    }
+    ready
+}
+
+fn stage(archive: &Path, platform: &str, base: &Path) -> Result<StagedCartridge, StageZipError> {
+    stage_with(
+        archive,
+        platform,
+        |_| true,
+        &RatarmountBackend::new("ratarmount"),
+        base,
+    )
+}
+
+#[test]
+fn only_archives_the_system_cannot_take_itself_are_mounted() {
+    let mounts = |name: &str, platform: &str| is_archive_mount_request(Path::new(name), platform);
+    assert!(mounts("/g/a.7z", "Sega 32X"));
+    assert!(mounts("/g/a.7Z", "SNES"));
+    assert!(mounts("/g/a.zip", "Saturn"));
+    // Zipped cartridges keep their extraction route; native archives, floppy
+    // systems (saves go into the image) and loose files are left alone.
+    assert!(mounts("/g/a.7z", "ZX Spectrum"));
+    assert!(!mounts("/g/a.zip", "ZX Spectrum"));
+    assert!(!mounts("/g/a.zip", "Sega 32X"));
+    assert!(!mounts("/g/a.7z", "Arcade"));
+    assert!(!mounts("/g/a.zip", "Arcade"));
+    assert!(!mounts("/g/a.7z", "DOS"));
+    assert!(!mounts("/g/a.7z", "NEC PC-8801"));
+    assert!(!mounts("/g/a.zip", "Sharp X68000"));
+    assert!(!mounts("/g/a.md", "MegaDrive"));
+}
+
+#[test]
+fn exactly_one_game_of_the_system_is_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.7z");
+    write_7z(&path, &[("Game (USA).md", ROM), ("readme.txt", b"hello")]);
+    assert_eq!(
+        mounted_member(&path, "MegaDrive").unwrap(),
+        (PathBuf::from("Game (USA).md"), ROM.len() as u64)
+    );
+    // Wrong system, two games, and a file that is not an archive.
+    assert!(mounted_member(&path, "SNES").is_err());
+    write_7z(&path, &[("a.md", ROM), ("b.md", b"other")]);
+    assert!(mounted_member(&path, "MegaDrive").is_err());
+    // Writable disk images and a spelling cores refuse, on cartridge systems.
+    for (name, platform) in [("a.atr", "Atari 8-bit"), ("a.fds", "NES"), ("a.unh", "NES")] {
+        write_7z(&path, &[(name, ROM)]);
+        assert!(mounted_member(&path, platform).is_err(), "{name}");
+    }
+    write_7z(&path, &[("a.nes", ROM)]);
+    assert!(mounted_member(&path, "NES").is_ok());
+    fs::write(&path, b"not a 7z").unwrap();
+    assert!(mounted_member(&path, "MegaDrive").is_err());
+    // A disc ZIP must hold the whole disc its sheet names.
+    let disc = dir.path().join("d.zip");
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    let bin = vec![0u8; 2352 * 4];
+    write_zip(&disc, &[("d.cue", cue), ("d.bin", &bin)]);
+    assert_eq!(
+        mounted_member(&disc, "Saturn").unwrap().0,
+        PathBuf::from("d.cue")
+    );
+    write_zip(&disc, &[("d.cue", cue)]);
+    assert!(mounted_member(&disc, "Saturn").is_err());
+    // Too large to seek in: pseudo-random bytes, so no compression limit hits.
+    let sectors = MAX_ZIPPED_TRACK_BYTES as usize / 2352 + 1;
+    let mut state = 1u32;
+    let bin: Vec<u8> = (0..sectors * 2352)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut writer = zip::ZipWriter::new(fs::File::create(&disc).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [("d.cue", cue), ("d.bin", &bin)] {
+        writer.start_file(name, stored).unwrap();
+        std::io::Write::write_all(&mut writer, bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    let refused = mounted_member(&disc, "Saturn").unwrap_err();
+    assert!(refused.contains("too large to read smoothly"), "{refused}");
+}
+
+/// Needs no FUSE, so it also runs where the real-mount tests are skipped.
+#[test]
+fn the_mount_is_asked_for_read_only_without_an_index_and_unmounted_plainly() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("g.7z");
+    write_7z(&archive, &[("g.md", ROM)]);
+    let fake = dir.path().join("fake-ratarmount");
+    fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = RatarmountBackend::new(fake.to_str().unwrap());
+    assert!(matches!(
+        stage_with(&archive, "MegaDrive", |_| true, &backend, base.path()),
+        Err(StageZipError::Refused(_))
+    ));
+    let args = fs::read_to_string(dir.path().join("fake-ratarmount.args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[..4], ["--index-file", ":memory:", "-o", "ro"]);
+    assert_eq!(args[4], archive.to_str().unwrap());
+    assert!(args[5].contains(MOUNT_PREFIX));
+    assert_eq!(args.len(), 6);
+    let commands = crate::UNMOUNT_COMMANDS;
+    assert_eq!(commands[0], ("fusermount3", &["-u"][..]));
+    assert_eq!(commands[1], ("fusermount", &["-u"][..]));
+    assert_eq!(commands[2], ("umount", &[][..]));
+}
+
+#[test]
+fn a_mount_an_emulator_was_started_with_is_not_swept() {
+    let base = tempfile::tempdir().unwrap();
+    let gone = base
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("{MOUNT_PREFIX}4294967294-x"));
+    fs::create_dir(&gone).unwrap();
+    let mut emulator = std::process::Command::new("sh")
+        .args(["-c", "read line", "sh"])
+        .arg(gone.join("g.md"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sweep_unused_mounts(base.path());
+    let kept = gone.exists();
+    drop(emulator.stdin.take());
+    emulator.wait().unwrap();
+    assert!(kept, "its game was still running");
+    sweep_unused_mounts(base.path());
+    assert!(!gone.exists());
+}
+
+#[test]
+fn real_mount_shows_the_game_writes_nothing_and_is_released() {
+    if !tools_available() {
+        return;
+    }
+    let library = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let archive = library.path().join("Game (USA).7z");
+    write_7z(&archive, &[("Game (USA).md", ROM)]);
+    let before = fs::read(&archive).unwrap();
+
+    let staged = stage(&archive, "MegaDrive", base.path()).unwrap();
+    assert!(staged.is_mounted());
+    assert_eq!(fs::read(staged.path()).unwrap(), ROM);
+    // Saves cannot land beside the game: the mount refuses every write.
+    let beside = staged.path().with_extension("srm");
+    let error = fs::write(&beside, b"save").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EROFS));
+    assert!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(staged.path())
+            .is_err()
+    );
+    let root = staged.path().parent().unwrap().to_path_buf();
+    drop(staged);
+    assert!(!root.exists(), "unmounted and removed");
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    assert_eq!(fs::read_dir(library.path()).unwrap().count(), 1, "no index");
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn real_disc_zip_mounts_every_track_beside_its_sheet() {
+    if !tools_available() {
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let disc = base.path().join("d.zip");
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    let bin: Vec<u8> = (0..2352 * 4).map(|i| (i % 251) as u8).collect();
+    write_zip(&disc, &[("d.cue", cue), ("d.bin", &bin)]);
+    let staged = stage(&disc, "Saturn", base.path()).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), cue);
+    let track = staged.path().with_extension("bin");
+    assert_eq!(fs::read(track).unwrap(), bin);
+}
+
+#[test]
+fn spectrum_tapes_and_valid_snapshots_mount_but_disks_do_not() {
+    let base = tempfile::tempdir().unwrap();
+    let archive = base.path().join("g.7z");
+    // Writable disk images stay out; so does a set of two tape sides.
+    for names in [&["a.dsk"][..], &["a.trd"], &["a.scl"], &["a.tap", "b.tap"]] {
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"x"[..])).collect();
+        write_7z(&archive, &files);
+        assert!(
+            mounted_member(&archive, "ZX Spectrum").is_err(),
+            "{names:?}"
+        );
+    }
+    if !tools_available() {
+        return;
+    }
+    let snapshot = crate::synthetic_media::zx_z80_v1();
+    write_7z(&archive, &[("g.z80", &snapshot)]);
+    let staged = stage(&archive, "ZX Spectrum", base.path()).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), snapshot);
+    drop(staged);
+    write_7z(&archive, &[("g.z80", b"not a snapshot")]);
+    assert!(matches!(
+        stage(&archive, "ZX Spectrum", base.path()),
+        Err(StageZipError::Refused(_))
+    ));
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+}
+
+/// The launch-time check of each extracted member: `EMUWIZ_MEMBER_LIST` names
+/// a file of `system<TAB>path` lines; prints `ok|no<TAB>system<TAB>path`.
+#[test]
+#[ignore = "needs EMUWIZ_MEMBER_LIST"]
+fn launch_checks_of_listed_members() {
+    use crate::launch::evidence_bridge::canonical_identity_from_game_report;
+    use crate::launch::{CanonicalIdentityStatus, unverified_media};
+    let list = fs::read_to_string(std::env::var_os("EMUWIZ_MEMBER_LIST").unwrap()).unwrap();
+    for (platform, path) in list.lines().filter_map(|line| line.split_once('\t')) {
+        let path = Path::new(path);
+        let keyed = unverified_media::platform_media_identity_fresh(path, platform).is_some();
+        let rom = supported_loose_rom_format(path, staging_platform(platform)).is_none()
+            || matches!(
+                canonical_identity_from_game_report(
+                    &crate::game_identity::inspect_catalogued_game_identity(path, Some(platform))
+                )
+                .0,
+                CanonicalIdentityStatus::Resolved(id) if id.platform_id == platform
+            );
+        let ok = keyed && rom && structure_ok(path, platform);
+        println!(
+            "{}\t{platform}\t{}",
+            if ok { "ok" } else { "no" },
+            path.display()
+        );
+    }
+}
+
+/// Coverage of a real library: `EMUWIZ_7Z_LIST` names a file of
+/// `system<TAB>path` lines. Reads archive directories only; mounts nothing.
+#[test]
+#[ignore = "needs EMUWIZ_7Z_LIST"]
+fn census_of_listed_archives() {
+    use std::os::unix::ffi::OsStrExt;
+    let list = fs::read(std::env::var_os("EMUWIZ_7Z_LIST").unwrap()).unwrap();
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for line in list.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let tab = line.iter().position(|b| *b == b'\t').unwrap();
+        let platform = std::str::from_utf8(&line[..tab]).unwrap();
+        let path = Path::new(std::ffi::OsStr::from_bytes(&line[tab + 1..]));
+        let answer = if !path.exists() {
+            "not on disk now".to_string()
+        } else if !is_archive_mount_request(path, platform) {
+            "not this route".to_string()
+        } else {
+            match mounted_member(path, platform) {
+                Ok((name, _)) => format!(
+                    "MOUNTABLE .{}",
+                    name.extension().unwrap().to_string_lossy().to_lowercase()
+                ),
+                Err(why) => format!("refused: {}", why.chars().take(90).collect::<String>()),
+            }
+        };
+        *counts.entry(format!("{platform}: {answer}")).or_default() += 1;
+    }
+    for (key, count) in counts {
+        println!("{count:6} {key}");
+    }
+}
+
+#[test]
+fn real_mount_in_use_survives_and_is_swept_once_unused() {
+    if !tools_available() {
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let archive = base.path().join("g.7z");
+    write_7z(&archive, &[("g.md", ROM)]);
+    let staged = stage(&archive, "MegaDrive", base.path()).unwrap();
+    let root = staged.path().parent().unwrap().to_path_buf();
+    let open = fs::File::open(staged.path()).unwrap();
+    drop(staged);
+    assert!(root.join("g.md").exists(), "a file in use keeps its mount");
+    sweep_unused_mounts(base.path());
+    assert!(root.join("g.md").exists(), "not even by the sweep");
+    drop(open);
+    sweep_unused_mounts(base.path());
+    assert!(!root.exists(), "released once unused");
+    // A mount a launch holds is never swept; a vanished owner's folder is.
+    let staged = stage(&archive, "MegaDrive", base.path()).unwrap();
+    sweep_unused_mounts(base.path());
+    assert!(staged.path().exists());
+    let gone = base.path().join(format!("{MOUNT_PREFIX}4294967294-x"));
+    fs::create_dir(&gone).unwrap();
+    sweep_unused_mounts(base.path());
+    assert!(!gone.exists());
+}
+
+#[test]
+fn a_refused_or_unmountable_archive_leaves_nothing_behind() {
+    let base = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let archive = library.path().join("g.7z");
+    write_7z(&archive, &[("g.md", ROM)]);
+    let run = |accept: bool, program: &str| {
+        stage_with(
+            &archive,
+            "MegaDrive",
+            |_| accept,
+            &RatarmountBackend::new(program),
+            base.path(),
+        )
+        .unwrap_err()
+    };
+    assert_eq!(run(false, "ratarmount"), StageZipError::NotAccepted);
+    assert!(matches!(
+        run(true, "/nonexistent/ratarmount"),
+        StageZipError::Refused(_)
+    ));
+    // A tool that claims success without mounting is not believed.
+    assert!(matches!(run(true, "true"), StageZipError::Refused(_)));
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+}
