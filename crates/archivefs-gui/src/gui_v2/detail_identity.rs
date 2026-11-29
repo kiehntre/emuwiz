@@ -162,6 +162,7 @@ impl super::App {
             game.saved_hashes = None;
             game.dat_proof_invalidated = true;
         }
+        self.forget_edition_match(id);
     }
 }
 

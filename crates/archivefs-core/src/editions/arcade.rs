@@ -15,9 +15,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use quick_xml::Reader;
@@ -427,8 +430,14 @@ impl InstalledMame {
             .spawn()
             .map_err(|error| format!("the installed MAME could not be asked: {error}"))?;
         let output = child.stdout.take().ok_or("no output from MAME")?;
-        let parser = std::thread::spawn(move || Self::parse(output.take(LISTXML_LIMIT)));
         let deadline = Instant::now() + LISTXML_TIMEOUT;
+        let stop = Arc::new(AtomicBool::new(false));
+        let pipe = BoundedPipe {
+            output,
+            stop: stop.clone(),
+            deadline,
+        };
+        let parser = std::thread::spawn(move || Self::parse(pipe.take(LISTXML_LIMIT)));
         let mut stopped = None;
         let status = loop {
             match child.try_wait() {
@@ -446,6 +455,14 @@ impl InstalledMame {
             let _ = child.wait();
             break None;
         };
+        // MAME has ended, but something it started may still hold the pipe.
+        while stopped.is_none() && !parser.is_finished() {
+            if cancelled() {
+                stopped = Some("stopped");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(stopped.is_some(), Ordering::Relaxed);
         let parsed = parser
             .join()
             .map_err(|_| "MAME's machine data could not be read".to_string())?;
@@ -453,6 +470,40 @@ impl InstalledMame {
             (Some(why), _) => Err(why.into()),
             (None, Some(status)) if status.success() => parsed,
             _ => Err("the installed MAME reported an error".into()),
+        }
+    }
+}
+
+/// MAME's output. A read never outlasts the deadline or a stop, whoever still
+/// holds the other end.
+struct BoundedPipe {
+    output: std::process::ChildStdout,
+    stop: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Read for BoundedPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+                return Err(std::io::Error::other("MAME took too long or was stopped"));
+            }
+            let mut poll = libc::pollfd {
+                fd: self.output.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for an open descriptor.
+            match unsafe { libc::poll(&mut poll, 1, 50) } {
+                0 => {}
+                ready if ready > 0 => return self.output.read(buffer),
+                _ => {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
         }
     }
 }
@@ -599,17 +650,21 @@ impl<'a> Holdings<'a> {
             .fold(recorded, Found::min)
     }
 
-    fn disk(&self, sets: &[String], disk: &str) -> bool {
-        safe_name(disk)
-            && sets
-                .iter()
-                .filter(|set| safe_name(set))
-                .flat_map(|set| self.roots.iter().map(move |root| root.join(set)))
-                .chain(self.roots.iter().cloned())
-                .any(|folder| {
-                    std::fs::metadata(folder.join(format!("{disk}.chd")))
-                        .is_ok_and(|file| file.is_file())
+    /// The folder a CHD is in: one of `sets`, or `""` beside them.
+    fn disk<'s>(&self, sets: &'s [String], disk: &str) -> Option<&'s str> {
+        if !safe_name(disk) {
+            return None;
+        }
+        let name = format!("{disk}.chd");
+        sets.iter()
+            .map(String::as_str)
+            .filter(|set| safe_name(set))
+            .chain([""])
+            .find(|set| {
+                self.roots.iter().any(|root| {
+                    std::fs::metadata(root.join(set).join(&name)).is_ok_and(|file| file.is_file())
                 })
+            })
     }
 }
 
@@ -706,10 +761,14 @@ impl InstalledMame {
             devices.extend(details.devices.iter().map(String::as_str));
         }
         for disk in &machine.disks {
-            if holdings.disk(&chain, disk) {
-                check.disks_present += 1;
-            } else {
-                check.missing_disks.push(disk.clone());
+            match holdings.disk(&chain, disk) {
+                Some(provider) => {
+                    check.disks_present += 1;
+                    if !provider.is_empty() && provider != set {
+                        check.uses.insert(provider.to_string());
+                    }
+                }
+                None => check.missing_disks.push(disk.clone()),
             }
         }
         check

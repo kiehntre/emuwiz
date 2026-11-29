@@ -470,3 +470,64 @@ fn an_arcade_set_shows_the_catalogue_and_the_installed_mame_apart() {
         "a set this MAME does not know is not shown first"
     );
 }
+
+#[test]
+fn a_disproved_match_leaves_one_per_game_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = app_at(&context, &folder.path().join("editions.json"), ON);
+    assert!(app.one_per_game.index().is_some());
+    app.forget_edition_match(4);
+    assert!(app.one_per_game.index().is_some(), "nothing to forget");
+    app.forget_edition_match(1);
+    assert!(
+        app.one_per_game.index().is_none(),
+        "the old index is not shown"
+    );
+    assert!(
+        !app.library
+            .edition_sources
+            .as_ref()
+            .unwrap()
+            .verified
+            .contains_key(&1)
+    );
+    install(&mut app, ON);
+    let index = app.one_per_game.index().unwrap();
+    assert!(index.work(1).is_none());
+    assert_eq!(index.work(2).unwrap().file_count(), 2);
+}
+
+#[test]
+fn turning_the_view_off_or_reloading_stops_the_work_without_failing_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = app_at(&context, &folder.path().join("editions.json"), ON);
+    let old = app.library.edition_sources.clone().unwrap();
+    let mut work = |app: &mut App| {
+        let (sender, receiver) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.one_per_game.job = Some(Job {
+            receiver,
+            cancel: cancel.clone(),
+            sources: Some(old.clone()),
+        });
+        (sender, cancel)
+    };
+    let (_sender, cancel) = work(&mut app);
+    app.one_per_game.view.enabled = false;
+    rows(&mut app, &context);
+    assert!(cancel.load(Ordering::Relaxed));
+    app.one_per_game.view.enabled = true;
+    let (sender, cancel) = work(&mut app);
+    app.library = Arc::new(library());
+    rows(&mut app, &context);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(app.one_per_game.index().is_none());
+    sender
+        .send(Outcome::Built(Box::new(Err("stopped".into()))))
+        .unwrap();
+    let library = app.library.clone();
+    app.one_per_game.poll(&library);
+    assert!(!app.one_per_game.busy() && app.one_per_game.failed.is_none());
+}

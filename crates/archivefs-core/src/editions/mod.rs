@@ -317,6 +317,15 @@ impl Work {
             .sum()
     }
 
+    /// Files that are in the group by name only.
+    pub fn by_name(&self) -> usize {
+        self.editions
+            .iter()
+            .flat_map(|edition| &edition.files)
+            .filter(|file| file.evidence > FileEvidence::ArcadeSet)
+            .count()
+    }
+
     pub fn edition_of(&self, game: i64) -> Option<usize> {
         self.editions
             .iter()
@@ -335,7 +344,11 @@ impl Work {
             return "Nothing separates these versions, so all of them are shown.".into();
         }
         let Some(criterion) = self.election.decided_by else {
-            return String::new();
+            return if self.by_name() > 0 {
+                "Shown first because it is the only version verified against its catalogue; the others are grouped by name.".into()
+            } else {
+                String::new()
+            };
         };
         let winner = &self.editions[self.election.winners[0]];
         match criterion {
@@ -598,7 +611,20 @@ pub fn build_index(
             .entry(reason)
             .or_default() += 1;
     }
-    for draft in drafts.into_values() {
+    for mut draft in drafts.into_values() {
+        // A group the catalogue alone would not make is a suggestion.
+        if draft.kind == WorkKind::Catalogue
+            && draft.placed.len() > 1
+            && draft
+                .placed
+                .iter()
+                .filter(|placed| placed.evidence == FileEvidence::Verified)
+                .count()
+                < 2
+        {
+            draft.kind = WorkKind::Suggested;
+            draft.work_ref = None;
+        }
         if draft.placed.len() == 1 {
             let game = draft.placed[0].input;
             index.alone.insert(game.id, Alone::OnlyEdition);
@@ -878,6 +904,11 @@ fn place_suggested<'a>(
 }
 
 fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
+    // Name-only files never outrank a checked one, whatever the group is called.
+    let names_compete = draft
+        .placed
+        .iter()
+        .all(|placed| placed.evidence > FileEvidence::ArcadeSet);
     let mut by_edition: BTreeMap<String, Vec<Placed<'_>>> = BTreeMap::new();
     for placed in draft.placed {
         by_edition
@@ -887,7 +918,7 @@ fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
     }
     let editions: Vec<Edition> = by_edition
         .into_values()
-        .map(|placed| assemble_edition(placed, draft.kind))
+        .map(|placed| assemble_edition(placed, names_compete))
         .collect();
     let electable: Vec<usize> = (0..editions.len())
         .filter(|at| editions[*at].electable)
@@ -927,7 +958,7 @@ fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
     }
 }
 
-fn assemble_edition(mut placed: Vec<Placed<'_>>, kind: WorkKind) -> Edition {
+fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition {
     let disc_order = |token: &Option<DiscToken>| {
         token
             .as_ref()
@@ -1035,7 +1066,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, kind: WorkKind) -> Edition {
         evidence: lead,
         bad_dump: own.iter().any(|file| file.bad_dump),
         content,
-        electable: kind == WorkKind::Suggested || lead <= FileEvidence::ArcadeSet,
+        electable: names_compete || lead <= FileEvidence::ArcadeSet,
         files: placed
             .into_iter()
             .map(|file| EditionFile {

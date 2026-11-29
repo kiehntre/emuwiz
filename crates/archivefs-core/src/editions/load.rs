@@ -1,5 +1,5 @@
 //! Reads what grouping needs. Nothing is written and nothing is hashed. No game
-//! file is opened; of a BIOS or device zip only its file list is read.
+//! file is opened; of a zip that holds a set's files, only its file list is read.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,6 +20,9 @@ fn publishes_links(catalogue: &ConfiguredCatalogue) -> bool {
         .to_ascii_uppercase()
         .contains("TOSEC")
 }
+
+/// Longest the file lookups may take.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The MAME EmuWiz launches, and the folders it would search.
 #[derive(Debug, Clone)]
@@ -123,17 +126,27 @@ pub fn load_evidence(
             match InstalledMame::query(&setup.executable, cancelled) {
                 Ok(installed) => {
                     let holdings = Holdings::new(&observed, &setup.roots);
-                    evidence.arcade_checks = evidence
-                        .arcade_files
-                        .values()
-                        .map(|file| {
-                            (
-                                file.set_name.clone(),
-                                installed.check_set(&file.set_name, &holdings),
-                            )
-                        })
-                        .collect();
-                    evidence.installed_mame = Some(installed.version);
+                    let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
+                    let mut checks = HashMap::new();
+                    let mut whole = true;
+                    for file in evidence.arcade_files.values() {
+                        if cancelled() {
+                            return Ok(evidence);
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            whole = false;
+                            break;
+                        }
+                        let check = installed.check_set(&file.set_name, &holdings);
+                        checks.insert(file.set_name.clone(), check);
+                    }
+                    // Half a check would rank the rest of a family on nothing.
+                    if whole {
+                        evidence.arcade_checks = checks;
+                        evidence.installed_mame = Some(installed.version);
+                    } else {
+                        evidence.notes.push("Checking arcade files against the installed MAME took too long, so arcade versions are ranked by the catalogue's completeness only.".into());
+                    }
                 }
                 Err(error) => evidence.notes.push(format!(
                     "The installed MAME could not be checked, so arcade versions are ranked by the catalogue's completeness only: {error}"

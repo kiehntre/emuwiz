@@ -687,6 +687,8 @@ fn suggested_groups_are_separate_labelled_and_change_nothing_else() {
         1,
         "a suspected copy anchors nothing"
     );
+    assert_eq!(work.by_name(), 2);
+    assert!(work.work_ref.is_some());
     let yak = on.work(12).unwrap();
     assert_eq!(yak.kind, WorkKind::Suggested);
     assert!(yak.work_ref.is_none());
@@ -1352,6 +1354,16 @@ fn the_installed_mame_is_only_asked_for_machine_data() {
     );
     script(&format!("cat '{}'; exit 3", xml.display()));
     assert!(InstalledMame::query(&fake, &|| false).is_err());
+    // A process left holding the output never holds the answer up for good.
+    script("setsid sleep 30 & exit 0");
+    let started = std::time::Instant::now();
+    let calls = std::cell::Cell::new(0);
+    let after_a_while = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 20
+    };
+    assert!(InstalledMame::query(&fake, &after_a_while).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
     script("sleep 30");
     let started = std::time::Instant::now();
     assert!(InstalledMame::query(&fake, &|| true).is_err());
@@ -1387,4 +1399,31 @@ fn a_moment_of_lock_contention_never_loses_a_choice() {
     let error = clear_at(&path, &zed).unwrap_err();
     assert!(error.contains("Try again"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn a_group_only_names_make_is_suggested_even_around_a_verified_file() {
+    let names = ["Zed (Europe)"];
+    let games = [
+        verified(1, "Game Boy", "c", "Zed (Europe)"),
+        file(2, "Game Boy", "Zed (Japan)"),
+    ];
+    let dat = family(&names);
+    let off = index_with(&games, &dat, Options::default());
+    assert!(off.works.is_empty());
+    let on = index_with(
+        &games,
+        &dat,
+        Options {
+            suggested: true,
+            ..Options::default()
+        },
+    );
+    let work = on.work(1).unwrap();
+    assert_eq!(work.kind, WorkKind::Suggested);
+    assert!(work.work_ref.is_none() && work.by_name() == 1);
+    assert_eq!(on.systems["Game Boy"].catalogue_families, 0);
+    assert_eq!(on.systems["Game Boy"].suggested_groups, 1);
+    assert_eq!(shown_names(work), ["Zed (Europe)"]);
+    assert!(work.reason().contains("only version verified"));
 }

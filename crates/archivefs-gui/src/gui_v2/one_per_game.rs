@@ -26,7 +26,7 @@ use super::{App, Route};
 use crate::theme;
 
 /// What a library load already knows that grouping needs. One per load.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Sources {
     pub database: PathBuf,
     pub verified: HashMap<i64, Vec<VerifiedEntry>>,
@@ -75,6 +75,8 @@ enum Outcome {
 struct Job {
     receiver: Receiver<Outcome>,
     cancel: Arc<AtomicBool>,
+    /// What is being worked out; `None` while saving a choice.
+    sources: Option<Arc<Sources>>,
 }
 
 #[derive(Clone)]
@@ -89,6 +91,8 @@ struct Projection {
 pub(super) struct State {
     pub view: ViewPreferences,
     built: Option<Built>,
+    /// The library's sources now. An index made from others is not shown.
+    current: Option<Arc<Sources>>,
     job: Option<Job>,
     failed: Option<(Arc<Sources>, String)>,
     /// Session-only choices in suggested groups: the chosen game.
@@ -104,7 +108,14 @@ pub(super) struct State {
 
 impl State {
     fn index(&self) -> Option<&Arc<EditionIndex>> {
-        self.built.as_ref().map(|built| &built.index)
+        self.built
+            .as_ref()
+            .filter(|built| {
+                self.current
+                    .as_ref()
+                    .is_none_or(|current| Arc::ptr_eq(current, &built.sources))
+            })
+            .map(|built| &built.index)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -122,6 +133,16 @@ impl State {
         let Some(sources) = library.edition_sources.clone() else {
             return;
         };
+        self.current = Some(sources.clone());
+        // Work for a library that has been replaced is stopped, then redone.
+        if self
+            .job
+            .as_ref()
+            .and_then(|job| job.sources.as_ref())
+            .is_some_and(|working| !Arc::ptr_eq(working, &sources))
+        {
+            self.stop_building();
+        }
         let options = self.view.options();
         if self.job.is_some()
             || self
@@ -146,24 +167,39 @@ impl State {
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let working = sources.clone();
         super::backend::spawn_worker(move || {
             let built = build(&library, sources, evidence, options, path, &session, &stop);
             let _ = sender.send(Outcome::Built(Box::new(built)));
             wake.request_repaint();
         });
-        self.job = Some(Job { receiver, cancel });
+        self.job = Some(Job {
+            receiver,
+            cancel,
+            sources: Some(working),
+        });
+    }
+
+    /// Asks work on an index to end; a save is never interrupted.
+    fn stop_building(&self) {
+        if let Some(job) = self.job.as_ref().filter(|job| job.sources.is_some()) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn poll(&mut self, library: &Arc<Library>) {
+        self.current = library.edition_sources.clone();
         let Some(job) = &self.job else { return };
+        let working = job.sources.clone();
+        let cancelled = job.cancel.load(Ordering::Relaxed);
         let outcome = match job.receiver.try_recv() {
             Ok(outcome) => outcome,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
                 self.message = Some("Working out editions stopped unexpectedly.".into());
-                if let Some(sources) = &library.edition_sources {
-                    self.failed = Some((sources.clone(), "stopped".into()));
+                if let Some(sources) = working {
+                    self.failed = Some((sources, "stopped".into()));
                 }
                 return;
             }
@@ -176,11 +212,9 @@ impl State {
                     self.failed = None;
                     self.built = Some(built);
                 }
-                Err(error) => {
-                    if let Some(sources) = &library.edition_sources {
-                        self.failed = Some((sources.clone(), error));
-                    }
-                }
+                // Stopped on purpose is not a failure.
+                Err(_) if cancelled => {}
+                Err(error) => self.failed = working.map(|sources| (sources, error)),
             },
             Outcome::Saved(Ok((saved, index))) => {
                 if let Some(built) = &mut self.built {
@@ -220,6 +254,7 @@ impl State {
         self.job = Some(Job {
             receiver,
             cancel: Arc::new(AtomicBool::new(false)),
+            sources: None,
         });
     }
 
@@ -534,6 +569,8 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         "Chosen · "
     } else if work.kind == WorkKind::Suggested {
         "Suggested · "
+    } else if work.by_name() > 0 {
+        "Some by name · "
     } else {
         ""
     };
@@ -631,7 +668,7 @@ fn arcade_text(evidence: &Evidence, edition: &Edition) -> String {
     } else {
         let differing = check.differing_roms + check.differing_chips;
         text.push_str(if differing > 0 {
-            "it starts with a warning, because files differ from the ones it lists. EmuWiz has not started it."
+            "nothing it needs is missing, but files differ from the ones it lists, so MAME may warn. EmuWiz has not started it."
         } else if check.unchecked.is_empty() {
             "the files it needs were found. EmuWiz has not started it."
         } else {
@@ -676,10 +713,23 @@ fn evidence_text(evidence: FileEvidence) -> &'static str {
 
 fn group_text(work: &Work, evidence: &Evidence) -> String {
     match (work.kind, &work.work_ref) {
-        (WorkKind::Catalogue, Some(work)) => format!(
-            "These versions are linked as one game by the catalogue {}. Verified means the file's contents match; the link itself is the catalogue's.",
-            work.catalogue
-        ),
+        (WorkKind::Catalogue, Some(linked)) => {
+            let mut text = format!(
+                "The verified versions are linked as one game by the catalogue {}. Verified means the file's contents match; the link itself is the catalogue's.",
+                linked.catalogue
+            );
+            match work.by_name() {
+                0 => {}
+                1 => text.push_str(
+                    " 1 file is here by its name only: suggested, not linked or checked.",
+                ),
+                files => text.push_str(&format!(
+                    " {} files are here by their names only: suggested, not linked or checked.",
+                    thousands(files)
+                )),
+            }
+            text
+        }
         (WorkKind::Arcade, _) => {
             let version = evidence
                 .arcade_sets
@@ -690,6 +740,14 @@ fn group_text(work: &Work, evidence: &Evidence) -> String {
             format!(
                 "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
             )
+        }
+        _ if work
+            .editions
+            .iter()
+            .any(|edition| edition.evidence == FileEvidence::Verified) =>
+        {
+            "Suggested group: one version is verified; the others only have names that look alike."
+                .into()
         }
         _ => "Suggested group: the names look alike. Nothing here was checked.".into(),
     }
@@ -703,12 +761,35 @@ impl App {
         context: &egui::Context,
         base: Arc<Vec<usize>>,
     ) -> Arc<Vec<usize>> {
-        if !self.one_per_game.view.enabled || self.collections.scoped().is_some() {
+        if !self.one_per_game.view.enabled {
+            self.one_per_game.stop_building();
+            return base;
+        }
+        if self.collections.scoped().is_some() {
             return base;
         }
         let library = self.library.clone();
         self.one_per_game.ensure(&library, context);
         self.one_per_game.project(&base, &library).unwrap_or(base)
+    }
+
+    /// A disproved match stops counting here too: the old index is not shown
+    /// again and is made anew without it.
+    pub(super) fn forget_edition_match(&mut self, id: i64) {
+        let Some(sources) = self
+            .library
+            .edition_sources
+            .as_ref()
+            .filter(|sources| sources.verified.contains_key(&id))
+        else {
+            return;
+        };
+        let mut sources = Sources::clone(sources);
+        sources.verified.remove(&id);
+        let sources = Some(Arc::new(sources));
+        Arc::make_mut(&mut self.library).edition_sources = sources.clone();
+        self.one_per_game.current = sources;
+        self.one_per_game.version += 1;
     }
 
     /// All Games / One per Game, and its options.
@@ -875,7 +956,11 @@ impl App {
             return;
         }
         self.one_per_game.ensure(&library, ui.ctx());
-        let Some(built) = &self.one_per_game.built else {
+        let Some(built) = self
+            .one_per_game
+            .index()
+            .and(self.one_per_game.built.as_ref())
+        else {
             if self.one_per_game.busy() {
                 ui.horizontal(|ui| {
                     ui.spinner();
