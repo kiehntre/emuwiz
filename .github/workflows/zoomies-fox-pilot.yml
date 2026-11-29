@@ -1,0 +1,50 @@
+name: Zoomies Fox pilot
+
+# Temporary. Runs only when this pilot branch is pushed; never on pull requests or main.
+on:
+  push:
+    branches:
+      - pilot/zoomies-fox-20261129
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  dat-shard:
+    name: Build and run the dat shard on Fox
+    runs-on: [fox-pilot-20261129]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config xdelta3 mame-tools
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+      - name: Isolation check
+        run: |
+          for t in 192.168.1.22/22 192.168.1.22/8080 192.168.1.78/443 192.168.1.1/443; do
+            if timeout 5 bash -c "exec 3<>/dev/tcp/$t" 2>/dev/null; then echo "::error::reached $t"; exit 1; fi
+          done
+          test ! -S /var/run/docker.sock
+          test "$(id -u)" != 0
+          ls -d /home/runner/.ssh 2>/dev/null && exit 1 || true
+          nproc; free -m | sed -n 2p; df -h . | tail -1
+      - name: Compile
+        env: { CI_TIER: full, SHARD: dat }
+        run: |
+          source scripts/ci-test-shard-args.sh
+          time cargo test "${packages[@]}" --no-run
+      - name: Test
+        env: { CI_TIER: full, SHARD: dat }
+        run: |
+          source scripts/ci-test-shard-args.sh
+          time cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}"
