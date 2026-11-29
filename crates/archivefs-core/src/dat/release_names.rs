@@ -12,6 +12,7 @@
 //! such a marker, so an unknown convention stays a disagreement.
 
 use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
 
 /// Whether `a` and `b` name the same release; see the module documentation.
 pub fn compatible_release_names(a: &str, b: &str) -> bool {
@@ -24,7 +25,9 @@ pub fn compatible_release_names(a: &str, b: &str) -> bool {
     let optional_agree =
         |x: &BTreeSet<String>, y: &BTreeSet<String>| x.is_empty() || y.is_empty() || x == y;
     a.title == b.title
-        && a.markers == b.markers
+        && a.markers_beside(&b) == b.markers_beside(&a)
+        && a.counts_languages_of(&b)
+        && b.counts_languages_of(&a)
         && optional_agree(&a.regions, &b.regions)
         && optional_agree(&a.languages, &b.languages)
         && optional_agree(&a.video, &b.video)
@@ -66,6 +69,8 @@ struct Release {
     title: String,
     regions: BTreeSet<String>,
     languages: BTreeSet<String>,
+    /// How many languages, when only the number is given (`(M5)`).
+    language_count: Option<usize>,
     video: BTreeSet<String>,
     /// Everything else that is said about the release.
     markers: BTreeSet<String>,
@@ -73,6 +78,24 @@ struct Release {
 }
 
 impl Release {
+    /// The markers, without one that only repeats the publisher the other
+    /// name gives in its own place.
+    fn markers_beside(&self, other: &Self) -> BTreeSet<&str> {
+        let publisher = other.year_publisher.as_ref().map(|(_, name)| name.as_str());
+        self.markers
+            .iter()
+            .map(String::as_str)
+            .filter(|marker| Some(*marker) != publisher)
+            .collect()
+    }
+
+    fn counts_languages_of(&self, other: &Self) -> bool {
+        self.language_count.is_none_or(|count| {
+            (other.languages.is_empty() || other.languages.len() == count)
+                && other.language_count.is_none_or(|also| also == count)
+        })
+    }
+
     fn parse(name: &str) -> Option<Self> {
         let start = name.find(['(', '[']).unwrap_or(name.len());
         let mut release = Self::default();
@@ -106,8 +129,14 @@ impl Release {
         for (index, (round, text)) in groups.iter().enumerate() {
             let lower = text.to_ascii_lowercase();
             if !*round {
-                if !lower.starts_with("aka ") && lower != "!" {
+                if lower.starts_with("aka ") || lower == "!" || hardware_note(&lower) {
+                    continue;
+                }
+                if is_dump_flag(&lower) || !lower.contains(' ') {
                     release.markers.insert(format!("[{lower}]"));
+                } else {
+                    // Words say the same in either kind of bracket.
+                    release.markers.insert(lower);
                 }
                 continue;
             }
@@ -119,13 +148,17 @@ impl Release {
                     release.year_publisher = Some((lower, publisher.to_ascii_lowercase()));
                 }
                 Some(at) if index == at + 1 => {}
-                _ => release.note(&lower),
+                _ => release.note(&lower, text),
             }
+        }
+        // `(proto)[Proto 2]` says what `(Proto 2)` says.
+        if release.markers.iter().any(|m| m.starts_with("proto ")) {
+            release.markers.remove("proto");
         }
         Some(release)
     }
 
-    fn note(&mut self, group: &str) {
+    fn note(&mut self, group: &str, written: &str) {
         if ["ntsc", "pal"].contains(&group) {
             self.video.insert(group.into());
             return;
@@ -136,10 +169,9 @@ impl Release {
                 .extend(found.into_iter().flatten().map(|code| (*code).to_string()));
             return;
         }
-        // Two-letter codes: capitals are lost in the lowercase copy, so a
-        // code that could be a language or a country is a country only in the
-        // hyphenated, single-code convention of the year-and-publisher names.
-        if self.year_publisher.is_some() {
+        // Two-letter codes of the year-and-publisher names: capitals are
+        // countries (`DE`), small letters languages (`de`).
+        if self.year_publisher.is_some() && !written.contains(|c: char| c.is_ascii_lowercase()) {
             let codes: Vec<&str> = group.split('-').collect();
             if let Some(found) = all(&codes, country_code) {
                 self.regions.extend(found.into_iter().map(String::from));
@@ -151,17 +183,37 @@ impl Release {
             self.languages.extend(found.into_iter().map(String::from));
             return;
         }
-        if [
-            "sgb enhanced",
-            "gb compatible",
-            "sgb enhanced, gb compatible",
-        ]
-        .contains(&group)
+        if hardware_note(group) {
+            return;
+        }
+        if let Some(count) = group
+            .strip_prefix('m')
+            .and_then(|count| count.parse().ok())
+            .filter(|count| (2..=20).contains(count))
         {
+            self.language_count = Some(count);
             return;
         }
         self.markers.insert(group.to_string());
     }
+}
+
+/// Accessory support only some catalogues record; it names no edition.
+fn hardware_note(text: &str) -> bool {
+    [
+        "sgb",
+        "sgb enhanced",
+        "gb compatible",
+        "sgb enhanced, gb compatible",
+    ]
+    .contains(&text)
+}
+
+/// A dump flag of the year-and-publisher convention (`a`, `h2`, `f save`).
+fn is_dump_flag(text: &str) -> bool {
+    let flag = text.split(' ').next().unwrap_or("");
+    let letters = flag.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["a", "b", "cr", "f", "h", "m", "o", "p", "t", "tr", "u", "v"].contains(&letters)
 }
 
 fn all<'a, T>(words: &[&'a str], read: impl Fn(&'a str) -> Option<T>) -> Option<Vec<T>> {
@@ -246,7 +298,16 @@ fn groups(tail: &str) -> Option<Vec<(bool, String)>> {
 /// front (`Legend of Zelda, The - Oracle` and `The Legend of Zelda - Oracle`
 /// fold alike). Letters of any script are kept.
 fn fold_title(title: &str) -> String {
-    let lower = title.to_lowercase();
+    // Accents on Latin letters only: marks of other scripts are letters.
+    let mut plain = String::new();
+    for c in title.nfd() {
+        let accent = ('\u{300}'..='\u{36f}').contains(&c);
+        if !(accent && plain.ends_with(|last: char| last.is_ascii_alphabetic())) {
+            plain.push(c);
+        }
+    }
+    let lower = plain.nfc().collect::<String>().to_lowercase();
+    let lower = lower.replace('&', " and ");
     let (head, rest) = lower.split_once(" - ").unwrap_or((&lower, ""));
     let article = ["the", "a", "an"]
         .into_iter()
@@ -298,6 +359,30 @@ mod tests {
                 "x476 - Driv3r (Europe) (Beta 1) [b]",
             ),
             ("Radar (USA)", "Radar (1987)(Froggo)[aka Cruise Missile]"),
+            (
+                "Addams Family, The (Europe) (En,Fr,De)",
+                "Addams Family, The (1991)(Ocean)(EU)(M3)",
+            ),
+            (
+                "Adventures of Lolo (Europe) (SGB Enhanced)",
+                "Adventures of Lolo (1995)(HAL Laboratory)(EU)[SGB Enhanced]",
+            ),
+            (
+                "Asterix & Obelix (Europe) (Fr,De) (SGB Enhanced)",
+                "Astérix and Obélix (1995)(Infogrames)(EU)(de-fr)",
+            ),
+            (
+                "Shanghai (Japan) (HAL Laboratory)",
+                "Shanghai (1989)(HAL Laboratory)(JP)",
+            ),
+            (
+                "Asterix (USA) (Proto 2)",
+                "Astérix (1992)(Infogrames)(US)(proto)[Proto 2]",
+            ),
+            (
+                "Operation C (World) (Contra Anniversary Collection)",
+                "Operation C (2019)(Konami)[Contra Anniversary Collection]",
+            ),
         ] {
             assert!(same(a, b) && same(b, a), "{a} / {b}");
         }
@@ -340,6 +425,33 @@ mod tests {
             // One convention, another publisher or year.
             ("Game (1991)(Pub)(US)", "Game (1991)(Other)(US)"),
             ("Game (1991)(Pub)(US)", "Game (1992)(Pub)(US)"),
+            ("Game (Europe)", "Game (1991)(Pub)(DE-FR)"),
+            (
+                "Schiffe Versenken (Europe) (En,Fr)",
+                "Schiffe Versenken (1998)(Infogrames)(EU)(M4)",
+            ),
+            ("Game (Europe) (M3)", "Game (1991)(Pub)(EU)(M5)"),
+            // A publisher, prototype or collection the other does not name.
+            ("Centipede (USA) (Majesco)", "Centipede (1995)(Accolade)"),
+            (
+                "Asterix (USA) (Proto 1)",
+                "Asterix (1992)(Infogrames)(US)(proto)[Proto 2]",
+            ),
+            ("Game (USA) (Beta)", "Game (1991)(Pub)(US)(proto)"),
+            (
+                "Operation C (World) (Contra Anniversary Collection)",
+                "Operation C (1991)(Konami)",
+            ),
+            (
+                "Castlevania (USA)",
+                "Castlevania (1989)(Konami)(US)[h Some Group]",
+            ),
+            (
+                "Bases Loaded (USA) (Test Program)",
+                "Bases Loaded (1992)(Jaleco)(US)[f emulator fix]",
+            ),
+            // A mark that makes another letter.
+            ("か (Japan)", "が (Japan)"),
             // Unparseable.
             ("Game (USA", "Game (1991)(Pub)(US)"),
             ("", "Game"),
