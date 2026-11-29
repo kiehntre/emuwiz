@@ -69,6 +69,9 @@ pub(super) enum Finding {
 pub(super) struct Finished {
     pub finding: Finding,
     pub totals: VerificationTotals,
+    /// What a match is called for a game on storage that cannot show every
+    /// later change. `None` on ordinary storage.
+    pub weak_storage: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -87,7 +90,7 @@ enum Message {
     Catalogues(Result<(Inputs, Vec<InstalledCatalogueSummary>, Vec<HeaderMatch>), String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
-    Done(Result<VerificationTotals, String>),
+    Done(Result<(VerificationTotals, Option<&'static str>), String>),
 }
 
 #[derive(Default)]
@@ -344,6 +347,7 @@ impl State {
             self.stage = Stage::Failed("Check inputs are unavailable. Nothing was checked.".into());
             return;
         };
+        let path = self.target.as_ref().map(|target| target.path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         let (sender, receiver) = mpsc::channel();
@@ -352,6 +356,21 @@ impl State {
             let progress = sender.clone();
             let result = preview.execute(&trusted, &cancel, &|p| {
                 let _ = progress.send(Message::Progress(progress_text(p)));
+            });
+            let result = result.map(|totals| {
+                use archivefs_core::identity_source::hashing::{session_read, storage_is_weak};
+                let weak = path.filter(|path| storage_is_weak(path)).map(|path| {
+                    // A disc is more than the sheet that was read.
+                    let disc = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cue"));
+                    if !disc && session_read(&path).is_some() {
+                        super::library::VERIFIED_THIS_SESSION
+                    } else {
+                        "Matched when read"
+                    }
+                });
+                (totals, weak)
             });
             let _ = sender.send(Message::Done(result));
         });
@@ -430,11 +449,15 @@ impl State {
                     self.receiver = None;
                     self.cancel = None;
                     self.stage = match result {
-                        Ok(totals) => {
+                        Ok((totals, weak_storage)) => {
                             self.saved = totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
-                            Stage::Finished(Box::new(Finished { finding, totals }))
+                            Stage::Finished(Box::new(Finished {
+                                finding,
+                                totals,
+                                weak_storage,
+                            }))
                         }
                         // Errors and cancellation never offer an assignment.
                         Err(error) => {
@@ -655,23 +678,30 @@ pub(super) fn show(
             ui.small("Cancelling stops before anything is saved. A save already committing finishes as one step.");
         }
         Stage::Finished(finished) => {
-            let (headline, detail) = match &finished.finding {
-                Finding::Verified => (
+            let (headline, detail) = match (&finished.finding, finished.weak_storage) {
+                (Finding::Verified, Some(headline)) => (
+                    headline.to_string(),
+                    format!(
+                        "This file matches one entry in {}. Its network or archive-mounted storage cannot show every later change, so after EmuWiz restarts it counts as previously matched.",
+                        finished.totals.catalogue
+                    ),
+                ),
+                (Finding::Verified, None) => (
                     "Verified".to_string(),
                     format!("This file matches one entry in {}.", finished.totals.catalogue),
                 ),
-                Finding::NoMatch => (
+                (Finding::NoMatch, _) => (
                     "No match".to_string(),
                     format!(
                         "This file matches no entry in {}. That does not prove the file is damaged.",
                         finished.totals.catalogue
                     ),
                 ),
-                Finding::Ambiguous => (
+                (Finding::Ambiguous, _) => (
                     "Needs review".to_string(),
                     "The file matches several catalogue entries, so no single identity was recorded. Review identity to choose the right one.".to_string(),
                 ),
-                Finding::NotChecked(reason) => (
+                (Finding::NotChecked(reason), _) => (
                     "Not checked".to_string(),
                     format!("{reason}. Nothing new was confirmed for this game."),
                 ),

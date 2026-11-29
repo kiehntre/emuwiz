@@ -987,6 +987,12 @@ impl ArchiveFsApp {
                 .filter(|(hinted, _)| hinted == path)
                 .map(|(_, source)| source.clone())
         };
+        let verified_system = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| system.current_for(path))
+        };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
                 .as_ref()
@@ -1016,6 +1022,7 @@ impl ArchiveFsApp {
             is_arcade_set_directory: &is_arcade_set_directory,
             platform_hint: &platform_hint,
             platform_source: &platform_source,
+            verified_system: &verified_system,
             system_trial: &system_trial,
             remembered_system:
                 &archivefs_core::launch::remembered_launch_system::remembered_launch_system,

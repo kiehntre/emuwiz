@@ -35,6 +35,9 @@ pub(crate) struct ReadinessSources<'a> {
     /// How the catalogue's platform for exactly this path was set
     /// (`platform_assignments.source`: "manual", "folder_alias", ...).
     pub(crate) platform_source: &'a dyn Fn(&Path) -> Option<String>,
+    /// The system a current verified catalogue match gives exactly this
+    /// unchanged file (see `unverified_media::Established`).
+    pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -436,6 +439,22 @@ impl ReadinessSources<'_> {
                     selected_game_identity_report.map(|report| report.platform),
                     own_system((self.system_trial)(path)),
                     own_system((self.remembered_system)(path)),
+                    crate::emulator_setup::unverified_media::Established {
+                        // A verified match is about the library's own file,
+                        // never about a prepared copy of it.
+                        verified_system: prepared_copy
+                            .is_none()
+                            .then(|| (self.verified_system)(path))
+                            .flatten(),
+                        member_shows_system: prepared_copy.is_none()
+                            && archivefs_core::canonical_platform_for_alias(&hint).is_some_and(
+                                |platform| {
+                                    crate::emulator_setup::archive_member::shows_system(
+                                        path, platform,
+                                    )
+                                },
+                            ),
+                    },
                 ) {
                     Outcome::Allowed(resolved, basis) => {
                         identity_status =

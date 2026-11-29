@@ -251,6 +251,11 @@ pub(super) struct State {
     pub unreadable: usize,
     pub too_large: usize,
     pub skipped: usize,
+    /// Games on network or archive-mounted storage: not read, and why this
+    /// pass has nothing to say about them.
+    pub remote: BTreeMap<i64, u64>,
+    /// The person is being shown how much reading them is.
+    confirm_remote: bool,
     pub stopped_early: bool,
     pub error: Option<String>,
     pub ran: bool,
@@ -332,7 +337,7 @@ impl State {
         self.rechecking = false;
         let candidates = self.candidates.clone();
         let start = self.next;
-        self.spawn_check(candidates, start);
+        self.spawn_check(candidates, start, false);
     }
 
     /// Rechecks the given games with the current catalogues and detectors,
@@ -353,10 +358,29 @@ impl State {
         self.rechecking = true;
         // A recheck after new catalogues must not reuse the cached list.
         self.catalogues = None;
-        self.spawn_check(subset, 0);
+        // One game is the person's own choice wherever it is.
+        let one = subset.len() == 1;
+        self.spawn_check(subset, 0, one);
     }
 
-    fn spawn_check(&mut self, candidates: Vec<Candidate>, start: usize) {
+    /// Reads the skipped remote games, after the person saw how many they
+    /// are and how much data that is.
+    pub(super) fn check_remote(&mut self) {
+        self.confirm_remote = false;
+        if self.busy() || self.remote.is_empty() {
+            return;
+        }
+        let subset: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|c| self.remote.contains_key(&c.archive_id))
+            .cloned()
+            .collect();
+        self.rechecking = true;
+        self.spawn_check(subset, 0, true);
+    }
+
+    fn spawn_check(&mut self, candidates: Vec<Candidate>, start: usize, read_remote: bool) {
         self.stopped_early = false;
         let known = self.catalogues.clone();
         let progress = Arc::new(AtomicUsize::new(0));
@@ -383,13 +407,14 @@ impl State {
                         (Arc::new(list), complete)
                     }
                 };
-                let output = fpc::check_candidates(
+                let output = fpc::check_candidates_with(
                     &candidates,
                     start,
                     candidates.len().saturating_sub(start),
                     &catalogues,
                     &trusted,
                     &cancel,
+                    read_remote,
                     &mut |n| progress.store(n, Ordering::Relaxed),
                 );
                 Ok((catalogues, complete, output))
@@ -413,6 +438,11 @@ impl State {
                             self.catalogues = Some(catalogues);
                         }
                         self.stopped_early = out.cancelled;
+                        for id in &out.remote_read {
+                            self.remote.remove(id);
+                        }
+                        self.remote
+                            .extend(out.remote.iter().map(|r| (r.archive_id, r.bytes)));
                         if !std::mem::take(&mut self.rechecking) {
                             self.too_large += out.too_large;
                             self.skipped += out.skipped;
@@ -500,6 +530,44 @@ impl App {
         }
     }
 
+    /// The games left out because they are on remote storage, and the
+    /// deliberate way to read them.
+    fn folder_check_remote(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let state = &mut self.folder_check;
+        if state.remote.is_empty() {
+            return;
+        }
+        let games = state.remote.len();
+        let size = archivefs_core::dat::sources::audit_targets::RemoteCount {
+            games,
+            bytes: state.remote.values().sum(),
+        }
+        .size_text();
+        ui.label(format!(
+            "{games} skipped: on network or archive-mounted storage ({size}). Not read, so neither failed nor unknown."
+        ));
+        if busy {
+            return;
+        }
+        if !state.confirm_remote {
+            if ui.button("Include them…").clicked() {
+                state.confirm_remote = true;
+            }
+            return;
+        }
+        ui.label(format!(
+            "This reads {games} games ({size}) over the network or from mounted archives. It can take long and use that much download."
+        ));
+        ui.horizontal(|ui| {
+            if ui.button(format!("Read {games} games ({size})")).clicked() {
+                state.check_remote();
+            }
+            if ui.button("Not now").clicked() {
+                state.confirm_remote = false;
+            }
+        });
+    }
+
     pub(in crate::gui_v2) fn folder_check_page(&mut self, ui: &mut egui::Ui) {
         self.folder_check.poll();
         self.folder_check.organise.poll();
@@ -573,6 +641,7 @@ impl App {
         } else {
             ui.label("Nothing has been read yet.");
         }
+        self.folder_check_remote(ui, busy || organising);
         if let Some(error) = &self.folder_check.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }

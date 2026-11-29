@@ -741,6 +741,12 @@ pub fn build_library_repair_report(
             .scan_errors
             .push("the scan hit a ceiling and covers only part of the folder".to_string());
     }
+    if audit.population.remote_skipped > 0 {
+        report.scan_errors.push(format!(
+            "{} file(s) on network or archive-mounted storage were skipped, not read",
+            audit.population.remote_skipped
+        ));
+    }
     report.counts.scan_errors = report.scan_errors.len();
 
     // The executable DAT rename proposals are the repair plan's `RenamePath`

@@ -9780,3 +9780,70 @@ fn walk_fixture(root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// Folder checks (Identify & Rename, and one catalogue) on a real FUSE mount.
+#[test]
+fn folder_checks_skip_mounted_files_until_they_are_included_and_confirmed() {
+    use archivefs_core::dat::sources::audit_targets::RemoteCount;
+    let fixture = Fixture::new();
+    let dat = fixture.write("collection.dat", LOGIQX);
+    let roms = fixture.dir("roms");
+    let remote = roms.join("remote");
+    let far = remote.join("far.bin");
+    let scratch = tempfile::tempdir().unwrap();
+    let Some(_mount) =
+        crate::remote_fixture::mount(scratch.path(), &remote, &[("far.bin", SUPER_BIN)])
+    else {
+        return;
+    };
+    let mut page = fixture.page_with_library(vec![roms.clone()]);
+    page.apply(DatSourcesPageAction::AddFile { path: dat });
+    let id = page.view().rows[0].id.clone();
+    let offered = RemoteCount { games: 1, bytes: 4 };
+    let audits = [
+        DatSourcesPageAction::AuditAllEnabled {
+            scan_root: roms.clone(),
+        },
+        DatSourcesPageAction::Audit {
+            id,
+            scan_root: roms.clone(),
+        },
+    ];
+    for audit in &audits {
+        // Only the mounted file: a skip, not an error.
+        let local = roms.join("near.bin");
+        let _ = std::fs::remove_file(&local);
+        page.apply(audit.clone());
+        run_to_completion(&mut page);
+        let view = page.view();
+        assert!(view.audit_error.is_none(), "{:?}", view.audit_error);
+        assert_eq!(view.remote_offer, Some(offered));
+        // Beside a local file: that one is checked as before.
+        std::fs::write(&local, SUPER_BIN).unwrap();
+        page.apply(audit.clone());
+        run_to_completion(&mut page);
+        let view = page.view();
+        let result = view.audit.as_ref().expect("the local file is checked");
+        assert_eq!(result.files_scanned, 1);
+        assert!(result.unhashed.is_empty());
+        assert!(result.population_note.contains("skipped, not read"));
+        assert_eq!(view.remote_offer, Some(offered));
+        let output = render_identify_rename(&view, &mut DatSourcesPageUi::default());
+        assert!(rendered_text_contains(
+            &output,
+            "1 file(s) skipped: on network or archive-mounted storage (4 bytes)"
+        ));
+        assert!(rendered_text_contains(&output, "Include them…"));
+        // Anything but the count and size that were shown starts nothing.
+        page.apply(DatSourcesPageAction::AuditWithRemote {
+            confirmed: RemoteCount { games: 1, bytes: 5 },
+        });
+        assert!(!page.is_busy());
+        assert!(!crate::remote_fixture::was_read(&far));
+    }
+    page.apply(DatSourcesPageAction::AuditWithRemote { confirmed: offered });
+    run_to_completion(&mut page);
+    let view = page.view();
+    assert_eq!(view.audit.as_ref().expect("both files").files_scanned, 2);
+    assert_eq!(view.remote_offer, None);
+}

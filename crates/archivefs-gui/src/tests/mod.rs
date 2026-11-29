@@ -1148,6 +1148,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
         catalogued_scummvm_folder: None,
         catalogued_platform_hint: None,
         catalogued_platform_source: None,
+        catalogued_verified_system: None,
         launch_system_trial: None,
         launch_remember_choice: None,
         launch_remember_error: None,

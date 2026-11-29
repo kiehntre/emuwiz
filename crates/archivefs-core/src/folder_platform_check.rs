@@ -862,10 +862,22 @@ pub struct RunOutput {
     pub too_large: usize,
     /// Multi-member, unsafe or inconsistent ZIPs, or changed files.
     pub skipped: usize,
+    /// Games on network or archive-mounted storage, not read: this reads
+    /// many games. Neither failed nor unknown.
+    pub remote: Vec<RemoteCandidate>,
+    /// Games on such storage that were read, because the person asked.
+    pub remote_read: Vec<i64>,
     pub cancelled: bool,
     /// Games with no recorded system (`Candidate::assigned` empty) for which
     /// this check found no platform evidence either, with the reason.
     pub unknown: Vec<UnknownResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCandidate {
+    pub archive_id: i64,
+    /// Size on disk.
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -881,7 +893,8 @@ pub fn folder_of(path: &Path) -> PathBuf {
 }
 
 /// Checks `candidates[start..start + cap]`. Read-only; polls `cancel`
-/// between games and reports the running count through `progress`.
+/// between games and reports the running count through `progress`. Games on
+/// network or archive-mounted storage are only listed ([`RunOutput::remote`]).
 pub fn check_candidates(
     candidates: &[Candidate],
     start: usize,
@@ -889,6 +902,25 @@ pub fn check_candidates(
     catalogues: &[Catalogue],
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize),
+) -> RunOutput {
+    check_candidates_with(
+        candidates, start, cap, catalogues, trusted, cancel, false, progress,
+    )
+}
+
+/// [`check_candidates`], reading games on network and archive-mounted
+/// storage too with `read_remote`: one game the person chose, or games they
+/// confirmed by number and size.
+#[allow(clippy::too_many_arguments)]
+pub fn check_candidates_with(
+    candidates: &[Candidate],
+    start: usize,
+    cap: usize,
+    catalogues: &[Catalogue],
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    read_remote: bool,
     progress: &mut dyn FnMut(usize),
 ) -> RunOutput {
     let mut out = RunOutput::default();
@@ -899,6 +931,21 @@ pub fn check_candidates(
         }
         out.checked += 1;
         progress(out.checked);
+        if let Ok(metadata) = std::fs::metadata(&candidate.path)
+            && crate::identity_source::hashing::is_remote(&candidate.path)
+        {
+            if !read_remote {
+                out.remote.push(RemoteCandidate {
+                    archive_id: candidate.archive_id,
+                    bytes: crate::dat::sources::audit_targets::read_volume(
+                        &candidate.path,
+                        metadata.len(),
+                    ),
+                });
+                continue;
+            }
+            out.remote_read.push(candidate.archive_id);
+        }
         let folder = folder_of(&candidate.path);
         let unassigned = candidate.assigned.is_empty();
         let unknown = |reason: String| UnknownResult {
