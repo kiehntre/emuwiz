@@ -63,6 +63,9 @@ pub enum WriteOutcome {
 /// Crate-private: the only outside way to write is
 /// [`crate::cheat_finder::retroarch_stdin::session::FinderSession::write_once`],
 /// which supplies its own binding, lock and core check.
+// One protected operation: each input is a separate, deliberately visible
+// part of the check, and bundling them would hide which ones a caller gives.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_once(
     link: &mut Link,
     lock: &mut WriteLock,
