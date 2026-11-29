@@ -80,6 +80,7 @@ use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
 };
+use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
     DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
@@ -895,6 +896,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) library_folders: Vec<PathBuf>,
     pub(crate) audit: Option<Box<AuditResultView>>,
     pub(crate) audit_error: Option<String>,
+    /// Files the last audit skipped on network or archive-mounted storage.
+    pub(crate) remote_offer: Option<RemoteCount>,
     pub(crate) identity_enrichment: Option<Box<archivefs_core::PlatformIdentityEnrichmentSummary>>,
     /// The DAT Matching Policy section, including the Effective Policy
     /// Summary resolved for the scope the user is inspecting.
@@ -1909,6 +1912,13 @@ fn dat_completion_view(outcome: &DatAuditOutcome) -> Option<DatCompletionView> {
                 .to_string(),
         );
     }
+    if outcome.population.remote_skipped > 0 {
+        caveat_parts.push(format!(
+            "{} file(s) on network or archive-mounted storage were not read, so completion may \
+             understate the true total.",
+            outcome.population.remote_skipped
+        ));
+    }
     if !outcome.unreadable_catalogues.is_empty() {
         caveat_parts.push(
             "Part of this source's catalogue could not be read, so the total entry count may be \
@@ -2111,6 +2121,12 @@ pub(crate) fn rename_plan_page_bounds(total: usize, page: usize) -> (usize, usiz
 /// the global preferences by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DatSourcesPageAction {
+    /// Runs the last audit again, reading the files on network or
+    /// archive-mounted storage it skipped. `confirmed` is the number of
+    /// files and the size the person was shown.
+    AuditWithRemote {
+        confirmed: RemoteCount,
+    },
     PlatformCorrections(platform_corrections_panel::CorrectionsAction),
     ViewPlatformGames {
         platform: String,
@@ -2483,7 +2499,31 @@ enum JobMessage {
         plan: Option<Box<RenamePlan>>,
     },
     Failed(String),
+    /// An audit found only files on remote storage and read none of them.
+    OnlyRemote(RemoteCount),
     Cancelled,
+}
+
+/// The last audit, so it can be run again with its remote files.
+#[derive(Clone)]
+enum AuditRun {
+    One {
+        request: Box<DatAuditRequest>,
+        source_id: String,
+        platform_display: Option<String>,
+    },
+    Combined(PathBuf),
+}
+
+fn audit_failure(error: archivefs_core::dat::sources::audit_run::DatAuditError) -> JobMessage {
+    use archivefs_core::dat::sources::audit_run::DatAuditError as E;
+    match error {
+        E::OnlyRemote { files, bytes } => JobMessage::OnlyRemote(RemoteCount {
+            games: files,
+            bytes,
+        }),
+        error => JobMessage::Failed(error.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3269,6 +3309,10 @@ pub(crate) struct DatSourcesPageState {
     last_validate_all_summary: Option<ValidateAllSummary>,
     audit: Option<Box<DatAuditOutcome>>,
     audit_error: Option<String>,
+    /// What the last audit skipped on remote storage, and how to run that
+    /// audit again with those files once the person confirmed them.
+    remote_offer: Option<RemoteCount>,
+    last_audit_run: Option<AuditRun>,
     /// How long the most recent completed audit took, read from the job's start
     /// instant when its result arrived. `None` until an audit completes.
     audit_elapsed_seconds: Option<u64>,
@@ -3597,6 +3641,8 @@ impl DatSourcesPageState {
             last_validate_all_summary: None,
             audit: None,
             audit_error: None,
+            remote_offer: None,
+            last_audit_run: None,
             audit_elapsed_seconds: None,
             job: None,
             mame_replacement_job: None,
@@ -4201,6 +4247,11 @@ impl DatSourcesPageState {
                         // instant, so the summary can say how long the run took
                         // without the worker carrying any timestamps.
                         self.audit_elapsed_seconds = Some(job.started_at.elapsed().as_secs());
+                        let skipped = RemoteCount {
+                            games: outcome.population.remote_skipped,
+                            bytes: outcome.population.remote_skipped_bytes,
+                        };
+                        self.remote_offer = (skipped.games > 0).then_some(skipped);
                         self.audit = Some(outcome);
                         self.identity_enrichment_completed = self.database_path.is_some();
                         if self.database_path.is_some() {
@@ -4227,6 +4278,15 @@ impl DatSourcesPageState {
                         changed = true;
                         finished = true;
                     }
+                }
+                Ok(JobMessage::OnlyRemote(skipped)) => {
+                    self.audit = None;
+                    self.audit_elapsed_seconds = None;
+                    if !job.cancel_requested {
+                        self.remote_offer = Some(skipped);
+                    }
+                    changed = true;
+                    finished = true;
                 }
                 Ok(JobMessage::Failed(error)) => {
                     match job.kind {
@@ -4426,7 +4486,10 @@ impl DatSourcesPageState {
                 scan_root,
             } => self.start_selected_catalogue_audit(reference, scan_root),
             DatSourcesPageAction::AuditAllEnabled { scan_root } => {
-                self.start_combined_audit(scan_root)
+                self.start_combined_audit(scan_root, None)
+            }
+            DatSourcesPageAction::AuditWithRemote { confirmed } => {
+                self.audit_with_remote(confirmed)
             }
             DatSourcesPageAction::OpenDatSources
             | DatSourcesPageAction::ViewPlatformGames { .. }
@@ -4534,6 +4597,7 @@ impl DatSourcesPageState {
                 self.policy_scope = None;
                 // The audit result, its plan and the session-only review
                 // decisions describe a discarded state, so they go with it.
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_elapsed_seconds = None;
                 self.rename_plan = None;
@@ -4621,6 +4685,7 @@ impl DatSourcesPageState {
                 });
                 // The completed audit remains authoritative, but its selection
                 // annotation and any action plan were built for the old policy.
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_error = None;
                 self.rename_plan = None;
@@ -4695,6 +4760,7 @@ impl DatSourcesPageState {
                 self.resume_error = None;
             }
             DatSourcesPageAction::ResetQuickRenameSession => {
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_error = None;
                 self.identity_enrichment = None;
@@ -6782,7 +6848,7 @@ impl DatSourcesPageState {
             policy: Some(policy),
             platform: canonical_platform.map(str::to_string),
         };
-        self.start_audit_request(request, id, platform_display);
+        self.start_audit_request(request, id, platform_display, None);
     }
 
     fn start_selected_catalogue_audit(&mut self, reference: CatalogueRef, scan_root: PathBuf) {
@@ -6818,6 +6884,7 @@ impl DatSourcesPageState {
             request,
             reference.token(),
             resolved.assigned_platform.clone(),
+            None,
         );
     }
 
@@ -6826,7 +6893,14 @@ impl DatSourcesPageState {
         request: DatAuditRequest,
         source_id: String,
         platform_display: Option<String>,
+        confirmed: Option<RemoteCount>,
     ) {
+        self.remote_offer = None;
+        self.last_audit_run = Some(AuditRun::One {
+            request: Box::new(request.clone()),
+            source_id: source_id.clone(),
+            platform_display: platform_display.clone(),
+        });
         self.audit = None;
         // The old audit's corrections are not offered beside a new check.
         self.platform_corrections.drop_preview();
@@ -6851,6 +6925,7 @@ impl DatSourcesPageState {
                 request.platform.as_deref(),
                 &request.scan_root,
                 database_path.as_deref(),
+                confirmed,
             );
             let outcome = run_dat_audit_with_targets(
                 &request,
@@ -6912,7 +6987,7 @@ impl DatSourcesPageState {
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
                     sender.send(JobMessage::Cancelled)
                 }
-                Err(error) => sender.send(JobMessage::Failed(error.to_string())),
+                Err(error) => sender.send(audit_failure(error)),
             };
         });
 
@@ -6930,14 +7005,35 @@ impl DatSourcesPageState {
         });
     }
 
+    /// Only for exactly the files and size the person confirmed: an offer
+    /// that has changed since asks again.
+    fn audit_with_remote(&mut self, confirmed: RemoteCount) {
+        if self.is_busy() || self.remote_offer != Some(confirmed) {
+            return;
+        }
+        match self.last_audit_run.clone() {
+            Some(AuditRun::One {
+                request,
+                source_id,
+                platform_display,
+            }) => self.start_audit_request(*request, source_id, platform_display, Some(confirmed)),
+            Some(AuditRun::Combined(scan_root)) => {
+                self.start_combined_audit(scan_root, Some(confirmed))
+            }
+            None => {}
+        }
+    }
+
     /// Starts the normal Identify & Rename audit.  The source list is built
     /// entirely from already-enabled local entries and locally validated
     /// managed *current* snapshots; it performs no check, download, or source
     /// configuration mutation.
-    fn start_combined_audit(&mut self, scan_root: PathBuf) {
+    fn start_combined_audit(&mut self, scan_root: PathBuf, confirmed: Option<RemoteCount>) {
         if self.is_busy() {
             return;
         }
+        self.remote_offer = None;
+        self.last_audit_run = Some(AuditRun::Combined(scan_root.clone()));
         let sources = self.combined_audit_sources();
         if sources.is_empty() {
             self.audit_error = Some(
@@ -6980,7 +7076,7 @@ impl DatSourcesPageState {
                 audit_cache_config(),
                 // Identify & Rename looks at games only: artwork and manuals
                 // beside them are counted, never hashed.
-                &archivefs_core::dat::sources::audit_targets::AuditTargets::FolderWalkGamesOnly,
+                &folder_walk(confirmed),
             );
             let _ = match outcome {
                 Ok(outcome) => {
@@ -7015,7 +7111,7 @@ impl DatSourcesPageState {
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
                     sender.send(JobMessage::Cancelled)
                 }
-                Err(error) => sender.send(JobMessage::Failed(error.to_string())),
+                Err(error) => sender.send(audit_failure(error)),
             };
         });
 
@@ -7221,6 +7317,7 @@ impl DatSourcesPageState {
                 .as_ref()
                 .map(|outcome| Box::new(audit_view(outcome, self.audit_elapsed_seconds))),
             audit_error: self.audit_error.clone(),
+            remote_offer: self.remote_offer,
             identity_enrichment: self.identity_enrichment.clone(),
             platform_corrections: self.platform_corrections.view(),
             policy: self.policy_view(),
@@ -8383,6 +8480,20 @@ fn audit_cache_config() -> archivefs_core::dat::sources::audit_cache::AuditCache
 
 /// What the audit actually looked at, in plain words.
 fn population_note(outcome: &DatAuditOutcome) -> String {
+    let mut note = checked_population_note(outcome);
+    if outcome.population.remote_skipped > 0 {
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(&format!(
+            "{} file(s) on network or archive-mounted storage were skipped, not read.",
+            outcome.population.remote_skipped
+        ));
+    }
+    note
+}
+
+fn checked_population_note(outcome: &DatAuditOutcome) -> String {
     use archivefs_core::dat::sources::audit_targets::AuditPopulationBasis;
     let population = &outcome.population;
     match population.basis {
@@ -8429,6 +8540,55 @@ fn population_note(outcome: &DatAuditOutcome) -> String {
     }
 }
 
+fn folder_walk(
+    confirmed: Option<RemoteCount>,
+) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
+    use archivefs_core::dat::sources::audit_targets::AuditTargets;
+    confirmed.map_or(
+        AuditTargets::FolderWalkGamesOnly,
+        AuditTargets::FolderWalkGamesOnlyWithRemote,
+    )
+}
+
+/// The files the last audit skipped on remote storage, and the deliberate
+/// way to read them: the number of files and the size come first.
+fn show_remote_offer(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+    let count = view.remote_offer.filter(|_| view.running.is_none())?;
+    let size = count.size_text();
+    let asking = egui::Id::new(("remote-audit-confirm", count.games, count.bytes));
+    let mut action = None;
+    widgets::card(ui, |ui| {
+        ui.strong(format!(
+            "{} file(s) skipped: on network or archive-mounted storage ({size})",
+            count.games
+        ));
+        ui.label("They were not read, so they neither failed nor are unmatched. You can check one game from its own page.");
+        if !ui.data(|data| data.get_temp(asking).unwrap_or(false)) {
+            if ui.button("Include them…").clicked() {
+                ui.data_mut(|data| data.insert_temp(asking, true));
+            }
+            return;
+        }
+        ui.label(format!(
+            "This checks the folder again and reads {} more file(s), about {size}, over the network or from mounted archives. It can take long and use that much download.",
+            count.games
+        ));
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("Read {} file(s) ({size})", count.games))
+                .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(asking, false));
+                action = Some(DatSourcesPageAction::AuditWithRemote { confirmed: count });
+            }
+            if ui.button("Not now").clicked() {
+                ui.data_mut(|data| data.insert_temp(asking, false));
+            }
+        });
+    });
+    action
+}
+
 /// The files a platform audit verifies: the catalogue's game units assigned
 /// to that platform inside the scan folder, never unclassified files or
 /// whatever else sits beside them.
@@ -8439,19 +8599,28 @@ fn audit_targets_for(
     platform: Option<&str>,
     scan_root: &std::path::Path,
     database_path: Option<&std::path::Path>,
+    confirmed: Option<RemoteCount>,
 ) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
-    use archivefs_core::dat::sources::audit_targets::{AuditTargets, catalogue_audit_targets};
+    use archivefs_core::dat::sources::audit_targets::{
+        AuditTargets, RemoteFiles, catalogue_audit_targets_with,
+    };
+    // One file the person pointed at is their own choice.
+    let remote = if scan_root.is_file() {
+        RemoteFiles::Read
+    } else {
+        confirmed.map_or(RemoteFiles::Skip, RemoteFiles::Confirmed)
+    };
     let (Some(platform), Some(database_path)) = (platform, database_path) else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     if platform == "Arcade" || !database_path.exists() {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     }
     let Ok(database) = archivefs_core::Database::open_read_only(database_path) else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     let Ok(archives) = database.load_archives() else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     // Only this platform's rows. A row with no platform, or another platform,
     // is not read or hashed: it could never be in this catalogue, so checking
@@ -8468,7 +8637,7 @@ fn audit_targets_for(
                 == Some(platform)
         })
         .map(|archive| archive.absolute_path);
-    AuditTargets::Catalogue(catalogue_audit_targets(rows, scan_root))
+    AuditTargets::Catalogue(catalogue_audit_targets_with(rows, scan_root, remote))
 }
 
 fn audit_view(outcome: &DatAuditOutcome, elapsed_seconds: Option<u64>) -> AuditResultView {
@@ -9388,6 +9557,11 @@ pub(crate) fn show_dat_sources_page(
         action = Some(policy_action);
     }
 
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
+    }
     if let Some(error) = &view.audit_error {
         ui.add_space(8.0);
         widgets::banner(
@@ -10322,6 +10496,11 @@ pub(crate) fn show_identify_rename_page(
     {
         action = Some(job_action);
     }
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
+    }
     if let Some(error) = &view.audit_error {
         ui.add_space(8.0);
         widgets::banner(
@@ -10493,6 +10672,11 @@ pub(crate) fn show_quick_rename_page(
         && let Some(job_action) = show_running_job(ui, running)
     {
         action = Some(job_action);
+    }
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
     }
     if let Some(error) = &view.audit_error {
         widgets::banner(

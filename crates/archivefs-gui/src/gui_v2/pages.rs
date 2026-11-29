@@ -1475,6 +1475,7 @@ impl App {
                 super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
             });
             workflows.note_catalogue_row(&game.archive);
+            workflows.note_verified_system(game, game.dat_exact.is_some());
             let (summary, _) = workflows.readiness_projection(
                 ui.ctx(),
                 id,
@@ -3087,6 +3088,7 @@ impl App {
                 super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
             });
             workflows.note_catalogue_row(&game.archive);
+            workflows.note_verified_system(game, identity_verified);
             workflows.show_readiness_summary(
                 ui,
                 id,
@@ -3717,6 +3719,7 @@ impl App {
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
         workflows.note_catalogue_row(&game.archive);
+        workflows.note_verified_system(&game, game.dat_exact.is_some());
         if let Some(route) = workflows.show_launch(
             ui,
             game_id,

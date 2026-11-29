@@ -463,6 +463,9 @@ pub(super) fn show_with_inputs(
             ui.label(error);
         });
     }
+    if let Some(offer) = show_remote_offer(ui, view) {
+        action = Some(offer);
+    }
     if let Some(prompt) = assignment_prompt(ui, view, state) {
         action = Some(prompt);
     }

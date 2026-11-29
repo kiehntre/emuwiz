@@ -101,6 +101,11 @@ impl App {
                                 self.library.platforms.len()
                             ),
                         });
+                        if !self.library.games.is_empty() {
+                            ui.label(self.library.verification.text()).on_hover_text(
+                                "Verified: current proof of the file's content. Verified this session: read and matched since EmuWiz started, on storage that cannot show every later change. Previously matched: matched at an earlier check and not read since; not a current verification.",
+                            );
+                        }
                         if self.library.games.is_empty() {
                             ui.label("Start by adding a folder you already keep games in. EmuWiz lists the files; it does not move them.");
                             if ui.button("Add my game folders").clicked() { self.go(Route::Section(Section::Sources)); }

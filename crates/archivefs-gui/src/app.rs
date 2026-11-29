@@ -171,6 +171,8 @@ pub(crate) struct ArchiveFsApp {
     pub(crate) catalogued_platform_hint: Option<(PathBuf, String)>,
     /// How that catalogued platform was set (`platform_assignments.source`).
     pub(crate) catalogued_platform_source: Option<(PathBuf, String)>,
+    /// The system a current verified match gives this path (launch only).
+    pub(crate) catalogued_verified_system: Option<(PathBuf, archivefs_core::VerifiedSystem)>,
     /// A one-launch "Try anyway" system for one file. In memory only: never
     /// saved, never a manual choice, consumed by the next launch attempt.
     pub(crate) launch_system_trial: Option<(PathBuf, &'static str)>,
@@ -519,6 +521,7 @@ impl ArchiveFsApp {
             catalogued_scummvm_folder: None,
             catalogued_platform_hint: None,
             catalogued_platform_source: None,
+            catalogued_verified_system: None,
             launch_system_trial: None,
             launch_remember_choice: None,
             launch_remember_error: None,

@@ -15,7 +15,7 @@ use archivefs_core::SavedDatEvidenceStatus;
 use archivefs_core::dat::library_verification::VerificationFindingKind;
 use archivefs_core::dat::reaudit::{
     ReauditBlock, ReauditCatalogues, ReauditLimits, ReauditPlan, ReauditProgress, ReauditReport,
-    ReauditStop, plan_reaudit, run_reaudit,
+    ReauditStop, plan_reaudit, plan_reaudit_with_remote, run_reaudit,
 };
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
 use archivefs_core::safe_read::TrustedRoots;
@@ -81,6 +81,9 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
             "saved before EmuWiz recorded which file and catalogue were checked"
         }
         SavedDatEvidenceStatus::FileChanged => "the file changed after it was checked",
+        SavedDatEvidenceStatus::ContentUnconfirmed => {
+            "its storage cannot show whether the file changed after the check"
+        }
         SavedDatEvidenceStatus::FileUnavailable => {
             "the file is missing or its drive is not connected"
         }
@@ -101,6 +104,9 @@ pub(super) fn block_text(block: ReauditBlock) -> &'static str {
             "the saved result came from a catalogue for another system, so there is nothing to check"
         }
         ReauditBlock::LeftOutOfThisRun => "left out of this run",
+        ReauditBlock::RemoteStorage => {
+            "it is on network or archive-mounted storage, which a re-check of many games does not read (check it from its own page)"
+        }
     }
 }
 
@@ -178,10 +184,20 @@ impl State {
     }
 
     pub(super) fn list(&mut self) {
-        self.list_with(|| {
+        self.list_scope(false);
+    }
+
+    /// `include_remote` also lists the games on network and archive-mounted
+    /// storage; their number and size are confirmed before any is read.
+    fn list_scope(&mut self, include_remote: bool) {
+        self.list_with(move || {
             let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
-            let catalogues = ReauditCatalogues::load_default()?;
-            plan_reaudit(&database, &catalogues.configured())
+            let catalogues = ReauditCatalogues::load_default()?.configured();
+            if include_remote {
+                plan_reaudit_with_remote(&database, &catalogues)
+            } else {
+                plan_reaudit(&database, &catalogues)
+            }
         });
     }
 
@@ -368,7 +384,7 @@ impl State {
         }
         let mut next: Option<Stage> = None;
         let mut start: Option<Arc<ReauditPlan>> = None;
-        let mut relist = false;
+        let mut relist = None;
         let mut stop = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -382,6 +398,22 @@ impl State {
                     {
                         next = Some(Stage::Confirm(plan.clone()));
                     }
+                    let remote = plan.remote_skipped();
+                    if remote.games > 0
+                        && ui
+                            .button(format!(
+                                "Include the {} on network or archive-mounted storage…",
+                                games(remote.games)
+                            ))
+                            .clicked()
+                    {
+                        relist = Some(true);
+                    }
+                    if plan.remote_included().games > 0
+                        && ui.button("Leave out network and archive-mounted storage").clicked()
+                    {
+                        relist = Some(false);
+                    }
                 }
                 Stage::Confirm(plan) => {
                     ui.label(format!(
@@ -389,11 +421,24 @@ impl State {
                         games(plan.games()),
                         size_text(plan.bytes())
                     ));
+                    let remote = plan.remote_included();
+                    if remote.games > 0 {
+                        ui.strong(format!(
+                            "{} of them ({}) are on network or archive-mounted storage. Reading them can take long and download about that much.",
+                            games(remote.games),
+                            remote.size_text()
+                        ));
+                    }
                     ui.label("Results are saved to the library a set at a time. You can stop at any point: every finished set stays saved, the set being read is given up, and Continue checks the rest later.");
                     ui.label("A saved match that no longer matches its file will be replaced by what the file is now; the earlier result is kept for the record.");
                     ui.label(NOT_A_PROMISE);
                     ui.horizontal(|ui| {
-                        if super::pages::primary(ui, "Start checking") {
+                        let start_label = if remote.games > 0 {
+                            format!("Start checking, reading {}", remote.size_text())
+                        } else {
+                            "Start checking".to_string()
+                        };
+                        if super::pages::primary(ui, &start_label) {
                             start = Some(plan.clone());
                         }
                         if ui.button("Not now").clicked() {
@@ -434,16 +479,16 @@ impl State {
                     let unfinished = report.stopped.is_some() || report.not_reached > 0;
                     if unfinished {
                         if super::pages::primary(ui, "Continue") {
-                            relist = true;
+                            relist = Some(false);
                         }
                     } else if ui.button("Look again").clicked() {
-                        relist = true;
+                        relist = Some(false);
                     }
                 }
                 Stage::CouldNotComplete(error) => {
                     ui.label(format!("Could not complete. {error}"));
                     if ui.button("Look again").clicked() {
-                        relist = true;
+                        relist = Some(false);
                     }
                 }
             }
@@ -457,8 +502,8 @@ impl State {
         if let Some(plan) = start {
             self.run(plan);
         }
-        if relist {
-            self.list();
+        if let Some(include_remote) = relist {
+            self.list_scope(include_remote);
         }
     }
 }
@@ -479,7 +524,17 @@ fn show_groups(ui: &mut egui::Ui, plan: &ReauditPlan) {
         "• {} already backed by a current check (not read again)",
         count(tally.current)
     ));
-    ui.label(format!("• {} cannot be checked now", count(tally.skipped)));
+    ui.label(format!(
+        "• {} cannot be checked now",
+        count(tally.skipped - tally.skipped_remote)
+    ));
+    if tally.skipped_remote > 0 {
+        ui.label(format!(
+            "• {} skipped: on network or archive-mounted storage ({}), not read. Neither failed nor unmatched; check one from its own page, or include them",
+            count(tally.skipped_remote),
+            plan.remote_skipped().size_text()
+        ));
+    }
     ui.label(format!(
         "• {} do not apply to their game (old results from another system's catalogue; kept as they are, nothing to check)",
         count(tally.not_applicable)
@@ -510,11 +565,12 @@ fn show_plan(ui: &mut egui::Ui, plan: &ReauditPlan) {
         }
     }
     let mut blocks: BTreeMap<ReauditBlock, usize> = BTreeMap::new();
-    for blocked in plan
-        .blocked
-        .iter()
-        .filter(|blocked| blocked.block != ReauditBlock::DoesNotApply)
-    {
+    for blocked in plan.blocked.iter().filter(|blocked| {
+        !matches!(
+            blocked.block,
+            ReauditBlock::DoesNotApply | ReauditBlock::RemoteStorage
+        )
+    }) {
         *blocks.entry(blocked.block).or_insert(0) += 1;
     }
     if !blocks.is_empty() {
@@ -547,10 +603,18 @@ fn show_report(ui: &mut egui::Ui, report: &ReauditReport, plan: &ReauditPlan) {
         count(tally.failed),
         count(tally.not_reached)
     ));
+    let remote = if tally.skipped_remote > 0 {
+        format!(
+            "{} skipped on network or archive-mounted storage (not read) · ",
+            count(tally.skipped_remote)
+        )
+    } else {
+        String::new()
+    };
     ui.label(format!(
-        "Not part of this check: {} already current · {} cannot be checked now · {} do not apply to their game (kept as they are)",
+        "Not part of this check: {} already current · {} cannot be checked now · {remote}{} do not apply to their game (kept as they are)",
         count(tally.current),
-        count(tally.skipped),
+        count(tally.skipped - tally.skipped_remote),
         count(tally.not_applicable)
     ));
     if let Some(stopped) = stopped {
