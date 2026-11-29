@@ -951,6 +951,14 @@ impl NativeWorkflows {
             {
                 ui.label(note);
             }
+            // A game whose system needs no try still hears why its archive has
+            // nothing to start.
+            if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &input
+                && let Some(note) =
+                    crate::emulator_setup::unverified_media::archive_play_note(plan, path)
+            {
+                ui.label(note);
+            }
             // Unverified identity is not a dead end: the one place a game's
             // identity is explained and finished is Review identity.
             if is_unsupported_archive(&input) {

@@ -399,6 +399,27 @@ pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
         .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
 }
 
+/// Shown once a system is settled, when Play cannot open the game's archive.
+const ARCHIVE_PLAY_NOTE: &str = "EmuWiz cannot open this archive for launch from here yet, so it has no game file to start. Extracting the game first works today. The file itself is not the problem.";
+
+/// Why a ZIP or 7z has nothing to start, when neither extraction nor mounting
+/// applies to it: the explanation a try's card gives before the try.
+pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'static str> {
+    let archive = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
+    let system = plan.platform_id.as_deref()?;
+    (archive
+        && !plan.candidates.is_empty()
+        && plan
+            .candidates
+            .iter()
+            .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
+        && archive_member_fits(path, system) != Some(true))
+    .then_some(ARCHIVE_PLAY_NOTE)
+}
+
 /// A system a folder name suggests for a file EmuWiz cannot tell apart from
 /// another system by its bytes alone (today only the Sega Pico, whose ROMs
 /// are Mega Drive-format): shown as a non-authoritative caution next to the
@@ -1364,6 +1385,33 @@ mod tests {
             },
             ..standalone_candidate(path)
         }
+    }
+
+    #[test]
+    fn an_archive_play_cannot_open_is_explained_once_its_system_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = zip_one(dir.path(), "Game.zip", "Game.tap", &[1u8; 64]);
+        let without = |path: &Path| {
+            let mut candidate = retroarch_candidate(path);
+            candidate.content.resolved_path = None;
+            let mut plan = plan_with(vec![candidate]);
+            plan.platform_id = Some("Commodore 64".into());
+            plan
+        };
+        assert_eq!(
+            archive_play_note(&without(&path), &path),
+            Some(ARCHIVE_PLAY_NOTE)
+        );
+        // Nothing to explain when something can be started, when the archive
+        // is one EmuWiz opens, or when the file is not an archive.
+        let ready = plan_with(vec![retroarch_candidate(&path)]);
+        assert_eq!(archive_play_note(&ready, &path), None);
+        let opens = zip_one(dir.path(), "Cart.zip", "Cart.md", &md_rom(b""));
+        let mut plan = without(&opens);
+        plan.platform_id = Some("MegaDrive".into());
+        assert_eq!(archive_play_note(&plan, &opens), None);
+        let loose = dir.path().join("Game.tap");
+        assert_eq!(archive_play_note(&without(&loose), &loose), None);
     }
 
     fn standalone_candidate(path: &Path) -> archivefs_core::launch::LaunchCandidate {
