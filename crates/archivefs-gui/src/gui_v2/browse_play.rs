@@ -577,6 +577,7 @@ impl App {
             });
             if changed {
                 self.browse_play_reset_scroll();
+                self.interacted = true;
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
         });

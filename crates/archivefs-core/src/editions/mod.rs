@@ -68,6 +68,9 @@ pub struct GameInput {
     /// Its file was not there when last checked: a record, not a copy.
     pub missing: bool,
     pub size: Option<u64>,
+    /// In a mounted archive or remote folder, as the duplicate check sees it.
+    /// Such a copy is never shown before another copy of the same part.
+    pub virtual_path: bool,
     pub verified: Vec<VerifiedEntry>,
 }
 
@@ -995,7 +998,7 @@ fn place_suggested<'a>(
     }
     // A file that is there describes its group; a record of a missing file
     // only joins it.
-    eligible.sort_by_key(|(game, _)| game.missing);
+    eligible.sort_by_key(|(game, _)| (game.missing, game.virtual_path));
     for (game, platform) in eligible {
         let hint = names::name_hint(game, platform);
         let same_file = game.size.and_then(|size| {
@@ -1225,6 +1228,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             left.evidence,
             disc_order(&left.tokens.disc),
             &left.part,
+            left.input.virtual_path,
             &left.input.path,
         )
             .cmp(&(
@@ -1232,6 +1236,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
                 right.evidence,
                 disc_order(&right.tokens.disc),
                 &right.part,
+                right.input.virtual_path,
                 &right.input.path,
             ))
     });

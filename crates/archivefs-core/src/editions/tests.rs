@@ -23,6 +23,7 @@ fn file(id: i64, platform: &str, stem: &str) -> GameInput {
         platform: Some(platform.into()),
         missing: false,
         size: None,
+        virtual_path: false,
         verified: Vec::new(),
     }
 }
@@ -1455,6 +1456,7 @@ fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
         platform: Some(platform.into()),
         missing: false,
         size: Some(size),
+        virtual_path: false,
         verified: Vec::new(),
     }
 }
@@ -1870,4 +1872,17 @@ fn a_whdload_file_joins_the_checked_one_with_its_name() {
     let on = suggested(&games, &flat);
     assert!(together(&on, 1, 3) && together(&on, 2, 4) && !together(&on, 1, 2));
     assert_eq!(on.alone_reason(5), Some(Alone::Ambiguous));
+}
+
+#[test]
+fn a_copy_in_a_mounted_archive_is_never_shown_before_a_plain_one() {
+    let mut games = vec![
+        sized(1, "Atari ST", "/a/mount/Same.st", 9),
+        sized(2, "Atari ST", "/b/Same.st", 9),
+    ];
+    games[0].virtual_path = true;
+    let on = suggested(&games, &Evidence::default());
+    let work = on.work(1).unwrap();
+    assert_eq!(work.editions[0].first_game(), 2);
+    assert_eq!(evidence_of(&on, 1), FileEvidence::SameNameAndSize);
 }

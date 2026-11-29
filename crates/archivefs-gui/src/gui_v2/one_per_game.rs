@@ -18,6 +18,7 @@ use archivefs_core::editions::{
     WorkKind, WorkRef, build_index, language_text, load,
 };
 use archivefs_core::playing_library::one_per_game::{ElectionPreferences, Playability};
+use archivefs_core::repair::duplicate_storage::{StorageClass, StorageMap};
 use eframe::egui::{self, RichText};
 
 use super::browse_play::thousands;
@@ -33,12 +34,23 @@ pub(super) struct Sources {
     pub catalogues: HashMap<String, ConfiguredCatalogue>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct ViewPreferences {
     pub enabled: bool,
     pub suggested: bool,
     pub prefer_english_translations: bool,
+}
+
+impl Default for ViewPreferences {
+    /// One per Game, from verified files only.
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            suggested: false,
+            prefer_english_translations: false,
+        }
+    }
 }
 
 impl ViewPreferences {
@@ -106,6 +118,7 @@ pub(super) struct State {
     message: Option<String>,
     counts_open: bool,
     settings: Option<Result<PathBuf, String>>,
+    mounts: Option<(std::time::Instant, Arc<StorageMap>)>,
     /// The versions button the keyboard is on.
     pub badge_focus: Option<egui::Id>,
 }
@@ -300,6 +313,18 @@ impl State {
         });
     }
 
+    /// The mount table, read once a second at most.
+    fn storage(&mut self) -> Arc<StorageMap> {
+        match &self.mounts {
+            Some((read, map)) if read.elapsed().as_secs() < 1 => map.clone(),
+            _ => {
+                let map = Arc::new(StorageMap::load());
+                self.mounts = Some((std::time::Instant::now(), map.clone()));
+                map
+            }
+        }
+    }
+
     fn toggle_expanded(&mut self, work: &Work) {
         let key = work_key(work);
         if !self.expanded.remove(&key) {
@@ -368,7 +393,12 @@ fn work_key(work: &Work) -> i64 {
         .unwrap_or_default()
 }
 
+fn in_mounted_archive(class: StorageClass) -> bool {
+    class == StorageClass::Virtual
+}
+
 fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
+    let storage = StorageMap::load();
     library
         .games
         .iter()
@@ -384,6 +414,7 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
             platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
             missing: game.archive.last_verified_missing_at.is_some(),
             size: game.archive.size_bytes,
+            virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
             verified: sources
                 .verified
                 .get(&game.archive.id)
@@ -918,6 +949,8 @@ impl App {
         if self.one_per_game.view != before {
             self.one_per_game.version += 1;
             self.browse_play_reset_scroll();
+            // A choice made while settings still load is not undone by them.
+            self.interacted = true;
             self.preferences_dirty = Some(std::time::Instant::now());
         }
     }
@@ -1100,6 +1133,7 @@ impl App {
             {
                 reset = true;
             }
+            let storage = self.one_per_game.storage();
             let shown_first = work.shown();
             let order = shown_first
                 .iter()
@@ -1191,6 +1225,10 @@ impl App {
                             };
                             if file.missing {
                                 name.push_str(" (file missing)");
+                            } else if in_mounted_archive(
+                                storage.class_of(&other.archive.absolute_path),
+                            ) {
+                                name.push_str(" (in a mounted archive or remote folder)");
                             } else if file.evidence == FileEvidence::SameNameAndSize {
                                 name.push_str(" (same name and size)");
                             } else if file.evidence == FileEvidence::SuspectedCopy {

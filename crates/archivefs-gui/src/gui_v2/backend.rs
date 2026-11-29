@@ -57,7 +57,7 @@ pub(super) struct Preferences {
         skip_serializing_if = "super::collections::CollectionSort::is_default"
     )]
     pub collection_sort: super::collections::CollectionSort,
-    /// Browse & Play's All Games / One per Game choice. All Games is not
+    /// Browse & Play's All Games / One per Game choice. The default is not
     /// written, so a first-start save is unchanged.
     #[serde(
         default,
