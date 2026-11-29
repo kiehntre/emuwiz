@@ -462,7 +462,7 @@ fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Actio
     ));
     for c in &page.candidates {
         ui.horizontal(|ui| {
-            ui.monospace(format!("{}: {}", c.address, c.history.join(" → ")));
+            ui.monospace(format!("{}: {}", c.address, c.history.join(" -> ")));
             if c.down_by_one_each_time {
                 ui.strong(RichText::new("went down by exactly 1 each time"));
             }
