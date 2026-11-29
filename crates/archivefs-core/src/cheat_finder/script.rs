@@ -332,6 +332,8 @@ Holding a value (Spectrum 48K; best effort, while the game runs):
   unfreeze <address>|all       stop holding (the value stays as it is)
 A scratch state (Spectrum 48K, game paused; this session only):
   save-state                   keep the game's state now (one; a new save replaces it)
+                               (at most 144 changed bytes; with more nothing is saved:
+                               restore some originals first)
   restore-state                go back to it, checked; changes since are undone
   help                      show this
   quit                      close the finder
@@ -969,6 +971,8 @@ mod tests {
         assert_eq!(one("load-state", None), Command::RestoreState);
         assert!(parse_line("save-state 3", None).is_err());
         assert!(HELP.contains("save-state") && HELP.contains("restore-state"));
+        let most = crate::cheat_finder::state_op::MAX_EDITED_BYTES;
+        assert!(HELP.contains(&format!("at most {most} changed bytes")));
     }
 
     #[test]

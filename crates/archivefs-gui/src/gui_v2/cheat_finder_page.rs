@@ -53,8 +53,9 @@ pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a 
 pub(super) const STATE_NOTE: &str = "Save the game's state here to come back to it in this \
      session (Spectrum 48K, game paused). The state is saved exactly where you paused. While the \
      game plays, EmuWiz quietly watches its memory to pick the bytes that prove a restore later, \
-     so let it play a few seconds first. A restore is checked, and after it changing values \
-     turns off for this session (searching still works).";
+     so let it play a few seconds first. Every byte you changed is checked, at most 144 at once: \
+     with more, nothing is saved or restored until you restore some originals. A restore is \
+     checked, and after it changing values turns off for this session (searching still works).";
 
 /// W3, shown before the first freeze (design rev 3 §5.1, §11).
 pub(super) const FREEZE_NOTE: &str = "Freeze keeps writing the value while the game runs, up to \

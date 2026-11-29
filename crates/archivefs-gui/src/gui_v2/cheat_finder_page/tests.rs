@@ -1562,3 +1562,9 @@ fn a_game_boy_number_above_255_asks_for_the_byte_order_and_then_starts() {
         Some(Effect::Send(cmd("start u16 exact 65535")))
     );
 }
+
+#[test]
+fn the_scratch_state_note_gives_the_limit_the_finder_enforces() {
+    let most = archivefs_core::cheat_finder::state_op::MAX_EDITED_BYTES;
+    assert!(STATE_NOTE.contains(&format!("at most {most} at once")));
+}

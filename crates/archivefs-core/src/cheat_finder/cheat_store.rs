@@ -721,10 +721,12 @@ fn real_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens without waiting: a named pipe opens at once, and callers refuse
+/// whatever is not a plain file.
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -735,6 +737,10 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
 fn read_up_to(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     match open_nofollow(path) {
         Ok(f) => {
+            let plain = f.metadata().is_ok_and(|m| m.is_file());
+            if !plain {
+                return Err(format!("{} is not a plain file", path.display()));
+            }
             let mut out = Vec::new();
             f.take(limit + 1)
                 .read_to_end(&mut out)
@@ -781,6 +787,13 @@ impl CheatStore {
     }
 
     pub fn open(root: &Path) -> Result<Self, String> {
+        if let Some(data) = root.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data)
+                .map_err(|e| format!("{} could not be created: {e}", data.display()))?;
+        }
         real_dir(root)?;
         real_dir(&root.join("games"))?;
         real_dir(&root.join("journal"))?;

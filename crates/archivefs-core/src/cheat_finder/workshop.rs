@@ -131,6 +131,48 @@ pub struct Workshop {
     reverifying: BTreeSet<String>,
 }
 
+/// What saving and restoring a scratch state ask of the session, so that a
+/// test can run both to the end.
+trait StateSession {
+    fn paused_now(&mut self) -> Result<bool, String>;
+    /// `n` bytes, or why not. May come back short.
+    fn read_at(&mut self, address: u32, n: usize) -> Result<Vec<u8>, String>;
+    /// Stops holding every value; how many there were.
+    fn release_held(&mut self) -> usize;
+    fn save_slot(&mut self) -> Result<SlotFile, StateFailure>;
+    fn load_slot(&mut self, set: &[(u32, u8)], retry: bool) -> Result<(), StateFailure>;
+    fn end_writes(&mut self, reason: &str);
+}
+
+impl StateSession for FinderSession {
+    fn paused_now(&mut self) -> Result<bool, String> {
+        self.backend().is_paused().map_err(|e| e.to_string())
+    }
+
+    fn read_at(&mut self, address: u32, n: usize) -> Result<Vec<u8>, String> {
+        self.backend()
+            .read(u64::from(address), n)
+            .map(|r| r.bytes)
+            .map_err(|e| format!("memory could not be read ({e})"))
+    }
+
+    fn release_held(&mut self) -> usize {
+        self.release_all()
+    }
+
+    fn save_slot(&mut self) -> Result<SlotFile, StateFailure> {
+        self.save_state(BATCH_TIMEOUT)
+    }
+
+    fn load_slot(&mut self, set: &[(u32, u8)], retry: bool) -> Result<(), StateFailure> {
+        self.load_state(set, retry, BATCH_TIMEOUT)
+    }
+
+    fn end_writes(&mut self, reason: &str) {
+        self.close_writes(reason);
+    }
+}
+
 /// W4: a saved scratch state and what proves a restore of it.
 #[derive(Debug, Clone)]
 struct SavedState {
@@ -329,7 +371,7 @@ impl Workshop {
     }
 
     /// Before any change: bound, not stopped, and the game confirmed paused.
-    fn ready(&self, session: &mut FinderSession) -> Result<(), String> {
+    fn ready(&self, session: &mut impl StateSession) -> Result<(), String> {
         if let Err(why) = &self.available {
             return Err(format!(
                 "changing values is not available in this session ({why})"
@@ -338,7 +380,7 @@ impl Workshop {
         if let Some(why) = &self.stopped {
             return Err(format!("changing values is off for this session ({why})"));
         }
-        match session.backend().is_paused() {
+        match session.paused_now() {
             Ok(true) => Ok(()),
             Ok(false) => Err("pause the game first".into()),
             Err(e) => Err(format!("the game's state could not be read ({e})")),
@@ -945,7 +987,7 @@ impl Workshop {
         if set.len() > state_op::MAX_SET_BYTES {
             return Err(format!(
                 "{} bytes cannot all be checked after a restore (at most {}): restore some \
-                 originals first",
+                 originals of places changed after the save first",
                 set.len(),
                 state_op::MAX_SET_BYTES
             ));
@@ -953,19 +995,10 @@ impl Workshop {
         Ok(set)
     }
 
-    fn paused(session: &mut FinderSession) -> bool {
-        matches!(session.backend().is_paused(), Ok(true))
-    }
-
     /// Releases every freeze (§7: before any save or restore) and says so.
-    /// Takes what will be checked, so that it is settled (or refused) before
-    /// anything is released.
-    fn release_for_state<T>(
-        &mut self,
-        session: &mut FinderSession,
-        _checked: &T,
-    ) -> Option<String> {
-        let n = session.release_all();
+    /// What will be checked is settled, or refused, before this is called.
+    fn release_for_state(&mut self, session: &mut impl StateSession) -> Option<String> {
+        let n = session.release_held();
         self.frozen.clear();
         (n > 0).then(|| format!("Stopped holding {n} values first."))
     }
@@ -1021,7 +1054,7 @@ impl Workshop {
     /// just before the pause; then, with no frame run, SAVE_STATE, the slot
     /// file confirmed and hashed, and the verification set read again.
     /// Never resumes or steps the game.
-    fn save_state(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+    fn save_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
         const EV: &str = "save-state";
         if !profile_may_savestate(self.profile_id) {
             return refused(EV, "scratch states are not available for this machine yet");
@@ -1052,14 +1085,8 @@ impl Workshop {
                 );
             }
         };
-        let released = self.release_for_state(session, &edited);
-        let after = match self.read_ram(|address, n| {
-            session
-                .backend()
-                .read(u64::from(address), n)
-                .map(|r| r.bytes)
-                .map_err(|e| format!("memory could not be read ({e})"))
-        }) {
+        let released = self.release_for_state(session);
+        let after = match self.read_ram(|address, n| session.read_at(address, n)) {
             Ok(r) if r.len() == sampled => r,
             Ok(_) => return refused(EV, "memory could not be read whole"),
             Err(why) => return refused(EV, &why),
@@ -1072,19 +1099,13 @@ impl Workshop {
                  play a few seconds, then pause again during play",
             );
         };
-        let file = match session.save_state(BATCH_TIMEOUT) {
+        let file = match session.save_slot() {
             Ok(f) => f,
             Err(f) => return self.state_failure(EV, f),
         };
         // Still paused and no frame run since `after`: the set must read the
         // same now, or the save is not trusted.
-        let moved = self.differing(&set, |a, n| {
-            session
-                .backend()
-                .read(u64::from(a), n)
-                .ok()
-                .map(|r| r.bytes)
-        });
+        let moved = self.differing(&set, |a, n| session.read_at(a, n).ok());
         if moved != Ok(0) {
             return refused(
                 EV,
@@ -1120,7 +1141,7 @@ impl Workshop {
     /// Confirmed: every recorded original is cleared (another timeline).
     /// Not confirmed: writing is off and the game state is not known; only
     /// Stop or one more restore remain.
-    fn restore_state(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+    fn restore_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
         const EV: &str = "restore-state";
         let Some(saved) = self.state.clone() else {
             return refused(EV, "no scratch state was saved in this session");
@@ -1139,8 +1160,8 @@ impl Workshop {
             Ok(set) => set,
             Err(why) => return refused(EV, &format!("{why}. Nothing was restored")),
         };
-        let released = self.release_for_state(session, &set);
-        if !Self::paused(session) {
+        let released = self.release_for_state(session);
+        if session.paused_now() != Ok(true) {
             return refused(EV, "pause the game first");
         }
         match state_op::hash_file(&saved.file.path) {
@@ -1148,13 +1169,7 @@ impl Workshop {
             Ok(_) => return refused(EV, "the saved state's file changed, so it is not used"),
             Err(why) => return refused(EV, &format!("the saved state's file: {why}")),
         }
-        let differing = self.differing(&saved.set, |a, n| {
-            session
-                .backend()
-                .read(u64::from(a), n)
-                .ok()
-                .map(|r| r.bytes)
-        });
+        let differing = self.differing(&saved.set, |a, n| session.read_at(a, n).ok());
         let differing = match differing {
             Ok(n) => n,
             Err(why) => return refused(EV, &why),
@@ -1167,7 +1182,7 @@ impl Workshop {
             );
         }
         let retry = self.state_unknown;
-        match session.load_state(&set, retry, BATCH_TIMEOUT) {
+        match session.load_slot(&set, retry) {
             Ok(()) => {
                 let cleared = self.originals.len();
                 self.originals.clear();
@@ -1207,13 +1222,13 @@ impl Workshop {
                         self.session_id, self.profile_id
                     ),
                 );
-                session.close_writes(POST_LOAD);
+                session.end_writes(POST_LOAD);
                 text.push(' ');
                 text.push_str(&why);
                 text.push_str(" Searching still works.");
                 ok(
                     text,
-                    json!({"event": EV, "restored": true, "check_bytes": saved.set.len(),
+                    json!({"event": EV, "restored": true, "check_bytes": set.len(),
                            "originals_cleared": cleared, "game": "known", "stopped": why}),
                 )
             }
@@ -2536,6 +2551,194 @@ mod tests {
         }
         let why = w.edited().unwrap_err();
         assert!(why.contains("restore"), "{why}");
+    }
+
+    /// A session at a paused frame: 64 KiB of memory, one slot, and a log of
+    /// everything that was asked of it. A load puts `slot` back, except that
+    /// `wrong` then holds another value.
+    struct FakeSession {
+        memory: Vec<u8>,
+        held: usize,
+        slot: Option<(PathBuf, Vec<u8>)>,
+        wrong: Option<u32>,
+        loaded_with: Vec<(u32, u8)>,
+        log: Vec<&'static str>,
+    }
+
+    impl StateSession for FakeSession {
+        fn paused_now(&mut self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn read_at(&mut self, address: u32, n: usize) -> Result<Vec<u8>, String> {
+            self.log.push("read");
+            Ok(ram_at(&self.memory)(address, n))
+        }
+
+        fn release_held(&mut self) -> usize {
+            self.log.push("release");
+            std::mem::take(&mut self.held)
+        }
+
+        fn save_slot(&mut self) -> Result<SlotFile, StateFailure> {
+            self.log.push("save");
+            let (path, kept) = self.slot.as_mut().unwrap();
+            kept.clone_from(&self.memory);
+            std::fs::write(&*path, b"state").unwrap();
+            Ok(SlotFile {
+                path: path.clone(),
+                sha256: state_op::hash_file(path).unwrap(),
+                len: 5,
+            })
+        }
+
+        /// As the real one: confirmed only if every check byte reads as asked.
+        fn load_slot(&mut self, set: &[(u32, u8)], _retry: bool) -> Result<(), StateFailure> {
+            self.log.push("load");
+            self.loaded_with = set.to_vec();
+            self.memory.clone_from(&self.slot.as_ref().unwrap().1);
+            if let Some(a) = self.wrong {
+                self.memory[a as usize] ^= 0xff;
+            }
+            match set.iter().find(|(a, v)| self.memory[*a as usize] != *v) {
+                None => Ok(()),
+                Some((a, _)) => Err(StateFailure::Serious {
+                    reason: format!("{a:#06x} does not hold its saved value"),
+                    replies: Vec::new(),
+                }),
+            }
+        }
+
+        fn end_writes(&mut self, _reason: &str) {
+            self.log.push("end");
+        }
+    }
+
+    /// A workshop that watched the game run, with `edits` bytes changed, and
+    /// its paused session (two values held) in `dir`.
+    fn paused_session(dir: &Path, edits: usize) -> (Workshop, FakeSession) {
+        let mut w = idle();
+        let before = vec![0u8; 0x1_0000];
+        for _ in 0..48 {
+            w.sample_chunk(|a, n| Some(ram_at(&before)(a, n)));
+        }
+        let mut memory = before;
+        for a in (0x4000..0x1_0000).step_by(0x40) {
+            memory[a] = 1;
+        }
+        // The highest places first.
+        for k in 0..edits {
+            change(&mut w, &mut memory, 0xffff - k as u32 * 0x101);
+        }
+        let s = FakeSession {
+            memory,
+            held: 2,
+            slot: Some((dir.join("game.state"), Vec::new())),
+            wrong: None,
+            loaded_with: Vec::new(),
+            log: Vec::new(),
+        };
+        w.frozen.insert(0x5000, frozen(Value::U8(1)));
+        (w, s)
+    }
+
+    fn change(w: &mut Workshop, memory: &mut [u8], a: u32) {
+        w.originals.insert(
+            a,
+            Original {
+                bytes: vec![memory[a as usize]],
+                at: SystemTime::now(),
+            },
+        );
+        memory[a as usize] = 0xaa;
+    }
+
+    #[test]
+    fn a_restore_is_confirmed_by_every_edit_also_those_made_after_the_save() {
+        // The edits: before the save (0xffff), after it (0x9003, 0xfff0).
+        for wrong in [None, Some(0xffff), Some(0x9003), Some(0xfff0)] {
+            let d = tempfile::tempdir().unwrap();
+            let (mut w, mut s) = paused_session(d.path(), 40);
+            let r = w.save_state(&mut s).unwrap();
+            assert_eq!(r.json["saved"], true, "{}", r.text);
+            let at_save = r.json["check_bytes"].as_u64().unwrap();
+            assert_eq!(at_save, 40 + 16);
+            // Played on (the game changed), and two more places were changed.
+            for a in (0x4000..0x8000).step_by(0x40) {
+                s.memory[a] = 2;
+            }
+            for a in [0x9003, 0xfff0] {
+                change(&mut w, &mut s.memory, a);
+            }
+            s.wrong = wrong;
+            let r = w.restore_state(&mut s).unwrap();
+            for a in [0xffff, 0x9003, 0xfff0] {
+                assert!(
+                    s.loaded_with.iter().any(|(x, _)| *x == a),
+                    "{a:#06x} is not read back"
+                );
+            }
+            if let Some(a) = wrong {
+                assert!(
+                    r.text.contains(&format!("{a:#06x} does not hold")),
+                    "{}",
+                    r.text
+                );
+                assert_eq!(r.json["game"], "unknown");
+                assert!(w.stopped.is_some() && w.state_unknown);
+                assert!(!w.originals.is_empty(), "nothing is forgotten");
+            } else {
+                assert_eq!(r.json["restored"], true, "{}", r.text);
+                assert_eq!(r.json["check_bytes"], at_save + 2, "as the text says");
+                assert!(
+                    r.text.contains(&format!("all {} check", at_save + 2)),
+                    "{}",
+                    r.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_edits_are_saved_and_one_more_is_refused_with_nothing_touched() {
+        let most = state_op::MAX_EDITED_BYTES;
+        let d = tempfile::tempdir().unwrap();
+        let (mut w, mut s) = paused_session(d.path(), most);
+        let r = w.save_state(&mut s).unwrap();
+        assert_eq!(r.json["saved"], true, "{}", r.text);
+        assert_eq!(r.json["check_bytes"], most + 16);
+        assert_eq!(s.held, 0, "released before the save");
+        // A change after that save: the restore refuses, nothing is touched.
+        (s.held, s.log) = (2, Vec::new());
+        for a in (0x4000..0x8000).step_by(0x40) {
+            s.memory[a] = 2;
+        }
+        change(&mut w, &mut s.memory, 0x9003);
+        let memory = s.memory.clone();
+        let r = w.restore_state(&mut s).unwrap();
+        assert!(r.text.contains("Nothing was restored"), "{}", r.text);
+        assert_eq!((s.held, s.log.len()), (2, 0), "{:?}", s.log);
+        assert!(s.memory == memory && w.state.is_some() && w.stopped.is_none());
+
+        // One more edit than the most, from the start: no save at all.
+        let d = tempfile::tempdir().unwrap();
+        let (mut w, mut s) = paused_session(d.path(), most + 1);
+        let memory = s.memory.clone();
+        let r = w.save_state(&mut s).unwrap();
+        assert!(
+            r.text.contains("145 changed bytes") && r.text.contains("at most 144"),
+            "{}",
+            r.text
+        );
+        assert_eq!((s.held, s.log.len()), (2, 0), "{:?}", s.log);
+        assert!(s.memory == memory && w.state.is_none() && w.stopped.is_none());
+        assert_eq!(w.frozen.len(), 1, "still held");
+        assert_eq!(w.originals.len(), most + 1);
+        assert!(!d.path().join("game.state").exists());
+        // Put one back, as the refusal says: it saves.
+        let a = *w.originals.keys().next().unwrap();
+        s.memory[a as usize] = w.originals.remove(&a).unwrap().bytes[0];
+        assert_eq!(w.save_state(&mut s).unwrap().json["saved"], true);
     }
 
     #[test]

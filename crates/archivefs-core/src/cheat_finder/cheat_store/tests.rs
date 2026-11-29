@@ -697,3 +697,50 @@ fn an_import_with_the_longest_evidence_can_be_listed_again() {
     let carried = got[1].carried.as_deref().unwrap();
     assert_eq!(carried.len(), "stage 3: ".len() + MAX_EVIDENCE_BYTES);
 }
+
+/// Runs `f`; if it hangs on the pipe at `path`, lets it go and fails.
+fn not_stuck_on<T: Send + 'static>(path: &Path, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || tx.send(f()).unwrap());
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if got.is_err() {
+        drop(OpenOptions::new().write(true).open(path));
+    }
+    t.join().unwrap();
+    got.expect("stuck on a named pipe")
+}
+
+fn pipe_at(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid C string for the whole call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+}
+
+#[test]
+fn a_named_pipe_is_refused_and_never_waited_for() {
+    let d = tempfile::tempdir().unwrap();
+    let pipe = d.path().join("import.json");
+    pipe_at(&pipe);
+    let p = pipe.clone();
+    let why = not_stuck_on(&pipe, move || read_import_file(&p)).unwrap_err();
+    assert!(why.contains("not a plain file"), "{why}");
+    let p = pipe.clone();
+    let why = not_stuck_on(&pipe, move || read_bounded(&p)).unwrap_err();
+    assert!(why.contains("not a plain file"), "{why}");
+}
+
+#[test]
+fn the_store_opens_where_no_emuwiz_data_folder_exists_yet() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("share/emuwiz");
+    let store = CheatStore::open(&data.join("cheat-workshop")).unwrap();
+    assert!(store.read_only().is_none());
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&data).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "private");
+    // A link where the store should be is still refused.
+    let link = d.path().join("link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    assert!(CheatStore::open(&link).is_err());
+}
