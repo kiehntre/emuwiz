@@ -735,6 +735,7 @@ pub(in crate::gui_v2) mod tests {
             files_examined: 2,
             storage: Default::default(),
             from_previous_check: false,
+            matched: Default::default(),
             exact_groups: Vec::new(),
             groups: vec![super::super::library::DuplicateGroup {
                 exact_index: 0,
@@ -1148,6 +1149,7 @@ pub(in crate::gui_v2) mod tests {
                     files_examined: 2,
                     storage: Default::default(),
                     from_previous_check: false,
+                    matched: Default::default(),
                     exact_groups: Vec::new(),
                     groups: vec![super::super::library::DuplicateGroup {
                         exact_index: 0,

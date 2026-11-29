@@ -1393,15 +1393,18 @@ pub fn build_exact_duplicate_group_proposals(
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<RepairProposal>, String> {
-    build_exact_duplicate_group_proposals_in(group, trusted_root, &[], cache, trusted, cancel)
+    build_exact_duplicate_group_proposals_in(group, trusted_root, &[], &[], cache, trusted, cancel)
 }
 
 /// [`build_exact_duplicate_group_proposals`] that also reads what the rest of
 /// the `library` depends on now: its descriptors and links, wherever they are.
+/// The folders around every file in `nearby` are listed as well, so passing the
+/// files the scan matched reads every folder the scan read.
 pub fn build_exact_duplicate_group_proposals_in(
     group: &ExactDuplicateGroup,
     trusted_root: &Path,
     library: &[PathBuf],
+    nearby: &[PathBuf],
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
@@ -1411,6 +1414,7 @@ pub fn build_exact_duplicate_group_proposals_in(
         group,
         trusted_root,
         library,
+        nearby,
         cache,
         trusted,
         cancel,
@@ -1421,11 +1425,16 @@ fn refuse_if_needed_where_it_is(
     map: &StorageMap,
     group: &ExactDuplicateGroup,
     library: &[PathBuf],
+    nearby: &[PathBuf],
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     let now = Dependencies::read(
-        group.redundant_paths.iter().map(PathBuf::as_path),
+        group
+            .members
+            .iter()
+            .map(|member| member.path.as_path())
+            .chain(nearby.iter().map(PathBuf::as_path)),
         library,
         map,
         &stop,
@@ -1447,9 +1456,13 @@ fn refuse_if_needed_where_it_is(
             ));
         }
         if !whole_release && now.ownership.covers(redundant) {
+            let owners = now.ownership.of(redundant);
+            let by = owners.first().map_or(redundant.as_path(), PathBuf::as_path);
             return Err(format!(
-                "'{}' now belongs, or may belong, to a multi-file disc set, so it is not moved",
-                redundant.display()
+                "'{}' now belongs, or may belong, to a multi-file disc set ('{}'), so it is not \
+                 moved",
+                redundant.display(),
+                by.display()
             ));
         }
     }
@@ -1461,6 +1474,7 @@ fn proposals_on(
     group: &ExactDuplicateGroup,
     trusted_root: &Path,
     library: &[PathBuf],
+    nearby: &[PathBuf],
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
@@ -1533,7 +1547,7 @@ fn proposals_on(
         });
     }
     // Last, so nothing that appeared while the files were read is missed.
-    refuse_if_needed_where_it_is(map, group, library, cancel)?;
+    refuse_if_needed_where_it_is(map, group, library, nearby, cancel)?;
     Ok(proposals)
 }
 

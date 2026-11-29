@@ -3,7 +3,6 @@ use super::*;
 use archivefs_core::repair::scan_exact_duplicates;
 use archivefs_core::safe_read::TrustedRoots;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 struct Bench {
     temp: tempfile::TempDir,
@@ -383,6 +382,12 @@ impl Bench {
     fn library(&self) -> Library {
         library_of(self.games.clone())
     }
+    fn matched(&self) -> Vec<PathBuf> {
+        self.games
+            .iter()
+            .map(|game| game.archive.absolute_path.clone())
+            .collect()
+    }
     fn trusted(&self) -> TrustedRoots {
         TrustedRoots::from_paths(vec![self.temp.path().to_path_buf()])
     }
@@ -392,12 +397,14 @@ impl Bench {
                 group,
                 self.temp.path(),
                 &self.library(),
+                &self.matched(),
                 &self.trusted(),
                 None,
                 &none,
             )?,
             group: group.clone(),
             trusted_root: self.temp.path().to_path_buf(),
+            matched: Arc::new(self.matched()),
             journal_dir: self.temp.path().join("journals"),
         })
     }
@@ -556,6 +563,7 @@ fn retained_groups_refuse_changed_missing_linked_and_published_files() {
             group,
             bench.temp.path(),
             &bench.library(),
+            &[],
             &bench.trusted(),
             None,
             &publish,
@@ -710,6 +718,7 @@ fn a_library_change_drops_results_and_refuses_what_it_no_longer_supports() {
             &group,
             bench.temp.path(),
             &library,
+            &[],
             &bench.trusted(),
             None,
             &none,
@@ -862,6 +871,7 @@ fn published_files_come_from_real_records_and_an_unreadable_one_protects_everyth
             &group,
             bench.temp.path(),
             &bench.library(),
+            &[],
             &bench.trusted(),
             None,
             &unknown,
@@ -970,4 +980,116 @@ fn late_answers_and_failed_undo_leave_no_stale_result() {
         }
         assert!(app.duplicate_report.is_none() && app.repair_preview.is_none());
     }
+}
+
+#[test]
+fn a_sheet_added_beside_another_group_protects_a_retained_one() {
+    let mut bench = Bench::new();
+    bench.pair("A", b"aaaa");
+    let (_, copy) = bench.pair("B", b"bbbbb");
+    bench.add("x/one/C.z64", "N64", b"cccccc");
+    bench.add("y/C.z64", "N64", b"cccccc");
+    let (_context, mut app) = app_with(bench.report(), bench.temp.path().join("i.json"));
+    app.library = Arc::new(bench.library());
+    let first = bench.preview(&of_size(&app, 4).unwrap()).unwrap();
+    let record = bench.apply(&first, &none).unwrap();
+    settle(&mut app, first, record);
+    let matched = app.duplicate_report.as_ref().unwrap().matched.clone();
+    assert_eq!(matched.len(), 6, "also those of the group that left");
+
+    let group = of_size(&app, 5).unwrap();
+    let preview = bench.preview(&group).unwrap();
+    let list = bench.temp.path().join("x/one/List.m3u");
+    std::fs::write(&list, "../../n64/B (copy 1).z64\n").unwrap();
+    // The button hands the worker every matched file.
+    let listed = (0..2)
+        .find(|at| app.duplicate_report.as_ref().unwrap().groups[*at].size_bytes == 5)
+        .unwrap();
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (_answers, rx) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+    app.start_duplicate_preview(listed);
+    let Ok((_, super::super::backend::Command::PrepareDuplicateRepair { matched: sent, .. })) =
+        seen.try_recv()
+    else {
+        panic!("a preview is asked for");
+    };
+    assert_eq!(sent, matched);
+    let refused = prove_duplicate_group_now(
+        &group,
+        bench.temp.path(),
+        &bench.library(),
+        &sent,
+        &bench.trusted(),
+        None,
+        &none,
+    )
+    .unwrap_err();
+    assert!(refused.contains("List.m3u"), "{refused}");
+    assert!(bench.apply(&preview, &none).is_err());
+    assert!(copy.is_file());
+}
+
+#[test]
+fn a_move_never_runs_against_a_library_that_is_being_replaced() {
+    let mut bench = Bench::new();
+    let (_, copy) = bench.pair("A", b"aaaa");
+    let (_context, mut app) = app_with(bench.report(), bench.temp.path().join("i.json"));
+    app.library = Arc::new(bench.library());
+    let preview = bench.preview(&of_size(&app, 4).unwrap()).unwrap();
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (_answers, rx) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+
+    // While the library is loading nothing can be confirmed.
+    app.repair_preview = Some(preview.clone());
+    app.load_job = Some(99);
+    app.apply_duplicate_preview();
+    assert!(app.repair_job.is_none() && seen.try_recv().is_err());
+
+    // A move still waiting when a new library arrives is stopped.
+    app.load_job = None;
+    app.apply_duplicate_preview();
+    let Ok((_, super::super::backend::Command::ApplyDuplicateRepair { cancel, .. })) =
+        seen.try_recv()
+    else {
+        panic!("a move is asked for");
+    };
+    let id = app
+        .activity
+        .queue("Loading", Route::Section(Section::Duplicates), false);
+    app.activity.start(id);
+    app.library_loaded(id, Arc::new(bench.library()));
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let stopped = apply_duplicate_group(
+        1,
+        &preview,
+        &bench.library(),
+        bench.trusted(),
+        &cancel,
+        &none,
+        &answers,
+    );
+    assert!(stopped.is_err() && copy.is_file());
+}
+
+#[test]
+fn a_group_whose_link_moved_leaves_the_report() {
+    let mut bench = Bench::new();
+    bench.pair("A", b"aaaa");
+    bench.pair("B", b"bbbbb");
+    let mut report = bench.report();
+    let link = bench.temp.path().join("link");
+    let at = report
+        .exact_groups
+        .iter()
+        .position(|g| g.size_bytes == 5)
+        .unwrap();
+    report.exact_groups[at].members[0].linked_from = Some(link.clone());
+    let rest = report
+        .without_groups_holding(&HashSet::from([link]))
+        .unwrap();
+    assert!(rest.exact_groups.iter().all(|group| group.size_bytes == 4));
+    assert_eq!(rest.exact_groups.len(), 1);
 }

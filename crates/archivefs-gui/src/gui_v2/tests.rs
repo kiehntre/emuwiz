@@ -2882,6 +2882,7 @@ fn gui_v2_duplicate_badge_keeps_separate_files_visible() {
         files_examined: 2,
         storage: Default::default(),
         from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![DuplicateGroup {
             exact_index: 0,
@@ -8856,6 +8857,7 @@ fn the_duplicate_group_context_survives_a_page_switch_and_return() {
         files_examined: 2,
         storage: Default::default(),
         from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![super::library::DuplicateGroup {
             exact_index: 0,

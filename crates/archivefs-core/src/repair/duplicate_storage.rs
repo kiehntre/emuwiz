@@ -93,6 +93,8 @@ struct Mount {
     point: PathBuf,
     device: u64,
     fstype: String,
+    id: u64,
+    parent: u64,
 }
 
 /// The kernel mount table, read once per check.
@@ -151,23 +153,46 @@ impl StorageMap {
             let (Ok(major), Ok(minor)) = (major.parse(), minor.parse()) else {
                 continue;
             };
+            let (Ok(id), Ok(parent)) = (fields[0].parse(), fields[1].parse()) else {
+                continue;
+            };
             let point = unescape_mount_field(fields[4]);
             mounts.push(Mount {
                 point: PathBuf::from(std::ffi::OsStr::from_bytes(&point)),
                 device: libc::makedev(major, minor),
                 fstype: fstype.to_string(),
+                id,
+                parent,
             });
         }
         Self { mounts }
     }
 
-    /// The mount a path is on, by name alone.
+    /// The mount a path is on, by name alone: from the root down, as the kernel
+    /// walks, so a mount covered by a later one above it is never reached.
     fn mount_of(&self, path: &Path) -> Option<&Mount> {
-        self.mounts
-            .iter()
-            .filter(|mount| path.starts_with(&mount.point))
-            // `max_by_key` keeps the last of equals: the topmost stacked mount.
-            .max_by_key(|mount| mount.point.components().count())
+        let next = |current: Option<&Mount>| {
+            self.mounts
+                .iter()
+                .rev()
+                .filter(|mount| path.starts_with(&mount.point))
+                .filter(|mount| match current {
+                    Some(current) => mount.parent == current.id && mount.id != current.id,
+                    None => {
+                        mount.parent == mount.id
+                            || self.mounts.iter().all(|other| other.id != mount.parent)
+                    }
+                })
+                .min_by_key(|mount| mount.point.components().count())
+        };
+        let mut found = next(None)?;
+        for _ in 0..self.mounts.len() {
+            let Some(deeper) = next(Some(found)) else {
+                break;
+            };
+            found = deeper;
+        }
+        Some(found)
     }
 
     /// The storage class of a path, by name alone: nothing is opened.
@@ -290,6 +315,8 @@ mod tests {
 66 21 0:67 / /proc rw - proc proc rw
 67 21 0:68 / /mnt/stack rw - ext4 /dev/sdf1 rw
 68 67 0:69 / /mnt/stack rw - fuse.rclone remote: rw
+69 21 8:97 / /mnt/cover/inner rw - ext4 /dev/sdg1 rw
+70 21 0:70 / /mnt/cover rw - fuse.rclone remote: rw
 ";
 
     #[test]
@@ -308,6 +335,8 @@ mod tests {
             ("/mnt/pool/a", StorageClass::Virtual),
             ("/proc/a", StorageClass::Unknown),
             ("/mnt/stack/a", StorageClass::Virtual),
+            // A mount covered by a later one above it is not what is seen.
+            ("/mnt/cover/inner/a", StorageClass::Virtual),
         ] {
             assert_eq!(map.class_of(Path::new(path)), class, "{path}");
         }

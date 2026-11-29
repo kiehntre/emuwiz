@@ -100,6 +100,9 @@ pub(super) struct DuplicateReport {
     /// Kept after an earlier group was moved: these are results of the
     /// previous check, not a fresh one.
     pub from_previous_check: bool,
+    /// Every file the check matched. What lies beside them is read again before
+    /// any move, also after some of their groups have left.
+    pub matched: std::sync::Arc<Vec<std::path::PathBuf>>,
 }
 
 impl DuplicateReport {
@@ -117,6 +120,7 @@ impl DuplicateReport {
             exact_groups,
             storage,
             from_previous_check: _,
+            matched,
         } = self;
         let mut kept_index = HashMap::new();
         let mut kept_exact = Vec::new();
@@ -142,6 +146,7 @@ impl DuplicateReport {
             exact_groups: kept_exact,
             storage,
             from_previous_check: true,
+            matched,
         })
     }
 }

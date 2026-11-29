@@ -1882,6 +1882,7 @@ fn a_mount_that_appears_or_a_weaker_keeper_is_refused_at_proposal_time() {
             &chosen,
             temp.path(),
             &[],
+            &[],
             &mut DuplicateHashCache::new(),
             &trusted_for(temp.path()),
             None,
@@ -1988,4 +1989,36 @@ fn a_set_with_a_sheet_that_cannot_be_read_is_never_split() {
             GroupQuarantineReadiness::Blocked(_)
         ));
     }
+}
+
+#[test]
+fn a_sheet_beside_another_matched_file_is_read_again_before_a_move() {
+    let temp = room();
+    let keep = put(temp.path(), "keep/B.chd", b"disc two");
+    let copy = put(temp.path(), "psx/Game (Disc 2)/B.chd", b"disc two");
+    let other = put(temp.path(), "psx/Game (Disc 1)/A.chd", b"one");
+    let group = scan(&[keep.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let chosen = apply_user_choice(&group, &keep).unwrap();
+    let propose = |nearby: &[std::path::PathBuf]| {
+        build_exact_duplicate_group_proposals_in(
+            &chosen,
+            temp.path(),
+            &[],
+            nearby,
+            &mut DuplicateHashCache::new(),
+            &trusted_for(temp.path()),
+            None,
+        )
+    };
+    assert!(propose(std::slice::from_ref(&other)).is_ok());
+    put(
+        temp.path(),
+        "psx/Game (Disc 1)/Game.m3u",
+        b"A.chd\n../Game (Disc 2)/B.chd\n",
+    );
+    let error = propose(&[other]).unwrap_err();
+    assert!(error.contains("Game.m3u"), "{error}");
+    assert!(copy.is_file());
 }

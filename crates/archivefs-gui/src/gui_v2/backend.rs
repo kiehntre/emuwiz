@@ -159,6 +159,7 @@ pub(super) enum Command {
     PrepareDuplicateRepair {
         group: Box<archivefs_core::repair::ExactDuplicateGroup>,
         library: Arc<Library>,
+        matched: Arc<Vec<PathBuf>>,
     },
     ApplyDuplicateRepair {
         preview: Box<DuplicateRepairPreview>,
@@ -380,6 +381,8 @@ pub(super) struct DuplicateRepairPreview {
     pub proposals: Vec<archivefs_core::repair::RepairProposal>,
     pub trusted_root: PathBuf,
     pub journal_dir: PathBuf,
+    /// Every file the check matched; see `DuplicateReport::matched`.
+    pub matched: Arc<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -873,7 +876,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 &super::duplicates_page::published_game_files(),
             )))
         }
-        Command::PrepareDuplicateRepair { group, library } => {
+        Command::PrepareDuplicateRepair {
+            group,
+            library,
+            matched,
+        } => {
             let config =
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
@@ -887,6 +894,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 &group,
                 &trusted_root,
                 &library,
+                &matched,
                 &trusted,
                 None,
                 &super::duplicates_page::published_game_files,
@@ -899,6 +907,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     group: *group,
                     proposals,
                     trusted_root,
+                    matched,
                     journal_dir,
                 },
             )))
@@ -1215,6 +1224,7 @@ pub(super) fn prove_duplicate_group_now(
     group: &archivefs_core::repair::ExactDuplicateGroup,
     trusted_root: &Path,
     library: &Library,
+    matched: &[PathBuf],
     trusted: &archivefs_core::safe_read::TrustedRoots,
     cancel: Option<&AtomicBool>,
     published: &dyn Fn() -> super::duplicates_page::Published,
@@ -1231,6 +1241,7 @@ pub(super) fn prove_duplicate_group_now(
         group,
         trusted_root,
         &paths,
+        matched,
         &mut archivefs_core::repair::DuplicateHashCache::new(),
         trusted,
         cancel,
@@ -1274,6 +1285,7 @@ pub(super) fn apply_duplicate_group(
         &preview.group,
         &preview.trusted_root,
         library,
+        &preview.matched,
         &trusted,
         Some(cancel),
         published,

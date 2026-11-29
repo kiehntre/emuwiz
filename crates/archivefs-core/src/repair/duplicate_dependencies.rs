@@ -9,6 +9,7 @@
 use super::duplicate_storage::StorageMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Extensions whose file only means something together with its companions.
@@ -18,6 +19,7 @@ const PAIRED_EXTENSIONS: &[(&str, &str)] = &[
     ("img", "ccd"),
     ("sub", "ccd"),
     ("mdf", "mds"),
+    ("iso", "mds"),
     ("bin", "toc"),
 ];
 const MAX_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
@@ -167,7 +169,8 @@ fn reference(text: &str) -> Option<Reference> {
 fn references(extension: &str, text: &str) -> Vec<Reference> {
     let lines = text.split(['\n', '\r']).map(str::trim);
     let after_word = |line: &str, words: &[&str]| -> Option<Reference> {
-        let (word, rest) = line.split_once(char::is_whitespace)?;
+        let end = line.find(|c: char| c.is_whitespace() || c == '"')?;
+        let (word, rest) = line.split_at(end);
         words
             .iter()
             .any(|wanted| word.eq_ignore_ascii_case(wanted))
@@ -192,8 +195,10 @@ fn references(extension: &str, text: &str) -> Vec<Reference> {
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {
                 let mut spellings = vec![line.to_string()];
-                if let Some((name, _)) = line.split_once('|') {
-                    spellings.push(name.trim_end().to_string());
+                for mark in ['|', '#'] {
+                    if let Some((name, _)) = line.split_once(mark) {
+                        spellings.push(name.trim_end().to_string());
+                    }
                 }
                 if let Some(name) = quoted(line) {
                     spellings.push(name.to_string());
@@ -263,30 +268,49 @@ impl Ownership {
             return Vec::new();
         }
         let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let Some((text, certain)) = descriptor_text(path, map) else {
+        let Some((text, utf8)) = descriptor_text(path, map) else {
             self.unclear(folder, path, owner);
             return Vec::new();
         };
         let found = references(&extension, &text);
-        let mut certain = certain && (!found.is_empty() || is_playlist(path));
+        let mut certain = utf8 && (!found.is_empty() || is_playlist(path));
         let mut named = Vec::new();
         for reference in found {
             let mut candidates = Vec::new();
             for spelling in &reference.spellings {
                 for text in [spelling.clone(), spelling.replace('\\', "/")] {
-                    candidates.push(clean(&folder.join(&text)));
                     // An absolute or foreign path may mean the file beside it.
-                    if let Some(name) = text.rsplit('/').next().filter(|name| !name.is_empty()) {
+                    let beside = text.rsplit('/').next().unwrap_or_default();
+                    for name in [text.as_str(), beside] {
+                        if name.is_empty() {
+                            continue;
+                        }
                         candidates.push(folder.join(name));
+                        // The bytes as they stand in a sheet that is not UTF-8.
+                        if let (false, Some(bytes)) = (utf8, latin1(name)) {
+                            candidates.push(folder.join(std::ffi::OsString::from_vec(bytes)));
+                        }
                     }
                 }
             }
             candidates.sort();
             candidates.dedup();
-            let present = candidates.iter().any(|candidate| {
-                map.class_of(candidate).is_comparable()
-                    && std::fs::symlink_metadata(candidate).is_ok()
-            });
+            let mut present = false;
+            let mut reached = Vec::new();
+            for candidate in &candidates {
+                match resolved(candidate, map) {
+                    Reached::Nothing => {}
+                    Reached::Unknown => {
+                        present = true;
+                        certain = false;
+                    }
+                    Reached::Paths(paths) => {
+                        present |= std::fs::symlink_metadata(candidate).is_ok();
+                        reached.extend(paths);
+                    }
+                }
+            }
+            candidates.extend(reached);
             let plain = reference
                 .spellings
                 .iter()
@@ -332,6 +356,46 @@ impl Ownership {
                 }
             }
         }
+    }
+}
+
+fn latin1(text: &str) -> Option<Vec<u8>> {
+    text.chars().map(|c| u8::try_from(c).ok()).collect()
+}
+
+/// Where a name really leads, through linked files and linked folders.
+enum Reached {
+    Nothing,
+    Paths(Vec<PathBuf>),
+    /// It is there, but where it leads is not known.
+    Unknown,
+}
+
+fn resolved(candidate: &Path, map: &StorageMap) -> Reached {
+    // The kernel resolves `..` after following links, so both readings count.
+    if !map.class_of(&clean(candidate)).is_comparable() {
+        return Reached::Nothing;
+    }
+    if std::fs::symlink_metadata(candidate).is_ok() {
+        let mut paths = link_targets(candidate, map);
+        if paths.iter().any(|path| !map.class_of(path).is_comparable()) {
+            return Reached::Paths(paths);
+        }
+        return match std::fs::canonicalize(candidate) {
+            Ok(real) => {
+                paths.push(real);
+                Reached::Paths(paths)
+            }
+            Err(_) => Reached::Unknown,
+        };
+    }
+    // Not there (or spelled differently): where it would be.
+    match (candidate.parent(), candidate.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(real) => Reached::Paths(vec![real.join(name)]),
+            Err(_) => Reached::Nothing,
+        },
+        _ => Reached::Nothing,
     }
 }
 
@@ -487,6 +551,7 @@ mod tests {
                 b"2\n1 0 4 2352 gone.bin 0\n2 9 0 2352 \"Track 2.bin\" 0\n",
             ),
             ("g.gdi", b"1\n1 0 4 2352 Track 2.bin 0\n"),
+            ("g.cue", b"FILE\"Track 2.bin\" BINARY\n"),
             ("g.toc", b"CD_ROM\nDATAFILE \"Track 2.bin\"\n"),
             // Not UTF-8, for another file: not understood, so nothing is free.
             ("g.cue", b"FILE \"Pok\xe9mon.iso\" BINARY\n"),
@@ -520,6 +585,7 @@ mod tests {
             b"./a/../a/Disc 1.chd\r\n",
             b"a\\Disc 1.chd\n",
             b"a/disc 1.CHD|Side A\n",
+            b"a/Disc 1.chd#x\n",
             b"\xef\xbb\xbfa/Disc 1.chd\n",
             b"caf\xe9.chd\n",
             b"file:///x/Disc%201.chd\n",
@@ -541,6 +607,67 @@ mod tests {
         let track = put(temp.path(), b"b/c/d/e/f/T.bin", b"x");
         assert!(!covered(&track));
         assert!(read(&track, &[far]).ownership.covers(&track));
+    }
+
+    #[test]
+    fn a_name_through_a_linked_folder_protects_the_real_file() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let track = put(temp.path(), b"psx/store/t.iso", b"x");
+        symlink("store", temp.path().join("psx/disc")).unwrap();
+        put(
+            temp.path(),
+            b"psx/Game.cue",
+            b"FILE \"disc/t.iso\" BINARY\n",
+        );
+        assert!(covered(&track));
+        // Only the case of the file's own name differs.
+        put(
+            temp.path(),
+            b"psx/Game.cue",
+            b"FILE \"disc/T.ISO\" BINARY\n",
+        );
+        assert!(covered(&track));
+        // `..` is taken after the link, as the kernel does.
+        put(
+            temp.path(),
+            b"psx/Game.cue",
+            b"FILE \"disc/../store/t.iso\" BINARY\n",
+        );
+        assert!(covered(&track));
+        put(temp.path(), b"psx/Game.cue", b"FILE \"a.iso\" BINARY\n");
+        assert!(!covered(&track));
+
+        // A playlist written with another spelling of the library's own path.
+        let disc = put(temp.path(), b"games/psx/.multi/Disc 1.chd", b"x");
+        std::fs::create_dir(temp.path().join("home")).unwrap();
+        symlink(temp.path().join("games"), temp.path().join("home/roms")).unwrap();
+        let line = format!(
+            "{}/home/roms/psx/.multi/Disc 1.chd\n",
+            temp.path().display()
+        );
+        put(temp.path(), b"games/psx/Game.m3u", line.as_bytes());
+        assert!(covered(&disc));
+    }
+
+    #[test]
+    fn a_sheet_in_another_encoding_protects_files_outside_its_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            &b"other/deep/Pok\xe9.iso"[..],
+            "other/deep/Poké.iso".as_bytes(),
+        ] {
+            let track = put(temp.path(), name, b"x");
+            let sheet = put(
+                temp.path(),
+                b"s/x/g.cue",
+                b"FILE \"../../other/deep/Pok\xe9.iso\" BINARY\n",
+            );
+            assert!(read(&track, &[sheet]).ownership.covers(&track));
+        }
+        let iso = put(temp.path(), b"m/Game.iso", b"x");
+        put(temp.path(), b"m/Game.mds", b"MEDIA DESCRIPTOR");
+        assert!(covered(&iso));
     }
 
     #[test]

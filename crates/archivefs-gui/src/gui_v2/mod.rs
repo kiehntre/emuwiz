@@ -869,6 +869,14 @@ impl App {
         self.library = library;
         // Checked against what the library said before.
         self.forget_duplicate_results();
+        // A move still waiting was judged against that library too.
+        if let Some(cancel) = self
+            .repair_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            .and_then(|job| job.cancel.as_ref())
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
         // Remembered pages may name a game by an older catalogue
@@ -1364,6 +1372,7 @@ impl App {
         };
         // The person's own choice of copy to keep, when they made one.
         let group = self.duplicate_review.effective(group);
+        let matched = report.matched.clone();
         if let Some(reason) = duplicates_page::library_refusal(&group, &self.library) {
             self.repair_result = Some(format!("Nothing was moved: {reason}."));
             return;
@@ -1380,11 +1389,17 @@ impl App {
             Command::PrepareDuplicateRepair {
                 group: Box::new(group),
                 library: self.library.clone(),
+                matched,
             },
         );
     }
     fn apply_duplicate_preview(&mut self) {
         if self.repair_job.is_some() {
+            return;
+        }
+        if self.load_job.is_some() {
+            self.repair_result =
+                Some("Nothing was moved: your library is being read. Try again after.".into());
             return;
         }
         let Some(preview) = self.repair_preview.clone() else {
