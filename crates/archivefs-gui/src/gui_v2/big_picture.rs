@@ -1449,6 +1449,7 @@ impl App {
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
         workflows.note_catalogue_row(&game.archive);
+        workflows.note_verified_system(game, game.dat_exact.is_some());
         let view = workflows.compact_readiness(
             ui.ctx(),
             game.archive.id,

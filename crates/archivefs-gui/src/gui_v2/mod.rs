@@ -431,6 +431,9 @@ pub(super) struct App {
     batch_selecting: bool,
     batch_message: Option<String>,
     preferences_dirty: Option<Instant>,
+    /// When the session verifications were last looked at again, and the
+    /// answer still on its way: the games whose verification ended.
+    session_checks: (Option<Instant>, Option<std::sync::mpsc::Receiver<Vec<i64>>>),
     /// Initial Restore must finish before a settings snapshot can be queued.
     preferences_restored: bool,
     interacted: bool,
@@ -591,6 +594,7 @@ impl App {
             batch_selecting: false,
             batch_message: None,
             preferences_dirty: None,
+            session_checks: (None, None),
             preferences_restored: false,
             interacted: false,
             loaded: false,
@@ -2818,6 +2822,7 @@ impl eframe::App for App {
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
+        self.poll_session_checks(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();

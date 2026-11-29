@@ -20,6 +20,88 @@ pub struct CurrentLibraryDatEvidence {
     pub current_hashes: HashMap<i64, crate::dat::library_identity_summary::LibraryItemHashes>,
     /// The catalogue entries behind each exact match in `exact`.
     pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
+    /// The one system a current SHA-1 or SHA-256 match establishes, where it
+    /// is the system the game is already recorded under. Launch evidence
+    /// only: never saved, and never a platform assignment.
+    pub verified_systems: HashMap<i64, VerifiedSystem>,
+    /// What is known of each game whose storage cannot show a replaced file
+    /// and that has no current result. Shown to the person only: never
+    /// identity, launch, naming or duplicate evidence.
+    pub weak_storage: HashMap<i64, WeakStorageMatch>,
+}
+
+/// A game's system as its current verified catalogue match states it, tied
+/// to the exact file object that match is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedSystem {
+    platform: &'static str,
+    stamp: FileStamp,
+}
+
+/// Device, inode, size, modification and change times of a file, where the
+/// storage keeps them honestly.
+type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if crate::identity_source::hashing::storage_is_weak(path) {
+        return None;
+    }
+    m.is_file().then(|| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            (m.mtime(), m.mtime_nsec()),
+            (m.ctime(), m.ctime_nsec()),
+        )
+    })
+}
+
+impl VerifiedSystem {
+    /// The system, while `path` is still the unchanged file that was matched;
+    /// any change to the file withdraws it at once.
+    pub fn current_for(&self, path: &std::path::Path) -> Option<&'static str> {
+        (file_stamp(path) == Some(self.stamp)).then_some(self.platform)
+    }
+
+    /// For a game filed under `recorded`, matched by `saved` (a current row).
+    /// Only a match strong enough to identify a system
+    /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
+    /// exactly the recorded one, counts; a disc's other files are not covered
+    /// by the stamp, so disc sets never do.
+    fn of(
+        saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        recorded: Option<&str>,
+        path: &std::path::Path,
+    ) -> Option<Self> {
+        let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
+        if !crate::dat::identity::identifies_system(saved)
+            || !saved.disc_members.is_empty()
+            || !names_system(saved, platform)
+        {
+            return None;
+        }
+        let stamp = file_stamp(path)?;
+        // Judged again after the stamp, so the stamp is of the matched file.
+        (saved.file_state_for_path(path) == DiscFileState::Unchanged)
+            .then_some(Self { platform, stamp })
+    }
+}
+
+/// Whether the catalogue of `saved` speaks for exactly `platform`.
+fn names_system(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    platform: &str,
+) -> bool {
+    use crate::dat::identity::{CatalogueSystems, catalogue_systems};
+    matches!(
+        catalogue_systems(&saved.source),
+        CatalogueSystems::One(one)
+            if one == platform
+                || crate::platform::equivalent_platform_ids(&one).contains(&platform)
+    )
 }
 
 /// Why one saved DAT row does, or does not, count as current evidence.
@@ -36,6 +118,9 @@ pub enum SavedDatEvidenceStatus {
     /// The audited file was rewritten, replaced or can no longer be tied to
     /// the object that was hashed.
     FileChanged,
+    /// Nothing shows a change, but the file is on storage whose metadata
+    /// cannot show one; only reading the content again would tell.
+    ContentUnconfirmed,
     /// The file is gone, unreadable or marked missing in the library.
     FileUnavailable,
     /// The catalogue bytes or revision differ from the audited catalogue.
@@ -70,12 +155,130 @@ struct SavedRowInputs<'a> {
     library_missing: bool,
 }
 
+/// The outcome of the checks of a file on storage that cannot show whether
+/// the file was replaced ([`crate::identity_source::hashing::storage_is_weak`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeakStorageOutcome {
+    /// Read in full and matched by this process, no change detectable since.
+    VerifiedThisSession,
+    /// Matched exactly at an earlier check; not read since EmuWiz started.
+    PreviouslyMatched,
+    /// The last check of its content found no match.
+    NotMatched,
+    /// The last check found more than one fitting entry, or no exact one.
+    NeedsReview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeakStorageMatch {
+    pub outcome: WeakStorageOutcome,
+    /// When the check behind the outcome read the content.
+    pub checked_at: String,
+}
+
+/// The rule for [`CurrentLibraryDatEvidence::weak_storage`]. The content last
+/// seen (read by this process, otherwise by the newest check) decides which
+/// saved rows still describe the file; a row about other bytes is dropped.
+fn weak_storage_match(
+    path: &std::path::Path,
+    rows: &[(
+        String,
+        std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    )],
+) -> Option<WeakStorageMatch> {
+    let read = crate::identity_source::hashing::session_read(path);
+    let newest = rows.iter().map(|(at, _)| at).max()?;
+    let sha1 = match &read {
+        Some((hashes, _)) => hashes.sha1.clone(),
+        None => {
+            let mut last = rows.iter().filter(|(at, _)| at == newest);
+            let first = last.next()?.1.audited_hashes.sha1.clone()?;
+            if last.any(|(_, row)| {
+                !row.audited_hashes
+                    .sha1
+                    .as_ref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&first))
+            }) {
+                return None;
+            }
+            first
+        }
+    };
+    let about: Vec<_> = rows
+        .iter()
+        .filter(|(_, row)| {
+            row.audited_hashes
+                .sha1
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&sha1))
+        })
+        .collect();
+    let last = |wanted: fn(&DatVerificationState) -> bool| {
+        about
+            .iter()
+            .filter(|(_, row)| wanted(&row.verification_state))
+            .map(|(at, _)| at.clone())
+            .max()
+    };
+    let verified = last(|state| matches!(state, DatVerificationState::VerifiedSingleMatch { .. }));
+    let unsettled = last(|state| {
+        matches!(
+            state,
+            DatVerificationState::AmbiguousMultipleCandidates { .. }
+                | DatVerificationState::Conflicting { .. }
+        )
+    })
+    .or_else(|| {
+        last(|state| matches!(state, DatVerificationState::Probable)).filter(|_| verified.is_none())
+    });
+    if let Some(checked_at) = unsettled {
+        return Some(WeakStorageMatch {
+            outcome: WeakStorageOutcome::NeedsReview,
+            checked_at,
+        });
+    }
+    // A disc is more than the one file read here (its sheet).
+    let read = read.filter(|_| {
+        about.iter().any(|(_, row)| {
+            row.disc_members.is_empty()
+                && matches!(
+                    row.verification_state,
+                    DatVerificationState::VerifiedSingleMatch { .. }
+                )
+        })
+    });
+    let (outcome, checked_at) = match (verified, &read) {
+        (Some(_), Some((_, read_at))) => (WeakStorageOutcome::VerifiedThisSession, read_at.clone()),
+        (Some(at), None) => (WeakStorageOutcome::PreviouslyMatched, at),
+        (None, _) => (
+            WeakStorageOutcome::NotMatched,
+            last(|state| matches!(state, DatVerificationState::NoMatch))?,
+        ),
+    };
+    Some(WeakStorageMatch {
+        outcome,
+        checked_at,
+    })
+}
+
+/// The state of the file `saved` is about, and whether its storage could show
+/// a replaced file where that is in doubt.
+fn look_at(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    path: &std::path::Path,
+) -> (DiscFileState, bool) {
+    let state = saved.file_state_for_path(path);
+    let weak = matches!(state, DiscFileState::IdentityUncertain(_))
+        && crate::identity_source::hashing::storage_is_weak(path);
+    (state, weak)
+}
+
 /// The single rule for whether a saved row is current. The summary is
-/// returned only for a current row.
+/// returned only for a current row: an unconfirmed one gives no evidence.
 fn judge_saved_row(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     row: &SavedRowInputs<'_>,
-    file_state: impl FnOnce() -> Option<DiscFileState>,
+    look: impl FnOnce() -> Option<(DiscFileState, bool)>,
 ) -> (
     SavedDatEvidenceStatus,
     Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
@@ -102,12 +305,14 @@ fn judge_saved_row(
     {
         return (S::DoesNotApply, None);
     }
-    match file_state() {
-        Some(DiscFileState::Unchanged) => {}
-        Some(DiscFileState::NotRecorded) => return (S::MissingProof, None),
+    let mut unconfirmed = false;
+    match look() {
+        Some((DiscFileState::Unchanged, _)) => {}
+        Some((DiscFileState::NotRecorded, _)) => return (S::MissingProof, None),
         // Storage that did not answer says nothing for or against the file.
-        None | Some(DiscFileState::Missing(_)) => return (S::FileUnavailable, None),
-        Some(DiscFileState::Changed(_) | DiscFileState::IdentityUncertain(_)) => {
+        None | Some((DiscFileState::Missing(_), _)) => return (S::FileUnavailable, None),
+        Some((DiscFileState::IdentityUncertain(_), true)) => unconfirmed = true,
+        Some((DiscFileState::Changed(_) | DiscFileState::IdentityUncertain(_), _)) => {
             return (S::FileChanged, None);
         }
     }
@@ -127,6 +332,7 @@ fn judge_saved_row(
     );
     source.check_saved_identity(&mut summary);
     match summary.provenance_freshness {
+        DatProvenanceFreshness::Current if unconfirmed => (S::ContentUnconfirmed, None),
         DatProvenanceFreshness::Current => (S::Current, Some(summary)),
         DatProvenanceFreshness::Stale => (S::CatalogueChanged, None),
         DatProvenanceFreshness::Unknown if saved.source.catalogue_sha256.is_none() => {
@@ -221,7 +427,7 @@ impl Database {
                     marked_stale,
                     library_missing,
                 },
-                || Some(saved.file_state_for_path(&path)),
+                || Some(look_at(&saved, &path)),
             );
             result.push(SavedDatEvidenceRow {
                 archive_id,
@@ -256,8 +462,10 @@ impl Database {
         let mut result = CurrentLibraryDatEvidence::default();
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
+        let mut system_unsettled = std::collections::HashSet::new();
+        let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
         let mut statement = self.connection.prepare(
-            "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, d.dat_ecosystem, a.absolute_path_cached \
+            "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, d.dat_ecosystem, a.absolute_path_cached, d.audited_at \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE d.revision_marked_stale = 0 AND a.last_verified_missing_at IS NULL",
@@ -272,12 +480,21 @@ impl Database {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, String>(7)?,
                 ))
             })
             .map_err(|error| db_error("failed to query current DAT evidence", error))?;
         for row in rows {
-            let (archive_id, source_id, bytes, size_bytes, platform, ecosystem, path_bytes) =
-                row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
+            let (
+                archive_id,
+                source_id,
+                bytes,
+                size_bytes,
+                platform,
+                ecosystem,
+                path_bytes,
+                audited_at,
+            ) = row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
             // A row of a catalogue that is not configured can never count,
             // so it is skipped unread: one unreadable row of a removed
             // catalogue must not take the whole library's evidence with it.
@@ -291,7 +508,7 @@ impl Database {
             })?);
             let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
             // The query already excludes rows marked stale or missing.
-            let (SavedDatEvidenceStatus::Current, Some(summary)) = judge_saved_row(
+            let (status, summary) = judge_saved_row(
                 &saved,
                 &SavedRowInputs {
                     source_id: &source_id,
@@ -303,9 +520,18 @@ impl Database {
                 },
                 || {
                     let (looked, at) = (saved.clone(), path.clone());
-                    gate.ask(&path, move || looked.file_state_for_path(&at))
+                    gate.ask(&path, move || look_at(&looked, &at))
                 },
-            ) else {
+            );
+            if status == SavedDatEvidenceStatus::ContentUnconfirmed {
+                unconfirmed
+                    .entry(archive_id)
+                    .or_insert_with(|| (path, Vec::new()))
+                    .1
+                    .push((audited_at, saved));
+                continue;
+            }
+            let (SavedDatEvidenceStatus::Current, Some(summary)) = (status, summary) else {
                 continue;
             };
             let state = match summary.verification_state {
@@ -335,6 +561,23 @@ impl Database {
                 .entry(archive_id)
                 .and_modify(|current| *current = (*current).min(state))
                 .or_insert(state);
+            // Any ambiguous or other-system answer leaves the system unsettled.
+            let recorded = platform
+                .as_deref()
+                .and_then(crate::canonical_platform_for_alias);
+            if state == LibraryDatState::Ambiguous
+                || (state != LibraryDatState::NoMatch
+                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
+            {
+                system_unsettled.insert(archive_id);
+            } else if state == LibraryDatState::Verified
+                && let (looked, at) = (saved.clone(), path.clone())
+                && let Some(Some(system)) = gate.ask(&path, move || {
+                    VerifiedSystem::of(&looked, platform.as_deref(), &at)
+                })
+            {
+                result.verified_systems.insert(archive_id, system);
+            }
             if state == LibraryDatState::Verified {
                 let label = ecosystem
                     .and_then(|text| {
@@ -377,6 +620,18 @@ impl Database {
                 }
             }
         }
+        result
+            .verified_systems
+            .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));
+        result.weak_storage = unconfirmed
+            .into_iter()
+            .filter(|(id, _)| !result.states.contains_key(id))
+            .filter_map(|(id, (path, rows))| {
+                let at = path.clone();
+                let found = gate.ask(&path, move || weak_storage_match(&at, &rows));
+                Some((id, found.flatten()?))
+            })
+            .collect();
         Ok(result)
     }
 }
@@ -533,6 +788,9 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
             "the saved check is from before checks were recorded in full; check the game again"
         }
         S::FileChanged => "the file has changed since it was checked; check the game again",
+        S::ContentUnconfirmed => {
+            "its storage cannot confirm that the file is unchanged since it was checked; check the game again"
+        }
         S::FileUnavailable => "the file is missing or unreadable",
         S::CatalogueChanged => {
             "the catalogue has changed since the game was checked; check the game again"
@@ -688,7 +946,7 @@ fn judge_name_row(
             marked_stale,
             library_missing,
         },
-        || Some(saved.file_state_for_path(&path)),
+        || Some(look_at(&saved, &path)),
     );
     let raw_sha1 = saved.audited_hashes.sha1.clone();
     Ok(Some((
@@ -896,6 +1154,8 @@ impl CatalogueSetNoMatch {
     /// Whether the record still says something about the game: the same
     /// path, system and catalogue set, the very file object that was hashed
     /// (same size, times, device and inode), and the game not marked missing.
+    /// On storage whose device and inode say nothing, size and times decide:
+    /// this only saves reading a game again, and is never identity.
     /// Metadata only. Anything else means the game must be read again.
     pub fn holds(
         &self,
@@ -911,7 +1171,13 @@ impl CatalogueSetNoMatch {
             && self.set_sha256 == set_sha256
             && self.facts.verification_state == DatVerificationState::NoMatch
             && (self.facts.audit_file.is_some() || !self.facts.disc_members.is_empty())
-            && self.facts.file_state_for_path(path) == DiscFileState::Unchanged
+            && match self.facts.file_state_for_path(path) {
+                DiscFileState::Unchanged => true,
+                DiscFileState::IdentityUncertain(_) => {
+                    crate::identity_source::hashing::storage_is_weak(path)
+                }
+                _ => false,
+            }
             && size_bytes.is_some()
             && size_bytes == self.facts.audited_hashes.size_bytes
     }

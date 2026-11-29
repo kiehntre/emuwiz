@@ -344,8 +344,8 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
         )
     } else {
         match game.identity_summary() {
-            "Verified" => (
-                "Verified",
+            known @ ("Verified" | super::library::VERIFIED_THIS_SESSION) => (
+                known,
                 if blue {
                     theme::blue::OK
                 } else {
@@ -2114,7 +2114,11 @@ impl App {
                                             ui.label(RichText::new(status).strong().color(colour))
                                         }
                                     };
-                                    ui.label(format!("DAT: {}", game.dat_identity_summary()));
+                                    let dat =
+                                        ui.label(format!("DAT: {}", game.dat_identity_summary()));
+                                    if let Some(note) = game.weak_storage_note() {
+                                        dat.on_hover_text(note);
+                                    }
                                 }
                                 this.game_collection_actions(ui, id, &game.title);
                                 if tight {
@@ -2196,6 +2200,7 @@ impl App {
                 readiness::compact(&readiness::not_started_summary(), false)
             } else {
                 workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(game, game.dat_exact.is_some());
                 workflows.compact_readiness(
                     ui.ctx(),
                     id,

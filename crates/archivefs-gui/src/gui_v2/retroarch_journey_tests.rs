@@ -984,5 +984,6 @@ mod mounted_archive;
 mod prepared_disc;
 mod readiness_memo;
 mod selection_truth;
+mod verified_launch;
 
 mod fuse_snapshot;

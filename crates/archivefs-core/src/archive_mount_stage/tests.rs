@@ -254,6 +254,68 @@ fn spectrum_tapes_and_valid_snapshots_mount_but_disks_do_not() {
     assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
 }
 
+/// The rules a loose Spectrum file is held to, asked about the one game in a
+/// `.7z`: a valid tape or snapshot shows its system, a `.tzx` never does.
+#[test]
+fn only_a_valid_tape_or_snapshot_in_a_spectrum_archive_shows_its_system() {
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("g.7z");
+    let member = |name: &str, bytes: &[u8], platform: &str| {
+        let ext = Path::new(name).extension().unwrap().to_str().unwrap();
+        let file = base.path().join(format!("{ext}-{}.7z", bytes.len()));
+        write_7z(&file, &[("read me.txt", b"notes"), (name, bytes)]);
+        mounted_member_shows_system(&file, platform)
+    };
+    // One header block: length 19, flag 0, seventeen bytes, XOR checksum.
+    let mut tap = vec![19, 0, 0];
+    tap.extend([1u8; 17]);
+    tap.push(1);
+    let mut tzx = b"ZXTape!\x1a\x01\x14".to_vec();
+    tzx.extend([0x30, 1, b'x']);
+    let snapshot = crate::synthetic_media::zx_z80_v1();
+    use crate::launch::unverified_media::spectrum_member_shows_system as shows;
+    assert!(shows(Path::new("g.tap"), &tap));
+    assert!(shows(Path::new("G.Z80"), &snapshot));
+    assert!(!shows(Path::new("g.tzx"), &tzx));
+    assert!(!shows(Path::new("g.tap"), b"not a tape"));
+    assert!(!shows(Path::new("g.z80"), b"not a snapshot"));
+    if !tools_available() {
+        return;
+    }
+    assert!(member("g.z80", &snapshot, "ZX Spectrum"));
+    // Never read where a replaced archive could look unchanged.
+    {
+        use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path: &Path| {
+                path.extension()
+                    .is_some_and(|e| e == "7z")
+                    .then_some(Filesystem {
+                        device: 1,
+                        id: None,
+                    })
+            }));
+        });
+        assert!(!member("g.z80", &snapshot, "ZX Spectrum"));
+    }
+    assert!(member("g.tap", &tap, "ZX Spectrum"));
+    assert!(!member("g.tzx", &tzx, "ZX Spectrum"));
+    assert!(!member("g.z80", b"not a snapshot", "ZX Spectrum"));
+    assert!(!member("g.z80", &snapshot, "Amstrad CPC"));
+    // Two games, or no game, show nothing.
+    write_7z(&path, &[("a.tap", &tap), ("b.tap", &tap)]);
+    assert!(!mounted_member_shows_system(&path, "ZX Spectrum"));
+    fs::write(&path, b"not an archive").unwrap();
+    assert!(!mounted_member_shows_system(&path, "ZX Spectrum"));
+}
+
 /// The launch-time check of each extracted member: `EMUWIZ_MEMBER_LIST` names
 /// a file of `system<TAB>path` lines; prints `ok|no<TAB>system<TAB>path`.
 #[test]
