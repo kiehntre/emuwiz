@@ -334,11 +334,15 @@ fn clearing_a_reaped_childs_tree_waits_for_another_cleaner_and_still_reports_a_l
     let reaped_child = |name: &str| {
         let tree = base.join(format!("{name}-{}", std::process::id()));
         let lock_path = base.join(format!("{name}-{}.lock", std::process::id()));
-        let lock = File::create_new(&lock_path).unwrap();
+        // Locked under a name the clear-up ignores, then given its real name:
+        // a clear-up must never find the lock file before it is locked.
+        let claim = base.join(format!("{name}-{}.claim", std::process::id()));
+        let lock = File::create_new(&claim).unwrap();
         // SAFETY: `flock` on a descriptor borrowed for the call.
         let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(locked, 0);
         std::fs::create_dir(&tree).unwrap();
+        std::fs::rename(&claim, &lock_path).unwrap();
         let mut child = ManagedChild::spawn(&mut super::command("hang")).unwrap();
         child.terminate();
         let report = crate::test_environment::child_tree_report().unwrap();
