@@ -233,6 +233,16 @@ fn game_boy_big_picture_double_x_journey() {
         ]),
     );
 }
+/// #437 on the ordinary Library shelf: X twice on a card that was never
+/// checked waits for its checks and starts it through the real Play path; one
+/// whose core went missing is refused there and never reaches the emulator.
+#[test]
+fn game_boy_library_double_x_journey() {
+    run_scenarios(
+        "gb",
+        Some(&["library-double-x", "library-double-x-missing-core"]),
+    );
+}
 /// Job 5: A on the game, A on its Play, then A on the Launch page's focused
 /// Play starts a ready game through the same planner request as X twice; a
 /// game whose core went missing is refused by it and never reaches the
@@ -424,6 +434,10 @@ fn child_entry() {
     blue.wait_until(|b| b.shown(play), 25);
     if kind != "cue" {
         blue.guard_executables(&root);
+    }
+    if let Some(rest) = scenario.strip_prefix("library-double-x") {
+        library_double_x(&mut blue, &root, &f.rom_path, &kind, !rest.is_empty());
+        return;
     }
     if let Some(rest) = scenario.strip_prefix("bp-play") {
         big_picture_focused_play(&mut blue, &root, &f.rom_path, &kind, !rest.is_empty());
@@ -620,6 +634,68 @@ fn double_x(blue: &mut Blue) {
         state.inject(PadEvent::Released { device: 1, control });
         blue.paint();
     }
+}
+
+/// X twice on the game's card on the ordinary Library shelf.
+fn library_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refused: bool) {
+    use crate::gui_v2::big_picture::nav::{Button, Control, PadEvent};
+    let record = root.join("launch-record");
+    let core = root.join(format!("retroarch/cores/{}_libretro.so", core_stem(kind)));
+    if refused {
+        fs::remove_file(&core).unwrap();
+    }
+    let game = blue.game;
+    let mut fresh = crate::gui_v2::native_workflows::NativeWorkflows::new(blue.context.clone());
+    fresh.app.launch_retroarch.use_probe(Arc::new(TestProbe));
+    blue.app.native_workflows = Some(fresh);
+    blue.app.router.current = Route::BrowsePlay;
+    blue.paint();
+    blue.app.focus_library_card_for_test(game);
+    blue.paint();
+    blue.paint();
+    let control = Control::Button(Button::West);
+    for _ in 0..2 {
+        let shell = blue.app.pad_shell.as_mut().expect("the ordinary shell");
+        shell.inject(PadEvent::Pressed { device: 1, control });
+        shell.inject(PadEvent::Released { device: 1, control });
+        blue.paint();
+    }
+    assert_eq!(
+        blue.app.router.current,
+        Route::Task {
+            section: Section::Launch,
+            game
+        },
+        "{:?}",
+        blue.last
+    );
+    assert_eq!(
+        blue.app.native_workflows.as_ref().unwrap().play_pending(),
+        Some(game),
+        "its checks had not run, so Play waits for them"
+    );
+    if refused {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(100));
+            blue.paint();
+        }
+        assert!(
+            !blue
+                .app
+                .native_workflows
+                .as_ref()
+                .unwrap()
+                .launch_was_requested(game)
+        );
+        assert!(!record.join("args.txt").exists());
+        return;
+    }
+    blue.wait_until(|_| record.join("args.txt").exists(), 45);
+    blue.guard_executables(root);
+    let args = fs::read_to_string(record.join("args.txt")).unwrap();
+    let args: Vec<String> = args.lines().map(str::to_string).collect();
+    assert_eq!(Path::new(args.last().unwrap()), rom);
+    assert_core(&args, &core);
 }
 
 fn press(blue: &mut Blue, button: crate::gui_v2::big_picture::nav::Button) {
