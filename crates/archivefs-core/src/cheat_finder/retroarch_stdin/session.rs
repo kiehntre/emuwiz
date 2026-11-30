@@ -429,6 +429,13 @@ pub enum FinderStartError {
     /// cannot be used ([`resolve_core_info`]). Found before anything is
     /// created or started.
     CoreInfo(String),
+    /// TEMPORARY: the game is a prepared copy
+    /// ([`crate::recovery::prepared_media::finder_refusal`]). Found before
+    /// anything is created or started.
+    PreparedCopy(String),
+    /// The game is a kind of file the finder does not start with this core
+    /// (see [`PUAE_SINGLE_FILES`]). Found before anything is created.
+    Content(String),
     /// RetroArch started but the session could not be set up; it was stopped.
     Connect {
         error: archivefs_memscan::BackendError,
@@ -446,7 +453,7 @@ impl fmt::Display for FinderStartError {
             Self::Config(m) => write!(f, "finder config: {m}"),
             Self::Spawn { error, .. } => write!(f, "could not start RetroArch: {error}"),
             Self::Bus(m) => write!(f, "private D-Bus: {m}"),
-            Self::CoreInfo(m) => write!(f, "{m}"),
+            Self::CoreInfo(m) | Self::PreparedCopy(m) | Self::Content(m) => write!(f, "{m}"),
             Self::Connect { error, stop, .. } => {
                 write!(
                     f,
@@ -1119,6 +1126,36 @@ fn check_scratch(scratch: &Path) -> Result<(), FinderStartError> {
     Ok(())
 }
 
+/// The only games the PUAE core is started with: single disk images. It also
+/// opens files that can name others by their full path (a `.uae` setup), or
+/// can hold such a file (archives). Compared without regard to case.
+pub const PUAE_SINGLE_FILES: [&str; 10] = [
+    "adf", "adz", "dms", "fdi", "ipf", "hdf", "hdz", "iso", "chd", "nrg",
+];
+
+/// Refuses, for PUAE, a game that is not on [`PUAE_SINGLE_FILES`]. `core` is
+/// the real core file: `puae_libretro.so`, or a versioned
+/// `puae_libretro.so.<digits>`.
+fn refuse_puae_reference(core: &Path, content: &Path) -> Result<(), FinderStartError> {
+    let is_puae = core
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("puae_libretro."));
+    let single = content
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| PUAE_SINGLE_FILES.contains(&ext.as_str()));
+    if is_puae && !single {
+        return Err(FinderStartError::Content(format!(
+            "{} can refer to other files, so Cheat Finder does not start it. Choose a single \
+             Amiga disk image instead (for example .adf or .iso).",
+            content.display()
+        )));
+    }
+    Ok(())
+}
+
 /// The config file and argv the session will use. Nothing is started.
 pub fn prepare(
     launch: &FinderLaunch,
@@ -1134,6 +1171,7 @@ fn prepare_seeded(
     check_scratch(&launch.scratch)?;
     // Before anything is created in scratch.
     refuse_multi_file(&launch.content)?;
+    refuse_puae_reference(&launch.core, &launch.content)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let core_info = resolve_core_info(&launch.core, seed_read.text.as_deref(), home.as_deref())
         .map_err(FinderStartError::CoreInfo)?;
@@ -1239,6 +1277,9 @@ pub struct FinderSession {
 
 impl FinderSession {
     pub fn start(launch: FinderLaunch) -> Result<Self, FinderStartError> {
+        if let Some(why) = crate::recovery::prepared_media::finder_refusal(&launch.content) {
+            return Err(FinderStartError::PreparedCopy(why));
+        }
         // Read once, before anything runs: the hash is of what is parsed.
         let seed_read = read_seed_once(launch.seed_config.as_deref());
         let seed_before = seed_read.hash.clone();

@@ -902,6 +902,27 @@ pub(crate) fn gamer_resolver_notice(
     Some(notice)
 }
 
+/// Whether Play could choose `adapter` ("pcsx2" or "flycast") for this plan,
+/// whatever its firmware answer turns out to be: it is the remembered choice,
+/// or nothing is remembered and the game is for its system.
+pub(crate) fn play_may_use(plan: &LaunchPlan, adapter: &str) -> bool {
+    let remembered: Vec<_> = plan
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.preference == CandidatePreference::Remembered)
+        .collect();
+    if !remembered.is_empty() {
+        return remembered.iter().any(|candidate| {
+            matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == adapter)
+        });
+    }
+    let system = match adapter {
+        "pcsx2" => PCSX2_SUPPORTED_PLATFORM_ID,
+        _ => archivefs_core::launch::flycast_command::FLYCAST_SUPPORTED_PLATFORM_ID,
+    };
+    plan.platform_id.as_deref() == Some(system)
+}
+
 /// Projects the same shared launch plan used by Advanced View into Gamer
 /// View's single primary action. This is presentation only: a Ready result
 /// carries the exact typed request that the selected adapter preflights again

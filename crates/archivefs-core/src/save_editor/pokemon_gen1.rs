@@ -1,0 +1,279 @@
+//! Pokémon Red and Blue (Game Boy, international releases).
+//!
+//! Layout: pret/pokered symbols and PKHeX's documented offsets (facts only).
+//! One 8-bit checksum covers the main block, which is too weak alone, so the
+//! party lists, the current box and the money must also be well formed.
+//! Yellow and Japanese saves are refused.
+
+use super::{
+    Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, bcd, number, put,
+    put_bcd, set_bit, u16be,
+};
+
+const SIZE: usize = 0x8000;
+const DATA: std::ops::Range<usize> = 0x2598..0x3523;
+const CHECKSUM: usize = 0x3523;
+const NAME: usize = 0x2598;
+const BAG: usize = 0x25C9;
+const MONEY: usize = 0x25F3;
+const RIVAL: usize = 0x25F6;
+const BADGES: usize = 0x2602;
+const PIKACHU_FRIENDSHIP: usize = 0x271C;
+const COINS: usize = 0x2850;
+const HOURS: usize = 0x2CED;
+const PARTY: usize = 0x2F2C;
+const MONS: usize = 0x2F34;
+const MON: usize = 44;
+const NICKNAMES: usize = 0x307E;
+const BOX: usize = 0x30C0;
+const NAME_BYTES: usize = 11;
+
+const BADGE_NAMES: [&str; 8] = [
+    "Boulder", "Cascade", "Thunder", "Rainbow", "Soul", "Marsh", "Volcano", "Earth",
+];
+
+pub(super) struct Gen1;
+
+fn text(bytes: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    for byte in bytes {
+        out.push(match byte {
+            0x50 => return Some(out),
+            0x7F => ' ',
+            0x80..=0x99 => char::from(b'A' + (byte - 0x80)),
+            0xA0..=0xB9 => char::from(b'a' + (byte - 0xA0)),
+            0xE3 => '-',
+            0xF6..=0xFF => char::from(b'0' + (byte - 0xF6)),
+            _ => return None,
+        });
+    }
+    None
+}
+
+fn encode(text: &str) -> Result<Vec<u8>, EditError> {
+    let mut out = Vec::new();
+    for c in text.chars() {
+        out.push(match c {
+            ' ' => 0x7F,
+            'A'..='Z' => 0x80 + (c as u8 - b'A'),
+            'a'..='z' => 0xA0 + (c as u8 - b'a'),
+            '-' => 0xE3,
+            '0'..='9' => 0xF6 + (c as u8 - b'0'),
+            _ => {
+                return Err(EditError::BadText(
+                    "use only letters, digits, spaces and hyphens".into(),
+                ));
+            }
+        });
+    }
+    out.push(0x50);
+    Ok(out)
+}
+
+fn sum(save: &[u8]) -> u8 {
+    !save[DATA].iter().fold(0u8, |sum, b| sum.wrapping_add(*b))
+}
+
+/// A count, that many ids, then an 0xFF end mark.
+fn list_ok(save: &[u8], at: usize, max: usize, stride: usize) -> bool {
+    let count = usize::from(save[at]);
+    count <= max && save[at + 1 + count * stride] == 0xFF
+}
+
+fn structure(save: &[u8]) -> bool {
+    list_ok(save, PARTY, 6, 1)
+        && list_ok(save, BOX, 20, 1)
+        && list_ok(save, BAG, 20, 2)
+        && bcd(&save[MONEY..MONEY + 3]).is_some()
+        && bcd(&save[COINS..COINS + 2]).is_some()
+        && text(&save[NAME..NAME + NAME_BYTES]).is_some_and(|name| !name.is_empty())
+        && save[HOURS + 2] < 60
+        && save[HOURS + 3] < 60
+        && (0..usize::from(save[PARTY])).all(|i| {
+            let mon = MONS + i * MON;
+            (1..=100).contains(&save[mon + 0x21])
+                && u16be(save, mon + 1) <= u16be(save, mon + 0x22)
+                && save[mon] == save[PARTY + 1 + i]
+        })
+}
+
+impl SaveFormat for Gen1 {
+    fn info(&self) -> FormatInfo {
+        FormatInfo {
+            id: "pokemon-red-blue",
+            game: "Pokémon Red / Blue",
+            platform: "Game Boy",
+            notes: "International versions. Yellow and Japanese saves are refused. Boxed \
+                    Pokémon are not edited.",
+        }
+    }
+
+    fn probe(&self, save: &[u8]) -> Probe {
+        if save.len() != SIZE || !structure(save) || sum(save) != save[CHECKSUM] {
+            return Probe::No;
+        }
+        if save[PIKACHU_FRIENDSHIP] != 0 {
+            return Probe::Damaged {
+                reason: "it appears to be Pokémon Yellow, which is not supported yet".into(),
+                repairable: false,
+            };
+        }
+        Probe::Valid
+    }
+
+    fn fields(&self, save: &[u8]) -> Vec<Field> {
+        let trainer = "Trainer";
+        let number = |id: &str, group: &str, label: &str, max: u64, value: u64| {
+            Field::new(
+                id,
+                group,
+                label,
+                FieldKind::Number { min: 0, max },
+                Value::Number(value),
+            )
+        };
+        let name = |at: usize| text(&save[at..at + NAME_BYTES]).unwrap_or_default();
+        let mut out = vec![
+            Field::new(
+                "name",
+                trainer,
+                "Player name",
+                FieldKind::Text { max_chars: 7 },
+                Value::Text(name(NAME)),
+            ),
+            Field::new(
+                "rival",
+                trainer,
+                "Rival name",
+                FieldKind::ReadOnly,
+                Value::Text(name(RIVAL)),
+            ),
+            number(
+                "money",
+                trainer,
+                "Money",
+                999_999,
+                bcd(&save[MONEY..MONEY + 3]).unwrap_or(0),
+            ),
+            number(
+                "coins",
+                trainer,
+                "Game Corner coins",
+                9_999,
+                bcd(&save[COINS..COINS + 2]).unwrap_or(0),
+            ),
+            number(
+                "hours",
+                trainer,
+                "Play time: hours",
+                255,
+                save[HOURS].into(),
+            ),
+            number(
+                "minutes",
+                trainer,
+                "Play time: minutes",
+                59,
+                save[HOURS + 2].into(),
+            ),
+        ];
+        for (bit, badge) in BADGE_NAMES.iter().enumerate() {
+            out.push(Field::new(
+                format!("badge.{bit}"),
+                "Badges",
+                format!("{badge} Badge"),
+                FieldKind::Toggle,
+                Value::Toggle(save[BADGES] >> bit & 1 == 1),
+            ));
+        }
+        for i in 0..usize::from(save[BAG]) {
+            out.push(Field::new(
+                format!("bag.{i}"),
+                "Bag",
+                format!(
+                    "Slot {} (item {:02X}) quantity",
+                    i + 1,
+                    save[BAG + 1 + i * 2]
+                ),
+                FieldKind::Number { min: 1, max: 99 },
+                Value::Number(save[BAG + 2 + i * 2].into()),
+            ));
+        }
+        for i in 0..usize::from(save[PARTY]) {
+            let at = MONS + i * MON;
+            let group = format!("Party {}: {}", i + 1, name(NICKNAMES + i * NAME_BYTES));
+            out.push(Field::new(
+                format!("party.{i}.level"),
+                &group,
+                "Level",
+                FieldKind::ReadOnly,
+                Value::Number(save[at + 0x21].into()),
+            ));
+            out.push(number(
+                &format!("party.{i}.hp"),
+                &group,
+                "Current HP",
+                u16be(save, at + 0x22).into(),
+                u16be(save, at + 1).into(),
+            ));
+            for slot in (0..4).filter(|slot| save[at + 8 + slot] != 0) {
+                // The top two bits count PP Ups and are kept.
+                out.push(number(
+                    &format!("party.{i}.pp{slot}"),
+                    &group,
+                    &format!("Move {} PP", slot + 1),
+                    63,
+                    u64::from(save[at + 0x1D + slot] & 0x3F),
+                ));
+            }
+        }
+        out
+    }
+
+    fn write(&self, save: &mut [u8], id: &str, value: &Value) -> Result<(), EditError> {
+        let parts: Vec<&str> = id.split('.').collect();
+        let index = |text: &str| {
+            text.parse::<usize>()
+                .map_err(|_| EditError::UnknownField(id.to_string()))
+        };
+        match parts.as_slice() {
+            ["name"] => {
+                let Value::Text(name) = value else {
+                    return Err(EditError::WrongType("Player name".into()));
+                };
+                put(save, NAME, &encode(name)?);
+            }
+            ["money"] => put_bcd(&mut save[MONEY..MONEY + 3], number(value)?),
+            ["coins"] => put_bcd(&mut save[COINS..COINS + 2], number(value)?),
+            ["hours"] => save[HOURS] = number(value)? as u8,
+            ["minutes"] => save[HOURS + 2] = number(value)? as u8,
+            ["badge", bit] => {
+                let bit = index(bit)? as u32;
+                set_bit(&mut save[BADGES], bit, number(value)? != 0);
+            }
+            ["bag", slot] => save[BAG + 2 + index(slot)? * 2] = number(value)? as u8,
+            ["party", mon, "hp"] => {
+                let at = MONS + index(mon)? * MON + 1;
+                put(save, at, &(number(value)? as u16).to_be_bytes());
+            }
+            ["party", mon, pp] if pp.starts_with("pp") => {
+                let at = MONS + index(mon)? * MON + 0x1D + index(&pp[2..])?;
+                save[at] = save[at] & 0xC0 | number(value)? as u8;
+            }
+            _ => return Err(EditError::UnknownField(id.to_string())),
+        }
+        Ok(())
+    }
+
+    fn checksums(&self, save: &[u8]) -> Vec<Checksum> {
+        vec![Checksum {
+            name: "Main data".into(),
+            stored: save[CHECKSUM].into(),
+            expected: sum(save).into(),
+        }]
+    }
+
+    fn repair(&self, _original: &[u8], save: &mut [u8]) {
+        save[CHECKSUM] = sum(save);
+    }
+}

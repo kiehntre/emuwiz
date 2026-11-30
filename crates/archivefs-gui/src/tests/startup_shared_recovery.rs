@@ -17,16 +17,16 @@ use archivefs_core::patch_manager::{
     preview_shared_rollback, set_test_terminal_journal_fault,
 };
 
-struct Crashed {
+pub(crate) struct Crashed {
     _dir: tempfile::TempDir,
     _env: Guard,
-    history: PathBuf,
+    pub(crate) history: PathBuf,
     backups: PathBuf,
-    destination: PathBuf,
+    pub(crate) destination: PathBuf,
     installed: PathBuf,
 }
 
-fn crashed_install(label: &str) -> Crashed {
+pub(crate) fn crashed_install(label: &str) -> Crashed {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let source_root = root.join("source");
@@ -103,6 +103,17 @@ fn crashed_install(label: &str) -> Crashed {
         destination,
         installed,
     }
+}
+
+/// Makes a pending record look an hour old.
+pub(crate) fn age_record(record: &Path) {
+    let hour = std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(record)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - hour)
+        .unwrap();
 }
 
 /// "Restart": a fresh app, the startup worker, polled until it reports.
@@ -296,4 +307,141 @@ fn startup_with_nothing_pending_records_nothing() {
         StartupSharedRecoveryState::Done(ref recovered) if recovered.is_empty()
     ));
     assert!(activity_messages(&app).is_empty());
+}
+
+/// #390: the folder installed into is gone for good.
+mod folder_is_gone {
+    use super::*;
+    use archivefs_core::patch_manager::{
+        put_back_set_aside_install, review_set_aside_installs, set_aside_installs,
+        set_aside_unreachable_install, unreachable_installs,
+    };
+
+    fn age(record: &Path) {
+        crate::tests::startup_shared_recovery::age_record(record);
+    }
+
+    fn gone(label: &str) -> Crashed {
+        let crashed = crashed_install(label);
+        fs::rename(
+            &crashed.destination,
+            crashed.destination.with_extension("gone"),
+        )
+        .unwrap();
+        age(&crashed
+            .history
+            .join(format!("crashed-{label}.pending.json")));
+        crashed
+    }
+
+    #[test]
+    fn the_warning_names_the_folder_the_record_and_how_to_clear_it() {
+        let crashed = gone("gone-warning");
+        let messages = activity_messages(&restarted_app());
+        let record = crashed.history.join("crashed-gone-warning.pending.json");
+        let warning = messages
+            .iter()
+            .find(|m| m.contains("cannot be checked"))
+            .unwrap_or_else(|| panic!("{messages:?}"));
+        for part in [
+            "no longer exists or cannot be opened safely",
+            "reported at every start until",
+            &crashed.destination.display().to_string(),
+            &record.display().to_string(),
+        ] {
+            assert!(warning.contains(part), "{part} not in {warning}");
+        }
+        // Nothing was decided for the user: the record is still there.
+        assert!(record.is_file());
+        assert_eq!(unreachable_installs(&crashed.history).len(), 1);
+    }
+
+    #[test]
+    fn set_aside_stops_the_warning_and_put_back_restores_the_ordinary_check() {
+        let crashed = gone("gone-aside");
+        let record = crashed.history.join("crashed-gone-aside.pending.json");
+        let bytes = fs::read(&record).unwrap();
+        let reviewed = unreachable_installs(&crashed.history).remove(0);
+        assert_eq!(reviewed.install_folder, crashed.destination);
+        assert_eq!(reviewed.files.len(), 1);
+        assert_eq!(reviewed.files[0].destination, crashed.installed);
+
+        let kept = set_aside_unreachable_install(&crashed.history, &reviewed).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        assert!(activity_messages(&restarted_app()).is_empty());
+        assert_eq!(set_aside_installs(&crashed.history), vec![kept.clone()]);
+
+        assert!(!review_set_aside_installs(&crashed.history)[0].folder_is_back);
+
+        // The folder comes back: put back, the install settles for Undo.
+        put_back_set_aside_install(&crashed.history, &kept).unwrap();
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        fs::rename(
+            crashed.destination.with_extension("gone"),
+            &crashed.destination,
+        )
+        .unwrap();
+        let messages = activity_messages(&restarted_app());
+        assert!(
+            messages.iter().any(|m| m.contains("use Undo there")),
+            "{messages:?}"
+        );
+        assert!(crashed.installed.is_file());
+    }
+
+    #[test]
+    fn refused_when_the_folder_returns_the_record_changes_or_a_twin_exists() {
+        let crashed = gone("gone-refused");
+        let record = crashed.history.join("crashed-gone-refused.pending.json");
+        let reviewed = unreachable_installs(&crashed.history).remove(0);
+
+        let away = crashed.destination.with_extension("gone");
+        fs::rename(&away, &crashed.destination).unwrap();
+        assert!(unreachable_installs(&crashed.history).is_empty());
+        let held = lock_root(&crashed.destination);
+        assert!(set_aside_unreachable_install(&crashed.history, &reviewed).is_err());
+        drop(held);
+        assert!(set_aside_unreachable_install(&crashed.history, &reviewed).is_err());
+        fs::rename(&crashed.destination, &away).unwrap();
+
+        // Recorded just now: the install may only be starting.
+        let file = fs::File::options().write(true).open(&record).unwrap();
+        file.set_modified(std::time::SystemTime::now()).unwrap();
+        let recent = set_aside_unreachable_install(&crashed.history, &reviewed).unwrap_err();
+        assert!(recent.contains("may still be running"), "{recent}");
+        age(&record);
+
+        // An earlier record of the same name is never overwritten.
+        let twin = crashed
+            .history
+            .join("set-aside")
+            .join(record.file_name().unwrap());
+        fs::create_dir(twin.parent().unwrap()).unwrap();
+        fs::write(&twin, b"earlier").unwrap();
+        let kept = set_aside_unreachable_install(&crashed.history, &reviewed).unwrap();
+        assert_ne!(kept, twin);
+        assert_eq!(fs::read(&twin).unwrap(), b"earlier");
+        put_back_set_aside_install(&crashed.history, &kept).unwrap();
+        fs::rename(crashed.history.join(kept.file_name().unwrap()), &record).unwrap();
+
+        let mut changed = fs::read(&record).unwrap();
+        changed.push(b'\n');
+        fs::write(&record, &changed).unwrap();
+        age(&record);
+        assert!(set_aside_unreachable_install(&crashed.history, &reviewed).is_err());
+        assert_eq!(fs::read(&record).unwrap(), changed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_set_aside_folder_is_refused() {
+        let crashed = gone("gone-linked");
+        let elsewhere = crashed.history.with_file_name("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, crashed.history.join("set-aside")).unwrap();
+        let reviewed = unreachable_installs(&crashed.history).remove(0);
+        assert!(set_aside_unreachable_install(&crashed.history, &reviewed).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(reviewed.record.is_file());
+    }
 }
