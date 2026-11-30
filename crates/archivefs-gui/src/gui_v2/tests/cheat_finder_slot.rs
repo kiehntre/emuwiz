@@ -533,14 +533,11 @@ fn probing_an_amiga_setup_file_is_refused_on_the_page() {
     for core_name in ["puae_libretro.so", "puae_libretro.so.1"] {
         let context = egui::Context::default();
         let mut app = fixture(&context);
-        app.library = Arc::new(Library {
-            games: vec![Game::from_archive(archive(
-                GAME,
-                "Disc Game",
-                Some("Amiga"),
-            ))],
-            ..Default::default()
-        });
+        app.library = Arc::new(Library::new(vec![archive(
+            GAME,
+            "Disc Game",
+            Some("Amiga"),
+        )]));
         app.router.go(Route::CheatFinder(GAME));
         // The launched core is a link; the real file may be versioned.
         let folder = root.path().join(core_name);
