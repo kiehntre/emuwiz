@@ -31,8 +31,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub mod associate;
+pub mod catalogue;
 pub mod preserve;
 pub mod states;
+pub mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +77,8 @@ pub struct SearchRoots {
     pub configured: bool,
     /// Copies of PCSX2's `GameIndex.yaml`, which names games by disc code.
     pub game_indexes: Vec<PathBuf>,
+    /// RetroArch settings folders, for what its playlists and database say.
+    pub retroarch_configs: Vec<PathBuf>,
 }
 
 impl SearchRoots {
@@ -142,7 +146,17 @@ impl SearchRoots {
                 "flatpak/app/net.pcsx2.PCSX2/current/active/files/bin/resources/GameIndex.yaml",
             ));
         }
+        let retroarch_configs = standard
+            .iter()
+            .flat_map(|(home, config, _)| {
+                [
+                    config.join("retroarch"),
+                    home.join(".var/app/org.libretro.RetroArch/config/retroarch"),
+                ]
+            })
+            .collect();
         Self {
+            retroarch_configs,
             profiles: profiles
                 .into_iter()
                 .map(|(emulator, root)| EmulatorProfile { emulator, root })
@@ -232,6 +246,9 @@ pub struct SaveLibrary {
     pub save_folders: Vec<PathBuf>,
     /// Disc code to game name, from PCSX2's own index. Only codes seen here.
     pub index_names: BTreeMap<String, String>,
+    /// What RetroArch knows about the disc codes seen here. Suggestions only.
+    #[serde(skip)]
+    pub catalogue: catalogue::Catalogue,
     /// What could not be read, in plain words.
     pub problems: Vec<String>,
 }
@@ -283,6 +300,25 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         found.extend(search.cards);
         library.problems.extend(search.unavailable);
     }
+    let home = roots.standard.as_ref().map(|(home, _, _)| home.as_path());
+    for folder in catalogue::save_folders(&roots.retroarch_configs, home) {
+        found.extend(discovery::find_cards_in(&folder, Some("RetroArch")));
+        // Saves sorted into a folder per core, as in the usual place.
+        for sub_folder in fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(512)
+        {
+            if sub_folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+                found.extend(discovery::find_cards_in(
+                    &sub_folder.path(),
+                    Some("RetroArch"),
+                ));
+            }
+        }
+        library.save_folders.push(folder);
+    }
     for card in discovery::without_duplicates(found) {
         if let Some(folder) = card.path.parent() {
             library.save_folders.push(folder.to_path_buf());
@@ -304,6 +340,15 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         .filter_map(|entry| entry.product_code.clone())
         .collect();
     library.index_names = game_names(&roots.game_indexes, &wanted);
+    let codes = library
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let code = plain_code(entry.product_code.as_deref()?);
+            Some((entry.platform.label(), code))
+        })
+        .collect();
+    library.catalogue = catalogue::look_up(&roots.retroarch_configs, home, &codes);
     library
 }
 

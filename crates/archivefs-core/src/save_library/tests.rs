@@ -149,6 +149,7 @@ fn world() -> World {
             )),
             configured: false,
             game_indexes: vec![dir.path().join("GameIndex.yaml")],
+            retroarch_configs: vec![root.join("home/.config/retroarch")],
         },
         dir,
     };
@@ -413,13 +414,33 @@ fn library_game(id: i64, title: &str, path: &Path, platform: CardPlatform) -> Li
     }
 }
 
-fn tie(
-    library: &SaveLibrary,
-    game: &GameSaves,
-    games: &[LibraryGame],
-    links: &Links,
-) -> Association {
-    associate(library, game, &LibraryIndex::new(games, links), links)
+fn tie(library: &SaveLibrary, game: &GameSaves, games: &[LibraryGame], links: &Links) -> Tied {
+    let mounts = storage::Mounts::live();
+    tied(&associate(
+        library,
+        game,
+        &LibraryIndex::new(games, links, mounts),
+        links,
+    ))
+}
+
+/// The strength, and the copies that have it.
+#[derive(Debug, PartialEq, Eq)]
+struct Tied {
+    strength: Strength,
+    games: Vec<i64>,
+}
+
+fn tied(found: &Association) -> Tied {
+    Tied {
+        strength: found.strength,
+        games: found
+            .copies
+            .iter()
+            .filter(|copy| copy.strength == found.strength)
+            .map(|copy| copy.id)
+            .collect(),
+    }
 }
 
 #[test]
@@ -522,6 +543,278 @@ fn a_tie_is_only_as_strong_as_its_evidence() {
     assert_eq!(
         tie(&library, other, &mine, &links).strength,
         Strength::NotInLibrary
+    );
+}
+
+/// A card alone, with a title and file name that match nothing.
+#[test]
+fn a_card_without_a_state_gets_suggestions_never_a_match() {
+    let world = world();
+    let retroarch = world.path("emulators/home/.config/retroarch");
+    world.write(
+        "emulators/duck-portable/memcards/shared.mcd",
+        &ps1_card(&[ps1_save("BASLUS-00404SAVE", 1, "ZZZ")]),
+    );
+    let ps1 = CardPlatform::PlayStation;
+    let listed = library_game(1, "Renamed", Path::new("/g/listed.chd"), ps1);
+    let named = library_game(2, "Sky Ace 2 (NA)", Path::new("/g/named.chd"), ps1);
+    let games = [listed.clone(), named.clone()];
+    let none = Links::default();
+    let of = |games: &[LibraryGame]| {
+        let library = load(&world.roots);
+        let groups = by_game(&library);
+        let found = tie(&library, game(&groups, "SLUS-00404"), games, &none);
+        (found.strength, found.games)
+    };
+    assert_eq!(of(&games), (Strength::NotInLibrary, vec![]));
+
+    world.write(
+        "emulators/home/.config/retroarch/database/rdb/Sony - PlayStation.rdb",
+        &catalogue::tests::rdb(&[
+            ("SLUS-00404", "Sky Ace 2 (USA)"),
+            ("SLUS-00405", "Sky Ace 3 (USA)"),
+        ]),
+    );
+    assert_eq!(of(&games), (Strength::SuggestedByCatalogue, vec![2]));
+    // A list in the folder RetroArch is told to use; its file comes first.
+    world.write(
+        "emulators/home/lists/Sony - PlayStation.lpl",
+        br#"{"items":[{"path":"/g/listed.chd","crc32":"SLUS-00404|serial"},
+            {"path":"/g/gone.chd","crc32":"SLUS-00404|serial"}]}"#,
+    );
+    fs::write(
+        retroarch.join("retroarch.cfg"),
+        "playlist_directory = \"~/lists\"\nsavefile_directory = \"~/ra saves\"\n",
+    )
+    .unwrap();
+    assert_eq!(of(&games), (Strength::SuggestedByCatalogue, vec![1, 2]));
+    assert!(!Strength::SuggestedByCatalogue.is_link());
+    // A file known to be another disc, or of the other console, is dropped.
+    let mut other = listed;
+    other.verified_codes = vec!["SLUS-99999".into()];
+    let mut ps2 = named;
+    ps2.platform = CardPlatform::PlayStation2;
+    assert_eq!(of(&[other, ps2]), (Strength::NotInLibrary, vec![]));
+
+    // RetroArch's own save folder is used, and only those card folders.
+    world.write(
+        "emulators/home/ra saves/Core/Tanks (USA).srm",
+        &ps1_card(&[ps1_save("BASLUS-00777SAVE", 1, "TANKS")]),
+    );
+    let library = load(&world.roots);
+    game(&by_game(&library), "SLUS-00777");
+}
+
+/// A card-only PS1 game with copies on local disks and on a Ratarmount mount.
+struct Copies {
+    world: World,
+    table: String,
+}
+
+impl Copies {
+    fn new() -> Self {
+        let world = world();
+        world.write(
+            "emulators/duck-portable/memcards/shared.mcd",
+            &ps1_card(&[ps1_save("BASLUS-00404SAVE", 1, "ZZZ")]),
+        );
+        let mount = fs::canonicalize(world.dir.path())
+            .unwrap()
+            .join("ratarmount");
+        for file in [
+            "psx/Sky Ace 2 (NA).chd",
+            "ps/Sky Ace 2 (NA).chd",
+            "ratarmount/Sky Ace 2 (NA).chd",
+        ] {
+            world.write(file, b"game");
+        }
+        // As RetroArch lists it: only the mounted copy.
+        world.write(
+            "emulators/home/.config/retroarch/playlists/Sony - PlayStation.lpl",
+            serde_json::json!({"items": [{
+                "path": mount.join("Sky Ace 2 (NA).chd"),
+                "crc32": "SLUS-00404|serial",
+            }]})
+            .to_string()
+            .as_bytes(),
+        );
+        // Only the name on the card ties the local copies.
+        fs::rename(
+            world.path("emulators/duck-portable/memcards/shared.mcd"),
+            world.path("emulators/duck-portable/memcards/Sky Ace 2 (USA)_1.mcd"),
+        )
+        .unwrap();
+        let table = format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            mount.display()
+        );
+        Self { world, table }
+    }
+
+    fn mounts(&self) -> storage::Mounts {
+        storage::Mounts::parse(self.table.as_bytes())
+    }
+
+    fn file(&self, folder: &str) -> PathBuf {
+        fs::canonicalize(self.world.dir.path())
+            .unwrap()
+            .join(folder)
+            .join("Sky Ace 2 (NA).chd")
+    }
+
+    fn game(&self, id: i64, folder: &str) -> LibraryGame {
+        library_game(
+            id,
+            "Sky Ace 2 (NA)",
+            &self.file(folder),
+            CardPlatform::PlayStation,
+        )
+    }
+
+    fn copies(
+        &self,
+        games: &[LibraryGame],
+        links: &Links,
+    ) -> Vec<(i64, Strength, storage::Storage)> {
+        self.copies_on(games, links, self.mounts())
+    }
+
+    fn copies_on(
+        &self,
+        games: &[LibraryGame],
+        links: &Links,
+        mounts: storage::Mounts,
+    ) -> Vec<(i64, Strength, storage::Storage)> {
+        let library = load(&self.world.roots);
+        let groups = by_game(&library);
+        let index = LibraryIndex::new(games, links, mounts);
+        associate(&library, game(&groups, "SLUS-00404"), &index, links)
+            .copies
+            .iter()
+            .map(|copy| (copy.id, copy.strength, copy.storage))
+            .collect()
+    }
+}
+
+#[test]
+fn local_copies_come_first_and_every_copy_is_judged_alone() {
+    use Strength::{DiscChecked, PossibleByName, SuggestedByCatalogue};
+    use storage::Storage::{Local, Remote, Unknown};
+    let copies = Copies::new();
+    let none = Links::default();
+    let remote = copies.game(1, "ratarmount");
+    let local = copies.game(2, "psx");
+    let local_too = copies.game(3, "ps");
+    let all = [remote.clone(), local.clone(), local_too.clone()];
+
+    // Both kinds: local first, though RetroArch lists only the remote one.
+    assert_eq!(
+        copies.copies(&all, &none),
+        [
+            (2, PossibleByName, Local),
+            (3, PossibleByName, Local),
+            (1, SuggestedByCatalogue, Remote)
+        ]
+    );
+    // One kind only.
+    assert_eq!(
+        copies.copies(&[local.clone()], &none),
+        [(2, PossibleByName, Local)]
+    );
+    assert_eq!(
+        copies.copies(&[remote.clone()], &none),
+        [(1, SuggestedByCatalogue, Remote)]
+    );
+    // Remote storage that is connected no longer, with nothing at its place.
+    let mut gone = remote.clone();
+    gone.path = copies.file("ratarmount").with_file_name("gone.chd");
+    gone.title = "Sky Ace 2 (USA)".into();
+    let unmounted = storage::Mounts::parse(b"1 1 0:1 / / rw - ext4 /dev/a rw\n");
+    assert_eq!(
+        copies.copies_on(&[gone.clone(), local.clone()], &none, unmounted.clone()),
+        [(2, PossibleByName, Local), (1, PossibleByName, Unknown)]
+    );
+    // …or mounted but dead: still known to be remote, and not looked at.
+    assert_eq!(copies.copies(&[gone], &none), [(1, PossibleByName, Remote)]);
+
+    // A checked remote copy confirms itself alone.
+    let mut links = Links::default();
+    links.remember(&associate::tests::checked(
+        &remote.path,
+        "SLUS-00404",
+        &copies.mounts(),
+    ));
+    assert_eq!(
+        copies.copies(&all, &links),
+        [
+            (1, DiscChecked, Remote),
+            (2, PossibleByName, Local),
+            (3, PossibleByName, Local)
+        ]
+    );
+    // Not after a restart, nor on another mount, nor for a local file that
+    // has come to be at the same path.
+    let at = copies.world.path("data/links.json");
+    links.save(&at).unwrap();
+    assert_eq!(
+        copies.copies(&[remote.clone()], &Links::load(&at).unwrap()),
+        [(1, SuggestedByCatalogue, Remote)]
+    );
+    let again = copies.table.replace("2 1 0:2", "7 1 0:7");
+    assert_eq!(
+        copies.copies_on(
+            &[remote.clone()],
+            &links,
+            storage::Mounts::parse(again.as_bytes())
+        ),
+        [(1, SuggestedByCatalogue, Remote)]
+    );
+    assert_eq!(
+        copies.copies_on(&[remote.clone()], &links, unmounted.clone()),
+        [(1, SuggestedByCatalogue, Local)]
+    );
+
+    // A checked local copy confirms neither the remote one nor its twin, and
+    // is remembered only as that local file.
+    let mut links = Links::default();
+    links.remember(&associate::tests::checked(
+        &local.path,
+        "SLUS_004.04",
+        &copies.mounts(),
+    ));
+    links.save(&at).unwrap();
+    let links = Links::load(&at).unwrap();
+    assert_eq!(
+        copies.copies(&all, &links),
+        [
+            (2, DiscChecked, Local),
+            (3, PossibleByName, Local),
+            (1, SuggestedByCatalogue, Remote)
+        ]
+    );
+    let over = format!(
+        "{}5 1 0:5 / {} rw - fuse FuseMount rw\n",
+        copies.table,
+        local.path.parent().unwrap().display()
+    );
+    assert_eq!(
+        copies.copies_on(&[local], &links, storage::Mounts::parse(over.as_bytes())),
+        [(2, PossibleByName, Remote)]
+    );
+
+    // A copy found to be another disc goes; the others stay.
+    let mut links = Links::default();
+    links.remember(&associate::tests::checked(
+        &local_too.path,
+        "SLUS-99999",
+        &copies.mounts(),
+    ));
+    assert_eq!(
+        copies.copies(&all, &links),
+        [
+            (2, PossibleByName, Local),
+            (1, SuggestedByCatalogue, Remote)
+        ]
     );
 }
 

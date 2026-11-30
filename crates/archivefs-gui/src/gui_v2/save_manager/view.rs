@@ -2,6 +2,7 @@
 
 use super::*;
 
+const CHECK_HELP: &str = "Reads the disc code inside this one game file. The file is only read.";
 const SHOT: egui::Vec2 = egui::vec2(150.0, 112.0);
 
 pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Request> {
@@ -147,7 +148,7 @@ fn tone(strength: Strength) -> StatusTone {
     match strength {
         Strength::DiscVerified | Strength::DiscChecked => StatusTone::Success,
         Strength::RecordedByEmulator | Strength::ChosenByYou => StatusTone::Info,
-        Strength::PossibleByName => StatusTone::Warning,
+        Strength::PossibleByName | Strength::SuggestedByCatalogue => StatusTone::Warning,
         Strength::NotInLibrary => StatusTone::Pending,
     }
 }
@@ -439,39 +440,57 @@ fn association(
         status_badge(ui, association.strength.label(), tone(association.strength));
         ui.label(association.strength.explanation());
     });
-    for id in association.games.iter().take(8) {
-        let Some(found) = state.library_game(*id).cloned() else {
+    if let Some(busy) = &state.disc_busy {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(busy);
+        });
+    }
+    if !association.copies.is_empty()
+        && association
+            .copies
+            .iter()
+            .all(|copy| copy.storage != Storage::Local)
+    {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "No local copy was found. These files are on remote-backed or unknown storage, which may be slow or not connected.",
+        );
+    }
+    let can_check = state.disc_job.is_none();
+    for copy in association.copies.iter().take(8) {
+        let Some(found) = state.library_game(copy.id).cloned() else {
             continue;
         };
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(&found.title)
-                .on_hover_text(found.path.display().to_string());
-            if action_button(ui, "Open game", ActionStyle::Secondary, true).clicked() {
-                request = Some(Request::OpenGame(*id));
+            ui.label(&found.title);
+            storage_badge(ui, copy.storage);
+            if association.copies.len() > 1 {
+                status_badge(ui, copy.strength.label(), tone(copy.strength));
             }
-            if !matches!(
-                association.strength,
-                Strength::DiscVerified | Strength::DiscChecked
-            ) && action_button(ui, "Check the disc", ActionStyle::Secondary, idle)
-                .on_hover_text(
-                    "Reads the disc code inside this one game file. The file is only read.",
-                )
-                .clicked()
-            {
+        });
+        ui.label(egui::RichText::new(found.path.display().to_string()).small());
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, "Open game", ActionStyle::Secondary, true).clicked() {
+                request = Some(Request::OpenGame(copy.id));
+            }
+            if copy.strength < Strength::DiscChecked && check_button(ui, copy.storage, can_check) {
                 check = Some(found.clone());
             }
-            if association.strength == Strength::PossibleByName
+            if !copy.strength.is_link()
+                && !association.strength.is_link()
                 && action_button(ui, "Link", ActionStyle::Quiet, true).clicked()
             {
                 choose = Some(found.path.clone());
             }
         });
-        if let Some(note) = state.disc_notes.get(id) {
+        if let Some(note) = state.disc_notes.get(&copy.id) {
             ui.label(egui::RichText::new(note).small());
         }
     }
-    if association.games.len() > 8 {
-        ui.label(format!("…and {} more", association.games.len() - 8));
+    if association.copies.len() > 8 {
+        ui.label(format!("…and {} more", association.copies.len() - 8));
     }
     if state.links.chosen(game).is_some()
         && action_button(ui, "Remove my link", ActionStyle::Quiet, idle).clicked()
@@ -483,7 +502,7 @@ fn association(
         let open = state.linking.as_ref() == Some(&key);
         if action_button(
             ui,
-            if open { "Cancel" } else { "Link to a game…" },
+            if open { "Cancel" } else { "Find the game…" },
             ActionStyle::Quiet,
             true,
         )
@@ -501,20 +520,36 @@ fn association(
             let needle = state.link_search.trim().to_lowercase();
             if needle.chars().count() >= 2 {
                 let mut shown = 0;
-                for candidate in state.library_games.iter().filter(|candidate| {
-                    candidate.platform == game.platform
-                        && candidate.title.to_lowercase().contains(&needle)
-                }) {
+                let candidates: Vec<LibraryGame> = state
+                    .library_games
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.platform == game.platform
+                            && candidate.title.to_lowercase().contains(&needle)
+                    })
+                    .take(9)
+                    .cloned()
+                    .collect();
+                for candidate in &candidates {
                     if shown == 8 {
                         ui.label("…type more to narrow this down");
                         break;
                     }
                     shown += 1;
-                    if action_button(ui, &candidate.title, ActionStyle::Secondary, true)
-                        .on_hover_text(candidate.path.display().to_string())
-                        .clicked()
-                    {
-                        choose = Some(candidate.path.clone());
+                    let storage = state.storage_of(candidate);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&candidate.title);
+                        storage_badge(ui, storage);
+                        if check_button(ui, storage, can_check) {
+                            check = Some(candidate.clone());
+                        }
+                        if action_button(ui, "Link", ActionStyle::Quiet, true).clicked() {
+                            choose = Some(candidate.path.clone());
+                        }
+                    });
+                    ui.label(egui::RichText::new(candidate.path.display().to_string()).small());
+                    if let Some(note) = state.disc_notes.get(&candidate.id) {
+                        ui.label(egui::RichText::new(note).small());
                     }
                 }
                 if shown == 0 {
@@ -527,12 +562,33 @@ fn association(
         }
     }
     if let Some(found) = check {
-        state.check_disc(ui.ctx(), &found);
+        state.check_disc(ui.ctx(), &found, game.product_code.clone());
     }
     if let Some(path) = choose {
         state.link(game, &path);
     }
     request
+}
+
+fn storage_badge(ui: &mut egui::Ui, storage: Storage) {
+    let tone = match storage {
+        Storage::Local => StatusTone::Success,
+        Storage::Unknown => StatusTone::Pending,
+        Storage::Remote => StatusTone::Warning,
+    };
+    ui.scope(|ui| status_badge(ui, storage.label(), tone))
+        .response
+        .on_hover_text(storage.explanation());
+}
+
+fn check_button(ui: &mut egui::Ui, storage: Storage, enabled: bool) -> bool {
+    let label = match storage {
+        Storage::Remote => "Check the disc (reads remote storage)",
+        Storage::Local | Storage::Unknown => "Check the disc",
+    };
+    action_button(ui, label, ActionStyle::Secondary, enabled)
+        .on_hover_text(format!("{CHECK_HELP} {}", storage.explanation()))
+        .clicked()
 }
 
 fn card_save(

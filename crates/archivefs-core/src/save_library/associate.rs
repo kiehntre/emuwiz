@@ -4,6 +4,7 @@
 //! file; a disc check the person asked for; the exact game file the emulator
 //! recorded; the person's own choice; a matching name. A name never confirms.
 
+use super::storage::{Mounts, Place, Storage};
 use super::{EntryKind, GameSaves, SaveLibrary, plain_code};
 use crate::game_identity::{IdentityKind, IdentityStatus, inspect_game_identity};
 use crate::memory_card_manager::CardPlatform;
@@ -29,6 +30,7 @@ pub struct LibraryGame {
 pub enum Strength {
     NotInLibrary,
     PossibleByName,
+    SuggestedByCatalogue,
     ChosenByYou,
     RecordedByEmulator,
     DiscChecked,
@@ -40,6 +42,7 @@ impl Strength {
         match self {
             Self::NotInLibrary => "Not matched to a library game",
             Self::PossibleByName => "Possible match by name",
+            Self::SuggestedByCatalogue => "Suggested, not confirmed",
             Self::ChosenByYou => "Linked by you",
             Self::RecordedByEmulator => "Emulator recorded this game file",
             Self::DiscChecked => "Disc code checked",
@@ -50,10 +53,13 @@ impl Strength {
     pub fn explanation(self) -> &'static str {
         match self {
             Self::NotInLibrary => {
-                "No game in your library has this disc code, and none has this name."
+                "EmuWiz knows no game in your library with this disc code or name. If you have it, find it below and check its disc, or link it."
             }
             Self::PossibleByName => {
                 "Only the name matches. Check the disc to confirm, or link the game yourself."
+            }
+            Self::SuggestedByCatalogue => {
+                "RetroArch's game lists connect this disc code with these games. EmuWiz has not confirmed it: check the disc, or link the game yourself."
             }
             Self::ChosenByYou => "You linked these saves to this game. EmuWiz has not checked it.",
             Self::RecordedByEmulator => {
@@ -68,18 +74,27 @@ impl Strength {
         }
     }
 
-    /// Anything better than a name.
+    /// Anything better than a suggestion.
     pub fn is_link(self) -> bool {
-        self > Self::PossibleByName
+        self > Self::SuggestedByCatalogue
     }
+}
+
+/// One file in the library that these saves may belong to. Copies of a game
+/// are judged one by one: what is known of one says nothing of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GameCopy {
+    pub id: i64,
+    pub strength: Strength,
+    pub storage: Storage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Association {
+    /// The best of the copies.
     pub strength: Strength,
-    /// Library ids. More than one when the library holds several copies (or,
-    /// for a name match, several games of that name).
-    pub games: Vec<i64>,
+    /// Matched copies before suggestions, then local before remote.
+    pub copies: Vec<GameCopy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +102,7 @@ struct CheckedDisc {
     size: u64,
     modified_unix: i64,
     inode: u64,
+    device: u64,
     code: String,
 }
 
@@ -97,7 +113,13 @@ pub struct Links {
     format_version: u32,
     /// Group key to game file.
     chosen: BTreeMap<String, PathBuf>,
+    /// Files on local storage.
     checked: BTreeMap<PathBuf, CheckedDisc>,
+    /// Files on other storage, with the mount they were read from. Such
+    /// storage cannot show that a file was replaced, and asking it can hang,
+    /// so these last only while that mount does and are never saved.
+    #[serde(skip)]
+    this_session: BTreeMap<PathBuf, (u64, String)>,
 }
 
 const LINKS_VERSION: u32 = 1;
@@ -161,6 +183,11 @@ impl Links {
         Ok(())
     }
 
+    /// Keeps what `before` was told this session, when the file is read again.
+    pub fn keep_session(&mut self, before: &Self) {
+        self.this_session = before.this_session.clone();
+    }
+
     pub fn choose(&mut self, game: &GameSaves, file: &Path) {
         self.chosen.insert(game.key(), file.to_path_buf());
     }
@@ -173,26 +200,47 @@ impl Links {
         self.chosen.get(&game.key()).map(PathBuf::as_path)
     }
 
-    /// Remembers what [`check_disc`] read, tied to the file as it was.
+    /// Remembers what [`check_disc`] read, for that one file as it was and
+    /// where it was.
     pub fn remember(&mut self, check: &DiscCheck) {
-        self.checked.insert(
-            check.path.clone(),
-            CheckedDisc {
-                size: check.size,
-                modified_unix: check.modified_unix,
-                inode: check.inode,
-                code: check.code.clone(),
-            },
-        );
+        self.checked.remove(&check.path);
+        self.this_session.remove(&check.path);
+        match (check.place.storage, check.place.mount_id) {
+            (Storage::Local, _) => {
+                self.checked.insert(
+                    check.path.clone(),
+                    CheckedDisc {
+                        size: check.size,
+                        modified_unix: check.modified_unix,
+                        inode: check.inode,
+                        device: check.device,
+                        code: check.code.clone(),
+                    },
+                );
+            }
+            (_, Some(mount)) => {
+                self.this_session
+                    .insert(check.path.clone(), (mount, check.code.clone()));
+            }
+            (_, None) => {}
+        }
     }
 
-    /// The code read from `path`, if the file is still the one checked.
-    fn checked_code(&self, path: &Path) -> Option<&str> {
+    /// The code read from `path`, if it is still the file that was checked,
+    /// on the storage it was on. Looks at local files only.
+    fn checked_code(&self, path: &Path, mounts: &Mounts) -> Option<&str> {
+        if let Some((mount, code)) = self.this_session.get(path) {
+            return (mounts.place(path).mount_id == Some(*mount)).then_some(code.as_str());
+        }
         let checked = self.checked.get(path)?;
+        if mounts.place(path).storage != Storage::Local {
+            return None;
+        }
         let meta = fs::metadata(path).ok()?;
         (meta.len() == checked.size
             && meta.mtime() == checked.modified_unix
-            && meta.ino() == checked.inode)
+            && meta.ino() == checked.inode
+            && meta.dev() == checked.device)
             .then_some(checked.code.as_str())
     }
 }
@@ -201,14 +249,39 @@ impl Links {
 pub struct DiscCheck {
     pub path: PathBuf,
     pub code: String,
+    /// Where the file was while it was read.
+    pub place: Place,
     size: u64,
     modified_unix: i64,
     inode: u64,
+    device: u64,
 }
 
 /// Reads the disc code inside one game file, as EmuWiz's identity inspection
 /// verifies it. The game file is only read. `Err` says why there is none.
-pub fn check_disc(platform: CardPlatform, path: &Path) -> Result<DiscCheck, String> {
+/// `shown` is the storage the person was told: a file now elsewhere is not read.
+pub fn check_disc(
+    platform: CardPlatform,
+    path: &Path,
+    shown: Storage,
+) -> Result<DiscCheck, String> {
+    check_disc_on(platform, path, shown, Mounts::live)
+}
+
+fn check_disc_on(
+    platform: CardPlatform,
+    path: &Path,
+    shown: Storage,
+    mounts: impl Fn() -> Mounts,
+) -> Result<DiscCheck, String> {
+    let place = mounts().place(path);
+    if place.storage != shown {
+        return Err(format!(
+            "it was listed as {}, and is now {}; look again first",
+            shown.label(),
+            place.storage.label()
+        ));
+    }
     let before = fs::metadata(path).map_err(|error| error.to_string())?;
     let (hint, kind) = match platform {
         CardPlatform::PlayStation => ("PSX", IdentityKind::Ps1Serial),
@@ -230,12 +303,17 @@ pub fn check_disc(platform: CardPlatform, path: &Path) -> Result<DiscCheck, Stri
     if (before.len(), before.mtime(), before.ino()) != (after.len(), after.mtime(), after.ino()) {
         return Err("the file changed while it was read".into());
     }
+    if mounts().place(path) != place {
+        return Err("its storage changed while it was read".into());
+    }
     Ok(DiscCheck {
         path: path.to_path_buf(),
         code,
+        place,
         size: after.len(),
         modified_unix: after.mtime(),
         inode: after.ino(),
+        device: after.dev(),
     })
 }
 
@@ -297,17 +375,20 @@ pub struct LibraryIndex<'a> {
     by_code: BTreeMap<(&'static str, String), Vec<usize>>,
     by_path: BTreeMap<&'a Path, usize>,
     by_title: BTreeMap<(&'static str, String), Vec<usize>>,
-    checked: BTreeMap<(&'static str, String), Vec<usize>>,
+    /// Position to the code its disc was checked to have.
+    checked: BTreeMap<usize, String>,
+    mounts: Mounts,
 }
 
 impl<'a> LibraryIndex<'a> {
-    pub fn new(games: &'a [LibraryGame], links: &Links) -> Self {
+    pub fn new(games: &'a [LibraryGame], links: &Links, mounts: Mounts) -> Self {
         let mut index = Self {
             games,
             by_code: BTreeMap::new(),
             by_path: BTreeMap::new(),
             by_title: BTreeMap::new(),
             checked: BTreeMap::new(),
+            mounts,
         };
         for (position, game) in games.iter().enumerate() {
             let platform = game.platform.label();
@@ -318,14 +399,8 @@ impl<'a> LibraryIndex<'a> {
                     .or_default()
                     .push(position);
             }
-            if links.checked.contains_key(&game.path)
-                && let Some(code) = links.checked_code(&game.path)
-            {
-                index
-                    .checked
-                    .entry((platform, plain_code(code)))
-                    .or_default()
-                    .push(position);
+            if let Some(code) = links.checked_code(&game.path, &index.mounts) {
+                index.checked.insert(position, plain_code(code));
             }
             index.by_path.insert(&game.path, position);
             index
@@ -336,10 +411,6 @@ impl<'a> LibraryIndex<'a> {
         }
         index
     }
-
-    fn ids(&self, positions: &[usize]) -> Vec<i64> {
-        positions.iter().map(|at| self.games[*at].id).collect()
-    }
 }
 
 pub fn associate(
@@ -348,83 +419,126 @@ pub fn associate(
     index: &LibraryIndex<'_>,
     links: &Links,
 ) -> Association {
-    let none = Association {
-        strength: Strength::NotInLibrary,
-        games: Vec::new(),
-    };
     let platform = game.platform.label();
     // Saves with no code at all share one group; nothing ties them to a game.
     let Some(code) = game.product_code.as_deref().map(plain_code) else {
-        return none;
+        return Association {
+            strength: Strength::NotInLibrary,
+            copies: Vec::new(),
+        };
     };
     let key = (platform, code);
-    if let Some(found) = index.by_code.get(&key) {
-        return Association {
-            strength: Strength::DiscVerified,
-            games: index.ids(found),
-        };
-    }
-    if let Some(found) = index.checked.get(&key) {
-        return Association {
-            strength: Strength::DiscChecked,
-            games: index.ids(found),
-        };
-    }
     // A file the library knows under this console, whose disc code is not
     // already known to be a different one.
-    let usable = |path: &Path| {
-        index.by_path.get(path).copied().filter(|at| {
-            let candidate = &index.games[*at];
-            candidate.platform == game.platform
-                && candidate.verified_codes.is_empty()
-                && links
-                    .checked_code(&candidate.path)
-                    .is_none_or(|code| plain_code(code) == key.1)
-        })
+    let usable = |at: &usize| {
+        let candidate = &index.games[*at];
+        candidate.platform == game.platform
+            && candidate.verified_codes.is_empty()
+            && index.checked.get(at).is_none_or(|code| *code == key.1)
     };
-    let mut recorded: Vec<usize> = game
-        .entries
-        .iter()
-        .filter_map(|at| match &library.entries[*at].kind {
-            EntryKind::State {
-                game_file: Some(file),
-                ..
-            } => usable(file),
-            _ => None,
+    let at_path = |path: &Path| index.by_path.get(path).copied();
+    let titled = |name: String| {
+        index
+            .by_title
+            .get(&(platform, name))
+            .into_iter()
+            .flatten()
+            .copied()
+    };
+    let mut found: BTreeMap<usize, Strength> = BTreeMap::new();
+    let mut add = |at: usize, strength: Strength| {
+        let known = found.entry(at).or_insert(strength);
+        *known = (*known).max(strength);
+    };
+    for name in names(library, game) {
+        titled(name)
+            .filter(&usable)
+            .for_each(|at| add(at, Strength::PossibleByName));
+    }
+    for name in library.catalogue.names.get(&key).into_iter().flatten() {
+        titled(plain_title(name))
+            .filter(&usable)
+            .for_each(|at| add(at, Strength::SuggestedByCatalogue));
+    }
+    for file in library.catalogue.files.get(&key).into_iter().flatten() {
+        if let Some(at) = at_path(file).filter(&usable) {
+            add(at, Strength::SuggestedByCatalogue);
+        }
+    }
+    if let Some(at) = links.chosen(game).and_then(at_path) {
+        add(at, Strength::ChosenByYou);
+    }
+    for at in &game.entries {
+        if let EntryKind::State {
+            game_file: Some(file),
+            ..
+        } = &library.entries[*at].kind
+            && let Some(at) = at_path(file).filter(&usable)
+        {
+            add(at, Strength::RecordedByEmulator);
+        }
+    }
+    for (at, code) in &index.checked {
+        if *code == key.1 && index.games[*at].platform == game.platform {
+            add(*at, Strength::DiscChecked);
+        }
+    }
+    for at in index.by_code.get(&key).into_iter().flatten() {
+        add(*at, Strength::DiscVerified);
+    }
+    let mut copies: Vec<GameCopy> = found
+        .into_iter()
+        .map(|(at, strength)| GameCopy {
+            id: index.games[at].id,
+            strength,
+            storage: index.mounts.place(&index.games[at].path).storage,
         })
         .collect();
-    recorded.sort_unstable();
-    recorded.dedup();
-    if !recorded.is_empty() {
-        return Association {
-            strength: Strength::RecordedByEmulator,
-            games: index.ids(&recorded),
-        };
-    }
-    if let Some(at) = links
-        .chosen(game)
-        .and_then(|path| index.by_path.get(path).copied())
-    {
-        return Association {
-            strength: Strength::ChosenByYou,
-            games: index.ids(&[at]),
-        };
-    }
-    let mut named: Vec<usize> = names(library, game)
-        .into_iter()
-        .filter_map(|name| index.by_title.get(&(platform, name)))
-        .flatten()
-        .copied()
-        // A disc whose own code is known to be another one is not a match.
-        .filter(|at| usable(&index.games[*at].path).is_some())
-        .collect();
-    named.sort_unstable();
-    named.dedup();
-    if named.is_empty() {
-        return none;
-    }
+    // A local suggestion comes before a better-supported remote one.
+    copies.sort_by_key(|copy| {
+        (
+            !copy.strength.is_link(),
+            copy.storage,
+            std::cmp::Reverse(copy.strength),
+        )
+    });
     Association {
-        strength: Strength::PossibleByName,
-        games: index.ids(&named),
+        strength: copies
+            .iter()
+            .map(|copy| copy.strength)
+            .max()
+            .unwrap_or(Strength::NotInLibrary),
+        copies,
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub(in crate::save_library) fn checked(path: &Path, code: &str, mounts: &Mounts) -> DiscCheck {
+        let meta = fs::metadata(path).unwrap();
+        DiscCheck {
+            path: path.to_path_buf(),
+            code: code.into(),
+            place: mounts.place(path),
+            size: meta.len(),
+            modified_unix: meta.mtime(),
+            inode: meta.ino(),
+            device: meta.dev(),
+        }
+    }
+
+    #[test]
+    fn a_file_now_on_other_storage_than_shown_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.chd");
+        fs::write(&path, b"x").unwrap();
+        let mounts = || Mounts::parse(b"1 1 0:1 / / rw - ext4 /dev/a rw\n");
+        let check = |shown| check_disc_on(CardPlatform::PlayStation, &path, shown, mounts);
+        assert!(check(Storage::Remote).unwrap_err().contains("look again"));
+        assert!(check(Storage::Local).unwrap_err().contains("disc code"));
+        fs::remove_file(&path).unwrap();
+        assert!(check(Storage::Local).unwrap_err().contains("look again"));
     }
 }

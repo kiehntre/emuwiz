@@ -22,14 +22,28 @@ Strongest first. The page always says which one applies.
 | Shown as | Evidence |
 |---|---|
 | Disc code matches | the library's game file has this disc code, verified by EmuWiz |
-| Disc code checked | the person pressed "Check the disc"; holds while that file is unchanged |
+| Disc code checked | the person pressed "Check the disc" on this exact file |
 | Emulator recorded this game file | DuckStation wrote this exact path into a save state |
 | Linked by you | the person's own choice, removable |
+| Suggested, not confirmed | RetroArch lists this disc code with that file, or its database names the code and a game has that name; not a match |
 | Possible match by name | a name only; never counts as a match |
 
 A game whose disc code is known to be a different one is never offered. Saves without a disc
 code are never tied to a game. Links and disc checks are kept in
 `<data>/save-manager/links.json`; a damaged file is reported and left alone.
+
+### Storage of each copy
+
+Every copy is judged and labelled on its own: **Local**, **Ratarmount / remote-backed** or
+**Unknown storage**. The label comes from the kernel's mount table, following links, never from a
+file or folder name, and classifying never looks at anything on remote storage. A path whose
+storage is not connected, or a filesystem EmuWiz does not recognise (mergerfs, for example), is
+unknown. Matched copies come first, then suggestions, each local before remote. With no local
+copy the page says so.
+
+"Check the disc" names the one file it reads and where it is. It refuses if the file is not on
+the storage that was shown. The result holds for that file only: a local result while the local
+file is unchanged, a remote result until that mount goes away or EmuWiz closes.
 
 ## What it writes
 

@@ -18,6 +18,7 @@ use archivefs_core::save_library::{
     associate::{self, Association, DiscCheck, LibraryGame, LibraryIndex, Links, Strength},
     preserve::{self, Describe, SaveBackup},
     states,
+    storage::{Mounts, Storage},
 };
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap};
@@ -106,7 +107,14 @@ struct Done {
 enum Outcome {
     Loaded(Box<Loaded>),
     Done(Done),
-    Disc(i64, Result<DiscCheck, String>),
+    Disc {
+        id: i64,
+        /// The code of the saves it was checked for.
+        wanted: Option<String>,
+        path: PathBuf,
+        storage: Storage,
+        check: Result<DiscCheck, String>,
+    },
     Checked(PathBuf, String),
 }
 
@@ -131,6 +139,15 @@ pub(super) struct State {
     library_known: bool,
     library_games: Vec<LibraryGame>,
     associations: Vec<Association>,
+    /// The mount table at the last matching; storage shown comes from it.
+    mounts: Mounts,
+    storage_seen: HashMap<i64, Storage>,
+    #[cfg(test)]
+    test_mounts: Option<Mounts>,
+    /// Its own job: a disc check on dead remote storage can hang, and must
+    /// not take the page with it.
+    disc_job: Option<Receiver<Outcome>>,
+    disc_busy: Option<String>,
     card_backups: Vec<CardBackup>,
     backups: Vec<SaveBackup>,
     checks: HashMap<PathBuf, String>,
@@ -183,12 +200,31 @@ impl State {
     }
 
     fn associate(&mut self) {
-        let index = LibraryIndex::new(&self.library_games, &self.links);
+        self.mounts = self.live_mounts();
+        self.storage_seen.clear();
+        let index = LibraryIndex::new(&self.library_games, &self.links, self.mounts.clone());
         self.associations = self
             .games
             .iter()
             .map(|game| associate::associate(&self.library, game, &index, &self.links))
             .collect();
+    }
+
+    fn live_mounts(&self) -> Mounts {
+        #[cfg(test)]
+        if let Some(mounts) = &self.test_mounts {
+            return mounts.clone();
+        }
+        Mounts::live()
+    }
+
+    /// Where a library file is kept. Never looks at remote storage.
+    fn storage_of(&mut self, game: &LibraryGame) -> Storage {
+        let mounts = &self.mounts;
+        *self
+            .storage_seen
+            .entry(game.id)
+            .or_insert_with(|| mounts.place(&game.path).storage)
     }
 
     fn start(
@@ -232,19 +268,31 @@ impl State {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_shots(ctx);
-        let Some(job) = &self.job else { return };
-        let outcome = match job.try_recv() {
-            Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                self.job = None;
-                self.busy = None;
-                self.message = Some((false, "The save worker stopped. Try again.".into()));
-                return;
-            }
+        let finished = |job: &mut Option<Receiver<Outcome>>, busy: &mut Option<String>| {
+            let outcome = match job.as_ref()?.try_recv() {
+                Ok(outcome) => Ok(outcome),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    Err("The save worker stopped. Try again.".to_string())
+                }
+            };
+            *job = None;
+            *busy = None;
+            Some(outcome)
         };
-        self.job = None;
-        self.busy = None;
+        let done = [
+            finished(&mut self.job, &mut self.busy),
+            finished(&mut self.disc_job, &mut self.disc_busy),
+        ];
+        for outcome in done.into_iter().flatten() {
+            match outcome {
+                Ok(outcome) => self.finish(outcome),
+                Err(error) => self.message = Some((false, error)),
+            }
+        }
+    }
+
+    fn finish(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Loaded(loaded) => {
                 self.games = saves::by_game(&loaded.library);
@@ -252,7 +300,8 @@ impl State {
                 self.card_backups = loaded.card_backups;
                 self.backups = loaded.backups;
                 match loaded.links {
-                    Ok(links) => {
+                    Ok(mut links) => {
+                        links.keep_session(&self.links);
                         self.links = links;
                         self.links_problem = None;
                     }
@@ -278,13 +327,44 @@ impl State {
                     Err(text) => (false, text),
                 });
             }
-            Outcome::Disc(id, Err(error)) => {
-                self.disc_notes
-                    .insert(id, format!("The disc code could not be read: {error}."));
+            Outcome::Disc {
+                id,
+                path,
+                storage,
+                check: Err(error),
+                ..
+            } => {
+                let note = format!(
+                    "The disc code could not be read from {}: {error}.",
+                    located(&path, storage)
+                );
+                self.disc_notes.insert(id, note);
             }
-            Outcome::Disc(id, Ok(check)) => {
-                self.disc_notes
-                    .insert(id, format!("The disc code in this file is {}.", check.code));
+            Outcome::Disc {
+                id,
+                wanted,
+                path,
+                storage,
+                check: Ok(check),
+            } => {
+                let other = wanted
+                    .filter(|wanted| saves::plain_code(wanted) != saves::plain_code(&check.code));
+                let file = located(&path, storage);
+                let note = match &other {
+                    Some(wanted) => format!(
+                        "The disc code in {file} is {}, not {wanted}: that file is not this game.",
+                        check.code
+                    ),
+                    None => format!(
+                        "The disc code in {file} is {}. This says nothing of other copies.",
+                        check.code
+                    ),
+                };
+                // The file then leaves the suggestions, and its note with it.
+                if other.is_some() {
+                    self.message = Some((false, note.clone()));
+                }
+                self.disc_notes.insert(id, note);
                 self.links.remember(&check);
                 self.save_links();
                 self.associate();
@@ -369,13 +449,30 @@ impl State {
         }
     }
 
-    fn check_disc(&mut self, ctx: &egui::Context, game: &LibraryGame) {
+    /// Reads the disc code of exactly this file, on the storage shown.
+    fn check_disc(&mut self, ctx: &egui::Context, game: &LibraryGame, wanted: Option<String>) {
+        if self.disc_job.is_some() {
+            return;
+        }
+        let storage = self.storage_of(game);
         let (id, platform, path) = (game.id, game.platform, game.path.clone());
-        self.start(
-            ctx,
-            format!("Reading the disc code of {}…", game.title),
-            move || Outcome::Disc(id, associate::check_disc(platform, &path)),
-        );
+        let (sender, receiver) = mpsc::channel();
+        self.disc_job = Some(receiver);
+        self.disc_busy = Some(format!(
+            "Reading the disc code of {}…",
+            located(&path, storage)
+        ));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(Outcome::Disc {
+                id,
+                wanted,
+                storage,
+                check: associate::check_disc(platform, &path, storage),
+                path,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn link(&mut self, game: &GameSaves, file: &Path) {
@@ -460,8 +557,8 @@ impl State {
         self.associations
             .get(at)
             .filter(|association| association.strength.is_link())
-            .and_then(|association| association.games.first())
-            .and_then(|id| self.library_game(*id))
+            .and_then(|association| association.copies.first())
+            .and_then(|copy| self.library_game(copy.id))
             .map_or(game.title.as_str(), |game| game.title.as_str())
     }
 
@@ -502,6 +599,11 @@ impl State {
             })
             .collect()
     }
+}
+
+/// `/path/to/file (Local)`.
+fn located(path: &Path, storage: Storage) -> String {
+    format!("{} ({})", path.display(), storage.label())
 }
 
 fn state_emulator(entry: &SaveEntry) -> Option<StateEmulator> {

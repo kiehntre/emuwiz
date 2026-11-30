@@ -72,7 +72,7 @@ fn scene() -> Scene {
 
 fn wait(state: &mut State, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(20);
-    while state.job.is_some() || state.shots_job.is_some() {
+    while state.job.is_some() || state.disc_job.is_some() || state.shots_job.is_some() {
         state.poll(ctx);
         assert!(Instant::now() < end, "the worker did not finish");
         std::thread::sleep(Duration::from_millis(5));
@@ -283,7 +283,9 @@ fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
     assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
     // A file with no disc code in it confirms nothing.
     let candidate = scene.state.library_games[0].clone();
-    scene.state.check_disc(&ctx, &candidate);
+    scene
+        .state
+        .check_disc(&ctx, &candidate, game.product_code.clone());
     wait(&mut scene.state, &ctx);
     assert!(scene.state.disc_notes[&9].contains("could not be read"));
     assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
@@ -297,6 +299,117 @@ fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
     scene.state.link(&game, &file);
     assert!(matches!(&scene.state.message, Some((false, _))));
     assert_eq!(fs::read(&links).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_card_alone_offers_to_find_check_or_link_its_game() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let retroarch = scene.root.join("retroarch");
+    fs::create_dir_all(retroarch.join("playlists")).unwrap();
+    let file = scene.root.join("renamed.chd");
+    fs::write(&file, b"x").unwrap();
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene
+        .state
+        .set_library(vec![psx(3, "Some Game (USA)", &file.to_string_lossy())]);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let game = select(&mut scene, "SLUS-00067");
+    assert!(draw(&mut scene, 1300.0).contains("Find the game…"));
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "some".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Check the disc") && text.contains("Link"));
+    assert!(text.contains("renamed.chd"));
+    scene.state.linking = None;
+
+    fs::write(
+        retroarch.join("playlists/Sony - PlayStation.lpl"),
+        serde_json::json!({"items": [{"path": file, "crc32": "SLUS-00067|serial"}]}).to_string(),
+    )
+    .unwrap();
+    scene.state.roots.as_mut().unwrap().retroarch_configs = vec![retroarch];
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let text = draw(&mut scene, 1300.0);
+    for expected in [
+        "Suggested, not confirmed",
+        "Check the disc",
+        "Find the game…",
+    ] {
+        assert!(text.contains(expected), "no {expected:?}:\n{text}");
+    }
+    let at = scene
+        .state
+        .games
+        .iter()
+        .position(|candidate| candidate.key() == game.key())
+        .unwrap();
+    assert!(!scene.state.strength(at).is_link());
+}
+
+#[test]
+fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    for folder in ["local", "mounted"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("Star.chd"), b"x").unwrap();
+    }
+    scene.state.test_mounts = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            root.join("mounted").display()
+        )
+        .as_bytes(),
+    ));
+    let local = psx(
+        1,
+        "Star Racer",
+        &root.join("local/Star.chd").to_string_lossy(),
+    );
+    let mounted = psx(
+        2,
+        "Star Racer",
+        &root.join("mounted/Star.chd").to_string_lossy(),
+    );
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene
+        .state
+        .set_library(vec![mounted.clone(), local.clone()]);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(&mut scene, "SLES-03784");
+    let text = draw(&mut scene, 1300.0);
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?}:\n{text}"))
+    };
+    assert!(at("local/Star.chd") < at("mounted/Star.chd"));
+    at("Ratarmount / remote-backed");
+    at("Check the disc (reads remote storage)");
+    assert!(!text.contains("No local copy"));
+
+    // The check says which file, and where; the page stays usable meanwhile.
+    // The storage is checked again: here the real table disagrees.
+    scene
+        .state
+        .check_disc(&ctx, &mounted, Some("SLES-03784".into()));
+    assert!(scene.state.job.is_none());
+    let busy = scene.state.disc_busy.clone().unwrap();
+    assert!(busy.contains("mounted/Star.chd (Ratarmount / remote-backed)"));
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.disc_notes[&2].contains("mounted/Star.chd (Ratarmount"));
+    assert!(scene.state.disc_notes[&2].contains("look again"));
+    assert!(!scene.state.disc_notes.contains_key(&1));
+
+    scene.state.set_library(vec![mounted]);
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("No local copy was found"), "{text}");
 }
 
 #[test]
