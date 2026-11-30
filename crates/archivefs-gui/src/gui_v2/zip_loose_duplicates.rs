@@ -81,7 +81,7 @@ impl Show {
                 "The contents and names agree, but the copies are listed under different systems, a system is not known, or the file types differ. They are not counted."
             }
             Self::Unverified => {
-                "These pairs were not proven the same, so they are only candidates. They are never counted."
+                "Nothing was proven about these, so they are only candidates. They are never counted."
             }
         }
     }
@@ -99,6 +99,10 @@ struct Candidate {
 pub(super) struct Shown {
     report: ArchiveLooseScanReport,
     candidates: Vec<Candidate>,
+    /// Pairs read in full that turned out to differ: an answer, not a candidate.
+    different: usize,
+    /// The system the check was limited to.
+    scope: Option<String>,
     /// The systems any listed pair has.
     systems: Vec<String>,
     filter: Option<String>,
@@ -112,27 +116,30 @@ impl From<ArchiveLooseScanReport> for Shown {
     fn from(mut report: ArchiveLooseScanReport) -> Self {
         let pair = |zip: &Path, loose: &Path| format!("{}  /  {}", zip.display(), loose.display());
         let mut candidates = Vec::new();
+        let mut different = 0;
         for found in std::mem::take(&mut report.undecided) {
+            let ArchiveLooseOutcome::Unresolved { reason, .. } = found.result.outcome else {
+                different += 1;
+                continue;
+            };
             candidates.push(Candidate {
                 text: pair(
                     &found.result.pair.archive.path,
                     &found.result.pair.loose.path,
                 ),
-                why: match found.result.outcome {
-                    ArchiveLooseOutcome::Unresolved { reason, .. } => {
-                        format!("Same size and checksum, not proven: {reason}")
-                    }
-                    _ => "Read completely: the contents differ.".to_string(),
-                },
+                why: format!("Same size and checksum, not proven: {reason}"),
                 systems: [found.archive_system, found.loose_system],
             });
         }
         for found in std::mem::take(&mut report.unverified) {
             candidates.push(Candidate {
-                text: pair(&found.archive, &found.loose),
+                text: match &found.archive {
+                    Some(zip) => pair(zip, &found.loose),
+                    None => found.loose.display().to_string(),
+                },
                 why: match found.why {
                     NotCompared::NoSavedChecksum => {
-                        "Same size only. No checksum is saved for the loose file, so it was not read."
+                        "Not read: no checksum is saved for it. Some ZIP holds a file of this size, which says little."
                     }
                     NotCompared::TooManyCopies => {
                         "Same size and checksum. Not compared, because there are very many copies."
@@ -156,6 +163,8 @@ impl From<ArchiveLooseScanReport> for Shown {
         let mut shown = Self {
             report,
             candidates,
+            different,
+            scope: None,
             systems: systems.into_iter().collect(),
             filter: None,
             groups: Default::default(),
@@ -196,6 +205,8 @@ pub(super) struct State {
     note: Option<String>,
     /// The system the next check is limited to.
     scope: Option<String>,
+    /// The system the running check is limited to.
+    checking: Option<String>,
     show: Show,
     page: usize,
 }
@@ -246,12 +257,20 @@ impl App {
             CancelPolicy::SafeNow,
         );
         let cancel = self.job_cancel_flag(id);
+        // A system that has left the library would check nothing.
+        let scope = self
+            .equiv
+            .zips
+            .scope
+            .take()
+            .filter(|one| self.library.games.iter().any(|game| game.platform == *one));
         self.equiv.zips = State {
             job: Some(id),
-            scope: self.equiv.zips.scope.take(),
+            checking: scope.clone(),
+            scope: scope.clone(),
             ..State::default()
         };
-        let files = candidates(&self.library.games, self.equiv.zips.scope.as_deref());
+        let files = candidates(&self.library.games, scope.as_deref());
         if !self.send(id, Command::ZipLooseScan { files, cancel }) {
             self.equiv.zips.job = None;
         }
@@ -312,7 +331,9 @@ impl App {
         // One that was dropped since describes files as they were.
         if self.equiv.zips.job == Some(id) {
             self.equiv.zips.job = None;
-            self.equiv.zips.shown = Some(report.into());
+            let mut shown = Shown::from(report);
+            shown.scope = self.equiv.zips.checking.take();
+            self.equiv.zips.shown = Some(shown);
         }
     }
 
@@ -384,7 +405,7 @@ impl App {
         }
         ui.separator();
         ui.strong("Results: ZIPs and loose files");
-        ui.label("Pairs are picked by size and saved checksum, then every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
+        ui.label("Pairs are picked by size and checksum, then every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
         if let Some(job) = running {
             ui.label("A large library can take a long time; you can keep browsing or cancel.");
             if super::job_card::show(ui, job, false).cancel {
@@ -430,12 +451,15 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
     let Shown {
         report,
         candidates,
+        different,
+        scope,
         groups,
         saving: (zips, loose),
         ..
     } = shown;
     ui.label(format!(
-        "{} ZIPs and {} loose cartridge files found · {} pairs compared completely",
+        "Checked: {}. Totals are for the whole check: {} ZIPs and {} loose cartridge files found · {} pairs compared completely",
+        scope.as_deref().unwrap_or("all systems"),
         count(report.zips_examined as u64),
         count(report.loose_examined as u64),
         count(report.compared as u64),
@@ -485,6 +509,10 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
             "files that were missing, changed or could not be read",
         ),
         (
+            *different,
+            "pairs with the same size and checksum whose contents differ",
+        ),
+        (
             report.too_many_copies,
             "pairs not compared, because one game has very many copies",
         ),
@@ -531,7 +559,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
             });
         }
         if report.no_saved_checksum > 0 || report.too_many_copies > 0 {
-            ui.label("Files without a saved checksum are matched only when the names agree. Only the first ones are listed here; the totals above count them all.");
+            ui.label("A file without a saved checksum is read only when a ZIP has its name and holds a file of its size. Only the first ones are listed here; the totals above count them all.");
         }
     } else {
         for found in page.filter_map(|index| report.matches.get(*index)) {

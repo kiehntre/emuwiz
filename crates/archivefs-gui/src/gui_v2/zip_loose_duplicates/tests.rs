@@ -76,6 +76,7 @@ fn the_duplicates_page_explains_matches_and_offers_no_way_to_change_files() {
     app.equiv.zips.shown = Some(check(&games).into());
     let page = shown(&mut app, &context);
     for expected in [
+        "Checked: all systems",
         "Possible saving",
         "never both",
         "Same game (1)",
@@ -306,4 +307,34 @@ fn missing_checksums_are_offered_and_calculated_only_when_asked() {
     app.equiv.zips = State::default();
     app.equiv.zips.shown = Some(check(&games).into());
     assert!(!shown(&mut app, &context).contains("Calculate missing checksums"));
+}
+
+#[test]
+fn a_result_says_which_system_it_covers_and_a_proven_difference_is_no_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut other = ROM.to_vec();
+    other[3] ^= 1;
+    let games = [
+        game(&root, 1, "Game (USA).zip", "Mega Drive", &zip()),
+        game(&root, 2, "Game (USA).md", "Mega Drive", ROM),
+    ];
+    // The saved checksum is the zipped game's; the file holds something else.
+    std::fs::write(&games[1].archive.absolute_path, &other).unwrap();
+    let report = check(&games);
+    assert_eq!(report.undecided.len(), 1);
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.go(Route::Section(Section::Duplicates));
+    app.equiv.zips.job = Some(4);
+    app.equiv.zips.checking = Some("Mega Drive".into());
+    app.zip_loose_scan_done(4, report);
+    // Chosen since: it is what the next check will cover, not this one.
+    app.equiv.zips.scope = Some("Game Boy".into());
+    let page = shown(&mut app, &context);
+    for expected in ["Checked: Mega Drive", "whose contents differ"] {
+        assert!(page.contains(expected), "{expected}: {page}");
+    }
+    let results = app.equiv.zips.shown.as_ref().unwrap();
+    assert!(results.groups[Show::Unverified as usize].is_empty());
 }

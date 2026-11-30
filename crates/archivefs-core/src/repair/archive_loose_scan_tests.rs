@@ -451,13 +451,14 @@ fn a_calculated_checksum_lets_a_renamed_copy_be_verified() {
 }
 
 #[test]
-fn a_size_shared_with_another_system_is_counted_and_not_listed() {
+fn a_file_that_only_shares_a_size_is_listed_without_naming_a_zip() {
     let mut bench = Bench::new();
     bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
     bench.add_unsaved("Elsewhere.md", ROM);
     bench.files[1].system = Some("Game Boy".into());
     let report = bench.scan();
-    assert_eq!((report.no_saved_checksum, report.unverified.len()), (1, 0));
+    assert_eq!((report.no_saved_checksum, report.unverified.len()), (1, 1));
+    assert_eq!(report.unverified[0].archive, None);
 }
 
 #[test]

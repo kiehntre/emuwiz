@@ -74,16 +74,17 @@ impl ArchiveLooseMatch {
 /// Why a pair was found and not compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotCompared {
-    /// Only the size agrees: no CRC-32 is saved for the loose file.
+    /// A zip holds a file of this size, and no CRC-32 is saved for the loose
+    /// file. No zip is named: a shared size says nothing about which.
     NoSavedChecksum,
     /// The size and CRC-32 agree; one game has very many copies.
     TooManyCopies,
 }
 
-/// A pair that may or may not hold the same game: nothing was proven.
+/// Files that may or may not hold the same game: nothing was proven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveLooseUnverified {
-    pub archive: PathBuf,
+    pub archive: Option<PathBuf>,
     pub loose: PathBuf,
     pub archive_system: Option<String>,
     pub loose_system: Option<String>,
@@ -159,11 +160,11 @@ fn stem(path: &Path) -> String {
         .to_lowercase()
 }
 
-fn unverified(zip: &Listed, file: &Listed, why: NotCompared) -> ArchiveLooseUnverified {
+fn unverified(zip: Option<&Listed>, file: &Listed, why: NotCompared) -> ArchiveLooseUnverified {
     ArchiveLooseUnverified {
-        archive: zip.candidate.path.clone(),
+        archive: zip.map(|zip| zip.candidate.path.clone()),
         loose: file.candidate.path.clone(),
-        archive_system: zip.candidate.system.clone(),
+        archive_system: zip.and_then(|zip| zip.candidate.system.clone()),
         loose_system: file.candidate.system.clone(),
         why,
     }
@@ -352,12 +353,9 @@ fn discover<'a>(
 
     let sizes: BTreeSet<u64> = wanted.keys().map(|(size, _)| *size).collect();
     let mut named: BTreeSet<(u64, String)> = BTreeSet::new();
-    // One zip of each size and system, to show beside a file that is not read.
-    let mut beside: BTreeMap<(u64, &Option<String>), Listed> = BTreeMap::new();
     for ((size, _), zips) in &wanted {
         for zip in zips {
             named.insert((*size, stem(&zip.candidate.path)));
-            beside.entry((*size, &zip.candidate.system)).or_insert(*zip);
         }
     }
     let alike: Vec<Listed> = sizes
@@ -381,11 +379,9 @@ fn discover<'a>(
             // Many games share a size: that alone is no reason to read a file.
             None if !named.contains(&(file.size, stem(path))) => {
                 report.no_saved_checksum += 1;
-                if report.no_saved_checksum <= MAX_UNVERIFIED_LISTED
-                    && let Some(zip) = beside.get(&(file.size, &file.candidate.system))
-                {
+                if report.no_saved_checksum <= MAX_UNVERIFIED_LISTED {
                     let why = NotCompared::NoSavedChecksum;
-                    report.unverified.push(unverified(zip, &file, why));
+                    report.unverified.push(unverified(None, &file, why));
                 }
                 continue;
             }
@@ -438,7 +434,7 @@ fn discover<'a>(
         report.too_many_copies += zips.len().saturating_mul(files.len()) - chosen.len();
         for (zip, file) in left.iter().take(unlisted_room) {
             let why = NotCompared::TooManyCopies;
-            report.unverified.push(unverified(zip, file, why));
+            report.unverified.push(unverified(Some(zip), file, why));
         }
         unlisted_room = unlisted_room.saturating_sub(left.len());
         pairs.append(&mut chosen);
