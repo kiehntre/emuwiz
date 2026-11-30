@@ -490,7 +490,7 @@ pub fn protect_group(group: &mut ExactDuplicateGroup, reason: &str) {
 /// The name without a file manager's copy marker: `Game (copy 2)`, `Game (copy)`,
 /// `Game - Copy`, `Game - Copy (2)` or `Game (1)` all yield `Game`. Region,
 /// revision, disc and translation tags are never markers.
-fn without_copy_marker(stem: &str) -> Option<&str> {
+pub(super) fn without_copy_marker(stem: &str) -> Option<&str> {
     let numbered = |text: &str, open: &str| -> Option<usize> {
         let inner = text.strip_suffix(')')?;
         let at = inner.rfind(open)?;

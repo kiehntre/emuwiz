@@ -34,6 +34,7 @@
 //!    post-apply re-verification pass.
 
 pub mod adapter;
+pub mod archive_loose_duplicate;
 pub mod duplicate;
 pub(crate) mod duplicate_dependencies;
 pub mod duplicate_scan;
