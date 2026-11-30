@@ -63,6 +63,7 @@ pub mod bbc_tape;
 pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
 pub mod bios_projection;
+pub mod bounded_paths;
 pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
@@ -317,6 +318,9 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+
+/// One per Game: editions of one game and the one to show first. Read-only.
+pub mod editions;
 
 /// Read-only "Build Playing Library" 1G1R planner over authoritatively
 /// grouped DAT families. See the module documentation for the identity
