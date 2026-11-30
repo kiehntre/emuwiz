@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub(super) struct State {
     /// Records set aside and installs still reported, once read.
     listed: Option<Listed>,
-    work: Option<Receiver<(Listed, Option<Result<String, String>>)>>,
+    work: Option<Receiver<Done>>,
     reviewing: Option<String>,
     said: Option<Result<String, String>>,
 }
@@ -23,6 +23,9 @@ struct Listed {
     unreachable: Vec<patches::UnreachableInstall>,
     set_aside: Vec<patches::SetAsideInstall>,
 }
+
+/// What is listed now, and what an action said.
+type Done = (Listed, Option<Result<String, String>>);
 
 enum Act {
     Look,

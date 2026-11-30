@@ -5,9 +5,12 @@
 //! person can look at what it recorded and set it aside: the record is moved,
 //! whole, to a folder beside the others, never deleted, and can be put back.
 //! Backups, installed files and the install folder are not touched.
-use super::shared_transaction::{read_pending_journal, rename_no_replace, root_is_unreachable};
+use super::shared_transaction::{
+    SHARED_MAX_JOURNAL_BYTES, read_pending_journal, rename_no_replace, root_is_unreachable,
+};
 use super::{SharedRecoveryState, discover_pending_operations};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const SET_ASIDE: &str = "set-aside";
@@ -35,8 +38,25 @@ pub struct UnreachableInstallFile {
     pub backup_present: bool,
 }
 
+/// Of the exact bytes, read only up to the size a record may have.
 fn digest(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let unfit = || format!("{} is not a record's size or kind", path.display());
+    let metadata = std::fs::symlink_metadata(path).map_err(failed)?;
+    if !metadata.is_file() || metadata.len() > SHARED_MAX_JOURNAL_BYTES {
+        return Err(unfit());
+    }
+    // It may have grown since it was looked at.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(SHARED_MAX_JOURNAL_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(failed)?;
+    if bytes.len() as u64 > SHARED_MAX_JOURNAL_BYTES {
+        return Err(unfit());
+    }
     Ok(Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -230,4 +250,43 @@ fn move_record(from: &Path, to: &Path) -> Result<(), String> {
         let _ = std::fs::File::open(folder).and_then(|f| f.sync_all());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_record_is_refused_before_it_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join(SET_ASIDE);
+        std::fs::create_dir(&folder).unwrap();
+        let record = folder.join(format!("huge{PENDING}"));
+        let file = std::fs::File::create(&record).unwrap();
+        file.set_len(SHARED_MAX_JOURNAL_BYTES).unwrap();
+        digest(&record).expect("the largest a record may be");
+        file.set_len(SHARED_MAX_JOURNAL_BYTES + 1).unwrap();
+        let refused = digest(&record).unwrap_err();
+        assert!(refused.contains("size or kind"), "{refused}");
+        // History still lists it, as one that cannot be read.
+        let listed = review_set_aside_installs(temp.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].install_folder, None);
+        assert!(!listed[0].folder_is_back);
+        assert_eq!(
+            std::fs::metadata(&record).unwrap().len(),
+            SHARED_MAX_JOURNAL_BYTES + 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_record_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::write(&real, "{}").unwrap();
+        let link = temp.path().join(format!("link{PENDING}"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(digest(&link).is_err());
+    }
 }
