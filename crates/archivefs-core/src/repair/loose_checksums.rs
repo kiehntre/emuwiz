@@ -81,11 +81,16 @@ impl ChecksumRecord {
         Self { path }
     }
 
-    /// What is kept; nothing when there is no readable record, because every
-    /// entry can be calculated again. A record of a newer EmuWiz is an error.
+    /// What is kept; nothing when there is no record or it is broken, because
+    /// every entry can be calculated again. One that cannot be read, or that a
+    /// newer EmuWiz wrote, is an error: it must not be replaced.
     fn load(&self) -> Result<BTreeMap<PathBuf, Kept>, String> {
-        let Ok(bytes) = std::fs::read(&self.path) else {
-            return Ok(BTreeMap::new());
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(format!("the kept checksums could not be read: {error}")),
         };
         #[derive(Deserialize)]
         struct Version {
@@ -221,6 +226,8 @@ fn calculate_with_maps(
 ) -> Result<ChecksumReport, String> {
     let mut report = ChecksumReport::default();
     let before = record.load()?;
+    // Found out now, not after hours of reading.
+    record.add(&BTreeMap::new(), LOCK_WAIT)?;
     let mut new = BTreeMap::new();
     let mut saved_at = Instant::now();
     progress.phase("Calculating checksums", "files", Some(files.len() as u64));
@@ -249,9 +256,13 @@ fn calculate_with_maps(
             report.already_kept += 1;
             continue;
         }
+        // A path that is not text cannot be written to the record.
+        if path.to_str().is_none() {
+            report.unreadable += 1;
+            continue;
+        }
         match hash_file(path, &TrustedRoots::none(), Some(cancel)) {
-            // A path that is not text cannot be written to the record.
-            Ok(hashes) if path.to_str().is_some() => {
+            Ok(hashes) => {
                 let kept = Kept {
                     fingerprint: hashes.fingerprint,
                     crc32: hashes.crc32,
@@ -263,9 +274,9 @@ fn calculate_with_maps(
                 report.stopped = true;
                 break;
             }
-            _ => report.unreadable += 1,
+            Err(_) => report.unreadable += 1,
         }
-        if saved_at.elapsed() >= SAVE_EVERY {
+        if saved_at.elapsed() >= SAVE_EVERY && !new.is_empty() {
             // One that fails is made up for by the next.
             let _ = record.add(&new, Duration::ZERO);
             saved_at = Instant::now();

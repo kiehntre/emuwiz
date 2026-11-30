@@ -223,3 +223,35 @@ fn a_stopped_run_keeps_what_it_finished() {
     let again = bench.run(&files);
     assert_eq!((again.calculated, again.already_kept), (1, 1));
 }
+
+#[test]
+fn a_record_that_cannot_be_read_is_never_replaced() {
+    let bench = Bench::new();
+    let path = bench.file("a.md", b"one");
+    std::fs::create_dir_all(bench.record.path.join("inside")).unwrap();
+    let mut sink = |_| {};
+    let refused = calculate_missing(
+        std::slice::from_ref(&path),
+        &bench.record,
+        &AtomicBool::new(false),
+        &mut ProgressReporter::new(&mut sink),
+    );
+    assert!(refused.unwrap_err().contains("could not be read"));
+    assert!(bench.record.path.join("inside").is_dir());
+    assert_eq!(bench.saved(&path, None), None);
+}
+
+#[test]
+fn a_record_another_program_is_writing_is_waited_for_and_not_overwritten() {
+    let bench = Bench::new();
+    let path = bench.file("a.md", b"one");
+    bench.run(std::slice::from_ref(&path));
+    let before = std::fs::read(&bench.record.path).unwrap();
+    let lock = File::open(bench.record.path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let refused = bench.record.add(&BTreeMap::new(), Duration::ZERO);
+    assert!(refused.unwrap_err().contains("another EmuWiz"));
+    assert_eq!(std::fs::read(&bench.record.path).unwrap(), before);
+    drop(lock);
+    bench.record.add(&BTreeMap::new(), Duration::ZERO).unwrap();
+}

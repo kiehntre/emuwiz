@@ -429,7 +429,7 @@ impl App {
         if let Some(error) = &self.equiv.zips.error {
             ui.colored_label(
                 theme::warning(ui),
-                "The check could not finish. Nothing was changed; you can try again.",
+                "It could not finish. No game file was changed; you can try again.",
             );
             crate::ui::components::technical_details(ui, "zip_loose_error", |ui| {
                 ui.label(error);
