@@ -46,7 +46,7 @@ use super::disc_zip::{
     SourceIdentity, inspect_disc_zip,
 };
 use crate::dat::archive::hash::hash_member_stream;
-use crate::dat::archive::zip::{ZipMemberError, ZipMemberRequest, copy_zip_member_into};
+use crate::dat::archive::zip::{ZipMemberError, ZipMemberRequest, copy_named_zip_member_once};
 use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
 use crate::safe_read::{TrustedRoots, open_directory_no_symlinks};
 
@@ -718,6 +718,21 @@ fn read_disc_facts(file: &mut File, mode: CueTrackMode) -> Option<DiscFacts> {
     })
 }
 
+/// Whether the data track starts with the Sega Saturn system header.
+fn has_saturn_header(file: &mut File, mode: CueTrackMode) -> bool {
+    use crate::saturn_boot_evidence::{SATURN_SYSTEM_ID_BYTES, parse_saturn_system_id};
+    let offset = match mode {
+        CueTrackMode::Mode1Cooked => 0,
+        CueTrackMode::Mode1Raw => 16,
+        CueTrackMode::Mode2Raw => 24,
+        CueTrackMode::Audio => return false,
+    };
+    let mut header = [0_u8; SATURN_SYSTEM_ID_BYTES];
+    file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut header).is_ok()
+        && parse_saturn_system_id(&header).is_some_and(|fact| fact.hardware_id_recognized)
+}
+
 fn is_riff_wave(file: &mut File) -> bool {
     let mut header = [0_u8; 12];
     file.seek(SeekFrom::Start(0)).is_ok()
@@ -1004,7 +1019,7 @@ impl PreparedMediaStore {
         self.versioned().join("sources")
     }
 
-    fn source_link_path(&self, source: &Path) -> PathBuf {
+    pub(super) fn source_link_path(&self, source: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
         let digest = Sha256::digest(source.as_os_str().as_bytes());
@@ -1270,9 +1285,14 @@ impl PreparedMediaStore {
         let link: SourceLink = read_json(&store.source_link_path(source)).ok()?;
         if link.format_version != FORMAT_VERSION
             || link.source_path != source
-            || !link
+            || !(link
                 .source
                 .same_file_across_runs(&SourceIdentity::of(&metadata))
+                || link.filesystem_id.is_none()
+                    && filesystem_id(source).is_none()
+                    && link
+                        .source
+                        .same_but_for_inode(&SourceIdentity::of(&metadata)))
             || !valid_set_id(&link.set_id)
         {
             return None;
@@ -1918,6 +1938,75 @@ impl PreparedMediaStore {
         Ok(store.summary_of(&receipt))
     }
 
+    /// Why a launch may not use this copy for its ZIP. Where metadata is
+    /// weak, the ZIP's own index (the name, size and CRC-32 of every member,
+    /// and its cue sheet) is read and must still describe the prepared set;
+    /// the game data is not read. Every such linked ZIP must pass, and at
+    /// least one linked ZIP must be the unchanged file; anything that cannot
+    /// be established refuses. A pass on weak storage shows that the index is
+    /// unchanged, not that every byte of the ZIP is.
+    fn source_refusal(&self, set_id: &str) -> Option<String> {
+        let unreadable =
+            |error: std::io::Error| format!("which ZIP this copy belongs to is unknown: {error}");
+        let entries = match fs::read_dir(self.sources_dir()) {
+            Ok(entries) => entries,
+            Err(error) => return Some(unreadable(error)),
+        };
+        let mut confirmed = false;
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => return Some(unreadable(error)),
+            };
+            let Ok(link) = read_json::<SourceLink>(&path) else {
+                continue;
+            };
+            // First: another game's ZIP, perhaps on storage that is not there
+            // or does not answer, is never touched for this launch.
+            if link.set_id != set_id {
+                continue;
+            }
+            let Ok(metadata) = source_metadata(&link.source_path) else {
+                continue;
+            };
+            let now = SourceIdentity::of(&metadata);
+            if !metadata_is_weak(&link.source_path, &metadata) {
+                confirmed |= link.source.same_file_across_runs(&now);
+                continue;
+            }
+            if now.size_bytes != link.source.size_bytes
+                || now.modified_ns != link.source.modified_ns
+            {
+                continue;
+            }
+            let checked = inspect_disc_zip(
+                &link.source_path,
+                &TrustedRoots::none(),
+                &DiscSetLimits::default(),
+                &AtomicBool::new(false),
+            );
+            match checked {
+                Ok(found) if set_id_of(&found.fingerprint) == set_id => confirmed = true,
+                Ok(_) => {
+                    return Some(format!(
+                        "{} no longer holds the disc this copy was prepared from (same size and date, different contents); prepare it again",
+                        link.source_path.display()
+                    ));
+                }
+                Err(refusal) => {
+                    return Some(format!(
+                        "{} could not be checked against its prepared copy ({refusal:?})",
+                        link.source_path.display()
+                    ));
+                }
+            }
+        }
+        (!confirmed).then(|| {
+            "the ZIP this copy was prepared from is not there, or has changed; prepare it again"
+                .into()
+        })
+    }
+
     /// Whether a launch may start `content`. A path outside the store is not
     /// this module's business; a path inside it must be the launch file of a
     /// set that passes the quick check.
@@ -2058,6 +2147,12 @@ impl PreparedMediaStore {
         if fs::symlink_metadata(&final_dir).is_ok() {
             let listed = store.listed(&set_id, Some(&inspection.fingerprint));
             return match (listed.state, listed.summary) {
+                (SetState::Ready, Some(summary)) if summary.platform_id != platform_id => {
+                    Err(PrepareError::Verification(format!(
+                        "a copy of this disc is already prepared as {}; remove that copy first",
+                        crate::platform::display_name_for(&summary.platform_id)
+                    )))
+                }
                 (SetState::Ready, Some(summary)) => {
                     // Same names, sizes and ZIP checksums are not yet the
                     // same bytes: this ZIP is decoded and every member must
@@ -2225,7 +2320,7 @@ impl PreparedMediaStore {
             }
         }
         let now = fs::symlink_metadata(source).map_err(|_| PrepareError::SourceChanged)?;
-        if !now.is_file() || SourceIdentity::of(&now) != inspection.source {
+        if !now.is_file() || !still_the_source(source, &now, &inspection.source) {
             return Err(PrepareError::SourceChanged);
         }
         Ok(())
@@ -2285,7 +2380,7 @@ impl PreparedMediaStore {
             // it was when this preparation started.
             self.still_there().map_err(PrepareError::Store)?;
             let mut output = create_new_file(&media.join(&member.name), 0o600).map_err(io)?;
-            let copy = copy_zip_member_into(
+            let copy = copy_named_zip_member_once(
                 source,
                 trusted,
                 &archive_limits,
@@ -2407,9 +2502,21 @@ impl PreparedMediaStore {
             )));
         }
 
+        // Likewise a Saturn disc must carry the Saturn system header.
+        if platform_id == super::capability::SATURN
+            && !sheet.first_data_track().is_some_and(|(cue_file, mode)| {
+                open_existing_no_follow(&media.join(&cue_file.name))
+                    .is_ok_and(|mut handle| has_saturn_header(&mut handle, mode))
+            })
+        {
+            return Err(PrepareError::Verification(
+                "the disc does not carry the Sega Saturn system header".into(),
+            ));
+        }
+
         // The ZIP must still be the file that was inspected.
         let now = fs::symlink_metadata(source).map_err(|_| PrepareError::SourceChanged)?;
-        if !now.is_file() || SourceIdentity::of(&now) != inspection.source {
+        if !now.is_file() || !still_the_source(source, &now, &inspection.source) {
             return Err(PrepareError::SourceChanged);
         }
         test_hooks::fire(test_hooks::Point::BeforeReceipt);
@@ -2564,6 +2671,86 @@ pub(crate) fn launch_refusal_judged(
     launch_refusal_in(stores, content)
 }
 
+/// Why a prepared copy may not be started for the ZIP it came from. Asked at
+/// the moment of starting only (never by a page or a readiness check), because
+/// on weak storage it reads the ZIP's index: see
+/// [`PreparedMediaStore::source_refusal`].
+pub fn source_refusal(content: &Path) -> Option<String> {
+    source_refusal_in(&PreparedMediaStore::known_for_profile(), content)
+}
+
+/// [`source_refusal`] over an explicit list of stores.
+pub fn source_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
+    stores
+        .iter()
+        .find_map(|store| match store.check_launch_path(content) {
+            LaunchPathCheck::Verified(summary) => store.source_refusal(&summary.set_id),
+            LaunchPathCheck::Refused(detail) => Some(detail),
+            LaunchPathCheck::NotPreparedMedia => None,
+        })
+}
+
+/// Whether `content` is the launch file of a verified prepared copy.
+pub fn is_prepared_launch(content: &Path) -> bool {
+    PreparedMediaStore::known_for_profile().iter().any(|store| {
+        matches!(
+            store.check_launch_path(content),
+            LaunchPathCheck::Verified(_)
+        )
+    })
+}
+
+/// What Cheat Finder says about a prepared copy.
+pub const FINDER_REFUSAL: &str = "This game is a copy EmuWiz prepared from a ZIP. Cheat Finder \
+     cannot yet check that the ZIP is unchanged before it starts a game, so it does not start \
+     prepared copies. Nothing was started. Play the game normally instead.";
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the ZIPs a launch's source check looked at, in order.
+    pub(crate) static SOURCES_TOUCHED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The ZIP's own metadata, for a launch's source check.
+fn source_metadata(source: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    SOURCES_TOUCHED.with(|seen| seen.borrow_mut().push(source.to_path_buf()));
+    fs::symlink_metadata(source)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the stores [`finder_refusal`] knows, in place of the profile's.
+    pub(crate) static FINDER_STORES: std::cell::RefCell<Option<Vec<PreparedMediaStore>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// TEMPORARY, until Cheat Finder asks [`source_refusal`] itself: refuses any
+/// file that is in (or links into) a folder of prepared copies. Every Cheat
+/// Finder session asks this before it does anything; normal launches do not.
+pub fn finder_refusal(content: &Path) -> Option<String> {
+    let resolved = fs::canonicalize(content).ok();
+    let inside = |path: &Path| {
+        #[cfg(test)]
+        if let Some(stores) = FINDER_STORES.with(|stores| stores.borrow().clone()) {
+            return finder_refusal_in(&stores, path);
+        }
+        launch_refusal(path).is_some() || is_prepared_launch(path)
+    };
+    (inside(content) || resolved.as_deref().is_some_and(inside)).then(|| FINDER_REFUSAL.into())
+}
+
+#[cfg(test)]
+fn finder_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> bool {
+    stores.iter().any(|store| {
+        !matches!(
+            store.check_launch_path(content),
+            LaunchPathCheck::NotPreparedMedia
+        )
+    })
+}
+
 /// [`launch_refusal`] over an explicit list of stores.
 pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Option<String> {
     stores
@@ -2572,6 +2759,15 @@ pub fn launch_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> Optio
             LaunchPathCheck::Refused(detail) => Some(detail),
             LaunchPathCheck::NotPreparedMedia | LaunchPathCheck::Verified(_) => None,
         })
+}
+
+/// Whether the file's filesystem gives nothing that would reveal a replaced
+/// file: no identity of its own (FUSE, network) or no change time. Path, size
+/// and modification time are then not proof of unchanged content, whether or
+/// not the inode happens to be the same.
+pub fn metadata_is_weak(source: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    filesystem_id(source).is_none() || (metadata.ctime() == 0 && metadata.ctime_nsec() == 0)
 }
 
 pub(crate) fn filesystem_id(path: &Path) -> Option<u64> {
@@ -2590,6 +2786,15 @@ pub(crate) fn filesystem_id(path: &Path) -> Option<u64> {
     // FUSE and network filesystems report 0: no identity at all, and two
     // unrelated ones would compare equal.
     Some(stats.f_fsid as u64).filter(|id| *id != 0)
+}
+
+/// Whether `source` is still the file inspected earlier in this run.
+fn still_the_source(source: &Path, now: &fs::Metadata, inspected: &SourceIdentity) -> bool {
+    let now = SourceIdentity::of(now);
+    now == *inspected
+        || (now.device == inspected.device
+            && now.same_but_for_inode(inspected)
+            && filesystem_id(source).is_none())
 }
 
 /// True only when `path` is provably absent: the name does not exist while

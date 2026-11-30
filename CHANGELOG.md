@@ -20,6 +20,11 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 - Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
   the library game each belongs to and how that is known, and verified backup and export. Originals
   are only read.
+- A zipped cue/bin Saturn disc can be prepared as a verified copy from its own page and played from
+  it, including discs too large to play straight from the ZIP.
+- Looking at a ZIP no longer reads all of it. On storage that cannot vouch for a file (remote or
+  pooled folders), an unusual ZIP is read in full only when it is played, or for a Vita package when
+  you press "Read the whole package".
 - Unmounting with `fusermount3` or `fusermount` now passes `-u`; before, only `umount` worked.
 - Check Games and DAT verification no longer keep results from another system's catalogue.
   - A result is saved only when the catalogue is for the game's system.

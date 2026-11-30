@@ -32,6 +32,12 @@ pub(crate) fn note_vita3k_package(summary: &mut GameReadinessSummary, context: &
         return;
     }
     match &context.result {
+        Err(_) if context.not_searched() => withhold(
+            summary,
+            State::NeedsIdentityReview,
+            "This package hasn't been read yet",
+            Some(ReadinessAction::RecheckReadiness),
+        ),
         Err(_) => withhold(
             summary,
             State::NeedsIdentityReview,
@@ -186,6 +192,22 @@ mod tests {
                 .contains("not launched from the library")
         );
         assert_eq!(summary.primary_action, None);
+    }
+
+    #[test]
+    fn a_package_that_was_not_read_says_how_to_read_it() {
+        use crate::launch_readiness_page::vita3k::READ_WHOLE;
+        let summary = card(&Context {
+            selected: PathBuf::from("/g/Game.vpk"),
+            result: Err(VpkRefusal {
+                kind: VpkRefusalKind::NotSearched,
+                detail: "not looked for".into(),
+            }),
+            extracted_folder: false,
+        });
+        assert_eq!(summary.headline, "This package hasn't been read yet");
+        assert!(summary.explanation.contains(READ_WHOLE));
+        assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
     }
 
     #[test]

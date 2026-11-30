@@ -90,6 +90,7 @@ mod organisation;
 mod organise;
 mod osk;
 mod pad_mouse;
+mod pad_play;
 mod pad_shell;
 #[cfg(target_os = "linux")]
 mod relocation_page;

@@ -26,6 +26,14 @@ pub(crate) enum LoadState {
     Error(String),
 }
 
+impl LoadState {
+    /// What the host embedded in Blue starts with. Blue owns the library;
+    /// nothing loads this state until an operation asks for a refresh.
+    pub(crate) fn embedded_host() -> Self {
+        Self::Error("embedded v2 host has no legacy library snapshot".into())
+    }
+}
+
 pub(crate) enum LiveLibraryPoll {
     Completed { merged_rows: Vec<ArchiveRow> },
     Failed { error: String, has_previous: bool },
