@@ -663,10 +663,10 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     }
 }
 
-fn hex_rows(ui: &mut egui::Ui, bytes: &[u8], salt: &str, marked: &[usize]) {
+fn hex_rows(ui: &mut egui::Ui, bytes: &[u8], list_name: &str, marked: &[usize]) {
     let height = ui.text_style_height(&egui::TextStyle::Monospace);
     egui::ScrollArea::vertical()
-        .id_salt(salt)
+        .id_salt(list_name)
         .max_height(320.0)
         .auto_shrink([false, true])
         .show_rows(ui, height, bytes.len().div_ceil(diff::ROW), |ui, rows| {
