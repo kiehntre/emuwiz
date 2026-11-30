@@ -83,6 +83,18 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
             },
         );
     }
+    // What was just linked is on its way before the page can be left.
+    state.poll_links(ui.ctx());
+    if state
+        .links_job
+        .as_ref()
+        .is_some_and(|job| job.worker.slow())
+    {
+        ui.label(
+            "The last links or checks are not saved yet: the storage EmuWiz keeps its data on \
+             does not answer.",
+        );
+    }
     request.or_else(|| state.request.take())
 }
 
@@ -178,7 +190,9 @@ fn notice(ui: &mut egui::Ui, state: &mut State) {
 }
 
 fn export_folder(ui: &mut egui::Ui, state: &mut State, idle: bool) {
-    let Ok(folders) = state.folders() else { return };
+    let Some(folders) = state.folders.clone() else {
+        return;
+    };
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("Exports go to {}", in_home(&folders.exports))).small(),

@@ -12,12 +12,12 @@
 
 use super::path_text;
 use super::states::open_plain;
-use super::storage::{Guard, Storage};
+use super::storage::{Guard, OTHER_INSIDE, Storage};
 use crate::memory_card_manager::{CardError, backup as card_backup, sha256_hex, write_new_file};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -232,13 +232,25 @@ fn private_folder(path: &Path) -> Result<(), CardError> {
         .map_err(|error| io("cannot create", path, error))
 }
 
-/// Removes only what this module itself just made.
-struct Unfinished(Option<PathBuf>);
+/// Removes only what this module itself just made, not what may have taken
+/// its place since.
+struct Unfinished(Option<(PathBuf, u64, u64)>);
+
+impl Unfinished {
+    fn new(path: &Path) -> Self {
+        Self(
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| (path.to_path_buf(), meta.dev(), meta.ino())),
+        )
+    }
+}
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if let Some((path, device, inode)) = self.0.take() {
             let _ = match fs::symlink_metadata(&path) {
+                Ok(meta) if (meta.dev(), meta.ino()) != (device, inode) => Ok(()),
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path),
                 Ok(_) => fs::remove_file(&path),
                 Err(_) => Ok(()),
@@ -260,7 +272,11 @@ fn copy_verified(source: &Path, target: &Path) -> Result<(bool, Vec<BackedUpFile
             .create(target)
             .map_err(|error| io("cannot create", target, error))?;
     }
-    let mut unfinished = Unfinished(folder.then(|| target.to_path_buf()));
+    let mut unfinished = if folder {
+        Unfinished::new(target)
+    } else {
+        Unfinished(None)
+    };
     for file in &files {
         let to = member_path(target, folder, &file.name);
         if folder && let Some(parent) = to.parent() {
@@ -269,7 +285,7 @@ fn copy_verified(source: &Path, target: &Path) -> Result<(bool, Vec<BackedUpFile
         let bytes = read_plain(&member_path(source, folder, &file.name))?;
         write_new_file(&to, &bytes)?;
         if !folder {
-            unfinished.0 = Some(target.to_path_buf());
+            unfinished = Unfinished::new(target);
         }
     }
     let (_, copied) = fingerprint(target)?;
@@ -321,7 +337,7 @@ pub fn safe_name(name: &str) -> String {
 }
 
 fn require_local(source: &Path, guard: &Guard) -> Result<(), CardError> {
-    guard.require_local(source).map_err(CardError::Refused)
+    guard.require_whole(source).map_err(CardError::Refused)
 }
 
 /// Backs up a memory-card file with [`card_backup`].
@@ -342,17 +358,22 @@ pub fn check_card_backup(
     guard: &Guard,
 ) -> Result<card_backup::BackupCheck, CardError> {
     require_local(record_file, guard)?;
-    card_backup::verify_backup_where(record_file, &|card| compared(card, guard))
+    card_backup::verify_backup_where(record_file, &|card| {
+        compared(card, guard).map_err(String::from)
+    })
 }
 
 /// Whether an original may be read to compare a backup with it. One that is
 /// simply gone may: looking is how that is told.
-fn compared(original: &Path, guard: &Guard) -> Result<(), String> {
+fn compared(original: &Path, guard: &Guard) -> Result<(), &'static str> {
     let place = guard.place(original);
+    if place.storage == Storage::Local && guard.mounts().other_inside(original) {
+        return Err(OTHER_INSIDE);
+    }
     if place.storage == Storage::Local || (place.absent && !place.through_link) {
         return Ok(());
     }
-    Err(place.because().to_string())
+    Err(place.because())
 }
 
 /// Backs up a save state or a folder card.
@@ -380,7 +401,7 @@ pub fn back_up(
         .mode(0o700)
         .create(&location)
         .map_err(|error| io("cannot create", &location, error))?;
-    let mut unfinished = Unfinished(Some(location.clone()));
+    let mut unfinished = Unfinished::new(&location);
     let content = location.join(CONTENT);
     private_folder(&content)?;
     let (folder, files) = copy_verified(source, &content.join(safe_name(&name)))?;
@@ -491,8 +512,8 @@ pub fn check_backup(backup: &SaveBackup, guard: &Guard) -> Result<BackupCheck, C
     let copy = backup.location.join(CONTENT).join(safe_name(&name));
     Ok(BackupCheck {
         intact: same_content(&copy, backup),
-        original: if compared(&backup.source, guard).is_err() {
-            Original::NotRead(guard.place(&backup.source).because())
+        original: if let Err(why) = compared(&backup.source, guard) {
+            Original::NotRead(why)
         } else if fs::symlink_metadata(&backup.source).is_err() {
             Original::Missing
         } else if same_content(&backup.source, backup) {
@@ -560,7 +581,7 @@ pub fn export_card_save(
 
 /// Removes the new file if it, or the card, is not what was exported.
 fn prove_export(export: &crate::memory_card_manager::SaveExport) -> Result<(), CardError> {
-    let mut unfinished = Unfinished(Some(export.destination.clone()));
+    let mut unfinished = Unfinished::new(&export.destination);
     let written = read_plain(&export.destination)?;
     if written.len() as u64 != export.bytes || sha256_hex(&written) != export.sha256 {
         return Err(CardError::VerificationFailed(
@@ -580,6 +601,20 @@ fn prove_export(export: &crate::memory_card_manager::SaveExport) -> Result<(), C
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_put_in_place_of_an_unfinished_one_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, b"ours").unwrap();
+        let ours = Unfinished::new(&path);
+        fs::write(dir.path().join("b"), b"theirs").unwrap();
+        fs::rename(dir.path().join("b"), &path).unwrap();
+        drop(ours);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        drop(Unfinished::new(&path));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn an_export_that_does_not_read_back_or_whose_card_changed_is_not_kept() {

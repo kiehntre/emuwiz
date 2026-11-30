@@ -344,6 +344,7 @@ fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
     wait(&mut scene.state, &ctx);
     scene.state.link(&game, &file);
     assert!(matches!(&scene.state.message, Some((false, _))));
+    wait(&mut scene.state, &ctx);
     assert_eq!(fs::read(&links).unwrap(), b"damaged");
 }
 
@@ -838,6 +839,11 @@ fn backups_are_listed_and_compared_on_local_storage_only() {
     assert!(draw(&mut scene, 1300.0).contains("EmuWiz backups"));
     // Nor is the list of links replaced by an empty one.
     assert!(scene.state.links_problem.is_some());
+    scene.state.guard.fixed = None;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_none());
+    assert_eq!(scene.state.backups.len(), 1);
 }
 
 #[test]
@@ -915,4 +921,118 @@ fn only_the_newest_screenshots_of_the_shown_game_are_held() {
     assert_eq!(scene.state.old_shots.len(), MAX_GIVEN_UP);
     drop(answers);
     wait(&mut scene.state, &ctx);
+}
+
+#[test]
+fn a_mended_list_is_taken_up_even_if_a_link_was_made_meanwhile() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let other = select(&mut scene, "SLES-03784");
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    wait(&mut scene.state, &ctx);
+    let links = scene.root.join("data/links.json");
+    let whole = fs::read(&links).unwrap();
+    fs::write(&links, b"damaged").unwrap();
+    // As a page that never saw the list.
+    scene.state.links = Links::default();
+    scene.state.links_on_disk = Links::default();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_some());
+
+    fs::write(&links, &whole).unwrap();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.refresh(&ctx);
+    scene.state.link(&other, &file);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_none());
+    scene.state.link(&other, &file);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(Links::load(&links).unwrap().chosen(&game), Some(&*file));
+    assert_eq!(scene.state.links.chosen(&game), Some(&*file));
+}
+
+#[test]
+fn a_list_that_changed_or_got_damaged_while_a_link_waits_is_kept() {
+    for now in [
+        &b"damaged"[..],
+        br#"{"format_version":1,"chosen":{"x":"/theirs"},"checked":{}}"#,
+    ] {
+        let mut scene = scene();
+        let ctx = scene.ctx.clone();
+        let games = games_on_both(&mut scene);
+        let game = select(&mut scene, "SLUS-00067");
+        let links = scene.root.join("data/links.json");
+        let hold = Arc::clone(&scene.state.hold);
+        let answers = held(&hold);
+        scene.state.link(&game, &games[0].path);
+        scene.state.poll(&ctx);
+        assert!(scene.state.links_job.is_some());
+        fs::create_dir_all(links.parent().unwrap()).unwrap();
+        fs::write(&links, now).unwrap();
+        drop(answers);
+        wait(&mut scene.state, &ctx);
+        assert_eq!(fs::read(&links).unwrap(), now);
+        assert!(scene.state.links_problem.is_some());
+        assert!(
+            matches!(&scene.state.message, Some((false, text)) if text.contains("not remembered"))
+        );
+    }
+}
+
+#[test]
+fn a_link_made_while_another_is_written_is_saved_without_the_page() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let first = select(&mut scene, "SLUS-00067");
+    let second = select(&mut scene, "SLES-03784");
+    let file = games[0].path.clone();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.link(&first, &file);
+    scene.state.poll(&ctx);
+    scene.state.link(&second, &file);
+    scene.state.poll(&ctx);
+    if let Some(job) = &mut scene.state.links_job {
+        job.worker.started -= SLOW;
+    }
+    assert!(draw(&mut scene, 1300.0).contains("not saved yet"));
+    drop(answers);
+    // The page is never looked at again.
+    scene.state.links_job = None;
+    let saved = Links::load(&scene.root.join("data/links.json")).unwrap();
+    assert_eq!(saved.chosen(&first), Some(&*file));
+    assert_eq!(saved.chosen(&second), Some(&*file));
+}
+
+#[test]
+fn choosing_a_folder_is_not_storage_that_does_not_answer() {
+    let mut job: Worker<()> = Worker::start(&egui::Context::default(), || ());
+    job.started -= SLOW;
+    assert!(job.slow());
+    job.unhurried = true;
+    assert!(!job.slow());
+}
+
+#[test]
+fn a_card_found_after_the_person_left_the_page_is_not_opened() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    scene.state.open_card(&ctx, card);
+    scene.state.shown = Instant::now().checked_sub(Duration::from_secs(5));
+    while scene.state.job.is_some() {
+        if scene.state.job.as_ref().unwrap().alive.strong_count() == 0 {
+            scene.state.poll(&ctx);
+        }
+    }
+    assert!(scene.state.request.is_none());
 }

@@ -186,6 +186,19 @@ impl Links {
         Ok(())
     }
 
+    /// Saves over `known`, what the file was last seen to hold. Anything else
+    /// there now is kept instead.
+    pub fn save_over(&self, known: &Self, path: &Path) -> Result<(), String> {
+        let now = Self::load(path)?;
+        if now.chosen != known.chosen || now.checked != known.checked {
+            return Err(format!(
+                "{} is not as it was when it was read; choose “Look again”",
+                path.display()
+            ));
+        }
+        self.save(path)
+    }
+
     /// Keeps what `before` was told this session, when the file is read again.
     pub fn keep_session(&mut self, before: &Self) {
         self.this_session = before.this_session.clone();
@@ -223,7 +236,14 @@ impl Links {
                 true
             }
             (_, Some(mount), Some(watch)) if !watch.changed() => {
-                let known = (mount, watch.clone(), check.code.clone());
+                // One that saw as much, and for longer, will do for all.
+                let shared = self
+                    .this_session
+                    .values()
+                    .map(|(_, shared, _)| shared)
+                    .find(|shared| !shared.changed());
+                let watch = shared.unwrap_or(watch).clone();
+                let known = (mount, watch, check.code.clone());
                 self.this_session.insert(check.path.clone(), known);
                 true
             }

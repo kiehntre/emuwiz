@@ -30,7 +30,8 @@ Strongest first. The page always says which one applies.
 
 A game whose disc code is known to be a different one is never offered, also not by "Find the
 game…", and a link to it no longer counts. Saves without a disc code are never tied to a game. Links and disc checks are kept in
-`<data>/save-manager/links.json`; a damaged file is reported and left alone.
+`<data>/save-manager/links.json`; a damaged file, or one that is not as it was read, is reported
+and left alone.
 
 ### Storage of each copy
 
@@ -50,7 +51,7 @@ chose it or a link leads to it. RetroArch's lists and settings and PCSX2's index
 backup, export, screenshots, opening a card and checking a backup look at the storage again
 before reading; an original elsewhere is then reported as not compared. A folder that was
 skipped, refused, empty or only an emulator's default still counts as one that nothing is
-written into. Copies are made on local storage only, EmuWiz's own folders included.
+written into. A folder card with other storage mounted inside it is left alone. Copies are made on local storage only, EmuWiz's own folders included.
 
 Nothing that looks at storage for this page runs on the window's own thread, not even to tell
 where a file is. Work that takes more than ten seconds can be given up with "Stop waiting"; with

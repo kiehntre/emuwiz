@@ -160,15 +160,15 @@ impl DiscChecker {
         let mut child = command.spawn().map_err(unreadable)?;
         let started = Instant::now();
         let failure = loop {
-            if cancel.load(Ordering::Relaxed) {
-                break CheckFailure::Cancelled { ended: false };
-            }
             match child.try_wait() {
                 Ok(Some(_)) => {
                     return answer(&mut child, path).map(|mut check| {
                         check.watch = watch;
                         check
                     });
+                }
+                Ok(None) if cancel.load(Ordering::Relaxed) => {
+                    break CheckFailure::Cancelled { ended: false };
                 }
                 Ok(None) if started.elapsed() >= self.time_limit => {
                     break CheckFailure::TimedOut {
@@ -191,7 +191,11 @@ impl DiscChecker {
 
     /// Stops a reader; leaves it to be reaped if it does not end in time.
     fn put_away(&self, mut child: Child) -> bool {
-        (self.stop)(&mut child);
+        // Ended, or not this program's child any more: nothing to stop.
+        match child.try_wait() {
+            Ok(None) => (self.stop)(&mut child),
+            _ => return true,
+        }
         let until = Instant::now() + self.grace;
         loop {
             match child.try_wait() {
@@ -484,6 +488,21 @@ mod tests {
             std::thread::sleep(POLL);
         }
         println!("after the storage answered: stuck readers 0");
+    }
+
+    #[test]
+    fn nothing_is_signalled_once_waiting_for_the_reader_fails() {
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let mut checker = real();
+        checker.stop = |_| STOPPED.store(true, Ordering::Relaxed);
+        let child = Command::new("/bin/true").spawn().unwrap();
+        // Reaped behind its back, so its id may be anyone's.
+        let mut status = 0;
+        // SAFETY: waits for this test's own child.
+        let reaped = unsafe { libc::waitpid(child.id() as i32, &mut status, 0) };
+        assert_eq!(reaped, child.id() as i32);
+        assert!(checker.put_away(child));
+        assert!(!STOPPED.load(Ordering::Relaxed));
     }
 
     #[test]

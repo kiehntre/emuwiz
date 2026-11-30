@@ -195,6 +195,14 @@ impl Mounts {
         self.follow(path).1
     }
 
+    /// Whether anything but local storage is mounted somewhere inside.
+    pub fn other_inside(&self, path: &Path) -> bool {
+        let (_, path) = self.follow(path);
+        self.mounts.iter().any(|mount| {
+            mount.storage != Storage::Local && mount.point != path && mount.point.starts_with(&path)
+        })
+    }
+
     fn follow(&self, path: &Path) -> (Place, PathBuf) {
         let mut place = Place {
             storage: Storage::Unknown,
@@ -208,6 +216,8 @@ impl Mounts {
         let mut at = PathBuf::from("/");
         let mut left: Vec<OsString> = names(path);
         let mut links = 0;
+        // How many of the names left are from a link's target.
+        let mut from_link = 0;
         let whole = |at: &Path, left: &[OsString]| {
             let mut whole = at.to_path_buf();
             whole.extend(left.iter().rev());
@@ -224,6 +234,8 @@ impl Mounts {
                 Some(_) => {}
             }
             let Some(name) = left.pop() else { break };
+            let led_here = from_link > 0;
+            from_link -= usize::from(led_here);
             if name == ".." {
                 at.pop();
                 continue;
@@ -250,12 +262,14 @@ impl Mounts {
                     if target.is_absolute() {
                         at = PathBuf::from("/");
                     }
-                    left.extend(names(&target));
+                    let target = names(&target);
+                    from_link += target.len();
+                    left.extend(target);
                 }
                 Ok(Some(_)) => return (place, whole(&next, &left)),
                 Err(error) => {
                     place.absent = error.kind() == std::io::ErrorKind::NotFound;
-                    place.through_link = place.absent && links > 0;
+                    place.through_link = place.absent && led_here;
                     return (place, whole(&next, &left));
                 }
             }
@@ -302,6 +316,15 @@ impl Guard {
         ))
     }
 
+    /// For what is read with all in it: no other storage is mounted inside.
+    pub fn require_whole(&self, path: &Path) -> Result<(), String> {
+        self.require_local(path)?;
+        if self.mounts().other_inside(path) {
+            return Err(format!("{} was not read: {OTHER_INSIDE}", path.display()));
+        }
+        Ok(())
+    }
+
     /// For a folder of copies EmuWiz writes: local, or not made yet on local
     /// storage. A link to nowhere may be storage that is not connected.
     pub fn require_local_destination(&self, path: &Path) -> Result<(), String> {
@@ -316,6 +339,9 @@ impl Guard {
         ))
     }
 }
+
+/// Why a folder on local storage is not read either.
+pub const OTHER_INSIDE: &str = "other storage is mounted inside it";
 
 impl Place {
     /// Why a save here is not read.
@@ -453,6 +479,14 @@ mod tests {
         assert!(!of("ratarmount/gone.chd").through_link);
         symlink(root.join("nowhere"), root.join("dangling")).unwrap();
         assert!(of("dangling").absent && of("dangling/x").through_link);
+        // A link that leads somewhere: what is not made there yet is only that.
+        symlink(root.join("real"), root.join("leads")).unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        assert!(of("leads/new/x").absent && !of("leads/new/x").through_link);
+        symlink(root.join("real/gone/deep"), root.join("half")).unwrap();
+        assert!(of("half").through_link && of("half/x").through_link);
+        symlink(root.join("leads/gone"), root.join("twice")).unwrap();
+        assert!(of("twice").through_link);
         assert_eq!(
             mounts.resolved(&root.join("link.chd")),
             root.join("plain name/x.chd")

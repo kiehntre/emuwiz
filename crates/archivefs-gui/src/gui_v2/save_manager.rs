@@ -29,9 +29,9 @@ use eframe::egui;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod view;
@@ -106,6 +106,7 @@ struct Loaded {
     links: Result<Links, String>,
     /// The links this page had when the file was read, if all were saved.
     links_turn: Option<u64>,
+    folders: Folders,
 }
 
 struct Done {
@@ -118,6 +119,7 @@ enum Outcome {
     Loaded(Box<Loaded>),
     Done(Done),
     Checked(PathBuf, String),
+    Failed(String),
     OpenCard(Result<PathBuf, String>),
     Folder(Option<PathBuf>),
 }
@@ -128,6 +130,8 @@ struct Worker<T> {
     started: Instant,
     /// Gone when the thread is.
     alive: Weak<()>,
+    /// Waits for the person, not for storage.
+    unhurried: bool,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -151,11 +155,47 @@ impl<T: Send + 'static> Worker<T> {
             receiver,
             started: Instant::now(),
             alive,
+            unhurried: false,
         }
     }
 
     fn slow(&self) -> bool {
-        self.started.elapsed() >= SLOW
+        !self.unhurried && self.started.elapsed() >= SLOW
+    }
+}
+
+/// Writes the links, and whatever they have become meanwhile, until there is
+/// nothing more to write.
+struct LinksJob {
+    /// The links as the file now has them.
+    worker: Worker<Result<Links, String>>,
+    next: Arc<Mutex<NextLinks>>,
+}
+
+struct NextLinks {
+    open: bool,
+    links: Option<Links>,
+}
+
+impl LinksJob {
+    /// False if the writer is done already.
+    fn add(&self, links: &Links) -> bool {
+        let Ok(mut next) = self.next.lock() else {
+            return false;
+        };
+        if next.open {
+            next.links = Some(links.clone());
+        }
+        next.open
+    }
+}
+
+impl Drop for LinksJob {
+    /// When EmuWiz closes: a moment for the last change.
+    fn drop(&mut self) {
+        if self.worker.alive.strong_count() > 0 {
+            let _ = self.worker.receiver.recv_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -226,13 +266,17 @@ pub(super) struct State {
     given_up: Vec<Weak<()>>,
     /// Asked of the page by work that has ended.
     request: Option<Request>,
+    /// When the page was last shown.
+    shown: Option<Instant>,
     library: Arc<SaveLibrary>,
     games: Vec<GameSaves>,
     links: Links,
     /// Counts changes to the links; `links_unsaved` while one is not on disk.
     links_turn: u64,
     links_unsaved: bool,
-    links_job: Option<Worker<Result<(), String>>>,
+    links_job: Option<LinksJob>,
+    /// What the links file was last seen to hold.
+    links_on_disk: Links,
     /// Why links cannot be saved, if they could not be read.
     links_problem: Option<String>,
     seen_library: std::sync::Weak<super::library::Library>,
@@ -271,7 +315,7 @@ pub(super) struct State {
     textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Holds every worker up, like storage that does not answer.
     #[cfg(test)]
-    hold: Arc<std::sync::Mutex<()>>,
+    hold: Arc<Mutex<()>>,
 }
 
 impl State {
@@ -292,13 +336,6 @@ impl State {
             folders: Some(folders),
             ..Self::default()
         }
-    }
-
-    fn folders(&mut self) -> Result<Folders, String> {
-        if self.folders.is_none() {
-            self.folders = Some(Folders::live()?);
-        }
-        Ok(self.folders.clone().expect("set above"))
     }
 
     /// Takes the games from `library` when it is not the one seen last. A
@@ -447,18 +484,16 @@ impl State {
     }
 
     pub(super) fn refresh(&mut self, ctx: &egui::Context) {
-        let folders = match self.folders() {
-            Ok(folders) => folders,
-            Err(error) => {
-                self.message = Some((false, error));
-                return;
-            }
-        };
+        let folders = self.folders.clone();
         let roots = self.roots.clone();
         let guard = self.guard.clone();
         let links_turn =
             (!self.links_unsaved && self.links_job.is_none()).then_some(self.links_turn);
         self.start(ctx, "Looking for saves…", move || {
+            let folders = match folders.map_or_else(Folders::live, Ok) {
+                Ok(folders) => folders,
+                Err(error) => return Outcome::Failed(error),
+            };
             let roots = match roots {
                 Some(roots) => SearchRoots {
                     guard: guard.clone(),
@@ -476,11 +511,17 @@ impl State {
                     .require_local_destination(&folders.links)
                     .and_then(|()| Links::load(&folders.links)),
                 links_turn,
+                folders,
             }))
         });
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // Not drawn for a while: the person went to another page.
+        let away = self
+            .shown
+            .replace(Instant::now())
+            .is_some_and(|shown| shown.elapsed() > Duration::from_secs(3));
         self.poll_shots(ctx);
         if let Some(job) = &self.job {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -493,6 +534,7 @@ impl State {
                 self.job = None;
                 self.busy = None;
                 match outcome {
+                    Ok(Outcome::OpenCard(Ok(_))) if away => {}
                     Ok(outcome) => self.finish(outcome),
                     Err(()) => {
                         self.message = Some((false, "The save worker stopped. Try again.".into()));
@@ -570,16 +612,33 @@ impl State {
                 self.library = Arc::new(loaded.library);
                 self.card_backups = loaded.card_backups;
                 self.backups = loaded.backups;
+                self.folders.get_or_insert(loaded.folders);
                 match loaded.links {
                     Ok(mut links) => {
-                        // Not over a change made while it was read.
-                        if loaded.links_turn == Some(self.links_turn) {
+                        // Not over a change made while it was read, unless
+                        // that was not to be remembered anyway.
+                        let mended = self.links_problem.take().is_some();
+                        if mended || loaded.links_turn == Some(self.links_turn) {
+                            self.links_on_disk = links.clone();
                             links.keep_session(&self.links);
                             self.links = links;
                         }
-                        self.links_problem = None;
                     }
-                    Err(error) => self.links_problem = Some(error),
+                    Err(error) => {
+                        // Nothing is written over it, not even what waits.
+                        if let Some(job) = &self.links_job
+                            && let Ok(mut next) = job.next.lock()
+                        {
+                            next.links = None;
+                        }
+                        if std::mem::take(&mut self.links_unsaved) {
+                            self.message = Some((
+                                false,
+                                format!("The last change was not remembered: {error}"),
+                            ));
+                        }
+                        self.links_problem = Some(error);
+                    }
                 }
                 self.forget_matches();
                 // States may have been written again.
@@ -603,6 +662,7 @@ impl State {
             Outcome::Checked(location, text) => {
                 self.checks.insert(location, text);
             }
+            Outcome::Failed(why) => self.message = Some((false, why)),
             Outcome::OpenCard(Ok(path)) => self.request = Some(Request::OpenCard(path)),
             Outcome::OpenCard(Err(why)) => self.message = Some((false, why)),
             Outcome::Folder(folder) => {
@@ -704,29 +764,61 @@ impl State {
     /// Writes changed links, one version after the other.
     fn poll_links(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.links_job {
-            match job.receiver.try_recv() {
-                Ok(Ok(())) => self.links_job = None,
-                Err(TryRecvError::Empty) => return,
-                Ok(Err(error)) => {
-                    self.links_job = None;
-                    self.message = Some((false, format!("This was not remembered: {error}")));
+            let failed = match job.worker.receiver.try_recv() {
+                Ok(Ok(saved)) => {
+                    self.links_on_disk = saved;
+                    None
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.links_job = None;
-                    self.message = Some((false, "This was not remembered.".into()));
+                Err(TryRecvError::Empty) => {
+                    if self.links_unsaved && job.add(&self.links) {
+                        self.links_unsaved = false;
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    return;
                 }
+                Ok(Err(error)) => Some(error),
+                Err(TryRecvError::Disconnected) => Some("the writer stopped".into()),
+            };
+            self.links_job = None;
+            if let Some(error) = failed {
+                self.message = Some((false, format!("This was not remembered: {error}")));
+                self.links_unsaved = false;
+                self.links_problem = Some(error);
             }
         }
-        if !std::mem::take(&mut self.links_unsaved) {
+        if !self.links_unsaved || self.links_problem.is_some() {
             return;
         }
-        let Ok(folders) = self.folders() else { return };
-        let (links, guard, gate) = (self.links.clone(), self.guard.clone(), self.gate());
-        self.links_job = Some(Worker::start(ctx, move || {
-            gate();
-            guard.require_local_destination(&folders.links)?;
-            links.save(&folders.links)
+        let Some(folders) = &self.folders else { return };
+        self.links_unsaved = false;
+        let (path, guard, gate) = (folders.links.clone(), self.guard.clone(), self.gate());
+        let mut known = self.links_on_disk.clone();
+        let next = Arc::new(Mutex::new(NextLinks {
+            open: true,
+            links: Some(self.links.clone()),
         }));
+        let waiting = Arc::clone(&next);
+        let worker = Worker::start(ctx, move || {
+            gate();
+            let shut = |why: String| {
+                if let Ok(mut next) = waiting.lock() {
+                    next.open = false;
+                }
+                why
+            };
+            loop {
+                let links = {
+                    let mut next = waiting.lock().map_err(|_| "the writer stopped")?;
+                    next.open = next.links.is_some();
+                    next.links.take()
+                };
+                let Some(links) = links else { return Ok(known) };
+                guard.require_local_destination(&path).map_err(shut)?;
+                links.save_over(&known, &path).map_err(shut)?;
+                known = links;
+            }
+        });
+        self.links_job = Some(LinksJob { worker, next });
     }
 
     /// Why a check of this file cannot start now.
@@ -817,6 +909,9 @@ impl State {
     }
 
     fn choose_export_folder(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
         self.start(ctx, "Choosing a folder…", || {
             Outcome::Folder(
                 rfd::FileDialog::new()
@@ -824,15 +919,15 @@ impl State {
                     .pick_folder(),
             )
         });
+        if let Some(job) = &mut self.job {
+            job.unhurried = true;
+        }
     }
 
     pub(super) fn act(&mut self, ctx: &egui::Context, act: Act) {
-        let folders = match self.folders() {
-            Ok(folders) => folders,
-            Err(error) => {
-                self.message = Some((false, error));
-                return;
-            }
+        // Known since the saves were first looked for.
+        let Some(folders) = self.folders.clone() else {
+            return;
         };
         let library = Arc::clone(&self.library);
         let titles = self.display_titles();

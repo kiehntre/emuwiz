@@ -468,7 +468,18 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
                 .borrow_mut()
                 .insert((path.to_path_buf(), place.storage, place.because()));
         }
-        place.storage == Storage::Local
+        if place.storage != Storage::Local {
+            return false;
+        }
+        // A folder card is read with all that is in it.
+        let whole = !guard.mounts().other_inside(path) || !path.join("_pcsx2_superblock").is_file();
+        if !whole {
+            let because = storage::OTHER_INSIDE;
+            refused
+                .borrow_mut()
+                .insert((path.to_path_buf(), Storage::Unknown, because));
+        }
+        whole
     };
     for file in &roots.settings {
         library.may_read(guard, file, "EmuWiz's list of emulators", false);
@@ -637,8 +648,11 @@ fn profile_folders(
 ) -> Result<Vec<(PathBuf, bool, bool)>, String> {
     let (file, states_key, usual_states) = profile.emulator.settings();
     let file = profile.root.join(file);
-    if !library.may_read(guard, &file, "Emulator settings", false) && !guard.place(&file).absent {
-        return Err(format!("{}: not on local storage", file.display()));
+    if !library.may_read(guard, &file, "Emulator settings", false) {
+        let place = guard.place(&file);
+        if !place.absent || place.through_link {
+            return Err(format!("{}: not on local storage", file.display()));
+        }
     }
     let text = settings_text(&file)?;
     let states = setting(&text, "Folders", states_key)?;

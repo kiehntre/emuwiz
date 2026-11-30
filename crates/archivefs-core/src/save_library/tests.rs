@@ -1752,6 +1752,109 @@ fn sizes_in_a_damaged_record_do_not_overflow() {
     assert_eq!(backup.total_bytes(), u64::MAX);
 }
 
+#[test]
+fn a_linked_data_folder_is_used_before_anything_is_in_it() {
+    let world = world();
+    let root = real(&world);
+    fs::create_dir_all(root.join("disk/emuwiz")).unwrap();
+    symlink("disk/emuwiz", root.join("data")).unwrap();
+    let guard = Guard::default();
+    let data = root.join("data");
+    let at = data.join("save-manager/links.json");
+    guard.require_local_destination(&at).unwrap();
+    Links::default().save(&at).unwrap();
+    let card = root.join("emulators/duck-portable/memcards/Star Racer (Europe)_1.mcd");
+    let folders = load(&world.roots).save_folders;
+    back_up_card(&card, &data.join("memory-card-backups"), &folders, &guard).unwrap();
+    let backups = data.join("save-backups");
+    back_up(&card, &Describe::default(), &backups, &folders, &guard).unwrap();
+    export_copy(&card, &data.join("save-exports"), &folders, &guard).unwrap();
+    // What is not installed is not named, however home is spelt.
+    let mut roots = world.roots.clone();
+    symlink(root.join("emulators"), root.join("spelt")).unwrap();
+    for profile in &mut roots.profiles {
+        let rest = profile.root.strip_prefix(world.path("emulators")).unwrap();
+        profile.root = root.join("spelt").join(rest);
+    }
+    assert_eq!(load(&roots).skipped, []);
+}
+
+#[test]
+fn links_are_saved_only_over_what_was_read() {
+    let world = world();
+    let library = load(&world.roots);
+    let groups = by_game(&library);
+    let at = world.path("data/links.json");
+    let (empty, mut one, mut two) = (Links::default(), Links::default(), Links::default());
+    one.choose(game(&groups, "SLES-03784"), Path::new("/a"));
+    two.choose(game(&groups, "SLES-03784"), Path::new("/b"));
+    one.save_over(&empty, &at).unwrap();
+    let text = fs::read(&at).unwrap();
+    assert!(
+        two.save_over(&empty, &at)
+            .unwrap_err()
+            .contains("Look again")
+    );
+    assert_eq!(fs::read(&at).unwrap(), text);
+    two.save_over(&one, &at).unwrap();
+    fs::write(&at, b"damaged").unwrap();
+    assert!(one.save_over(&two, &at).is_err());
+    assert_eq!(fs::read(&at).unwrap(), b"damaged");
+}
+
+#[test]
+fn settings_behind_a_link_to_nowhere_protect_the_whole_install() {
+    let mut world = world();
+    let root = real(&world);
+    let install = root.join("emulators/pcsx2-linked");
+    fs::create_dir_all(&install).unwrap();
+    symlink(root.join("not connected"), install.join("inis")).unwrap();
+    world.roots.profiles.push(EmulatorProfile {
+        emulator: StateEmulator::Pcsx2,
+        root: install.clone(),
+    });
+    let library = load(&world.roots);
+    let card = root.join("emulators/duck-portable/memcards/Star Racer (Europe)_1.mcd");
+    let named = install.join("named by the settings");
+    assert!(export_copy(&card, &named, &library.save_folders, &Guard::default()).is_err());
+    assert!(
+        library
+            .skipped
+            .iter()
+            .any(|skipped| skipped.path.ends_with("inis/PCSX2.ini"))
+    );
+}
+
+#[test]
+fn a_folder_card_with_other_storage_inside_is_left_alone() {
+    let mut world = world();
+    let root = real(&world);
+    let card = root.join("emulators/pcsx2/memcards/Folder.ps2");
+    let inside = card.join("BASLUS-20915SNAKE");
+    let backups = root.join("data/backups");
+    let backup = back_up(
+        &card,
+        &Describe::default(),
+        &backups,
+        &[],
+        &Guard::default(),
+    )
+    .unwrap();
+    let guard = remote(&inside);
+    let touched = watch(&inside);
+    assert!(back_up(&card, &Describe::default(), &backups, &[], &guard).is_err());
+    assert!(export_copy(&card, &root.join("data/exports"), &[], &guard).is_err());
+    let check = check_backup(&backup, &guard).unwrap();
+    assert!(check.intact && matches!(check.original, Original::NotRead(_)));
+    assert!(check_backup(&backup, &remote(&backup.location.join("content"))).is_err());
+    world.roots.guard = guard;
+    let library = load(&world.roots);
+    assert!(!touched.touched());
+    assert!(library.skipped.iter().any(|skipped| {
+        skipped.path.ends_with("Folder.ps2") && skipped.because.contains("mounted inside")
+    }));
+}
+
 /// Read-only look at real save copies: point `EMUWIZ_SAVE_LIBRARY_SAMPLE` at
 /// a folder holding `duckstation/`, `pcsx2/` and `home/` copies.
 #[test]
