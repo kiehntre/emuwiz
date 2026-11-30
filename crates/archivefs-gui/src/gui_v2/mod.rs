@@ -2391,6 +2391,9 @@ impl App {
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
                                 }
+                                Payload::LooseChecksums(report) => {
+                                    self.loose_checksums_done(id, report)
+                                }
                                 Payload::ZipLooseScan(report) => {
                                     self.zip_loose_scan_done(id, *report)
                                 }
@@ -2604,7 +2607,7 @@ impl App {
                                 .activity
                                 .jobs
                                 .get(&id)
-                                .is_some_and(|job| job.title == zip_loose_duplicates::TITLE)
+                                .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
                             {
                                 self.detail_failed = self.detail_pending.take();
                                 self.filter_inflight = false;

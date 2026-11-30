@@ -408,6 +408,12 @@ fn without_a_saved_checksum_only_the_same_name_and_size_is_read() {
     let (pairs, report) = bench.discovered();
     assert_eq!(pairs, [("Game (USA).zip".into(), "game (usa).md".into())]);
     assert_eq!((report.loose_hashed, report.no_saved_checksum), (1, 1));
+    assert_eq!(
+        report.needs_checksum.len(),
+        2,
+        "not the one of another size"
+    );
+    assert_eq!(report.needs_checksum_bytes, 2 * ROM.len() as u64);
     let [missed] = report.unverified.as_slice() else {
         panic!("{report:?}");
     };
@@ -416,6 +422,32 @@ fn without_a_saved_checksum_only_the_same_name_and_size_is_read() {
     // It is the same game, and that is exactly what is not claimed.
     let report = bench.scan();
     assert_eq!((report.matches.len(), report.unverified.len()), (1, 1));
+}
+
+#[test]
+fn a_calculated_checksum_lets_a_renamed_copy_be_verified() {
+    let mut bench = Bench::new();
+    bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
+    bench.add_unsaved("Renamed.md", ROM);
+    let before = bench.scan();
+    assert_eq!((before.matches.len(), before.unverified.len()), (0, 1));
+    let kept = tempfile::tempdir().unwrap();
+    let store = crate::identity_source::verification::VerificationStore::in_directory(
+        kept.path().join("kept"),
+    );
+    let mut sink = |_| {};
+    let done = super::super::loose_checksums::calculate_missing(
+        &before.needs_checksum,
+        &store,
+        &AtomicBool::new(false),
+        &mut ProgressReporter::new(&mut sink),
+    )
+    .unwrap();
+    assert_eq!(done.calculated, 1);
+    super::super::loose_checksums::fill_in_saved(&mut bench.files, &store);
+    let after = bench.scan();
+    assert_eq!((after.matches.len(), after.unverified.len()), (1, 0));
+    assert_eq!((after.loose_hashed, after.needs_checksum.len()), (0, 0));
 }
 
 #[test]

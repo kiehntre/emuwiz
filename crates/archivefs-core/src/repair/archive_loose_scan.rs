@@ -41,7 +41,7 @@ pub struct ArchiveLooseCandidate {
 
 impl ArchiveLooseCandidate {
     /// The saved CRC-32, when it is readable and was made of a file this size.
-    fn saved_crc32(&self, size: u64) -> Option<u32> {
+    pub(super) fn saved_crc32(&self, size: u64) -> Option<u32> {
         let (saved_size, crc32) = self.saved.as_ref()?;
         (*saved_size == size && crc32.len() == 8)
             .then(|| u32::from_str_radix(crc32, 16).ok())
@@ -115,6 +115,10 @@ pub struct ArchiveLooseScanReport {
     /// Loose files of a zipped file's size that were not read, because nothing
     /// else suggests they are the same.
     pub no_saved_checksum: usize,
+    /// Loose files of a zipped file's size with no usable saved CRC-32, and how
+    /// many bytes they are. With one, each could be matched whatever its name.
+    pub needs_checksum: Vec<PathBuf>,
+    pub needs_checksum_bytes: u64,
     /// Pairs that were compared in full.
     pub compared: usize,
     /// Pairs left out because one game has very many copies.
@@ -368,6 +372,10 @@ fn discover<'a>(
         go_on(cancel)?;
         progress.tick(position as u64);
         let path = &file.candidate.path;
+        if file.candidate.saved_crc32(file.size).is_none() {
+            report.needs_checksum.push(path.clone());
+            report.needs_checksum_bytes += file.size;
+        }
         let crc32 = match file.candidate.saved_crc32(file.size) {
             Some(saved) => Some(saved),
             // Many games share a size: that alone is no reason to read a file.

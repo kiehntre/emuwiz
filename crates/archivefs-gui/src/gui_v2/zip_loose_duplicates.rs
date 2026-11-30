@@ -16,12 +16,19 @@ use archivefs_core::repair::archive_loose_scan::{
     ArchiveLooseCandidate, ArchiveLooseMatch, ArchiveLooseScanReport, NotCompared,
     scan_archive_loose_copies,
 };
+use archivefs_core::repair::loose_checksums::{self, ChecksumReport};
 use eframe::egui::{self, RichText};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub(super) const TITLE: &str = "Comparing ZIPs with loose files";
+const CHECKSUM_TITLE: &str = "Calculating missing checksums";
+
+/// Jobs that run beside the other commands instead of in turn.
+pub(super) fn runs_beside(title: &str) -> bool {
+    title == TITLE || title == CHECKSUM_TITLE
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Show {
@@ -185,6 +192,8 @@ pub(super) struct State {
     pub shown: Option<Shown>,
     pub job: Option<u64>,
     pub error: Option<String>,
+    /// What the last checksum calculation did.
+    note: Option<String>,
     /// The system the next check is limited to.
     scope: Option<String>,
     show: Show,
@@ -214,10 +223,14 @@ fn candidates(games: &[Game], system: Option<&str>) -> Vec<ArchiveLooseCandidate
 }
 
 pub(super) fn scan(
-    files: &[ArchiveLooseCandidate],
+    files: &mut [ArchiveLooseCandidate],
     cancel: &AtomicBool,
     progress: &mut archivefs_core::job_progress::ProgressReporter<'_>,
 ) -> Result<ArchiveLooseScanReport, String> {
+    // Without the record the check still works; it only knows fewer checksums.
+    if let Ok(store) = loose_checksums::default_store() {
+        loose_checksums::fill_in_saved(files, &store);
+    }
     scan_archive_loose_copies(files, cancel, progress)
         .map_err(|_| super::activity::CANCELLED.to_string())
 }
@@ -241,6 +254,57 @@ impl App {
         let files = candidates(&self.library.games, self.equiv.zips.scope.as_deref());
         if !self.send(id, Command::ZipLooseScan { files, cancel }) {
             self.equiv.zips.job = None;
+        }
+    }
+
+    /// Reads the local files the last check could not match, to keep their
+    /// checksums for the next one. Started by its button only.
+    fn start_loose_checksums(&mut self) {
+        let Some(shown) = &self.equiv.zips.shown else {
+            return;
+        };
+        let files = shown.report.needs_checksum.clone();
+        if self.equiv.zips.job.is_some() || files.is_empty() {
+            return;
+        }
+        let id = self.activity.queue_with(
+            CHECKSUM_TITLE,
+            Route::Section(Section::Duplicates),
+            CancelPolicy::SafeNow,
+        );
+        let cancel = self.job_cancel_flag(id);
+        let zips = &mut self.equiv.zips;
+        (zips.job, zips.error, zips.note) = (Some(id), None, None);
+        if !self.send(id, Command::LooseChecksums { files, cancel }) {
+            self.equiv.zips.job = None;
+        }
+    }
+
+    pub(super) fn loose_checksums_done(&mut self, id: u64, report: ChecksumReport) {
+        let mut note = format!(
+            "{} checksums calculated and kept.",
+            count(report.calculated as u64)
+        );
+        for (number, what) in [
+            (
+                report.left_alone,
+                "not read: not on this computer's own disks",
+            ),
+            (report.unreadable, "could not be read"),
+        ] {
+            if number > 0 {
+                note += &format!(" {} {what}.", count(number as u64));
+            }
+        }
+        if report.stopped {
+            note += " Stopped at your request; the finished ones are kept.";
+            self.activity
+                .settle(id, note.clone(), super::activity::Settled::Stopped);
+        }
+        if self.equiv.zips.job == Some(id) {
+            self.equiv.zips.job = None;
+            note += " Check ZIPs and loose files again to use them.";
+            self.equiv.zips.note = Some(note);
         }
     }
 
@@ -337,13 +401,16 @@ impl App {
                 ui.label(error);
             });
         }
-        zip_loose_results(ui, &mut self.equiv.zips);
+        if zip_loose_results(ui, &mut self.equiv.zips) {
+            self.start_loose_checksums();
+        }
     }
 }
 
-fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
+/// Whether the person asked to calculate the missing checksums.
+fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
     let Some(shown) = &mut state.shown else {
-        return;
+        return false;
     };
     let mut filter = shown.filter.clone();
     if shown.systems.len() > 1 {
@@ -384,6 +451,26 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
                 .color(theme::muted(ui)),
         );
     }
+    let mut calculate = false;
+    if !report.needs_checksum.is_empty() {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "Coverage is incomplete: {} loose files have the size of a zipped game but no saved checksum, so renamed copies among them are not found. The saving is a minimum.",
+                count(report.needs_checksum.len() as u64)
+            ),
+        );
+        ui.horizontal_wrapped(|ui| {
+            calculate = ui.button("Calculate missing checksums").clicked();
+            ui.label(format!(
+                "Reads these {} on this computer's own disks once and keeps their checksums. Remote folders and mounted archives are not read; no game file is changed.",
+                bytes(report.needs_checksum_bytes)
+            ));
+        });
+    }
+    if let Some(note) = &state.note {
+        ui.label(note);
+    }
     let left_out = [
         (
             report.zips_with_other_contents,
@@ -418,7 +505,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
         ui.label("No match was proven among the cartridge files that could be checked.");
     }
     if report.matches.is_empty() && candidates.is_empty() {
-        return;
+        return calculate;
     }
     let before = state.show;
     ui.horizontal_wrapped(|ui| {
@@ -460,6 +547,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
     if let Some(page) = super::duplicates_page::pager(ui, state.page, rows.len(), "pairs") {
         state.page = page;
     }
+    calculate
 }
 
 fn zip_loose_card(ui: &mut egui::Ui, found: &ArchiveLooseMatch) {

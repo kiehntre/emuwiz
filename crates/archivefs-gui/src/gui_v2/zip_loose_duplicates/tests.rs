@@ -43,7 +43,7 @@ fn zip() -> Vec<u8> {
 fn check(games: &[Game]) -> ArchiveLooseScanReport {
     let mut sink = |_| {};
     scan(
-        &candidates(games, None),
+        &mut candidates(games, None),
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
@@ -256,4 +256,54 @@ fn candidates_are_kept_apart_from_verified_matches_and_a_system_can_be_chosen() 
     results.show_only(None);
     assert_eq!(results.saving, all);
     assert!(all.0 > 0);
+}
+
+#[test]
+fn missing_checksums_are_offered_and_calculated_only_when_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut games = [
+        game(&root, 1, "Game (USA).zip", "Mega Drive", &zip()),
+        game(&root, 2, "Renamed.md", "Mega Drive", ROM),
+    ];
+    games[1].saved_hashes = None;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.go(Route::Section(Section::Duplicates));
+    app.equiv.zips.shown = Some(check(&games).into());
+    let page = shown(&mut app, &context);
+    for expected in [
+        "Coverage is incomplete: 1 loose",
+        "Calculate missing checksums",
+    ] {
+        assert!(page.contains(expected), "{expected}: {page}");
+    }
+    assert!(app.equiv.zips.job.is_none(), "nothing starts by itself");
+
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (_answers, rx) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+    app.start_loose_checksums();
+    let (id, command) = taken.try_recv().unwrap();
+    let Command::LooseChecksums { files, .. } = command else {
+        panic!("another command");
+    };
+    assert_eq!(files, [root.join("Renamed.md")]);
+    app.loose_checksums_done(
+        id,
+        ChecksumReport {
+            calculated: 1,
+            stopped: true,
+            ..Default::default()
+        },
+    );
+    assert!(app.equiv.zips.job.is_none() && app.equiv.zips.shown.is_some());
+    let page = shown(&mut app, &context);
+    assert!(page.contains("1 checksums calculated") && page.contains("finished ones are kept"));
+
+    // Complete coverage offers nothing.
+    games[1] = game(&root, 2, "Renamed.md", "Mega Drive", ROM);
+    app.equiv.zips = State::default();
+    app.equiv.zips.shown = Some(check(&games).into());
+    assert!(!shown(&mut app, &context).contains("Calculate missing checksums"));
 }
