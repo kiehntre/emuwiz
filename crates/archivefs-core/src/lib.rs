@@ -147,6 +147,8 @@ pub mod retrobios_provider;
 pub mod retrobios_viewer;
 pub mod rom_representation_diagnostics;
 pub mod save_continuity;
+/// Game-specific save editing on copies, committed through `save_snapshots`.
+pub mod save_editor;
 pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
@@ -241,6 +243,7 @@ pub mod save_state_resume_readiness;
 pub mod zip_cartridge_select;
 pub mod zip_converter;
 pub(crate) mod zip_member_name;
+pub mod zip_open;
 pub use archive_member_resolver::{
     ArchiveMemberResolution, MAX_PREPARE_CANDIDATES, MAX_PREPARE_MEMBER_COMPONENTS,
     MAX_PREPARE_MEMBER_PATH_BYTES, PreparedMemberCandidate, prepared_member_path,

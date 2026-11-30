@@ -522,6 +522,89 @@ fn a_failed_start_through_the_slot_ends_the_page_and_empties_the_slot() {
     assert!(kept_jobs(&app).is_empty());
 }
 
+/// An Amiga game may only be probed, and a setup file that can name a prepared
+/// copy is refused there too: the real start, from the page's own button, with
+/// the reason drawn in full.
+#[test]
+fn probing_an_amiga_setup_file_is_refused_on_the_page() {
+    use archivefs_core::cheat_finder::finder::{FinderArgs, Mode};
+    use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
+    let root = tempfile::tempdir().unwrap();
+    for core_name in ["puae_libretro.so", "puae_libretro.so.1"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            GAME,
+            "Disc Game",
+            Some("Amiga"),
+        )]));
+        app.router.go(Route::CheatFinder(GAME));
+        // The launched core is a link; the real file may be versioned.
+        let folder = root.path().join(core_name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let real = folder.join(core_name);
+        std::fs::write(&real, b"core").unwrap();
+        let core = folder.join("link/puae_libretro.so");
+        std::fs::create_dir(folder.join("link")).unwrap();
+        std::os::unix::fs::symlink(&real, &core).unwrap();
+        let content = folder.join("game.uae");
+        std::fs::write(&content, b"cdimage0=/prepared/game.cue\n").unwrap();
+        let scratch_parent = folder.join("finder");
+        std::fs::create_dir(&scratch_parent).unwrap();
+        app.mods
+            .open_finder_page(GAME, || Availability::for_launch(&core, &[]))
+            .unwrap();
+        let parent = scratch_parent.clone();
+        app.mods.finder_act(
+            Action::Start,
+            move |profile, mode| {
+                assert_eq!((profile.id, mode), ("amiga-puae", Mode::Probe));
+                Ok(FinderArgs {
+                    profile,
+                    mode,
+                    retroarch: PathBuf::from("/nonexistent/retroarch"),
+                    core,
+                    content,
+                    seed_config: None,
+                    firmware: Vec::new(),
+                    scratch_parent: parent,
+                    environment: FinderEnvironment {
+                        display: None,
+                        xauthority: None,
+                        wayland_display: None,
+                        xdg_runtime_dir: None,
+                        path: "/usr/bin".into(),
+                    },
+                    blind: false,
+                    diagnostics: true,
+                    kept_logs: Err("not used by this test".into()),
+                })
+            },
+            || {},
+        );
+        poll_until(&mut app, |app| !app.mods.finder_running());
+        let Screen::Closed { notice, probe, .. } = &app.mods.finder_page().unwrap().screen else {
+            panic!("{core_name}: {:?}", app.mods.finder_page().unwrap().screen);
+        };
+        assert!(probe.is_none());
+        assert!(
+            notice.contains("game.uae can refer to other files"),
+            "{notice}"
+        );
+        assert!(!notice.contains("scratch folder:"), "{notice}");
+        let wanted = notice.clone();
+        let size = [1280.0, 800.0];
+        frame(&context, &mut app, size);
+        let output = frame(&context, &mut app, size);
+        assert!(
+            super::page_reachability::visible_text(&output, &wanted),
+            "{:?}",
+            text(&output)
+        );
+        assert!(text(&output).iter().any(|t| t == "Start again"));
+    }
+}
+
 #[test]
 fn stop_while_the_start_is_still_out_waits_for_the_end() {
     let context = egui::Context::default();

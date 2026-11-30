@@ -248,6 +248,11 @@ impl SafeFile {
         self.resolved_via_symlink
     }
 
+    /// The open file, to ask what it is before anything is read from it.
+    pub(crate) fn handle(&self) -> &File {
+        &self.file
+    }
+
     /// The underlying handle, for callers that do their own bounded reading
     /// (`game_identity` reads structured records, not fixed-offset magic).
     /// Read-only: the handle was opened without write access.
