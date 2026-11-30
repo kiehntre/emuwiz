@@ -94,11 +94,6 @@ impl VerificationStore {
         }
     }
 
-    /// A store of its own, for hashes no provider asked for.
-    pub fn in_directory(directory: PathBuf) -> Self {
-        Self { directory }
-    }
-
     pub fn path(&self) -> PathBuf {
         self.directory.join(VERIFICATION_FILE_NAME)
     }

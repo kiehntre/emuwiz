@@ -432,19 +432,21 @@ fn a_calculated_checksum_lets_a_renamed_copy_be_verified() {
     let before = bench.scan();
     assert_eq!((before.matches.len(), before.unverified.len()), (0, 1));
     let kept = tempfile::tempdir().unwrap();
-    let store = crate::identity_source::verification::VerificationStore::in_directory(
-        kept.path().join("kept"),
-    );
+    let record = super::super::loose_checksums::ChecksumRecord::at(kept.path().join("record.json"));
     let mut sink = |_| {};
     let done = super::super::loose_checksums::calculate_missing(
         &before.needs_checksum,
-        &store,
+        &record,
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
     .unwrap();
     assert_eq!(done.calculated, 1);
-    super::super::loose_checksums::fill_in_saved(&mut bench.files, &store);
+    super::super::loose_checksums::fill_in_saved(
+        &mut bench.files,
+        &record,
+        &AtomicBool::new(false),
+    );
     let after = bench.scan();
     assert_eq!((after.matches.len(), after.unverified.len()), (1, 0));
     assert_eq!((after.loose_hashed, after.needs_checksum.len()), (0, 0));

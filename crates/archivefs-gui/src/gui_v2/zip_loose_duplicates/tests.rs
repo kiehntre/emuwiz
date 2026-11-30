@@ -44,6 +44,7 @@ fn check(games: &[Game]) -> ArchiveLooseScanReport {
     let mut sink = |_| {};
     scan(
         &mut candidates(games, None),
+        None,
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
@@ -301,6 +302,26 @@ fn missing_checksums_are_offered_and_calculated_only_when_asked() {
     assert!(app.equiv.zips.job.is_none() && app.equiv.zips.shown.is_some());
     let page = shown(&mut app, &context);
     assert!(page.contains("1 checksums calculated") && page.contains("finished ones are kept"));
+
+    assert!(page.contains("Calculate missing checksums"), "it can go on");
+    // Moved files do not stop it, and a finished run is not offered again.
+    let id = app.activity.queue_with(
+        CHECKSUM_TITLE,
+        Route::Section(Section::Duplicates),
+        CancelPolicy::SafeNow,
+    );
+    app.equiv.zips.job = Some(id);
+    app.forget_duplicate_results();
+    assert_eq!(app.equiv.zips.job, Some(id));
+    app.equiv.zips.shown = Some(check(&games).into());
+    app.loose_checksums_done(
+        id,
+        ChecksumReport {
+            calculated: 1,
+            ..Default::default()
+        },
+    );
+    assert!(!shown(&mut app, &context).contains("Calculate missing checksums"));
 
     // Complete coverage offers nothing.
     games[1] = game(&root, 2, "Renamed.md", "Mega Drive", ROM);

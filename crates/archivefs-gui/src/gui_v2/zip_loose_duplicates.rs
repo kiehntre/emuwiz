@@ -16,7 +16,7 @@ use archivefs_core::repair::archive_loose_scan::{
     ArchiveLooseCandidate, ArchiveLooseMatch, ArchiveLooseScanReport, NotCompared,
     scan_archive_loose_copies,
 };
-use archivefs_core::repair::loose_checksums::{self, ChecksumReport};
+use archivefs_core::repair::loose_checksums::{self, ChecksumRecord, ChecksumReport};
 use eframe::egui::{self, RichText};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -202,7 +202,8 @@ pub(super) struct State {
     pub job: Option<u64>,
     pub error: Option<String>,
     /// What the last checksum calculation did.
-    note: Option<String>,
+    /// With whether it was stopped early.
+    note: Option<(String, bool)>,
     /// The system the next check is limited to.
     scope: Option<String>,
     /// The system the running check is limited to.
@@ -235,12 +236,12 @@ fn candidates(games: &[Game], system: Option<&str>) -> Vec<ArchiveLooseCandidate
 
 pub(super) fn scan(
     files: &mut [ArchiveLooseCandidate],
+    record: Option<&ChecksumRecord>,
     cancel: &AtomicBool,
     progress: &mut archivefs_core::job_progress::ProgressReporter<'_>,
 ) -> Result<ArchiveLooseScanReport, String> {
-    // Without the record the check still works; it only knows fewer checksums.
-    if let Ok(store) = loose_checksums::default_store() {
-        loose_checksums::fill_in_saved(files, &store);
+    if let Some(record) = record {
+        loose_checksums::fill_in_saved(files, record, cancel);
     }
     scan_archive_loose_copies(files, cancel, progress)
         .map_err(|_| super::activity::CANCELLED.to_string())
@@ -305,6 +306,7 @@ impl App {
             count(report.calculated as u64)
         );
         for (number, what) in [
+            (report.already_kept, "were already kept and not read again"),
             (
                 report.left_alone,
                 "not read: not on this computer's own disks",
@@ -316,14 +318,18 @@ impl App {
             }
         }
         if report.stopped {
-            note += " Stopped at your request; the finished ones are kept.";
-            self.activity
-                .settle(id, note.clone(), super::activity::Settled::Stopped);
+            note += " Stopped early; the finished ones are kept.";
         }
+        let how = match report.stopped {
+            true => super::activity::Settled::Stopped,
+            false => super::activity::Settled::Done,
+        };
+        self.activity.settle(id, note.clone(), how);
         if self.equiv.zips.job == Some(id) {
             self.equiv.zips.job = None;
-            note += " Check ZIPs and loose files again to use them.";
-            self.equiv.zips.note = Some(note);
+            note +=
+                " The result below is from before: check ZIPs and loose files again to use them.";
+            self.equiv.zips.note = Some((note, report.stopped));
         }
     }
 
@@ -348,15 +354,22 @@ impl App {
     /// Files moved or the library changed: neither a result nor a check that
     /// is still running describes them any more.
     pub(super) fn forget_zip_loose_results(&mut self) {
+        // A checksum belongs to its file, not to the listing: that work goes on.
+        let mut going_on = None;
         if let Some(job) = self
             .equiv
             .zips
             .job
             .and_then(|id| self.activity.jobs.get(&id))
         {
-            job.request_cancel();
+            if job.title == CHECKSUM_TITLE {
+                going_on = self.equiv.zips.job;
+            } else {
+                job.request_cancel();
+            }
         }
         self.equiv.zips = State {
+            job: going_on,
             scope: self.equiv.zips.scope.take(),
             ..State::default()
         };
@@ -476,7 +489,11 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
         );
     }
     let mut calculate = false;
-    if !report.needs_checksum.is_empty() {
+    if let Some((note, _)) = &state.note {
+        ui.strong(note);
+    }
+    let finished = state.note.as_ref().is_some_and(|(_, stopped)| !stopped);
+    if !report.needs_checksum.is_empty() && !finished {
         ui.colored_label(
             theme::warning(ui),
             format!(
@@ -491,9 +508,6 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
                 bytes(report.needs_checksum_bytes)
             ));
         });
-    }
-    if let Some(note) = &state.note {
-        ui.label(note);
     }
     let left_out = [
         (
@@ -572,7 +586,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) -> bool {
             });
         }
     }
-    if let Some(page) = super::duplicates_page::pager(ui, state.page, rows.len(), "pairs") {
+    if let Some(page) = super::duplicates_page::pager(ui, state.page, rows.len(), "entries") {
         state.page = page;
     }
     calculate

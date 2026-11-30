@@ -116,8 +116,8 @@ pub struct ArchiveLooseScanReport {
     /// Loose files of a zipped file's size that were not read, because nothing
     /// else suggests they are the same.
     pub no_saved_checksum: usize,
-    /// Loose files of a zipped file's size with no usable saved CRC-32, and how
-    /// many bytes they are. With one, each could be matched whatever its name.
+    /// Those files, and how many bytes they are. With a CRC-32, each could be
+    /// matched whatever its name.
     pub needs_checksum: Vec<PathBuf>,
     pub needs_checksum_bytes: u64,
     /// Pairs that were compared in full.
@@ -370,15 +370,13 @@ fn discover<'a>(
         go_on(cancel)?;
         progress.tick(position as u64);
         let path = &file.candidate.path;
-        if file.candidate.saved_crc32(file.size).is_none() {
-            report.needs_checksum.push(path.clone());
-            report.needs_checksum_bytes += file.size;
-        }
         let crc32 = match file.candidate.saved_crc32(file.size) {
             Some(saved) => Some(saved),
             // Many games share a size: that alone is no reason to read a file.
             None if !named.contains(&(file.size, stem(path))) => {
                 report.no_saved_checksum += 1;
+                report.needs_checksum.push(path.clone());
+                report.needs_checksum_bytes += file.size;
                 if report.no_saved_checksum <= MAX_UNVERIFIED_LISTED {
                     let why = NotCompared::NoSavedChecksum;
                     report.unverified.push(unverified(None, &file, why));

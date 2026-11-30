@@ -665,11 +665,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 let _ = answers.send(Event::Progress { id, progress });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
-            let store = archivefs_core::repair::loose_checksums::default_store()?;
+            let record = archivefs_core::repair::loose_checksums::ChecksumRecord::default_place()?;
             Ok(Payload::LooseChecksums(
                 archivefs_core::repair::loose_checksums::calculate_missing(
                     &files,
-                    &store,
+                    &record,
                     &cancel,
                     &mut reporter,
                 )?,
@@ -681,7 +681,15 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
             Ok(Payload::ZipLooseScan(Box::new(
-                super::zip_loose_duplicates::scan(&mut files, &cancel, &mut reporter)?,
+                super::zip_loose_duplicates::scan(
+                    &mut files,
+                    // Without the record the check only knows fewer checksums.
+                    archivefs_core::repair::loose_checksums::ChecksumRecord::default_place()
+                        .ok()
+                        .as_ref(),
+                    &cancel,
+                    &mut reporter,
+                )?,
             )))
         }
         Command::EquivalentScan { kind, cancel } => Ok(Payload::EquivalentScan(Box::new(
