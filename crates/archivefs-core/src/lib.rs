@@ -247,12 +247,12 @@ pub use archive_member_resolver::{
 };
 
 pub mod archive_mount_stage;
+/// Floppy sets of home-computer games inside archives.
+pub mod floppy_set_stage;
 pub mod game_identity;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
-/// Floppy sets of home-computer games inside archives.
-pub mod floppy_set_stage;
 
 mod library_view_history;
 pub use library_view_history::{
