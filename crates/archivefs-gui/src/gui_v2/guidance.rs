@@ -66,8 +66,10 @@ pub(super) fn add_selected_game(context: &mut GuidanceContext, game: &super::lib
         }
         .facts(),
     );
-    if game.archive.last_verified_missing_at.is_some() {
+    if game.known_missing() {
         context.evidence.blocker = Some("The last scan could not find this game file.".into());
+    } else if let Some(why) = game.not_here() {
+        context.evidence.blocker = Some(format!("{why}. The game may still be there."));
     }
 }
 

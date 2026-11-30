@@ -18,6 +18,8 @@ pub struct CurrentLibraryDatEvidence {
     /// verdict (the same unchanged-file and current-source rules as above).
     /// Absent when two current rows disagree. Hashes only: never proof.
     pub current_hashes: HashMap<i64, crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// The catalogue entries behind each exact match in `exact`.
+    pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
     /// The one system a current SHA-1 or SHA-256 match establishes, where it
     /// is the system the game is already recorded under. Launch evidence
     /// only: never saved, and never a platform assignment.
@@ -147,7 +149,6 @@ pub struct SavedDatEvidenceRow {
 struct SavedRowInputs<'a> {
     source_id: &'a str,
     source: Option<&'a ConfiguredCatalogue>,
-    path: &'a std::path::Path,
     size_bytes: Option<i64>,
     platform: Option<&'a str>,
     marked_stale: bool,
@@ -182,7 +183,7 @@ fn weak_storage_match(
     path: &std::path::Path,
     rows: &[(
         String,
-        crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
     )],
 ) -> Option<WeakStorageMatch> {
     let read = crate::identity_source::hashing::session_read(path);
@@ -260,11 +261,24 @@ fn weak_storage_match(
     })
 }
 
+/// The state of the file `saved` is about, and whether its storage could show
+/// a replaced file where that is in doubt.
+fn look_at(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    path: &std::path::Path,
+) -> (DiscFileState, bool) {
+    let state = saved.file_state_for_path(path);
+    let weak = matches!(state, DiscFileState::IdentityUncertain(_))
+        && crate::identity_source::hashing::storage_is_weak(path);
+    (state, weak)
+}
+
 /// The single rule for whether a saved row is current. The summary is
 /// returned only for a current row: an unconfirmed one gives no evidence.
 fn judge_saved_row(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     row: &SavedRowInputs<'_>,
+    look: impl FnOnce() -> Option<(DiscFileState, bool)>,
 ) -> (
     SavedDatEvidenceStatus,
     Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
@@ -292,16 +306,13 @@ fn judge_saved_row(
         return (S::DoesNotApply, None);
     }
     let mut unconfirmed = false;
-    match saved.file_state_for_path(row.path) {
-        DiscFileState::Unchanged => {}
-        DiscFileState::NotRecorded => return (S::MissingProof, None),
-        DiscFileState::Missing(_) => return (S::FileUnavailable, None),
-        DiscFileState::IdentityUncertain(_)
-            if crate::identity_source::hashing::storage_is_weak(row.path) =>
-        {
-            unconfirmed = true;
-        }
-        DiscFileState::Changed(_) | DiscFileState::IdentityUncertain(_) => {
+    match look() {
+        Some((DiscFileState::Unchanged, _)) => {}
+        Some((DiscFileState::NotRecorded, _)) => return (S::MissingProof, None),
+        // Storage that did not answer says nothing for or against the file.
+        None | Some((DiscFileState::Missing(_), _)) => return (S::FileUnavailable, None),
+        Some((DiscFileState::IdentityUncertain(_), true)) => unconfirmed = true,
+        Some((DiscFileState::Changed(_) | DiscFileState::IdentityUncertain(_), _)) => {
             return (S::FileChanged, None);
         }
     }
@@ -411,12 +422,12 @@ impl Database {
                 &SavedRowInputs {
                     source_id: &dat_source_id,
                     source: catalogues.get(&dat_source_id),
-                    path: &path,
                     size_bytes,
                     platform: platform.as_deref(),
                     marked_stale,
                     library_missing,
                 },
+                || Some(look_at(&saved, &path)),
             );
             result.push(SavedDatEvidenceRow {
                 archive_id,
@@ -437,6 +448,16 @@ impl Database {
     pub fn current_library_dat_evidence(
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<CurrentLibraryDatEvidence> {
+        self.current_library_dat_evidence_within(catalogues, &Default::default())
+    }
+
+    /// The same, looking at files through `gate`: one on storage that does not
+    /// answer in time has no current evidence for now.
+    pub fn current_library_dat_evidence_within(
+        &self,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+        gate: &crate::bounded_paths::PathGate,
     ) -> Result<CurrentLibraryDatEvidence> {
         let mut result = CurrentLibraryDatEvidence::default();
         let mut conflicting_hashes = std::collections::HashSet::new();
@@ -480,10 +501,11 @@ impl Database {
             if !catalogues.contains_key(&source_id) {
                 continue;
             }
-            let saved: crate::dat::library_identity_summary::PersistedLibraryDatIdentity =
-                serde_json::from_slice(&bytes).map_err(|error| {
-                    ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
-                })?;
+            let saved: std::sync::Arc<
+                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+            > = std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
+                ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
+            })?);
             let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
             // The query already excludes rows marked stale or missing.
             let (status, summary) = judge_saved_row(
@@ -491,11 +513,14 @@ impl Database {
                 &SavedRowInputs {
                     source_id: &source_id,
                     source: catalogues.get(&source_id),
-                    path: &path,
                     size_bytes,
                     platform: platform.as_deref(),
                     marked_stale: false,
                     library_missing: false,
+                },
+                || {
+                    let (looked, at) = (saved.clone(), path.clone());
+                    gate.ask(&path, move || look_at(&looked, &at))
                 },
             );
             if status == SavedDatEvidenceStatus::ContentUnconfirmed {
@@ -546,7 +571,10 @@ impl Database {
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
-                && let Some(system) = VerifiedSystem::of(&saved, platform.as_deref(), &path)
+                && let (looked, at) = (saved.clone(), path.clone())
+                && let Some(Some(system)) = gate.ask(&path, move || {
+                    VerifiedSystem::of(&looked, platform.as_deref(), &at)
+                })
             {
                 result.verified_systems.insert(archive_id, system);
             }
@@ -565,6 +593,20 @@ impl Database {
                         }
                     })
                     .or_insert(label);
+                // Only a match that names one entry says which release it is.
+                if let [entry] = saved.matched_entries.as_slice() {
+                    let entry = crate::editions::VerifiedEntry {
+                        source_id: source_id.clone(),
+                        game_name: entry.game_name.clone(),
+                        rom_name: entry.rom_name.clone(),
+                        sha1: saved.audited_hashes.sha1.clone(),
+                    };
+                    result
+                        .exact_entries
+                        .entry(archive_id)
+                        .or_default()
+                        .push(entry);
+                }
                 let hashes = &saved.audited_hashes;
                 match result.exact_hashes.get(&archive_id) {
                     None if !conflicting_hashes.contains(&archive_id) => {
@@ -584,7 +626,11 @@ impl Database {
         result.weak_storage = unconfirmed
             .into_iter()
             .filter(|(id, _)| !result.states.contains_key(id))
-            .filter_map(|(id, (path, rows))| Some((id, weak_storage_match(&path, &rows)?)))
+            .filter_map(|(id, (path, rows))| {
+                let at = path.clone();
+                let found = gate.ask(&path, move || weak_storage_match(&at, &rows));
+                Some((id, found.flatten()?))
+            })
             .collect();
         Ok(result)
     }
@@ -895,12 +941,12 @@ fn judge_name_row(
         &SavedRowInputs {
             source_id: &dat_source_id,
             source: catalogues.get(&dat_source_id),
-            path: &path,
             size_bytes,
             platform: platform.as_deref(),
             marked_stale,
             library_missing,
         },
+        || Some(look_at(&saved, &path)),
     );
     let raw_sha1 = saved.audited_hashes.sha1.clone();
     Ok(Some((
