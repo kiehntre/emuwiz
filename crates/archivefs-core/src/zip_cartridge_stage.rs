@@ -3,8 +3,11 @@
 //! read-only; this module writes only inside a fresh private temporary
 //! directory and never touches the ZIP.
 
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use zip::ZipArchive;
 
@@ -13,6 +16,11 @@ use crate::game_identity::{
 };
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_select::{is_loose_cartridge_platform, select_zip_cartridge_member};
+
+/// How long [`zip_cartridge_member_fits`] reuses an answer for an unchanged
+/// file. Only an offer: staging decides again from the file itself.
+const ANSWER_LIFETIME: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: usize = 256;
 
 /// The cartridge format whose member rules stage `platform_id`'s ZIPs. A
 /// Sega Pico ROM is a Mega Drive-format cartridge (same header layout, `.md`
@@ -42,18 +50,59 @@ pub fn is_zipped_cartridge_request(content: &Path, platform_id: &str) -> bool {
 /// Whether `zip` holds exactly one ROM member that `platform_id`'s zipped
 /// cartridge staging would accept: `None` when staging does not apply to that
 /// system (not a `.zip`, or not a loose-cartridge platform), otherwise
-/// whether [`select_zip_cartridge_member`] selects a member. Reads only the
+/// whether [`select_zip_cartridge_member`] selects a member (also `None` for
+/// an odd ZIP on remote storage, which is not read whole to find out). Reads
+/// only the
 /// central directory; nothing is decompressed or written.
 pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     if !is_zipped_cartridge_request(zip, platform_id) {
         return None;
     }
+    // Pages ask on every frame, and the ZIP may be remote.
+    type Key = (PathBuf, String, u64, Option<std::time::SystemTime>);
+    type Answers = HashMap<Key, (Option<bool>, Instant)>;
+    static ANSWERS: OnceLock<Mutex<Answers>> = OnceLock::new();
+    let Ok(metadata) = std::fs::symlink_metadata(zip) else {
+        return Some(false);
+    };
+    let key = (
+        zip.to_path_buf(),
+        platform_id.to_string(),
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    let answers = ANSWERS.get_or_init(Default::default);
+    if let Some((fits, at)) = answers.lock().ok().and_then(|map| map.get(&key).copied())
+        && at.elapsed() < ANSWER_LIFETIME
+    {
+        return fits;
+    }
+    let fits = member_fits(zip, platform_id);
+    if let Ok(mut map) = answers.lock() {
+        if map.len() >= ANSWER_LIMIT {
+            map.clear();
+        }
+        map.insert(key, (fits, Instant::now()));
+    }
+    fits
+}
+
+/// Whether a chosen system's staging may be asked for this ZIP: its member
+/// fits, or the ZIP could not be looked into without reading all of it (an odd
+/// ZIP on remote storage), which staging itself does when the game is played.
+pub fn zip_cartridge_may_fit(zip: &Path, platform_id: &str) -> bool {
+    is_zipped_cartridge_request(zip, platform_id)
+        && zip_cartridge_member_fits(zip, platform_id) != Some(false)
+}
+
+fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     let platform = staging_platform(platform_id);
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return Some(false);
+    let mut archive = match crate::zip_open::open_zip(file) {
+        Ok(archive) => archive,
+        Err(error) => return (!crate::zip_open::is_unsearched(&error)).then_some(false),
     };
     if platform == IdentityPlatform::Amiga {
         return Some(
@@ -188,8 +237,8 @@ pub fn stage_zip_cartridge_for_launch_checked(
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|error| refuse(format!("could not re-read the ZIP: {error}")))?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|error| refuse(format!("invalid ZIP: {error}")))?;
+    let mut archive = crate::zip_open::open_zip_for_use(file)
+        .map_err(|error| refuse(format!("invalid ZIP: {error}")))?;
     let mut seen = 0;
     let members = if platform == IdentityPlatform::Amiga {
         crate::zip_floppy_set::select_amiga_ipf_disk_set(&mut archive, &mut seen)

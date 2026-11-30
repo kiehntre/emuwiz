@@ -255,7 +255,7 @@ mod platform_shelf_and_library_shell;
 mod selected;
 mod selected_context_and_bsfree;
 mod selected_page_mount_removal;
-mod startup_shared_recovery;
+pub(crate) mod startup_shared_recovery;
 mod transactions;
 
 // -- Hoisted shared test fixtures ------------------------------------
@@ -1153,6 +1153,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
         launch_remember_choice: None,
         launch_remember_error: None,
         catalogued_row_health: None,
+        catalogued_cheat_game: None,
         catalogued_loose_content: None,
         refresh_generation: RefreshGeneration::INITIAL,
         snapshot_generation: Some(RefreshGeneration::INITIAL),

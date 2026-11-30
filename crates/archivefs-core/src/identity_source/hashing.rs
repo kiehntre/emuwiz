@@ -185,6 +185,10 @@ impl FileFingerprint {
         } else {
             metadata
         };
+        Self::from_metadata(path, &metadata)
+    }
+
+    fn from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }
@@ -196,8 +200,21 @@ impl FileFingerprint {
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|elapsed| elapsed.as_secs() as i64),
-            object: FileObjectStamp::of(&metadata),
+            object: FileObjectStamp::of(metadata),
         })
+    }
+
+    /// Whether `file`, already open, is the observed object and still has the
+    /// observed size and times. Asks the handle, never the path, so a path
+    /// that led elsewhere for a moment cannot answer for it. False where the
+    /// object cannot be identified.
+    pub(crate) fn describes_open(&self, file: &std::fs::File) -> bool {
+        self.object.is_some()
+            && file
+                .metadata()
+                .ok()
+                .and_then(|metadata| Self::from_metadata(&self.path, &metadata))
+                .is_some_and(|opened| opened == *self)
     }
 
     /// Whether this fingerprint still describes the file on disk.
@@ -213,9 +230,9 @@ impl FileFingerprint {
 /// that differs only in device and inode is no sign of a change either.
 /// A path that cannot be examined counts as weak.
 pub fn storage_is_weak(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    crate::recovery::prepared_media::filesystem_id(path).is_none()
-        || std::fs::metadata(path).map_or(true, |m| m.ctime() == 0 && m.ctime_nsec() == 0)
+    std::fs::metadata(path).map_or(true, |metadata| {
+        crate::recovery::prepared_media::metadata_is_weak(path, &metadata)
+    })
 }
 
 /// Whether reading `path` (or what it links to) reads network, FUSE or
@@ -228,6 +245,18 @@ pub fn is_remote(path: &Path) -> bool {
 
 fn on_network_filesystem(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: zeroed is a valid initial value for this plain C struct.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and `stats` is writable and sized.
+    let read = unsafe { libc::statfs(name.as_ptr(), &mut stats) };
+    read == 0 && is_network_type(stats.f_type as u32)
+}
+
+/// Whether a filesystem type `statfs` reports is a network one.
+pub(crate) fn is_network_type(kind: u32) -> bool {
     // NFS, SMB (three generations), 9P, Ceph, AFS, Coda.
     const NETWORK: &[u32] = &[
         0x6969,
@@ -239,14 +268,7 @@ fn on_network_filesystem(path: &Path) -> bool {
         0x5346_414f,
         0x7375_7245,
     ];
-    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: zeroed is a valid initial value for this plain C struct.
-    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `name` is NUL-terminated and `stats` is writable and sized.
-    let read = unsafe { libc::statfs(name.as_ptr(), &mut stats) };
-    read == 0 && NETWORK.contains(&(stats.f_type as u32))
+    NETWORK.contains(&kind)
 }
 
 /// A file on weak storage whose content this process has read in full.

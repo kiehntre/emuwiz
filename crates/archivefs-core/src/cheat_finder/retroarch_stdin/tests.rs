@@ -1935,6 +1935,55 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
     }
 }
 
+/// TEMPORARY (see `finder_refusal`): no session starts on a prepared copy, by
+/// any of its files or a link to one, and nothing is created; a game of the
+/// same kind elsewhere gets past this to the next check.
+#[test]
+fn a_session_is_refused_for_a_prepared_copy_only() {
+    use super::session::{FinderSession, FinderStartError};
+    use crate::recovery::prepared_media::{FINDER_REFUSAL, FINDER_STORES};
+    let (_lab, store, cue) = crate::recovery::prepared_copy_for_tests();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let track = std::fs::read_dir(cue.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != cue)
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("linked.bin");
+    std::os::unix::fs::symlink(&track, &link).unwrap();
+    for content in [&cue, &track, &link] {
+        let scratch = root.path().join("s");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.content = content.clone();
+        match FinderSession::start(launch) {
+            Err(FinderStartError::PreparedCopy(why)) => assert_eq!(why, FINDER_REFUSAL),
+            Err(other) => panic!("{}: {other}", content.display()),
+            Ok(_) => panic!("{} was started", content.display()),
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        std::fs::remove_dir(&scratch).unwrap();
+    }
+    // Not a prepared copy: past this check, to the missing runtime folder.
+    let scratch = root.path().join("s");
+    std::fs::create_dir(&scratch).unwrap();
+    let launch = test_launch(root.path(), &scratch, None);
+    assert!(matches!(
+        FinderSession::start(launch),
+        Err(FinderStartError::Bus(_))
+    ));
+    // And Play itself is not asked this.
+    assert_eq!(
+        crate::recovery::prepared_media::launch_refusal_in(
+            &FINDER_STORES.with(|stores| stores.borrow().clone().unwrap()),
+            &cue,
+        ),
+        None
+    );
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
+}
+
 #[test]
 fn a_hostile_seed_cannot_turn_the_network_on_or_leak_credentials() {
     let root = tempfile::tempdir().unwrap();
@@ -2522,6 +2571,81 @@ fn multi_file_games_are_refused_with_a_clear_message() {
     std::fs::create_dir(&scratch).unwrap();
     let launch = test_launch(root.path(), &scratch, None);
     assert!(super::session::prepare(&launch).is_ok());
+}
+
+/// PUAE opens files that can name a prepared copy by its full path. Whatever
+/// is chosen with it, nothing is copied and no session starts, by its plain or
+/// a versioned core file; a single disk image gets past this.
+#[test]
+fn puae_is_started_with_a_single_disk_image_only() {
+    use super::session::{FinderSession, FinderStartError, PUAE_SINGLE_FILES, prepare};
+    use crate::recovery::prepared_media::FINDER_STORES;
+    let (_lab, store, cue) = crate::recovery::prepared_copy_for_tests();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("s");
+    let setup = format!("cdimage0={}\n", cue.display());
+    let launch = |core: &str, name: &str| {
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.core = root.path().join("cores").join(core);
+        std::fs::write(&launch.core, b"core").unwrap();
+        std::fs::write(
+            root.path().join("cores/puae_libretro.info"),
+            "corename = \"PUAE\"\nsystemid = \"commodore_amiga\"\n",
+        )
+        .unwrap();
+        launch.content = root.path().join(name);
+        std::fs::write(&launch.content, &setup).unwrap();
+        launch
+    };
+    for core in [
+        "puae_libretro.so",
+        "puae_libretro.so.1",
+        "puae_libretro.so.1.2",
+    ] {
+        for name in [
+            "x.uae",
+            "x.UAE",
+            "x.zip",
+            "x.7z",
+            "x.rp9",
+            "x.lha",
+            "x.slave",
+            "x.info",
+            "x",
+            "x.adf.uae",
+        ] {
+            match FinderSession::start(launch(core, name)) {
+                Err(FinderStartError::Content(why)) => {
+                    assert!(why.contains(name) && why.contains("disk image"), "{why}");
+                }
+                Err(other) => panic!("{core} {name}: {other}"),
+                Ok(_) => panic!("{core} {name} was started"),
+            }
+            assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "{name}");
+        }
+        // Playlists and cue sheets elsewhere that name a prepared copy.
+        for name in ["x.m3u", "x.M3U", "x.cue", "x.ccd", "x.mds"] {
+            assert!(matches!(
+                FinderSession::start(launch(core, name)),
+                Err(FinderStartError::Scratch(_))
+            ));
+            assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "{name}");
+        }
+    }
+    for ext in PUAE_SINGLE_FILES {
+        prepare(&launch("puae_libretro.so", &format!("x.{ext}"))).unwrap();
+        prepare(&launch(
+            "puae_libretro.so",
+            &format!("x.{}", ext.to_uppercase()),
+        ))
+        .unwrap();
+    }
+    // Other cores are not asked this.
+    prepare(&launch("fuse_libretro.so", "x.zip")).unwrap();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
 }
 
 #[test]

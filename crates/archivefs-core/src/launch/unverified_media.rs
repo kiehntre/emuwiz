@@ -395,7 +395,7 @@ fn cartridge_leading_bytes(path: &Path, platform_id: &str) -> Option<Vec<u8>> {
         if !is_loose_cartridge_platform(platform) {
             return None;
         }
-        let mut archive = zip::ZipArchive::new(file).ok()?;
+        let mut archive = crate::zip_open::open_zip(file).ok()?;
         let member = select_zip_cartridge_member(&mut archive, platform, &mut 0).ok()?;
         let entry = archive.by_index(member.index).ok()?;
         entry
