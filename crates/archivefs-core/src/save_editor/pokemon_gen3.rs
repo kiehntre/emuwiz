@@ -493,7 +493,12 @@ impl SaveFormat for Gen3 {
         self.active(save)
             .into_iter()
             .flatten()
-            .map(|at| at..at + SECTOR)
+            // Not the footer: its id, signature and counter choose the slot.
+            .flat_map(|at| [at..at + FOOTER, at + FOOTER + 2..at + FOOTER + 4])
             .collect()
+    }
+
+    fn same_layout(&self, original: &[u8], next: &[u8]) -> bool {
+        self.active(original) == self.active(next)
     }
 }

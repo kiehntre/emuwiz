@@ -143,7 +143,7 @@ fn ff7() -> Vec<u8> {
     put(&mut card, save + 0xD7C, &500u32.to_le_bytes());
     put(&mut card, save + 0x255, &[8, 20, 18, 19, 17, 6, 14]);
     put(&mut card, save + 0x6FC, &[0xFF; 640]);
-    put(&mut card, save + 0x6FC, &(5u16 << 9 | 3).to_le_bytes());
+    put(&mut card, save + 0x6FC, &((5u16 << 9) | 3).to_le_bytes());
     // The Vincent record holding Sephiroth.
     let guest = save + 0x254 + 7 * 0x84;
     put(&mut card, guest, &[10, 50, 85, 72, 68, 70, 65, 46]);
@@ -236,7 +236,7 @@ fn unknown_blank_truncated_and_corrupt_files_are_refused() {
         SaveDocument::open(Vec::new()).unwrap_err(),
         OpenError::Blank
     );
-    let noise: Vec<u8> = (0..0x8000u32).map(|i| (i * 31 >> 3) as u8).collect();
+    let noise: Vec<u8> = (0..0x8000u32).map(|i| ((i * 31) >> 3) as u8).collect();
     assert_eq!(
         SaveDocument::open(noise).unwrap_err(),
         OpenError::Unsupported
@@ -390,6 +390,75 @@ fn comparing_two_saves_names_what_differs() {
     assert_eq!(diff::parse_hex("0x1F"), Some(31));
 }
 
+#[test]
+fn a_hex_edit_may_not_change_which_slot_or_file_the_game_loads() {
+    for at in [0xFF4usize, 0xFF8, 0xFFC] {
+        let mut document = SaveDocument::open(emerald()).unwrap();
+        assert!(document.set_byte(14 * 0x1000 + at, 0x77).is_err(), "{at:X}");
+        assert!(!document.is_changed());
+    }
+    // Two Zelda files; removing the first one's marker would lose it.
+    let mut save = zelda(false);
+    save.copy_within(0..0x500, 0x500);
+    let mut document = SaveDocument::open(save).unwrap();
+    assert!(document.set_byte(0x3E5, 0).is_err());
+    assert!(!document.is_changed());
+}
+
+#[test]
+fn a_value_that_disappears_or_changes_meaning_is_listed() {
+    let mut save = emerald();
+    let bag = 14 * 0x1000; // section 1 is the first sector of the newer slot
+    let key = 0xDEAD_BEEFu32 as u16;
+    put(&mut save, bag + 0x560, &68u16.to_le_bytes());
+    put(&mut save, bag + 0x562, &(5 ^ key).to_le_bytes());
+    gen3_fix(&mut save);
+    let open = || SaveDocument::open(save.clone()).unwrap();
+    let mut document = open();
+    document.set_byte(bag + 0x560, 0).unwrap();
+    let changes = document.changes();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.before == "5" && c.after == "not present")
+    );
+    let mut document = open();
+    document.set_byte(bag + 0x560, 69).unwrap();
+    let changes = document.changes();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.before.contains("item 68") && c.after.contains("item 69"))
+    );
+}
+
+#[test]
+fn a_repair_never_covers_a_zelda_file_with_an_intact_mirror() {
+    let mut save = zelda(false);
+    save.copy_within(0..0x500, 0x500);
+    save.copy_within(0x500..0xA00, 0x1400);
+    save[0x360] ^= 1; // file 1: no mirror, repairable alone
+    save[0x860] ^= 1; // file 2: intact mirror
+    assert!(matches!(
+        SaveDocument::open(save),
+        Err(OpenError::Damaged { .. })
+    ));
+}
+
+/// Recomputes both slots' section 1 checksums of a fixture.
+fn gen3_fix(save: &mut [u8]) {
+    for sector in 0..28 {
+        let at = sector * 0x1000;
+        if u16le(save, at + 0xFF4) == 1 {
+            let sum = save[at..at + 0xF80]
+                .chunks_exact(4)
+                .fold(0u32, |sum, word| sum.wrapping_add(u32le(word, 0)));
+            let sum = (sum >> 16).wrapping_add(sum) as u16;
+            put(save, at + 0xFF6, &sum.to_le_bytes());
+        }
+    }
+}
+
 struct Says(EmulatorQuiescence);
 
 impl QuiescenceProvider for Says {
@@ -501,6 +570,76 @@ fn replace_is_refused_when_unsafe_and_nothing_changes() {
         ))
     ));
     assert_eq!(fs::read(&scene.save).unwrap(), newer);
+}
+
+#[test]
+fn undo_takes_only_the_editors_own_receipts() {
+    let scene = scene();
+    let closed = Says(EmulatorQuiescence::Closed);
+    let found = commit::find(&scene.roots);
+    let mut opened = commit::read(&scene.save).unwrap();
+    opened.document.set("file.0.rupees", &number(9)).unwrap();
+    let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+    assert!(prepared.matches(&opened));
+    let receipt = commit::apply(&prepared, &scene.dirs, 1000, &closed)
+        .unwrap()
+        .receipt;
+    opened.document.set("file.0.rupees", &number(8)).unwrap();
+    assert!(
+        !prepared.matches(&opened),
+        "a preview never covers a later edit"
+    );
+    let written = fs::read(&scene.save).unwrap();
+    // The same journal entry as Saves & States would leave: another snapshot
+    // id, and the kind whose undo deletes the save.
+    for foreign in [
+        {
+            let mut r = receipt.clone();
+            r.snapshot_id = "1795995176-snapshot".into();
+            r
+        },
+        {
+            let mut r = receipt.clone();
+            r.target_was_missing = true;
+            r.pre_restore_target_sha256 = None;
+            r
+        },
+        {
+            let mut r = receipt.clone();
+            r.target_binding.game_identity = Some("game".into());
+            r
+        },
+    ] {
+        fs::write(&receipt.receipt_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert!(commit::undoable(&scene.save, &scene.dirs).is_none());
+        let error = commit::undo(&foreign, &closed).unwrap_err();
+        assert!(matches!(error, commit::CommitError::NotAnEditorReceipt));
+        assert!(!error.may_have_changed_the_save());
+        assert_eq!(fs::read(&scene.save).unwrap(), written);
+    }
+    // The editor's own one is offered again, and refused while it is running.
+    fs::write(&receipt.receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let own = commit::undoable(&scene.save, &scene.dirs).unwrap();
+    for state in [EmulatorQuiescence::Running, EmulatorQuiescence::Unknown] {
+        assert!(commit::undo(&own, &Says(state)).is_err());
+        assert_eq!(fs::read(&scene.save).unwrap(), written);
+    }
+    commit::undo(&own, &closed).unwrap();
+}
+
+#[test]
+fn errors_after_publication_are_never_called_unchanged() {
+    use crate::save_snapshots::SaveRestoreError as E;
+    let late = |e| commit::CommitError::Refused(e).may_have_changed_the_save();
+    assert!(late(E::Io {
+        path: PathBuf::new(),
+        detail: String::new()
+    }));
+    assert!(late(E::Refused(SaveRestoreRefusal::RollbackFailed)));
+    assert!(late(E::Refused(
+        SaveRestoreRefusal::PostWriteVerificationFailed
+    )));
+    assert!(!late(E::Refused(SaveRestoreRefusal::DestinationChanged)));
 }
 
 #[test]

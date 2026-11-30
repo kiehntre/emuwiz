@@ -187,33 +187,41 @@ impl SaveFormat for Lttp {
             return Probe::No;
         }
         let mut any = false;
+        let mut damaged: Option<(String, bool)> = None;
         for index in 0..FILES {
             let file = &save[slot(index)];
             if !marked(file) {
                 continue;
             }
-            if !good(file) {
-                let mirror_good = good(&save[mirror(index)]);
-                return Probe::Damaged {
-                    reason: if mirror_good {
-                        format!(
-                            "file {} has a wrong checksum, but its mirror is intact and the game \
-                             restores it when the save is loaded",
-                            index + 1
-                        )
-                    } else {
-                        format!("file {} has a wrong checksum", index + 1)
-                    },
-                    repairable: !mirror_good && health_ok(file),
-                };
-            }
-            if !health_ok(file) {
-                return Probe::Damaged {
-                    reason: format!("file {} has impossible health values", index + 1),
-                    repairable: false,
-                };
-            }
             any = true;
+            let (reason, repairable) = if !good(file) {
+                if good(&save[mirror(index)]) {
+                    let reason = format!(
+                        "file {} has a wrong checksum, but its mirror is intact and the game \
+                         restores it when the save is loaded",
+                        index + 1
+                    );
+                    (reason, false)
+                } else {
+                    let reason = format!("file {} has a wrong checksum", index + 1);
+                    (reason, health_ok(file))
+                }
+            } else if !health_ok(file) {
+                let reason = format!("file {} has impossible health values", index + 1);
+                (reason, false)
+            } else {
+                continue;
+            };
+            // A repair covers the whole save, so one file that must not be
+            // repaired rules it out.
+            match &damaged {
+                Some((_, true)) if !repairable => damaged = Some((reason, false)),
+                Some(_) => {}
+                None => damaged = Some((reason, repairable)),
+            }
+        }
+        if let Some((reason, repairable)) = damaged {
+            return Probe::Damaged { reason, repairable };
         }
         if any { Probe::Valid } else { Probe::No }
     }

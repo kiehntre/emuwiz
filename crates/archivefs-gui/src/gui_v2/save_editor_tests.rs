@@ -176,3 +176,63 @@ fn an_unsupported_file_is_refused_in_plain_words() {
     assert!(scene.state.opened.is_none());
     assert!(visible(&mut scene).contains("does not recognise this"));
 }
+
+#[test]
+fn a_write_that_may_have_happened_is_never_called_unchanged() {
+    assert_eq!(
+        failed_write("Not replaced", (false, "x".into())).0,
+        Notice::NotDone
+    );
+    let (notice, text) = failed_write("Not replaced", (true, "x".into()));
+    assert_eq!(notice, Notice::Check);
+    assert!(!text.contains("Not replaced") && text.contains("restore-backups"));
+}
+
+#[test]
+fn an_edit_withdraws_the_confirmation() {
+    let mut scene = scene();
+    opened(&mut scene);
+    let edit = |scene: &mut Scene, value| {
+        let document = &mut scene.state.opened.as_mut().unwrap().document;
+        let result = document.set("file.0.rupees", &Value::Number(value));
+        scene.state.edited(result);
+    };
+    edit(&mut scene, 5);
+    scene.state.preview(&scene.ctx.clone());
+    // Edited while the check was running.
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    document.set("file.0.rupees", &Value::Number(6)).unwrap();
+    wait(&mut scene);
+    assert!(scene.state.prepared.is_none());
+    scene.state.preview(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(scene.state.prepared.is_some(), "{:?}", scene.state.message);
+    edit(&mut scene, 7);
+    assert!(scene.state.prepared.is_none());
+    assert!(!visible(&mut scene).contains("Replace this save?"));
+    assert_eq!(fs::read(&scene.save).unwrap(), zelda());
+}
+
+#[test]
+fn the_save_state_warning_is_shown_before_and_at_confirmation() {
+    let mut scene = scene();
+    opened(&mut scene);
+    let warned = |scene: &mut Scene| {
+        let text = visible(scene)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.contains("Older save states may overwrite your edited save.")
+            && text.contains("the game's own Continue or Load menu.")
+            && text.contains("Automatic save-state loading can also cause this.")
+    };
+    assert!(!warned(&mut scene), "nothing to commit yet");
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let result = document.set("file.0.rupees", &Value::Number(5));
+    scene.state.edited(result);
+    assert!(warned(&mut scene), "beside the commit buttons");
+    scene.state.preview(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(scene.state.prepared.is_some());
+    assert!(warned(&mut scene), "at the confirmation");
+}

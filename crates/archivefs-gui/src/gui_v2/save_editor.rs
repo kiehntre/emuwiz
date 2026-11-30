@@ -21,12 +21,32 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+const SAVE_STATE_WARNING: &str = "Older save states may overwrite your edited save. After editing, \
+start the game normally and load your progress using the game's own Continue or Load menu. \
+Automatic save-state loading can also cause this.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
     Values,
     Hex,
     Compare,
+}
+
+/// What a finished action did, so a message never claims more than is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    Done,
+    /// The file may have been written; it has to be looked at.
+    Check,
+    NotDone,
+}
+
+/// A failed write: `true` when the live save may have changed.
+type Failure = (bool, String);
+
+fn failure(error: save_editor::commit::CommitError) -> Failure {
+    (error.may_have_changed_the_save(), error.to_string())
 }
 
 enum Outcome {
@@ -38,8 +58,8 @@ enum Outcome {
     ),
     Compared(PathBuf, Result<Box<Compared>, String>),
     Prepared(Result<Box<Prepared>, String>),
-    Applied(Result<Box<Applied>, String>),
-    Undone(Result<bool, String>),
+    Applied(Result<Box<Applied>, Failure>),
+    Undone(Result<bool, Failure>),
     Exported(Result<PathBuf, String>),
 }
 
@@ -67,7 +87,7 @@ pub(super) struct State {
     typing: BTreeMap<String, String>,
     hex_offset: String,
     hex_value: String,
-    message: Option<(bool, String)>,
+    message: Option<(Notice, String)>,
 }
 
 impl State {
@@ -154,7 +174,7 @@ impl State {
         };
         let found = self.found.clone();
         match self.dirs() {
-            Err(error) => self.message = Some((false, error)),
+            Err(error) => self.message = Some((Notice::NotDone, error)),
             Ok(dirs) => self.start(ctx, "Checking the save is safe to replace…", move || {
                 Outcome::Prepared(
                     commit::prepare(&opened, &found, &dirs, &default_closure_observer())
@@ -170,6 +190,13 @@ impl State {
         let Some(prepared) = self.prepared.take() else {
             return;
         };
+        if !self
+            .opened
+            .as_ref()
+            .is_some_and(|open| prepared.matches(open))
+        {
+            return;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
@@ -177,7 +204,7 @@ impl State {
             Outcome::Applied(
                 commit::apply(&prepared, &dirs, now, &default_closure_observer())
                     .map(Box::new)
-                    .map_err(|error| error.to_string()),
+                    .map_err(failure),
             )
         });
     }
@@ -187,10 +214,7 @@ impl State {
             return;
         };
         self.start(ctx, "Putting the previous save back…", move || {
-            Outcome::Undone(
-                commit::undo(&receipt, &default_closure_observer())
-                    .map_err(|error| error.to_string()),
-            )
+            Outcome::Undone(commit::undo(&receipt, &default_closure_observer()).map_err(failure))
         });
     }
 
@@ -212,7 +236,7 @@ impl State {
         self.prepared = None;
         self.message = match result {
             Ok(()) => None,
-            Err(error) => Some((false, format!("Not changed: {error}."))),
+            Err(error) => Some((Notice::NotDone, format!("Not changed: {error}."))),
         };
     }
 
@@ -224,7 +248,10 @@ impl State {
             Err(TryRecvError::Disconnected) => {
                 self.job = None;
                 self.busy = None;
-                self.message = Some((false, "The save worker stopped. Try again.".into()));
+                self.message = Some((
+                    Notice::NotDone,
+                    "The save worker stopped. Try again.".into(),
+                ));
                 return;
             }
         };
@@ -241,68 +268,80 @@ impl State {
                     Ok(opened) => self.opened = Some(opened),
                     Err(error) => {
                         self.opened = None;
-                        self.message = Some((false, format!("{}: {error}", path.display())));
+                        let text = format!("{}: {error}", path.display());
+                        self.message = Some(match self.message.take() {
+                            Some((notice, earlier)) => (notice, format!("{earlier} {text}")),
+                            None => (Notice::NotDone, text),
+                        });
                     }
                 }
             }
             Outcome::Compared(path, result) => match result {
                 Ok(compared) => self.compared = Some((path, compared)),
-                Err(error) => self.message = Some((false, error)),
+                Err(error) => self.message = Some((Notice::NotDone, error)),
             },
             Outcome::Prepared(result) => match result {
-                Ok(prepared) => self.prepared = Some(prepared),
+                // An edit made meanwhile makes the preview worthless.
+                Ok(prepared) => {
+                    self.prepared = Some(prepared).filter(|ready| {
+                        self.opened.as_ref().is_some_and(|open| ready.matches(open))
+                    });
+                }
                 Err(error) => {
-                    self.message = Some((false, format!("Nothing was written: {error}.")))
+                    self.message = Some((Notice::NotDone, format!("Nothing was written: {error}.")))
                 }
             },
-            Outcome::Applied(result) => match result {
-                Ok(applied) => {
-                    self.message = Some((
-                        !applied.opened_meanwhile,
-                        if applied.opened_meanwhile {
-                            "The save was replaced, but a program may have opened it at the same \
-                             moment. Close it and check the save; Undo is still available."
-                                .into()
-                        } else {
-                            "The save was replaced. The previous save is backed up and Undo is \
-                             available."
-                                .to_string()
-                        },
-                    ));
+            Outcome::Applied(result) => {
+                let failed = result.as_ref().is_err_and(|(changed, _)| !changed);
+                self.message = Some(match result {
+                    Ok(applied) if applied.opened_meanwhile => (
+                        Notice::Check,
+                        "The save was replaced, but a program may have opened it at the same \
+                         moment. Close it and check the save. Undo is offered below while the file \
+                         still holds exactly what EmuWiz wrote; the previous save is backed up."
+                            .into(),
+                    ),
+                    Ok(_) => (
+                        Notice::Done,
+                        "The save was replaced. The previous save is backed up and Undo is \
+                         available."
+                            .into(),
+                    ),
+                    Err(error) => failed_write("The save was not replaced", error),
+                });
+                if !failed {
                     self.reopen(ctx);
                 }
-                Err(error) => {
-                    self.message = Some((false, format!("The save was not replaced: {error}.")));
-                }
-            },
-            Outcome::Undone(result) => match result {
-                Ok(opened_meanwhile) => {
-                    self.message = Some((
-                        !opened_meanwhile,
-                        if opened_meanwhile {
-                            "The previous save is back, but a program may have opened it at the \
-                             same moment. Close it and check the save."
-                        } else {
-                            "The previous save is back, exactly as it was."
-                        }
-                        .into(),
-                    ));
+            }
+            Outcome::Undone(result) => {
+                let failed = result.as_ref().is_err_and(|(changed, _)| !changed);
+                self.message = Some(match result {
+                    Ok(true) => (
+                        Notice::Check,
+                        "The previous save is back, but a program may have opened it at the same \
+                         moment. Close it and check the save."
+                            .into(),
+                    ),
+                    Ok(false) => (
+                        Notice::Done,
+                        "The previous save is back, exactly as it was.".into(),
+                    ),
+                    Err(error) => failed_write("Undo changed nothing", error),
+                });
+                if !failed {
                     self.reopen(ctx);
                 }
-                Err(error) => {
-                    self.message = Some((false, format!("Undo changed nothing: {error}.")));
-                }
-            },
+            }
             Outcome::Exported(result) => {
                 self.message = Some(match result {
                     Ok(path) => (
-                        true,
+                        Notice::Done,
                         format!(
                             "Edited copy written and checked: {}. The original was not changed.",
                             path.display()
                         ),
                     ),
-                    Err(error) => (false, format!("No copy was made: {error}.")),
+                    Err(error) => (Notice::NotDone, format!("No copy was made: {error}.")),
                 });
             }
         }
@@ -318,6 +357,20 @@ impl State {
         self.opened
             .as_ref()
             .is_some_and(|opened| opened.document.is_changed())
+    }
+}
+
+fn failed_write(nothing: &str, (changed, error): Failure) -> (Notice, String) {
+    if changed {
+        (
+            Notice::Check,
+            format!(
+                "EmuWiz could not confirm the result: {error}. Check the save before starting the \
+                 emulator; the previous save is kept in EmuWiz's restore-backups folder."
+            ),
+        )
+    } else {
+        (Notice::NotDone, format!("{nothing}: {error}."))
     }
 }
 
@@ -404,11 +457,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
 }
 
 fn message(ui: &mut egui::Ui, state: &State) {
-    if let Some((ok, text)) = &state.message {
-        let (title, tone) = if *ok {
-            ("Done", StatusTone::Success)
-        } else {
-            ("Not done", StatusTone::Blocked)
+    if let Some((notice, text)) = &state.message {
+        let (title, tone) = match notice {
+            Notice::Done => ("Done", StatusTone::Success),
+            Notice::Check => ("Check the save", StatusTone::Warning),
+            Notice::NotDone => ("Not done", StatusTone::Blocked),
         };
         banner(ui, title, text, tone);
     }
@@ -498,7 +551,7 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 }
             });
     }
-    if let Some((id, value)) = edit {
+    if let Some((id, value)) = edit.filter(|_| idle) {
         let result = opened.document.set(&id, &value);
         state.edited(result);
     }
@@ -596,6 +649,7 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     hex_rows(ui, opened.document.working(), "save_editor_hex", &changed);
     if let Some((offset, value)) = set {
         let result = opened.document.set_byte(offset, value);
+        state.typing.clear();
         state.edited(result);
     }
 }
@@ -711,6 +765,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     }
     ui.strong("Proposed changes");
     change_table(ui, &changes, "Original", "Proposed");
+    banner(ui, "Save states", SAVE_STATE_WARNING, StatusTone::Warning);
     let path = opened.path.clone();
     let refusals = state.prepared.as_ref().map(|prepared| prepared.refusals());
     match refusals {

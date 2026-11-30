@@ -16,8 +16,8 @@ use crate::persistent_state_inventory::StateEmulator;
 use crate::save_continuity::discover::{DiscoveryOptions, DiscoveryRoots, discover};
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
-    SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveSnapshotRequest,
-    SaveTargetBinding, build_single_file_restore_preflight, create_snapshot,
+    SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveRestoreRefusal, SaveSnapshot,
+    SaveSnapshotRequest, SaveTargetBinding, build_single_file_restore_preflight, create_snapshot,
     default_single_file_restore_roots,
     history::restore_quiescence,
     list_single_file_restore_receipts,
@@ -37,6 +37,8 @@ pub enum CommitError {
     ExportOnly,
     NotARetroArchSave,
     ChangedOnDisk,
+    /// The receipt belongs to another EmuWiz feature, or has no backup.
+    NotAnEditorReceipt,
     Refused(SaveRestoreError),
     Export(CardError),
 }
@@ -57,12 +59,43 @@ impl std::fmt::Display for CommitError {
             Self::ChangedOnDisk => f.write_str(
                 "the save changed on disk after you opened it. Open it again before editing",
             ),
+            Self::NotAnEditorReceipt => f.write_str(
+                "that restore was not made by the Save Editor. Undo it in Saves & States",
+            ),
             Self::Refused(error) => error.fmt(f),
             Self::Export(error) => error.fmt(f),
         }
     }
 }
 impl std::error::Error for CommitError {}
+
+impl CommitError {
+    /// Whether the live save may have been written before this error: a plain
+    /// refusal happens first, anything later must be checked by reading it.
+    pub fn may_have_changed_the_save(&self) -> bool {
+        match self {
+            Self::Refused(SaveRestoreError::Refused(reason)) => matches!(
+                reason,
+                SaveRestoreRefusal::RollbackFailed
+                    | SaveRestoreRefusal::PostWriteVerificationFailed
+            ),
+            Self::Refused(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Marks this editor's snapshots, so its Undo never takes another feature's
+/// receipt from the shared journal.
+const SNAPSHOT_PREFIX: &str = "save-editor-";
+
+fn is_editor_receipt(receipt: &SaveRestoreReceipt) -> bool {
+    receipt.snapshot_id.starts_with(SNAPSHOT_PREFIX)
+        && receipt.target_binding.game_identity.is_none()
+        && !receipt.target_was_missing
+        && receipt.pre_restore_target_sha256.is_some()
+        && receipt.backup_snapshot_path.is_some()
+}
 
 /// Where edited saves are staged, backed up and journalled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,11 +233,18 @@ pub fn export(opened: &Opened, destination: &Path) -> Result<(), CommitError> {
 pub struct Prepared {
     snapshot: SaveSnapshot,
     pub preflight: SaveRestorePreflight,
+    edited_sha256: String,
     /// Removed again when this is dropped; the backup is kept elsewhere.
     _staging: tempfile::TempDir,
 }
 
 impl Prepared {
+    /// Whether this is still exactly what `opened` proposes.
+    pub fn matches(&self, opened: &Opened) -> bool {
+        self.snapshot.manifest.original_save_path == opened.path
+            && self.edited_sha256 == sha256_hex(opened.document.working())
+    }
+
     /// Why it cannot be replaced right now, in plain words.
     pub fn refusals(&self) -> Vec<String> {
         self.preflight
@@ -262,7 +302,14 @@ pub fn prepare(
         platform: Some(known.platform.to_string()),
         storage_root: staging.path().join("snapshot"),
         available_space_bytes: None,
-        snapshot_id: None,
+        snapshot_id: Some(format!(
+            "{SNAPSHOT_PREFIX}{}",
+            staging
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        )),
         now_unix_seconds: None,
         // The staged copy is EmuWiz's own; the live file is checked below.
         emulator_use: EmulatorUseStatus::NotDetected,
@@ -278,6 +325,7 @@ pub fn prepare(
     Ok(Prepared {
         snapshot,
         preflight,
+        edited_sha256: sha256_hex(bytes),
         _staging: staging,
     })
 }
@@ -322,7 +370,8 @@ pub fn undoable(path: &Path, dirs: &Dirs) -> Option<SaveRestoreReceipt> {
     list_single_file_restore_receipts(&dirs.receipts, &dirs.backups)
         .into_iter()
         .find(|receipt| {
-            receipt.target_binding.target_path == path
+            is_editor_receipt(receipt)
+                && receipt.target_binding.target_path == path
                 && receipt.rollback_eligible
                 && receipt.post_restore_actual_sha256 == current
                 && receipt.pre_restore_target_sha256.as_deref() != Some(current.as_str())
@@ -334,6 +383,9 @@ pub fn undo(
     receipt: &SaveRestoreReceipt,
     observer: &dyn QuiescenceProvider,
 ) -> Result<bool, CommitError> {
+    if !is_editor_receipt(receipt) {
+        return Err(CommitError::NotAnEditorReceipt);
+    }
     undo_single_file_guarded(receipt, StateEmulator::RetroArch, observer)
         .map(|done| done.opened_during_undo)
         .map_err(CommitError::Refused)

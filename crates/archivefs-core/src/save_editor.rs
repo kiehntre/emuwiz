@@ -160,6 +160,10 @@ trait SaveFormat: Sync {
     fn editable(&self, save: &[u8]) -> Vec<Range<usize>> {
         std::iter::once(0..save.len()).collect()
     }
+    /// Whether the game would still load the same part of the save.
+    fn same_layout(&self, _original: &[u8], _next: &[u8]) -> bool {
+        true
+    }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
         false
@@ -470,7 +474,20 @@ impl SaveDocument {
             return Err(EditError::OutsideEditableArea);
         }
         match self.format.probe(next) {
-            Probe::Valid => Ok(()),
+            Probe::Valid => {
+                let names = |save: &[u8]| {
+                    let sums = self.format.checksums(save).into_iter();
+                    sums.map(|sum| sum.name).collect::<Vec<_>>()
+                };
+                if names(&self.original) != names(next)
+                    || !self.format.same_layout(&self.original, next)
+                {
+                    return Err(EditError::InvalidResult(
+                        "the game would load a different save file or slot".into(),
+                    ));
+                }
+                Ok(())
+            }
             Probe::No => Err(EditError::InvalidResult(
                 "the game would no longer recognise it".into(),
             )),
@@ -496,23 +513,11 @@ impl SaveDocument {
         if !self.is_changed() {
             return Vec::new();
         }
-        let mut changes = Vec::new();
-        let before = match self.format.probe(&self.original) {
-            Probe::Valid => self.format.fields(&self.original),
+        // A damaged original has no values to compare with.
+        let mut changes = match self.format.probe(&self.original) {
+            Probe::Valid => field_changes(&self.format.fields(&self.original), &self.fields()),
             _ => Vec::new(),
         };
-        for new in self.fields() {
-            if let Some(old) = before.iter().find(|old| old.id == new.id)
-                && old.value != new.value
-            {
-                changes.push(Change {
-                    group: new.group.clone(),
-                    label: new.label.clone(),
-                    before: old.display(),
-                    after: new.display(),
-                });
-            }
-        }
         let after = self.format.checksums(&self.working);
         for (old, new) in self.format.checksums(&self.original).iter().zip(&after) {
             if old.stored != new.stored {
@@ -543,28 +548,40 @@ pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<C
     if left.info().id != right.info().id {
         return None;
     }
-    let (a, b) = (left.fields(), right.fields());
-    let ids = a.iter().chain(&b).map(|field| &field.id);
+    Some(field_changes(&left.fields(), &right.fields()))
+}
+
+/// Every value that differs, including those only one side has and those
+/// whose meaning changed (another item in the same bag slot).
+fn field_changes(a: &[Field], b: &[Field]) -> Vec<Change> {
     let mut seen = BTreeSet::new();
     let mut changes = Vec::new();
-    for id in ids {
-        if !seen.insert(id) {
+    for field in a.iter().chain(b) {
+        if !seen.insert(&field.id) {
             continue;
         }
-        let old = a.iter().find(|field| &field.id == id);
-        let new = b.iter().find(|field| &field.id == id);
-        let show = |field: Option<&Field>| field.map_or("not present".to_string(), Field::display);
-        if old.map(|f| &f.value) != new.map(|f| &f.value) {
-            let any = old.or(new).expect("the id came from one side");
-            changes.push(Change {
-                group: any.group.clone(),
-                label: any.label.clone(),
-                before: show(old),
-                after: show(new),
-            });
+        let old = a.iter().find(|other| other.id == field.id);
+        let new = b.iter().find(|other| other.id == field.id);
+        let same_name = match (old, new) {
+            (Some(old), Some(new)) => old.label == new.label && old.group == new.group,
+            _ => true,
+        };
+        if same_name && old.map(|f| &f.value) == new.map(|f| &f.value) {
+            continue;
         }
+        let show = |side: Option<&Field>| match side {
+            None => "not present".to_string(),
+            Some(side) if same_name => side.display(),
+            Some(side) => format!("{}, {}: {}", side.group, side.label, side.display()),
+        };
+        changes.push(Change {
+            group: field.group.clone(),
+            label: field.label.clone(),
+            before: show(old),
+            after: show(new),
+        });
     }
-    Some(changes)
+    changes
 }
 
 // --- small byte helpers shared by the formats -----------------------------
