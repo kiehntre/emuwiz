@@ -226,6 +226,15 @@ pub fn run() -> eframe::Result<()> {
             },
         );
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == archivefs_core::save_library::disc_check::HELPER_ARGUMENT)
+    {
+        let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(
+            archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
+        );
+    }
     crate::init_logging();
     let args: Vec<_> = std::env::args_os().collect();
     if args.iter().any(|arg| arg == "--measure-library") {

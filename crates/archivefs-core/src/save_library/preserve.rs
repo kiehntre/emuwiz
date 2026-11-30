@@ -10,6 +10,7 @@
 //! nothing is written into a folder an emulator keeps saves in.
 
 use super::states::open_plain;
+use super::storage::{Mounts, Storage};
 use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -191,8 +192,14 @@ fn require_outside(destination: &Path, save_folders: &[PathBuf]) -> Result<(), C
         return Err(refused("the destination is not a plain path"));
     }
     let real = real.join(rest);
+    let mounts = Mounts::live();
     for folder in save_folders {
-        let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+        // One on remote storage is compared without touching it.
+        let folder = if mounts.place(folder).storage == Storage::Local {
+            fs::canonicalize(folder).unwrap_or_else(|_| folder.clone())
+        } else {
+            mounts.resolved(folder)
+        };
         if real.starts_with(&folder) {
             return Err(refused(format!(
                 "{} is where an emulator keeps its saves; choose another folder",

@@ -245,8 +245,10 @@ impl Links {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscCheck {
+    /// Not part of a reader's answer.
+    #[serde(skip)]
     pub path: PathBuf,
     pub code: String,
     /// Where the file was while it was read.

@@ -6,7 +6,6 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_LINKS: usize = 40;
@@ -44,13 +43,15 @@ impl Storage {
 }
 
 /// A path's storage and, unless local, the one mount it is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub storage: Storage,
     /// Set while the path is on a mount that is not local. The kernel does
     /// not give a later mount of the same folder the same id while this one
     /// lives.
     pub mount_id: Option<u64>,
+    /// Nothing is there: either it never was, or its storage is not connected.
+    pub absent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,24 +122,39 @@ impl Mounts {
     /// Follows `path` one name at a time, looking only at names that are
     /// themselves on local storage.
     pub fn place(&self, path: &Path) -> Place {
-        let unknown = Place {
+        self.follow(path).0
+    }
+
+    /// `path` with its links followed as far as that needs local storage
+    /// only; the rest as it is spelt.
+    pub fn resolved(&self, path: &Path) -> PathBuf {
+        self.follow(path).1
+    }
+
+    fn follow(&self, path: &Path) -> (Place, PathBuf) {
+        let mut place = Place {
             storage: Storage::Unknown,
             mount_id: None,
+            absent: false,
         };
         if !path.is_absolute() {
-            return unknown;
+            return (place, path.to_path_buf());
         }
         let mut at = PathBuf::from("/");
         let mut left: Vec<OsString> = names(path);
         let mut links = 0;
+        let whole = |at: &Path, left: &[OsString]| {
+            let mut whole = at.to_path_buf();
+            whole.extend(left.iter().rev());
+            whole
+        };
         loop {
             match self.on(&at) {
-                None => return unknown,
+                None => return (place, whole(&at, &left)),
                 Some(mount) if mount.storage != Storage::Local => {
-                    return Place {
-                        storage: mount.storage,
-                        mount_id: Some(mount.id),
-                    };
+                    place.storage = mount.storage;
+                    place.mount_id = Some(mount.id);
+                    return (place, whole(&at, &left));
                 }
                 Some(_) => {}
             }
@@ -156,28 +172,78 @@ impl Mounts {
                 at = next;
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&next) else {
-                return unknown;
-            };
-            if meta.file_type().is_symlink() {
-                links += 1;
-                let Ok(target) = fs::read_link(&next) else {
-                    return unknown;
-                };
-                if links > MAX_LINKS {
-                    return unknown;
+            let target = fs::symlink_metadata(&next).and_then(|meta| {
+                meta.file_type()
+                    .is_symlink()
+                    .then(|| fs::read_link(&next))
+                    .transpose()
+            });
+            match target {
+                Ok(None) => at = next,
+                Ok(Some(target)) if links < MAX_LINKS => {
+                    links += 1;
+                    if target.is_absolute() {
+                        at = PathBuf::from("/");
+                    }
+                    left.extend(names(&target));
                 }
-                if target.is_absolute() {
-                    at = PathBuf::from("/");
+                Ok(Some(_)) => return (place, whole(&next, &left)),
+                Err(error) => {
+                    place.absent = error.kind() == std::io::ErrorKind::NotFound;
+                    return (place, whole(&next, &left));
                 }
-                left.extend(names(&target));
-                continue;
             }
-            at = next;
         }
-        Place {
-            storage: Storage::Local,
-            mount_id: None,
+        place.storage = Storage::Local;
+        (place, at)
+    }
+}
+
+/// Decides what may be read without being asked: local storage only. The
+/// mount table is read again for every question.
+#[derive(Debug, Clone, Default)]
+pub struct Guard {
+    /// A fixed table (tests); otherwise the kernel's, as it is now.
+    pub fixed: Option<Mounts>,
+}
+
+impl Guard {
+    pub fn mounts(&self) -> Mounts {
+        self.fixed.clone().unwrap_or_else(Mounts::live)
+    }
+
+    pub fn place(&self, path: &Path) -> Place {
+        match &self.fixed {
+            Some(mounts) => mounts.place(path),
+            None => Mounts::live().place(path),
+        }
+    }
+
+    pub fn is_local(&self, path: &Path) -> bool {
+        self.place(path).storage == Storage::Local
+    }
+
+    /// For a save the person acts on: it may have moved since it was listed.
+    pub fn require_local(&self, path: &Path) -> Result<(), String> {
+        let place = self.place(path);
+        if place.storage == Storage::Local {
+            return Ok(());
+        }
+        Err(format!(
+            "{} was not read: {}",
+            path.display(),
+            place.because()
+        ))
+    }
+}
+
+impl Place {
+    /// Why a save here is not read.
+    pub fn because(&self) -> &'static str {
+        match (self.storage, self.absent) {
+            (Storage::Remote, _) => "it is on remote-backed storage (network or mounted archive)",
+            (_, true) => "nothing is there now; its storage may not be connected",
+            _ => "EmuWiz cannot tell what storage it is on",
         }
     }
 }
@@ -244,7 +310,8 @@ mod tests {
             of("plain name/x.chd"),
             Place {
                 storage: Storage::Remote,
-                mount_id: Some(2)
+                mount_id: Some(2),
+                absent: false
             }
         );
         assert_eq!(of("link.chd").storage, Storage::Remote);
@@ -260,6 +327,15 @@ mod tests {
         assert_eq!(
             mounts.place(Path::new("relative.chd")).storage,
             Storage::Unknown
+        );
+        assert!(of("ratarmount/gone.chd").absent && !of("odd/a.chd").absent);
+        assert_eq!(
+            mounts.resolved(&root.join("link.chd")),
+            root.join("plain name/x.chd")
+        );
+        assert_eq!(
+            mounts.resolved(&root.join("plain name/a/b")),
+            root.join("plain name/a/b")
         );
         // Without the mount, the same path is an ordinary absent file.
         let unmounted = Mounts::parse(line(1, 1, Path::new("/"), "ext4", "/dev/a").as_bytes());

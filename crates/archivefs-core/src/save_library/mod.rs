@@ -18,6 +18,7 @@
 //! Other emulators: a source only has to yield [`SaveEntry`] values. Nothing
 //! after [`load`] knows which emulator wrote them.
 
+use self::storage::{Guard, Storage};
 use crate::memory_card_manager::{
     self as cards, CardFormat, CardHealth, CardPlatform,
     discovery::{self, FoundCard},
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 pub mod associate;
 pub mod catalogue;
+pub mod disc_check;
 pub mod preserve;
 pub mod states;
 pub mod storage;
@@ -73,12 +75,14 @@ pub struct SearchRoots {
     /// Stand-ins for home, config and data, for the standard card folders
     /// (RetroArch and RPCS3 included).
     pub standard: Option<(PathBuf, PathBuf, PathBuf)>,
-    /// Also ask EmuWiz's own emulator configuration for card folders.
-    pub configured: bool,
+    /// RPCS3 storage folders (`dev_hdd0`), which hold PS1 Classics' cards.
+    pub rpcs3_storage: Vec<PathBuf>,
     /// Copies of PCSX2's `GameIndex.yaml`, which names games by disc code.
     pub game_indexes: Vec<PathBuf>,
     /// RetroArch settings folders, for what its playlists and database say.
     pub retroarch_configs: Vec<PathBuf>,
+    /// Nothing outside local storage is listed or read.
+    pub guard: Guard,
 }
 
 impl SearchRoots {
@@ -121,6 +125,12 @@ impl SearchRoots {
                 _ => false,
             };
         }
+        let rpcs3_storage = found
+            .rpcs3
+            .iter()
+            .flat_map(|discovery| &discovery.profiles)
+            .map(|profile| profile.dev_hdd0_path.clone())
+            .collect();
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|home| home.is_absolute());
@@ -162,7 +172,8 @@ impl SearchRoots {
                 .map(|(emulator, root)| EmulatorProfile { emulator, root })
                 .collect(),
             standard,
-            configured: true,
+            rpcs3_storage,
+            guard: Guard::default(),
             game_indexes,
         }
     }
@@ -171,6 +182,9 @@ impl SearchRoots {
 /// The folder an executable keeps its data in when `marker` sits beside it
 /// (a portable install). Follows the link a launcher name usually is.
 fn portable_folder(executable: &Path, marker: &str) -> Option<PathBuf> {
+    if !Guard::default().is_local(executable) {
+        return None;
+    }
     let real = fs::canonicalize(executable).ok()?;
     let folder = real.parent()?;
     fs::metadata(folder.join(marker))
@@ -249,6 +263,8 @@ pub struct SaveLibrary {
     /// What RetroArch knows about the disc codes seen here. Suggestions only.
     #[serde(skip)]
     pub catalogue: catalogue::Catalogue,
+    /// Save folders left alone for the storage they are on.
+    pub skipped: Vec<SkippedFolder>,
     /// What could not be read, in plain words.
     pub problems: Vec<String>,
 }
@@ -261,48 +277,131 @@ pub fn plain_code(code: &str) -> String {
         .collect()
 }
 
+/// A save folder that was not looked into.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SkippedFolder {
+    pub path: PathBuf,
+    /// Whose, for example `RetroArch save folder`.
+    pub what: String,
+    pub storage: Storage,
+    pub because: &'static str,
+}
+
+impl SaveLibrary {
+    /// Whether a save folder may be looked into. If not, says so in
+    /// [`Self::skipped`], except that an unset folder that is simply not
+    /// there (`chosen` false) is not worth a word.
+    fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
+        let place = guard.place(path);
+        if place.storage == Storage::Local {
+            return true;
+        }
+        if (chosen || !place.absent) && !self.skipped.iter().any(|known| known.path == path) {
+            self.skipped.push(SkippedFolder {
+                path: path.to_path_buf(),
+                what: what.to_string(),
+                storage: place.storage,
+                because: place.because(),
+            });
+        }
+        false
+    }
+}
+
 /// Finds and reads every save and state under `roots`. Read-only.
 pub fn load(roots: &SearchRoots) -> SaveLibrary {
     let mut library = SaveLibrary::default();
     let mut found: Vec<FoundCard> = Vec::new();
     let mut state_folders: BTreeSet<(StateEmulator, PathBuf)> = BTreeSet::new();
 
+    let guard = &roots.guard;
+    // Whatever else is on the way: the standard folders, and items in any
+    // folder that are links or mounts of their own.
+    let refused = std::cell::RefCell::new(BTreeSet::new());
+    let allowed = |path: &Path| {
+        let place = guard.place(path);
+        if place.storage != Storage::Local && !place.absent {
+            refused
+                .borrow_mut()
+                .insert((path.to_path_buf(), place.storage, place.because()));
+        }
+        place.storage == Storage::Local
+    };
+    let mut duckstation_unclear = false;
     for profile in &roots.profiles {
-        if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
+        let label = profile.emulator.label();
+        if !library.may_read(guard, &profile.root, &format!("{label} folder"), false)
+            || !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir())
+        {
             continue;
         }
-        match profile_folders(profile) {
-            Ok((card_folder, state_folder)) => {
-                found.extend(discovery::find_cards_in(
-                    &card_folder,
-                    Some(profile.emulator.label()),
-                ));
-                library.save_folders.push(card_folder);
-                library.save_folders.push(state_folder.clone());
-                state_folders.insert((profile.emulator, state_folder));
+        match profile_folders(profile, &mut library, guard) {
+            Ok(folders) => {
+                for (folder, states, chosen) in folders {
+                    let what = if states {
+                        "save states"
+                    } else {
+                        "memory cards"
+                    };
+                    library.save_folders.push(folder.clone());
+                    if !library.may_read(guard, &folder, &format!("{label} {what}"), chosen) {
+                        continue;
+                    }
+                    if states {
+                        state_folders.insert((profile.emulator, folder));
+                    } else {
+                        found.extend(discovery::find_cards_in_where(
+                            &folder,
+                            Some(label),
+                            &allowed,
+                        ));
+                    }
+                }
             }
-            Err(why) => library.problems.push(format!(
-                "{} in {}: {why}",
-                profile.emulator.label(),
-                profile.root.display()
-            )),
+            Err(why) => {
+                duckstation_unclear |= profile.emulator == StateEmulator::DuckStation;
+                library
+                    .problems
+                    .push(format!("{label} in {}: {why}", profile.root.display()));
+            }
         }
     }
-    if let Some((home, config, data)) = &roots.standard
-        && !roots.configured
-    {
-        found.extend(discovery::find_cards_in_standard_folders(
-            home, config, data,
-        ));
+    if let Some((home, config, data)) = &roots.standard {
+        found.extend(
+            discovery::find_cards_in_standard_folders_where(home, config, data, &allowed)
+                .into_iter()
+                // A custom card folder that was refused must not be quietly
+                // replaced by the default one.
+                .filter(|card| {
+                    !(duckstation_unclear && card.emulator.as_deref() == Some("DuckStation"))
+                }),
+        );
     }
-    if roots.configured {
-        let search = discovery::find_configured_cards();
-        found.extend(search.cards);
-        library.problems.extend(search.unavailable);
+    for folder in &roots.rpcs3_storage {
+        if library.may_read(guard, folder, "RPCS3 storage", false) {
+            found.extend(discovery::find_rpcs3_cards_where(folder, &allowed));
+        }
     }
     let home = roots.standard.as_ref().map(|(home, _, _)| home.as_path());
-    for folder in catalogue::save_folders(&roots.retroarch_configs, home) {
-        found.extend(discovery::find_cards_in(&folder, Some("RetroArch")));
+    for config in &roots.retroarch_configs {
+        // Named if not read: it may say that saves are kept elsewhere.
+        library.may_read(
+            guard,
+            &config.join("retroarch.cfg"),
+            "RetroArch settings",
+            false,
+        );
+    }
+    for folder in catalogue::save_folders(&roots.retroarch_configs, home, guard) {
+        library.save_folders.push(folder.clone());
+        if !library.may_read(guard, &folder, "RetroArch save folder", true) {
+            continue;
+        }
+        found.extend(discovery::find_cards_in_where(
+            &folder,
+            Some("RetroArch"),
+            &allowed,
+        ));
         // Saves sorted into a folder per core, as in the usual place.
         for sub_folder in fs::read_dir(&folder)
             .into_iter()
@@ -311,13 +410,13 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
             .take(512)
         {
             if sub_folder.file_type().is_ok_and(|kind| kind.is_dir()) {
-                found.extend(discovery::find_cards_in(
+                found.extend(discovery::find_cards_in_where(
                     &sub_folder.path(),
                     Some("RetroArch"),
+                    &allowed,
                 ));
             }
         }
-        library.save_folders.push(folder);
     }
     for card in discovery::without_duplicates(found) {
         if let Some(folder) = card.path.parent() {
@@ -327,8 +426,19 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
     }
     let mut seen = BTreeSet::new();
     for (emulator, folder) in state_folders {
-        read_states(emulator, &folder, &mut seen, &mut library);
+        read_states(emulator, &folder, &mut seen, &mut library, &allowed);
     }
+    for (path, storage, because) in refused.into_inner() {
+        if !library.skipped.iter().any(|known| known.path == path) {
+            library.skipped.push(SkippedFolder {
+                path,
+                what: "Save or save folder".into(),
+                storage,
+                because,
+            });
+        }
+    }
+    library.skipped.sort();
     library.save_folders.sort();
     library.save_folders.dedup();
     library.problems.sort();
@@ -339,7 +449,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         .filter(|entry| entry.platform == CardPlatform::PlayStation2)
         .filter_map(|entry| entry.product_code.clone())
         .collect();
-    library.index_names = game_names(&roots.game_indexes, &wanted);
+    library.index_names = game_names(&roots.game_indexes, &wanted, guard);
     let codes = library
         .entries
         .iter()
@@ -348,40 +458,60 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
             Some((entry.platform.label(), code))
         })
         .collect();
-    library.catalogue = catalogue::look_up(&roots.retroarch_configs, home, &codes);
+    library.catalogue = catalogue::look_up(&roots.retroarch_configs, home, &codes, guard);
     library
 }
 
-/// The card folder and the state folder an install uses, from its settings.
-fn profile_folders(profile: &EmulatorProfile) -> Result<(PathBuf, PathBuf), String> {
+/// The card folder and the state folder an install uses, from its settings:
+/// the folder, whether it is for states, and whether the settings name it.
+fn profile_folders(
+    profile: &EmulatorProfile,
+    library: &mut SaveLibrary,
+    guard: &Guard,
+) -> Result<Vec<(PathBuf, bool, bool)>, String> {
+    let (file, states_key, usual_states) = match profile.emulator {
+        StateEmulator::DuckStation => ("settings.ini", "SaveStates", "savestates"),
+        StateEmulator::Pcsx2 => ("inis/PCSX2.ini", "Savestates", "sstates"),
+    };
+    let file = profile.root.join(file);
+    if !library.may_read(guard, &file, "Emulator settings", false) && !guard.place(&file).absent {
+        return Err(format!("{}: not on local storage", file.display()));
+    }
+    let text = settings_text(&file)?;
+    let states = setting(&text, "Folders", states_key)?;
+    let mut folders = vec![(
+        profile.root.join(states.as_deref().unwrap_or(usual_states)),
+        true,
+        states.is_some(),
+    )];
     match profile.emulator {
         StateEmulator::DuckStation => {
-            let (cards, _) =
-                crate::patch_manager::resolve_duckstation_memory_cards_folder(&profile.root)
-                    .map_err(|refusal| {
-                        format!("the memory-card folder was refused: {refusal:?}")
-                    })?;
-            let text = settings_text(&profile.root.join("settings.ini"))?;
-            let states = setting(&text, "SaveStates")?;
-            Ok((
-                cards,
-                profile.root.join(states.as_deref().unwrap_or("savestates")),
-            ))
+            let named = setting(&text, "MemoryCards", "Directory")?;
+            let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
+            let place = guard.place(&folder);
+            // Looked at by the shared rules below, so only on local storage.
+            if place.storage == Storage::Local || place.absent {
+                let (folder, _) =
+                    crate::patch_manager::resolve_duckstation_memory_cards_folder(&profile.root)
+                        .map_err(|refusal| {
+                            format!("the memory-card folder was refused: {refusal:?}")
+                        })?;
+                folders.push((folder, false, named.is_some()));
+            } else {
+                folders.push((folder, false, true));
+            }
         }
         StateEmulator::Pcsx2 => {
-            let text = settings_text(&profile.root.join("inis/PCSX2.ini"))?;
-            let cards = setting(&text, "MemoryCards")?;
-            let states = setting(&text, "Savestates")?;
-            Ok((
-                profile.root.join(cards.as_deref().unwrap_or("memcards")),
-                profile.root.join(states.as_deref().unwrap_or("sstates")),
-            ))
+            let named = setting(&text, "Folders", "MemoryCards")?;
+            let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
+            folders.push((folder, false, named.is_some()));
         }
     }
+    Ok(folders)
 }
 
-fn setting(text: &str, key: &str) -> Result<Option<String>, String> {
-    Ok(ini_value(text, "Folders", key)?
+fn setting(text: &str, section: &str, key: &str) -> Result<Option<String>, String> {
+    Ok(ini_value(text, section, key)?
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty()))
 }
@@ -453,6 +583,7 @@ fn read_states(
     folder: &Path,
     seen: &mut BTreeSet<PathBuf>,
     library: &mut SaveLibrary,
+    allowed: &dyn Fn(&Path) -> bool,
 ) {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -474,7 +605,7 @@ fn read_states(
         paths.truncate(MAX_STATES);
     }
     for path in paths {
-        if !states::named_like_a_state(emulator, &path) {
+        if !states::named_like_a_state(emulator, &path) || !allowed(&path) {
             continue;
         }
         if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
@@ -518,12 +649,16 @@ fn read_states(
 
 /// Names for the wanted disc codes from PCSX2's `GameIndex.yaml`: a top-level
 /// `CODE:` line followed by an indented `name: "…"`. Anything else is skipped.
-fn game_names(indexes: &[PathBuf], wanted: &BTreeSet<String>) -> BTreeMap<String, String> {
+fn game_names(
+    indexes: &[PathBuf],
+    wanted: &BTreeSet<String>,
+    guard: &Guard,
+) -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
     if wanted.is_empty() {
         return names;
     }
-    for path in indexes {
+    for path in indexes.iter().filter(|path| guard.is_local(path)) {
         let Ok(file) = fs::File::open(path) else {
             continue;
         };

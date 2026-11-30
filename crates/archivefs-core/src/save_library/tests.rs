@@ -147,7 +147,8 @@ fn world() -> World {
                 root.join("home/.config"),
                 root.join("home/.local/share"),
             )),
-            configured: false,
+            rpcs3_storage: Vec::new(),
+            guard: Guard::default(),
             game_indexes: vec![dir.path().join("GameIndex.yaml")],
             retroarch_configs: vec![root.join("home/.config/retroarch")],
         },
@@ -816,6 +817,198 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
             (1, SuggestedByCatalogue, Remote)
         ]
     );
+}
+
+/// RetroArch told to keep saves in `folder`, which the world then has.
+fn retroarch_saves(world: &World, folder: &Path) {
+    let config = world.path("emulators/home/.config/retroarch");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("retroarch.cfg"),
+        format!("savefile_directory = \"{}\"\n", folder.display()),
+    )
+    .unwrap();
+}
+
+/// Its access time tells whether a folder was listed.
+fn age(path: &Path) -> std::time::SystemTime {
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_accessed(old))
+        .unwrap();
+    old
+}
+
+fn accessed(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path).unwrap().accessed().unwrap()
+}
+
+#[test]
+fn only_local_save_folders_are_looked_into_and_the_others_are_named() {
+    use storage::{Mounts, Storage};
+    let mut world = world();
+    let root = fs::canonicalize(world.dir.path()).unwrap();
+    for folder in ["kept/Core", "kept"] {
+        world.write(
+            &format!("{folder}/Tanks (USA).srm"),
+            &ps1_card(&[ps1_save("BASLUS-00777SAVE", 1, "TANKS")]),
+        );
+    }
+    let kept = root.join("kept");
+    retroarch_saves(&world, &kept);
+    let table = |mounts: &[(&Path, &str)]| {
+        let mut table = String::from("1 1 0:1 / / rw - ext4 /dev/a rw\n");
+        for (at, (point, kind)) in mounts.iter().enumerate() {
+            let at = at + 2;
+            table += &format!("{at} 1 0:{at} / {} rw - {kind} rw\n", point.display());
+        }
+        Mounts::parse(table.as_bytes())
+    };
+    let look = |world: &mut World, mounts: Mounts| {
+        world.roots.guard.fixed = Some(mounts);
+        let library = load(&world.roots);
+        let cards = library
+            .cards
+            .iter()
+            .filter(|card| card.path.starts_with(&root.join("kept")))
+            .count();
+        (cards, library)
+    };
+    let others = |library: &SaveLibrary| library.cards.len();
+
+    // Local.
+    let (cards, library) = look(&mut world, table(&[]));
+    assert_eq!((cards, library.skipped.as_slice()), (2, &[][..]));
+    let everything = others(&library);
+
+    // Remote, then a kind EmuWiz does not know: not listed, named, and
+    // everything else is still found. Saves never go there either.
+    for (kind, storage) in [
+        ("fuse FuseMount", Storage::Remote),
+        ("nfs4 host:/x", Storage::Remote),
+        ("autofs systemd-1", Storage::Remote),
+        ("fuse.mergerfs a:b", Storage::Unknown),
+        ("fuse.something x", Storage::Unknown),
+    ] {
+        let untouched = age(&kept);
+        let (cards, library) = look(&mut world, table(&[(&kept, kind)]));
+        assert_eq!(cards, 0, "{kind}");
+        assert_eq!(accessed(&kept), untouched, "{kind}");
+        assert_eq!(others(&library), everything - 2);
+        assert_eq!(library.skipped.len(), 1, "{:?}", library.skipped);
+        let skipped = &library.skipped[0];
+        assert_eq!((&skipped.path, skipped.storage), (&kept, storage));
+        assert_eq!(skipped.what, "RetroArch save folder");
+        assert!(library.save_folders.contains(&kept));
+    }
+
+    // No mount table: nothing is known to be local, so nothing is read.
+    let (cards, library) = look(&mut world, Mounts::default());
+    assert_eq!((cards, others(&library), library.entries.len()), (0, 0, 0));
+    assert!(!library.skipped.is_empty());
+
+    // Through a link, and a mount or link deeper inside.
+    let link = root.join("link");
+    symlink(&kept, &link).unwrap();
+    retroarch_saves(&world, &link);
+    let remote = |point: &Path| table(&[(point, "fuse FuseMount")]);
+    let (cards, library) = look(&mut world, remote(&kept));
+    assert_eq!((cards, library.skipped.len()), (0, 1));
+    assert_eq!(library.skipped[0].path, link);
+    retroarch_saves(&world, &kept);
+    let core = kept.join("Core");
+    let untouched = age(&core);
+    let (cards, library) = look(&mut world, remote(&core));
+    assert_eq!((cards, accessed(&core)), (1, untouched));
+    assert!(library.skipped.iter().any(|skipped| skipped.path == core));
+    world.write(
+        "away/b.srm",
+        &ps1_card(&[ps1_save("BASLUS-00778S", 1, "B")]),
+    );
+    symlink(root.join("away/b.srm"), kept.join("b.srm")).unwrap();
+    let away = root.join("away");
+    let (cards, library) = look(&mut world, remote(&away));
+    assert_eq!(cards, 2);
+    assert!(
+        library
+            .skipped
+            .iter()
+            .any(|skipped| skipped.path == kept.join("b.srm"))
+    );
+
+    // Not connected: named, as its storage may come back.
+    let gone = root.join("gone/saves");
+    retroarch_saves(&world, &gone);
+    let (_, library) = look(&mut world, table(&[]));
+    assert_eq!(library.skipped.len(), 1);
+    assert_eq!(library.skipped[0].storage, Storage::Unknown);
+    assert!(library.skipped[0].because.contains("may not be connected"));
+    // Mounted but dead: remote, whatever is there.
+    let (_, library) = look(&mut world, remote(&root.join("gone")));
+    assert_eq!(library.skipped[0].storage, Storage::Remote);
+}
+
+#[test]
+fn standard_and_emulator_folders_and_lists_are_guarded_too() {
+    use storage::{Mounts, Storage};
+    let mut world = world();
+    let root = fs::canonicalize(world.dir.path())
+        .unwrap()
+        .join("emulators");
+    let retroarch = root.join("home/.config/retroarch");
+    for (folder, what) in [
+        (retroarch.join("saves"), "Save or save folder"),
+        (
+            root.join("duck-custom/my cards"),
+            "DuckStation memory cards",
+        ),
+        (
+            root.join("duck-custom/my states"),
+            "DuckStation save states",
+        ),
+        (root.join("pcsx2/memcards"), "PCSX2 memory cards"),
+        (root.join("pcsx2/moved/states"), "PCSX2 save states"),
+        (root.join("pcsx2"), "PCSX2 folder"),
+    ] {
+        let mounts = format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            folder.display().to_string().replace(' ', "\\040")
+        );
+        world.roots.guard.fixed = Some(Mounts::parse(mounts.as_bytes()));
+        let untouched = age(&folder);
+        let library = load(&world.roots);
+        assert_eq!(accessed(&folder), untouched, "{}", folder.display());
+        assert!(
+            library
+                .skipped
+                .iter()
+                .any(|skipped| fs::canonicalize(&skipped.path).unwrap() == folder
+                    && skipped.what == what
+                    && skipped.storage == Storage::Remote),
+            "{what}: {:?}",
+            library.skipped
+        );
+        assert!(library.entries.iter().all(|entry| {
+            !fs::canonicalize(&entry.source)
+                .unwrap()
+                .starts_with(&folder)
+        }));
+    }
+
+    // RetroArch's lists and settings.
+    world.write(
+        "emulators/home/.config/retroarch/retroarch.cfg",
+        b"savefile_directory = \"/nowhere/at/all\"\n",
+    );
+    let mounts = format!(
+        "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+        retroarch.display()
+    );
+    world.roots.guard.fixed = Some(Mounts::parse(mounts.as_bytes()));
+    let library = load(&world.roots);
+    let skipped = |what: &str| library.skipped.iter().any(|skipped| skipped.what == what);
+    assert!(skipped("RetroArch settings") && !skipped("RetroArch save folder"));
 }
 
 #[test]

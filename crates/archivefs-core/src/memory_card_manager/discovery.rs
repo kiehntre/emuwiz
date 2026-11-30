@@ -90,11 +90,26 @@ pub fn sniff_format(path: &Path) -> CardFormat {
 /// The cards directly inside `folder` (not its sub-folders, except that a
 /// PCSX2 folder card is itself a sub-folder). Sorted by path.
 pub fn find_cards_in(folder: &Path, emulator: Option<&str>) -> Vec<FoundCard> {
+    find_cards_in_where(folder, emulator, &|_| true)
+}
+
+/// Like [`find_cards_in`], but lists only a folder, and opens only items in
+/// it, that `allowed` says may be read.
+pub(crate) fn find_cards_in_where(
+    folder: &Path,
+    emulator: Option<&str>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    if !allowed(folder) {
+        return Vec::new();
+    }
     let mut cards: Vec<FoundCard> = fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| found(&entry.path(), emulator))
+        .map(|entry| entry.path())
+        .filter(|path| allowed(path))
+        .filter_map(|path| found(&path, emulator))
         .collect();
     cards.sort_by(|left, right| left.path.cmp(&right.path));
     cards
@@ -118,8 +133,20 @@ fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
 /// holds shared ones. Looks only in those folders; a folder that is not
 /// there is simply skipped.
 pub fn find_rpcs3_cards(dev_hdd0: &Path) -> Vec<FoundCard> {
-    let mut cards = find_cards_in(&dev_hdd0.join("savedata/vmc"), Some("RPCS3"));
-    let mut titles: Vec<PathBuf> = fs::read_dir(dev_hdd0.join("game"))
+    find_rpcs3_cards_where(dev_hdd0, &|_| true)
+}
+
+pub(crate) fn find_rpcs3_cards_where(
+    dev_hdd0: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    let cards_in = |folder: &Path| find_cards_in_where(folder, Some("RPCS3"), allowed);
+    let mut cards = cards_in(&dev_hdd0.join("savedata/vmc"));
+    let games = dev_hdd0.join("game");
+    if !allowed(&games) {
+        return cards;
+    }
+    let mut titles: Vec<PathBuf> = fs::read_dir(games)
         .into_iter()
         .flatten()
         .flatten()
@@ -127,7 +154,7 @@ pub fn find_rpcs3_cards(dev_hdd0: &Path) -> Vec<FoundCard> {
         .collect();
     titles.sort();
     for title in titles.into_iter().take(4096) {
-        cards.extend(find_cards_in(&title.join("USRDIR/SAVEDATA"), Some("RPCS3")));
+        cards.extend(cards_in(&title.join("USRDIR/SAVEDATA")));
     }
     cards
 }
@@ -151,6 +178,17 @@ pub fn without_duplicates(cards: Vec<FoundCard>) -> Vec<FoundCard> {
 /// RPCS3, for a native install and for the Flatpak of each. Only these
 /// folders are listed; nothing is read beyond each file's header.
 pub fn find_cards_in_standard_folders(home: &Path, config: &Path, data: &Path) -> Vec<FoundCard> {
+    find_cards_in_standard_folders_where(home, config, data, &|_| true)
+}
+
+pub(crate) fn find_cards_in_standard_folders_where(
+    home: &Path,
+    config: &Path,
+    data: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    let find_cards_in =
+        |folder: &Path, emulator: Option<&str>| find_cards_in_where(folder, emulator, allowed);
     let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
     let mut cards = Vec::new();
     for folder in [
@@ -174,6 +212,9 @@ pub fn find_cards_in_standard_folders(home: &Path, config: &Path, data: &Path) -
         cards.extend(find_cards_in(&folder, Some("RetroArch")));
         // RetroArch can sort saves into one sub-folder per core or per game
         // folder: look one level down as well, never deeper.
+        if !allowed(&folder) {
+            continue;
+        }
         let mut sub_folders: Vec<PathBuf> = fs::read_dir(&folder)
             .into_iter()
             .flatten()
@@ -194,7 +235,7 @@ pub fn find_cards_in_standard_folders(home: &Path, config: &Path, data: &Path) -
         config.join("rpcs3/dev_hdd0"),
         flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
     ] {
-        cards.extend(find_rpcs3_cards(&folder));
+        cards.extend(find_rpcs3_cards_where(&folder, allowed));
     }
     cards
 }

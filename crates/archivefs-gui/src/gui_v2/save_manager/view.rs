@@ -39,6 +39,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
         }
     });
     export_folder(ui, state, idle);
+    skipped(ui, state);
     notice(ui, state);
     ui.add_space(4.0);
     let cards = format!("Memory cards ({})", state.library.cards.len());
@@ -80,26 +81,92 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
     request
 }
 
-/// The last result, floating: it neither moves the page under the pointer nor
-/// scrolls out of sight.
-fn notice(ui: &mut egui::Ui, state: &mut State) {
-    let Some((ok, text)) = state.message.clone() else {
+/// Save folders that were left alone, in plain sight.
+fn skipped(ui: &mut egui::Ui, state: &State) {
+    let skipped = &state.library.skipped;
+    if skipped.is_empty() {
         return;
-    };
-    let (title, tone) = if ok {
-        ("Done", StatusTone::Success)
-    } else {
-        ("Not done", StatusTone::Blocked)
-    };
+    }
+    ui.colored_label(
+        ui.visuals().warn_fg_color,
+        format!(
+            "{} save location(s) skipped: saves are only read from local storage.",
+            skipped.len()
+        ),
+    );
+    for folder in skipped.iter().take(4) {
+        ui.horizontal_wrapped(|ui| {
+            storage_badge(ui, folder.storage);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {} — {}.",
+                    folder.what,
+                    folder.path.display(),
+                    folder.because
+                ))
+                .small(),
+            );
+        });
+    }
+    if skipped.len() > 4 {
+        ui.collapsing(format!("{} more", skipped.len() - 4), |ui| {
+            for folder in &skipped[4..] {
+                ui.label(format!(
+                    "{} ({}): {} — {}.",
+                    folder.what,
+                    folder.storage.label(),
+                    folder.path.display(),
+                    folder.because
+                ));
+            }
+        });
+    }
+}
+
+/// Every disc check under way, whichever game is shown.
+fn disc_jobs(ui: &mut egui::Ui, state: &State) {
+    for job in &state.disc_jobs {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            let file = located(&job.path, job.storage);
+            if job.cancelled() {
+                ui.label(format!("Stopping the check of {file}…"));
+                return;
+            }
+            ui.label(format!(
+                "Reading the disc code of {file}… {} s",
+                job.started.elapsed().as_secs()
+            ));
+            if action_button(ui, "Cancel check", ActionStyle::Quiet, true).clicked() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
+/// Disc checks under way and the last result, floating: they neither move the page under the pointer nor
+/// scroll out of sight.
+fn notice(ui: &mut egui::Ui, state: &mut State) {
+    if state.message.is_none() && state.disc_jobs.is_empty() {
+        return;
+    }
     egui::Area::new(egui::Id::new("save_manager_notice"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-24.0, -84.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(520.0);
-                banner(ui, title, &text, tone);
-                if action_button(ui, "Close", ActionStyle::Quiet, true).clicked() {
-                    state.message = None;
+                disc_jobs(ui, state);
+                if let Some((ok, text)) = state.message.clone() {
+                    let (title, tone) = if ok {
+                        ("Done", StatusTone::Success)
+                    } else {
+                        ("Not done", StatusTone::Blocked)
+                    };
+                    banner(ui, title, &text, tone);
+                    if action_button(ui, "Close", ActionStyle::Quiet, true).clicked() {
+                        state.message = None;
+                    }
                 }
             });
         });
@@ -440,12 +507,6 @@ fn association(
         status_badge(ui, association.strength.label(), tone(association.strength));
         ui.label(association.strength.explanation());
     });
-    if let Some(busy) = &state.disc_busy {
-        ui.horizontal_wrapped(|ui| {
-            ui.spinner();
-            ui.label(busy);
-        });
-    }
     if !association.copies.is_empty()
         && association
             .copies
@@ -457,7 +518,6 @@ fn association(
             "No local copy was found. These files are on remote-backed or unknown storage, which may be slow or not connected.",
         );
     }
-    let can_check = state.disc_job.is_none();
     for copy in association.copies.iter().take(8) {
         let Some(found) = state.library_game(copy.id).cloned() else {
             continue;
@@ -475,7 +535,9 @@ fn association(
             if action_button(ui, "Open game", ActionStyle::Secondary, true).clicked() {
                 request = Some(Request::OpenGame(copy.id));
             }
-            if copy.strength < Strength::DiscChecked && check_button(ui, copy.storage, can_check) {
+            if copy.strength < Strength::DiscChecked
+                && check_button(ui, state, copy.id, copy.storage)
+            {
                 check = Some(found.clone());
             }
             if !copy.strength.is_link()
@@ -540,7 +602,7 @@ fn association(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(&candidate.title);
                         storage_badge(ui, storage);
-                        if check_button(ui, storage, can_check) {
+                        if check_button(ui, state, candidate.id, storage) {
                             check = Some(candidate.clone());
                         }
                         if action_button(ui, "Link", ActionStyle::Quiet, true).clicked() {
@@ -581,13 +643,15 @@ fn storage_badge(ui: &mut egui::Ui, storage: Storage) {
         .on_hover_text(storage.explanation());
 }
 
-fn check_button(ui: &mut egui::Ui, storage: Storage, enabled: bool) -> bool {
+fn check_button(ui: &mut egui::Ui, state: &State, id: i64, storage: Storage) -> bool {
     let label = match storage {
         Storage::Remote => "Check the disc (reads remote storage)",
         Storage::Local | Storage::Unknown => "Check the disc",
     };
-    action_button(ui, label, ActionStyle::Secondary, enabled)
+    let blocked = state.check_blocked(id, storage);
+    action_button(ui, label, ActionStyle::Secondary, blocked.is_none())
         .on_hover_text(format!("{CHECK_HELP} {}", storage.explanation()))
+        .on_disabled_hover_text(blocked.unwrap_or_default())
         .clicked()
 }
 

@@ -41,9 +41,24 @@ storage is not connected, or a filesystem EmuWiz does not recognise (mergerfs, f
 unknown. Matched copies come first, then suggestions, each local before remote. With no local
 copy the page says so.
 
+Saves themselves are listed and read from **local storage only**. Every save folder (the one
+RetroArch's `savefile_directory` names, the standard ones, DuckStation's, PCSX2's and RPCS3's),
+and every item in it, is placed by the mount table first, as it is at that moment. Remote,
+unrecognised or disconnected ones are not listed or read: the page names each with its storage
+and the reason. RetroArch's lists and settings and PCSX2's index are held to the same rule, and
+backup, export and screenshots look at the storage again before reading. A folder that was
+skipped still counts as one that nothing is written into.
+
 "Check the disc" names the one file it reads and where it is. It refuses if the file is not on
 the storage that was shown. The result holds for that file only: a local result while the local
 file is unchanged, a remote result until that mount goes away or EmuWiz closes.
+
+Each check is read by a process of its own, stopped after 60 seconds, by "Cancel check", or when
+EmuWiz closes; nothing is then confirmed. Up to four local checks and two others run at once, and
+neither kind waits for the other. The kernel may not let go of a stopped reader while a FUSE
+server holds its request: that reader is set aside, its slot is free at once, and it is reaped
+when the storage answers or goes away. While three such readers remain, checks that are not local
+are refused; local ones never are.
 
 ## What it writes
 

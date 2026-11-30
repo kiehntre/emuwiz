@@ -16,15 +16,18 @@ use archivefs_core::memory_card_manager::{
 use archivefs_core::save_library::{
     self as saves, EntryKind, GameSaves, SaveEntry, SaveLibrary, SearchRoots, StateEmulator,
     associate::{self, Association, DiscCheck, LibraryGame, LibraryIndex, Links, Strength},
+    disc_check::{CheckFailure, DiscChecker},
     preserve::{self, Describe, SaveBackup},
     states,
-    storage::{Mounts, Storage},
+    storage::{Guard, Mounts, Storage},
 };
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
 
 mod view;
 pub(super) use view::show;
@@ -107,19 +110,40 @@ struct Done {
 enum Outcome {
     Loaded(Box<Loaded>),
     Done(Done),
-    Disc {
-        id: i64,
-        /// The code of the saves it was checked for.
-        wanted: Option<String>,
-        path: PathBuf,
-        storage: Storage,
-        check: Result<DiscCheck, String>,
-    },
     Checked(PathBuf, String),
 }
 
 /// Screenshots for one game, read on their own thread.
 type Shots = Vec<(PathBuf, Option<states::Screenshot>)>;
+
+/// Checks at once on local storage, and on any other. Apart, so that storage
+/// that does not answer never holds up a local check.
+const LOCAL_CHECKS: usize = 4;
+const OTHER_CHECKS: usize = 2;
+
+/// A disc check under way. Stopped when dropped.
+struct DiscJob {
+    id: i64,
+    path: PathBuf,
+    storage: Storage,
+    /// The code of the saves it was checked for.
+    wanted: Option<String>,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<Result<DiscCheck, CheckFailure>>,
+}
+
+impl DiscJob {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for DiscJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -142,12 +166,10 @@ pub(super) struct State {
     /// The mount table at the last matching; storage shown comes from it.
     mounts: Mounts,
     storage_seen: HashMap<i64, Storage>,
-    #[cfg(test)]
-    test_mounts: Option<Mounts>,
-    /// Its own job: a disc check on dead remote storage can hang, and must
-    /// not take the page with it.
-    disc_job: Option<Receiver<Outcome>>,
-    disc_busy: Option<String>,
+    guard: Guard,
+    /// Each has its own reader, so none can hold up the page or the others.
+    disc_jobs: Vec<DiscJob>,
+    checker: Option<DiscChecker>,
     card_backups: Vec<CardBackup>,
     backups: Vec<SaveBackup>,
     checks: HashMap<PathBuf, String>,
@@ -200,7 +222,7 @@ impl State {
     }
 
     fn associate(&mut self) {
-        self.mounts = self.live_mounts();
+        self.mounts = self.guard.mounts();
         self.storage_seen.clear();
         let index = LibraryIndex::new(&self.library_games, &self.links, self.mounts.clone());
         self.associations = self
@@ -208,14 +230,6 @@ impl State {
             .iter()
             .map(|game| associate::associate(&self.library, game, &index, &self.links))
             .collect();
-    }
-
-    fn live_mounts(&self) -> Mounts {
-        #[cfg(test)]
-        if let Some(mounts) = &self.test_mounts {
-            return mounts.clone();
-        }
-        Mounts::live()
     }
 
     /// Where a library file is kept. Never looks at remote storage.
@@ -255,8 +269,11 @@ impl State {
             }
         };
         let roots = self.roots.clone();
+        let guard = self.guard.clone();
         self.start(ctx, "Looking for saves…", move || {
-            let library = saves::load(&roots.unwrap_or_else(SearchRoots::live));
+            let mut roots = roots.unwrap_or_else(SearchRoots::live);
+            roots.guard = guard;
+            let library = saves::load(&roots);
             Outcome::Loaded(Box::new(Loaded {
                 library,
                 card_backups: card_backup::list_backups(&folders.card_backups),
@@ -268,28 +285,79 @@ impl State {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_shots(ctx);
-        let finished = |job: &mut Option<Receiver<Outcome>>, busy: &mut Option<String>| {
-            let outcome = match job.as_ref()?.try_recv() {
-                Ok(outcome) => Ok(outcome),
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => {
-                    Err("The save worker stopped. Try again.".to_string())
-                }
+        if let Some(job) = &self.job {
+            let outcome = match job.try_recv() {
+                Ok(outcome) => Some(Ok(outcome)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
             };
-            *job = None;
-            *busy = None;
-            Some(outcome)
-        };
-        let done = [
-            finished(&mut self.job, &mut self.busy),
-            finished(&mut self.disc_job, &mut self.disc_busy),
-        ];
-        for outcome in done.into_iter().flatten() {
-            match outcome {
-                Ok(outcome) => self.finish(outcome),
-                Err(error) => self.message = Some((false, error)),
+            if let Some(outcome) = outcome {
+                self.job = None;
+                self.busy = None;
+                match outcome {
+                    Ok(outcome) => self.finish(outcome),
+                    Err(()) => {
+                        self.message = Some((false, "The save worker stopped. Try again.".into()));
+                    }
+                }
             }
         }
+        let mut at = 0;
+        while at < self.disc_jobs.len() {
+            let result = match self.disc_jobs[at].receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => {
+                    at += 1;
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => Err(CheckFailure::Unreadable(
+                    "the check stopped unexpectedly".into(),
+                )),
+            };
+            let job = self.disc_jobs.remove(at);
+            self.finish_disc(&job, result);
+        }
+        if !self.disc_jobs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    fn finish_disc(&mut self, job: &DiscJob, result: Result<DiscCheck, CheckFailure>) {
+        let file = located(&job.path, job.storage);
+        let check = match result {
+            Ok(check) => check,
+            Err(failure) => {
+                let note = format!("{file}: {}", failure.explanation());
+                // The page may be showing another game by now.
+                if !matches!(failure, CheckFailure::Unreadable(_)) {
+                    self.message = Some((false, note.clone()));
+                }
+                self.disc_notes.insert(job.id, note);
+                return;
+            }
+        };
+        let other = job
+            .wanted
+            .as_ref()
+            .filter(|wanted| saves::plain_code(wanted) != saves::plain_code(&check.code));
+        let note = match &other {
+            Some(wanted) => format!(
+                "The disc code in {file} is {}, not {wanted}: that file is not this game.",
+                check.code
+            ),
+            None => format!(
+                "The disc code in {file} is {}. This says nothing of other copies.",
+                check.code
+            ),
+        };
+        // The file then leaves the suggestions, and its note with it.
+        if other.is_some() {
+            self.message = Some((false, note.clone()));
+        }
+        self.disc_notes.insert(job.id, note);
+        self.links.remember(&check);
+        self.save_links();
+        self.associate();
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -326,48 +394,6 @@ impl State {
                     Ok(text) => (true, text),
                     Err(text) => (false, text),
                 });
-            }
-            Outcome::Disc {
-                id,
-                path,
-                storage,
-                check: Err(error),
-                ..
-            } => {
-                let note = format!(
-                    "The disc code could not be read from {}: {error}.",
-                    located(&path, storage)
-                );
-                self.disc_notes.insert(id, note);
-            }
-            Outcome::Disc {
-                id,
-                wanted,
-                path,
-                storage,
-                check: Ok(check),
-            } => {
-                let other = wanted
-                    .filter(|wanted| saves::plain_code(wanted) != saves::plain_code(&check.code));
-                let file = located(&path, storage);
-                let note = match &other {
-                    Some(wanted) => format!(
-                        "The disc code in {file} is {}, not {wanted}: that file is not this game.",
-                        check.code
-                    ),
-                    None => format!(
-                        "The disc code in {file} is {}. This says nothing of other copies.",
-                        check.code
-                    ),
-                };
-                // The file then leaves the suggestions, and its note with it.
-                if other.is_some() {
-                    self.message = Some((false, note.clone()));
-                }
-                self.disc_notes.insert(id, note);
-                self.links.remember(&check);
-                self.save_links();
-                self.associate();
             }
             Outcome::Checked(location, text) => {
                 self.checks.insert(location, text);
@@ -420,11 +446,15 @@ impl State {
         let (sender, receiver) = mpsc::channel();
         self.shots_job = Some(receiver);
         let ctx = ctx.clone();
+        let guard = self.guard.clone();
         std::thread::spawn(move || {
             let shots = wanted
                 .into_iter()
                 .map(|(emulator, path)| {
-                    let shot = states::screenshot(emulator, &path).ok().flatten();
+                    let shot = guard
+                        .is_local(&path)
+                        .then(|| states::screenshot(emulator, &path).ok().flatten())
+                        .flatten();
                     (path, shot)
                 })
                 .collect();
@@ -449,28 +479,52 @@ impl State {
         }
     }
 
+    /// Why a check of this file cannot start now.
+    fn check_blocked(&self, id: i64, storage: Storage) -> Option<&'static str> {
+        if self.disc_jobs.iter().any(|job| job.id == id) {
+            return Some("This file is being checked.");
+        }
+        let local = storage == Storage::Local;
+        let running = self
+            .disc_jobs
+            .iter()
+            .filter(|job| (job.storage == Storage::Local) == local)
+            .count();
+        (running >= if local { LOCAL_CHECKS } else { OTHER_CHECKS })
+            .then_some("Enough checks are running on such storage. Wait, or cancel one.")
+    }
+
     /// Reads the disc code of exactly this file, on the storage shown.
     fn check_disc(&mut self, ctx: &egui::Context, game: &LibraryGame, wanted: Option<String>) {
-        if self.disc_job.is_some() {
+        let storage = self.storage_of(game);
+        if self.check_blocked(game.id, storage).is_some() {
             return;
         }
-        let storage = self.storage_of(game);
-        let (id, platform, path) = (game.id, game.platform, game.path.clone());
+        if self.checker.is_none() {
+            match DiscChecker::live() {
+                Ok(checker) => self.checker = Some(checker),
+                Err(error) => {
+                    self.message = Some((false, format!("The disc cannot be checked: {error}")));
+                    return;
+                }
+            }
+        }
+        let checker = self.checker.clone().expect("set above");
+        let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        self.disc_job = Some(receiver);
-        self.disc_busy = Some(format!(
-            "Reading the disc code of {}…",
-            located(&path, storage)
-        ));
-        let ctx = ctx.clone();
+        self.disc_notes.remove(&game.id);
+        self.disc_jobs.push(DiscJob {
+            id: game.id,
+            path: game.path.clone(),
+            storage,
+            wanted,
+            started: Instant::now(),
+            cancel: Arc::clone(&cancel),
+            receiver,
+        });
+        let (platform, path, ctx) = (game.platform, game.path.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = sender.send(Outcome::Disc {
-                id,
-                wanted,
-                storage,
-                check: associate::check_disc(platform, &path, storage),
-                path,
-            });
+            let _ = sender.send(checker.check(platform, &path, storage, &cancel));
             ctx.request_repaint();
         });
     }
@@ -498,22 +552,26 @@ impl State {
         };
         let library = Arc::clone(&self.library);
         let titles = self.display_titles();
+        let guard = self.guard.clone();
         let busy = match &act {
             Act::BackUp(_) | Act::BackUpCard(_) => "Backing up and verifying…",
             Act::ExportOne(_) | Act::ExportWhole(_) => "Exporting and verifying…",
         };
         self.start(ctx, busy, move || {
             let text = match act {
-                Act::BackUp(indexes) => back_up(&library, &indexes, &titles, &folders),
-                Act::BackUpCard(path) => back_up_source(&library, &path, None, &folders)
+                Act::BackUp(indexes) => back_up(&library, &indexes, &titles, &folders, &guard),
+                Act::BackUpCard(path) => back_up_source(&library, &path, None, &folders, &guard)
                     .map(|_| "Backup saved and verified. The card was only read.".to_string())
                     .map_err(|error| format!("No backup was made: {error}")),
-                Act::ExportOne(index) => export_one(&library, index, &folders),
-                Act::ExportWhole(path) => {
-                    preserve::export_copy(&path, &folders.exports, &library.save_folders)
-                        .map(|copy| format!("Copied and verified: {}", copy.display()))
-                        .map_err(|error| format!("Nothing was exported: {error}"))
-                }
+                Act::ExportOne(index) => export_one(&library, index, &folders, &guard),
+                Act::ExportWhole(path) => guard
+                    .require_local(&path)
+                    .and_then(|()| {
+                        preserve::export_copy(&path, &folders.exports, &library.save_folders)
+                            .map_err(|error| error.to_string())
+                    })
+                    .map(|copy| format!("Copied and verified: {}", copy.display()))
+                    .map_err(|error| format!("Nothing was exported: {error}")),
             };
             Outcome::Done(Done {
                 text,
@@ -618,7 +676,9 @@ fn back_up_source(
     source: &Path,
     title: Option<String>,
     folders: &Folders,
+    guard: &Guard,
 ) -> Result<PathBuf, String> {
+    guard.require_local(source)?;
     let state = library
         .entries
         .iter()
@@ -653,6 +713,7 @@ fn back_up(
     indexes: &[usize],
     titles: &HashMap<String, String>,
     folders: &Folders,
+    guard: &Guard,
 ) -> Result<String, String> {
     let mut sources: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     for index in indexes {
@@ -673,7 +734,7 @@ fn back_up(
     let mut made = 0;
     let mut failed = Vec::new();
     for (source, title) in &sources {
-        match back_up_source(library, source, title.clone(), folders) {
+        match back_up_source(library, source, title.clone(), folders, guard) {
             Ok(_) => made += 1,
             Err(error) => failed.push(format!(
                 "{}: {error}",
@@ -698,11 +759,17 @@ fn back_up(
     }
 }
 
-fn export_one(library: &SaveLibrary, index: usize, folders: &Folders) -> Result<String, String> {
+fn export_one(
+    library: &SaveLibrary,
+    index: usize,
+    folders: &Folders,
+    guard: &Guard,
+) -> Result<String, String> {
     let entry = library
         .entries
         .get(index)
         .ok_or("that save is no longer listed")?;
+    guard.require_local(&entry.source)?;
     let exported = match &entry.kind {
         EntryKind::CardSave {
             name,

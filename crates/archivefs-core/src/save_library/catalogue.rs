@@ -3,7 +3,7 @@
 //! per code). Both are read from the person's own install. Nothing here reads
 //! a game file, and nothing here confirms a match: these are suggestions.
 
-use super::{plain_code, states::open_plain};
+use super::{plain_code, states::open_plain, storage::Guard};
 use crate::memory_card_manager::CardPlatform;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -32,6 +32,7 @@ pub fn look_up(
     retroarch_configs: &[PathBuf],
     home: Option<&Path>,
     wanted: &BTreeSet<CodeKey>,
+    guard: &Guard,
 ) -> Catalogue {
     let mut catalogue = Catalogue::default();
     for platform in [CardPlatform::PlayStation, CardPlatform::PlayStation2] {
@@ -49,7 +50,7 @@ pub fn look_up(
             CardPlatform::PlayStation2 => "Sony - PlayStation 2",
         };
         for config in retroarch_configs {
-            let settings = read(&config.join("retroarch.cfg"), MAX_SETTINGS)
+            let settings = read(&config.join("retroarch.cfg"), MAX_SETTINGS, guard)
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             let folder = |key: &str, usual: &str| {
@@ -58,6 +59,7 @@ pub fn look_up(
             if let Some(bytes) = read(
                 &folder("playlist_directory", "playlists").join(format!("{system}.lpl")),
                 MAX_PLAYLIST,
+                guard,
             ) {
                 for (code, file) in playlist(&bytes) {
                     if codes.contains(code.as_str()) {
@@ -72,6 +74,7 @@ pub fn look_up(
             if let Some(bytes) = read(
                 &folder("content_database_path", "database/rdb").join(format!("{system}.rdb")),
                 MAX_DATABASE,
+                guard,
             ) {
                 for (code, name) in database(&bytes, &codes) {
                     let names = catalogue.names.entry((label, code)).or_default();
@@ -85,7 +88,11 @@ pub fn look_up(
     catalogue
 }
 
-fn read(path: &Path, limit: u64) -> Option<Vec<u8>> {
+/// Local files only.
+fn read(path: &Path, limit: u64, guard: &Guard) -> Option<Vec<u8>> {
+    if !guard.is_local(path) {
+        return None;
+    }
     let mut bytes = Vec::new();
     open_plain(path, limit)
         .ok()?
@@ -97,11 +104,15 @@ fn read(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 /// The folder each RetroArch is told to keep saves in, when it names one.
-pub(super) fn save_folders(retroarch_configs: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn save_folders(
+    retroarch_configs: &[PathBuf],
+    home: Option<&Path>,
+    guard: &Guard,
+) -> Vec<PathBuf> {
     retroarch_configs
         .iter()
         .filter_map(|config| {
-            let bytes = read(&config.join("retroarch.cfg"), MAX_SETTINGS)?;
+            let bytes = read(&config.join("retroarch.cfg"), MAX_SETTINGS, guard)?;
             setting(&String::from_utf8_lossy(&bytes), "savefile_directory", home)
         })
         .collect()

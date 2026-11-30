@@ -2,8 +2,9 @@
 
 use super::*;
 use archivefs_core::save_library::EmulatorProfile;
+use std::ffi::OsString;
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A DuckStation state with a 2×2 screenshot.
 fn state_file(title: &str, serial: &str, game: &str) -> Vec<u8> {
@@ -47,7 +48,7 @@ fn scene() -> Scene {
         super::super::memory_cards::tests::ps1_card(b"BASLUS-00067SAVE"),
     )
     .unwrap();
-    let state = State::for_test(
+    let mut state = State::for_test(
         SearchRoots {
             profiles: vec![EmulatorProfile {
                 emulator: StateEmulator::DuckStation,
@@ -62,6 +63,21 @@ fn scene() -> Scene {
             links: root.join("data/links.json"),
         },
     );
+    let mut checker = DiscChecker::new(
+        std::env::current_exe().unwrap(),
+        [
+            "--exact",
+            "gui_v2::save_manager::tests::disc_check_entry",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(OsString::from)
+        .to_vec(),
+    );
+    checker
+        .environment
+        .push(("EMUWIZ_DISC_CHECK_CHILD".into(), "1".into()));
+    state.checker = Some(checker);
     Scene {
         _dir: dir,
         root,
@@ -70,9 +86,19 @@ fn scene() -> Scene {
     }
 }
 
+/// Not a test normally; the disc reader when a test starts it.
+#[test]
+fn disc_check_entry() {
+    if std::env::var_os("EMUWIZ_DISC_CHECK_CHILD").is_some() {
+        let mut arguments: Vec<OsString> = std::env::args_os().collect();
+        let own = arguments.split_off(arguments.len() - 3);
+        archivefs_core::save_library::disc_check::run_helper(&own).unwrap();
+    }
+}
+
 fn wait(state: &mut State, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(20);
-    while state.job.is_some() || state.disc_job.is_some() || state.shots_job.is_some() {
+    while state.job.is_some() || !state.disc_jobs.is_empty() || state.shots_job.is_some() {
         state.poll(ctx);
         assert!(Instant::now() < end, "the worker did not finish");
         std::thread::sleep(Duration::from_millis(5));
@@ -121,6 +147,15 @@ fn draw(scene: &mut Scene, width: f32) -> String {
         text(&clipped.shape, &mut texts);
     }
     texts
+}
+
+/// A floating area is only measured, not painted, on its first frame: shows
+/// it once, so that the next frame has it.
+fn measure_notice(scene: &mut Scene) {
+    scene.state.message = Some((true, "measured".into()));
+    draw(scene, 1300.0);
+    assert!(draw(scene, 1300.0).contains("measured"));
+    scene.state.message = None;
 }
 
 fn select(scene: &mut Scene, code: &str) -> GameSaves {
@@ -359,7 +394,7 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
         fs::create_dir_all(root.join(folder)).unwrap();
         fs::write(root.join(folder).join("Star.chd"), b"x").unwrap();
     }
-    scene.state.test_mounts = Some(Mounts::parse(
+    scene.state.guard.fixed = Some(Mounts::parse(
         format!(
             "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
             root.join("mounted").display()
@@ -394,14 +429,16 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
     at("Check the disc (reads remote storage)");
     assert!(!text.contains("No local copy"));
 
+    measure_notice(&mut scene);
     // The check says which file, and where; the page stays usable meanwhile.
     // The storage is checked again: here the real table disagrees.
     scene
         .state
         .check_disc(&ctx, &mounted, Some("SLES-03784".into()));
     assert!(scene.state.job.is_none());
-    let busy = scene.state.disc_busy.clone().unwrap();
-    assert!(busy.contains("mounted/Star.chd (Ratarmount / remote-backed)"));
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("mounted/Star.chd (Ratarmount / remote-backed)… 0 s"));
+    assert!(text.contains("Cancel check"));
     wait(&mut scene.state, &ctx);
     assert!(scene.state.disc_notes[&2].contains("mounted/Star.chd (Ratarmount"));
     assert!(scene.state.disc_notes[&2].contains("look again"));
@@ -410,6 +447,172 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
     scene.state.set_library(vec![mounted]);
     let text = draw(&mut scene, 1300.0);
     assert!(text.contains("No local copy was found"), "{text}");
+}
+
+/// A reader that never answers for a file called `hung`; else a real one.
+fn hang(scene: &mut Scene, time_limit: Duration) {
+    let checker = scene.state.checker.as_mut().unwrap();
+    let mut line: Vec<OsString> = vec![
+        "-c".into(),
+        "case \"$*\" in *hung*) exec sleep 600;; esac; exec \"$0\" \"$@\"".into(),
+        checker.program.clone().into(),
+    ];
+    line.append(&mut checker.leading);
+    checker.leading = line;
+    checker.program = "/bin/sh".into();
+    checker.time_limit = time_limit;
+}
+
+/// Games 1 and 2 local, 11 to 13 on a mount that hangs.
+fn games_on_both(scene: &mut Scene) -> Vec<LibraryGame> {
+    let root = fs::canonicalize(&scene.root).unwrap();
+    for folder in ["local", "mounted"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            root.join("mounted").display()
+        )
+        .as_bytes(),
+    ));
+    let mut games = Vec::new();
+    for id in [1, 2] {
+        let file = root.join(format!("local/{id}.chd"));
+        fs::write(&file, b"x").unwrap();
+        games.push(psx(id, "Star Racer", &file.to_string_lossy()));
+    }
+    for id in [11, 12, 13] {
+        let file = root.join(format!("mounted/hung {id}.chd"));
+        games.push(psx(id, "Star Racer", &file.to_string_lossy()));
+    }
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene.state.set_library(games.clone());
+    let ctx = scene.ctx.clone();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(scene, "SLES-03784");
+    games
+}
+
+#[test]
+fn local_checks_go_on_while_remote_ones_hang_and_cancelling_frees_the_slots() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    hang(&mut scene, Duration::from_secs(300));
+    for game in &games[2..] {
+        scene.state.check_disc(&ctx, game, None);
+    }
+    // The third waits for a slot; the same file is never checked twice.
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    scene.state.check_disc(&ctx, &games[2], None);
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    assert!(scene.state.check_blocked(13, Storage::Remote).is_some());
+    assert!(scene.state.check_blocked(13, Storage::Unknown).is_some());
+
+    // Both local games are checked to the end meanwhile.
+    for game in &games[..2] {
+        assert_eq!(scene.state.check_blocked(game.id, Storage::Local), None);
+        scene.state.check_disc(&ctx, game, None);
+    }
+    let end = Instant::now() + Duration::from_secs(30);
+    while !(scene.state.disc_notes.contains_key(&1) && scene.state.disc_notes.contains_key(&2)) {
+        scene.state.poll(&ctx);
+        assert!(Instant::now() < end, "the local checks did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scene.state.disc_notes[&1].contains("(Local)"));
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    assert!(scene.state.job.is_none());
+
+    // Cancelling one frees its slot and says so; the other goes on.
+    measure_notice(&mut scene);
+    scene.state.disc_jobs[0]
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(draw(&mut scene, 1300.0).contains("Stopping the check of"));
+    while scene.state.disc_jobs.len() == OTHER_CHECKS {
+        scene.state.poll(&ctx);
+        assert!(Instant::now() < end, "the check was not cancelled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scene.state.disc_notes[&11].contains("cancelled"));
+    assert_eq!(scene.state.disc_jobs[0].id, 12);
+    assert_eq!(scene.state.check_blocked(13, Storage::Remote), None);
+    for job in &scene.state.disc_jobs {
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.checker.as_ref().unwrap().stuck(), 0);
+    assert!(games.iter().all(|game| {
+        !scene.state.associations.iter().any(|found| {
+            found
+                .copies
+                .iter()
+                .any(|copy| copy.id == game.id && copy.strength == Strength::DiscChecked)
+        })
+    }));
+}
+
+#[test]
+fn a_remote_check_without_an_answer_times_out_and_can_be_tried_again() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    hang(&mut scene, Duration::from_millis(300));
+    for _ in 0..2 {
+        scene.state.check_disc(&ctx, &games[2], None);
+        assert_eq!(scene.state.disc_jobs.len(), 1);
+        wait(&mut scene.state, &ctx);
+        assert!(scene.state.disc_notes[&11].contains("did not answer"));
+        assert!(scene.state.disc_notes[&11].contains("Nothing was confirmed"));
+    }
+    assert_eq!(scene.state.checker.as_ref().unwrap().stuck(), 0);
+}
+
+#[test]
+fn saves_moved_to_remote_storage_are_not_copied_and_skipped_folders_are_shown() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+            root.join("duck/memcards").display()
+        )
+        .as_bytes(),
+    ));
+    for act in [
+        Act::BackUpCard(card.clone()),
+        Act::ExportWhole(card),
+        Act::BackUp(vec![0, 1]),
+    ] {
+        scene.state.message = None;
+        scene.state.act(&ctx, act);
+        wait(&mut scene.state, &ctx);
+        let (ok, text) = scene.state.message.clone().unwrap();
+        assert!(!ok && text.contains("remote-backed storage"), "{text}");
+    }
+    assert!(!scene.root.join("data/exports").exists());
+
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.library.cards.is_empty());
+    let text = draw(&mut scene, 1300.0);
+    for expected in [
+        "1 save location(s) skipped",
+        "DuckStation memory cards",
+        "duck/memcards",
+        "Ratarmount / remote-backed",
+    ] {
+        assert!(text.contains(expected), "no {expected:?}:\n{text}");
+    }
 }
 
 #[test]
