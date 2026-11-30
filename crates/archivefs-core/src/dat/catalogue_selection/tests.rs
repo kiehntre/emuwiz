@@ -1190,3 +1190,38 @@ fn never_validated_catalogue_of_a_system_is_listed_as_needing_validation() {
         )]
     );
 }
+
+/// Production 2026-11-29: catalogue 140 (assigned `PC Engine`, whose display
+/// name is not an alias) was "no usable catalogue" for PC Engine games and
+/// for TurboGrafx-16 games, while verification accepts it for both.
+#[test]
+fn platform_with_unlisted_display_name_finds_its_catalogue_under_either_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let dat = write_dat(
+        temp.path(),
+        "140.dat",
+        &logiqx_dat("NEC - PC Engine - TurboGrafx-16", "A"),
+    );
+    let reg = registry(&[LocalEntrySpec {
+        id: "140",
+        display_name: "No-Intro: NEC - PC Engine - TurboGrafx-16",
+        path: dat,
+        platform: Some("PC Engine"),
+        enabled: true,
+        health_valid: true,
+        ..Default::default()
+    }]);
+    let managed_root = temp.path().join("managed");
+    let sources = ManagedDatSources::new();
+    for platform in ["PC Engine", "TurboGrafx-16"] {
+        let resolved =
+            resolve_catalogue_for_platform(platform, inputs(&reg, &sources, &managed_root))
+                .unwrap_or_else(|e| panic!("{platform}: {e}"));
+        assert_eq!(resolved.source_id, "140");
+    }
+    for other in ["PC Engine CD", "Sega Pico"] {
+        assert!(
+            resolve_catalogue_for_platform(other, inputs(&reg, &sources, &managed_root)).is_err()
+        );
+    }
+}

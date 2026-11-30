@@ -11,7 +11,8 @@ use archivefs_core::{
         LaunchContentRef, VITA3K_INSTALLED_KEY_PREFIX, Vita3kInstalledEntry,
         Vita3kInstalledLaunchError, Vita3kInstalledLaunchRequest, Vita3kLibraryLaunchError,
         Vita3kLibraryLaunchRequest, Vita3kLibraryResolution, VpkEvidence, VpkRefusal, inspect_vpk,
-        preflight_and_launch_vita3k_installed, preflight_and_launch_vita3k_library, resolve_vpk,
+        inspect_vpk_whole, preflight_and_launch_vita3k_installed,
+        preflight_and_launch_vita3k_library, resolve_vpk,
     },
     patch_manager::Vita3kProfileDiscoveryRoots,
 };
@@ -60,6 +61,9 @@ impl Request {
     }
 }
 
+/// Reads an unusual package in full, once, because the person asked.
+pub(crate) const READ_WHOLE: &str = "Read the whole package";
+
 pub(crate) const EXTRACTED_FOLDER_TEXT: &str = "Extracted PlayStation Vita title folders are not launched from the library. \
 Install the title in Vita3K, then start it from All Tools \u{2192} PlayStation Vita (Vita3K) titles, \
 or add its .vpk package to the library.";
@@ -85,6 +89,8 @@ pub(crate) fn game_default_allowed(game_key: &str) -> bool {
     !game_key.starts_with(VITA3K_INSTALLED_KEY_PREFIX)
 }
 
+type ReadVpk = fn(&Path) -> Result<VpkEvidence, VpkRefusal>;
+
 /// One check of a library `.vpk` against Vita3K's installed titles.
 #[derive(Clone)]
 pub(crate) struct Context {
@@ -97,8 +103,25 @@ pub(crate) struct Context {
 impl Context {
     /// Worker-only: reads the package directory and rescans Vita3K.
     pub(crate) fn inspect(selected: PathBuf) -> Self {
+        Self::inspect_reading(selected, inspect_vpk)
+    }
+
+    /// The same check because the person asked for it: the whole package may
+    /// be read. Worker-only.
+    pub(crate) fn inspect_whole(selected: PathBuf) -> Self {
+        Self::inspect_reading(selected, inspect_vpk_whole)
+    }
+
+    /// Whether the package is one only a whole read can answer for.
+    pub(crate) fn not_searched(&self) -> bool {
+        self.result.as_ref().is_err_and(|refusal| {
+            refusal.kind == archivefs_core::launch::VpkRefusalKind::NotSearched
+        })
+    }
+
+    fn inspect_reading(selected: PathBuf, read: ReadVpk) -> Self {
         match Vita3kProfileDiscoveryRoots::from_environment() {
-            Ok(roots) => Self::inspect_with(selected, &roots),
+            Ok(roots) => Self::inspect_reading_with(selected, &roots, read),
             Err(error) => Self {
                 selected,
                 result: Err(VpkRefusal {
@@ -110,10 +133,19 @@ impl Context {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn inspect_with(selected: PathBuf, roots: &Vita3kProfileDiscoveryRoots) -> Self {
+        Self::inspect_reading_with(selected, roots, inspect_vpk)
+    }
+
+    fn inspect_reading_with(
+        selected: PathBuf,
+        roots: &Vita3kProfileDiscoveryRoots,
+        read: ReadVpk,
+    ) -> Self {
         let extracted_folder =
             !archivefs_core::launch::is_vpk(&selected) && is_extracted_vita_folder(&selected);
-        let result = inspect_vpk(&selected).map(|evidence| {
+        let result = read(&selected).map(|evidence| {
             let resolution = resolve_vpk(&evidence, roots);
             (evidence, resolution)
         });
@@ -210,6 +242,11 @@ impl Context {
             return EXTRACTED_FOLDER_TEXT.into();
         }
         match &self.result {
+            Err(_) if self.not_searched() => format!(
+                "This package has not been read: its contents list was not found near its end, \
+                 and a file on remote or pooled storage is read whole only when you ask. \
+                 Use \"{READ_WHOLE}\" under \"PlayStation Vita package\"."
+            ),
             Err(refusal) => format!("Not launchable as a Vita package: {}.", refusal.detail),
             Ok((evidence, resolution)) => {
                 let id = &evidence.title_id;

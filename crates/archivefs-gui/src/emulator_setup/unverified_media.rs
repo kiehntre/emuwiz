@@ -422,7 +422,8 @@ pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'stat
             .candidates
             .iter()
             .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
-        && archive_member_fits(path, system) != Some(true))
+        && archive_member_fits(path, system) != Some(true)
+        && crate::emulator_setup::prepared_media::for_game(path, Some(system)).is_none())
     .then_some(ARCHIVE_PLAY_NOTE)
 }
 

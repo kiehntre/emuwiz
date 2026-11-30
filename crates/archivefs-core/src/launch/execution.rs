@@ -400,6 +400,19 @@ pub fn preflight_retroarch_launch(
         ));
     }
 
+    // A prepared Saturn copy is removed or replaced as a whole, so saves must
+    // not be kept beside it: the same check a game inside an archive passes.
+    if request.expected_platform_id == crate::recovery::capability::SATURN
+        && crate::recovery::prepared_media::is_prepared_launch(content_path)
+    {
+        staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
+            preflight_error(
+                LaunchPreflightErrorKind::CandidateContentUnsupported,
+                format!("the prepared copy cannot be launched: {detail}"),
+            )
+        })?;
+    }
+
     // --- 4: RetroArch-specific profile kind gate ---
     if !matches!(
         request.profile.profile_kind,
@@ -1188,6 +1201,12 @@ pub(crate) fn spawn_retroarch_guarded(
     // The same prepared-copy check as preflight, repeated at the last moment.
     if let Some(detail) =
         crate::recovery::prepared_media::launch_refusal(&command.selection.content_path)
+    {
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
+    }
+    // Starting now: the ZIP the copy came from must still be that disc.
+    if let Some(detail) =
+        crate::recovery::prepared_media::source_refusal(&command.selection.content_path)
     {
         return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
     }
