@@ -146,6 +146,8 @@ pub mod retrobios_provider;
 pub mod retrobios_viewer;
 pub mod rom_representation_diagnostics;
 pub mod save_continuity;
+/// Game-specific save editing on copies, committed through `save_snapshots`.
+pub mod save_editor;
 pub mod save_library;
 pub mod save_migration_planner;
 pub mod save_migration_readiness;

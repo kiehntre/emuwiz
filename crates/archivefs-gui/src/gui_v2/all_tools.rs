@@ -347,6 +347,14 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::MemoryCards.purpose(),
         safety: ToolSafety::LookingOnly,
     });
+    // Replaces one RetroArch save only after a preview and confirmation,
+    // with a backup and Undo; everything else is an edited copy.
+    saves.tools.push(Tool {
+        route: Route::Tool(ToolPage::SaveEditor),
+        title: ToolPage::SaveEditor.title(),
+        purpose: ToolPage::SaveEditor.purpose(),
+        safety: ToolSafety::AsksFirst,
+    });
     // Reads the session journal and the snapshot store; writes nothing.
     saves.tools.push(Tool {
         route: Route::Tool(ToolPage::SaveContinuity),

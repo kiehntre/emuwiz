@@ -94,6 +94,7 @@ mod pad_shell;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
+mod save_editor;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
