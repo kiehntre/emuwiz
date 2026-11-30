@@ -5380,3 +5380,23 @@ fn a_prepared_copy_whose_zip_cannot_be_established_is_not_started() {
     std::fs::remove_dir_all(link.parent().unwrap()).unwrap();
     assert!(start_refusal(&lab, &copy.launch_path).is_some());
 }
+
+#[test]
+fn a_launch_never_looks_at_another_games_zip() {
+    use super::prepared_media::SOURCES_TOUCHED;
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    // Another game's record, pointing at storage this launch must not touch.
+    let other = lab
+        .store
+        .source_link_path(Path::new("/elsewhere/other.zip"));
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(lab.store.source_link_path(&zip)).unwrap())
+            .unwrap();
+    json["source_path"] = "/elsewhere/other.zip".into();
+    json["set_id"] = "another-set".into();
+    std::fs::write(&other, json.to_string()).unwrap();
+    SOURCES_TOUCHED.with(|seen| seen.borrow_mut().clear());
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
+    assert_eq!(SOURCES_TOUCHED.with(|seen| seen.borrow().clone()), [zip]);
+}

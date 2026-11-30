@@ -1961,13 +1961,15 @@ impl PreparedMediaStore {
             let Ok(link) = read_json::<SourceLink>(&path) else {
                 continue;
             };
-            let Ok(metadata) = fs::symlink_metadata(&link.source_path) else {
-                continue;
-            };
-            let now = SourceIdentity::of(&metadata);
+            // First: another game's ZIP, perhaps on storage that is not there
+            // or does not answer, is never touched for this launch.
             if link.set_id != set_id {
                 continue;
             }
+            let Ok(metadata) = source_metadata(&link.source_path) else {
+                continue;
+            };
+            let now = SourceIdentity::of(&metadata);
             if !metadata_is_weak(&link.source_path, &metadata) {
                 confirmed |= link.source.same_file_across_runs(&now);
                 continue;
@@ -2702,6 +2704,20 @@ pub fn is_prepared_launch(content: &Path) -> bool {
 pub const FINDER_REFUSAL: &str = "This game is a copy EmuWiz prepared from a ZIP. Cheat Finder \
      cannot yet check that the ZIP is unchanged before it starts a game, so it does not start \
      prepared copies. Nothing was started. Play the game normally instead.";
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the ZIPs a launch's source check looked at, in order.
+    pub(crate) static SOURCES_TOUCHED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The ZIP's own metadata, for a launch's source check.
+fn source_metadata(source: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    SOURCES_TOUCHED.with(|seen| seen.borrow_mut().push(source.to_path_buf()));
+    fs::symlink_metadata(source)
+}
 
 #[cfg(test)]
 thread_local! {

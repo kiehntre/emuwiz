@@ -1223,7 +1223,8 @@ fn start_may_still_run(e: &FinderStartError) -> bool {
         FinderStartError::Scratch(_)
         | FinderStartError::Config(_)
         | FinderStartError::CoreInfo(_)
-        | FinderStartError::PreparedCopy(_) => false,
+        | FinderStartError::PreparedCopy(_)
+        | FinderStartError::Content(_) => false,
     }
 }
 
