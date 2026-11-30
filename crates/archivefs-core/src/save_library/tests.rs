@@ -147,10 +147,9 @@ fn world() -> World {
                 root.join("home/.config"),
                 root.join("home/.local/share"),
             )),
-            rpcs3_storage: Vec::new(),
-            guard: Guard::default(),
             game_indexes: vec![dir.path().join("GameIndex.yaml")],
             retroarch_configs: vec![root.join("home/.config/retroarch")],
+            ..SearchRoots::default()
         },
         dir,
     };
@@ -318,10 +317,11 @@ fn a_portable_install_is_found_through_its_launcher_link() {
     fs::write(install.join("Duck.AppImage"), b"").unwrap();
     let launcher = dir.path().join("duckstation");
     symlink(install.join("Duck.AppImage"), &launcher).unwrap();
-    assert_eq!(portable_folder(&launcher, "portable.txt"), None);
+    let guard = Guard::default();
+    assert_eq!(portable_folder(&launcher, "portable.txt", &guard), None);
     fs::write(install.join("portable.txt"), b"").unwrap();
     assert_eq!(
-        portable_folder(&launcher, "portable.txt"),
+        portable_folder(&launcher, "portable.txt", &guard),
         Some(fs::canonicalize(&install).unwrap())
     );
 }
@@ -753,6 +753,25 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
             (3, PossibleByName, Local)
         ]
     );
+    // Nor once anything was mounted or unmounted: a new mount at the same
+    // place can have the old one's id.
+    let mut lapsed = links.clone();
+    let check = associate::tests::checked(&remote.path, "SLUS-00404", &copies.mounts());
+    assert!(lapsed.remember(&check) && !lapsed.forget_lapsed());
+    check.watch.as_ref().unwrap().note_change();
+    assert_eq!(
+        copies.copies(&[remote.clone()], &lapsed),
+        [(1, SuggestedByCatalogue, Remote)]
+    );
+    assert!(lapsed.forget_lapsed() && !lapsed.forget_lapsed());
+    assert!(!lapsed.remember(&check));
+    let mut unwatched = check.clone();
+    unwatched.watch = None;
+    assert!(!lapsed.remember(&unwatched));
+    assert_eq!(
+        copies.copies(&[remote.clone()], &lapsed),
+        [(1, SuggestedByCatalogue, Remote)]
+    );
     // Not after a restart, nor on another mount, nor for a local file that
     // has come to be at the same path.
     let at = copies.world.path("data/links.json");
@@ -830,18 +849,49 @@ fn retroarch_saves(world: &World, folder: &Path) {
     .unwrap();
 }
 
-/// Its access time tells whether a folder was listed.
-fn age(path: &Path) -> std::time::SystemTime {
-    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-    fs::File::open(path)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_accessed(old))
-        .unwrap();
-    old
+/// Tells whether a folder was listed, or it or a file in it opened. Access
+/// times do not: many filesystems are mounted without them.
+struct Watched(fs::File);
+
+fn watch(path: &Path) -> Watched {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a new descriptor, owned from here on, and a valid path.
+    unsafe {
+        let descriptor = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        assert!(descriptor >= 0);
+        let events = fs::File::from_raw_fd(descriptor);
+        let what = libc::IN_OPEN | libc::IN_ACCESS;
+        assert!(libc::inotify_add_watch(descriptor, name.as_ptr(), what) >= 0);
+        Watched(events)
+    }
 }
 
-fn accessed(path: &Path) -> std::time::SystemTime {
-    fs::metadata(path).unwrap().accessed().unwrap()
+impl Watched {
+    fn touched(&self) -> bool {
+        let read = (&self.0).read(&mut [0; 4096]);
+        match read {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                false
+            }
+        }
+    }
+}
+
+#[test]
+fn a_listed_folder_and_a_read_file_are_seen_to_be() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), b"x").unwrap();
+    let (folder, file) = (watch(dir.path()), watch(&dir.path().join("a")));
+    fs::metadata(dir.path().join("a")).unwrap();
+    assert!(!folder.touched() && !file.touched());
+    fs::read_dir(dir.path()).unwrap().count();
+    assert!(folder.touched() && !file.touched());
+    fs::read(dir.path().join("a")).unwrap();
+    assert!(file.touched());
 }
 
 #[test]
@@ -891,10 +941,10 @@ fn only_local_save_folders_are_looked_into_and_the_others_are_named() {
         ("fuse.mergerfs a:b", Storage::Unknown),
         ("fuse.something x", Storage::Unknown),
     ] {
-        let untouched = age(&kept);
+        let untouched = watch(&kept);
         let (cards, library) = look(&mut world, table(&[(&kept, kind)]));
         assert_eq!(cards, 0, "{kind}");
-        assert_eq!(accessed(&kept), untouched, "{kind}");
+        assert!(!untouched.touched(), "{kind}");
         assert_eq!(others(&library), everything - 2);
         assert_eq!(library.skipped.len(), 1, "{:?}", library.skipped);
         let skipped = &library.skipped[0];
@@ -918,9 +968,9 @@ fn only_local_save_folders_are_looked_into_and_the_others_are_named() {
     assert_eq!(library.skipped[0].path, link);
     retroarch_saves(&world, &kept);
     let core = kept.join("Core");
-    let untouched = age(&core);
+    let untouched = watch(&core);
     let (cards, library) = look(&mut world, remote(&core));
-    assert_eq!((cards, accessed(&core)), (1, untouched));
+    assert_eq!((cards, untouched.touched()), (1, false));
     assert!(library.skipped.iter().any(|skipped| skipped.path == core));
     world.write(
         "away/b.srm",
@@ -976,9 +1026,9 @@ fn standard_and_emulator_folders_and_lists_are_guarded_too() {
             folder.display().to_string().replace(' ', "\\040")
         );
         world.roots.guard.fixed = Some(Mounts::parse(mounts.as_bytes()));
-        let untouched = age(&folder);
+        let untouched = watch(&folder);
         let library = load(&world.roots);
-        assert_eq!(accessed(&folder), untouched, "{}", folder.display());
+        assert!(!untouched.touched(), "{}", folder.display());
         assert!(
             library
                 .skipped
@@ -1065,6 +1115,7 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
     let world = world();
     let before = world.originals();
     let library = load(&world.roots);
+    let guard = Guard::default();
     let backups = world.path("data/backups");
     let exports = world.path("data/exports");
     let folders = &library.save_folders;
@@ -1076,17 +1127,17 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
         product_code: Some("SLUS-20915".into()),
         title: Some("Snake Game 3".into()),
     };
-    let backup = back_up(&state, &describe, &backups, folders).unwrap();
+    let backup = back_up(&state, &describe, &backups, folders, &guard).unwrap();
     assert!(!backup.folder);
     let card = world.path("emulators/pcsx2/memcards/Folder.ps2");
-    let card_backup = back_up(&card, &Describe::default(), &backups, folders).unwrap();
+    let card_backup = back_up(&card, &Describe::default(), &backups, folders, &guard).unwrap();
     assert!(card_backup.folder);
     assert_eq!(card_backup.files.len(), 3);
     let listed = list_backups(&backups);
     assert_eq!(listed.len(), 2);
     for backup in &listed {
         assert_eq!(
-            check_backup(backup),
+            check_backup(backup, &guard).unwrap(),
             BackupCheck {
                 intact: true,
                 original: Original::Unchanged
@@ -1096,15 +1147,16 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
 
     // Exports: one save, a whole state, a folder card; never overwriting.
     let duck = world.path("emulators/duck-portable/memcards/Star Racer (Europe)_1.mcd");
-    let one = export_card_save(&duck, "BESLES-03784STAR", "mcs", &exports, folders).unwrap();
+    let one =
+        export_card_save(&duck, "BESLES-03784STAR", "mcs", &exports, folders, &guard).unwrap();
     assert_eq!(fs::metadata(&one).unwrap().len(), 128 + 8192);
-    let first = export_copy(&state, &exports, folders).unwrap();
-    let second = export_copy(&state, &exports, folders).unwrap();
+    let first = export_copy(&state, &exports, folders, &guard).unwrap();
+    let second = export_copy(&state, &exports, folders, &guard).unwrap();
     assert_ne!(first, second);
     for copy in [&first, &second] {
         assert_eq!(fs::read(copy).unwrap(), fs::read(&state).unwrap());
     }
-    let whole = export_copy(&card, &exports, folders).unwrap();
+    let whole = export_copy(&card, &exports, folders, &guard).unwrap();
     assert_eq!(
         fs::read(whole.join("BASLUS-20915SNAKE/data")).unwrap(),
         [7; 3000]
@@ -1121,7 +1173,7 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
         kept.join(safe_name(&source.file_name().unwrap().to_string_lossy()))
     };
     fs::write(&file, b"damaged").unwrap();
-    assert!(!check_backup(backup).intact);
+    assert!(!check_backup(backup, &guard).unwrap().intact);
     let backup = &listed[1];
     let changed = if backup.folder {
         backup.source.join("BASLUS-20915SNAKE/new file")
@@ -1130,7 +1182,7 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
     };
     fs::write(&changed, b"played on").unwrap();
     assert_eq!(
-        check_backup(backup),
+        check_backup(backup, &guard).unwrap(),
         BackupCheck {
             intact: true,
             original: Original::Changed
@@ -1142,6 +1194,7 @@ fn backups_and_exports_are_verified_copies_and_change_no_original() {
 fn nothing_is_written_where_emulators_keep_saves_and_links_are_refused() {
     let world = world();
     let library = load(&world.roots);
+    let guard = Guard::default();
     let before = world.originals();
     let state = world.path("emulators/duck-portable/savestates/SLES-03784_resume.sav");
     let folders = &library.save_folders;
@@ -1156,11 +1209,11 @@ fn nothing_is_written_where_emulators_keep_saves_and_links_are_refused() {
         world.path("emulators/home/.config/retroarch/saves"),
     ] {
         assert!(
-            export_copy(&state, &destination, folders).is_err(),
+            export_copy(&state, &destination, folders, &guard).is_err(),
             "{}",
             destination.display()
         );
-        assert!(back_up(&state, &Describe::default(), &destination, folders).is_err());
+        assert!(back_up(&state, &Describe::default(), &destination, folders, &guard).is_err());
     }
     assert_eq!(world.originals(), before);
 
@@ -1168,11 +1221,535 @@ fn nothing_is_written_where_emulators_keep_saves_and_links_are_refused() {
     let card = world.path("emulators/pcsx2/memcards/Folder.ps2");
     symlink("/etc/hostname", card.join("BASLUS-20915SNAKE/link")).unwrap();
     let backups = world.path("data/backups");
-    assert!(back_up(&card, &Describe::default(), &backups, folders).is_err());
+    assert!(back_up(&card, &Describe::default(), &backups, folders, &guard).is_err());
     assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
     let link = world.path("state link.p2s");
     symlink(&state, &link).unwrap();
-    assert!(export_copy(&link, &world.path("data/exports"), folders).is_err());
+    assert!(export_copy(&link, &world.path("data/exports"), folders, &guard).is_err());
+}
+
+/// A table with `point` on storage of `kind`, and all else local.
+fn with_mount(point: &Path, kind: &str) -> Guard {
+    let point = point.display().to_string().replace(' ', "\\040");
+    let table = format!("1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {point} rw - {kind} rw\n");
+    Guard {
+        fixed: Some(storage::Mounts::parse(table.as_bytes())),
+    }
+}
+
+/// As [`with_mount`], on a network.
+fn remote(point: &Path) -> Guard {
+    with_mount(point, "nfs4 host:/x")
+}
+
+/// Its real path, with no links in it.
+fn real(world: &World) -> PathBuf {
+    fs::canonicalize(world.dir.path()).unwrap()
+}
+
+#[test]
+fn a_cue_sheet_is_never_checked_nor_taken_for_checked() {
+    let copies = Copies::new();
+    let none = std::sync::atomic::AtomicBool::new(false);
+    for name in ["Sky Ace 2 (NA).cue", "Sky Ace 2 (NA).CUE"] {
+        let path = copies.file("psx").with_file_name(name);
+        fs::write(&path, "FILE \"Sky Ace 2 (NA).chd\" BINARY").unwrap();
+        let read = watch(&path);
+        let why = check_disc(CardPlatform::PlayStation, &path, storage::Storage::Local);
+        assert!(why.unwrap_err().contains(".cue"));
+        assert!(!read.touched());
+        // What an earlier version kept counts for nothing.
+        let mut links = Links::default();
+        links.remember(&associate::tests::checked(
+            &path,
+            "SLUS-00404",
+            &copies.mounts(),
+        ));
+        let mut game = copies.game(1, "psx");
+        game.path = path;
+        assert_eq!(
+            copies.copies(&[game], &links),
+            [(1, Strength::PossibleByName, storage::Storage::Local)]
+        );
+    }
+    // Through the reader as well.
+    let checker = disc_check::DiscChecker::new("/no/such/reader".into(), Vec::new());
+    assert!(
+        checker
+            .check(
+                CardPlatform::PlayStation,
+                Path::new("/x.cue"),
+                storage::Storage::Remote,
+                &none
+            )
+            .unwrap_err()
+            .explanation()
+            .contains(".cue")
+    );
+}
+
+#[test]
+fn a_file_known_to_be_another_game_is_not_offered_or_kept_as_a_link() {
+    let copies = Copies::new();
+    let game_file = copies.game(1, "psx");
+    let mut other = game_file.clone();
+    other.verified_codes = vec!["SLUS-99999".into()];
+    let mut same = game_file.clone();
+    same.verified_codes = vec!["SLUS_004.04".into()];
+    for (candidate, checked, may) in [
+        (&game_file, None, true),
+        (&game_file, Some("SLUS00404"), true),
+        (&game_file, Some("SLUS99999"), false),
+        (&other, None, false),
+        (&same, None, true),
+        (&same, Some("SLUS99999"), false),
+    ] {
+        assert_eq!(may_belong("SLUS-00404", candidate, checked), may);
+    }
+    let library = load(&copies.world.roots);
+    let groups = by_game(&library);
+    let mut links = Links::default();
+    links.choose(game(&groups, "SLUS-00404"), &game_file.path);
+    assert_eq!(
+        copies.copies(&[game_file.clone()], &links)[0].1,
+        Strength::ChosenByYou
+    );
+    assert_eq!(copies.copies(&[other], &links), []);
+    links.remember(&associate::tests::checked(
+        &game_file.path,
+        "SLUS-99999",
+        &copies.mounts(),
+    ));
+    assert_eq!(copies.copies(&[game_file], &links), []);
+}
+
+#[test]
+fn checking_a_backup_leaves_an_original_on_other_storage_alone() {
+    let world = world();
+    let root = real(&world);
+    let guard = Guard::default();
+    let backups = root.join("data/backups");
+    let states = root.join("emulators/pcsx2/moved/states");
+    let state = states.join("SLUS-20915 (AA31B5BF).01.p2s");
+    let backup = back_up(&state, &Describe::default(), &backups, &[], &guard).unwrap();
+    let cards = root.join("emulators/duck-portable/memcards");
+    let card = cards.join("Star Racer (Europe)_1.mcd");
+    let card_backup = back_up_card(&card, &root.join("data/cards"), &[], &guard).unwrap();
+    for (kind, why) in [
+        ("nfs4 host:/x", "remote-backed"),
+        ("fuse.mergerfs a:b", "cannot tell"),
+    ] {
+        let read = [watch(&state), watch(&card)];
+        let check = check_backup(&backup, &with_mount(&states, kind)).unwrap();
+        assert!(check.intact && matches!(check.original, Original::NotRead(_)));
+        assert!(check.detail().contains("not compared") && check.detail().contains(why));
+        let check =
+            check_card_backup(&card_backup.record_file(), &with_mount(&cards, kind)).unwrap();
+        assert!(check.backup_intact);
+        assert!(check.detail.contains("not compared") && check.detail.contains(why));
+        assert!(!read.iter().any(Watched::touched));
+    }
+    // A link to storage that is not connected is not "missing".
+    fs::rename(&card, root.join("card")).unwrap();
+    symlink(root.join("not connected/card"), &card).unwrap();
+    let check = check_card_backup(&card_backup.record_file(), &guard).unwrap();
+    assert!(check.detail.contains("may not be connected"));
+    fs::remove_file(&card).unwrap();
+    let check = check_card_backup(&card_backup.record_file(), &guard).unwrap();
+    assert!(check.detail.contains("no longer at its path"));
+    fs::rename(root.join("card"), &card).unwrap();
+    let check = check_card_backup(&card_backup.record_file(), &guard).unwrap();
+    assert!(check.detail.contains("exactly this content"));
+    // The backups themselves are held to the same.
+    assert!(check_backup(&backup, &remote(&backups)).is_err());
+    assert!(check_card_backup(&card_backup.record_file(), &remote(&root.join("data"))).is_err());
+}
+
+#[test]
+fn nothing_is_read_from_or_written_to_storage_that_is_not_local() {
+    let world = world();
+    let root = real(&world);
+    let card = root.join("emulators/duck-portable/memcards/Star Racer (Europe)_1.mcd");
+    let before = world.originals();
+    let away = root.join("away");
+    fs::create_dir_all(&away).unwrap();
+    symlink(root.join("not connected"), root.join("gone")).unwrap();
+    let all = |folder: &Path, guard: &Guard| {
+        [
+            back_up(&card, &Describe::default(), folder, &[], guard).err(),
+            back_up_card(&card, folder, &[], guard).err(),
+            export_copy(&card, folder, &[], guard).err(),
+            export_card_save(&card, "BESLES-03784STAR", "mcs", folder, &[], guard).err(),
+        ]
+        .map(|error| error.map(|error| error.to_string()).unwrap_or_default())
+    };
+    for kind in ["nfs4 host:/x", "fuse FuseMount", "fuse.mergerfs a:b"] {
+        for folder in [away.clone(), away.join("new/deeper")] {
+            for error in all(&folder, &with_mount(&away, kind)) {
+                assert!(error.contains("local storage"), "{kind}: {error}");
+            }
+        }
+        let read = watch(&card);
+        let guard = with_mount(card.parent().unwrap(), kind);
+        for error in all(&root.join("data/exports"), &guard) {
+            assert!(error.contains("was not read"), "{kind}: {error}");
+        }
+        assert!(!read.touched());
+    }
+    for error in all(&root.join("gone"), &Guard::default()) {
+        assert!(error.contains("local storage"), "{error}");
+    }
+    assert_eq!(fs::read_dir(&away).unwrap().count(), 0);
+    assert!(!root.join("data").exists() && !root.join("not connected").exists());
+    assert_eq!(world.originals(), before);
+    // On local storage, all four work.
+    for error in all(&root.join("data/exports"), &Guard::default()) {
+        assert_eq!(error, "");
+    }
+}
+
+#[test]
+fn folders_skipped_refused_or_empty_are_never_written_into() {
+    let mut world = world();
+    let root = real(&world);
+    let emulators = root.join("emulators");
+    let card = emulators.join("duck-portable/memcards/Star Racer (Europe)_1.mcd");
+    let retroarch = emulators.join("home/.config/retroarch");
+    // No PS1 or PS2 saves there, yet saves all the same.
+    world.write("emulators/home/.config/retroarch/states/a.state", b"x");
+    world.write("ra saves/SNES.srm", b"x");
+    world.write("ra states/SNES.state", b"x");
+    world.write(
+        "emulators/home/.config/retroarch/retroarch.cfg",
+        format!(
+            "savefile_directory = \"{0}/ra saves\"\nsavestate_directory = \"{0}/ra states\"\n",
+            root.display()
+        )
+        .as_bytes(),
+    );
+    // Its card folder is refused, so nothing in it is looked at.
+    world.write(
+        "emulators/duck-refused/settings.ini",
+        b"[MemoryCards]\nDirectory = ../elsewhere\n[Folders]\nSaveStates = own states\n",
+    );
+    world.roots.profiles.push(EmulatorProfile {
+        emulator: StateEmulator::DuckStation,
+        root: emulators.join("duck-refused"),
+    });
+    world.roots.profiles.push(EmulatorProfile {
+        emulator: StateEmulator::Pcsx2,
+        root: emulators.join("pcsx2-away"),
+    });
+    world.roots.rpcs3_storage = vec![emulators.join("rpcs3/dev_hdd0")];
+    world.roots.guard = remote(&emulators.join("pcsx2-away"));
+    let library = load(&world.roots);
+    assert!(library.problems.iter().any(|why| why.contains("refused")));
+    let local = Guard::default();
+    for folder in [
+        root.join("ra saves"),
+        root.join("ra states/deeper"),
+        retroarch.join("saves"),
+        retroarch.join("states"),
+        emulators.join("duck-refused/own states"),
+        emulators.join("duck-refused/savestates"),
+        emulators.join("duck-refused/memcards"),
+        emulators.join("duck-refused/anything"),
+        emulators.join("elsewhere"),
+        emulators.join("pcsx2-away/memcards"),
+        emulators.join("pcsx2-away/anything"),
+        emulators.join("not-installed/memcards"),
+        // Used by neither install's settings, but by the emulator's default.
+        emulators.join("duck-custom/savestates"),
+        emulators.join("rpcs3/dev_hdd0/savedata/vmc"),
+        emulators.join("home/.config/PCSX2/memcards"),
+        emulators.join("home/.local/share/duckstation/memcards"),
+        emulators.join("home/.config/rpcs3/dev_hdd0/game"),
+    ] {
+        let folders = &library.save_folders;
+        let shown = folder.display();
+        let error = export_copy(&card, &folder, folders, &local).unwrap_err();
+        assert!(
+            error.to_string().contains("keeps its saves"),
+            "{shown}: {error}"
+        );
+        let error = back_up_card(&card, &folder, folders, &local).unwrap_err();
+        assert!(
+            error.to_string().contains("keeps its saves"),
+            "{shown}: {error}"
+        );
+    }
+    // EmuWiz's own folder, made a link into one.
+    symlink(root.join("ra saves"), root.join("memory-card-backups")).unwrap();
+    let linked = root.join("memory-card-backups");
+    assert!(back_up_card(&card, &linked, &library.save_folders, &local).is_err());
+    assert_eq!(fs::read_dir(root.join("ra saves")).unwrap().count(), 1);
+    // RetroArch's settings could not be read: its whole folder.
+    world.roots.guard = remote(&retroarch);
+    let folders = load(&world.roots).save_folders;
+    assert!(export_copy(&card, &retroarch.join("other"), &folders, &local).is_err());
+    // An ordinary folder is not refused.
+    export_copy(&card, &root.join("exports"), &folders, &local).unwrap();
+}
+
+#[test]
+fn a_link_to_storage_that_is_not_connected_is_named() {
+    let mut world = world();
+    let emulators = real(&world).join("emulators");
+    let gone = emulators.parent().unwrap().join("not connected");
+    let retroarch = emulators.join("home/.config/retroarch/saves");
+    fs::rename(&retroarch, emulators.join("was saves")).unwrap();
+    let links = [
+        retroarch,
+        emulators.join("pcsx2/memcards/card.ps2"),
+        emulators.join("duck-portable/savestates/SLES-03784_4.sav"),
+        emulators.join("home/.config/PCSX2/memcards"),
+        emulators.join("linked/memcards"),
+        emulators.join("linked/inis/PCSX2.ini"),
+    ];
+    for link in &links {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&gone, link).unwrap();
+    }
+    // Pointed at by the person, and not there without any link.
+    let chosen = gone.join("PCSX2");
+    for root in [emulators.join("linked"), chosen.clone()] {
+        world.roots.profiles.push(EmulatorProfile {
+            emulator: StateEmulator::Pcsx2,
+            root,
+        });
+    }
+    world.roots.chosen = [chosen.clone()].into();
+    let library = load(&world.roots);
+    let emulators = emulators.as_path();
+    for path in links.iter().chain([&chosen]) {
+        let named = library.skipped.iter().any(|skipped| {
+            mounts_spelling(&skipped.path, emulators) == *path
+                && skipped.because.contains("may not be connected")
+        });
+        // Its settings are unreadable, so its folders are not asked for.
+        let unasked = path.ends_with("linked/memcards");
+        assert!(
+            named || unasked,
+            "{}: {:?}",
+            path.display(),
+            library.skipped
+        );
+    }
+    // One never there, and not asked for, is not worth a word.
+    assert!(
+        !library
+            .skipped
+            .iter()
+            .any(|skipped| skipped.path.ends_with("not-installed"))
+    );
+    fs::remove_file(emulators.join("linked/inis/PCSX2.ini")).unwrap();
+    let library = load(&world.roots);
+    assert!(
+        library
+            .skipped
+            .iter()
+            .any(|skipped| skipped.path.ends_with("linked/memcards")),
+        "{:?}",
+        library.skipped
+    );
+}
+
+/// The world's own spelling of a path may go through a link to its folder.
+fn mounts_spelling(path: &Path, emulators: &Path) -> PathBuf {
+    match path
+        .components()
+        .position(|part| part.as_os_str() == "emulators")
+    {
+        Some(at) => emulators.join(path.components().skip(at + 1).collect::<PathBuf>()),
+        None => path.to_path_buf(),
+    }
+}
+
+#[test]
+fn installs_are_looked_for_on_local_storage_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(dir.path()).unwrap();
+    let make = |folder: &str, program: &str, marker: &str| {
+        let folder = home.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(program), b"").unwrap();
+        fs::write(folder.join(marker), b"").unwrap();
+        folder
+    };
+    let duck = make("bin", "duckstation", "portable.txt");
+    let image = make("Applications/PCSX2 new", "pcsx2-qt", "portable.ini");
+    fs::write(image.join("PCSX2-v2.AppImage"), b"").unwrap();
+    let path = make("opt/pcsx2", "pcsx2-qt", "portable.txt");
+    let linked = make("away/duck", "DuckStation.AppImage", "portable.txt");
+    fs::create_dir_all(home.join("AppImages")).unwrap();
+    symlink(
+        linked.join("DuckStation.AppImage"),
+        home.join("AppImages/DuckStation.AppImage"),
+    )
+    .unwrap();
+    let list = home.join("emulator_profiles.toml");
+    crate::patch_manager::remember_emulator_profile_to(
+        &list,
+        "pcsx2",
+        "native",
+        &home.join("chosen/PCSX2"),
+    )
+    .unwrap();
+    let around = Surroundings {
+        config: home.join(".config"),
+        data: home.join(".local/share"),
+        programs: vec![home.join("opt/pcsx2")],
+        appimage: None,
+        remembered: Some(list.clone()),
+        home: home.clone(),
+    };
+    let roots = |guard: Guard| {
+        let roots = SearchRoots::around(&around, guard);
+        let folders: BTreeSet<PathBuf> = roots
+            .profiles
+            .iter()
+            .map(|profile| profile.root.clone())
+            .collect();
+        (folders, roots)
+    };
+    let all = [&duck, &image, &path, &linked];
+    let (folders, found) = roots(Guard::default());
+    assert!(
+        all.iter().all(|folder| folders.contains(*folder)),
+        "{folders:?}"
+    );
+    assert!(folders.contains(&home.join(".config/duckstation")));
+    assert!(found.chosen.contains(&home.join("chosen/PCSX2")));
+
+    // Each in turn on storage that is not local: neither listed nor found.
+    for (hung, missing) in [
+        (home.join("bin"), &duck),
+        (home.join("Applications"), &image),
+        (image.clone(), &image),
+        (home.join("opt"), &path),
+        (home.join("away"), &linked),
+    ] {
+        for kind in ["fuse FuseMount", "fuse.unheard-of x"] {
+            let read = watch(&hung);
+            let (folders, _) = roots(with_mount(&hung, kind));
+            assert!(!read.touched(), "{}", hung.display());
+            for folder in all {
+                assert_eq!(folders.contains(folder), folder != missing);
+            }
+        }
+    }
+    let read = watch(&list);
+    let (_, found) = roots(remote(&list));
+    assert!(found.chosen.is_empty() && !read.touched());
+    let skipped = load(&found).skipped;
+    assert!(skipped.iter().any(|skipped| skipped.path == list));
+    // No table, nothing local.
+    let (folders, _) = roots(Guard {
+        fixed: Some(storage::Mounts::default()),
+    });
+    assert!(all.iter().all(|folder| !folders.contains(*folder)));
+}
+
+#[test]
+fn screenshots_are_kept_small_whatever_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let of = |width: u32, height: u32| {
+        let pixels = vec![7u8; (width * height * 4) as usize];
+        let stored = zstd::encode_all(&pixels[..], 1).unwrap();
+        let path = dir.path().join("a.sav");
+        let state = duckstation_state("T", "SLUS-00001", "/g", 2, &stored, (width, height));
+        assert!(state.len() < 64 * 1024);
+        fs::write(&path, state).unwrap();
+        screenshot(StateEmulator::DuckStation, &path).unwrap()
+    };
+    for (width, height) in [(640, 480), (2048, 2048), (2048, 8)] {
+        let shot = of(width, height).unwrap();
+        assert!(shot.width.max(shot.height) <= 320);
+        assert_eq!(shot.rgba.len() as u32, shot.width * shot.height * 4);
+    }
+    assert_eq!(of(4096, 4096), None);
+    assert_eq!(of(4096, 2048), None);
+    let state = dir.path().join("b.p2s");
+    pcsx2_state(&state, Some((2000, 1000)));
+    let shot = screenshot(StateEmulator::Pcsx2, &state).unwrap().unwrap();
+    assert_eq!((shot.width, shot.height), (320, 160));
+}
+
+#[test]
+fn paths_that_are_not_text_are_remembered_and_backed_up() {
+    use std::os::unix::ffi::OsStrExt;
+    let world = world();
+    let root = real(&world);
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9 hex:.chd");
+    let file = root.join(odd);
+    fs::write(&file, b"game").unwrap();
+    let plain = root.join("plain.chd");
+    let mounts = storage::Mounts::parse(b"1 1 0:1 / / rw - ext4 /dev/a rw\n");
+    let library = load(&world.roots);
+    let groups = by_game(&library);
+    let mut links = Links::default();
+    links.choose(game(&groups, "SLES-03784"), &file);
+    links.choose(game(&groups, "SLUS-00594"), &plain);
+    links.remember(&associate::tests::checked(&file, "SLUS-00001", &mounts));
+    let at = root.join("links.json");
+    links.save(&at).unwrap();
+    let read = Links::load(&at).unwrap();
+    assert_eq!(read.chosen(game(&groups, "SLES-03784")), Some(&*file));
+    assert_eq!(read.chosen(game(&groups, "SLUS-00594")), Some(&*plain));
+    let text = fs::read_to_string(&at).unwrap();
+    // An ordinary path is written as it always was.
+    assert!(text.contains(&format!("\"{}\"", plain.display())));
+    read.save(&at).unwrap();
+    assert_eq!(fs::read_to_string(&at).unwrap(), text);
+
+    // Backups: the save's own name, and names inside a folder card, one of
+    // which only looks like such a record.
+    let guard = Guard::default();
+    let state = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.sav"));
+    fs::write(&state, b"state").unwrap();
+    let card = world.path("emulators/pcsx2/memcards/Folder.ps2");
+    for name in [&b"caf\xe9"[..], b"hex:6162", b"hex:zz"] {
+        let path = card
+            .join("BASLUS-20915SNAKE")
+            .join(std::ffi::OsStr::from_bytes(name));
+        fs::write(path, name).unwrap();
+    }
+    fs::write(card.join("hex:61"), b"x").unwrap();
+    let backups = root.join("data/backups");
+    for source in [&state, &card] {
+        back_up(source, &Describe::default(), &backups, &[], &guard).unwrap();
+    }
+    let listed = list_backups(&backups);
+    assert_eq!(listed.len(), 2);
+    for backup in &listed {
+        assert!(backup.source == state || backup.source == card);
+        assert_eq!(
+            check_backup(backup, &guard).unwrap(),
+            BackupCheck {
+                intact: true,
+                original: Original::Unchanged
+            }
+        );
+    }
+    let memory_card = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.mcd"));
+    fs::write(&memory_card, ps1_card(&[ps1_save("BASLUS-00777S", 1, "T")])).unwrap();
+    let made = back_up_card(&memory_card, &root.join("cards"), &[], &guard).unwrap();
+    let check = check_card_backup(&made.record_file(), &guard).unwrap();
+    assert!(check.detail.contains("exactly this content"), "{check:?}");
+}
+
+#[test]
+fn sizes_in_a_damaged_record_do_not_overflow() {
+    let record = serde_json::json!({
+        "format_version": 1, "source": "/a", "what": "", "emulator": "",
+        "product_code": null, "title": null, "created_unix_seconds": 1, "folder": true,
+        "files": [
+            {"name": "a", "size": u64::MAX, "sha256": ""},
+            {"name": "b", "size": 2, "sha256": ""},
+        ],
+    });
+    let backup: SaveBackup = serde_json::from_value(record).unwrap();
+    assert_eq!(backup.total_bytes(), u64::MAX);
 }
 
 /// Read-only look at real save copies: point `EMUWIZ_SAVE_LIBRARY_SAMPLE` at

@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 pub mod associate;
 pub mod catalogue;
 pub mod disc_check;
+pub(crate) mod path_text;
 pub mod preserve;
 pub mod states;
 pub mod storage;
@@ -58,6 +59,15 @@ impl StateEmulator {
             Self::Pcsx2 => "PCSX2",
         }
     }
+
+    /// Its settings file, what the state folder is called there, and the
+    /// folder used when it is not.
+    fn settings(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::DuckStation => ("settings.ini", "SaveStates", "savestates"),
+            Self::Pcsx2 => ("inis/PCSX2.ini", "Savestates", "sstates"),
+        }
+    }
 }
 
 /// One install's data folder.
@@ -72,6 +82,10 @@ pub struct EmulatorProfile {
 pub struct SearchRoots {
     /// Install data folders, each with its own settings file.
     pub profiles: Vec<EmulatorProfile>,
+    /// Those of them the person pointed EmuWiz at.
+    pub chosen: BTreeSet<PathBuf>,
+    /// EmuWiz's own settings these come from: named if they were not read.
+    pub settings: Vec<PathBuf>,
     /// Stand-ins for home, config and data, for the standard card folders
     /// (RetroArch and RPCS3 included).
     pub standard: Option<(PathBuf, PathBuf, PathBuf)>,
@@ -85,111 +99,238 @@ pub struct SearchRoots {
     pub guard: Guard,
 }
 
+/// Where this user's things are.
+struct Surroundings {
+    home: PathBuf,
+    config: PathBuf,
+    data: PathBuf,
+    /// Folders of `PATH`.
+    programs: Vec<PathBuf>,
+    /// The folder of the AppImage EmuWiz runs from.
+    appimage: Option<PathBuf>,
+    /// EmuWiz's list of installs the person pointed it at.
+    remembered: Option<PathBuf>,
+}
+
+impl Surroundings {
+    fn live() -> Option<Self> {
+        let path = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let home = path("HOME")?;
+        Some(Self {
+            config: path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
+            data: path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share")),
+            programs: std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).take(128).collect())
+                .unwrap_or_default(),
+            appimage: path("APPIMAGE").and_then(|image| Some(image.parent()?.to_path_buf())),
+            remembered: crate::patch_manager::default_emulator_profile_memory_path().ok(),
+            home,
+        })
+    }
+}
+
 impl SearchRoots {
-    /// This user's emulators. Looks only at known install locations.
-    pub fn live() -> Self {
-        let mut profiles = BTreeSet::new();
-        let found = crate::diagnostics::profiles::DiscoveredProfiles::from_environment(Vec::new());
-        if let Ok(discovery) = &found.duckstation {
-            for profile in &discovery.profiles {
-                profiles.insert((
-                    StateEmulator::DuckStation,
-                    profile.configuration_path.clone(),
-                ));
-                for executable in &profile.executable_candidates {
-                    if let Some(folder) = portable_folder(&executable.path, "portable.txt") {
-                        profiles.insert((StateEmulator::DuckStation, folder));
-                    }
-                }
-            }
+    /// This user's emulators. Looks only at known install locations, and at
+    /// each only once `guard` has placed it on local storage.
+    pub fn live(guard: Guard) -> Self {
+        match Surroundings::live() {
+            Some(around) => Self::around(&around, guard),
+            None => Self {
+                guard,
+                ..Self::default()
+            },
         }
-        if let Ok(discovery) = &found.pcsx2 {
-            for profile in &discovery.profiles {
-                profiles.insert((StateEmulator::Pcsx2, profile.configuration_path.clone()));
-                for executable in &profile.executable_candidates {
-                    for marker in ["portable.ini", "portable.txt"] {
-                        if let Some(folder) = portable_folder(&executable.path, marker) {
-                            profiles.insert((StateEmulator::Pcsx2, folder));
-                        }
-                    }
-                }
-            }
-        }
-        // Installs the person has already pointed EmuWiz at.
-        for remembered in
-            crate::patch_manager::load_remembered_emulator_profiles_default().unwrap_or_default()
-        {
-            match remembered.adapter.as_str() {
-                "duckstation" => profiles.insert((StateEmulator::DuckStation, remembered.root)),
-                "pcsx2" => profiles.insert((StateEmulator::Pcsx2, remembered.root)),
-                _ => false,
-            };
-        }
-        let rpcs3_storage = found
-            .rpcs3
-            .iter()
-            .flat_map(|discovery| &discovery.profiles)
-            .map(|profile| profile.dev_hdd0_path.clone())
-            .collect();
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute());
-        let standard = home.map(|home| {
-            let or = |name: &str, fallback: &str| {
-                std::env::var_os(name)
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .unwrap_or_else(|| home.join(fallback))
-            };
-            let config = or("XDG_CONFIG_HOME", ".config");
-            let data = or("XDG_DATA_HOME", ".local/share");
-            (home, config, data)
-        });
-        let mut game_indexes = vec![
-            PathBuf::from("/usr/share/PCSX2/resources/GameIndex.yaml"),
-            PathBuf::from(
-                "/var/lib/flatpak/app/net.pcsx2.PCSX2/current/active/files/bin/resources/GameIndex.yaml",
+    }
+
+    fn around(around: &Surroundings, guard: Guard) -> Self {
+        use StateEmulator::{DuckStation, Pcsx2};
+        let Surroundings {
+            home, config, data, ..
+        } = around;
+        let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
+        // Named only; [`load`] places each before it looks.
+        let mut profiles: BTreeSet<(StateEmulator, PathBuf)> = [
+            (DuckStation, config.join("duckstation")),
+            (DuckStation, data.join("duckstation")),
+            (
+                DuckStation,
+                flatpak("org.duckstation.DuckStation", "config/duckstation"),
             ),
-        ];
-        if let Some((_, _, data)) = &standard {
-            game_indexes.push(data.join(
-                "flatpak/app/net.pcsx2.PCSX2/current/active/files/bin/resources/GameIndex.yaml",
-            ));
+            (
+                DuckStation,
+                flatpak("org.duckstation.DuckStation", "data/duckstation"),
+            ),
+            (Pcsx2, config.join("PCSX2")),
+            (Pcsx2, data.join("PCSX2")),
+            (Pcsx2, home.join("Documents/PCSX2")),
+            (Pcsx2, flatpak("net.pcsx2.PCSX2", "config/PCSX2")),
+        ]
+        .into();
+        if let Some(folder) = &around.appimage {
+            profiles.insert((DuckStation, folder.join("duckstation")));
+            profiles.insert((Pcsx2, folder.clone()));
         }
-        let retroarch_configs = standard
-            .iter()
-            .flat_map(|(home, config, _)| {
-                [
-                    config.join("retroarch"),
-                    home.join(".var/app/org.libretro.RetroArch/config/retroarch"),
-                ]
+        profiles.extend(portable_installs(around, &guard));
+        // Installs the person has already pointed EmuWiz at.
+        let remembered = around
+            .remembered
+            .as_ref()
+            .filter(|list| guard.is_local(list))
+            .and_then(|list| {
+                crate::patch_manager::load_remembered_emulator_profiles_from(list).ok()
             })
-            .collect();
+            .unwrap_or_default();
+        let mut chosen = BTreeSet::new();
+        for remembered in remembered {
+            let emulator = match remembered.adapter.as_str() {
+                "duckstation" => DuckStation,
+                "pcsx2" => Pcsx2,
+                _ => continue,
+            };
+            chosen.insert(remembered.root.clone());
+            profiles.insert((emulator, remembered.root));
+        }
         Self {
-            retroarch_configs,
+            retroarch_configs: vec![
+                config.join("retroarch"),
+                flatpak("org.libretro.RetroArch", "config/retroarch"),
+            ],
             profiles: profiles
                 .into_iter()
                 .map(|(emulator, root)| EmulatorProfile { emulator, root })
                 .collect(),
-            standard,
-            rpcs3_storage,
-            guard: Guard::default(),
-            game_indexes,
+            chosen,
+            settings: around.remembered.iter().cloned().collect(),
+            standard: Some((home.clone(), config.clone(), data.clone())),
+            rpcs3_storage: vec![
+                config.join("rpcs3/dev_hdd0"),
+                data.join("rpcs3/dev_hdd0"),
+                flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
+                flatpak("net.rpcs3.RPCS3", "data/rpcs3/dev_hdd0"),
+            ],
+            game_indexes: vec![
+                PathBuf::from("/usr/share/PCSX2/resources/GameIndex.yaml"),
+                PathBuf::from(
+                    "/var/lib/flatpak/app/net.pcsx2.PCSX2/current/active/files/bin/resources/GameIndex.yaml",
+                ),
+                data.join(
+                    "flatpak/app/net.pcsx2.PCSX2/current/active/files/bin/resources/GameIndex.yaml",
+                ),
+            ],
+            guard,
         }
     }
 }
 
+/// Portable installs of DuckStation and PCSX2, through the places EmuWiz
+/// knows their programs to be kept in.
+fn portable_installs(around: &Surroundings, guard: &Guard) -> BTreeSet<(StateEmulator, PathBuf)> {
+    use crate::launch::installation_known::{DUCKSTATION, PCSX2};
+    const DUCKSTATION_PROGRAMS: [&str; 8] = [
+        "DuckStation",
+        "duckstation",
+        "duckstation-qt",
+        "duckstation-nogui",
+        "DuckStation.AppImage",
+        "duckstation.AppImage",
+        "DuckStation/DuckStation.AppImage",
+        "DuckStation/duckstation-qt",
+    ];
+    let mut found = BTreeSet::new();
+    let mut look = |emulator, program: &Path, markers: &[&str]| {
+        for marker in markers {
+            if let Some(folder) = portable_folder(program, marker, guard) {
+                found.insert((emulator, folder));
+            }
+        }
+    };
+    for folder in [
+        "Applications",
+        ".local/bin",
+        ".local/share/applications",
+        "AppImages",
+        "bin",
+    ] {
+        for program in DUCKSTATION_PROGRAMS {
+            let program = around.home.join(folder).join(program);
+            look(StateEmulator::DuckStation, &program, &["portable.txt"]);
+        }
+    }
+    for folder in around.programs.iter().chain(&around.appimage) {
+        for program in ["duckstation-qt", "duckstation"] {
+            let program = folder.join(program);
+            look(StateEmulator::DuckStation, &program, &["portable.txt"]);
+        }
+        let program = folder.join("pcsx2-qt");
+        look(StateEmulator::Pcsx2, &program, PCSX2.portable_markers);
+    }
+    for (emulator, known) in [
+        (StateEmulator::DuckStation, &DUCKSTATION),
+        (StateEmulator::Pcsx2, &PCSX2),
+    ] {
+        let of_it = |name: &str| {
+            known
+                .appimage_stems
+                .iter()
+                .any(|stem| name.starts_with(stem))
+        };
+        let mut folders = vec![
+            around.home.join("Applications"),
+            around.home.join("Applications/emulators"),
+        ];
+        for folder in folders.clone() {
+            folders.extend(
+                listed(&folder, guard)
+                    .into_iter()
+                    .filter_map(|(name, path)| of_it(&name).then_some(path)),
+            );
+        }
+        for folder in folders {
+            for (name, path) in listed(&folder, guard) {
+                if of_it(&name) && name.ends_with(".appimage") {
+                    look(emulator, &path, known.portable_markers);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Lower-case names and paths of what is in a folder on local storage.
+fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
+    if !guard.is_local(folder) {
+        return Vec::new();
+    }
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(512)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            (name, entry.path())
+        })
+        .collect()
+}
+
 /// The folder an executable keeps its data in when `marker` sits beside it
-/// (a portable install). Follows the link a launcher name usually is.
-fn portable_folder(executable: &Path, marker: &str) -> Option<PathBuf> {
-    if !Guard::default().is_local(executable) {
+/// (a portable install). Follows the link a launcher name usually is, on
+/// local storage only.
+fn portable_folder(executable: &Path, marker: &str, guard: &Guard) -> Option<PathBuf> {
+    if !guard.is_local(executable) {
         return None;
     }
     let real = fs::canonicalize(executable).ok()?;
     let folder = real.parent()?;
-    fs::metadata(folder.join(marker))
-        .is_ok_and(|meta| meta.is_file())
-        .then(|| folder.to_path_buf())
+    let marker = folder.join(marker);
+    (fs::metadata(&real).is_ok_and(|meta| meta.is_file())
+        && guard.is_local(&marker)
+        && fs::metadata(&marker).is_ok_and(|meta| meta.is_file()))
+    .then(|| folder.to_path_buf())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -290,13 +431,15 @@ pub struct SkippedFolder {
 impl SaveLibrary {
     /// Whether a save folder may be looked into. If not, says so in
     /// [`Self::skipped`], except that an unset folder that is simply not
-    /// there (`chosen` false) is not worth a word.
+    /// there (`chosen` false, and no link leads there) is not worth a word.
     fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
         let place = guard.place(path);
         if place.storage == Storage::Local {
             return true;
         }
-        if (chosen || !place.absent) && !self.skipped.iter().any(|known| known.path == path) {
+        if (chosen || !place.absent || place.through_link)
+            && !self.skipped.iter().any(|known| known.path == path)
+        {
             self.skipped.push(SkippedFolder {
                 path: path.to_path_buf(),
                 what: what.to_string(),
@@ -320,19 +463,31 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
     let refused = std::cell::RefCell::new(BTreeSet::new());
     let allowed = |path: &Path| {
         let place = guard.place(path);
-        if place.storage != Storage::Local && !place.absent {
+        if place.storage != Storage::Local && (!place.absent || place.through_link) {
             refused
                 .borrow_mut()
                 .insert((path.to_path_buf(), place.storage, place.because()));
         }
         place.storage == Storage::Local
     };
+    for file in &roots.settings {
+        library.may_read(guard, file, "EmuWiz's list of emulators", false);
+    }
+    // Every folder saves are or could be kept in, read or not: nothing is
+    // ever written to these.
     let mut duckstation_unclear = false;
     for profile in &roots.profiles {
         let label = profile.emulator.label();
-        if !library.may_read(guard, &profile.root, &format!("{label} folder"), false)
-            || !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir())
-        {
+        let (_, _, usual_states) = profile.emulator.settings();
+        for usual in ["memcards", usual_states] {
+            library.save_folders.push(profile.root.join(usual));
+        }
+        let chosen = roots.chosen.contains(&profile.root);
+        if !library.may_read(guard, &profile.root, &format!("{label} folder"), chosen) {
+            library.save_folders.push(profile.root.clone());
+            continue;
+        }
+        if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         match profile_folders(profile, &mut library, guard) {
@@ -343,7 +498,6 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
                     } else {
                         "memory cards"
                     };
-                    library.save_folders.push(folder.clone());
                     if !library.may_read(guard, &folder, &format!("{label} {what}"), chosen) {
                         continue;
                     }
@@ -360,6 +514,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
             }
             Err(why) => {
                 duckstation_unclear |= profile.emulator == StateEmulator::DuckStation;
+                library.save_folders.push(profile.root.clone());
                 library
                     .problems
                     .push(format!("{label} in {}: {why}", profile.root.display()));
@@ -367,6 +522,8 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         }
     }
     if let Some((home, config, data)) = &roots.standard {
+        let folders = discovery::StandardFolders::of(home, config, data);
+        library.save_folders.extend(folders.all());
         found.extend(
             discovery::find_cards_in_standard_folders_where(home, config, data, &allowed)
                 .into_iter()
@@ -378,21 +535,29 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         );
     }
     for folder in &roots.rpcs3_storage {
+        library.save_folders.push(folder.clone());
         if library.may_read(guard, folder, "RPCS3 storage", false) {
             found.extend(discovery::find_rpcs3_cards_where(folder, &allowed));
         }
     }
     let home = roots.standard.as_ref().map(|(home, _, _)| home.as_path());
+    let mut retroarch_saves = Vec::new();
     for config in &roots.retroarch_configs {
+        for usual in ["saves", "states"] {
+            library.save_folders.push(config.join(usual));
+        }
         // Named if not read: it may say that saves are kept elsewhere.
-        library.may_read(
-            guard,
-            &config.join("retroarch.cfg"),
-            "RetroArch settings",
-            false,
-        );
+        let file = config.join("retroarch.cfg");
+        library.may_read(guard, &file, "RetroArch settings", false);
+        match catalogue::kept_in(config, home, guard) {
+            Some((saves, states)) => {
+                library.save_folders.extend(states);
+                retroarch_saves.extend(saves);
+            }
+            None => library.save_folders.push(config.clone()),
+        }
     }
-    for folder in catalogue::save_folders(&roots.retroarch_configs, home, guard) {
+    for folder in retroarch_saves {
         library.save_folders.push(folder.clone());
         if !library.may_read(guard, &folder, "RetroArch save folder", true) {
             continue;
@@ -464,15 +629,13 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
 
 /// The card folder and the state folder an install uses, from its settings:
 /// the folder, whether it is for states, and whether the settings name it.
+/// What they name is never written into, even if it is then refused.
 fn profile_folders(
     profile: &EmulatorProfile,
     library: &mut SaveLibrary,
     guard: &Guard,
 ) -> Result<Vec<(PathBuf, bool, bool)>, String> {
-    let (file, states_key, usual_states) = match profile.emulator {
-        StateEmulator::DuckStation => ("settings.ini", "SaveStates", "savestates"),
-        StateEmulator::Pcsx2 => ("inis/PCSX2.ini", "Savestates", "sstates"),
-    };
+    let (file, states_key, usual_states) = profile.emulator.settings();
     let file = profile.root.join(file);
     if !library.may_read(guard, &file, "Emulator settings", false) && !guard.place(&file).absent {
         return Err(format!("{}: not on local storage", file.display()));
@@ -484,13 +647,15 @@ fn profile_folders(
         true,
         states.is_some(),
     )];
+    library.save_folders.push(folders[0].0.clone());
     match profile.emulator {
         StateEmulator::DuckStation => {
             let named = setting(&text, "MemoryCards", "Directory")?;
             let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
+            library.save_folders.push(folder.clone());
             let place = guard.place(&folder);
             // Looked at by the shared rules below, so only on local storage.
-            if place.storage == Storage::Local || place.absent {
+            if place.storage == Storage::Local || (place.absent && !place.through_link) {
                 let (folder, _) =
                     crate::patch_manager::resolve_duckstation_memory_cards_folder(&profile.root)
                         .map_err(|refusal| {
@@ -504,6 +669,7 @@ fn profile_folders(
         StateEmulator::Pcsx2 => {
             let named = setting(&text, "Folders", "MemoryCards")?;
             let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
+            library.save_folders.push(folder.clone());
             folders.push((folder, false, named.is_some()));
         }
     }

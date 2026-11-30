@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_STATE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SCREENSHOT_SIDE: u32 = 4096;
+/// A picture is kept no larger than this, whatever is stored.
+const PICTURE_SIDE: u32 = 320;
 const MAX_PATH_BYTES: u32 = 4096;
 const DUCKSTATION_MAGIC: u32 = 0x4343_5544;
 /// The oldest header with the layout read here (a compressed screenshot).
@@ -229,7 +231,7 @@ fn duckstation_screenshot(path: &Path) -> Result<Option<Screenshot>, String> {
         return Ok(None);
     };
     let wanted = u64::from(width) * u64::from(height) * 4;
-    if wanted > MAX_SCREENSHOT_BYTES * 4 {
+    if wanted > MAX_SCREENSHOT_BYTES {
         return Ok(None);
     }
     let mut rgba = Vec::new();
@@ -254,15 +256,28 @@ fn duckstation_screenshot(path: &Path) -> Result<Option<Screenshot>, String> {
     if rgba.len() as u64 != wanted {
         return Ok(None);
     }
+    let picture = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or("the screenshot is not the size it says")?;
+    Ok(Some(small(image::DynamicImage::from(picture))))
+}
+
+/// Reduced to what is shown.
+fn small(picture: image::DynamicImage) -> Screenshot {
+    let mut picture = if picture.width().max(picture.height()) > PICTURE_SIDE {
+        picture.thumbnail(PICTURE_SIDE, PICTURE_SIDE)
+    } else {
+        picture
+    }
+    .into_rgba8();
     // The fourth byte is not always written as opaque.
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in picture.pixels_mut() {
         pixel[3] = 255;
     }
-    Ok(Some(Screenshot {
-        width,
-        height,
-        rgba,
-    }))
+    Screenshot {
+        width: picture.width(),
+        height: picture.height(),
+        rgba: picture.into_raw(),
+    }
 }
 
 /// `SLUS-20915 (AA31B5BF).01.p2s` -> code and slot.
@@ -338,13 +353,5 @@ fn pcsx2_screenshot(path: &Path) -> Result<Option<Screenshot>, String> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let picture = reader.decode().map_err(|error| error.to_string())?;
-    let mut picture = picture.thumbnail(640, 640).into_rgba8();
-    for pixel in picture.pixels_mut() {
-        pixel[3] = 255;
-    }
-    Ok(Some(Screenshot {
-        width: picture.width(),
-        height: picture.height(),
-        rgba: picture.into_raw(),
-    }))
+    Ok(Some(small(picture)))
 }

@@ -2,6 +2,7 @@
 
 use super::*;
 use archivefs_core::save_library::EmulatorProfile;
+use archivefs_core::save_library::storage::Mounts;
 use std::ffi::OsString;
 use std::fs;
 use std::time::Duration;
@@ -98,7 +99,15 @@ fn disc_check_entry() {
 
 fn wait(state: &mut State, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(20);
-    while state.job.is_some() || !state.disc_jobs.is_empty() || state.shots_job.is_some() {
+    let working = |state: &State| {
+        state.job.is_some()
+            || !state.disc_jobs.is_empty()
+            || state.shots_job.is_some()
+            || state.matching()
+            || state.links_unsaved
+            || state.links_job.is_some()
+    };
+    while working(state) {
         state.poll(ctx);
         assert!(Instant::now() < end, "the worker did not finish");
         std::thread::sleep(Duration::from_millis(5));
@@ -309,6 +318,7 @@ fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
             .unwrap()
     };
     scene.state.link(&game, &file);
+    wait(&mut scene.state, &ctx);
     let position = at(&scene.state);
     assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
     assert_eq!(scene.state.title(position), "Some Game");
@@ -325,6 +335,7 @@ fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
     assert!(scene.state.disc_notes[&9].contains("could not be read"));
     assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
     scene.state.unlink(&game);
+    wait(&mut scene.state, &ctx);
     assert_eq!(scene.state.strength(position), Strength::NotInLibrary);
 
     let links = scene.root.join("data/links.json");
@@ -445,6 +456,7 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
     assert!(!scene.state.disc_notes.contains_key(&1));
 
     scene.state.set_library(vec![mounted]);
+    wait(&mut scene.state, &ctx);
     let text = draw(&mut scene, 1300.0);
     assert!(text.contains("No local copy was found"), "{text}");
 }
@@ -641,4 +653,266 @@ fn search_and_filters_narrow_the_list_and_nothing_found_is_plain() {
     scene.state.refresh(&ctx);
     wait(&mut scene.state, &ctx);
     assert!(draw(&mut scene, 1300.0).contains("No saves yet"));
+}
+
+/// Storage that does not answer, until the result is dropped.
+fn held<'a>(hold: &'a Arc<std::sync::Mutex<()>>) -> std::sync::MutexGuard<'a, ()> {
+    hold.lock().unwrap()
+}
+
+/// As if the work under way had gone on for long.
+fn long_ago<T>(job: &mut Option<Worker<T>>) {
+    job.as_mut().unwrap().started -= SLOW;
+}
+
+#[test]
+fn the_page_never_waits_for_storage_while_matching_linking_or_drawing() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    // None of these come back before the storage does, if they wait for it.
+    let mut fewer = games.clone();
+    fewer.truncate(2);
+    scene.state.set_library(fewer);
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "star".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Matching these saves"), "{text}");
+    assert!(!text.contains("Not matched to"));
+    scene.state.check_disc(&ctx, &games[0], None);
+    assert!(scene.state.disc_jobs.is_empty());
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    draw(&mut scene, 1300.0);
+    assert!(scene.state.matching() && scene.state.links_job.is_some());
+    assert!(!scene.root.join("data/links.json").exists());
+
+    // Given up on for the newer turn after a while, a bounded number of times.
+    for _ in 0..5 {
+        if scene.state.match_job.is_some() {
+            long_ago(&mut scene.state.match_job);
+        }
+        scene.state.match_again();
+        draw(&mut scene, 1300.0);
+    }
+    assert_eq!(scene.state.given_up.len(), MAX_GIVEN_UP);
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("does not answer"), "{text}");
+    scene.state.act(&ctx, Act::BackUp(game.entries.clone()));
+    assert!(matches!(&scene.state.message, Some((false, text)) if text == NOT_ANSWERING));
+    assert!(scene.state.job.is_none());
+
+    // It answers: everything is caught up with, and the last turn counts.
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert!(
+        scene
+            .state
+            .given_up
+            .iter()
+            .all(|alive| alive.strong_count() == 0)
+    );
+    let at = scene
+        .state
+        .games
+        .iter()
+        .position(|candidate| candidate.key() == game.key())
+        .unwrap();
+    assert_eq!(scene.state.strength(at), Strength::ChosenByYou);
+    assert!(scene.root.join("data/links.json").exists());
+    scene.state.act(&ctx, Act::BackUp(game.entries));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.card_backups.len(), 1);
+}
+
+#[test]
+fn a_look_that_does_not_come_back_can_be_given_up() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    assert!(!draw(&mut scene, 1300.0).contains("Stop waiting"));
+    assert!(scene.state.job.is_some());
+    long_ago(&mut scene.state.job);
+    assert!(draw(&mut scene, 1300.0).contains("Stop waiting"));
+    scene.state.stop_waiting();
+    assert!(scene.state.job.is_none() && scene.state.busy.is_none());
+    draw(&mut scene, 1300.0);
+    drop(answers);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.games.len(), 2);
+}
+
+#[test]
+fn a_link_made_while_the_list_is_read_is_not_lost() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.refresh(&ctx);
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.links.chosen(&game), Some(&*file));
+    let saved = Links::load(&scene.root.join("data/links.json")).unwrap();
+    assert_eq!(saved.chosen(&game), Some(&*file));
+}
+
+#[test]
+fn a_card_is_opened_only_while_it_is_on_local_storage() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    scene.state.open_card(&ctx, card.clone());
+    wait(&mut scene.state, &ctx);
+    assert_eq!(
+        scene.state.request.take(),
+        Some(Request::OpenCard(card.clone()))
+    );
+    let root = fs::canonicalize(&scene.root).unwrap();
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+            root.join("duck/memcards").display()
+        )
+        .as_bytes(),
+    ));
+    scene.state.open_card(&ctx, card);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.request.is_none());
+    assert!(
+        matches!(&scene.state.message, Some((false, text)) if text.contains("was not read")),
+        "{:?}",
+        scene.state.message
+    );
+}
+
+#[test]
+fn backups_are_listed_and_compared_on_local_storage_only() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    for code in ["SLUS-00067", "SLES-03784"] {
+        let game = select(&mut scene, code);
+        scene.state.act(&ctx, Act::BackUp(game.entries));
+        wait(&mut scene.state, &ctx);
+    }
+    let (card, state) = (
+        scene.state.card_backups[0].clone(),
+        scene.state.backups[0].clone(),
+    );
+    let root = fs::canonicalize(&scene.root).unwrap();
+    let away = |folder: &str| {
+        Some(Mounts::parse(
+            format!(
+                "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+                root.join(folder).display()
+            )
+            .as_bytes(),
+        ))
+    };
+    scene.state.guard.fixed = away("duck");
+    scene.state.check_card_backup(&ctx, &card);
+    wait(&mut scene.state, &ctx);
+    scene.state.check_backup(&ctx, &state);
+    wait(&mut scene.state, &ctx);
+    for at in [card.record_file(), state.location] {
+        assert!(scene.state.checks[&at].contains("not compared"));
+    }
+    scene.state.guard.fixed = away("data");
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.card_backups.is_empty() && scene.state.backups.is_empty());
+    assert!(draw(&mut scene, 1300.0).contains("EmuWiz backups"));
+    // Nor is the list of links replaced by an empty one.
+    assert!(scene.state.links_problem.is_some());
+}
+
+#[test]
+fn another_game_or_a_cue_sheet_is_not_offered_for_a_check_or_a_link() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    let mut games = Vec::new();
+    for (id, name) in [(1, "right.chd"), (2, "verified.chd"), (3, "sheet.cue")] {
+        let path = root.join(name);
+        fs::write(&path, b"x").unwrap();
+        games.push(psx(id, "Some Game", &path.to_string_lossy()));
+    }
+    games[1].verified_codes = vec!["SLUS-99999".into()];
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene.state.set_library(games.clone());
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let game = select(&mut scene, "SLUS-00067");
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "some".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("right.chd") && text.contains("sheet.cue"));
+    assert!(!text.contains("verified.chd"), "{text}");
+    scene.state.link(&game, &games[1].path);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.links.chosen(&game), None);
+    assert!(matches!(&scene.state.message, Some((false, text)) if text.contains("another game")));
+
+    let why = scene.state.check_blocked(3, Storage::Local).unwrap();
+    assert!(why.contains(".cue"));
+    scene
+        .state
+        .check_disc(&ctx, &games[2], game.product_code.clone());
+    assert!(scene.state.disc_jobs.is_empty());
+    assert_eq!(scene.state.check_blocked(1, Storage::Local), None);
+}
+
+#[test]
+fn only_the_newest_screenshots_of_the_shown_game_are_held() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    for number in 10..10 + MAX_SHOTS + 20 {
+        fs::write(
+            scene
+                .root
+                .join(format!("duck/savestates/SLES-03784_{number}.sav")),
+            state_file("Star Racer", "SLES-03784", "/games/Star.chd"),
+        )
+        .unwrap();
+    }
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(&mut scene, "SLES-03784");
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Screenshots are shown for the newest"));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.textures.len(), MAX_SHOTS);
+    assert!(scene.state.textures.values().all(Option::is_some));
+    select(&mut scene, "SLUS-00067");
+    draw(&mut scene, 1300.0);
+    assert!(scene.state.textures.is_empty());
+
+    // Going from game to game starts no more than a few readers.
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    for _ in 0..4 {
+        for code in ["SLES-03784", "SLUS-00067"] {
+            select(&mut scene, code);
+            draw(&mut scene, 1300.0);
+        }
+    }
+    assert_eq!(scene.state.old_shots.len(), MAX_GIVEN_UP);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
 }

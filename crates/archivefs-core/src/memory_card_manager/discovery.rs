@@ -174,6 +174,49 @@ pub fn without_duplicates(cards: Vec<FoundCard>) -> Vec<FoundCard> {
     unique
 }
 
+/// The standard save folders of a native install and of the Flatpak of each.
+pub(crate) struct StandardFolders {
+    pub pcsx2: [PathBuf; 2],
+    pub duckstation: [PathBuf; 4],
+    pub retroarch: [PathBuf; 2],
+    /// Storage folders (`dev_hdd0`).
+    pub rpcs3: [PathBuf; 2],
+}
+
+impl StandardFolders {
+    pub fn of(home: &Path, config: &Path, data: &Path) -> Self {
+        let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
+        Self {
+            pcsx2: [
+                config.join("PCSX2/memcards"),
+                flatpak("net.pcsx2.PCSX2", "config/PCSX2/memcards"),
+            ],
+            duckstation: [
+                data.join("duckstation/memcards"),
+                config.join("duckstation/memcards"),
+                flatpak("org.duckstation.DuckStation", "data/duckstation/memcards"),
+                flatpak("org.duckstation.DuckStation", "config/duckstation/memcards"),
+            ],
+            retroarch: [
+                config.join("retroarch/saves"),
+                flatpak("org.libretro.RetroArch", "config/retroarch/saves"),
+            ],
+            rpcs3: [
+                config.join("rpcs3/dev_hdd0"),
+                flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
+            ],
+        }
+    }
+
+    pub fn all(self) -> impl Iterator<Item = PathBuf> {
+        self.pcsx2
+            .into_iter()
+            .chain(self.duckstation)
+            .chain(self.retroarch)
+            .chain(self.rpcs3)
+    }
+}
+
 /// Cards in the standard save folders of PCSX2, DuckStation, RetroArch and
 /// RPCS3, for a native install and for the Flatpak of each. Only these
 /// folders are listed; nothing is read beyond each file's header.
@@ -189,26 +232,15 @@ pub(crate) fn find_cards_in_standard_folders_where(
 ) -> Vec<FoundCard> {
     let find_cards_in =
         |folder: &Path, emulator: Option<&str>| find_cards_in_where(folder, emulator, allowed);
-    let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
+    let folders = StandardFolders::of(home, config, data);
     let mut cards = Vec::new();
-    for folder in [
-        config.join("PCSX2/memcards"),
-        flatpak("net.pcsx2.PCSX2", "config/PCSX2/memcards"),
-    ] {
+    for folder in folders.pcsx2 {
         cards.extend(find_cards_in(&folder, Some("PCSX2")));
     }
-    for folder in [
-        data.join("duckstation/memcards"),
-        config.join("duckstation/memcards"),
-        flatpak("org.duckstation.DuckStation", "data/duckstation/memcards"),
-        flatpak("org.duckstation.DuckStation", "config/duckstation/memcards"),
-    ] {
+    for folder in folders.duckstation {
         cards.extend(find_cards_in(&folder, Some("DuckStation")));
     }
-    for folder in [
-        config.join("retroarch/saves"),
-        flatpak("org.libretro.RetroArch", "config/retroarch/saves"),
-    ] {
+    for folder in folders.retroarch {
         cards.extend(find_cards_in(&folder, Some("RetroArch")));
         // RetroArch can sort saves into one sub-folder per core or per game
         // folder: look one level down as well, never deeper.
@@ -231,10 +263,7 @@ pub(crate) fn find_cards_in_standard_folders_where(
             );
         }
     }
-    for folder in [
-        config.join("rpcs3/dev_hdd0"),
-        flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
-    ] {
+    for folder in folders.rpcs3 {
         cards.extend(find_rpcs3_cards_where(&folder, allowed));
     }
     cards

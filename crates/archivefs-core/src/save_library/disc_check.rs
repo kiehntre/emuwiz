@@ -3,11 +3,11 @@
 //! child that can be stopped, with a time limit and a way to cancel it.
 //!
 //! The kernel does not let even a killed process go while a FUSE server sits
-//! on its request. Such a child is set aside, reaped once it does end, and
-//! never waited for; the check itself ends all the same.
+//! on its request. Such a child is set aside for a thread of its own to reap
+//! as soon as it does end; the check itself ends all the same.
 
-use super::associate::{DiscCheck, check_disc};
-use super::storage::Storage;
+use super::associate::{DiscCheck, check_disc, not_checkable};
+use super::storage::{MountWatch, Storage};
 use crate::memory_card_manager::CardPlatform;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -15,8 +15,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// First argument that makes an EmuWiz executable the reader.
@@ -83,7 +83,7 @@ pub struct DiscChecker {
     pub time_limit: Duration,
     grace: Duration,
     stop: fn(&mut Child),
-    stuck: Arc<Mutex<Vec<Child>>>,
+    stuck: Arc<AtomicUsize>,
 }
 
 impl DiscChecker {
@@ -107,11 +107,9 @@ impl DiscChecker {
         ))
     }
 
-    /// Readers that were stopped and have not ended. Reaps those that have.
+    /// Readers that were stopped and have not ended.
     pub fn stuck(&self) -> usize {
-        let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
-        stuck.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        stuck.len()
+        self.stuck.load(Ordering::Relaxed)
     }
 
     /// Checks one file, until it answers, the time limit passes or `cancel`
@@ -123,12 +121,18 @@ impl DiscChecker {
         shown: Storage,
         cancel: &AtomicBool,
     ) -> Result<DiscCheck, CheckFailure> {
+        if let Some(why) = not_checkable(path) {
+            return Err(CheckFailure::Unreadable(why.into()));
+        }
         if self.stuck() >= MAX_STUCK && shown != Storage::Local {
             return Err(CheckFailure::TooManyStuck);
         }
         let unreadable = |error: io::Error| {
             CheckFailure::Unreadable(format!("the reader could not be used ({error})"))
         };
+        // Before the file is looked at: whatever is mounted or unmounted from
+        // now on leaves its result without meaning.
+        let watch = MountWatch::start();
         let parent = std::process::id();
         let mut command = Command::new(&self.program);
         command
@@ -160,7 +164,12 @@ impl DiscChecker {
                 break CheckFailure::Cancelled { ended: false };
             }
             match child.try_wait() {
-                Ok(Some(_)) => return answer(&mut child, path),
+                Ok(Some(_)) => {
+                    return answer(&mut child, path).map(|mut check| {
+                        check.watch = watch;
+                        check
+                    });
+                }
                 Ok(None) if started.elapsed() >= self.time_limit => {
                     break CheckFailure::TimedOut {
                         after: self.time_limit,
@@ -168,7 +177,8 @@ impl DiscChecker {
                     };
                 }
                 Ok(None) => std::thread::sleep(POLL),
-                Err(error) => break unreadable(error),
+                // Not this program's child any more, so nothing to stop.
+                Err(error) => return Err(unreadable(error)),
             }
         };
         let gone = self.put_away(child);
@@ -179,7 +189,7 @@ impl DiscChecker {
         })
     }
 
-    /// Stops a reader; keeps it for reaping if it does not end in time.
+    /// Stops a reader; leaves it to be reaped if it does not end in time.
     fn put_away(&self, mut child: Child) -> bool {
         (self.stop)(&mut child);
         let until = Instant::now() + self.grace;
@@ -192,10 +202,13 @@ impl DiscChecker {
         }
         // Its pipe is of no use any more.
         drop(child.stdout.take());
-        self.stuck
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(child);
+        self.stuck.fetch_add(1, Ordering::Relaxed);
+        let stuck = Arc::clone(&self.stuck);
+        // Without a thread it stays counted, and is reaped with EmuWiz.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = child.wait();
+            stuck.fetch_sub(1, Ordering::Relaxed);
+        });
         false
     }
 }
@@ -509,12 +522,17 @@ mod tests {
             .write(true)
             .open(dir.path().join("pipe"))
             .unwrap();
+        // Nothing is asked of the checker meanwhile: not even a dead process
+        // is left.
         let until = Instant::now() + Duration::from_secs(20);
-        while checker.stuck() > 0 {
+        while !running(dir.path()).is_empty() {
             assert!(Instant::now() < until, "the readers were not reaped");
             std::thread::sleep(POLL);
         }
         drop(pipe);
-        assert!(running(dir.path()).is_empty());
+        while checker.stuck() > 0 {
+            assert!(Instant::now() < until, "the readers are still counted");
+            std::thread::sleep(POLL);
+        }
     }
 }

@@ -19,6 +19,11 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
         if let Some(busy) = &state.busy {
             ui.spinner();
             ui.label(busy);
+            if state.job.as_ref().is_some_and(Worker::slow)
+                && action_button(ui, "Stop waiting", ActionStyle::Quiet, true).clicked()
+            {
+                state.stop_waiting();
+            }
         } else {
             let states = state
                 .library
@@ -78,7 +83,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
             },
         );
     }
-    request
+    request.or_else(|| state.request.take())
 }
 
 /// Save folders that were left alone, in plain sight.
@@ -179,13 +184,8 @@ fn export_folder(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             egui::RichText::new(format!("Exports go to {}", in_home(&folders.exports))).small(),
         )
         .on_hover_text(folders.exports.display().to_string());
-        if action_button(ui, "Change…", ActionStyle::Quiet, idle).clicked()
-            && let Some(folder) = rfd::FileDialog::new()
-                .set_title("Choose a folder for exported saves")
-                .pick_folder()
-            && let Some(folders) = &mut state.folders
-        {
-            folders.exports = folder;
+        if action_button(ui, "Change…", ActionStyle::Quiet, idle).clicked() {
+            state.choose_export_folder(ui.ctx());
         }
     });
 }
@@ -362,7 +362,10 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
                                         },
                                         StatusTone::Pending,
                                     );
-                                    if game.product_code.is_some() && state.library_known {
+                                    if game.product_code.is_some()
+                                        && state.library_known
+                                        && state.associations.get(*at).is_some()
+                                    {
                                         let strength = state.strength(*at);
                                         status_badge(ui, strength.label(), tone(strength));
                                     }
@@ -420,7 +423,7 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
             counts(&state.library, &game)
         ));
         if game.product_code.is_some() {
-            request = association(ui, state, at, &game, idle);
+            request = association(ui, state, at, &game);
         } else {
             ui.label(
                 "These saves carry no disc code, so EmuWiz does not tie them to a game. Console \
@@ -474,6 +477,14 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
                 )
                 .small(),
             );
+            if states.len() > MAX_SHOTS {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Screenshots are shown for the newest {MAX_SHOTS}."
+                    ))
+                    .small(),
+                );
+            }
             for index in &states {
                 ui.separator();
                 save_state(ui, state, *index, idle, &mut act);
@@ -482,6 +493,11 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
     }
     if let Some(act) = act {
         state.act(ui.ctx(), act);
+    }
+    // Looked at again, off this thread, before it is opened.
+    if let Some(Request::OpenCard(path)) = request {
+        state.open_card(ui.ctx(), path);
+        request = None;
     }
     request
 }
@@ -492,14 +508,21 @@ fn association(
     state: &mut State,
     at: usize,
     game: &GameSaves,
-    idle: bool,
 ) -> Option<Request> {
-    let association = state.associations.get(at)?.clone();
     if !state.library_known {
         // Loading, or it could not be loaded: nothing can be said either way.
         ui.label("Your library is not loaded, so these saves are not matched to games yet.");
         return None;
     }
+    let Some(association) = state.associations.get(at).cloned() else {
+        let waiting = crowded(&mut state.given_up);
+        ui.label(if waiting {
+            NOT_ANSWERING
+        } else {
+            "Matching these saves to your library…"
+        });
+        return None;
+    };
     let mut request = None;
     let mut check = None;
     let mut choose = None;
@@ -555,7 +578,7 @@ fn association(
         ui.label(format!("…and {} more", association.copies.len() - 8));
     }
     if state.links.chosen(game).is_some()
-        && action_button(ui, "Remove my link", ActionStyle::Quiet, idle).clicked()
+        && action_button(ui, "Remove my link", ActionStyle::Quiet, true).clicked()
     {
         state.unlink(game);
     }
@@ -586,7 +609,7 @@ fn association(
                     .library_games
                     .iter()
                     .filter(|candidate| {
-                        candidate.platform == game.platform
+                        state.offered(game, candidate)
                             && candidate.title.to_lowercase().contains(&needle)
                     })
                     .take(9)
@@ -598,12 +621,13 @@ fn association(
                         break;
                     }
                     shown += 1;
-                    let storage = state.storage_of(candidate);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(&candidate.title);
-                        storage_badge(ui, storage);
-                        if check_button(ui, state, candidate.id, storage) {
-                            check = Some(candidate.clone());
+                        if let Some(storage) = state.storage_of(candidate.id) {
+                            storage_badge(ui, storage);
+                            if check_button(ui, state, candidate.id, storage) {
+                                check = Some(candidate.clone());
+                            }
                         }
                         if action_button(ui, "Link", ActionStyle::Quiet, true).clicked() {
                             choose = Some(candidate.path.clone());
@@ -854,6 +878,11 @@ fn cards_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request
     }
     if let Some(act) = act {
         state.act(ui.ctx(), act);
+    }
+    // Looked at again, off this thread, before it is opened.
+    if let Some(Request::OpenCard(path)) = request {
+        state.open_card(ui.ctx(), path);
+        request = None;
     }
     request
 }

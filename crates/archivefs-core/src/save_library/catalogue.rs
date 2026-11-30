@@ -103,19 +103,19 @@ fn read(path: &Path, limit: u64, guard: &Guard) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// The folder each RetroArch is told to keep saves in, when it names one.
-pub(super) fn save_folders(
-    retroarch_configs: &[PathBuf],
+/// The folders one RetroArch is told to keep saves and states in, when it
+/// names them. `None` if its settings cannot be read.
+pub(super) fn kept_in(
+    config: &Path,
     home: Option<&Path>,
     guard: &Guard,
-) -> Vec<PathBuf> {
-    retroarch_configs
-        .iter()
-        .filter_map(|config| {
-            let bytes = read(&config.join("retroarch.cfg"), MAX_SETTINGS, guard)?;
-            setting(&String::from_utf8_lossy(&bytes), "savefile_directory", home)
-        })
-        .collect()
+) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    let bytes = read(&config.join("retroarch.cfg"), MAX_SETTINGS, guard)?;
+    let settings = String::from_utf8_lossy(&bytes);
+    Some((
+        setting(&settings, "savefile_directory", home),
+        setting(&settings, "savestate_directory", home),
+    ))
 }
 
 /// A folder named in `retroarch.cfg`, if it is a full path (or under `~`).

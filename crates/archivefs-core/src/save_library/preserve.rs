@@ -7,11 +7,13 @@
 //! A copy is kept only if it reads back identical, and the original still
 //! reads the same after the copy as before it (so something an emulator was
 //! writing is never kept as a "backup"). Nothing is ever overwritten, and
-//! nothing is written into a folder an emulator keeps saves in.
+//! nothing is written into a folder an emulator keeps saves in. Saves are read
+//! from local storage only, and copies are made there only.
 
+use super::path_text;
 use super::states::open_plain;
-use super::storage::{Mounts, Storage};
-use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
+use super::storage::{Guard, Storage};
+use crate::memory_card_manager::{CardError, backup as card_backup, sha256_hex, write_new_file};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -28,6 +30,7 @@ const CONTENT: &str = "content";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackedUpFile {
     /// Path inside the save (just the name, for a single file).
+    #[serde(with = "path_text::one")]
     pub name: PathBuf,
     pub size: u64,
     pub sha256: String,
@@ -36,6 +39,7 @@ pub struct BackedUpFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveBackup {
     pub format_version: u32,
+    #[serde(with = "path_text::one")]
     pub source: PathBuf,
     /// `Save state`, `PS2 folder card`.
     pub what: String,
@@ -53,7 +57,9 @@ pub struct SaveBackup {
 
 impl SaveBackup {
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|file| file.size).sum()
+        self.files
+            .iter()
+            .fold(0, |total, file| total.saturating_add(file.size))
     }
 }
 
@@ -176,8 +182,16 @@ fn member_path(source: &Path, folder: bool, name: &Path) -> PathBuf {
 }
 
 /// Refuses a destination inside (or equal to) a folder emulators keep saves
-/// in: a copy there could be picked up by the emulator as a save.
-fn require_outside(destination: &Path, save_folders: &[PathBuf]) -> Result<(), CardError> {
+/// in: a copy there could be picked up by the emulator as a save. Also one
+/// that is not on local storage, before anything looks at it.
+fn require_outside(
+    destination: &Path,
+    save_folders: &[PathBuf],
+    guard: &Guard,
+) -> Result<(), CardError> {
+    guard
+        .require_local_destination(destination)
+        .map_err(CardError::Refused)?;
     // The nearest existing ancestor, so a folder not made yet is judged too.
     let existing = destination
         .ancestors()
@@ -192,7 +206,7 @@ fn require_outside(destination: &Path, save_folders: &[PathBuf]) -> Result<(), C
         return Err(refused("the destination is not a plain path"));
     }
     let real = real.join(rest);
-    let mounts = Mounts::live();
+    let mounts = guard.mounts();
     for folder in save_folders {
         // One on remote storage is compared without touching it.
         let folder = if mounts.place(folder).storage == Storage::Local {
@@ -306,14 +320,51 @@ pub fn safe_name(name: &str) -> String {
     }
 }
 
+fn require_local(source: &Path, guard: &Guard) -> Result<(), CardError> {
+    guard.require_local(source).map_err(CardError::Refused)
+}
+
+/// Backs up a memory-card file with [`card_backup`].
+pub fn back_up_card(
+    card: &Path,
+    backup_root: &Path,
+    save_folders: &[PathBuf],
+    guard: &Guard,
+) -> Result<card_backup::CardBackup, CardError> {
+    require_local(card, guard)?;
+    require_outside(backup_root, save_folders, guard)?;
+    card_backup::backup_card(card, backup_root)
+}
+
+/// Re-reads a card backup, and its card if that is on local storage.
+pub fn check_card_backup(
+    record_file: &Path,
+    guard: &Guard,
+) -> Result<card_backup::BackupCheck, CardError> {
+    require_local(record_file, guard)?;
+    card_backup::verify_backup_where(record_file, &|card| compared(card, guard))
+}
+
+/// Whether an original may be read to compare a backup with it. One that is
+/// simply gone may: looking is how that is told.
+fn compared(original: &Path, guard: &Guard) -> Result<(), String> {
+    let place = guard.place(original);
+    if place.storage == Storage::Local || (place.absent && !place.through_link) {
+        return Ok(());
+    }
+    Err(place.because().to_string())
+}
+
 /// Backs up a save state or a folder card.
 pub fn back_up(
     source: &Path,
     describe: &Describe,
     backup_root: &Path,
     save_folders: &[PathBuf],
+    guard: &Guard,
 ) -> Result<SaveBackup, CardError> {
-    require_outside(backup_root, save_folders)?;
+    require_local(source, guard)?;
+    require_outside(backup_root, save_folders, guard)?;
     private_folder(backup_root)?;
     let created_unix_seconds = now();
     let name = source
@@ -386,6 +437,8 @@ pub enum Original {
     Unchanged,
     Changed,
     Missing,
+    /// Not looked at, for the storage it is on.
+    NotRead(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,8 +448,11 @@ pub struct BackupCheck {
 }
 
 impl BackupCheck {
-    pub fn detail(self) -> &'static str {
-        match (self.intact, self.original) {
+    pub fn detail(self) -> String {
+        let text = match (self.intact, self.original) {
+            (true, Original::NotRead(why)) => {
+                return format!("The backup is intact. The original was not compared: {why}.");
+            }
             (false, _) => "The backup is missing files or no longer matches its record.",
             (true, Original::Unchanged) => {
                 "The backup is intact, and the original still has exactly this content."
@@ -407,7 +463,8 @@ impl BackupCheck {
             (true, Original::Missing) => {
                 "The backup is intact. The original is no longer where it was."
             }
-        }
+        };
+        text.to_string()
     }
 }
 
@@ -422,24 +479,28 @@ fn same_content(path: &Path, backup: &SaveBackup) -> bool {
     })
 }
 
-/// Re-reads a backup and compares it with its record and with the original.
-pub fn check_backup(backup: &SaveBackup) -> BackupCheck {
+/// Re-reads a backup and compares it with its record, and with the original
+/// if that is on local storage.
+pub fn check_backup(backup: &SaveBackup, guard: &Guard) -> Result<BackupCheck, CardError> {
+    require_local(&backup.location, guard)?;
     let name = backup
         .source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let copy = backup.location.join(CONTENT).join(safe_name(&name));
-    BackupCheck {
+    Ok(BackupCheck {
         intact: same_content(&copy, backup),
-        original: if fs::symlink_metadata(&backup.source).is_err() {
+        original: if compared(&backup.source, guard).is_err() {
+            Original::NotRead(guard.place(&backup.source).because())
+        } else if fs::symlink_metadata(&backup.source).is_err() {
             Original::Missing
         } else if same_content(&backup.source, backup) {
             Original::Unchanged
         } else {
             Original::Changed
         },
-    }
+    })
 }
 
 /// `<folder>/<stem><suffix>`, or with `-2`, `-3`… when that exists.
@@ -458,8 +519,10 @@ pub fn export_copy(
     source: &Path,
     folder: &Path,
     save_folders: &[PathBuf],
+    guard: &Guard,
 ) -> Result<PathBuf, CardError> {
-    require_outside(folder, save_folders)?;
+    require_local(source, guard)?;
+    require_outside(folder, save_folders, guard)?;
     private_folder(folder)?;
     let name = source
         .file_name()
@@ -476,17 +539,77 @@ pub fn export_copy(
     Ok(target)
 }
 
-/// Exports one save from a card into `folder` as a single-save file.
+/// Exports one save from a card into `folder` as a single-save file, and
+/// proves what was written: the new file is read back, and the card again.
 pub fn export_card_save(
     card: &Path,
     save_name: &str,
     format: &str,
     folder: &Path,
     save_folders: &[PathBuf],
+    guard: &Guard,
 ) -> Result<PathBuf, CardError> {
-    require_outside(folder, save_folders)?;
+    require_local(card, guard)?;
+    require_outside(folder, save_folders, guard)?;
     private_folder(folder)?;
     let target = unused(folder, &safe_name(save_name), &format!(".{format}"));
-    crate::memory_card_manager::export_save(card, save_name, &target)?;
+    let export = crate::memory_card_manager::export_save(card, save_name, &target)?;
+    prove_export(&export)?;
     Ok(target)
+}
+
+/// Removes the new file if it, or the card, is not what was exported.
+fn prove_export(export: &crate::memory_card_manager::SaveExport) -> Result<(), CardError> {
+    let mut unfinished = Unfinished(Some(export.destination.clone()));
+    let written = read_plain(&export.destination)?;
+    if written.len() as u64 != export.bytes || sha256_hex(&written) != export.sha256 {
+        return Err(CardError::VerificationFailed(
+            "the exported file does not read back as it was written".into(),
+        ));
+    }
+    if sha256_hex(&read_plain(&export.source_card)?) != export.source_card_sha256 {
+        return Err(refused(
+            "the card changed while the save was exported (is its emulator running?). Nothing \
+             was kept; try again when the emulator is closed",
+        ));
+    }
+    unfinished.0 = None;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    #[test]
+    fn an_export_that_does_not_read_back_or_whose_card_changed_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("card.mcd");
+        let target = dir.path().join("save.mcs");
+        let export = crate::memory_card_manager::SaveExport {
+            save_name: "S".into(),
+            destination: target.clone(),
+            format: "mcs",
+            bytes: 4,
+            sha256: sha256_hex(b"save"),
+            source_card: card.clone(),
+            source_card_sha256: sha256_hex(b"card"),
+        };
+        for (written, card_now, kept) in [
+            (&b"save"[..], &b"card"[..], true),
+            (b"sAve", b"card", false),
+            (b"save and more", b"card", false),
+            (b"save", b"card played on", false),
+        ] {
+            fs::write(&target, written).unwrap();
+            fs::write(&card, card_now).unwrap();
+            assert_eq!(prove_export(&export).is_ok(), kept);
+            assert_eq!(target.exists(), kept);
+            assert_eq!(fs::read(&card).unwrap(), card_now);
+        }
+        // A card that cannot be read again proves nothing.
+        fs::write(&target, b"save").unwrap();
+        fs::remove_file(&card).unwrap();
+        assert!(prove_export(&export).is_err() && !target.exists());
+    }
 }

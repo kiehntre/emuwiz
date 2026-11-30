@@ -9,7 +9,7 @@ Core: `archivefs_core::save_library`. Page: `gui_v2/save_manager`.
 
 - Every DuckStation and PCSX2 install EmuWiz can find, all of them at once: native, Flatpak,
   remembered profiles, and portable ones found through the launcher (`portable.txt`,
-  `portable.ini`).
+  `portable.ini`). Each place is looked into only once it is known to be on local storage.
 - In each, the folders that install's own settings name (`[MemoryCards] Directory`, `[Folders]
   SaveStates`, `MemoryCards`, `Savestates`). A default folder an install does not use is not read.
 - RetroArch and RPCS3 PS1 cards, through the memory-card manager.
@@ -28,8 +28,8 @@ Strongest first. The page always says which one applies.
 | Suggested, not confirmed | RetroArch lists this disc code with that file, or its database names the code and a game has that name; not a match |
 | Possible match by name | a name only; never counts as a match |
 
-A game whose disc code is known to be a different one is never offered. Saves without a disc
-code are never tied to a game. Links and disc checks are kept in
+A game whose disc code is known to be a different one is never offered, also not by "Find the
+game…", and a link to it no longer counts. Saves without a disc code are never tied to a game. Links and disc checks are kept in
 `<data>/save-manager/links.json`; a damaged file is reported and left alone.
 
 ### Storage of each copy
@@ -45,13 +45,23 @@ Saves themselves are listed and read from **local storage only**. Every save fol
 RetroArch's `savefile_directory` names, the standard ones, DuckStation's, PCSX2's and RPCS3's),
 and every item in it, is placed by the mount table first, as it is at that moment. Remote,
 unrecognised or disconnected ones are not listed or read: the page names each with its storage
-and the reason. RetroArch's lists and settings and PCSX2's index are held to the same rule, and
-backup, export and screenshots look at the storage again before reading. A folder that was
-skipped still counts as one that nothing is written into.
+and the reason. A folder that is simply not there is not named, unless the person or a setting
+chose it or a link leads to it. RetroArch's lists and settings and PCSX2's index are held to the same rule, and
+backup, export, screenshots, opening a card and checking a backup look at the storage again
+before reading; an original elsewhere is then reported as not compared. A folder that was
+skipped, refused, empty or only an emulator's default still counts as one that nothing is
+written into. Copies are made on local storage only, EmuWiz's own folders included.
+
+Nothing that looks at storage for this page runs on the window's own thread, not even to tell
+where a file is. Work that takes more than ten seconds can be given up with "Stop waiting"; with
+three such threads still not back, no more are started.
 
 "Check the disc" names the one file it reads and where it is. It refuses if the file is not on
 the storage that was shown. The result holds for that file only: a local result while the local
-file is unchanged, a remote result until that mount goes away or EmuWiz closes.
+file is unchanged, a remote result until anything is mounted or unmounted or EmuWiz
+closes (the kernel reuses mount ids, so the table alone does not show it is the same mount). A
+`.cue` is refused before anything is read, and one checked by an earlier version counts for
+nothing: its disc is in other files, and keeping track of those is not implemented.
 
 Each check is read by a process of its own, stopped after 60 seconds, by "Cancel check", or when
 EmuWiz closes; nothing is then confirmed. Up to four local checks and two others run at once, and
@@ -66,7 +76,7 @@ are refused; local ones never are.
 |---|---|
 | Back up a card | `memory_card_manager::backup` (unchanged) |
 | Back up a state or folder card | `<data>/save-backups/<time>-<name>/` with a SHA-256 record |
-| Export one card save | `.mcs` (PS1) or `.psu` (PS2) |
+| Export one card save | `.mcs` (PS1) or `.psu` (PS2), read back, and the card read again |
 | Export a state, copy a whole card | a plain copy |
 
 Every copy is read back and compared, and the original is read again afterwards: if it changed
@@ -84,5 +94,7 @@ person's own install for names and is not shipped. `ruzstd` (MIT) was already in
 
 - Saves inside a PCSX2 folder card are listed and backed up whole, not exported one by one.
 - DuckStation states older than format 69 have no screenshot or game path shown.
-- The screenshot of a PCSX2 state is shown; its contents are not unpacked.
+- The screenshot of a PCSX2 state is shown; its contents are not unpacked. Screenshots are
+  reduced to 320 pixels, and shown for the newest 48 states of the selected game only.
+- The Memory cards page has its own search, which does not look at storage first.
 - Other emulators: a new source only has to produce `SaveEntry` values.

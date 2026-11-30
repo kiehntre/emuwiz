@@ -4,8 +4,8 @@
 //! file; a disc check the person asked for; the exact game file the emulator
 //! recorded; the person's own choice; a matching name. A name never confirms.
 
-use super::storage::{Mounts, Place, Storage};
-use super::{EntryKind, GameSaves, SaveLibrary, plain_code};
+use super::storage::{MountWatch, Mounts, Place, Storage};
+use super::{EntryKind, GameSaves, SaveLibrary, path_text, plain_code};
 use crate::game_identity::{IdentityKind, IdentityStatus, inspect_game_identity};
 use crate::memory_card_manager::CardPlatform;
 use serde::{Deserialize, Serialize};
@@ -112,14 +112,17 @@ struct CheckedDisc {
 pub struct Links {
     format_version: u32,
     /// Group key to game file.
+    #[serde(with = "path_text::values")]
     chosen: BTreeMap<String, PathBuf>,
     /// Files on local storage.
+    #[serde(with = "path_text::keys")]
     checked: BTreeMap<PathBuf, CheckedDisc>,
     /// Files on other storage, with the mount they were read from. Such
     /// storage cannot show that a file was replaced, and asking it can hang,
-    /// so these last only while that mount does and are never saved.
+    /// so these last only until anything is mounted or unmounted, and are
+    /// never saved.
     #[serde(skip)]
-    this_session: BTreeMap<PathBuf, (u64, String)>,
+    this_session: BTreeMap<PathBuf, (u64, MountWatch, String)>,
 }
 
 const LINKS_VERSION: u32 = 1;
@@ -201,12 +204,12 @@ impl Links {
     }
 
     /// Remembers what [`check_disc`] read, for that one file as it was and
-    /// where it was.
-    pub fn remember(&mut self, check: &DiscCheck) {
+    /// where it was. False if it cannot be told to be the same later.
+    pub fn remember(&mut self, check: &DiscCheck) -> bool {
         self.checked.remove(&check.path);
         self.this_session.remove(&check.path);
-        match (check.place.storage, check.place.mount_id) {
-            (Storage::Local, _) => {
+        match (check.place.storage, check.place.mount_id, &check.watch) {
+            (Storage::Local, ..) => {
                 self.checked.insert(
                     check.path.clone(),
                     CheckedDisc {
@@ -217,20 +220,36 @@ impl Links {
                         code: check.code.clone(),
                     },
                 );
+                true
             }
-            (_, Some(mount)) => {
-                self.this_session
-                    .insert(check.path.clone(), (mount, check.code.clone()));
+            (_, Some(mount), Some(watch)) if !watch.changed() => {
+                let known = (mount, watch.clone(), check.code.clone());
+                self.this_session.insert(check.path.clone(), known);
+                true
             }
-            (_, None) => {}
+            _ => false,
         }
+    }
+
+    /// Forgets results from other storage once anything was mounted or
+    /// unmounted. True if there were any.
+    pub fn forget_lapsed(&mut self) -> bool {
+        let before = self.this_session.len();
+        self.this_session
+            .retain(|_, (_, watch, _)| !watch.changed());
+        self.this_session.len() != before
     }
 
     /// The code read from `path`, if it is still the file that was checked,
     /// on the storage it was on. Looks at local files only.
     fn checked_code(&self, path: &Path, mounts: &Mounts) -> Option<&str> {
-        if let Some((mount, code)) = self.this_session.get(path) {
-            return (mounts.place(path).mount_id == Some(*mount)).then_some(code.as_str());
+        // Kept by an earlier version, which looked at the cue sheet alone.
+        if not_checkable(path).is_some() {
+            return None;
+        }
+        if let Some((mount, watch, code)) = self.this_session.get(path) {
+            return (!watch.changed() && mounts.place(path).mount_id == Some(*mount))
+                .then_some(code.as_str());
         }
         let checked = self.checked.get(path)?;
         if mounts.place(path).storage != Storage::Local {
@@ -253,10 +272,23 @@ pub struct DiscCheck {
     pub code: String,
     /// Where the file was while it was read.
     pub place: Place,
+    /// Started before the file was looked at, for storage that is not local.
+    #[serde(skip)]
+    pub(super) watch: Option<MountWatch>,
     size: u64,
     modified_unix: i64,
     inode: u64,
     device: u64,
+}
+
+/// Why this file cannot be checked: the disc of a cue sheet is in other files,
+/// and a check reads, names and remembers exactly one.
+pub fn not_checkable(path: &Path) -> Option<&'static str> {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+        .then_some(
+            "a .cue file cannot be checked: its disc is in other files, which EmuWiz does not keep track of yet",
+        )
 }
 
 /// Reads the disc code inside one game file, as EmuWiz's identity inspection
@@ -276,6 +308,9 @@ fn check_disc_on(
     shown: Storage,
     mounts: impl Fn() -> Mounts,
 ) -> Result<DiscCheck, String> {
+    if let Some(why) = not_checkable(path) {
+        return Err(why.into());
+    }
     let place = mounts().place(path);
     if place.storage != shown {
         return Err(format!(
@@ -312,6 +347,7 @@ fn check_disc_on(
         path: path.to_path_buf(),
         code,
         place,
+        watch: None,
         size: after.len(),
         modified_unix: after.mtime(),
         inode: after.ino(),
@@ -382,7 +418,23 @@ pub struct LibraryIndex<'a> {
     mounts: Mounts,
 }
 
+/// Whether saves with `code` may be tied to `game` at all: not if its disc
+/// code, verified or checked, is known to be another.
+pub fn may_belong(code: &str, game: &LibraryGame, checked: Option<&str>) -> bool {
+    let code = plain_code(code);
+    let mut known = game.verified_codes.iter().map(|known| plain_code(known));
+    (game.verified_codes.is_empty() || known.any(|known| known == code))
+        && checked.is_none_or(|checked| plain_code(checked) == code)
+}
+
 impl<'a> LibraryIndex<'a> {
+    /// Game id to the code its disc was checked to have.
+    pub fn checked_codes(&self) -> impl Iterator<Item = (i64, &str)> {
+        self.checked
+            .iter()
+            .map(|(at, code)| (self.games[*at].id, code.as_str()))
+    }
+
     pub fn new(games: &'a [LibraryGame], links: &Links, mounts: Mounts) -> Self {
         let mut index = Self {
             games,
@@ -467,7 +519,7 @@ pub fn associate(
             add(at, Strength::SuggestedByCatalogue);
         }
     }
-    if let Some(at) = links.chosen(game).and_then(at_path) {
+    if let Some(at) = links.chosen(game).and_then(at_path).filter(&usable) {
         add(at, Strength::ChosenByYou);
     }
     for at in &game.entries {
@@ -524,6 +576,7 @@ pub(super) mod tests {
             path: path.to_path_buf(),
             code: code.into(),
             place: mounts.place(path),
+            watch: Some(MountWatch::quiet()),
             size: meta.len(),
             modified_unix: meta.mtime(),
             inode: meta.ino(),

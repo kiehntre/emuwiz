@@ -6,7 +6,10 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_LINKS: usize = 40;
 
@@ -46,13 +49,74 @@ impl Storage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub storage: Storage,
-    /// Set while the path is on a mount that is not local. The kernel does
-    /// not give a later mount of the same folder the same id while this one
-    /// lives.
+    /// Set while the path is on a mount that is not local. The kernel may
+    /// give the id to another mount once this one is gone: see [`MountWatch`].
     pub mount_id: Option<u64>,
     /// Nothing is there: either it never was, or its storage is not connected.
     pub absent: bool,
+    /// Absent, and a link leads there: something was meant to be.
+    #[serde(default)]
+    pub through_link: bool,
 }
+
+/// Notices any mount or unmount since it was started. Mount ids are reused,
+/// so nothing else tells that a mount is still the one that was looked at.
+/// Asks the kernel about its mount table only, never any storage.
+#[derive(Debug, Clone)]
+pub struct MountWatch(Arc<Watched>);
+
+#[derive(Debug)]
+struct Watched {
+    table: fs::File,
+    changed: AtomicBool,
+}
+
+impl MountWatch {
+    pub fn start() -> Option<Self> {
+        Self::on("/proc/self/mountinfo")
+    }
+
+    /// One that sees no changes but [`Self::note_change`].
+    #[cfg(test)]
+    pub(super) fn quiet() -> Self {
+        Self::on("/dev/null").unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_change(&self) {
+        self.0.changed.store(true, Ordering::Relaxed);
+    }
+
+    fn on(path: &str) -> Option<Self> {
+        Some(Self(Arc::new(Watched {
+            table: fs::File::open(path).ok()?,
+            changed: AtomicBool::new(false),
+        })))
+    }
+
+    /// Stays true once it was.
+    pub fn changed(&self) -> bool {
+        let mut ask = libc::pollfd {
+            fd: self.0.table.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: one valid descriptor, and no waiting. The kernel reports
+        // an event (or an error, which tells nothing) once per change.
+        if unsafe { libc::poll(&mut ask, 1, 0) } != 0 {
+            self.0.changed.store(true, Ordering::Relaxed);
+        }
+        self.0.changed.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for MountWatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MountWatch {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
@@ -136,6 +200,7 @@ impl Mounts {
             storage: Storage::Unknown,
             mount_id: None,
             absent: false,
+            through_link: false,
         };
         if !path.is_absolute() {
             return (place, path.to_path_buf());
@@ -190,6 +255,7 @@ impl Mounts {
                 Ok(Some(_)) => return (place, whole(&next, &left)),
                 Err(error) => {
                     place.absent = error.kind() == std::io::ErrorKind::NotFound;
+                    place.through_link = place.absent && links > 0;
                     return (place, whole(&next, &left));
                 }
             }
@@ -231,6 +297,20 @@ impl Guard {
         }
         Err(format!(
             "{} was not read: {}",
+            path.display(),
+            place.because()
+        ))
+    }
+
+    /// For a folder of copies EmuWiz writes: local, or not made yet on local
+    /// storage. A link to nowhere may be storage that is not connected.
+    pub fn require_local_destination(&self, path: &Path) -> Result<(), String> {
+        let place = self.place(path);
+        if place.storage == Storage::Local || (place.absent && !place.through_link) {
+            return Ok(());
+        }
+        Err(format!(
+            "{} cannot be used: {}. Choose a folder on local storage",
             path.display(),
             place.because()
         ))
@@ -288,6 +368,46 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_stays_changed() {
+        let quiet = MountWatch::quiet();
+        assert!(!quiet.changed());
+        quiet.note_change();
+        assert!(quiet.changed() && quiet.clone().changed());
+        assert!(MountWatch::start().is_some());
+    }
+
+    /// Run in a mount namespace of its own, where it may mount.
+    #[test]
+    #[ignore = "mounts a tmpfs: run it under unshare -Urm"]
+    fn a_real_mount_or_unmount_is_noticed() {
+        if std::env::var_os("EMUWIZ_OWN_MOUNTS").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |program: &str, arguments: &[&str]| {
+            let status = std::process::Command::new(program)
+                .args(arguments)
+                .arg(dir.path())
+                .status();
+            assert!(status.unwrap().success());
+        };
+        let idle = MountWatch::start().unwrap();
+        let before = Mounts::live();
+        assert!(!idle.changed());
+        run("mount", &["-t", "tmpfs", "none"]);
+        assert!(idle.changed());
+        let first = Mounts::live();
+        let mounted = MountWatch::start().unwrap();
+        assert!(!mounted.changed());
+        run("umount", &[]);
+        run("mount", &["-t", "tmpfs", "none"]);
+        // The table alone cannot tell the two mounts apart.
+        println!("same table: {}", first == Mounts::live());
+        assert!(first != before && mounted.changed());
+        run("umount", &[]);
+    }
+
+    #[test]
     fn the_mount_decides_not_the_name_and_remote_paths_are_never_looked_at() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
@@ -311,7 +431,8 @@ mod tests {
             Place {
                 storage: Storage::Remote,
                 mount_id: Some(2),
-                absent: false
+                absent: false,
+                through_link: false
             }
         );
         assert_eq!(of("link.chd").storage, Storage::Remote);
@@ -329,6 +450,9 @@ mod tests {
             Storage::Unknown
         );
         assert!(of("ratarmount/gone.chd").absent && !of("odd/a.chd").absent);
+        assert!(!of("ratarmount/gone.chd").through_link);
+        symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        assert!(of("dangling").absent && of("dangling/x").through_link);
         assert_eq!(
             mounts.resolved(&root.join("link.chd")),
             root.join("plain name/x.chd")
