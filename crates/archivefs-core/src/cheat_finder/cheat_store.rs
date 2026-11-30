@@ -21,10 +21,11 @@
 //! checksummed file; import validates everything and stores cheats at
 //! stage 1 ("imported, not verified here"), never enabled.
 //!
-//! The recovery pass runs under the lock when the store opens: an
+//! The recovery pass runs under the lock when the store opens and again
+//! before every change (another window may have been stopped part way): an
 //! incomplete entry whose new hash is the current file is marked done; one
 //! whose old hash is the current file is marked abandoned; its temp file
-//! (named in the entry) is removed only then. Anything else opens the store
+//! (named in the entry) is removed only then. Anything else makes the store
 //! read-only, with the reason.
 
 use std::collections::BTreeMap;
@@ -1076,6 +1077,11 @@ impl CheatStore {
             return Err(format!("the cheat store is read-only: {why}"));
         }
         let _lock = self.lock()?;
+        // Another window may have been stopped part way through a change
+        // since this one opened the store: settle that first.
+        if let Some(why) = self.recover() {
+            return Err(format!("the cheat store is read-only: {why}"));
+        }
         let target = self.game_path(key);
         let old = read_bounded(&target)?;
         let mut cheats = match &old {

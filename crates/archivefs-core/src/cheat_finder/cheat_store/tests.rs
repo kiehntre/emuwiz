@@ -166,6 +166,68 @@ fn recovery_settles_interrupted_updates_and_refuses_the_unexplained() {
 }
 
 #[test]
+fn a_change_in_one_window_first_settles_an_update_another_left_unfinished() {
+    for after_rename in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let other = CheatStore::open(d.path()).unwrap();
+        other.add(&key(), cheat("Lives")).unwrap();
+        // Both windows are open before either is interrupted.
+        let this = CheatStore::open(d.path()).unwrap();
+        let path = other.game_path(&key());
+        let old = fs::read(&path).unwrap();
+        let next = render(&key(), &[cheat("Lives"), cheat("Items")]);
+        let temp = format!("{}.tmp-2", path.file_name().unwrap().to_string_lossy());
+        let games = other.root.join("games");
+        interrupted(&other, Some(&old), next.as_bytes(), &temp, "1-a-add");
+        if after_rename {
+            fs::write(&path, next.as_bytes()).unwrap();
+        } else {
+            fs::write(games.join(&temp), next.as_bytes()).unwrap();
+        }
+        drop(other);
+        this.add(&key(), cheat("Score")).unwrap();
+        let expected: &[&str] = if after_rename {
+            &["Lives", "Items", "Score"]
+        } else {
+            &["Lives", "Score"]
+        };
+        assert_eq!(names(&this), expected);
+        // The update is settled, so the next window can still save.
+        let next_window = CheatStore::open(d.path()).unwrap();
+        assert_eq!(next_window.read_only(), None);
+        next_window.add(&key(), cheat("Last")).unwrap();
+        assert!(!games.join(&temp).exists());
+        let marker = if after_rename { "done" } else { "abandoned" };
+        let j = next_window.root.join("journal");
+        assert!(j.join(format!("1-a-add.json-{marker}")).exists());
+    }
+    // An update that cannot be explained: this window refuses, and changes
+    // nothing, although its own open was clean.
+    let d = tempfile::tempdir().unwrap();
+    let this = CheatStore::open(d.path()).unwrap();
+    this.add(&key(), cheat("Lives")).unwrap();
+    let before = fs::read(this.game_path(&key())).unwrap();
+    interrupted(&this, Some(b"a"), b"b", "y.json.tmp-3", "3-c-add");
+    let journal = || {
+        let mut n: Vec<_> = fs::read_dir(this.root.join("journal"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        n.sort();
+        n
+    };
+    let entries = journal();
+    let why = this.add(&key(), cheat("No")).unwrap_err();
+    assert!(
+        why.contains("read-only") && why.contains("neither side"),
+        "{why}"
+    );
+    assert_eq!(fs::read(this.game_path(&key())).unwrap(), before);
+    assert_eq!(journal(), entries, "nothing was written");
+    assert_eq!(names(&this), ["Lives"], "still readable");
+}
+
+#[test]
 fn a_linked_folder_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let real = d.path().join("real");
