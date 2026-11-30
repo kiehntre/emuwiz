@@ -408,12 +408,12 @@ fn without_a_saved_checksum_only_the_same_name_and_size_is_read() {
     let (pairs, report) = bench.discovered();
     assert_eq!(pairs, [("Game (USA).zip".into(), "game (usa).md".into())]);
     assert_eq!((report.loose_hashed, report.no_saved_checksum), (1, 1));
-    assert_eq!(
-        report.needs_checksum.len(),
-        2,
-        "not the one of another size"
-    );
-    assert_eq!(report.needs_checksum_bytes, 2 * ROM.len() as u64);
+    // Not the one of another size, nor the one the check has just read.
+    let [missing] = report.needs_checksum.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(missing.ends_with("Something else.md"));
+    assert_eq!(report.needs_checksum_bytes, ROM.len() as u64);
     let [missed] = report.unverified.as_slice() else {
         panic!("{report:?}");
     };
