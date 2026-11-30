@@ -85,6 +85,7 @@ mod netplay_preview;
 mod next_disc_guidance;
 mod nkit;
 mod onboarding;
+mod one_per_game;
 mod optical_compare;
 mod organisation;
 mod organise;
@@ -401,6 +402,7 @@ pub(super) struct App {
     indices: Vec<usize>,
     filter: Filter,
     collections: collections::State,
+    one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     filter_generation: u64,
     filter_inflight: bool,
@@ -566,6 +568,7 @@ impl App {
                 archivefs_core::default_database_path().ok(),
                 context.clone(),
             ),
+            one_per_game: one_per_game::State::default(),
             game_rename: game_rename::State::default(),
             filter_generation: 0,
             filter_inflight: false,
@@ -1343,6 +1346,7 @@ impl App {
             classic_view: !self.simple.enabled,
             ui_scale: self.simple.ui_scale,
             collection_sort: self.collections.sort,
+            one_per_game: self.one_per_game.view,
         }
     }
 
@@ -1368,6 +1372,7 @@ impl App {
             }
             self.filter = preferences.filter;
             self.collections.sort = preferences.collection_sort;
+            self.one_per_game.view = preferences.one_per_game;
             self.filter_dirty = Some(Instant::now());
         }
         self.preferences_restored = true;
@@ -2185,6 +2190,7 @@ impl App {
         self.imagery.begin_frame(context);
         let library = self.library.clone();
         self.collections.poll(&library);
+        self.one_per_game.poll(&library);
         for _ in 0..32 {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;

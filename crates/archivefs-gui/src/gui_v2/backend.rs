@@ -57,6 +57,13 @@ pub(super) struct Preferences {
         skip_serializing_if = "super::collections::CollectionSort::is_default"
     )]
     pub collection_sort: super::collections::CollectionSort,
+    /// Browse & Play's All Games / One per Game choice. The default is not
+    /// written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "super::one_per_game::ViewPreferences::is_default"
+    )]
+    pub one_per_game: super::one_per_game::ViewPreferences,
 }
 
 fn default_ui_scale() -> f32 {
@@ -82,6 +89,7 @@ impl Default for Preferences {
             classic_view: false,
             ui_scale: 1.0,
             collection_sort: Default::default(),
+            one_per_game: Default::default(),
         }
     }
 }
@@ -1432,6 +1440,7 @@ pub(super) fn load_library_with_catalogues(
     if !path.exists() {
         return Ok(Library::default());
     }
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     let archives = database
         .load_archives()
@@ -1465,17 +1474,32 @@ pub(super) fn load_library_with_catalogues(
     .collect();
     // An old-location row is retired only when its path is confirmed absent;
     // any other error (permission, I/O) keeps it listed.
+    // Storage that does not answer is given up, never waited for.
+    let gate = archivefs_core::bounded_paths::PathGate::new();
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
-            std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         });
+    // Unknown is never treated as missing: every mark then counts as unconfirmed.
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
+            |_| {
+                vec![FolderFinding {
+                    folder: "/".into(),
+                    state: FolderState::NotConfirmed,
+                }]
+            },
+        ),
+    );
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
     };
     let dat_evidence = database
-        .current_library_dat_evidence(sources)
+        .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
@@ -1500,6 +1524,11 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].saved_hashes = Some(hashes);
         }
     }
+    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
+        database: path.to_path_buf(),
+        catalogues: sources.clone(),
+        verified: dat_evidence.exact_entries,
+    }));
     // Other saved DAT evidence, shown as such; never a verification.
     for (archive_id, state) in dat_evidence.states {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
