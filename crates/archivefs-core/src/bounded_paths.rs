@@ -49,6 +49,11 @@ impl PathGate {
         Self::with(StorageMap::load(), WAIT, BUDGET)
     }
 
+    /// With this much time for all looks at one mount.
+    pub fn with_budget(budget: Duration) -> Self {
+        Self::with(StorageMap::load(), WAIT, budget)
+    }
+
     pub fn with(storage: StorageMap, wait: Duration, budget: Duration) -> Self {
         Self {
             points: storage.mount_points().map(Path::to_path_buf).collect(),

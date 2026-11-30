@@ -13,18 +13,22 @@
 //! The installed MAME is asked for machine data only. It opens no ROM, reads
 //! no configuration and writes none.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+
+use crate::bounded_paths::PathGate;
 
 use super::tokens::{EditionClass, EditionTokens, note, revision};
 use crate::playing_library::RevisionNumber;
@@ -545,13 +549,22 @@ impl ArcadeCheck {
     }
 }
 
-/// What the library holds, for [`check_set`].
+/// A set's recorded checksums, and the folder that set is in.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub folder: PathBuf,
+    pub files: SetFiles,
+}
+
+/// What the library holds, for [`InstalledMame::check_set`].
 pub struct Holdings<'a> {
-    /// Checksums recorded for sets that are in the library now.
-    pub observed: &'a HashMap<String, SetFiles>,
-    /// Folders MAME would search.
-    pub roots: &'a [PathBuf],
-    listed: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Listing>>>>,
+    /// Sets that are in the library now, in one known place.
+    pub recorded: &'a HashMap<String, Recorded>,
+    gate: &'a PathGate,
+    /// By folder, then set.
+    listed: RefCell<HashMap<PathBuf, HashMap<String, Rc<Vec<Listing>>>>>,
+    /// Storage did not answer: nothing was learned, so no check may use it.
+    unanswered: Cell<bool>,
 }
 
 /// What is known of a set no checksums were recorded for.
@@ -573,85 +586,122 @@ enum Found {
 }
 
 impl<'a> Holdings<'a> {
-    pub fn new(observed: &'a HashMap<String, SetFiles>, roots: &'a [PathBuf]) -> Self {
+    pub fn new(recorded: &'a HashMap<String, Recorded>, gate: &'a PathGate) -> Self {
         Self {
-            observed,
-            roots,
+            recorded,
+            gate,
             listed: Default::default(),
+            unanswered: Cell::new(false),
         }
     }
 
-    fn listed(&self, set: &str) -> std::rc::Rc<Vec<Listing>> {
-        if let Some(known) = self.listed.borrow().get(set) {
+    fn ask<T: Send + 'static>(
+        &self,
+        path: &Path,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.unanswered.get() {
+            return None;
+        }
+        let answer = self.gate.ask(path, look);
+        self.unanswered.set(answer.is_none());
+        answer
+    }
+
+    /// The checksums recorded for `set`, if that set is the one in `root`.
+    fn recorded_in(&self, root: &Path, set: &str) -> Option<&SetFiles> {
+        self.recorded
+            .get(set)
+            .filter(|recorded| recorded.folder == root)
+            .map(|recorded| &recorded.files)
+    }
+
+    fn listed(&self, root: &Path, set: &str) -> Rc<Vec<Listing>> {
+        let known = self.listed.borrow();
+        if let Some(known) = known.get(root).and_then(|sets| sets.get(set)) {
             return known.clone();
         }
+        drop(known);
         let mut found = Vec::new();
         if safe_name(set) {
-            for root in self.roots {
-                if !self.observed.contains_key(set)
-                    && let Ok(files) = std::fs::read_dir(root.join(set))
-                {
-                    found.push(Listing::Folder(
-                        files
+            let is_file = |path: PathBuf| {
+                let at = path.clone();
+                self.ask(&path, move || {
+                    std::fs::metadata(at).is_ok_and(|file| file.is_file())
+                })
+                .unwrap_or(false)
+            };
+            if self.recorded_in(root, set).is_none() {
+                let folder = root.join(set);
+                let at = folder.clone();
+                let names = self.ask(&folder, move || {
+                    Some(
+                        std::fs::read_dir(at)
+                            .ok()?
                             .flatten()
                             .take(MAX_LISTED)
                             .filter_map(|file| file.file_name().into_string().ok())
                             .collect(),
-                    ));
-                }
-                let zip = root.join(format!("{set}.zip"));
-                if std::fs::metadata(&zip).is_ok_and(|file| file.is_file()) {
-                    found.push(zip_listing(&zip).unwrap_or(Listing::Closed));
-                }
-                if std::fs::metadata(root.join(format!("{set}.7z")))
-                    .is_ok_and(|file| file.is_file())
-                {
-                    found.push(Listing::Closed);
-                }
+                    )
+                });
+                found.extend(names.flatten().map(Listing::Folder));
+            }
+            let zip = root.join(format!("{set}.zip"));
+            if is_file(zip.clone()) {
+                let at = zip.clone();
+                let listing = self.ask(&zip, move || zip_listing(&at).unwrap_or(Listing::Closed));
+                found.extend(listing);
+            }
+            if is_file(root.join(format!("{set}.7z"))) {
+                found.push(Listing::Closed);
             }
         }
-        let found = std::rc::Rc::new(found);
+        let found = Rc::new(found);
         self.listed
             .borrow_mut()
+            .entry(root.to_path_buf())
+            .or_default()
             .insert(set.to_string(), found.clone());
         found
     }
 
-    /// Whether the set has the file. MAME finds an unpacked file by its name,
-    /// and one in a zip by its CRC or name.
-    fn find(&self, set: &str, rom: &NeededRom) -> Found {
-        let recorded = match self
-            .observed
-            .get(set)
-            .and_then(|files| files.get(&rom.name))
-        {
-            Some(Some(sha1)) if *sha1 == rom.sha1 => return Found::Matches,
-            Some(Some(_)) => Found::Differs,
-            Some(None) => Found::Unchecked,
-            None => Found::Absent,
-        };
-        self.listed(set)
-            .iter()
-            .map(|listing| match listing {
-                Listing::Closed => Found::Unchecked,
-                Listing::Folder(files) if files.contains(&rom.name) => Found::Unchecked,
-                Listing::Folder(_) => Found::Absent,
-                Listing::Zip(files) => match rom.crc {
-                    Some(crc) if files.iter().any(|(_, held)| *held == crc) => Found::Matches,
-                    _ if files
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(&rom.name)) =>
-                    {
-                        Found::Differs
-                    }
-                    _ => Found::Absent,
-                },
-            })
-            .fold(recorded, Found::min)
+    /// Whether the set, in one of `roots`, has the file. MAME finds an unpacked
+    /// file by its name, and one in a zip by its CRC or name.
+    fn find(&self, roots: &[PathBuf], set: &str, rom: &NeededRom) -> Found {
+        let mut best = Found::Absent;
+        for root in roots {
+            let recorded = self
+                .recorded_in(root, set)
+                .map(|files| files.get(&rom.name));
+            best = best.min(match recorded.flatten() {
+                Some(Some(sha1)) if *sha1 == rom.sha1 => return Found::Matches,
+                Some(Some(_)) => Found::Differs,
+                Some(None) => Found::Unchecked,
+                None => Found::Absent,
+            });
+            for listing in self.listed(root, set).iter() {
+                best = best.min(match listing {
+                    Listing::Closed => Found::Unchecked,
+                    Listing::Folder(files) if files.contains(&rom.name) => Found::Unchecked,
+                    Listing::Folder(_) => Found::Absent,
+                    Listing::Zip(files) => match rom.crc {
+                        Some(crc) if files.iter().any(|(_, held)| *held == crc) => Found::Matches,
+                        _ if files
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case(&rom.name)) =>
+                        {
+                            Found::Differs
+                        }
+                        _ => Found::Absent,
+                    },
+                });
+            }
+        }
+        best
     }
 
     /// The folder a CHD is in: one of `sets`, or `""` beside them.
-    fn disk<'s>(&self, sets: &'s [String], disk: &str) -> Option<&'s str> {
+    fn disk<'s>(&self, roots: &[PathBuf], sets: &'s [String], disk: &str) -> Option<&'s str> {
         if !safe_name(disk) {
             return None;
         }
@@ -661,8 +711,13 @@ impl<'a> Holdings<'a> {
             .filter(|set| safe_name(set))
             .chain([""])
             .find(|set| {
-                self.roots.iter().any(|root| {
-                    std::fs::metadata(root.join(set).join(&name)).is_ok_and(|file| file.is_file())
+                roots.iter().any(|root| {
+                    let path = root.join(set).join(&name);
+                    let at = path.clone();
+                    self.ask(&path, move || {
+                        std::fs::metadata(at).is_ok_and(|file| file.is_file())
+                    })
+                    .unwrap_or(false)
                 })
             })
     }
@@ -707,9 +762,17 @@ impl InstalledMame {
         chain
     }
 
-    pub fn check_set(&self, set: &str, holdings: &Holdings<'_>) -> ArcadeCheck {
+    /// What the set needs, against what MAME would find in `roots`: the folders
+    /// it is started with. `None` when storage did not answer: a check on part of
+    /// the answer is never given.
+    pub fn check_set(
+        &self,
+        set: &str,
+        roots: &[PathBuf],
+        holdings: &Holdings<'_>,
+    ) -> Option<ArcadeCheck> {
         let Some(machine) = self.machines.get(set) else {
-            return ArcadeCheck::default();
+            return Some(ArcadeCheck::default());
         };
         let mut check = ArcadeCheck {
             known: true,
@@ -725,7 +788,7 @@ impl InstalledMame {
                 // The first provider with the best answer.
                 let (found, provider) = providers
                     .iter()
-                    .map(|provider| (holdings.find(provider, rom), provider))
+                    .map(|provider| (holdings.find(roots, provider, rom), provider))
                     .min_by_key(|(found, _)| *found)
                     .unwrap_or((Found::Absent, &providers[0]));
                 match found {
@@ -761,7 +824,7 @@ impl InstalledMame {
             devices.extend(details.devices.iter().map(String::as_str));
         }
         for disk in &machine.disks {
-            match holdings.disk(&chain, disk) {
+            match holdings.disk(roots, &chain, disk) {
                 Some(provider) => {
                     check.disks_present += 1;
                     if !provider.is_empty() && provider != set {
@@ -771,6 +834,6 @@ impl InstalledMame {
                 None => check.missing_disks.push(disk.clone()),
             }
         }
-        check
+        (!holdings.unanswered.get()).then_some(check)
     }
 }

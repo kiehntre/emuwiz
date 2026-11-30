@@ -1143,9 +1143,25 @@ fn held(sets: &[(&str, &[u8])]) -> HashMap<String, arcade::SetFiles> {
         .collect()
 }
 
+fn recorded_at(
+    folder: &std::path::Path,
+    held: &HashMap<String, arcade::SetFiles>,
+) -> HashMap<String, arcade::Recorded> {
+    held.iter()
+        .map(|(set, files)| {
+            let recorded = arcade::Recorded {
+                folder: folder.to_path_buf(),
+                files: files.clone(),
+            };
+            (set.clone(), recorded)
+        })
+        .collect()
+}
+
 #[test]
 fn the_installed_mame_decides_what_a_set_needs() {
     use super::arcade::{Holdings, InstalledMame};
+    use crate::bounded_paths::PathGate;
     let mame = InstalledMame::parse(LISTXML.as_bytes()).unwrap();
     assert_eq!(mame.version, "0.264");
     assert!(
@@ -1155,7 +1171,12 @@ fn the_installed_mame_decides_what_a_set_needs() {
     assert!(InstalledMame::parse(&b"<mame build='x'></mame>"[..]).is_err());
     let folder = tempfile::tempdir().unwrap();
     let roots = [folder.path().to_path_buf()];
-    let check = |set: &str, held: &HashMap<_, _>| mame.check_set(set, &Holdings::new(held, &roots));
+    let gate = PathGate::new();
+    let check = |set: &str, held: &HashMap<_, _>| {
+        let recorded = recorded_at(folder.path(), held);
+        mame.check_set(set, &roots, &Holdings::new(&recorded, &gate))
+            .unwrap()
+    };
 
     let parent_and_clone = held(&[("zed", &[1]), ("zedw", &[2]), ("chip", &[7])]);
     let clone = check("zedw", &parent_and_clone);
@@ -1199,7 +1220,8 @@ fn the_installed_mame_decides_what_a_set_needs() {
         );
         InstalledMame::parse(xml.as_bytes())
             .unwrap()
-            .check_set("g", &Holdings::new(&HashMap::new(), &roots))
+            .check_set("g", &roots, &Holdings::new(&HashMap::new(), &gate))
+            .unwrap()
     };
     let right = zipped("8cdc1683", "other"); // the CRC of "x"
     assert!(right.can_play() && right.unchecked.is_empty());
@@ -1232,7 +1254,10 @@ fn the_installed_mame_decides_what_a_set_needs() {
     )
     .unwrap();
     let files = HashMap::from([("p".to_string(), [("x".to_string(), Some(sha(2)))].into())]);
-    let pld = chip.check_set("p", &Holdings::new(&files, &roots));
+    let files = recorded_at(folder.path(), &files);
+    let pld = chip
+        .check_set("p", &roots, &Holdings::new(&files, &gate))
+        .unwrap();
     assert_eq!((pld.differing_chips, pld.differing_roms), (1, 0));
     // Unknown, not working, not a game.
     assert!(!check("gone", &held(&[("gone", &[1])])).known);
@@ -1263,8 +1288,8 @@ fn arcade_playability_comes_before_every_preference() {
     };
     // The catalogue audits all three complete; the installed MAME disagrees.
     evidence.installed_mame = Some("0.264".into());
-    for set in ["zed", "zede", "zedu"] {
-        evidence.arcade_checks.insert(set.into(), plays.clone());
+    for id in 1..=3 {
+        evidence.arcade_checks.insert(id, plays.clone());
     }
     assert_eq!(shown(&evidence).0, "Zed (Euro) [zede]");
     for broken in [
@@ -1290,7 +1315,7 @@ fn arcade_playability_comes_before_every_preference() {
         },
         ArcadeCheck::default(),
     ] {
-        evidence.arcade_checks.insert("zede".into(), broken);
+        evidence.arcade_checks.insert(2, broken);
         let (names, work) = shown(&evidence);
         assert_eq!(names, "Zed (US) [zedu]");
         // Still there, with a reason.
@@ -1299,7 +1324,7 @@ fn arcade_playability_comes_before_every_preference() {
     }
     // Files that were never checked are not proof either.
     evidence.arcade_checks.insert(
-        "zede".into(),
+        2,
         ArcadeCheck {
             unchecked: ["neo".to_string()].into(),
             ..plays.clone()
@@ -1308,20 +1333,16 @@ fn arcade_playability_comes_before_every_preference() {
     assert_eq!(shown(&evidence).0, "Zed (US) [zedu]");
     // Different logic-chip data alone does not demote an original.
     evidence.arcade_checks.insert(
-        "zede".into(),
+        2,
         ArcadeCheck {
             differing_chips: 1,
             ..plays.clone()
         },
     );
     assert_eq!(shown(&evidence).0, "Zed (Euro) [zede]");
-    evidence
-        .arcade_checks
-        .insert("zede".into(), ArcadeCheck::default());
+    evidence.arcade_checks.insert(2, ArcadeCheck::default());
     // Nothing else plays: the Japanese parent does.
-    evidence
-        .arcade_checks
-        .insert("zedu".into(), ArcadeCheck::default());
+    evidence.arcade_checks.insert(3, ArcadeCheck::default());
     assert_eq!(shown(&evidence).0, "Zed (Japan) [zed]");
     // MAME not asked: the catalogue audit's own dependencies count instead.
     evidence.installed_mame = None;
@@ -1435,10 +1456,13 @@ fn a_group_only_names_make_is_suggested_even_around_a_verified_file() {
 fn file_lookups_stop_when_asked_or_late_and_never_give_half_an_answer() {
     use super::load::{Unfinished, check_sets};
     use std::time::{Duration, Instant};
-    let sets = || ["a", "b", "c"].into_iter();
+    let sets = || [(1, "a"), (2, "b"), (3, "c")].into_iter();
     let later = Instant::now() + Duration::from_secs(60);
     let done = std::cell::Cell::new(0);
-    let look = |_: &str| done.set(done.get() + 1);
+    let look = |_: i64, _: &str| {
+        done.set(done.get() + 1);
+        Some(())
+    };
     assert_eq!(check_sets(sets(), later, &|| false, look).unwrap().len(), 3);
     done.set(0);
     let stopped = check_sets(sets(), later, &|| done.get() == 1, look);
@@ -1446,6 +1470,239 @@ fn file_lookups_stop_when_asked_or_late_and_never_give_half_an_answer() {
     done.set(0);
     let late = check_sets(sets(), Instant::now(), &|| false, look);
     assert_eq!((late, done.get()), (Err(Unfinished::Late), 0));
+    let silent = check_sets(sets(), later, &|| false, |id, _| (id != 2).then_some(()));
+    assert_eq!(silent, Err(Unfinished::NoAnswer));
+}
+
+#[test]
+fn a_lookup_that_never_returns_is_given_up_late_or_when_asked() {
+    use super::load::{Unfinished, apart};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let soon = || Instant::now() + Duration::from_millis(100);
+    let later = || Instant::now() + Duration::from_secs(60);
+    let short = Duration::from_millis(50);
+    for cancel in [false, true] {
+        let earlier = Arc::new(AtomicBool::new(false));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let told = Arc::new(AtomicBool::new(false));
+        let seen = told.clone();
+        let started = Instant::now();
+        let deadline = if cancel { later() } else { soon() };
+        let answer = apart(&earlier, short, deadline, &|| cancel, move |stop| {
+            let _ = held.recv();
+            seen.store(stop.load(Ordering::Relaxed), Ordering::Release);
+            Ok(())
+        });
+        let wanted = if cancel {
+            Unfinished::Stopped
+        } else {
+            Unfinished::Late
+        };
+        assert_eq!(answer, Err(wanted));
+        // While it has not come back no other thread is started, and the
+        // caller still gets its answer.
+        let next = apart(&earlier, short, later(), &|| false, |_| Ok(1));
+        assert_eq!(next, Err(Unfinished::NoAnswer));
+        let stopped = apart(&earlier, Duration::from_secs(60), later(), &|| true, |_| {
+            Ok(1)
+        });
+        assert_eq!(stopped, Err(Unfinished::Stopped));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // Once it has, checks work again.
+        release.send(()).unwrap();
+        let next = apart(
+            &earlier,
+            Duration::from_secs(20),
+            later(),
+            &|| false,
+            |_| Ok(2),
+        );
+        assert_eq!(next, Ok(2));
+        assert!(told.load(Ordering::Acquire), "the work was told to stop");
+    }
+    // Work that fails is no answer, and does not block the next.
+    let earlier = Arc::new(AtomicBool::new(false));
+    let failed = apart(&earlier, short, later(), &|| false, |_| -> Result<(), _> {
+        std::panic::resume_unwind(Box::new(()))
+    });
+    assert_eq!(failed, Err(Unfinished::NoAnswer));
+    let next = apart(
+        &earlier,
+        Duration::from_secs(20),
+        later(),
+        &|| false,
+        |_| Ok(3),
+    );
+    assert_eq!(next, Ok(3));
+}
+
+#[test]
+fn arcade_files_count_only_where_a_launch_would_look() {
+    use super::arcade::InstalledMame;
+    use super::load::{MameFile, MameSetup, Unfinished, arcade_checks, recorded_sets};
+    use crate::bounded_paths::PathGate;
+    use crate::repair::duplicate_storage::StorageMap;
+    use std::time::{Duration, Instant};
+    let mame = InstalledMame::parse(LISTXML.as_bytes()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let base = folder.path().canonicalize().unwrap();
+    let [mine, other, extra] = ["mine", "other", "extra"].map(|name| {
+        std::fs::create_dir(base.join(name)).unwrap();
+        base.join(name)
+    });
+    // The clone is in one folder; its parent and device, and the CHD of
+    // another set, only in an unrelated one.
+    for set in ["zedw", "zedu"] {
+        std::fs::create_dir(mine.join(set)).unwrap();
+    }
+    std::fs::write(mine.join("zedw/b"), "x").unwrap();
+    std::fs::write(mine.join("zedu/c"), "x").unwrap();
+    let fill = |root: &std::path::Path| {
+        for file in ["zed/a", "chip/d", "zedu/zeddisk.chd"] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+    };
+    fill(&other);
+    let files = [
+        (1, "zedw".to_string()),
+        (2, "zedu".to_string()),
+        (9, "zed".to_string()),
+    ];
+    let setup = |is_folder: bool, extras: &[&std::path::Path]| MameSetup {
+        extras: extras.iter().map(|path| path.to_path_buf()).collect(),
+        files: [(1, "zedw"), (2, "zedu")]
+            .map(|(id, set)| {
+                let path = mine.join(set);
+                (id, MameFile { path, is_folder })
+            })
+            .into(),
+        ..MameSetup::default()
+    };
+    let later = Instant::now() + Duration::from_secs(60);
+    let run = |setup: &MameSetup, recorded: &HashMap<_, _>, gate: &PathGate| {
+        arcade_checks(&mame, recorded, setup, &files, gate, later, &|| false)
+    };
+    let local = PathGate::new();
+    let none = HashMap::new();
+    let checks = run(&setup(true, &[]), &none, &local).unwrap();
+    assert_eq!((checks[&1].missing_roms, checks[&1].can_play()), (2, false));
+    assert_eq!(checks[&2].missing_disks, ["zeddisk"]);
+    // A file the library does not list has no launch to speak of.
+    assert!(!checks.contains_key(&9));
+    // Checksums recorded in the unrelated folder do not count either.
+    let everything = held(&[("zed", &[1]), ("zedw", &[2]), ("chip", &[7])]);
+    let places = |chip: &std::path::Path| {
+        HashMap::from([
+            ("zed".to_string(), Some(other.join("zed"))),
+            ("zedw".to_string(), Some(mine.join("zedw"))),
+            ("chip".to_string(), Some(chip.join("chip"))),
+        ])
+    };
+    let all = std::collections::HashSet::from(["zed", "zedw", "chip"]);
+    let recorded = recorded_sets(everything.clone(), places(&other), &all);
+    assert_eq!(recorded.len(), 3);
+    let checks = run(&setup(true, &[]), &recorded, &local).unwrap();
+    assert_eq!((checks[&1].missing_roms, checks[&1].can_play()), (2, false));
+    // A configured extra folder is searched for a set folder...
+    let checks = run(&setup(true, &[&other]), &recorded, &local).unwrap();
+    assert!(checks[&1].can_play() && checks[&1].unchecked.is_empty());
+    assert!(checks[&2].can_play());
+    // ...but not for an archive, which is launched without them.
+    let checks = run(&setup(false, &[&other]), &recorded, &local).unwrap();
+    assert!(!checks[&1].can_play() && !checks[&2].can_play());
+    // One that is not a folder, or not absolute, is not searched.
+    let bad = [std::path::Path::new("other"), &base.join("gone")];
+    assert!(!run(&setup(true, &bad), &recorded, &local).unwrap()[&1].can_play());
+    // Recorded checksums of a set in two places, not held, or under another
+    // name than MAME looks for, are not used: what is there is unchecked.
+    let mut twice = places(&other);
+    twice.insert("chip".into(), None);
+    for (places, held) in [
+        (twice, all.clone()),
+        (
+            places(&other),
+            std::collections::HashSet::from(["zed", "zedw"]),
+        ),
+        (
+            HashMap::from([("chip".to_string(), Some(other.join("Chip.zip")))]),
+            all.clone(),
+        ),
+    ] {
+        let recorded = recorded_sets(everything.clone(), places, &held);
+        assert!(!recorded.contains_key("chip"));
+        let check = &run(&setup(true, &[&other]), &recorded, &local).unwrap()[&1];
+        assert!(check.unchecked.contains("chip"), "{check:?}");
+    }
+    // Storage that does not answer: no check at all, whichever folder it is.
+    let table = |mounted: &std::path::Path| {
+        format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - nfs4 server:/x rw\n",
+            mounted.display()
+        )
+    };
+    for silent in [&mine, &extra] {
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(&table(silent)),
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        );
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(gate.ask(silent, move || held.recv().is_ok()), None);
+        let setup = setup(true, &[&extra]);
+        assert_eq!(run(&setup, &none, &gate), Err(Unfinished::NoAnswer));
+        drop(release);
+    }
+}
+
+#[test]
+fn an_arcade_copy_counts_by_itself_and_one_not_checked_is_uncertain() {
+    use super::arcade::ArcadeCheck;
+    use crate::playing_library::one_per_game::Playability;
+    let (mut games, mut evidence) = arcade_family(&[("zed", "Zed (Japan)", "X")]);
+    let mut copy = file(7, "Arcade", "zed");
+    copy.path = "/z/elsewhere/zed".into();
+    games.push(copy);
+    let entry = evidence.arcade_files[&1].clone();
+    evidence.arcade_files.insert(7, entry);
+    evidence.installed_mame = Some("0.264".into());
+    let plays = ArcadeCheck {
+        known: true,
+        runnable: true,
+        ..ArcadeCheck::default()
+    };
+    let broken = ArcadeCheck {
+        missing_roms: 1,
+        ..plays.clone()
+    };
+    let shown = |games: &[GameInput], evidence: &Evidence| {
+        let index = index_with(games, evidence, Options::default());
+        let edition = &index.works[0].editions[0];
+        (edition.first_game(), edition.playability)
+    };
+    // The copy whose own launch finds its files leads and gives the answer.
+    evidence.arcade_checks = [(1, broken.clone()), (7, plays.clone())].into();
+    assert_eq!(shown(&games, &evidence), (7, Playability::Present));
+    // One that is away does not speak for the one that is here.
+    games[1].missing = true;
+    assert_eq!(shown(&games, &evidence), (1, Playability::Incomplete));
+    // Never checked is never a yes.
+    evidence.arcade_checks.clear();
+    assert_eq!(shown(&games, &evidence), (1, Playability::Uncertain));
+    // A copy in a mounted archive stays behind, and lends nothing.
+    games[1].missing = false;
+    games[1].virtual_path = true;
+    evidence.arcade_checks = [(1, broken), (7, plays)].into();
+    assert_eq!(shown(&games, &evidence), (1, Playability::Incomplete));
+    // MAME not asked: the catalogue's completeness of the copy that leads.
+    games[1].virtual_path = false;
+    evidence.installed_mame = None;
+    evidence.arcade_checks.clear();
+    evidence.arcade_files.get_mut(&1).unwrap().complete = false;
+    assert_eq!(shown(&games, &evidence), (7, Playability::Present));
 }
 
 fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
@@ -1814,7 +2071,10 @@ fn dependencies_that_were_not_settled_are_uncertain_not_missing() {
         .values()
         .find(|file| file.complete)
         .unwrap();
-    assert_eq!(arcade_runs(&evidence, file), Some(Playability::Uncertain));
+    assert_eq!(
+        arcade_runs(&evidence, 1, file),
+        Some(Playability::Uncertain)
+    );
 }
 
 #[test]

@@ -161,10 +161,11 @@ pub struct Evidence {
     pub catalogues: HashMap<String, Catalogue>,
     pub arcade_files: HashMap<i64, ArcadeSetFile>,
     pub arcade_sets: HashMap<String, ArcadeSet>,
-    /// The installed MAME's version and what it needs per set. Absent when no
-    /// MAME is set up or it could not be asked.
+    /// The installed MAME's version, and what it needs for each file, where a
+    /// launch of that file would look. Absent when no MAME is set up or it could
+    /// not be asked.
     pub installed_mame: Option<String>,
-    pub arcade_checks: HashMap<String, arcade::ArcadeCheck>,
+    pub arcade_checks: HashMap<i64, arcade::ArcadeCheck>,
     /// Installed catalogues by system, to suggest links for files whose name
     /// is an entry's name. `None` until asked for.
     pub name_catalogues: Option<HashMap<String, Vec<Catalogue>>>,
@@ -785,7 +786,7 @@ fn place_arcade<'a>(
         ),
         evidence: FileEvidence::ArcadeSet,
         complete: file.complete,
-        runs: arcade_runs(evidence, file),
+        runs: arcade_runs(evidence, game.id, file),
         disc_total: None,
         is_parent: root == file.set_name,
         bad_dump: false,
@@ -799,16 +800,19 @@ fn place_arcade<'a>(
 
 /// What an arcade set can do. The installed MAME's own needs decide when it
 /// could be asked; the catalogue's completeness only otherwise.
-fn arcade_runs(evidence: &Evidence, file: &ArcadeSetFile) -> Option<Playability> {
+fn arcade_runs(evidence: &Evidence, id: i64, file: &ArcadeSetFile) -> Option<Playability> {
     if evidence.installed_mame.is_none() {
         return match file.dependencies {
+            _ if !file.complete => Some(Playability::Incomplete),
             Some(true) => None,
             Some(false) => Some(Playability::Incomplete),
-            None if file.complete => Some(Playability::Uncertain),
-            None => None,
+            None => Some(Playability::Uncertain),
         };
     }
-    let check = evidence.arcade_checks.get(&file.set_name)?;
+    // A file that was not checked is not known to play.
+    let Some(check) = evidence.arcade_checks.get(&id) else {
+        return Some(Playability::Uncertain);
+    };
     Some(if check.can_play() {
         if check.differing_roms > 0 || !check.unchecked.is_empty() {
             Playability::Uncertain
@@ -1248,7 +1252,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             .unwrap_or_default()
     };
     // Files that are there lead, then verified files, then discs in order, then
-    // a stable order. Records of missing files and copies are all kept.
+    // what plays, then a stable order. Records of missing files and copies are all kept.
     placed.sort_by(|left, right| {
         (
             (
@@ -1259,6 +1263,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
             disc_order(&left.tokens.disc),
             &left.part,
             left.input.virtual_path,
+            left.runs,
             &left.input.path,
         )
             .cmp(&(
@@ -1270,6 +1275,7 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
                 disc_order(&right.tokens.disc),
                 &right.part,
                 right.input.virtual_path,
+                right.runs,
                 &right.input.path,
             ))
     });
@@ -1328,7 +1334,12 @@ fn assemble_edition(mut placed: Vec<Placed<'_>>, names_compete: bool) -> Edition
     });
     let playability = if own.iter().all(|file| file.input.missing) {
         Playability::Unavailable
-    } else if let Some(runs) = own.iter().filter_map(|file| file.runs).min() {
+    } else if let Some(runs) = own
+        .iter()
+        .find(|file| !file.input.missing)
+        .and_then(|file| file.runs)
+    {
+        // The copy that would be started, not whichever copy has the best answer.
         runs
     } else if parts_present
         && discs_whole

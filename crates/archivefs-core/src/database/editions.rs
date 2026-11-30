@@ -57,4 +57,29 @@ impl Database {
             .collect();
         Ok((sets, observed))
     }
+
+    /// Where each audited set is. `None` for one in more than one place: its
+    /// recorded checksums do not say which of them they are of.
+    pub(crate) fn audited_set_places(&self) -> Result<HashMap<String, Option<PathBuf>>> {
+        let failed = |error| db_error("failed to read audited set places", error);
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT game_name, archive_path FROM dat_set_audit_results")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(failed)?;
+        let mut places: HashMap<String, Option<PathBuf>> = HashMap::new();
+        for row in rows {
+            let (set, path) = row.map_err(failed)?;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path));
+            places
+                .entry(set)
+                .and_modify(|place| *place = None)
+                .or_insert(Some(path));
+        }
+        Ok(places)
+    }
 }

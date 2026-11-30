@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
+use archivefs_core::ArchiveKind;
 use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
 use archivefs_core::editions::preferences::{self, EditionRef, Pin, Saved};
 use archivefs_core::editions::{
@@ -425,8 +426,8 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
         .collect()
 }
 
-/// The MAME EmuWiz launches, or the one on the search path, and where it would
-/// look for a set.
+/// The MAME EmuWiz launches, or the one on the search path, and what decides
+/// where it would look for a set. No game folder is looked at here.
 fn mame_setup(library: &Library) -> Option<load::MameSetup> {
     use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
     let executable = EmulatorPathOverrides::load()
@@ -438,24 +439,24 @@ fn mame_setup(library: &Library) -> Option<load::MameSetup> {
                 .map(|folder| folder.join("mame"))
                 .find(|file| file.is_file())
         })?;
-    // The folders with most sets first; a set's CHD folder is beside them.
-    let mut folders: HashMap<&std::path::Path, usize> = HashMap::new();
-    for game in &library.games {
-        if game.platform.eq_ignore_ascii_case("arcade")
-            && let Some(parent) = game.archive.absolute_path.parent()
-        {
-            *folders.entry(parent).or_default() += 1;
-        }
-    }
-    let mut folders: Vec<_> = folders.into_iter().collect();
-    folders.sort_by_key(|(folder, sets)| (std::cmp::Reverse(*sets), *folder));
-    let mut roots: Vec<PathBuf> = folders
-        .into_iter()
-        .take(64)
-        .map(|(folder, _)| folder.to_path_buf())
+    let files = library
+        .games
+        .iter()
+        .filter(|game| game.platform.eq_ignore_ascii_case("arcade"))
+        .map(|game| {
+            let file = load::MameFile {
+                path: game.archive.absolute_path.clone(),
+                is_folder: ArchiveKind::from_storage(&game.archive.archive_kind)
+                    == Some(ArchiveKind::ArcadeSetDirectory),
+            };
+            (game.archive.id, file)
+        })
         .collect();
-    roots.extend(crate::arcade_mame_probe::configured_extra_rompaths().0);
-    Some(load::MameSetup { executable, roots })
+    Some(load::MameSetup {
+        executable,
+        extras: crate::arcade_mame_probe::extra_rompath_lines(),
+        files,
+    })
 }
 
 fn build(
@@ -749,7 +750,7 @@ fn arcade_text(evidence: &Evidence, edition: &Edition) -> String {
         return text;
     };
     text.push_str(&format!(" Installed MAME {version}: "));
-    let Some(check) = evidence.arcade_checks.get(&file.set_name) else {
+    let Some(check) = evidence.arcade_checks.get(&edition.first_game()) else {
         text.push_str("not checked.");
         return text;
     };

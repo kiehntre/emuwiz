@@ -459,7 +459,7 @@ fn an_arcade_set_shows_the_catalogue_and_the_installed_mame_apart() {
     assert!(text.contains("Installed MAME: not checked."), "{text}");
     evidence.installed_mame = Some("0.264".into());
     evidence.arcade_checks.insert(
-        "zed2".into(),
+        2,
         ArcadeCheck {
             known: true,
             runnable: true,
@@ -477,16 +477,14 @@ fn an_arcade_set_shows_the_catalogue_and_the_installed_mame_apart() {
     }
     assert!(!text.to_lowercase().contains("verified"));
     evidence.arcade_checks.insert(
-        "zed1".into(),
+        1,
         ArcadeCheck {
             known: true,
             runnable: true,
             ..ArcadeCheck::default()
         },
     );
-    evidence
-        .arcade_checks
-        .insert("zed2".into(), ArcadeCheck::default());
+    evidence.arcade_checks.insert(2, ArcadeCheck::default());
     assert!(
         panel(&evidence).0.contains("Japan"),
         "a set this MAME does not know is not shown first"

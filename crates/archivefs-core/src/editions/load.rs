@@ -2,12 +2,17 @@
 //! file is opened; of a zip that holds a set's files, only its list of entries is read.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::arcade::{Holdings, InstalledMame, SetFiles, parse_sha1};
+use super::arcade::{Holdings, InstalledMame, Recorded, SetFiles, parse_sha1};
 use super::{ArcadeSet, ArcadeSetFile, Catalogue, Evidence};
+use crate::bounded_paths::PathGate;
 use crate::dat::configured_catalogues::ConfiguredCatalogue;
 use crate::dat::dependency::DependencyState;
 use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
@@ -24,40 +29,203 @@ fn publishes_links(catalogue: &ConfiguredCatalogue) -> bool {
 }
 
 /// Longest the file lookups may take.
-const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest to wait for earlier lookups that were given up.
+const EARLIER_WAIT: Duration = Duration::from_secs(3);
+/// Lookups that were given up and have not come back: no second thread is left
+/// waiting on storage that does not answer.
+static EARLIER: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Default::default);
 
-/// The MAME EmuWiz launches, and the folders it would search.
-#[derive(Debug, Clone)]
+/// The MAME EmuWiz launches, and what decides where it would look.
+#[derive(Debug, Clone, Default)]
 pub struct MameSetup {
-    pub executable: std::path::PathBuf,
-    pub roots: Vec<std::path::PathBuf>,
+    pub executable: PathBuf,
+    /// The extra ROM folders the user set, as written: checked here.
+    pub extras: Vec<PathBuf>,
+    /// The library's arcade files.
+    pub files: HashMap<i64, MameFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MameFile {
+    pub path: PathBuf,
+    /// An extracted set folder: the only kind launched with the extra folders.
+    pub is_folder: bool,
+}
+
+impl MameFile {
+    /// Where MAME is told to look when this file is launched. The file's own
+    /// folder, then the extra ones, as `rompath_argument` has it.
+    pub(super) fn roots(&self, extras: &[PathBuf]) -> Vec<PathBuf> {
+        let named = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::arcade_mame_routing::is_probe_safe_set_name);
+        let mut roots: Vec<PathBuf> = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        if self.is_folder && named {
+            for extra in extras {
+                if !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+        }
+        roots
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unfinished {
     Stopped,
     Late,
+    NoAnswer,
 }
 
-/// Every set's check, or none: half a check would rank the rest of a family on
+/// Every file's check, or none: half a check would rank the rest of a family on
 /// nothing.
 pub(super) fn check_sets<'s, T>(
-    sets: impl Iterator<Item = &'s str>,
-    deadline: std::time::Instant,
+    sets: impl Iterator<Item = (i64, &'s str)>,
+    deadline: Instant,
     cancelled: &(dyn Fn() -> bool + '_),
-    mut check: impl FnMut(&str) -> T,
-) -> std::result::Result<HashMap<String, T>, Unfinished> {
+    mut check: impl FnMut(i64, &str) -> Option<T>,
+) -> std::result::Result<HashMap<i64, T>, Unfinished> {
     let mut checks = HashMap::new();
-    for set in sets {
+    for (id, set) in sets {
         if cancelled() {
             return Err(Unfinished::Stopped);
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(Unfinished::Late);
         }
-        checks.insert(set.to_string(), check(set));
+        checks.insert(id, check(id, set).ok_or(Unfinished::NoAnswer)?);
     }
     Ok(checks)
+}
+
+/// Does `work` on a thread of its own. Whatever storage it waits on, the answer
+/// is given up at the deadline or when asked to stop; `work` is told by its flag.
+pub(super) fn apart<T: Send + 'static>(
+    earlier: &Arc<AtomicBool>,
+    wait: Duration,
+    deadline: Instant,
+    cancelled: &(dyn Fn() -> bool + '_),
+    work: impl FnOnce(&AtomicBool) -> std::result::Result<T, Unfinished> + Send + 'static,
+) -> std::result::Result<T, Unfinished> {
+    const STEP: Duration = Duration::from_millis(20);
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let until = (Instant::now() + wait).min(deadline);
+    while earlier
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if cancelled() {
+            return Err(Unfinished::Stopped);
+        }
+        if Instant::now() >= until {
+            return Err(Unfinished::NoAnswer);
+        }
+        std::thread::sleep(STEP);
+    }
+    let done = Done(earlier.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = channel();
+    let told = stop.clone();
+    let spawned = std::thread::Builder::new()
+        .name("arcade-checks".into())
+        .spawn(move || {
+            let _done = done;
+            let _ = sender.send(work(&told));
+        });
+    if spawned.is_err() {
+        return Err(Unfinished::NoAnswer);
+    }
+    loop {
+        match receiver.recv_timeout(STEP) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Disconnected) => return Err(Unfinished::NoAnswer),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let given_up = if cancelled() {
+            Unfinished::Stopped
+        } else if Instant::now() >= deadline {
+            Unfinished::Late
+        } else {
+            continue;
+        };
+        stop.store(true, Ordering::Relaxed);
+        return Err(given_up);
+    }
+}
+
+/// The recorded checksums of sets that are in the library now, in one known
+/// place, under the name MAME looks for.
+pub(super) fn recorded_sets(
+    mut observed: HashMap<String, SetFiles>,
+    places: HashMap<String, Option<PathBuf>>,
+    held: &HashSet<&str>,
+) -> HashMap<String, Recorded> {
+    places
+        .into_iter()
+        .filter(|(set, _)| held.contains(set.as_str()))
+        .filter_map(|(set, place)| {
+            let place = place?;
+            let name = place.file_name()?.to_str()?;
+            let found = [set.clone(), format!("{set}.zip"), format!("{set}.7z")]
+                .iter()
+                .any(|wanted| wanted == name);
+            let folder = place.parent().filter(|_| found)?.to_path_buf();
+            let files = observed.remove(&set)?;
+            Some((set, Recorded { folder, files }))
+        })
+        .collect()
+}
+
+/// The checks of `files`, given as id and set.
+pub(super) fn arcade_checks(
+    installed: &InstalledMame,
+    recorded: &HashMap<String, Recorded>,
+    setup: &MameSetup,
+    files: &[(i64, String)],
+    gate: &PathGate,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<HashMap<i64, super::arcade::ArcadeCheck>, Unfinished> {
+    let mut extras = Vec::new();
+    for extra in &setup.extras {
+        if cancelled() {
+            return Err(Unfinished::Stopped);
+        }
+        let path = extra.clone();
+        let valid = gate
+            .ask(extra, move || {
+                crate::arcade_mame_routing::validate_extra_rompath(&path).ok()
+            })
+            .ok_or(Unfinished::NoAnswer)?;
+        if let Some(path) = valid.filter(|path| !extras.contains(path)) {
+            extras.push(path);
+        }
+    }
+    let holdings = Holdings::new(recorded, gate);
+    check_sets(
+        files
+            .iter()
+            // One the library does not list has no known launch: not checked.
+            .filter(|(id, _)| setup.files.contains_key(id))
+            .map(|(id, set)| (*id, set.as_str())),
+        deadline,
+        cancelled,
+        |id, set| installed.check_set(set, &setup.files[&id].roots(&extras), &holdings),
+    )
 }
 
 /// Reads the catalogues the verified files point at, and MAME's own data.
@@ -143,36 +311,46 @@ pub fn load_evidence(
         evidence.arcade_files.remove(&archive);
     }
     if !evidence.arcade_files.is_empty() {
-        let (sets, mut observed) = database.arcade_edition_sets()?;
+        let (sets, observed) = database.arcade_edition_sets()?;
         evidence.arcade_sets = sets;
-        // Only sets the library holds now can provide a file.
-        let held: HashSet<&str> = evidence
-            .arcade_files
-            .iter()
-            .filter(|(id, _)| !missing.contains(id))
-            .map(|(_, file)| file.set_name.as_str())
-            .collect();
-        observed.retain(|set, _| held.contains(set.as_str()));
         if let Some(setup) = mame {
             match InstalledMame::query(&setup.executable, cancelled) {
                 Ok(installed) => {
-                    let holdings = Holdings::new(&observed, &setup.roots);
-                    let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
-                    let checks = check_sets(
+                    // Only sets the library holds now can provide a file, and
+                    // only they are checked.
+                    let here = || {
                         evidence
                             .arcade_files
-                            .values()
-                            .map(|file| file.set_name.as_str()),
-                        deadline,
-                        cancelled,
-                        |set| installed.check_set(set, &holdings),
-                    );
+                            .iter()
+                            .filter(|(id, _)| !missing.contains(id))
+                    };
+                    let held = here().map(|(_, file)| file.set_name.as_str()).collect();
+                    let recorded =
+                        recorded_sets(observed, database.audited_set_places()?, &held);
+                    let files: Vec<_> = here()
+                        .map(|(id, file)| (*id, file.set_name.clone()))
+                        .collect();
+                    let deadline = Instant::now() + CHECK_TIMEOUT;
+                    let setup = setup.clone();
+                    let version = installed.version.clone();
+                    let checks = apart(&EARLIER, EARLIER_WAIT, deadline, cancelled, move |stop| {
+                        arcade_checks(
+                            &installed,
+                            &recorded,
+                            &setup,
+                            &files,
+                            &PathGate::with_budget(CHECK_TIMEOUT),
+                            deadline,
+                            &|| stop.load(Ordering::Relaxed),
+                        )
+                    });
                     match checks {
                         Ok(checks) => {
                             evidence.arcade_checks = checks;
-                            evidence.installed_mame = Some(installed.version);
+                            evidence.installed_mame = Some(version);
                         }
                         Err(Unfinished::Stopped) => return Ok(evidence),
+                        Err(Unfinished::NoAnswer) => evidence.notes.push("Storage with arcade files did not answer, so arcade versions are ranked by the catalogue's completeness only.".into()),
                         Err(Unfinished::Late) => evidence.notes.push("Checking arcade files against the installed MAME took too long, so arcade versions are ranked by the catalogue's completeness only.".into()),
                     }
                 }
