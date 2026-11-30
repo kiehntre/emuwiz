@@ -88,7 +88,7 @@ pub(super) fn select(
             ))
         })?
         .into_file();
-    let mut archive = zip::ZipArchive::new(file).map_err(|_| refused(DAMAGED))?;
+    let mut archive = archivefs_core::zip_open::open_zip(file).map_err(|_| refused(DAMAGED))?;
     let mut seen = 0;
     select_zip_cartridge_member(&mut archive, platform, &mut seen).map_err(|(status, _)| {
         refused(match status {

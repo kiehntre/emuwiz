@@ -36,7 +36,7 @@ const CACHE_LIMIT: usize = 256;
 /// Reading backwards in a ZIP member starts again at its beginning, so a large
 /// track can pause the game. This is a cautious limit for direct Play taken
 /// from one measurement (about 190 MB/s), not a claim that larger discs cannot
-/// work; they need a prepared copy, which `recovery` makes for CD32 only so far.
+/// work; a larger Saturn disc needs the prepared copy `recovery` makes.
 const MAX_ZIPPED_TRACK_BYTES: u64 = 64 * 1024 * 1024;
 /// How long a "does not fit" answer, which a read error can also cause, and
 /// the search for Ratarmount are remembered.
@@ -99,6 +99,13 @@ pub fn is_staged_request(path: &Path, platform_id: &str) -> bool {
         || is_archive_mount_request(path, platform_id)
 }
 
+/// Whether every track of a zipped disc is small enough for direct Play.
+pub(crate) fn disc_plays_directly(disc: &crate::recovery::DiscSetInspection) -> bool {
+    disc.members
+        .iter()
+        .all(|member| member.size_bytes <= MAX_ZIPPED_TRACK_BYTES)
+}
+
 /// The one game file inside `path` that would be launched, with its size, or
 /// why there is none. Reads only the archive's own directory (and a disc
 /// ZIP's cue sheet), never game data.
@@ -114,11 +121,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
             &AtomicBool::new(false),
         )
         .map_err(|refusal| format!("not one complete cue/bin disc: {refusal}"))?;
-        if disc
-            .members
-            .iter()
-            .any(|member| member.size_bytes > MAX_ZIPPED_TRACK_BYTES)
-        {
+        if !disc_plays_directly(&disc) {
             return Err("one of its disc tracks is too large to read smoothly from a ZIP".into());
         }
         (disc.cue_name().to_string(), disc.members[0].size_bytes)

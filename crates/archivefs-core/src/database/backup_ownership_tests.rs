@@ -418,6 +418,44 @@ fn concurrent_upgrade_attempts_fail_closed() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A child process started elsewhere in the program has a copy of every open
+/// descriptor until it execs. Such a copy must not keep a finished upgrade's
+/// lock held, or the next upgrade, restore or rollback is refused for no reason.
+#[test]
+fn a_child_holding_an_inherited_descriptor_does_not_keep_a_released_lock() {
+    use std::process::{Command, Stdio};
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("library.sqlite3");
+    let held = UpgradeLock::acquire(&db).unwrap();
+    // The child's standard input is the lock's own open file description, as an
+    // inherited descriptor would be, for as long as the child lives.
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::from(held.duplicate_for_test()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let while_held = UpgradeLock::acquire(&db).is_err();
+    // A refused attempt must not release the holder's lock either.
+    let still_held = UpgradeLock::acquire(&db).is_err();
+    drop(held);
+    let after = UpgradeLock::acquire(&db);
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(while_held && still_held, "the lock must exclude while held");
+    assert!(
+        alive,
+        "the child must outlive the release for this to mean anything"
+    );
+    let next = after.expect("a released lock must be free at once");
+    // The late child's exit must not disturb the next holder.
+    assert!(UpgradeLock::acquire(&db).is_err());
+    drop(next);
+    UpgradeLock::acquire(&db).unwrap();
+}
+
 #[test]
 fn inaccessible_recovery_material_is_reported_not_assumed_good() {
     if unsafe { libc::geteuid() } == 0 {
