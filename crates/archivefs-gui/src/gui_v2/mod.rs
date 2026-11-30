@@ -1640,6 +1640,13 @@ impl App {
             );
             return;
         }
+        if matches!(
+            kind,
+            CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+        ) {
+            // Files may have moved, also when it stopped part way.
+            self.forget_zip_loose_results();
+        }
         let previous_transaction_id = self
             .canonical_organisation
             .applied()

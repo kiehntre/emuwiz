@@ -26,8 +26,8 @@ impl Bench {
         std::fs::write(&path, bytes).unwrap();
         self.files.push(ArchiveLooseCandidate {
             path: path.clone(),
-            system: system.into(),
-            saved_crc32: None,
+            system: Some(system.into()),
+            saved: None,
         });
         path
     }
@@ -114,7 +114,7 @@ fn a_saved_hash_only_chooses_pairs_and_never_proves_one() {
     let mut other = ROM.to_vec();
     other[3] ^= 1;
     bench.add("Game (USA).md", "Mega Drive", &other);
-    bench.files[1].saved_crc32 = Some(crc.clone());
+    bench.files[1].saved = Some((ROM.len() as u64, crc));
     let report = bench.scan();
     assert!(report.matches.is_empty(), "the saved hash is wrong");
     assert_eq!(report.undecided.len(), 1);
@@ -156,8 +156,8 @@ fn disc_files_and_links_are_not_compared() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     bench.files.push(ArchiveLooseCandidate {
         path: link,
-        system: "Mega Drive".into(),
-        saved_crc32: None,
+        system: Some("Mega Drive".into()),
+        saved: None,
     });
     let report = bench.scan();
     assert!(report.matches.is_empty());
@@ -169,16 +169,137 @@ fn files_on_storage_that_is_not_this_computer_are_never_opened() {
     let mut bench = Bench::new();
     bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
     bench.add("Game (USA).md", "Mega Drive", ROM);
+    let root = bench.root.display();
+    for table in [
+        String::new(),
+        format!("21 1 0:40 / {root} rw - fuse.ratarmount x rw\n"),
+        format!("21 1 0:40 / {root} rw - nfs4 x rw\n"),
+    ] {
+        let report = scan_maps(&bench, &mut || StorageMap::from_mountinfo(&table));
+        assert_eq!(report.left_alone, 2, "{table}");
+        assert_eq!(report.zips_examined + report.loose_examined, 0, "{table}");
+    }
+}
+
+fn scan_maps(bench: &Bench, maps: &mut dyn FnMut() -> StorageMap) -> ArchiveLooseScanReport {
     let mut sink = |_| {};
-    let report = scan_with_map(
-        &StorageMap::from_mountinfo(""),
+    scan_with_maps(
+        maps,
         &bench.files,
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
-    .unwrap();
-    assert_eq!(report.left_alone, 2);
-    assert_eq!(report.zips_examined + report.loose_examined, 0);
+    .unwrap()
+}
+
+#[test]
+fn a_folder_that_becomes_remote_during_the_check_is_not_read_any_more() {
+    let mut bench = Bench::new();
+    bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
+    bench.add("Game (USA).md", "Mega Drive", ROM);
+    let remote = format!(
+        "21 1 0:40 / {} rw - fuse.ratarmount x rw\n",
+        bench.root.display()
+    );
+    // Local while listed; remote from the first, second or third look on.
+    for local_looks in 1..=3 {
+        let mut looks = 0;
+        let report = scan_maps(&bench, &mut || {
+            looks += 1;
+            match looks > local_looks {
+                true => StorageMap::from_mountinfo(&remote),
+                false => StorageMap::load(),
+            }
+        });
+        assert!(report.matches.is_empty(), "{local_looks}");
+        assert_eq!(report.compared, 0, "{local_looks}");
+        assert_eq!(report.unreadable, 1, "{local_looks}");
+        if local_looks < 3 {
+            assert_eq!(report.loose_hashed, 0, "{local_looks}");
+        }
+    }
+}
+
+#[test]
+fn copies_of_an_unknown_system_are_not_counted() {
+    let mut bench = Bench::new();
+    bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
+    bench.add("Game (USA).md", "Mega Drive", ROM);
+    for file in &mut bench.files {
+        file.system = None;
+    }
+    let report = bench.scan();
+    assert_eq!(report.matches.len(), 1);
+    assert_eq!(report.potential_bytes(), (0, 0));
+}
+
+#[test]
+fn a_missing_file_is_unreadable_not_remote() {
+    let mut bench = Bench::new();
+    let gone = bench.add("Game (USA).md", "Mega Drive", ROM);
+    std::fs::remove_file(gone).unwrap();
+    let report = bench.scan();
+    assert_eq!((report.unreadable, report.left_alone), (1, 0));
+}
+
+#[test]
+fn many_copies_and_empty_files_do_not_multiply_the_work() {
+    let mut bench = Bench::new();
+    for copy in 0..9 {
+        bench.zip(&format!("Game {copy}.zip"), &[("Game.md", ROM)]);
+        bench.add(&format!("Game {copy}.md"), "Mega Drive", ROM);
+        bench.zip(&format!("Empty {copy}.zip"), &[("Empty.md", b"")]);
+        bench.add(&format!("Empty {copy}.md"), "Mega Drive", b"");
+    }
+    let report = bench.scan();
+    assert_eq!(report.compared, MAX_PAIRS_PER_CONTENT);
+    assert_eq!(report.too_many_copies, 81 - MAX_PAIRS_PER_CONTENT);
+    assert!(report.undecided.is_empty(), "no empty file was compared");
+}
+
+#[test]
+fn a_saved_hash_of_another_size_or_shape_is_not_used() {
+    for saved in [
+        (1, "00000000"),
+        (ROM.len() as u64, ""),
+        (ROM.len() as u64, "zz"),
+    ] {
+        let mut bench = Bench::new();
+        bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
+        bench.add("Game (USA).md", "Mega Drive", ROM);
+        bench.files[1].saved = Some((saved.0, saved.1.into()));
+        let report = bench.scan();
+        assert_eq!(
+            (report.matches.len(), report.loose_hashed),
+            (1, 1),
+            "{saved:?}"
+        );
+    }
+}
+
+#[test]
+fn a_check_can_be_stopped_while_it_compares() {
+    let mut bench = Bench::new();
+    bench.zip("Game (USA).zip", &[("Game (USA).md", ROM)]);
+    bench.add("Game (USA).md", "Mega Drive", ROM);
+    for stop_at in 1..=4 {
+        let cancel = AtomicBool::new(false);
+        let mut looks = 0;
+        let mut sink = |_| {};
+        let stopped = scan_with_maps(
+            &mut || {
+                looks += 1;
+                if looks == stop_at {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                StorageMap::load()
+            },
+            &bench.files,
+            &cancel,
+            &mut ProgressReporter::new(&mut sink),
+        );
+        assert!(stopped.is_err(), "{stop_at}");
+    }
 }
 
 #[test]

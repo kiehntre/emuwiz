@@ -8432,7 +8432,7 @@ fn dup_games(directory: &Path, count: usize) -> Vec<Game> {
         .collect()
 }
 
-fn drain(
+pub(super) fn drain(
     backend: &super::backend::Backend,
     id: u64,
 ) -> (Vec<activity::JobProgress>, Result<(), String>) {

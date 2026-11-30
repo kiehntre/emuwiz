@@ -816,7 +816,7 @@ impl App {
             });
         }
         let page = state.page;
-        let picked = pager(ui, page, total);
+        let picked = pager(ui, page, total, "groups");
         for index in shown {
             let group = &report.groups[index];
             let Some(exact) = report.exact_groups.get(group.exact_index) else {
@@ -831,7 +831,7 @@ impl App {
                 });
             });
         }
-        if let Some(page) = pager(ui, page, total).or(picked) {
+        if let Some(page) = pager(ui, page, total, "groups").or(picked) {
             self.duplicate_review.page = page;
         }
         action
@@ -937,7 +937,7 @@ impl App {
 }
 
 /// The page to go to, when one was picked.
-pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize) -> Option<usize> {
+pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize, what: &str) -> Option<usize> {
     let pages = total.div_ceil(PAGE_SIZE);
     if pages < 2 {
         return None;
@@ -957,7 +957,7 @@ pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize) -> Option<usiz
             go = Some(page + 1);
         }
         ui.label(format!(
-            "{} groups · Page {} of {pages}",
+            "{} {what} · Page {} of {pages}",
             count(total as u64),
             page + 1
         ));

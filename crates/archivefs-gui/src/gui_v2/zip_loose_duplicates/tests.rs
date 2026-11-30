@@ -28,7 +28,7 @@ fn zip() -> Vec<u8> {
 fn check(games: &[Game]) -> ArchiveLooseScanReport {
     let mut sink = |_| {};
     scan(
-        games,
+        &candidates(games),
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
@@ -53,7 +53,7 @@ fn the_duplicates_page_explains_matches_and_offers_no_way_to_change_files() {
     app.go(Route::Section(Section::Duplicates));
     assert!(shown(&mut app, &context).contains("Check ZIPs and loose files"));
 
-    app.equiv.zips.report = Some(check(&games));
+    app.equiv.zips.shown = Some(check(&games).into());
     let page = shown(&mut app, &context);
     for expected in [
         "Possible saving",
@@ -69,6 +69,7 @@ fn the_duplicates_page_explains_matches_and_offers_no_way_to_change_files() {
         assert!(!page.contains(word), "{word}");
     }
     assert!(!page.contains("Game (Europe).md"));
+    assert!(page.contains("published library"));
 
     app.equiv.zips.show = Show::Labels;
     let page = shown(&mut app, &context);
@@ -100,14 +101,77 @@ fn results_are_dropped_when_files_move_and_a_late_answer_is_ignored() {
     app.forget_duplicate_results();
     assert!(app.equiv.zips.job.is_none());
     app.zip_loose_scan_done(7, ArchiveLooseScanReport::default());
-    assert!(app.equiv.zips.report.is_none());
+    assert!(app.equiv.zips.shown.is_none());
 
     app.equiv.zips.job = Some(8);
     app.zip_loose_scan_failed(8, "boom");
     assert_eq!(app.equiv.zips.error.as_deref(), Some("boom"));
     app.equiv.zips.job = Some(9);
     app.zip_loose_scan_done(9, ArchiveLooseScanReport::default());
-    assert!(app.equiv.zips.report.is_some());
+    assert!(app.equiv.zips.shown.is_some());
     app.forget_duplicate_results();
-    assert!(app.equiv.zips.report.is_none());
+    assert!(app.equiv.zips.shown.is_none());
+}
+
+#[test]
+fn copies_of_an_unknown_system_are_listed_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut games = [
+        game(&root, 1, "Game (USA).zip", "Mega Drive", &zip()),
+        game(&root, 2, "Game (USA).md", "Mega Drive", ROM),
+    ];
+    for game in &mut games {
+        game.platform = UNKNOWN_PLATFORM.into();
+    }
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.go(Route::Section(Section::Duplicates));
+    app.equiv.zips.shown = Some(check(&games).into());
+    let page = shown(&mut app, &context);
+    assert!(page.contains("Same game (0)") && page.contains("Other system or type (1)"));
+    assert!(!page.contains("Possible saving"));
+}
+
+#[test]
+fn dropping_results_stops_a_running_check() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let id = app.activity.queue_with(
+        TITLE,
+        Route::Section(Section::Duplicates),
+        CancelPolicy::SafeNow,
+    );
+    let flag = app.job_cancel_flag(id);
+    app.equiv.zips.job = Some(id);
+    app.forget_duplicate_results();
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(app.equiv.zips.job.is_none());
+}
+
+#[test]
+fn the_check_answers_through_the_real_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let games = [
+        game(&root, 1, "Game (USA).zip", "Mega Drive", &zip()),
+        game(&root, 2, "Game (USA).md", "Mega Drive", ROM),
+    ];
+    let backend = super::super::backend::Backend::start(egui::Context::default());
+    backend
+        .send(
+            5,
+            Command::ZipLooseScan {
+                files: candidates(&games),
+                cancel: Default::default(),
+            },
+        )
+        .unwrap();
+    let (progress, outcome) = super::super::tests::drain(&backend, 5);
+    outcome.unwrap();
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.phase == "Comparing contents" && p.total == Some(1))
+    );
 }

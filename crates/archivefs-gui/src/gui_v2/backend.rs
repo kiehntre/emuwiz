@@ -170,7 +170,7 @@ pub(super) enum Command {
     },
     LoadRepairHistory,
     ZipLooseScan {
-        games: Vec<Game>,
+        files: Vec<archivefs_core::repair::archive_loose_scan::ArchiveLooseCandidate>,
         cancel: Arc<AtomicBool>,
     },
     EquivalentScan {
@@ -555,6 +555,23 @@ impl Backend {
                     break;
                 }
                 context.request_repaint();
+                // It can read for a long time and needs nothing the other commands
+                // change, so browsing and searching do not wait behind it.
+                if matches!(command, Command::ZipLooseScan { .. }) {
+                    let (answers, context) = (answers.clone(), context.clone());
+                    spawn_worker(move || {
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                execute(id, command, &answers)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err("The background operation stopped unexpectedly.".into())
+                            });
+                        let _ = answers.send(Event::Finished { id, outcome });
+                        context.request_repaint();
+                    });
+                    continue;
+                }
                 // Contain third-party decoder/backend panics at the worker boundary.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     execute(id, command, &answers)
@@ -630,13 +647,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::native_workflows::native_romm::run(*work);
             Ok(Payload::Done)
         }
-        Command::ZipLooseScan { games, cancel } => {
+        Command::ZipLooseScan { files, cancel } => {
             let mut send = |progress| {
                 let _ = answers.send(Event::Progress { id, progress });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
             Ok(Payload::ZipLooseScan(Box::new(
-                super::zip_loose_duplicates::scan(&games, &cancel, &mut reporter)?,
+                super::zip_loose_duplicates::scan(&files, &cancel, &mut reporter)?,
             )))
         }
         Command::EquivalentScan { kind, cancel } => Ok(Payload::EquivalentScan(Box::new(
