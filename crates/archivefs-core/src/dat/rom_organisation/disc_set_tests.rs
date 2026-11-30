@@ -1741,7 +1741,8 @@ mod put_right_by_hand {
 
         // Organising again: only the set whose place the kept entry holds is
         // refused, in plain words; an unrelated game still moves.
-        let other_path = set.lib.root.join("Elsewhere.chd");
+        let other_path = set.lib.root.join("incoming/psx/Elsewhere.chd");
+        assert!(other_path.is_file());
         let mut again: Vec<&Path> = set.sources.iter().map(PathBuf::as_path).collect();
         again.push(&other_path);
         let plan = set.lib.preview(OrganisationMode::MoveRealFile, &again);
