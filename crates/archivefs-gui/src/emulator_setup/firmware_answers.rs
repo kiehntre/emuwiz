@@ -27,6 +27,9 @@
 //!   is nothing to show: the first time, and when the list of profiles
 //!   itself has changed.
 //!
+//! - **Play** asks for [`FirmwareUse::Launch`] answers: verified since it was
+//!   pressed, always off the interface thread, and waited for.
+//!
 //! A held answer that is out of date can therefore be drawn for a moment,
 //! but it is never what a launch is decided on. Each launch also verifies
 //! the firmware again in the core launch preflight, which does not use this
@@ -48,6 +51,22 @@ pub(crate) enum FirmwareUse {
     /// For everything else, including whatever can lead to a launch: never
     /// older than [`FIRMWARE_ANSWER_RECHECK`], computed here if need be.
     Fresh,
+    /// For Play pressed at `asked`: answers verified since then (or fresh
+    /// ones). Never computed where they are asked for: when there are none,
+    /// they are verified on their own thread and
+    /// [`FirmwareAnswerCache::launch_answer`] says so. Until it is
+    /// [`LaunchAnswer::Current`] nothing returned here may decide a launch.
+    Launch { asked: Instant },
+}
+
+/// Whether the answers last asked for with [`FirmwareUse::Launch`] may decide
+/// a launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchAnswer {
+    Current,
+    Pending,
+    /// The verification ended without an answer.
+    Failed,
 }
 
 /// How long an answer counts as fresh for [`FirmwareUse::Fresh`], and how
@@ -226,6 +245,10 @@ struct Shared<T> {
     refreshing: Option<(u64, u64)>,
     /// The number of the last verification started.
     started: u64,
+    /// What the last [`FirmwareUse::Launch`] request got.
+    launch: LaunchAnswer,
+    /// When the last verification that ended without an answer was asked for.
+    failed: Option<Instant>,
     /// Woken when a verification delivers answers that differ.
     wake: Option<egui::Context>,
     /// Answers computed so far, wherever they were computed.
@@ -246,6 +269,8 @@ impl<T> Default for FirmwareAnswerCache<T> {
                 entry: None,
                 refreshing: None,
                 started: 0,
+                launch: LaunchAnswer::Current,
+                failed: None,
                 wake: None,
                 computed: 0,
                 wall_clock: SystemTime::now,
@@ -264,6 +289,7 @@ fn lock<T>(shared: &Mutex<Shared<T>>) -> MutexGuard<'_, Shared<T>> {
 struct InFlight<T> {
     cache: Arc<Mutex<Shared<T>>>,
     mark: (u64, u64),
+    asked: Instant,
     delivered: bool,
 }
 
@@ -273,6 +299,7 @@ impl<T> Drop for InFlight<T> {
             let mut shared = lock(&self.cache);
             if shared.refreshing == Some(self.mark) {
                 shared.refreshing = None;
+                shared.failed = Some(self.asked);
             }
         }
     }
@@ -297,6 +324,19 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
         if let Some(entry) = shared.entry.as_mut() {
             entry.due = true;
         }
+    }
+
+    /// Forgets what an earlier [`FirmwareUse::Launch`] request got. Called
+    /// before a launch input is built: a build that asks for no answers of
+    /// this kind then has nothing to wait for.
+    pub(crate) fn begin_launch(&self) {
+        lock(&self.shared).launch = LaunchAnswer::Current;
+    }
+
+    /// Whether the answers just asked for with [`FirmwareUse::Launch`] may
+    /// decide a launch.
+    pub(crate) fn launch_answer(&self) -> LaunchAnswer {
+        lock(&self.shared).launch
     }
 
     /// One answer per profile of `inputs`, as fresh as `usage` requires.
@@ -366,27 +406,51 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
             return compute_here(stamp_now(wall_clock), job());
         }
 
-        let Some(entry) = held else {
-            // Nothing to show: compute here, once.
-            drop(shared);
-            return compute_here(stamp_now(wall_clock), job());
-        };
-        let answers = entry.answers.clone();
-        let (entry_key, due, verified) = (entry.key, entry.due, entry.verified);
-        let then = entry.stamp.clone();
-        drop(shared);
-
-        let seen = stamp_now(wall_clock);
-        let age = now.saturating_duration_since(verified);
-        let current = entry_key == key
-            && !due
-            && match (&then, &seen) {
-                (Some(then), Some(seen)) => then == seen && age < FIRMWARE_ANSWER_BACKSTOP,
-                _ => age < FIRMWARE_ANSWER_RECHECK,
+        let (answers, seen) = if let FirmwareUse::Launch { asked } = usage {
+            let current = held.is_some_and(|entry| {
+                entry.key == key
+                    && !entry.due
+                    && (entry.verified >= asked
+                        || now.saturating_duration_since(entry.verified) < FIRMWARE_ANSWER_RECHECK)
+            });
+            let failed = shared.failed.is_some_and(|at| at >= asked);
+            let answers = held.map(|entry| entry.answers.clone()).unwrap_or_default();
+            let mut shared = shared;
+            shared.launch = match (current, failed) {
+                (true, _) => LaunchAnswer::Current,
+                (false, true) => LaunchAnswer::Failed,
+                (false, false) => LaunchAnswer::Pending,
             };
-        if current {
-            return answers;
-        }
+            let answered = shared.launch != LaunchAnswer::Pending;
+            drop(shared);
+            if answered {
+                return answers;
+            }
+            (answers, stamp_now(wall_clock))
+        } else {
+            let Some(entry) = held else {
+                // Nothing to show: compute here, once.
+                drop(shared);
+                return compute_here(stamp_now(wall_clock), job());
+            };
+            let answers = entry.answers.clone();
+            let (entry_key, due, verified) = (entry.key, entry.due, entry.verified);
+            let then = entry.stamp.clone();
+            drop(shared);
+
+            let seen = stamp_now(wall_clock);
+            let age = now.saturating_duration_since(verified);
+            let current = entry_key == key
+                && !due
+                && match (&then, &seen) {
+                    (Some(then), Some(seen)) => then == seen && age < FIRMWARE_ANSWER_BACKSTOP,
+                    _ => age < FIRMWARE_ANSWER_RECHECK,
+                };
+            if current {
+                return answers;
+            }
+            (answers, seen)
+        };
 
         let mut shared = lock(&self.shared);
         if shared.refreshing.map(|(_, running_for)| running_for) == Some(key) {
@@ -403,6 +467,7 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
             let mut in_flight = InFlight {
                 cache,
                 mark,
+                asked: now,
                 delivered: false,
             };
             let answers: Vec<T> = (0..count).map(&work).collect();
@@ -441,6 +506,7 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
             let mut shared = lock(&self.shared);
             if shared.refreshing == Some(mark) {
                 shared.refreshing = None;
+                shared.failed = Some(now);
             }
         }
         answers
