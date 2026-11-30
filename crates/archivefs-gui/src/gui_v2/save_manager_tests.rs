@@ -441,16 +441,11 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
     at("Check the disc (reads remote storage)");
     assert!(!text.contains("No local copy"));
 
-    measure_notice(&mut scene);
-    // The check says which file, and where; the page stays usable meanwhile.
     // The storage is checked again: here the real table disagrees.
     scene
         .state
         .check_disc(&ctx, &mounted, Some("SLES-03784".into()));
     assert!(scene.state.job.is_none());
-    let text = draw(&mut scene, 1300.0);
-    assert!(text.contains("mounted/Star.chd (Ratarmount / remote-backed)… 0 s"));
-    assert!(text.contains("Cancel check"));
     wait(&mut scene.state, &ctx);
     assert!(scene.state.disc_notes[&2].contains("mounted/Star.chd (Ratarmount"));
     assert!(scene.state.disc_notes[&2].contains("look again"));
@@ -460,6 +455,144 @@ fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
     wait(&mut scene.state, &ctx);
     let text = draw(&mut scene, 1300.0);
     assert!(text.contains("No local copy was found"), "{text}");
+}
+
+/// One frame: every text painted, where, and what of it can be seen; and how
+/// soon the page asks for the next frame.
+fn frame(
+    scene: &mut Scene,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+) -> (Vec<(String, egui::Rect, egui::Rect)>, Duration) {
+    fn texts(
+        shape: &egui::epaint::Shape,
+        clip: egui::Rect,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                out.push((
+                    text.galley.text().to_owned(),
+                    shape.visual_bounding_rect(),
+                    clip,
+                ));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                shapes.iter().for_each(|shape| texts(shape, clip, out));
+            }
+            _ => {}
+        }
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let state = &mut scene.state;
+    let output = scene.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, state));
+        },
+    );
+    let mut painted = Vec::new();
+    for clipped in &output.shapes {
+        let clip = clipped.clip_rect.intersect(screen);
+        texts(&clipped.shape, clip, &mut painted);
+    }
+    let next = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    (painted, next)
+}
+
+/// The notice is placed by its size on the frame before, so it may be cut off
+/// on the frame it grows on. On the next it must be whole, and usable.
+#[test]
+fn cancel_check_is_whole_and_usable_on_the_next_frame_whatever_the_length_of_the_path() {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut cut_off_at_first = 0;
+    for size in [
+        egui::vec2(1300.0, 2400.0),
+        egui::vec2(1300.0, 700.0),
+        egui::vec2(640.0, 480.0),
+    ] {
+        for length in (1..=60).step_by(4).chain([80, 200]) {
+            for shown_before in [false, true] {
+                let case = format!("{size:?}, {length} characters, shown before: {shown_before}");
+                let mut scene = scene();
+                scene.state.started = true;
+                scene.state.library_known = true;
+                frame(&mut scene, size, vec![]);
+                if shown_before {
+                    scene.state.message = Some((true, "measured".into()));
+                    frame(&mut scene, size, vec![]);
+                    frame(&mut scene, size, vec![]);
+                    scene.state.message = None;
+                }
+                // A check that does not end by itself while it is drawn.
+                let (_sender, receiver) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                scene.state.disc_jobs.push(DiscJob {
+                    id: 2,
+                    path: PathBuf::from(format!("/{}/mounted/Star.chd", "a".repeat(length))),
+                    storage: Storage::Remote,
+                    wanted: None,
+                    started: Instant::now(),
+                    cancel: Arc::clone(&cancel),
+                    receiver,
+                });
+                let seen = |painted: &[(String, egui::Rect, egui::Rect)], needle: &str| {
+                    painted
+                        .iter()
+                        .find(|(text, rect, clip)| {
+                            text.contains(needle) && clip.contains_rect(*rect)
+                        })
+                        .map(|(_, rect, _)| rect.center())
+                };
+                let (painted, next) = frame(&mut scene, size, vec![]);
+                if seen(&painted, "Cancel check").is_none() {
+                    cut_off_at_first += 1;
+                }
+                assert!(
+                    next < Duration::from_millis(100),
+                    "{case}: next in {next:?}"
+                );
+
+                let (painted, _) = frame(&mut scene, size, vec![]);
+                assert!(
+                    seen(
+                        &painted,
+                        "mounted/Star.chd (Ratarmount / remote-backed)\u{2026} "
+                    )
+                    .is_some(),
+                    "{case}: {painted:?}"
+                );
+                let at = seen(&painted, "Cancel check")
+                    .unwrap_or_else(|| panic!("{case}: no whole button: {painted:?}"));
+
+                let press = vec![egui::Event::PointerMoved(at), button(at, true)];
+                frame(&mut scene, size, press);
+                assert!(!cancel.load(Ordering::Relaxed), "{case}");
+                frame(&mut scene, size, vec![button(at, false)]);
+                assert!(
+                    cancel.load(Ordering::Relaxed),
+                    "{case}: the button does nothing"
+                );
+                frame(&mut scene, size, vec![]);
+                let (painted, _) = frame(&mut scene, size, vec![]);
+                assert!(
+                    seen(&painted, "Stopping the check of").is_some(),
+                    "{case}: {painted:?}"
+                );
+            }
+        }
+    }
+    // Otherwise this would prove nothing about growing.
+    assert!(cut_off_at_first > 0);
 }
 
 /// A reader that never answers for a file called `hung`; else a real one.
