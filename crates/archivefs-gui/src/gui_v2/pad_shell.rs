@@ -57,6 +57,9 @@ pub(super) struct PadShell {
     released: Option<egui::LayerId>,
     /// A hold-to-confirm in progress: the control, when it began, its label.
     hold: Option<(egui::Id, f64, String)>,
+    /// A first X on a game card (#437), until it becomes Play or, when the
+    /// double-tap window ends, the previous section.
+    card_tap: Option<super::pad_play::CardTap>,
     /// The R3 virtual mouse.
     mouse: pad_mouse::VirtualMouse,
     #[cfg(test)]
@@ -300,6 +303,7 @@ impl App {
                 _ => {}
             }
         }
+        let disconnected = events.iter().any(|e| matches!(e, PadEvent::Reset { .. }));
         let mut commands: Vec<Command> = events
             .into_iter()
             .filter_map(|e| shell.nav.feed(e, now, focused))
@@ -323,15 +327,80 @@ impl App {
         if typing {
             self.pad_shell_keyboard_guard(context);
         }
+        self.pad_shell_card_tap_tick(context, now, focused && !disconnected);
         for command in commands {
             if self.pad_shell.as_ref().is_some_and(|s| s.osk.is_some()) {
                 self.pad_shell_osk_command(context, command);
+            } else if self.pad_shell_card_tap(context, command, now) {
+                // X on a game card: the first tap waits, the second was Play.
             } else {
                 self.pad_shell_command(context, command);
             }
         }
         self.pad_shell_hold_tick(context, now);
         self.pad_shell_draw_osk(context);
+        if let Some(shell) = self.pad_shell.as_ref()
+            && shell.pad_mode
+            && !shell.mouse.on
+            && shell.osk.is_none()
+        {
+            self.card_play_hint(context, shell.released);
+        }
+    }
+
+    /// A first X whose window has ended is the ordinary single X. One whose
+    /// card lost focus, or was covered, meanwhile does nothing at all.
+    fn pad_shell_card_tap_tick(&mut self, context: &egui::Context, now: f64, live: bool) {
+        let Some(shell) = self.pad_shell.as_mut() else {
+            return;
+        };
+        let Some(tap) = shell.card_tap else {
+            return;
+        };
+        let (released, usable) = (
+            shell.released,
+            live && shell.pad_mode && !shell.mouse.on && shell.osk.is_none(),
+        );
+        let holds = usable && self.card_tap_holds(context, tap, released);
+        let expired = Self::card_tap_expired(tap, now);
+        if (!holds || expired)
+            && let Some(shell) = self.pad_shell.as_mut()
+        {
+            shell.card_tap = None;
+        }
+        if holds && expired {
+            self.pad_shell_section(-1);
+        } else if holds {
+            context.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Whether `command` was an X press a game card took. Any other command
+    /// first lets a waiting single X happen, as it would have without the
+    /// double tap.
+    fn pad_shell_card_tap(&mut self, context: &egui::Context, command: Command, now: f64) -> bool {
+        let Some(shell) = self.pad_shell.as_mut() else {
+            return false;
+        };
+        let (tap, released) = (shell.card_tap.take(), shell.released);
+        if command != Command::Search {
+            if tap.is_some_and(|tap| self.card_tap_holds(context, tap, released)) {
+                self.pad_shell_section(-1);
+            }
+            return false;
+        }
+        let (press, tap) = self.card_x_press(context, tap, released, now);
+        if let Some(shell) = self.pad_shell.as_mut() {
+            shell.card_tap = tap;
+        }
+        match press {
+            super::pad_play::CardX::Section => false,
+            super::pad_play::CardX::Armed => true,
+            super::pad_play::CardX::Play(game) => {
+                self.card_play(context, game);
+                true
+            }
+        }
     }
 
     /// Once the field's text has been read, open the keyboard on it.
