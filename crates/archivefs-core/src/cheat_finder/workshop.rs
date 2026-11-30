@@ -1003,6 +1003,32 @@ impl Workshop {
         (n > 0).then(|| format!("Stopped holding {n} values first."))
     }
 
+    fn save_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+        let held = self.frozen.len();
+        let reply = self.save_state_steps(session)?;
+        Ok(self.with_released(held, reply))
+    }
+
+    fn restore_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+        let held = self.frozen.len();
+        let reply = self.restore_state_steps(session)?;
+        Ok(self.with_released(held, reply))
+    }
+
+    /// Values that were held (`held` of them) and are not now: the reply says
+    /// so whatever came after, a refusal too, so that nothing goes on being
+    /// shown as held.
+    fn with_released(&self, held: usize, mut reply: Reply) -> Reply {
+        let n = held - self.frozen.len().min(held);
+        if n > 0 {
+            reply.json["released"] = json!(n);
+            if !reply.text.contains("Stopped holding") {
+                reply.text = format!("Stopped holding {n} values first. {}", reply.text);
+            }
+        }
+        reply
+    }
+
     fn state_failure(&mut self, event: &str, f: StateFailure) -> Result<Reply, String> {
         match f {
             StateFailure::Refused(why) => refused(event, &why),
@@ -1054,7 +1080,7 @@ impl Workshop {
     /// just before the pause; then, with no frame run, SAVE_STATE, the slot
     /// file confirmed and hashed, and the verification set read again.
     /// Never resumes or steps the game.
-    fn save_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn save_state_steps(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
         const EV: &str = "save-state";
         if !profile_may_savestate(self.profile_id) {
             return refused(EV, "scratch states are not available for this machine yet");
@@ -1141,7 +1167,7 @@ impl Workshop {
     /// Confirmed: every recorded original is cleared (another timeline).
     /// Not confirmed: writing is off and the game state is not known; only
     /// Stop or one more restore remain.
-    fn restore_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn restore_state_steps(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
         const EV: &str = "restore-state";
         let Some(saved) = self.state.clone() else {
             return refused(EV, "no scratch state was saved in this session");
@@ -2563,15 +2589,22 @@ mod tests {
         wrong: Option<u32>,
         loaded_with: Vec<(u32, u8)>,
         log: Vec<&'static str>,
+        /// What goes wrong.
+        playing: bool,
+        unreadable: bool,
+        save_refused: bool,
     }
 
     impl StateSession for FakeSession {
         fn paused_now(&mut self) -> Result<bool, String> {
-            Ok(true)
+            Ok(!self.playing)
         }
 
         fn read_at(&mut self, address: u32, n: usize) -> Result<Vec<u8>, String> {
             self.log.push("read");
+            if self.unreadable {
+                return Err("memory could not be read".into());
+            }
             Ok(ram_at(&self.memory)(address, n))
         }
 
@@ -2582,6 +2615,9 @@ mod tests {
 
         fn save_slot(&mut self) -> Result<SlotFile, StateFailure> {
             self.log.push("save");
+            if self.save_refused {
+                return Err(StateFailure::Refused("the slot is not free".into()));
+            }
             let (path, kept) = self.slot.as_mut().unwrap();
             kept.clone_from(&self.memory);
             std::fs::write(&*path, b"state").unwrap();
@@ -2637,6 +2673,9 @@ mod tests {
             wrong: None,
             loaded_with: Vec::new(),
             log: Vec::new(),
+            playing: false,
+            unreadable: false,
+            save_refused: false,
         };
         w.frozen.insert(0x5000, frozen(Value::U8(1)));
         (w, s)
@@ -2697,6 +2736,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_state_reply_that_released_values_says_so_also_a_refusal() {
+        let held = |w: &mut Workshop| {
+            w.frozen.insert(0x5000, frozen(Value::U8(1)));
+        };
+        // (refused, the reply): all were sent with one value held.
+        let says = |refused: bool, r: &Reply, w: &Workshop| {
+            assert_eq!(r.json["refused"].is_string(), refused, "{}", r.text);
+            assert_eq!(r.json["released"], 1, "{}", r.text);
+            assert_eq!(r.text.matches("Stopped holding").count(), 1, "{}", r.text);
+            assert!(w.frozen.is_empty());
+        };
+        // Saves: memory unreadable, the slot refused, saved.
+        for (unreadable, save_refused) in [(true, false), (false, true), (false, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let (mut w, mut s) = paused_session(d.path(), 1);
+            (s.held, s.unreadable, s.save_refused) = (1, unreadable, save_refused);
+            let r = w.save_state(&mut s).unwrap();
+            says(unreadable || save_refused, &r, &w);
+        }
+        // Restores: playing, unreadable, nothing changed, the file changed,
+        // not confirmed, restored.
+        for case in 0..6 {
+            let d = tempfile::tempdir().unwrap();
+            let (mut w, mut s) = paused_session(d.path(), 1);
+            assert_eq!(w.save_state(&mut s).unwrap().json["saved"], true);
+            held(&mut w);
+            s.held = 1;
+            if case != 2 {
+                for a in (0x4000..0x8000).step_by(0x40) {
+                    s.memory[a] = 2;
+                }
+            }
+            match case {
+                0 => s.playing = true,
+                1 => s.unreadable = true,
+                3 => std::fs::write(d.path().join("game.state"), b"other").unwrap(),
+                4 => s.wrong = Some(0xffff),
+                _ => {}
+            }
+            let r = w.restore_state(&mut s).unwrap();
+            says(case < 4, &r, &w);
+            assert_eq!(r.json["restored"] == true, case == 5, "{}", r.text);
+        }
+        // Refused before anything was released, or nothing was held: no word.
+        let d = tempfile::tempdir().unwrap();
+        let (mut w, mut s) = paused_session(d.path(), state_op::MAX_EDITED_BYTES + 1);
+        let r = w.save_state(&mut s).unwrap();
+        assert!(r.json.get("released").is_none() && w.frozen.len() == 1);
+        let (mut w, mut s) = paused_session(d.path(), 1);
+        w.frozen.clear();
+        s.held = 0;
+        let r = w.save_state(&mut s).unwrap();
+        assert!(r.json["saved"] == true && r.json.get("released").is_none());
     }
 
     #[test]

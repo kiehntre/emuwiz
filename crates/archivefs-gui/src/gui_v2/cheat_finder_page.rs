@@ -1117,7 +1117,8 @@ impl FinderPage {
             || j["restored"] == true
             || j.get("stopped").is_some()
             || j["event"] == "unfreeze"
-            || j["held"] == false;
+            || j["held"] == false
+            || j["released"].as_u64().is_some_and(|n| n > 0);
         if changed {
             self.command("writes")
         } else {

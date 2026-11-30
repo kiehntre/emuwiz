@@ -1568,3 +1568,46 @@ fn the_scratch_state_note_gives_the_limit_the_finder_enforces() {
     let most = archivefs_core::cheat_finder::state_op::MAX_EDITED_BYTES;
     assert!(STATE_NOTE.contains(&format!("at most {most} at once")));
 }
+
+#[test]
+fn values_released_by_a_scratch_state_are_no_longer_shown_as_frozen() {
+    for (command, answered) in [
+        (
+            Command::SaveState,
+            json!({"event": "save-state", "saved": true, "released": 1}),
+        ),
+        (
+            Command::SaveState,
+            json!({"event": "save-state", "written": false, "released": 1,
+                   "refused": "memory could not be read"}),
+        ),
+        (
+            Command::RestoreState,
+            json!({"event": "restore-state", "written": false, "released": 1,
+                   "refused": "pause the game first"}),
+        ),
+    ] {
+        let mut page = result_with_one_place(json!({"available": true}));
+        page.on_workshop_reply(
+            Command::Writes,
+            &reply(json!({"event": "writes", "changes": [
+                {"address": "0x85cc", "original": "6", "set": 7, "held": true}]})),
+        );
+        assert!(page.changed[0].held);
+        let follow = page.on_workshop_reply(command, &reply(answered.clone()));
+        assert_eq!(follow, Some(Effect::Send(Command::Writes)), "{answered}");
+        page.on_workshop_reply(
+            Command::Writes,
+            &reply(json!({"event": "writes", "changes": [
+                {"address": "0x85cc", "original": "6", "set": 7, "held": false}]})),
+        );
+        assert!(!page.changed[0].held, "{answered}");
+    }
+    // Nothing released: nothing to refresh, still shown as held.
+    let mut page = result_with_one_place(json!({"available": true}));
+    let follow = page.on_workshop_reply(
+        Command::SaveState,
+        &reply(json!({"event": "save-state", "written": false, "refused": "too many"})),
+    );
+    assert_eq!(follow, None);
+}
