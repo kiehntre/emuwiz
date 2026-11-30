@@ -162,6 +162,18 @@ impl Database {
         self.unproven_nested_boundaries(source, root)
     }
 
+    /// The nested mounts remembered beneath one source, and what each was.
+    pub(crate) fn remembered_nested_mounts(
+        &self,
+        source: i64,
+        root: &BoundRoot,
+    ) -> Result<Vec<(PathBuf, Option<SourceRootBinding>)>> {
+        if self.schema_version()? < 23 {
+            return Ok(Vec::new());
+        }
+        nested_mounts_on(&self.connection, source, root)
+    }
+
     /// First actual scan establishes a binding. Subsequent mismatches require
     /// an explicit reviewed rebind, never an automatic acceptance of a new disk.
     pub(super) fn bind_scan_source(&self, source: i64, identity: (u64, u64)) -> Result<bool> {
@@ -1023,11 +1035,11 @@ fn write_rebind(
 /// of their own, replaced, or cannot be inspected. Anything beneath such a path
 /// is not authoritative. Works on a plain connection so it can run inside the
 /// very savepoint that writes Missing evidence.
-pub(super) fn unproven_nested_boundaries_on(
+fn nested_mounts_on(
     connection: &Connection,
     source: i64,
     root: &BoundRoot,
-) -> Result<Vec<(PathBuf, &'static str)>> {
+) -> Result<Vec<(PathBuf, Option<SourceRootBinding>)>> {
     let mut stmt = connection
         .prepare("SELECT relative_path,binding_json FROM source_nested_boundaries WHERE source_folder_id=?1 ORDER BY relative_path")
         .map_err(|e| db_error("prepare nested boundaries", e))?;
@@ -1036,13 +1048,25 @@ pub(super) fn unproven_nested_boundaries_on(
         .map_err(|e| db_error("read nested boundaries", e))?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| db_error("decode nested boundaries", e))?;
+    Ok(rows
+        .into_iter()
+        .map(|(relative, json)| {
+            let path = root
+                .root_path()
+                .join(PathBuf::from(OsString::from_vec(relative)));
+            let expected = json.and_then(|json| serde_json::from_str(&json).ok());
+            (path, expected)
+        })
+        .collect())
+}
+
+pub(super) fn unproven_nested_boundaries_on(
+    connection: &Connection,
+    source: i64,
+    root: &BoundRoot,
+) -> Result<Vec<(PathBuf, &'static str)>> {
     let mut unproven = Vec::new();
-    for (relative, json) in rows {
-        let path = root
-            .root_path()
-            .join(PathBuf::from(OsString::from_vec(relative)));
-        let expected: Option<SourceRootBinding> =
-            json.and_then(|json| serde_json::from_str(&json).ok());
+    for (path, expected) in nested_mounts_on(connection, source, root)? {
         match root.nested_state(&path) {
             Ok(state) if state.is_mount_root() && expected.as_ref() == Some(&state.binding) => {}
             Ok(_) => unproven.push((path, "filesystem there changed or was unmounted")),

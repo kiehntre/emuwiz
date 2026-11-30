@@ -27,6 +27,7 @@ pub mod apply_adapter;
 pub mod evidence;
 pub mod matching;
 pub mod model;
+pub mod one_per_game;
 pub mod output_profile;
 pub mod retrodeck_projection;
 pub mod romm_library_plan;
@@ -371,7 +372,7 @@ pub fn override_verified_candidate(
 /// across a broken or ambiguous link - false negatives stay acceptable here,
 /// exactly as everywhere else in this module. There is deliberately no
 /// filename-similarity fallback anywhere in this file.
-fn resolve_family_root(graph: &DependencyGraph<'_>, start: usize) -> usize {
+pub(crate) fn resolve_family_root(graph: &DependencyGraph<'_>, start: usize) -> usize {
     let mut visited = BTreeSet::new();
     let mut current = start;
     loop {
@@ -722,6 +723,7 @@ fn elect_family(
     let evidence_of =
         |dat_index: usize| evidence::dat_release_evidence(&request.dat.games[dat_index].name);
     let name_of = |dat_index: usize| -> String { request.dat.games[dat_index].name.clone() };
+    let position_name = |position: usize| -> String { name_of(members[position].dat_entry_index) };
 
     // Tier 0: explicit class exclusion. A candidate is excluded only when
     // its canonical DAT name carries a matching strict token; unknown
@@ -790,8 +792,7 @@ fn elect_family(
                 .into()
         },
         "DAT declares BAD_DUMP or uncertain status",
-        members,
-        &name_of,
+        &position_name,
     );
 
     // The policy-empty case disables its tier entirely: no preference was
@@ -815,8 +816,7 @@ fn elect_family(
             )
         },
         "lower preferred-region rank",
-        members,
-        &name_of,
+        &position_name,
     );
     run_rank_tier(
         "preferred language",
@@ -837,8 +837,7 @@ fn elect_family(
             )
         },
         "lower preferred-language rank",
-        members,
-        &name_of,
+        &position_name,
     );
 
     if request.policy.prefer_newest_revision && survivors.len() > 1 {
@@ -846,9 +845,8 @@ fn elect_family(
             &mut survivors,
             &mut reasons,
             &mut steps,
-            members,
-            &name_of,
-            evidence_of,
+            &position_name,
+            |position| evidence_of(members[position].dat_entry_index).revision,
         );
     }
 
@@ -899,8 +897,7 @@ fn run_rank_tier(
     rank_of: impl Fn(usize) -> usize,
     label_of: impl Fn(usize) -> String,
     loser_reason: &'static str,
-    members: &[DatArchiveMatch],
-    name_of: &dyn Fn(usize) -> String,
+    position_name: &dyn Fn(usize) -> String,
 ) {
     if !enabled || survivors.len() <= 1 {
         return;
@@ -929,7 +926,7 @@ fn run_rank_tier(
         "{} {} ranked above {}",
         tier_label,
         label_of(winner),
-        position_names(&eliminated, members, name_of),
+        joined_names(&eliminated, position_name),
     ));
 }
 
@@ -940,20 +937,17 @@ fn run_revision_tier(
     survivors: &mut Vec<usize>,
     reasons: &mut [Vec<String>],
     steps: &mut Vec<String>,
-    members: &[DatArchiveMatch],
-    name_of: &dyn Fn(usize) -> String,
-    evidence_of: impl Fn(usize) -> evidence::DatReleaseEvidence + Copy,
+    position_name: &dyn Fn(usize) -> String,
+    revision_of: impl Fn(usize) -> Option<RevisionNumber>,
 ) {
     let newest = survivors
         .iter()
-        .filter_map(|position| evidence_of(members[*position].dat_entry_index).revision)
+        .filter_map(|position| revision_of(*position))
         .max();
     let Some(newest_revision) = newest else {
         return; // nobody has verified revision evidence; undecided here
     };
-    let keeps = |position: usize| {
-        evidence_of(members[position].dat_entry_index).revision == Some(newest_revision)
-    };
+    let keeps = |position: usize| revision_of(position) == Some(newest_revision);
     let eliminated: Vec<usize> = survivors
         .iter()
         .copied()
@@ -972,7 +966,7 @@ fn run_revision_tier(
     steps.push(format!(
         "verified revision {} ranked above older or unverified revisions ({})",
         format_revision(&newest_revision),
-        position_names(&eliminated, members, name_of),
+        joined_names(&eliminated, position_name),
     ));
 }
 
@@ -1007,6 +1001,14 @@ fn keep_declared_parents(
         "the declared parent ranked above its clones ({})",
         position_names(&eliminated, members, name_of),
     ));
+}
+
+fn joined_names(positions: &[usize], position_name: &dyn Fn(usize) -> String) -> String {
+    positions
+        .iter()
+        .map(|position| position_name(*position))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn position_names(
