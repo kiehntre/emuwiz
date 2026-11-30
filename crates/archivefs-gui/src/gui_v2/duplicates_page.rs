@@ -613,7 +613,6 @@ impl App {
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         self.duplicates_hero(ui);
         self.equivalent_duplicates_section(ui);
-        self.zip_loose_section(ui);
         ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
         self.duplicate_repair_status(ui);
         let Some(report) = self.duplicate_report.take() else {

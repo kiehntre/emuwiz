@@ -179,41 +179,46 @@ impl App {
         self.equiv.zips = State::default();
     }
 
+    /// The check's button, beside the other "different format" checks.
+    pub(super) fn zip_loose_button(&mut self, ui: &mut egui::Ui) {
+        let idle = self.equiv.zips.job.is_none();
+        let button = ui.add_enabled(idle, egui::Button::new("Check ZIPs and loose files"));
+        if button.clicked() {
+            self.start_zip_loose_scan();
+        }
+    }
+
+    /// A running check or its result; nothing before the first check.
     pub(super) fn zip_loose_section(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.heading("ZIPs and loose files");
-            ui.label("Finds games you have both in a ZIP and as a loose file. Every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you. A large library can take a long time; you can keep browsing or cancel.");
-            let running = self
-                .equiv
-                .zips
-                .job
-                .and_then(|id| self.activity.jobs.get(&id))
-                .filter(|job| job.active());
-            if let Some(job) = running {
-                if super::job_card::show(ui, job, false).cancel {
-                    job.request_cancel();
-                }
-                return;
+        let running = self
+            .equiv
+            .zips
+            .job
+            .and_then(|id| self.activity.jobs.get(&id))
+            .filter(|job| job.active());
+        if running.is_none() && self.equiv.zips.shown.is_none() && self.equiv.zips.error.is_none() {
+            return;
+        }
+        ui.separator();
+        ui.strong("Results: ZIPs and loose files");
+        ui.label("Every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
+        if let Some(job) = running {
+            ui.label("A large library can take a long time; you can keep browsing or cancel.");
+            if super::job_card::show(ui, job, false).cancel {
+                job.request_cancel();
             }
-            let again = self.equiv.zips.shown.is_some();
-            let label = if again { "Check ZIPs again" } else { "Check ZIPs and loose files" };
-            let idle = self.equiv.zips.job.is_none();
-            if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                self.start_zip_loose_scan();
-                return;
-            }
-            if let Some(error) = &self.equiv.zips.error {
-                ui.colored_label(
-                    theme::warning(ui),
-                    "The check could not finish. Nothing was changed; you can try again.",
-                );
-                crate::ui::components::technical_details(ui, "zip_loose_error", |ui| {
-                    ui.label(error);
-                });
-            }
-            zip_loose_results(ui, &mut self.equiv.zips);
-        });
+            return;
+        }
+        if let Some(error) = &self.equiv.zips.error {
+            ui.colored_label(
+                theme::warning(ui),
+                "The check could not finish. Nothing was changed; you can try again.",
+            );
+            crate::ui::components::technical_details(ui, "zip_loose_error", |ui| {
+                ui.label(error);
+            });
+        }
+        zip_loose_results(ui, &mut self.equiv.zips);
     }
 }
 

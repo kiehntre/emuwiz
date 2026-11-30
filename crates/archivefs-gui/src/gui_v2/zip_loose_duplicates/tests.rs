@@ -51,7 +51,12 @@ fn the_duplicates_page_explains_matches_and_offers_no_way_to_change_files() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.go(Route::Section(Section::Duplicates));
-    assert!(shown(&mut app, &context).contains("Check ZIPs and loose files"));
+    let page = shown(&mut app, &context);
+    assert!(page.contains("Check ZIPs and loose files"));
+    assert!(
+        !page.contains("Results: ZIPs"),
+        "one button until it is used"
+    );
 
     app.equiv.zips.shown = Some(check(&games).into());
     let page = shown(&mut app, &context);
@@ -61,7 +66,7 @@ fn the_duplicates_page_explains_matches_and_offers_no_way_to_change_files() {
         "Same game (1)",
         "Different label (1)",
         "Different title (0)",
-        "Check ZIPs again",
+        "Results: ZIPs and loose files",
     ] {
         assert!(page.contains(expected), "{expected}: {page}");
     }
