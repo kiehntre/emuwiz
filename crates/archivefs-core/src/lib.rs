@@ -242,6 +242,7 @@ pub mod save_state_resume_readiness;
 pub mod zip_cartridge_select;
 pub mod zip_converter;
 pub(crate) mod zip_member_name;
+pub mod zip_open;
 pub use archive_member_resolver::{
     ArchiveMemberResolution, MAX_PREPARE_CANDIDATES, MAX_PREPARE_MEMBER_COMPONENTS,
     MAX_PREPARE_MEMBER_PATH_BYTES, PreparedMemberCandidate, prepared_member_path,
