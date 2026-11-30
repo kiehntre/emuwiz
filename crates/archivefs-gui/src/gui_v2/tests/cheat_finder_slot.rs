@@ -553,6 +553,7 @@ fn probing_an_amiga_setup_file_is_refused_on_the_page() {
         let content = folder.join("game.uae");
         std::fs::write(&content, b"cdimage0=/prepared/game.cue\n").unwrap();
         let scratch_parent = folder.join("finder");
+        std::fs::create_dir(&scratch_parent).unwrap();
         app.mods
             .open_finder_page(GAME, || Availability::for_launch(&core, &[]))
             .unwrap();
