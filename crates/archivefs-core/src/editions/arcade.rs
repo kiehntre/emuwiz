@@ -556,13 +556,15 @@ pub struct Recorded {
     pub files: SetFiles,
 }
 
+/// A folder's listings, by set.
+type FolderListings = HashMap<String, Rc<Vec<Listing>>>;
+
 /// What the library holds, for [`InstalledMame::check_set`].
 pub struct Holdings<'a> {
     /// Sets that are in the library now, in one known place.
     pub recorded: &'a HashMap<String, Recorded>,
     gate: &'a PathGate,
-    /// By folder, then set.
-    listed: RefCell<HashMap<PathBuf, HashMap<String, Rc<Vec<Listing>>>>>,
+    listed: RefCell<HashMap<PathBuf, FolderListings>>,
     /// Storage did not answer: nothing was learned, so no check may use it.
     unanswered: Cell<bool>,
 }
