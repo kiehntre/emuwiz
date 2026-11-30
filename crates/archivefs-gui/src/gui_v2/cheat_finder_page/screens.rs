@@ -808,7 +808,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                         .add_enabled(free, egui::Checkbox::without_text(&mut on))
                         .changed()
                     {
-                        click(Action::PickSaved(row.n, on));
+                        click(Action::PickSaved(row.id, on));
                     }
                 }
                 let words = if row.stage_words.is_empty() {
@@ -833,16 +833,16 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                     .add_enabled(idle && paused && row.offered, egui::Button::new(apply))
                     .clicked()
                 {
-                    click(Action::ApplySaved(row.n));
+                    click(Action::ApplySaved(row.id));
                 }
                 if ui.add_enabled(free, egui::Button::new("Rename…")).clicked() {
-                    click(Action::RenameSaved(row.n));
+                    click(Action::RenameSaved(row.id));
                 }
                 if ui.add_enabled(free, egui::Button::new("Export")).clicked() {
-                    click(Action::ExportSaved(Some(row.n)));
+                    click(Action::ExportSaved(Some(row.id)));
                 }
                 if ui.add_enabled(free, egui::Button::new("Delete…")).clicked() {
-                    click(Action::DeleteSaved(row.n));
+                    click(Action::DeleteSaved(row.id));
                 }
             });
             if !row.offered {
@@ -866,14 +866,14 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                             )
                             .clicked()
                     {
-                        click(Action::ReverifySaved(row.n));
+                        click(Action::ReverifySaved(row.id));
                     }
                 });
             }
             if let Some(c) = &row.carried {
                 ui.weak(format!("    The file said (not checked here): {c}"));
             }
-            if page.renaming.as_ref().is_some_and(|(n, _)| *n == row.n) {
+            if page.renaming.as_ref().is_some_and(|(id, _)| *id == row.id) {
                 ui.horizontal(|ui| {
                     ui.label("New name:");
                     let mut t = page
@@ -896,7 +896,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
                 });
                 ui.weak("Only the name changes: what it does and how it was proved stay.");
             }
-            if page.deleting == Some(row.n) {
+            if page.deleting == Some(row.id) {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,

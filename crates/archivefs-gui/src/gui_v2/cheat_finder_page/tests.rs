@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply, StartFailure};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
-use archivefs_core::cheat_finder::script::{Command, parse_line};
+use archivefs_core::cheat_finder::script::{Command, Which, parse_line};
 use serde_json::json;
 
 use super::*;
@@ -948,14 +948,14 @@ fn set_value_sends_one_finder_command_and_shows_the_finders_record() {
     page.on_event(answer(
         3,
         reply(json!({"event": "saved", "cheats": [
-            {"n": 1, "name": "Fewer lives", "label": "Sets 0x85cc to 2", "stage": 3,
+            {"n": 1, "id": sid(1), "name": "Fewer lives", "label": "Sets 0x85cc to 2", "stage": 3,
              "offered": true}]})),
     ));
     assert_eq!(page.saved.as_ref().map(Vec::len), Some(1));
     assert!(page.saved.as_ref().unwrap()[0].seen_to_work);
     assert_eq!(
-        page.act(Action::ApplySaved(1)),
-        Some(Effect::Send(Command::Apply(1)))
+        page.act(Action::ApplySaved(cid(1))),
+        Some(Effect::Send(Command::Apply(Which::Id(cid(1)))))
     );
     page.on_event(answer(
         3,
@@ -1229,12 +1229,12 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
         Some(Effect::Send(Command::Saved))
     );
     let listed = reply(json!({"event": "saved", "cheats": [
-            {"n": 1, "name": "Six lives", "label": "Sets 0x85cc to 6", "stage": 1,
+            {"n": 1, "id": sid(1), "name": "Six lives", "label": "Sets 0x85cc to 6", "stage": 1,
              "stage_words": "imported, not verified here", "imported": true,
              "carried": "stage 3: seen elsewhere", "offered": true},
-            {"n": 2, "name": "Lives", "label": "Holds 0x85cc at 6", "stage": 3,
+            {"n": 2, "id": sid(2), "name": "Lives", "label": "Holds 0x85cc at 6", "stage": 3,
              "stage_words": "seen to stay fixed in the game", "offered": true},
-            {"n": 3, "name": "Other build", "label": "Sets 0x85cc to 9", "stage": 3,
+            {"n": 3, "id": sid(3), "name": "Other build", "label": "Sets 0x85cc to 9", "stage": 3,
              "stage_words": "seen to change the game", "offered": false}]}));
     page.on_event(answer(3, listed.clone()));
     let rows = page.saved.clone().unwrap();
@@ -1243,13 +1243,13 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     assert!(!rows[1].imported && rows[1].seen_to_work);
     // §9.3: recorded for another core build: nothing is sent, and why is shown.
     assert!(!rows[2].offered);
-    assert_eq!(page.act(Action::ApplySaved(3)), None);
+    assert_eq!(page.act(Action::ApplySaved(cid(3))), None);
     assert_eq!(page.error.as_deref(), Some(NOT_OFFERED));
     page.error = None;
     // Importing or listing applies nothing; trying is the person's click.
     assert_eq!(
-        page.act(Action::ApplySaved(1)),
-        Some(Effect::Send(Command::Apply(1)))
+        page.act(Action::ApplySaved(cid(1))),
+        Some(Effect::Send(Command::Apply(Which::Id(cid(1)))))
     );
     page.on_event(answer(
         3,
@@ -1270,14 +1270,15 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     );
     page.on_event(answer(3, listed.clone()));
     // Rename: a field, then the command; the list is shown again.
-    assert_eq!(page.act(Action::RenameSaved(2)), None);
-    assert_eq!(page.renaming, Some((2, "Lives".to_string())));
+    assert_eq!(page.act(Action::RenameSaved(cid(2))), None);
+    assert_eq!(page.renaming, Some((cid(2), "Lives".to_string())));
     page.act(Action::SetRenameText("  ".into()));
     assert_eq!(page.act(Action::ConfirmRename), None, "empty name");
-    page.act(Action::RenameSaved(2));
+    page.act(Action::RenameSaved(cid(2)));
     page.act(Action::SetRenameText("Lives held".into()));
     match page.act(Action::ConfirmRename) {
-        Some(Effect::Send(Command::Rename { n: 2, name })) => {
+        Some(Effect::Send(Command::Rename { which, name })) => {
+            assert_eq!(which, Which::Id(cid(2)));
             assert_eq!(name.as_str(), "Lives held")
         }
         other => panic!("{other:?}"),
@@ -1292,14 +1293,14 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     );
     page.on_event(answer(3, listed.clone()));
     // Delete asks first; Cancel sends nothing.
-    assert_eq!(page.act(Action::DeleteSaved(2)), None);
-    assert_eq!(page.deleting, Some(2));
+    assert_eq!(page.act(Action::DeleteSaved(cid(2))), None);
+    assert_eq!(page.deleting, Some(cid(2)));
     assert_eq!(page.act(Action::CancelDelete), None);
     assert_eq!(page.deleting, None);
-    page.act(Action::DeleteSaved(2));
+    page.act(Action::DeleteSaved(cid(2)));
     assert_eq!(
         page.act(Action::ConfirmDelete),
-        Some(Effect::Send(Command::Delete(2)))
+        Some(Effect::Send(Command::Delete(Which::Id(cid(2)))))
     );
     assert_eq!(
         page.on_event(answer(
@@ -1316,14 +1317,16 @@ fn saved_cheats_are_renamed_deleted_exported_and_imported_only_by_clicks() {
     assert_eq!(page.act(Action::ImportFile), None);
     page.act(Action::SetFileText("/tmp/my cheats.json".into()));
     match page.act(Action::ExportSaved(None)) {
-        Some(Effect::Send(Command::Export { n: None, path })) => {
+        Some(Effect::Send(Command::Export { which: None, path })) => {
             assert_eq!(path.as_str(), "/tmp/my cheats.json")
         }
         other => panic!("{other:?}"),
     }
     page.on_event(answer(3, reply(json!({"event": "export", "exported": 2}))));
-    match page.act(Action::ExportSaved(Some(1))) {
-        Some(Effect::Send(Command::Export { n: Some(1), .. })) => {}
+    match page.act(Action::ExportSaved(Some(cid(1)))) {
+        Some(Effect::Send(Command::Export { which, .. })) => {
+            assert_eq!(which, Some(Which::Id(cid(1))))
+        }
         other => panic!("{other:?}"),
     }
     page.on_event(answer(3, reply(json!({"event": "export", "exported": 1}))));
@@ -1382,13 +1385,13 @@ fn play_with_saved_cheats_applies_only_chosen_cheats_by_click_and_reverifies_one
     assert!(page.workshop_open());
     let listed = |picked: bool| {
         reply(json!({"event": "saved", "cheats": [
-            {"n": 1, "name": "Lives", "label": "Sets 0x85cc to 7", "stage": 3, "kind": "set-once",
+            {"n": 1, "id": sid(1), "name": "Lives", "label": "Sets 0x85cc to 7", "stage": 3, "kind": "set-once",
              "offered": true, "playable": true, "picked": picked},
-            {"n": 2, "name": "Hold", "label": "Holds 0x85cd at 6", "stage": 3, "kind": "freeze",
+            {"n": 2, "id": sid(2), "name": "Hold", "label": "Holds 0x85cd at 6", "stage": 3, "kind": "freeze",
              "offered": true, "playable": true, "picked": false},
-            {"n": 3, "name": "Old build", "label": "Sets 0x85ce to 9", "stage": 3,
+            {"n": 3, "id": sid(3), "name": "Old build", "label": "Sets 0x85ce to 9", "stage": 3,
              "kind": "set-once", "offered": false, "reverify": true},
-            {"n": 4, "name": "Imported", "label": "Sets 0x85cf to 1", "stage": 1,
+            {"n": 4, "id": sid(4), "name": "Imported", "label": "Sets 0x85cf to 1", "stage": 1,
              "kind": "set-once", "imported": true, "offered": true}]}))
     };
     assert_eq!(page.on_event(answer(4, listed(false))), None);
@@ -1399,8 +1402,11 @@ fn play_with_saved_cheats_applies_only_chosen_cheats_by_click_and_reverifies_one
     assert!(page.error.is_some());
     // A tick is a command; the reply shows the list again.
     assert_eq!(
-        page.act(Action::PickSaved(1, true)),
-        Some(Effect::Send(Command::Pick { n: 1, on: true }))
+        page.act(Action::PickSaved(cid(1), true)),
+        Some(Effect::Send(Command::Pick {
+            which: Which::Id(cid(1)),
+            on: true
+        }))
     );
     assert_eq!(
         page.on_event(answer(4, reply(json!({"event": "pick", "picked": true})))),
@@ -1433,8 +1439,8 @@ fn play_with_saved_cheats_applies_only_chosen_cheats_by_click_and_reverifies_one
     page.on_event(answer(4, reply(json!({"event": "writes", "changes": []}))));
     // Re-verify the old-build cheat: then the usual question.
     assert_eq!(
-        page.act(Action::ReverifySaved(3)),
-        Some(Effect::Send(Command::Reverify(3)))
+        page.act(Action::ReverifySaved(cid(3))),
+        Some(Effect::Send(Command::Reverify(Which::Id(cid(3)))))
     );
     page.on_event(answer(
         4,
@@ -1446,11 +1452,11 @@ fn play_with_saved_cheats_applies_only_chosen_cheats_by_click_and_reverifies_one
     assert_eq!(page.last_set.as_deref(), Some("0x85ce"));
     page.on_event(answer(4, reply(json!({"event": "writes", "changes": []}))));
     // Not offered for re-verify: nothing sent.
-    assert_eq!(page.act(Action::ReverifySaved(1)), None);
+    assert_eq!(page.act(Action::ReverifySaved(cid(1))), None);
     // Running: Apply and Re-verify ask for a pause first.
     page.game_state = GameState::Running;
     assert_eq!(page.act(Action::ApplyPicked), None);
-    assert_eq!(page.act(Action::ReverifySaved(3)), None);
+    assert_eq!(page.act(Action::ReverifySaved(cid(3))), None);
     // Pause and resume keep the Play screen.
     assert_eq!(
         page.act(Action::PauseGame),
@@ -1610,4 +1616,65 @@ fn values_released_by_a_scratch_state_are_no_longer_shown_as_frozen() {
         &reply(json!({"event": "save-state", "written": false, "refused": "too many"})),
     );
     assert_eq!(follow, None);
+}
+
+fn sid(n: u8) -> String {
+    format!("{n:032x}")
+}
+
+fn cid(n: u8) -> CheatId {
+    CheatId::parse(&sid(n)).unwrap()
+}
+
+#[test]
+fn a_question_about_a_saved_cheat_never_moves_to_another_one() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    let list = |ids: &[u8]| {
+        let rows: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({"n": i + 1, "id": sid(*id), "name": format!("Cheat {id}"), "stage": 3,
+                       "label": "Sets 0x85cc to 6", "offered": true, "reverify": true})
+            })
+            .collect();
+        reply(json!({"event": "saved", "cheats": rows}))
+    };
+    page.on_workshop_reply(Command::Saved, &list(&[1, 2, 3]));
+    page.act(Action::DeleteSaved(cid(2)));
+    // Cheat 1 is gone in another window: row 2 is now cheat 3.
+    page.on_workshop_reply(Command::Saved, &list(&[2, 3]));
+    assert_eq!(page.deleting, Some(cid(2)), "still about cheat 2");
+    assert_eq!(
+        page.act(Action::ConfirmDelete),
+        Some(Effect::Send(Command::Delete(Which::Id(cid(2)))))
+    );
+    page.waiting = false;
+    // Its cheat gone: the question is over, and nothing can be confirmed.
+    page.act(Action::DeleteSaved(cid(2)));
+    page.on_workshop_reply(Command::Saved, &list(&[3]));
+    assert_eq!(page.deleting, None);
+    assert_eq!(page.act(Action::ConfirmDelete), None);
+    page.act(Action::RenameSaved(cid(3)));
+    page.on_workshop_reply(Command::Saved, &list(&[1]));
+    assert_eq!(page.renaming, None);
+    assert_eq!(page.act(Action::ConfirmRename), None);
+    // Refused because it is gone: the list is shown again.
+    for sent in [
+        Command::Delete(Which::Id(cid(3))),
+        Command::Apply(Which::Id(cid(3))),
+        Command::Reverify(Which::Id(cid(3))),
+        Command::Pick {
+            which: Which::Id(cid(3)),
+            on: true,
+        },
+    ] {
+        let follow = page.on_workshop_reply(
+            sent,
+            &reply(json!({"event": "x", "written": false, "gone": true,
+                          "refused": "that cheat is no longer saved"})),
+        );
+        assert_eq!(follow, Some(Effect::Send(Command::Saved)));
+        page.waiting = false;
+    }
 }

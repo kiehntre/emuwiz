@@ -25,7 +25,7 @@ use super::finder::Reply;
 use super::kept_log;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
-use super::script::{Command, Name, Seen};
+use super::script::{Command, Name, Seen, Which};
 use super::state_op::{self, MIN_DIFFERING, RamMap, SlotFile, StateFailure};
 use super::write::{
     Order, SessionState, Value, WriteKind, WriteRequest, profile_may_savestate, profile_may_write,
@@ -123,6 +123,8 @@ pub struct Workshop {
     /// W6: verified cheats chosen for this session (ids). Session only:
     /// never stored, never carried to another session.
     picked: BTreeSet<String>,
+    /// The ids of the saved cheats in the order `saved` last showed them.
+    shown: Option<Vec<String>>,
     /// W6: the person allowed the chosen freeze cheats to be held in this
     /// session (best effort). Session only.
     freeze_consent: bool,
@@ -266,6 +268,7 @@ impl Workshop {
             library_roots: cheat_store::protected_library_folders,
             running_core,
             picked: BTreeSet::new(),
+            shown: None,
             freeze_consent: false,
             reverifying: BTreeSet::new(),
         }
@@ -340,11 +343,11 @@ impl Workshop {
             Command::Save { address, name } => self.save(session, address, name),
             Command::Saved => self.saved(),
             Command::Apply(n) => self.apply(session, n),
-            Command::Rename { n, name } => self.rename(n, name),
+            Command::Rename { which, name } => self.rename(which, name),
             Command::Delete(n) => self.delete(n),
-            Command::Export { n, path } => self.export(n, path.as_path()),
+            Command::Export { which, path } => self.export(which, path.as_path()),
             Command::Import(path) => self.import(path.as_path()),
-            Command::Pick { n, on } => self.pick(n, on),
+            Command::Pick { which, on } => self.pick(which, on),
             Command::AllowFreezes => self.allow_freezes(),
             Command::ApplyPicked => self.apply_picked(session),
             Command::Reverify(n) => self.reverify(session, n),
@@ -1503,7 +1506,9 @@ impl Workshop {
         } else {
             "you saw it change the game"
         };
-        match store.add(&key, cheat) {
+        let added = store.add(&key, cheat);
+        self.show_added();
+        match added {
             Ok(()) => ok(
                 format!(
                     "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.",
@@ -1525,6 +1530,7 @@ impl Workshop {
             Ok(c) => c,
             Err(why) => return refused("saved", &why),
         };
+        self.shown = Some(cheats.iter().map(|c| c.id.clone()).collect());
         let rows: Vec<serde_json::Value> = cheats
             .iter()
             .enumerate()
@@ -1580,18 +1586,12 @@ impl Workshop {
         ok(text, json)
     }
 
-    fn apply(&mut self, session: &mut FinderSession, n: usize) -> Result<Reply, String> {
-        let (store, key) = match self.store() {
-            Ok(s) => s,
-            Err(why) => return refused("apply", &why),
+    fn apply(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+        let (_, _, c) = match self.one_saved("apply", which) {
+            Ok(x) => x,
+            Err(r) => return r,
         };
-        let cheats = match store.list(&key) {
-            Ok(c) => c,
-            Err(why) => return refused("apply", &why),
-        };
-        let Some(c) = cheats.get(n.wrapping_sub(1)) else {
-            return refused("apply", &format!("there is no saved cheat {n}"));
-        };
+        let c = &c;
         if c.profile != self.profile_id {
             return refused("apply", "that cheat was saved for another machine");
         }
@@ -1694,8 +1694,8 @@ impl Workshop {
     }
 
     /// W6: choose (or not) verified cheat `n` for this session.
-    fn pick(&mut self, n: usize, on: bool) -> Result<Reply, String> {
-        let (_, _, c) = match self.nth("pick", n) {
+    fn pick(&mut self, which: Which, on: bool) -> Result<Reply, String> {
+        let (_, _, c) = match self.one_saved("pick", which) {
             Ok(x) => x,
             Err(r) => return r,
         };
@@ -1703,7 +1703,7 @@ impl Workshop {
             self.picked.remove(&c.id);
             return ok(
                 format!("\"{}\" is not chosen.", c.name),
-                json!({"event": "pick", "n": n, "picked": false}),
+                json!({"event": "pick", "id": c.id, "picked": false}),
             );
         }
         if let Err(why) = self.playable(&c) {
@@ -1716,7 +1716,7 @@ impl Workshop {
                  cheats now (apply-picked).",
                 c.name
             ),
-            json!({"event": "pick", "n": n, "picked": true}),
+            json!({"event": "pick", "id": c.id, "picked": true}),
         )
     }
 
@@ -1808,8 +1808,8 @@ impl Workshop {
     /// W6 (F-w6-reverify): write verified cheat `n` on this (other) core
     /// build, through the usual checked write, and ask. Only a Yes under the
     /// usual rules records this core for THIS cheat (`verify_tried`).
-    fn reverify(&mut self, session: &mut FinderSession, n: usize) -> Result<Reply, String> {
-        let (_, _, c) = match self.nth("reverify", n) {
+    fn reverify(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+        let (_, _, c) = match self.one_saved("reverify", which) {
             Ok(x) => x,
             Err(r) => return r,
         };
@@ -1849,20 +1849,52 @@ impl Workshop {
         Ok(reply)
     }
 
-    /// The saved cheat numbered `n` (as `saved` shows it), with the store;
-    /// `Err` is the refusal to send.
-    fn nth(
+    /// The saved cheat a command means, with the store; `Err` is the refusal
+    /// to send. A number means what `saved` last showed in this session (if
+    /// it never showed anything, the list as it is). One that is gone since,
+    /// deleted in another window say, is refused: never the next one.
+    fn one_saved(
         &mut self,
         event: &str,
-        n: usize,
+        which: Which,
     ) -> Result<(CheatStore, GameKey, SavedCheat), Result<Reply, String>> {
         let (store, key) = self.store().map_err(|w| refused(event, &w))?;
         let cheats = store.list(&key).map_err(|w| refused(event, &w))?;
-        let c = cheats
-            .get(n.wrapping_sub(1))
-            .cloned()
-            .ok_or_else(|| refused(event, &format!("there is no saved cheat {n}")))?;
-        Ok((store, key, c))
+        let id = match which {
+            Which::Id(id) => Some(id.as_str().to_string()),
+            Which::N(n) => match &self.shown {
+                Some(shown) => shown.get(n.wrapping_sub(1)).cloned(),
+                None => cheats.get(n.wrapping_sub(1)).map(|c| c.id.clone()),
+            },
+        };
+        let Some(id) = id else {
+            return Err(refused(event, "there is no saved cheat with that number"));
+        };
+        match cheats.into_iter().find(|c| c.id.eq_ignore_ascii_case(&id)) {
+            Some(c) => Ok((store, key, c)),
+            None => {
+                let why = "that cheat is no longer saved; show the saved cheats again";
+                Err(refused(event, why).map(|mut r| {
+                    r.json["gone"] = json!(true);
+                    r
+                }))
+            }
+        }
+    }
+
+    /// This session added cheats: they get the numbers after those shown.
+    /// Numbers already shown keep their meaning.
+    fn show_added(&mut self) {
+        let Ok(cheats) = self.store().and_then(|(s, k)| s.list(&k)) else {
+            return;
+        };
+        if let Some(shown) = &mut self.shown {
+            for c in cheats {
+                if !shown.contains(&c.id) {
+                    shown.push(c.id);
+                }
+            }
+        }
     }
 
     /// W5: the imported cheat tried at `address` was answered Yes, under the
@@ -1986,8 +2018,8 @@ impl Workshop {
     }
 
     /// W5: renames saved cheat `n`; id, stage and evidence stay.
-    fn rename(&mut self, n: usize, name: Name) -> Result<Reply, String> {
-        let (store, key, c) = match self.nth("rename", n) {
+    fn rename(&mut self, which: Which, name: Name) -> Result<Reply, String> {
+        let (store, key, c) = match self.one_saved("rename", which) {
             Ok(x) => x,
             Err(r) => return r,
         };
@@ -2000,15 +2032,15 @@ impl Workshop {
                     c.memory_label(),
                     c.stage_words()
                 ),
-                json!({"event": "rename", "renamed": true, "n": n, "name": name.as_str()}),
+                json!({"event": "rename", "renamed": true, "id": c.id, "name": name.as_str()}),
             ),
             Err(why) => refused("rename", &why),
         }
     }
 
     /// W5: deletes saved cheat `n` (journaled).
-    fn delete(&mut self, n: usize) -> Result<Reply, String> {
-        let (store, key, c) = match self.nth("delete", n) {
+    fn delete(&mut self, which: Which) -> Result<Reply, String> {
+        let (store, key, c) = match self.one_saved("delete", which) {
             Ok(x) => x,
             Err(r) => return r,
         };
@@ -2028,10 +2060,10 @@ impl Workshop {
 
     /// W5: writes cheat `n` (or all, `None`) to a new file at `path`; an
     /// existing file is never replaced.
-    fn export(&mut self, n: Option<usize>, path: &Path) -> Result<Reply, String> {
-        let ids = match n {
+    fn export(&mut self, which: Option<Which>, path: &Path) -> Result<Reply, String> {
+        let ids = match which {
             None => Vec::new(),
-            Some(n) => match self.nth("export", n) {
+            Some(which) => match self.one_saved("export", which) {
                 Ok((_, _, c)) => vec![c.id],
                 Err(r) => return r,
             },
@@ -2090,6 +2122,7 @@ impl Workshop {
             Ok(r) => r,
             Err(why) => return refused("import", &why),
         };
+        self.show_added();
         let mut lines = vec![format!(
             "Imported {} cheat{} as \"imported, not verified here\"; nothing was applied.",
             report.added.len(),
@@ -2226,6 +2259,7 @@ mod tests {
             library_roots: no_library,
             running_core: None,
             picked: BTreeSet::new(),
+            shown: None,
             freeze_consent: false,
             reverifying: BTreeSet::new(),
         }
@@ -2856,6 +2890,10 @@ mod tests {
     }
 
     /// W5: a workshop bound to a real (scratch) store and content file.
+    fn nr(n: usize) -> Which {
+        Which::N(n)
+    }
+
     fn with_store(d: &std::path::Path) -> Workshop {
         let content = d.join("game/Jet Set Willy.z80");
         std::fs::create_dir_all(d.join("game")).unwrap();
@@ -2934,7 +2972,7 @@ mod tests {
             "{r:?}"
         );
         assert!(!beside.exists());
-        let r = home.export(Some(1), Path::new("one.json")).unwrap();
+        let r = home.export(Some(nr(1)), Path::new("one.json")).unwrap();
         assert_eq!(r.json["exported"], 1, "{r:?}");
         assert!(d.path().join("home/data/cheat-exports/one.json").exists());
         fn unreadable() -> Result<Vec<PathBuf>, String> {
@@ -3006,7 +3044,7 @@ mod tests {
         assert!(got.iter().all(|c| !c.enabled && c.carried.is_some()));
         // Rename keeps id, stage and evidence; delete removes one.
         let before = got[1].clone();
-        w.rename(2, Name::new("Lives held").unwrap()).unwrap();
+        w.rename(nr(2), Name::new("Lives held").unwrap()).unwrap();
         let after = store.list(&key).unwrap()[1].clone();
         assert_eq!(
             after,
@@ -3015,9 +3053,9 @@ mod tests {
                 ..before
             }
         );
-        w.delete(1).unwrap();
+        w.delete(nr(1)).unwrap();
         assert_eq!(stages(&mut w), vec![("Lives held".to_string(), 3, false)]);
-        assert!(w.delete(5).unwrap().json.get("refused").is_some());
+        assert!(w.delete(nr(5)).unwrap().json.get("refused").is_some());
     }
 
     #[test]
@@ -3068,6 +3106,73 @@ mod tests {
     }
 
     #[test]
+    fn a_number_shown_before_another_window_changed_the_list_never_means_another_cheat() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        let mut other = with_store(d.path());
+        let core = "ab".repeat(32);
+        w.running_core = Some(core.clone());
+        let (store, key) = w.store().unwrap();
+        for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+            let mut c = cheat_for(name, KIND_SET_ONCE);
+            c.core_sha256 = core.clone();
+            c.address = 0x9000 + i as u32;
+            store.add(&key, c).unwrap();
+        }
+        // This window shows A, B, C; the other deletes A, then B.
+        assert!(w.saved().unwrap().text.contains("2. B"));
+        other.saved().unwrap();
+        other.delete(nr(1)).unwrap();
+        let left = || {
+            store
+                .list(&key)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(), ["B", "C"]);
+        // 2 still means B, 1 is gone.
+        let gone = w.delete(nr(1)).unwrap();
+        assert!(gone.json["refused"].is_string(), "{}", gone.text);
+        assert_eq!(left(), ["B", "C"]);
+        w.rename(nr(2), Name::new("B again").unwrap()).unwrap();
+        assert_eq!(left(), ["B again", "C"]);
+        assert_eq!(w.pick(nr(2), true).unwrap().json["picked"], true);
+        let picked = store
+            .list(&key)
+            .unwrap()
+            .into_iter()
+            .find(|c| w.picked.contains(&c.id));
+        assert_eq!(picked.unwrap().name, "B again");
+        let one = w.export(Some(nr(3)), &d.path().join("c.json")).unwrap();
+        assert_eq!(one.json["exported"], 1, "{}", one.text);
+        assert!(
+            std::fs::read_to_string(d.path().join("c.json"))
+                .unwrap()
+                .contains("\"C\"")
+        );
+        w.delete(nr(2)).unwrap();
+        assert_eq!(left(), ["C"]);
+        // Gone now: never the cheat that took its place.
+        for r in [
+            w.delete(nr(2)).unwrap(),
+            w.rename(nr(2), Name::new("X").unwrap()).unwrap(),
+            w.pick(nr(2), true).unwrap(),
+            w.export(Some(nr(2)), &d.path().join("x.json")).unwrap(),
+        ] {
+            assert!(r.json["refused"].is_string(), "{}", r.text);
+            assert!(r.json["gone"] == true, "{}", r.text);
+        }
+        assert_eq!(left(), ["C"]);
+        assert!(!d.path().join("x.json").exists());
+        // Shown again, 1 is C.
+        w.saved().unwrap();
+        w.delete(nr(1)).unwrap();
+        assert!(left().is_empty());
+    }
+
+    #[test]
     fn play_choices_are_session_only_and_offered_cheats_only_and_reverify_records_one_cheat() {
         let d = tempfile::tempdir().unwrap();
         let mut w = with_store(d.path());
@@ -3091,9 +3196,9 @@ mod tests {
             store.add(&key, (*c).clone()).unwrap();
         }
         // Choosing: only verified, this machine, offered for this core.
-        assert_eq!(w.pick(1, true).unwrap().json["picked"], true);
+        assert_eq!(w.pick(nr(1), true).unwrap().json["picked"], true);
         for (n, why) in [(2, "different emulator"), (4, "another machine")] {
-            let r = w.pick(n, true).unwrap();
+            let r = w.pick(nr(n), true).unwrap();
             assert!(
                 r.json["refused"].as_str().unwrap().contains(why),
                 "{n}: {r:?}"
@@ -3106,7 +3211,7 @@ mod tests {
         assert_eq!(flag("playable"), vec![true, false, false, false]);
         assert_eq!(flag("reverify"), vec![false, true, true, false]);
         assert!(r.text.contains("[chosen] 1. Here"), "{}", r.text);
-        w.pick(1, false).unwrap();
+        w.pick(nr(1), false).unwrap();
         assert!(w.picked.is_empty());
         // Session only: nothing about choices or consent is stored.
         let file = d
@@ -3114,7 +3219,7 @@ mod tests {
             .join("data/cheat-workshop/games")
             .join(format!("{}.json", key.sha_hex()));
         let bytes = std::fs::read(&file).unwrap();
-        w.pick(1, true).unwrap();
+        w.pick(nr(1), true).unwrap();
         w.allow_freezes().unwrap();
         assert!(w.freeze_consent);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
@@ -3166,7 +3271,7 @@ mod tests {
         // An unknown running core: nothing offered, nothing to re-verify.
         w.running_core = None;
         let list = store.list(&key).unwrap();
-        assert!(w.pick(1, true).unwrap().json.get("refused").is_some());
+        assert!(w.pick(nr(1), true).unwrap().json.get("refused").is_some());
         assert!(w.may_reverify(&list[1]).is_err());
     }
 
@@ -3204,7 +3309,7 @@ mod tests {
                 .all(|c| c["reverify"] == true && c["playable"] == false)
         );
         // Managed play stays closed until verified here.
-        assert!(w.pick(1, true).unwrap().json.get("refused").is_some());
+        assert!(w.pick(nr(1), true).unwrap().json.get("refused").is_some());
         // The freeze: Yes is refused until the game changed it and the
         // freeze put it back.
         w.last_set.insert(0x85cc, Value::U8(6));

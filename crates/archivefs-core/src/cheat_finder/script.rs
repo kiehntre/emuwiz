@@ -107,18 +107,18 @@ pub enum Command {
     /// `saved`: the cheats kept for this game (never applied by themselves).
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
-    Apply(usize),
+    Apply(Which),
     // ---- Phase 2 W5: managing saved cheats. ----
     /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
     Rename {
-        n: usize,
+        which: Which,
         name: Name,
     },
     /// `delete <n>`: delete saved cheat n (journaled).
-    Delete(usize),
+    Delete(Which),
     /// `export <n>|all <file>`: write saved cheats to a new file.
     Export {
-        n: Option<usize>,
+        which: Option<Which>,
         path: PathArg,
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
@@ -126,7 +126,7 @@ pub enum Command {
     // ---- Phase 2 W6: play with saved cheats (this session only). ----
     /// `pick <n>` / `unpick <n>`: choose verified cheat n for this session.
     Pick {
-        n: usize,
+        which: Which,
         on: bool,
     },
     /// `allow-freezes`: consent, for this session, to holding the chosen
@@ -136,7 +136,7 @@ pub enum Command {
     ApplyPicked,
     /// `reverify <n>`: try verified cheat n on this (other) emulator
     /// version; only a yes records it, for that cheat only.
-    Reverify(usize),
+    Reverify(Which),
 }
 
 impl Command {
@@ -159,6 +159,40 @@ pub enum Seen {
     Yes,
     No,
     Unsure,
+}
+
+/// The stable id of a saved cheat (32 hex digits), kept by value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheatId([u8; 32]);
+
+impl CheatId {
+    pub fn parse(text: &str) -> Option<Self> {
+        let b: [u8; 32] = text.as_bytes().try_into().ok()?;
+        b.iter().all(u8::is_ascii_hexdigit).then_some(Self(b))
+    }
+
+    pub fn as_str(&self) -> &str {
+        // ASCII only, by `parse`.
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+/// Which saved cheat a command means: a number as `saved` last showed it in
+/// this session, or (`id:<id>`) the cheat itself. Another window may change
+/// the list in between, so neither ever means "whatever is there now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    N(usize),
+    Id(CheatId),
+}
+
+impl Which {
+    fn parse(word: &str) -> Option<Self> {
+        match word.strip_prefix("id:") {
+            Some(id) => CheatId::parse(id).map(Self::Id),
+            None => word.parse().ok().filter(|n| *n >= 1).map(Self::N),
+        }
+    }
 }
 
 /// A cheat name kept by value, so a [`Command`] stays `Copy`.
@@ -490,9 +524,9 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         "reverify" => ("reverify", "reverify <n>"),
         _ => ("apply", "apply <n>"),
     };
-    let nth = |n: &str| match n.parse::<usize>() {
-        Ok(n) if n >= 1 => Ok(n),
-        _ => Err(usage_err_of(
+    let nth = |n: &str| match Which::parse(n) {
+        Some(w) => Ok(w),
+        None => Err(usage_err_of(
             command,
             usage,
             "n is the number shown by saved",
@@ -571,11 +605,11 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         },
         ("apply", [n]) => Command::Apply(nth(n)?),
         ("pick", [n]) => Command::Pick {
-            n: nth(n)?,
+            which: nth(n)?,
             on: true,
         },
         ("unpick", [n]) => Command::Pick {
-            n: nth(n)?,
+            which: nth(n)?,
             on: false,
         },
         ("allow-freezes", []) => Command::AllowFreezes,
@@ -616,15 +650,13 @@ fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
         }
     };
     let (_, rest) = after(line);
-    let number = |w: &str| match w.parse::<usize>() {
-        Ok(n) if n >= 1 => Ok(n),
-        _ => Err(usage_err("n is the number shown by saved".into())),
-    };
+    let number =
+        |w: &str| Which::parse(w).ok_or_else(|| usage_err("n is the number shown by saved".into()));
     Ok(match word {
         "rename" => {
             let (n, name) = after(&rest);
             Command::Rename {
-                n: number(&n)?,
+                which: number(&n)?,
                 name: Name::new(&name).map_err(usage_err)?,
             }
         }
@@ -638,7 +670,7 @@ fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
         "export" => {
             let (n, file) = after(&rest);
             Command::Export {
-                n: if n.eq_ignore_ascii_case("all") {
+                which: if n.eq_ignore_ascii_case("all") {
                     None
                 } else {
                     Some(number(&n)?)
@@ -809,23 +841,29 @@ mod tests {
     #[test]
     fn saved_cheat_commands_parse_with_paths_kept_whole() {
         match one("rename 2 Infinite lives", None) {
-            Command::Rename { n, name } => {
-                assert_eq!(n, 2);
+            Command::Rename { which, name } => {
+                assert_eq!(which, Which::N(2));
                 assert_eq!(name.as_str(), "Infinite lives");
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(one("delete 3", None), Command::Delete(3));
+        assert_eq!(one("delete 3", None), Command::Delete(Which::N(3)));
+        let id = CheatId::parse(&"0a".repeat(16)).unwrap();
+        let named = format!("delete id:{}", id.as_str());
+        assert_eq!(one(&named, None), Command::Delete(Which::Id(id)));
+        for bad in ["delete id:", "delete id:0a", "delete id:zz", "delete 0"] {
+            assert!(parse_line(bad, None).is_err(), "{bad}");
+        }
         match one("export all /tmp/my cheats/jsw.json", None) {
-            Command::Export { n, path } => {
-                assert_eq!(n, None);
+            Command::Export { which, path } => {
+                assert_eq!(which, None);
                 assert_eq!(path.as_str(), "/tmp/my cheats/jsw.json");
             }
             other => panic!("{other:?}"),
         }
         match one("export 1 out.json", None) {
-            Command::Export { n, path } => {
-                assert_eq!(n, Some(1));
+            Command::Export { which, path } => {
+                assert_eq!(which, Some(Which::N(1)));
                 assert_eq!(path.as_str(), "out.json");
             }
             other => panic!("{other:?}"),
@@ -888,12 +926,24 @@ mod tests {
         assert_eq!(one("undo-write", None), Command::UndoWrite);
         assert_eq!(one("writes", None), Command::Writes);
         assert_eq!(one("saved", None), Command::Saved);
-        assert_eq!(one("apply 2", None), Command::Apply(2));
-        assert_eq!(one("pick 2", None), Command::Pick { n: 2, on: true });
-        assert_eq!(one("unpick 3", None), Command::Pick { n: 3, on: false });
+        assert_eq!(one("apply 2", None), Command::Apply(Which::N(2)));
+        assert_eq!(
+            one("pick 2", None),
+            Command::Pick {
+                which: Which::N(2),
+                on: true
+            }
+        );
+        assert_eq!(
+            one("unpick 3", None),
+            Command::Pick {
+                which: Which::N(3),
+                on: false
+            }
+        );
         assert_eq!(one("allow-freezes", None), Command::AllowFreezes);
         assert_eq!(one("apply-picked", None), Command::ApplyPicked);
-        assert_eq!(one("reverify 1", None), Command::Reverify(1));
+        assert_eq!(one("reverify 1", None), Command::Reverify(Which::N(1)));
         assert!(parse_line("pick 0", None).is_err() && parse_line("reverify", None).is_err());
         assert!(HELP.contains("apply-picked") && HELP.contains("reverify <n>"));
         assert_eq!(

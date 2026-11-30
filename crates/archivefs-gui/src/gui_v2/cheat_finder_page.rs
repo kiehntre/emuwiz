@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
 use archivefs_core::cheat_finder::profiles::{self, Basis, CoreProfiles, Profile, Support};
-use archivefs_core::cheat_finder::script::{Command, Seen, parse_line};
+use archivefs_core::cheat_finder::script::{CheatId, Command, Seen, parse_line};
 use archivefs_core::cheat_finder::workshop::Workshop;
 use serde_json::Value as Json;
 
@@ -315,23 +315,23 @@ pub(super) enum Action {
     /// "Apply now" on saved cheat n (1-based): the person's own click. For
     /// an imported cheat it is "Try it": the same protected write, and the
     /// usual question afterwards; only a yes verifies it.
-    ApplySaved(usize),
+    ApplySaved(CheatId),
     // ---- W5: managing saved cheats ----
     /// "Rename…" on saved cheat n: shows a name field.
-    RenameSaved(usize),
+    RenameSaved(CheatId),
     SetRenameText(String),
     /// "Rename" in that field.
     ConfirmRename,
     CancelRename,
     /// "Delete…" on saved cheat n: asks first.
-    DeleteSaved(usize),
+    DeleteSaved(CheatId),
     /// "Delete" in that question.
     ConfirmDelete,
     CancelDelete,
     /// The file typed (or chosen) for export or import.
     SetFileText(String),
     /// "Export" (one cheat, or all with `None`) to that file.
-    ExportSaved(Option<usize>),
+    ExportSaved(Option<CheatId>),
     /// "Import" from that file.
     ImportFile,
     // ---- W3: holding a value (best effort, the game may run) ----
@@ -352,13 +352,13 @@ pub(super) enum Action {
     /// "Play with saved cheats": the same isolated session, no search.
     PlayWithCheats,
     /// A tick box on saved cheat n: chosen for this session, or not.
-    PickSaved(usize, bool),
+    PickSaved(CheatId, bool),
     /// "Allow freezes this session" (best-effort consent).
     AllowFreezes,
     /// "Apply cheats now" (game paused).
     ApplyPicked,
     /// "Re-verify on this version" on saved cheat n.
-    ReverifySaved(usize),
+    ReverifySaved(CheatId),
 }
 
 /// One place this session changed, as the finder's `writes` reply says.
@@ -374,7 +374,9 @@ pub(super) struct ChangedRow {
 /// One saved cheat, as the finder's `saved` reply says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SavedRow {
+    /// Only what is shown; every action goes by `id`.
     pub n: usize,
+    pub id: CheatId,
     pub name: String,
     pub label: String,
     pub seen_to_work: bool,
@@ -542,9 +544,9 @@ pub(super) struct FinderPage {
     pub cheat_name: String,
     pub saved: Option<Vec<SavedRow>>,
     /// W5: the cheat being renamed and the name typed.
-    pub renaming: Option<(usize, String)>,
+    pub renaming: Option<(CheatId, String)>,
     /// W5: the cheat whose delete question is shown.
-    pub deleting: Option<usize>,
+    pub deleting: Option<CheatId>,
     /// W5: the file for export and import.
     pub file_text: String,
     /// W6: this session plays with saved cheats (no search).
@@ -897,10 +899,10 @@ impl FinderPage {
                 self.command(&format!("save {address} {name}"))
             }
             Action::ShowSaved => self.command("saved"),
-            Action::RenameSaved(n) => {
-                let name = self.saved_row(n)?.name.clone();
+            Action::RenameSaved(id) => {
+                let name = self.saved_row(id)?.name.clone();
                 self.deleting = None;
-                self.renaming = Some((n, name));
+                self.renaming = Some((id, name));
                 None
             }
             Action::CancelRename => {
@@ -908,19 +910,19 @@ impl FinderPage {
                 None
             }
             Action::ConfirmRename => {
-                let (n, name) = self.renaming.clone()?;
+                let (id, name) = self.renaming.clone()?;
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     self.error = Some("Give the cheat a name first.".into());
                     return None;
                 }
                 self.renaming = None;
-                self.command(&format!("rename {n} {name}"))
+                self.command(&format!("rename id:{} {name}", id.as_str()))
             }
-            Action::DeleteSaved(n) => {
-                self.saved_row(n)?;
+            Action::DeleteSaved(id) => {
+                self.saved_row(id)?;
                 self.renaming = None;
-                self.deleting = Some(n);
+                self.deleting = Some(id);
                 None
             }
             Action::CancelDelete => {
@@ -928,21 +930,23 @@ impl FinderPage {
                 None
             }
             Action::ConfirmDelete => {
-                let n = self.deleting.take()?;
-                self.command(&format!("delete {n}"))
+                let id = self.deleting.take()?;
+                self.command(&format!("delete id:{}", id.as_str()))
             }
             Action::ExportSaved(which) => {
                 let file = self.file_line()?;
-                let which = which.map_or_else(|| "all".to_string(), |n| n.to_string());
+                let which =
+                    which.map_or_else(|| "all".to_string(), |id| format!("id:{}", id.as_str()));
                 self.command(&format!("export {which} {file}"))
             }
             Action::ImportFile => {
                 let file = self.file_line()?;
                 self.command(&format!("import {file}"))
             }
-            Action::PickSaved(n, on) => {
-                self.saved_row(n)?;
-                self.command(&format!("{} {n}", if on { "pick" } else { "unpick" }))
+            Action::PickSaved(id, on) => {
+                self.saved_row(id)?;
+                let word = if on { "pick" } else { "unpick" };
+                self.command(&format!("{word} id:{}", id.as_str()))
             }
             Action::AllowFreezes => self.command("allow-freezes"),
             Action::ApplyPicked => {
@@ -955,24 +959,24 @@ impl FinderPage {
                 }
                 self.command("apply-picked")
             }
-            Action::ReverifySaved(n) => {
-                if !self.saved_row(n).is_some_and(|r| r.reverify) {
+            Action::ReverifySaved(id) => {
+                if !self.saved_row(id).is_some_and(|r| r.reverify) {
                     return None;
                 }
                 if !paused {
                     return need_pause(self);
                 }
-                self.command(&format!("reverify {n}"))
+                self.command(&format!("reverify id:{}", id.as_str()))
             }
-            Action::ApplySaved(n) => {
-                if !self.saved_row(n).is_some_and(|r| r.offered) {
+            Action::ApplySaved(id) => {
+                if !self.saved_row(id).is_some_and(|r| r.offered) {
                     self.error = Some(NOT_OFFERED.into());
                     return None;
                 }
                 if !paused {
                     return need_pause(self);
                 }
-                self.command(&format!("apply {n}"))
+                self.command(&format!("apply id:{}", id.as_str()))
             }
             other => {
                 // Not a workshop click: the Result screen's own handling.
@@ -1049,28 +1053,55 @@ impl FinderPage {
                         .as_array()
                         .map(|rows| {
                             rows.iter()
-                                .map(|r| SavedRow {
-                                    n: r["n"].as_u64().unwrap_or(0) as usize,
-                                    name: r["name"].as_str().unwrap_or("?").to_string(),
-                                    label: r["label"].as_str().unwrap_or("").to_string(),
-                                    seen_to_work: r["stage"] == 3,
-                                    stage_words: r["stage_words"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    imported: r["imported"] == true,
-                                    carried: r["carried"].as_str().map(str::to_string),
-                                    offered: r["offered"] == true,
-                                    playable: r["playable"] == true,
-                                    picked: r["picked"] == true,
-                                    reverify: r["reverify"] == true,
-                                    freeze: r["kind"] == "freeze",
+                                .filter_map(|r| {
+                                    Some(SavedRow {
+                                        n: r["n"].as_u64().unwrap_or(0) as usize,
+                                        id: CheatId::parse(r["id"].as_str()?)?,
+                                        name: r["name"].as_str().unwrap_or("?").to_string(),
+                                        label: r["label"].as_str().unwrap_or("").to_string(),
+                                        seen_to_work: r["stage"] == 3,
+                                        stage_words: r["stage_words"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        imported: r["imported"] == true,
+                                        carried: r["carried"].as_str().map(str::to_string),
+                                        offered: r["offered"] == true,
+                                        playable: r["playable"] == true,
+                                        picked: r["picked"] == true,
+                                        reverify: r["reverify"] == true,
+                                        freeze: r["kind"] == "freeze",
+                                    })
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
                 );
+                // A question about a cheat that is no longer listed is over.
+                if self.deleting.is_some_and(|id| self.saved_row(id).is_none()) {
+                    self.deleting = None;
+                }
+                if self
+                    .renaming
+                    .as_ref()
+                    .is_some_and(|(id, _)| self.saved_row(*id).is_none())
+                {
+                    self.renaming = None;
+                }
                 return None;
+            }
+            // Deleted since the list was shown, in another window say: show
+            // the list again, and why nothing was done.
+            Command::Rename { .. }
+            | Command::Delete(_)
+            | Command::Export { .. }
+            | Command::Pick { .. }
+            | Command::Apply(_)
+            | Command::Reverify(_)
+                if j["gone"] == true =>
+            {
+                self.workshop_line = Some((reply.text.clone(), true));
+                return self.command("saved");
             }
             // W5: a change to the saved list: show it again, with the
             // finder's own words.
@@ -1175,8 +1206,8 @@ impl FinderPage {
         }
     }
 
-    fn saved_row(&self, n: usize) -> Option<&SavedRow> {
-        self.saved.as_ref()?.iter().find(|r| r.n == n)
+    fn saved_row(&self, id: CheatId) -> Option<&SavedRow> {
+        self.saved.as_ref()?.iter().find(|r| r.id == id)
     }
 
     /// W5: the file typed for export or import, checked for what the
