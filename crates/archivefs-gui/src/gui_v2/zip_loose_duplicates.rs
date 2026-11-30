@@ -13,9 +13,11 @@ use super::{
 use crate::ui::theme;
 use archivefs_core::repair::archive_loose_duplicate::{ArchiveLooseOutcome, NameAgreement};
 use archivefs_core::repair::archive_loose_scan::{
-    ArchiveLooseCandidate, ArchiveLooseMatch, ArchiveLooseScanReport, scan_archive_loose_copies,
+    ArchiveLooseCandidate, ArchiveLooseMatch, ArchiveLooseScanReport, NotCompared,
+    scan_archive_loose_copies,
 };
 use eframe::egui::{self, RichText};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -28,16 +30,25 @@ pub(super) enum Show {
     Labels,
     Title,
     Other,
+    /// Candidates: nothing was proven about them.
+    Unverified,
 }
 
 impl Show {
-    const ALL: [Show; 4] = [Show::Same, Show::Labels, Show::Title, Show::Other];
+    const ALL: [Show; 5] = [
+        Show::Same,
+        Show::Labels,
+        Show::Title,
+        Show::Other,
+        Show::Unverified,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::Same => "Same game",
             Self::Labels => "Different label",
             Self::Title => "Different title",
             Self::Other => "Other system or type",
+            Self::Unverified => "Not verified",
         }
     }
     fn of(found: &ArchiveLooseMatch) -> Self {
@@ -62,30 +73,110 @@ impl Show {
             Self::Other => {
                 "The contents and names agree, but the copies are listed under different systems, a system is not known, or the file types differ. They are not counted."
             }
+            Self::Unverified => {
+                "These pairs were not proven the same, so they are only candidates. They are never counted."
+            }
         }
     }
 }
 
-/// A report with what the page shows of it, worked out once: the page is drawn
-/// many times a second and a report can be large.
+/// A pair listed under [`Show::Unverified`].
+struct Candidate {
+    text: String,
+    why: String,
+    systems: [Option<String>; 2],
+}
+
+/// A report with what the page shows of it, worked out when it arrives or the
+/// system filter changes: the page is drawn many times a second.
 pub(super) struct Shown {
     report: ArchiveLooseScanReport,
-    /// Positions in the report's matches, by [`Show`].
-    groups: [Vec<usize>; 4],
+    candidates: Vec<Candidate>,
+    /// The systems any listed pair has.
+    systems: Vec<String>,
+    filter: Option<String>,
+    /// Positions in the report's matches, by [`Show`]; in `candidates` for
+    /// [`Show::Unverified`].
+    groups: [Vec<usize>; 5],
     saving: (u64, u64),
 }
 
 impl From<ArchiveLooseScanReport> for Shown {
-    fn from(report: ArchiveLooseScanReport) -> Self {
-        let mut groups: [Vec<usize>; 4] = Default::default();
-        for (index, found) in report.matches.iter().enumerate() {
-            groups[Show::of(found) as usize].push(index);
+    fn from(mut report: ArchiveLooseScanReport) -> Self {
+        let pair = |zip: &Path, loose: &Path| format!("{}  /  {}", zip.display(), loose.display());
+        let mut candidates = Vec::new();
+        for found in std::mem::take(&mut report.undecided) {
+            candidates.push(Candidate {
+                text: pair(
+                    &found.result.pair.archive.path,
+                    &found.result.pair.loose.path,
+                ),
+                why: match found.result.outcome {
+                    ArchiveLooseOutcome::Unresolved { reason, .. } => {
+                        format!("Same size and checksum, not proven: {reason}")
+                    }
+                    _ => "Read completely: the contents differ.".to_string(),
+                },
+                systems: [found.archive_system, found.loose_system],
+            });
         }
-        Self {
-            groups,
-            saving: report.potential_bytes(),
+        for found in std::mem::take(&mut report.unverified) {
+            candidates.push(Candidate {
+                text: pair(&found.archive, &found.loose),
+                why: match found.why {
+                    NotCompared::NoSavedChecksum => {
+                        "Same size only. No checksum is saved for the loose file, so it was not read."
+                    }
+                    NotCompared::TooManyCopies => {
+                        "Same size and checksum. Not compared, because there are very many copies."
+                    }
+                }
+                .to_string(),
+                systems: [found.archive_system, found.loose_system],
+            });
+        }
+        let matched = report
+            .matches
+            .iter()
+            .flat_map(|found| [&found.archive_system, &found.loose_system]);
+        let systems: BTreeSet<String> = candidates
+            .iter()
+            .flat_map(|found| &found.systems)
+            .chain(matched)
+            .flatten()
+            .cloned()
+            .collect();
+        let mut shown = Self {
             report,
+            candidates,
+            systems: systems.into_iter().collect(),
+            filter: None,
+            groups: Default::default(),
+            saving: (0, 0),
+        };
+        shown.show_only(None);
+        shown
+    }
+}
+
+impl Shown {
+    fn show_only(&mut self, system: Option<String>) {
+        let fits = |systems: [&Option<String>; 2]| {
+            system.is_none() || systems.into_iter().any(|one| *one == system)
+        };
+        self.groups = Default::default();
+        for (index, found) in self.report.matches.iter().enumerate() {
+            if fits([&found.archive_system, &found.loose_system]) {
+                self.groups[Show::of(found) as usize].push(index);
+            }
         }
+        for (index, found) in self.candidates.iter().enumerate() {
+            if fits([&found.systems[0], &found.systems[1]]) {
+                self.groups[Show::Unverified as usize].push(index);
+            }
+        }
+        self.saving = self.report.potential_bytes(system.as_deref());
+        self.filter = system;
     }
 }
 
@@ -94,19 +185,22 @@ pub(super) struct State {
     pub shown: Option<Shown>,
     pub job: Option<u64>,
     pub error: Option<String>,
+    /// The system the next check is limited to.
+    scope: Option<String>,
     show: Show,
     page: usize,
 }
 
 /// The library files worth comparing. Arcade sets depend on each other by
 /// name and preservation recordings are always kept, so neither is offered.
-fn candidates(games: &[Game]) -> Vec<ArchiveLooseCandidate> {
+fn candidates(games: &[Game], system: Option<&str>) -> Vec<ArchiveLooseCandidate> {
     games
         .iter()
         .filter(|game| {
             !game.is_preservation_only()
                 && !SET_NAMED_SYSTEMS.contains(&game.platform.as_str())
                 && game.archive.last_verified_missing_at.is_none()
+                && system.is_none_or(|one| game.platform == one)
         })
         .map(|game| ArchiveLooseCandidate {
             path: game.archive.absolute_path.clone(),
@@ -141,9 +235,10 @@ impl App {
         let cancel = self.job_cancel_flag(id);
         self.equiv.zips = State {
             job: Some(id),
+            scope: self.equiv.zips.scope.take(),
             ..State::default()
         };
-        let files = candidates(&self.library.games);
+        let files = candidates(&self.library.games, self.equiv.zips.scope.as_deref());
         if !self.send(id, Command::ZipLooseScan { files, cancel }) {
             self.equiv.zips.job = None;
         }
@@ -176,7 +271,10 @@ impl App {
         {
             job.request_cancel();
         }
-        self.equiv.zips = State::default();
+        self.equiv.zips = State {
+            scope: self.equiv.zips.scope.take(),
+            ..State::default()
+        };
     }
 
     /// The check's button, beside the other "different format" checks.
@@ -186,6 +284,25 @@ impl App {
         if button.clicked() {
             self.start_zip_loose_scan();
         }
+        let library = &self.library;
+        let scope = &mut self.equiv.zips.scope;
+        egui::ComboBox::from_id_salt("v2_zip_loose_scope")
+            .selected_text(scope.as_deref().unwrap_or("All systems"))
+            .show_ui(ui, |ui| {
+                // Only while open: a library has many games.
+                let systems: BTreeSet<&str> = library
+                    .games
+                    .iter()
+                    .map(|game| game.platform.as_str())
+                    .filter(|one| *one != UNKNOWN_PLATFORM && !SET_NAMED_SYSTEMS.contains(one))
+                    .collect();
+                ui.selectable_value(scope, None, "All systems");
+                for system in systems {
+                    ui.selectable_value(scope, Some(system.to_string()), system);
+                }
+            })
+            .response
+            .on_hover_text("Which system's files to check for ZIPs and loose files");
     }
 
     /// A running check or its result; nothing before the first check.
@@ -201,7 +318,7 @@ impl App {
         }
         ui.separator();
         ui.strong("Results: ZIPs and loose files");
-        ui.label("Every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
+        ui.label("Pairs are picked by size and saved checksum, then every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
         if let Some(job) = running {
             ui.label("A large library can take a long time; you can keep browsing or cancel.");
             if super::job_card::show(ui, job, false).cancel {
@@ -223,14 +340,31 @@ impl App {
 }
 
 fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
-    let Some(Shown {
-        report,
-        groups,
-        saving: (zips, loose),
-    }) = &state.shown
-    else {
+    let Some(shown) = &mut state.shown else {
         return;
     };
+    let mut filter = shown.filter.clone();
+    if shown.systems.len() > 1 {
+        egui::ComboBox::from_id_salt("v2_zip_loose_filter")
+            .selected_text(filter.as_deref().unwrap_or("Show all systems"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut filter, None, "Show all systems");
+                for system in &shown.systems {
+                    ui.selectable_value(&mut filter, Some(system.clone()), system);
+                }
+            });
+    }
+    if filter != shown.filter {
+        shown.show_only(filter);
+        state.page = 0;
+    }
+    let Shown {
+        report,
+        candidates,
+        groups,
+        saving: (zips, loose),
+        ..
+    } = shown;
     ui.label(format!(
         "{} ZIPs and {} loose cartridge files found · {} pairs compared completely",
         count(report.zips_examined as u64),
@@ -266,8 +400,8 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
             "pairs not compared, because one game has very many copies",
         ),
         (
-            report.undecided.len(),
-            "pairs that looked alike but were not proven the same",
+            report.no_saved_checksum,
+            "loose files of a matching size that were not read, because no checksum is saved for them",
         ),
     ];
     let left_out: Vec<String> = left_out
@@ -281,29 +415,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
     if report.matches.is_empty() {
         ui.label("No match was proven among the cartridge files that could be checked.");
     }
-    if !report.undecided.is_empty() {
-        ui.collapsing("Pairs that were not proven the same", |ui| {
-            for result in report
-                .undecided
-                .iter()
-                .take(super::duplicates_page::PAGE_SIZE)
-            {
-                ui.label(format!(
-                    "{} and {}: {}",
-                    result.pair.archive.path.display(),
-                    result.pair.loose.path.display(),
-                    match &result.outcome {
-                        ArchiveLooseOutcome::Unresolved { reason, .. } => reason,
-                        _ => "the contents differ",
-                    }
-                ));
-            }
-            if report.undecided.len() > super::duplicates_page::PAGE_SIZE {
-                ui.label("Only the first ones are listed.");
-            }
-        });
-    }
-    if report.matches.is_empty() {
+    if report.matches.is_empty() && candidates.is_empty() {
         return;
     }
     let before = state.show;
@@ -320,19 +432,28 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
     ui.label(state.show.why());
     let rows = &groups[state.show as usize];
     const PAGE: usize = super::duplicates_page::PAGE_SIZE;
-    for found in rows
-        .iter()
-        .skip(state.page * PAGE)
-        .take(PAGE)
-        .filter_map(|index| report.matches.get(*index))
-    {
-        let pair = &found.result.pair;
-        ui.push_id(("zip-loose", &pair.archive.path, &pair.loose.path), |ui| {
+    let page = rows.iter().skip(state.page * PAGE).take(PAGE);
+    if state.show == Show::Unverified {
+        for found in page.filter_map(|index| candidates.get(*index)) {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                zip_loose_card(ui, found);
+                ui.label(&found.text);
+                ui.label(RichText::new(&found.why).color(theme::muted(ui)));
             });
-        });
+        }
+        if report.no_saved_checksum > 0 || report.too_many_copies > 0 {
+            ui.label("Files without a saved checksum are matched only when the names agree. Only the first ones are listed here; the totals above count them all.");
+        }
+    } else {
+        for found in page.filter_map(|index| report.matches.get(*index)) {
+            let pair = &found.result.pair;
+            ui.push_id(("zip-loose", &pair.archive.path, &pair.loose.path), |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    zip_loose_card(ui, found);
+                });
+            });
+        }
     }
     if let Some(page) = super::duplicates_page::pager(ui, state.page, rows.len(), "pairs") {
         state.page = page;

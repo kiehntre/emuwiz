@@ -1,9 +1,12 @@
 //! Finds zips whose one game is also stored as a loose file. Read-only.
 //!
-//! The zip's own directory gives the size and CRC-32 of its one file; loose
-//! cartridge images of that size and CRC-32 are then compared in full by
-//! [`compare_archive_with_loose`]. Size, CRC-32 and saved hashes only choose
-//! which pairs are compared: no match is reported without reading both files.
+//! Two steps. *Discovery* chooses pairs: the zip's own directory gives the size
+//! and CRC-32 of its one file, and the CRC-32 the library has saved for a loose
+//! cartridge image is looked up among them. A loose file without one is read
+//! only when a zip of the same file name holds a file of the same size; any
+//! other file of a matching size is reported as not compared, never read.
+//! *Verification* reads both files of each pair in full with
+//! [`compare_archive_with_loose`]: no match is reported without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -68,12 +71,50 @@ impl ArchiveLooseMatch {
     }
 }
 
+/// Why a pair was found and not compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotCompared {
+    /// Only the size agrees: no CRC-32 is saved for the loose file.
+    NoSavedChecksum,
+    /// The size and CRC-32 agree; one game has very many copies.
+    TooManyCopies,
+}
+
+/// A pair that may or may not hold the same game: nothing was proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveLooseUnverified {
+    pub archive: PathBuf,
+    pub loose: PathBuf,
+    pub archive_system: Option<String>,
+    pub loose_system: Option<String>,
+    pub why: NotCompared,
+}
+
+/// A pair compared in full and not proven the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveLooseUndecided {
+    pub result: ArchiveLooseResult,
+    pub archive_system: Option<String>,
+    pub loose_system: Option<String>,
+}
+
+/// Pairs of one content whose names are looked at to choose among them.
+const MAX_PAIRS_LOOKED_AT: usize = 16_384;
+
+/// Unverified pairs listed at most, of each kind; all of them are counted.
+const MAX_UNVERIFIED_LISTED: usize = 500;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveLooseScanReport {
     pub zips_examined: usize,
     pub loose_examined: usize,
+    /// Zips opened to read their directory.
+    pub zips_opened: usize,
     /// Loose files read in full to learn their CRC-32.
     pub loose_hashed: usize,
+    /// Loose files of a zipped file's size that were not read, because nothing
+    /// else suggests they are the same.
+    pub no_saved_checksum: usize,
     /// Pairs that were compared in full.
     pub compared: usize,
     /// Pairs left out because one game has very many copies.
@@ -85,20 +126,42 @@ pub struct ArchiveLooseScanReport {
     /// Left alone: not on a disk of this computer, or a link.
     pub left_alone: usize,
     pub matches: Vec<ArchiveLooseMatch>,
-    /// Pairs that looked alike but were not proven the same.
-    pub undecided: Vec<ArchiveLooseResult>,
+    /// Compared pairs that were not proven the same.
+    pub undecided: Vec<ArchiveLooseUndecided>,
+    /// Pairs that were not compared; the counts above include the unlisted.
+    pub unverified: Vec<ArchiveLooseUnverified>,
 }
 
 impl ArchiveLooseScanReport {
     /// Disk space of the zips, and of the loose files, of the matches that may
-    /// be counted: one or the other, never both.
-    pub fn potential_bytes(&self) -> (u64, u64) {
+    /// be counted: one or the other, never both. Only of `system` when one is given.
+    pub fn potential_bytes(&self, system: Option<&str>) -> (u64, u64) {
         potential_bytes(
             self.matches
                 .iter()
                 .filter(|found| found.is_potentially_redundant())
+                .filter(|found| {
+                    system.is_none_or(|one| found.archive_system.as_deref() == Some(one))
+                })
                 .map(|found| &found.result),
         )
+    }
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn unverified(zip: &Listed, file: &Listed, why: NotCompared) -> ArchiveLooseUnverified {
+    ArchiveLooseUnverified {
+        archive: zip.candidate.path.clone(),
+        loose: file.candidate.path.clone(),
+        archive_system: zip.candidate.system.clone(),
+        loose_system: file.candidate.system.clone(),
+        why,
     }
 }
 
@@ -195,10 +258,27 @@ fn scan_with_maps(
     cancel: &AtomicBool,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<ArchiveLooseScanReport, ScanCancelled> {
-    let go_on = || match cancel.load(Ordering::Relaxed) {
+    let (pairs, mut report) = discover(map_now, candidates, cancel, progress)?;
+    verify(map_now, pairs, &mut report, cancel, progress)?;
+    Ok(report)
+}
+
+fn go_on(cancel: &AtomicBool) -> Result<(), ScanCancelled> {
+    match cancel.load(Ordering::Relaxed) {
         true => Err(ScanCancelled),
         false => Ok(()),
-    };
+    }
+}
+
+type Pairs<'a> = Vec<(Listed<'a>, Listed<'a>)>;
+
+/// The pairs worth comparing. Proves nothing.
+fn discover<'a>(
+    map_now: &mut dyn FnMut() -> StorageMap,
+    candidates: &'a [ArchiveLooseCandidate],
+    cancel: &AtomicBool,
+    progress: &mut ProgressReporter<'_>,
+) -> Result<(Pairs<'a>, ArchiveLooseScanReport), ScanCancelled> {
     let mut report = ArchiveLooseScanReport::default();
     let mut seen = BTreeSet::new();
     let mut zips = Vec::new();
@@ -208,7 +288,7 @@ fn scan_with_maps(
     progress.phase("Listing ZIPs and loose files", "files", Some(total));
     let map = map_now();
     for (position, candidate) in candidates.iter().enumerate() {
-        go_on()?;
+        go_on(cancel)?;
         progress.tick(position as u64);
         let zip = is_zip(&candidate.path);
         if !(zip || is_cartridge(&candidate.path)) || !seen.insert(&candidate.path) {
@@ -239,18 +319,19 @@ fn scan_with_maps(
     }
     report.zips_examined = zips.len();
     if loose.is_empty() {
-        return Ok(report);
+        return Ok((Vec::new(), report));
     }
 
     progress.phase("Looking into ZIPs", "ZIPs", Some(zips.len() as u64));
     let mut wanted: BTreeMap<(u64, u32), Vec<Listed>> = BTreeMap::new();
     for (position, zip) in zips.into_iter().enumerate() {
-        go_on()?;
+        go_on(cancel)?;
         progress.tick(position as u64);
         if !zip.is_still_here(&map_now()) {
             report.unreadable += 1;
             continue;
         }
+        report.zips_opened += 1;
         match look_into_zip(&zip.candidate.path, cancel) {
             ZipLook::One { size, crc32 } if loose.contains_key(&size) => {
                 wanted.entry((size, crc32)).or_default().push(zip);
@@ -259,13 +340,22 @@ fn scan_with_maps(
             ZipLook::Other => report.zips_with_other_contents += 1,
             // A stopped look is not an unreadable zip.
             ZipLook::Unreadable => {
-                go_on()?;
+                go_on(cancel)?;
                 report.unreadable += 1;
             }
         }
     }
 
     let sizes: BTreeSet<u64> = wanted.keys().map(|(size, _)| *size).collect();
+    let mut named: BTreeSet<(u64, String)> = BTreeSet::new();
+    // One zip of each size and system, to show beside a file that is not read.
+    let mut beside: BTreeMap<(u64, &Option<String>), Listed> = BTreeMap::new();
+    for ((size, _), zips) in &wanted {
+        for zip in zips {
+            named.insert((*size, stem(&zip.candidate.path)));
+            beside.entry((*size, &zip.candidate.system)).or_insert(*zip);
+        }
+    }
     let alike: Vec<Listed> = sizes
         .iter()
         .filter_map(|size| loose.get(size))
@@ -275,11 +365,22 @@ fn scan_with_maps(
     progress.phase("Checking loose files", "files", Some(alike.len() as u64));
     let mut found: BTreeMap<(u64, u32), Vec<Listed>> = BTreeMap::new();
     for (position, file) in alike.into_iter().enumerate() {
-        go_on()?;
+        go_on(cancel)?;
         progress.tick(position as u64);
         let path = &file.candidate.path;
         let crc32 = match file.candidate.saved_crc32(file.size) {
             Some(saved) => Some(saved),
+            // Many games share a size: that alone is no reason to read a file.
+            None if !named.contains(&(file.size, stem(path))) => {
+                report.no_saved_checksum += 1;
+                if report.no_saved_checksum <= MAX_UNVERIFIED_LISTED
+                    && let Some(zip) = beside.get(&(file.size, &file.candidate.system))
+                {
+                    let why = NotCompared::NoSavedChecksum;
+                    report.unverified.push(unverified(zip, &file, why));
+                }
+                continue;
+            }
             None if !file.is_still_here(&map_now()) => None,
             None => match hash_file(path, &TrustedRoots::none(), Some(cancel)) {
                 Ok(hashes) => {
@@ -300,34 +401,58 @@ fn scan_with_maps(
     }
 
     let mut pairs = Vec::new();
+    let mut unlisted_room = MAX_UNVERIFIED_LISTED;
     for (content, files) in &found {
         let zips = wanted.get(content).map_or(&[][..], Vec::as_slice);
-        let before = pairs.len();
         // Pairs that may be the same release first, when not all are compared.
-        let alike = |zip: &Listed, file: &Listed| {
-            let (zip, file) = (zip.candidate, file.candidate);
-            zip.system == file.system
-                && compare_names(&zip.path, &file.path) == NameAgreement::SameName
-        };
-        let all = || {
-            zips.iter()
-                .flat_map(|zip| files.iter().map(move |file| (*zip, *file)))
-        };
-        pairs.extend(
-            all()
-                .filter(|(zip, file)| alike(zip, file))
-                .chain(all().filter(|(zip, file)| !alike(zip, file)))
-                .take(MAX_PAIRS_PER_CONTENT),
-        );
-        report.too_many_copies += zips.len().saturating_mul(files.len()) - (pairs.len() - before);
+        let (mut likely, mut rest) = (Vec::new(), Vec::new());
+        let mut looked_at = 0;
+        for zip in zips {
+            go_on(cancel)?;
+            for file in files {
+                looked_at += 1;
+                if likely.len() >= MAX_PAIRS_PER_CONTENT || looked_at > MAX_PAIRS_LOOKED_AT {
+                    break;
+                }
+                let (a, b) = (zip.candidate, file.candidate);
+                if a.system == b.system
+                    && compare_names(&a.path, &b.path) == NameAgreement::SameName
+                {
+                    likely.push((*zip, *file));
+                } else if rest.len() < MAX_PAIRS_PER_CONTENT * 2 {
+                    rest.push((*zip, *file));
+                }
+            }
+        }
+        let mut chosen = likely;
+        chosen.append(&mut rest);
+        let left = chosen.split_off(chosen.len().min(MAX_PAIRS_PER_CONTENT));
+        report.too_many_copies += zips.len().saturating_mul(files.len()) - chosen.len();
+        for (zip, file) in left.iter().take(unlisted_room) {
+            let why = NotCompared::TooManyCopies;
+            report.unverified.push(unverified(zip, file, why));
+        }
+        unlisted_room = unlisted_room.saturating_sub(left.len());
+        pairs.append(&mut chosen);
     }
     pairs.sort_by(|a, b| {
         (&a.0.candidate.path, &a.1.candidate.path).cmp(&(&b.0.candidate.path, &b.1.candidate.path))
     });
 
+    Ok((pairs, report))
+}
+
+/// Reads both files of every pair in full.
+fn verify(
+    map_now: &mut dyn FnMut() -> StorageMap,
+    pairs: Pairs<'_>,
+    report: &mut ArchiveLooseScanReport,
+    cancel: &AtomicBool,
+    progress: &mut ProgressReporter<'_>,
+) -> Result<(), ScanCancelled> {
     progress.phase("Comparing contents", "pairs", Some(pairs.len() as u64));
     for (position, (zip, file)) in pairs.into_iter().enumerate() {
-        go_on()?;
+        go_on(cancel)?;
         progress.tick(position as u64);
         let map = map_now();
         if !(zip.is_still_here(&map) && file.is_still_here(&map)) {
@@ -350,7 +475,7 @@ fn scan_with_maps(
         let mut budget = ArchiveRunBudget::new(MAX_ARCHIVE_LOGICAL_BYTES);
         let result =
             compare_archive_with_loose(&map, &pair, ArchiveLimits::default(), cancel, &mut budget);
-        go_on()?;
+        go_on(cancel)?;
         report.compared += 1;
         match result.outcome {
             ArchiveLooseOutcome::SameContents { .. } => report.matches.push(ArchiveLooseMatch {
@@ -358,10 +483,14 @@ fn scan_with_maps(
                 archive_system: zip.candidate.system.clone(),
                 loose_system: file.candidate.system.clone(),
             }),
-            _ => report.undecided.push(result),
+            _ => report.undecided.push(ArchiveLooseUndecided {
+                result,
+                archive_system: zip.candidate.system.clone(),
+                loose_system: file.candidate.system.clone(),
+            }),
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(test)]

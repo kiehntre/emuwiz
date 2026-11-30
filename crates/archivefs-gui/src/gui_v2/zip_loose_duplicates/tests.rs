@@ -13,6 +13,21 @@ fn game(root: &Path, id: i64, name: &str, system: &str, body: &[u8]) -> Game {
     row.relative_path = name.into();
     let mut game = Game::from_archive(row);
     game.platform = system.into();
+    game.saved_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            size_bytes: Some(body.len() as u64),
+            crc32: Some(
+                archivefs_core::identity_source::hashing::hash_file(
+                    &game.archive.absolute_path,
+                    &archivefs_core::safe_read::TrustedRoots::none(),
+                    None,
+                )
+                .unwrap()
+                .crc32,
+            ),
+            ..Default::default()
+        },
+    );
     game
 }
 
@@ -28,7 +43,7 @@ fn zip() -> Vec<u8> {
 fn check(games: &[Game]) -> ArchiveLooseScanReport {
     let mut sink = |_| {};
     scan(
-        &candidates(games),
+        &candidates(games, None),
         &AtomicBool::new(false),
         &mut ProgressReporter::new(&mut sink),
     )
@@ -167,7 +182,7 @@ fn the_check_answers_through_the_real_worker() {
         .send(
             5,
             Command::ZipLooseScan {
-                files: candidates(&games),
+                files: candidates(&games, None),
                 cancel: Default::default(),
             },
         )
@@ -204,4 +219,41 @@ fn a_stopped_zip_check_leaves_other_work_on_its_way() {
     app.poll(&context);
     assert!(app.equiv.zips.job.is_none());
     assert!(app.detail_failed.is_none() && app.detail_pending == Some(3));
+}
+
+#[test]
+fn candidates_are_kept_apart_from_verified_matches_and_a_system_can_be_chosen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut games = [
+        game(&root, 1, "Game (USA).zip", "Mega Drive", &zip()),
+        game(&root, 2, "Game (USA).md", "Mega Drive", ROM),
+        game(&root, 3, "Unknown copy.md", "Mega Drive", ROM),
+        game(&root, 4, "Game (USA).gb", "Game Boy", ROM),
+    ];
+    games[2].saved_hashes = None;
+    assert_eq!(candidates(&games, Some("Game Boy")).len(), 1);
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.go(Route::Section(Section::Duplicates));
+    let shown_now: Shown = check(&games).into();
+    assert_eq!(shown_now.systems, ["Game Boy", "Mega Drive"]);
+    app.equiv.zips.shown = Some(shown_now);
+    let page = shown(&mut app, &context);
+    for expected in ["All systems", "Same game (1)", "Not verified (1)"] {
+        assert!(page.contains(expected), "{expected}: {page}");
+    }
+    assert!(!page.contains("Unknown copy.md"));
+    app.equiv.zips.show = Show::Unverified;
+    let page = shown(&mut app, &context);
+    assert!(page.contains("Unknown copy.md") && page.contains("was not read"));
+    let zips = &mut app.equiv.zips;
+    let results = zips.shown.as_mut().unwrap();
+    let all = results.saving;
+    results.show_only(Some("Game Boy".into()));
+    assert_eq!(results.saving, (0, 0));
+    assert!(results.groups[Show::Unverified as usize].is_empty());
+    results.show_only(None);
+    assert_eq!(results.saving, all);
+    assert!(all.0 > 0);
 }
