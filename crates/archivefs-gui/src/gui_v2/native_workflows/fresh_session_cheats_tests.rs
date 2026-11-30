@@ -42,6 +42,15 @@ fn game_file(root: &tempfile::TempDir, name: &str) -> PathBuf {
 }
 
 fn frame(context: &egui::Context, workflows: &mut NativeWorkflows, game: &Game) -> String {
+    frame_noting(context, workflows, game, &mut Activity::default())
+}
+
+fn frame_noting(
+    context: &egui::Context,
+    workflows: &mut NativeWorkflows,
+    game: &Game,
+    activity: &mut Activity,
+) -> String {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -51,7 +60,7 @@ fn frame(context: &egui::Context, workflows: &mut NativeWorkflows, game: &Game) 
     };
     let output = context.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = workflows.show_cheats(ui, Some(game), &mut Activity::default());
+            let _ = workflows.show_cheats(ui, Some(game), activity);
         });
     });
     fn text(shape: &egui::Shape, out: &mut String) {
@@ -175,30 +184,61 @@ fn a_missing_game_is_explained_and_never_bound() {
     }
 }
 
+/// Puts a running task in one adapter of a workflow; it ends when the
+/// returned sender is dropped.
+type Running = fn(&mut crate::CheatWorkflowState) -> Box<dyn std::any::Any>;
+
 #[test]
 fn another_games_running_task_is_kept_and_never_shown_as_this_games() {
-    let root = tempfile::tempdir().unwrap();
-    let first = game_file(&root, "first.gba");
-    let second = game_file(&root, "second.gba");
-    let context = egui::Context::default();
-    let mut workflows = fresh(&context);
-    frame(
-        &context,
-        &mut workflows,
-        &Game::from_archive(row(&first, "Game Boy Advance")),
-    );
-    workflows.app.cheat_workflow.as_mut().unwrap().rpcs3 =
-        crate::cheats_mods::rpcs3::Rpcs3PageState::pending_activation_fixture();
+    macro_rules! running {
+        ($field:ident, $state:ty) => {
+            (
+                stringify!($field),
+                (|workflow| {
+                    let (state, sender) = <$state>::running_fixture();
+                    workflow.$field = state;
+                    sender
+                }) as Running,
+            )
+        };
+    }
+    let adapters = [
+        running!(melonds, crate::cheats_mods::melonds::MelonDsPageState),
+        running!(mgba, crate::cheats_mods::mgba::MgbaPageState),
+        running!(flycast, crate::cheats_mods::flycast::FlycastPageState),
+        running!(rpcs3, crate::cheats_mods::rpcs3::Rpcs3PageState),
+        running!(ppsspp, crate::cheats_mods::ppsspp::State),
+    ];
+    for (adapter, start) in adapters {
+        let root = tempfile::tempdir().unwrap();
+        let first = game_file(&root, "first.gba");
+        let second = game_file(&root, "second.gba");
+        let context = egui::Context::default();
+        let mut workflows = fresh(&context);
+        frame(
+            &context,
+            &mut workflows,
+            &Game::from_archive(row(&first, "Game Boy Advance")),
+        );
+        let task = start(workflows.app.cheat_workflow.as_mut().unwrap());
 
-    let other = Game::from_archive(row(&second, "Game Boy Advance"));
-    let text = frame(&context, &mut workflows, &other);
-    assert!(text.contains("is still being worked on"), "{text}");
-    assert!(!text.contains("On the bench"), "{text}");
-    assert_eq!(bound(&workflows).archive_path, first);
-    assert!(bound(&workflows).rpcs3.busy());
+        let other = Game::from_archive(row(&second, "Game Boy Advance"));
+        for _ in 0..2 {
+            let text = frame(&context, &mut workflows, &other);
+            assert!(
+                text.contains("is still being worked on"),
+                "{adapter}: {text}"
+            );
+            assert!(!text.contains("On the bench"), "{adapter}: {text}");
+            assert_eq!(bound(&workflows).archive_path, first, "{adapter}");
+        }
 
-    // Once it finishes, this game opens.
-    workflows.app.cheat_workflow.as_mut().unwrap().rpcs3 = Default::default();
-    frame(&context, &mut workflows, &other);
-    assert_eq!(bound(&workflows).archive_path, second);
+        // Once it finishes, this game opens without going back to the first.
+        drop(task);
+        let mut activity = Activity::default();
+        let text = frame_noting(&context, &mut workflows, &other, &mut activity);
+        assert_eq!(activity.jobs.len(), 1, "{adapter}: its end is noted");
+        assert_eq!(bound(&workflows).archive_path, second, "{adapter}");
+        assert!(text.contains("On the bench"), "{adapter}: {text}");
+    }
 }

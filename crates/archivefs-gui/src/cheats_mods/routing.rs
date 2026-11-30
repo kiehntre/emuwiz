@@ -34,6 +34,27 @@ fn cheat_workflow_in_flight(workflow: &CheatWorkflowState) -> bool {
 }
 
 impl ArchiveFsApp {
+    /// An adapter takes its finished task's result when its page is drawn. A
+    /// workflow kept while the Cheats page shows another game has no page
+    /// there, so its adapters are asked here; otherwise they would stay busy
+    /// until that game is opened again. Names the kept game once its last task
+    /// has finished.
+    pub(crate) fn poll_retained_cheat_adapters(&mut self, shown: &Path) -> Option<String> {
+        let retained = self
+            .cheat_workflow
+            .as_mut()
+            .filter(|workflow| workflow.archive_path != shown)?;
+        if !cheat_workflow_in_flight(retained) {
+            return None;
+        }
+        retained.melonds.poll();
+        retained.mgba.poll();
+        retained.flycast.poll();
+        retained.rpcs3.poll();
+        retained.ppsspp.poll();
+        (!cheat_workflow_in_flight(retained)).then(|| retained.display_name.clone())
+    }
+
     /// Binds the workspace to the game Blue is showing, from Blue's own
     /// catalogue row. Reads no library folder. A change to the game's system
     /// discards a workflow built for the old one; a task in flight is left to

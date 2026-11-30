@@ -2710,6 +2710,22 @@ impl NativeWorkflows {
                 super::dreamcast_ipbin::show(ui, game);
             });
         }
+        if let Some(finished) = self
+            .app
+            .poll_retained_cheat_adapters(&game.archive.absolute_path)
+        {
+            let job = activity.queue(
+                &format!("Cheat task: {finished}"),
+                Route::Section(Section::History),
+                false,
+            );
+            activity.start(job);
+            activity.finish(
+                job,
+                "The task ended. History shows what it recorded.".into(),
+                None,
+            );
+        }
         self.app
             .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         // Same stale-target refresh as Classic's reconcile step.
