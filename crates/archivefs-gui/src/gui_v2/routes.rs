@@ -790,11 +790,12 @@ pub(super) enum ToolPage {
     FolderCheck,
     Relocation,
     MemoryCards,
+    SaveEditor,
     GameRecovery,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -819,6 +820,7 @@ impl ToolPage {
         Self::FolderCheck,
         Self::Relocation,
         Self::MemoryCards,
+        Self::SaveEditor,
         Self::GameRecovery,
     ];
 
@@ -848,6 +850,7 @@ impl ToolPage {
             Self::FolderCheck => "Organise my games",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
+            Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
         }
     }
@@ -911,6 +914,9 @@ impl ToolPage {
             Self::Relocation => {
                 "Preview moving one game file to another library folder or drive, and see every recorded move with its true recovery state. Moving is disabled in this build."
             }
+            Self::SaveEditor => {
+                "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
+            }
             Self::MemoryCards => {
                 "See the saves on PS1 and PS2 memory cards, back a card up, and copy single saves in and out. A card is never changed: every result is a separate file."
             }
@@ -945,7 +951,7 @@ impl ToolPage {
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
-            Self::MemoryCards => Section::Saves,
+            Self::MemoryCards | Self::SaveEditor => Section::Saves,
             Self::GameRecovery => Section::Problems,
         }
     }
@@ -974,7 +980,7 @@ impl ToolPage {
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
-            Self::MemoryCards => "Saves & States",
+            Self::MemoryCards | Self::SaveEditor => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
         }
     }

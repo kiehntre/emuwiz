@@ -37,6 +37,7 @@ pub(super) struct ToolPagesState {
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
     pub memory_cards: super::memory_cards::State,
+    pub save_editor: super::save_editor::State,
     pub game_recovery: super::game_recovery::State,
 }
 
@@ -61,6 +62,7 @@ impl ToolPagesState {
             #[cfg(target_os = "linux")]
             relocation: Default::default(),
             memory_cards: Default::default(),
+            save_editor: Default::default(),
             game_recovery: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
@@ -164,6 +166,7 @@ impl App {
             }
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
+            ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
                 // Walked only when the person asks for the list.
