@@ -2524,6 +2524,7 @@ impl App {
                                 .is_some_and(|job| job.id == id)
                             {
                                 self.canonical_organisation_job = None;
+                                self.forget_zip_loose_results();
                             }
                             if self.environment_job == Some(id) {
                                 self.environment_job = None;
@@ -2597,8 +2598,17 @@ impl App {
                                 self.romm_library.refresh_baseline = None;
                                 self.romm_library.operation_error = Some(error.clone());
                             }
-                            self.detail_failed = self.detail_pending.take();
-                            self.filter_inflight = false;
+                            // The ZIP check runs beside the other commands: its end says
+                            // nothing about a detail or a filter still on its way.
+                            if !self
+                                .activity
+                                .jobs
+                                .get(&id)
+                                .is_some_and(|job| job.title == zip_loose_duplicates::TITLE)
+                            {
+                                self.detail_failed = self.detail_pending.take();
+                                self.filter_inflight = false;
+                            }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.

@@ -19,7 +19,7 @@ use eframe::egui::{self, RichText};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-const TITLE: &str = "Comparing ZIPs with loose files";
+pub(super) const TITLE: &str = "Comparing ZIPs with loose files";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Show {
@@ -232,7 +232,7 @@ fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     ui.label(format!(
-        "{} ZIPs and {} loose cartridge files examined · {} pairs compared completely",
+        "{} ZIPs and {} loose cartridge files found · {} pairs compared completely",
         count(report.zips_examined as u64),
         count(report.loose_examined as u64),
         count(report.compared as u64),

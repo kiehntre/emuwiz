@@ -1,5 +1,4 @@
 use super::*;
-use crate::repair::archive_loose_duplicate::NameAgreement;
 use std::io::Write;
 use zip::write::SimpleFileOptions;
 
@@ -255,6 +254,14 @@ fn many_copies_and_empty_files_do_not_multiply_the_work() {
     assert_eq!(report.compared, MAX_PAIRS_PER_CONTENT);
     assert_eq!(report.too_many_copies, 81 - MAX_PAIRS_PER_CONTENT);
     assert!(report.undecided.is_empty(), "no empty file was compared");
+    let same = |m: &&ArchiveLooseMatch| {
+        m.result.pair.archive.path.file_stem() == m.result.pair.loose.path.file_stem()
+    };
+    assert_eq!(
+        report.matches.iter().filter(same).count(),
+        9,
+        "the likely pairs come first"
+    );
 }
 
 #[test]

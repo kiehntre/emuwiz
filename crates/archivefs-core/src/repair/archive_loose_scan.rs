@@ -18,8 +18,8 @@ use crate::job_progress::ProgressReporter;
 use crate::safe_read::{TrustedRoots, open_bounded_read};
 
 use super::archive_loose_duplicate::{
-    ArchiveLooseOutcome, ArchiveLoosePair, ArchiveLooseResult, ListedFile,
-    compare_archive_with_loose, potential_bytes,
+    ArchiveLooseOutcome, ArchiveLoosePair, ArchiveLooseResult, ListedFile, NameAgreement,
+    compare_archive_with_loose, compare_names, potential_bytes,
 };
 use super::archive_loose_layout::{LayoutProblem, require_one_ordinary_file};
 use super::duplicate_storage::{StorageClass, StorageMap, StorageRefusal};
@@ -303,18 +303,26 @@ fn scan_with_maps(
     for (content, files) in &found {
         let zips = wanted.get(content).map_or(&[][..], Vec::as_slice);
         let before = pairs.len();
-        pairs.extend(
+        // Pairs that may be the same release first, when not all are compared.
+        let alike = |zip: &Listed, file: &Listed| {
+            let (zip, file) = (zip.candidate, file.candidate);
+            zip.system == file.system
+                && compare_names(&zip.path, &file.path) == NameAgreement::SameName
+        };
+        let all = || {
             zips.iter()
                 .flat_map(|zip| files.iter().map(move |file| (*zip, *file)))
+        };
+        pairs.extend(
+            all()
+                .filter(|(zip, file)| alike(zip, file))
+                .chain(all().filter(|(zip, file)| !alike(zip, file)))
                 .take(MAX_PAIRS_PER_CONTENT),
         );
         report.too_many_copies += zips.len().saturating_mul(files.len()) - (pairs.len() - before);
     }
     pairs.sort_by(|a, b| {
-        let key = |pair: &(Listed, Listed)| {
-            (pair.0.candidate.path.clone(), pair.1.candidate.path.clone())
-        };
-        key(a).cmp(&key(b))
+        (&a.0.candidate.path, &a.1.candidate.path).cmp(&(&b.0.candidate.path, &b.1.candidate.path))
     });
 
     progress.phase("Comparing contents", "pairs", Some(pairs.len() as u64));

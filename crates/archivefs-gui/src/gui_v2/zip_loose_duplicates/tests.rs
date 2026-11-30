@@ -180,3 +180,28 @@ fn the_check_answers_through_the_real_worker() {
             .any(|p| p.phase == "Comparing contents" && p.total == Some(1))
     );
 }
+
+#[test]
+fn a_stopped_zip_check_leaves_other_work_on_its_way() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _taken) = std::sync::mpsc::channel();
+    let (answers, rx) = std::sync::mpsc::channel();
+    app.backend = super::super::backend::Backend::with_channels(requests, rx);
+    let id = app.activity.queue_with(
+        TITLE,
+        Route::Section(Section::Duplicates),
+        CancelPolicy::SafeNow,
+    );
+    app.equiv.zips.job = Some(id);
+    app.detail_pending = Some(3);
+    answers
+        .send(super::super::backend::Event::Finished {
+            id,
+            outcome: Err(super::super::activity::CANCELLED.into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.equiv.zips.job.is_none());
+    assert!(app.detail_failed.is_none() && app.detail_pending == Some(3));
+}

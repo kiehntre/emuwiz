@@ -448,7 +448,7 @@ impl App {
     pub(super) fn equivalent_duplicates_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.heading("Same game, different format");
-            ui.label("Finds the same game stored two ways, such as a CUE/BIN set and a CHD, N64 files with different byte order, or a ZIP and a loose file. EmuWiz only offers a group when the contents are proven to match; nothing is deleted, and History offers Undo when its record proves it is safe.");
+            ui.label("Finds the same game stored two ways, such as a CUE/BIN set and a CHD, N64 files with different byte order, or a ZIP and a loose file (report only). EmuWiz only offers a group when the contents are proven to match; nothing is deleted, and History offers Undo when its record proves it is safe.");
             ui.horizontal_wrapped(|ui| {
                 let idle = self.equiv.job.is_none();
                 for kind in [EquivalentKind::Optical, EquivalentKind::N64] {

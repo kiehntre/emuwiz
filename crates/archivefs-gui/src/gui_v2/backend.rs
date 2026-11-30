@@ -558,18 +558,23 @@ impl Backend {
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
                 if matches!(command, Command::ZipLooseScan { .. }) {
-                    let (answers, context) = (answers.clone(), context.clone());
-                    spawn_worker(move || {
+                    let (sent, repaint) = (answers.clone(), context.clone());
+                    let started = std::thread::Builder::new().spawn_worker_thread(move || {
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                execute(id, command, &answers)
+                                execute(id, command, &sent)
                             }))
                             .unwrap_or_else(|_| {
                                 Err("The background operation stopped unexpectedly.".into())
                             });
+                        let _ = sent.send(Event::Finished { id, outcome });
+                        repaint.request_repaint();
+                    });
+                    if let Err(error) = started {
+                        let outcome = Err(format!("The check could not start: {error}"));
                         let _ = answers.send(Event::Finished { id, outcome });
                         context.request_repaint();
-                    });
+                    }
                     continue;
                 }
                 // Contain third-party decoder/backend panics at the worker boundary.
