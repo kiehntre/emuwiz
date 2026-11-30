@@ -393,14 +393,14 @@ impl State {
                 self.match_job = None;
                 self.message = Some((false, "Matching saves to games stopped.".into()));
             }
-            Some((Err(TryRecvError::Empty), slow)) => {
-                // Given up on for a newer turn only.
-                if slow && self.match_wanted && !crowded(&mut self.given_up) {
-                    self.given_up
-                        .extend(self.match_job.take().map(|job| job.alive));
-                }
+            // Given up on for a newer turn only.
+            Some((Err(TryRecvError::Empty), true))
+                if self.match_wanted && !crowded(&mut self.given_up) =>
+            {
+                self.given_up
+                    .extend(self.match_job.take().map(|job| job.alive));
             }
-            None => {}
+            Some((Err(TryRecvError::Empty), _)) | None => {}
         }
         if self.match_wanted && self.match_job.is_none() && !crowded(&mut self.given_up) {
             self.match_wanted = false;

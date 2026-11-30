@@ -719,11 +719,11 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
     );
     // One kind only.
     assert_eq!(
-        copies.copies(&[local.clone()], &none),
+        copies.copies(std::slice::from_ref(&local), &none),
         [(2, PossibleByName, Local)]
     );
     assert_eq!(
-        copies.copies(&[remote.clone()], &none),
+        copies.copies(std::slice::from_ref(&remote), &none),
         [(1, SuggestedByCatalogue, Remote)]
     );
     // Remote storage that is connected no longer, with nothing at its place.
@@ -760,7 +760,7 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
     assert!(lapsed.remember(&check) && !lapsed.forget_lapsed());
     check.watch.as_ref().unwrap().note_change();
     assert_eq!(
-        copies.copies(&[remote.clone()], &lapsed),
+        copies.copies(std::slice::from_ref(&remote), &lapsed),
         [(1, SuggestedByCatalogue, Remote)]
     );
     assert!(lapsed.forget_lapsed() && !lapsed.forget_lapsed());
@@ -769,7 +769,7 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
     unwatched.watch = None;
     assert!(!lapsed.remember(&unwatched));
     assert_eq!(
-        copies.copies(&[remote.clone()], &lapsed),
+        copies.copies(std::slice::from_ref(&remote), &lapsed),
         [(1, SuggestedByCatalogue, Remote)]
     );
     // Not after a restart, nor on another mount, nor for a local file that
@@ -777,20 +777,20 @@ fn local_copies_come_first_and_every_copy_is_judged_alone() {
     let at = copies.world.path("data/links.json");
     links.save(&at).unwrap();
     assert_eq!(
-        copies.copies(&[remote.clone()], &Links::load(&at).unwrap()),
+        copies.copies(std::slice::from_ref(&remote), &Links::load(&at).unwrap()),
         [(1, SuggestedByCatalogue, Remote)]
     );
     let again = copies.table.replace("2 1 0:2", "7 1 0:7");
     assert_eq!(
         copies.copies_on(
-            &[remote.clone()],
+            std::slice::from_ref(&remote),
             &links,
             storage::Mounts::parse(again.as_bytes())
         ),
         [(1, SuggestedByCatalogue, Remote)]
     );
     assert_eq!(
-        copies.copies_on(&[remote.clone()], &links, unmounted.clone()),
+        copies.copies_on(std::slice::from_ref(&remote), &links, unmounted.clone()),
         [(1, SuggestedByCatalogue, Local)]
     );
 
@@ -921,7 +921,7 @@ fn only_local_save_folders_are_looked_into_and_the_others_are_named() {
         let cards = library
             .cards
             .iter()
-            .filter(|card| card.path.starts_with(&root.join("kept")))
+            .filter(|card| card.path.starts_with(root.join("kept")))
             .count();
         (cards, library)
     };
@@ -1311,7 +1311,7 @@ fn a_file_known_to_be_another_game_is_not_offered_or_kept_as_a_link() {
     let mut links = Links::default();
     links.choose(game(&groups, "SLUS-00404"), &game_file.path);
     assert_eq!(
-        copies.copies(&[game_file.clone()], &links)[0].1,
+        copies.copies(std::slice::from_ref(&game_file), &links)[0].1,
         Strength::ChosenByYou
     );
     assert_eq!(copies.copies(&[other], &links), []);

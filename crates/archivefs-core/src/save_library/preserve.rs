@@ -238,11 +238,15 @@ struct Unfinished(Option<(PathBuf, u64, u64)>);
 
 impl Unfinished {
     fn new(path: &Path) -> Self {
-        Self(
-            fs::symlink_metadata(path)
-                .ok()
-                .map(|meta| (path.to_path_buf(), meta.dev(), meta.ino())),
-        )
+        let mut made = Self(None);
+        made.made(path);
+        made
+    }
+
+    fn made(&mut self, path: &Path) {
+        self.0 = fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (path.to_path_buf(), meta.dev(), meta.ino()));
     }
 }
 
@@ -272,11 +276,10 @@ fn copy_verified(source: &Path, target: &Path) -> Result<(bool, Vec<BackedUpFile
             .create(target)
             .map_err(|error| io("cannot create", target, error))?;
     }
-    let mut unfinished = if folder {
-        Unfinished::new(target)
-    } else {
-        Unfinished(None)
-    };
+    let mut unfinished = Unfinished(None);
+    if folder {
+        unfinished.made(target);
+    }
     for file in &files {
         let to = member_path(target, folder, &file.name);
         if folder && let Some(parent) = to.parent() {
@@ -285,7 +288,7 @@ fn copy_verified(source: &Path, target: &Path) -> Result<(bool, Vec<BackedUpFile
         let bytes = read_plain(&member_path(source, folder, &file.name))?;
         write_new_file(&to, &bytes)?;
         if !folder {
-            unfinished = Unfinished::new(target);
+            unfinished.made(target);
         }
     }
     let (_, copied) = fingerprint(target)?;
