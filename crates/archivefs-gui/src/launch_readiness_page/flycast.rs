@@ -533,6 +533,28 @@ mod tests {
         };
         build_launch_plan(&identity, &content, &profiles, &env, &[])
     }
+    /// #486: only a game whose Play could use Flycast or PCSX2 waits for
+    /// that emulator's BIOS check.
+    #[test]
+    fn play_waits_only_for_the_bios_of_an_emulator_it_could_use() {
+        use super::super::play_may_use;
+        let mut plan = direct_plan(Path::new("/games/game.chd"));
+        for candidate in &mut plan.candidates {
+            candidate.preference = CandidatePreference::Undetermined;
+        }
+        assert!(play_may_use(&plan, "flycast"));
+        assert!(!play_may_use(&plan, "pcsx2"));
+        plan.platform_id = Some("PS2".into());
+        assert!(play_may_use(&plan, "pcsx2"));
+        plan.platform_id = Some("NES".into());
+        assert!(!play_may_use(&plan, "flycast"));
+        // A remembered emulator is the only one Play uses.
+        plan.platform_id = Some("PS2".into());
+        plan.candidates[0].preference = CandidatePreference::Remembered;
+        assert!(play_may_use(&plan, "flycast"));
+        assert!(!play_may_use(&plan, "pcsx2"));
+    }
+
     #[test]
     fn direct_chd_and_cdi_get_a_click_time_offer_but_gdi_keeps_its_preview() {
         let dir = tempfile::tempdir().unwrap();

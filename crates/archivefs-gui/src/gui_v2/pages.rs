@@ -3113,7 +3113,11 @@ impl App {
         if let Some(view) = shown {
             self.note_checked_readiness(game, &view);
         }
-        if let Some(route) = readiness_route {
+        let refused_route = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.take_card_play_route(ui.ctx(), id));
+        if let Some(route) = readiness_route.or(refused_route) {
             self.go(route);
         }
         if self

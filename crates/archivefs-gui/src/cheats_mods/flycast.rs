@@ -152,8 +152,20 @@ pub(crate) struct FlycastPageState {
     )>,
 }
 impl FlycastPageState {
+    #[cfg(test)]
+    pub(crate) fn running_fixture() -> (Self, Box<dyn std::any::Any>) {
+        let (install, sender) = install::InstallState::running_fixture();
+        let state = Self {
+            install,
+            ..Self::default()
+        };
+        (state, sender)
+    }
     pub(crate) fn busy(&self) -> bool {
         self.install.busy()
+    }
+    pub(crate) fn poll(&mut self) {
+        self.install.poll();
     }
     fn prepare_source_pick(&mut self) {
         self.reviewed = false;

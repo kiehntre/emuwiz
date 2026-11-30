@@ -60,7 +60,7 @@ const RESUME_GRACE_SECS: f64 = 0.75;
 /// How long the first Back at the top level waits for a second.
 const LEAVE_CONFIRM_SECS: f64 = 4.0;
 /// Two controller X presses this close together on the same game are Play.
-const DOUBLE_X_SECS: f64 = 0.35;
+pub(super) const DOUBLE_X_SECS: f64 = 0.35;
 
 /// What a controller X press does.
 #[derive(Debug, PartialEq)]
