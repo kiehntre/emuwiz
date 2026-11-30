@@ -596,6 +596,11 @@ fn evidence_for(table: &'static [(&'static str, SetOutcome)], set: &str) -> Opti
     table.iter().find(|(name, _)| *name == set).map(|(_, o)| *o)
 }
 
+/// The set was seen not to run in an earlier start check.
+pub(crate) fn known_failed(set: &str) -> bool {
+    KNOWN_FAILED.iter().any(|(name, _)| *name == set)
+}
+
 /// Pure readiness decision. `artwork_present` is only consulted when MAME says
 /// the machine requires external artwork.
 pub fn evaluate_arcade_set(

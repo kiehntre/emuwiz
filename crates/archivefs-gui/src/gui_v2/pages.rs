@@ -1622,6 +1622,9 @@ impl App {
             }
             let mut attention =
                 self.filter.readiness == super::library::ReadinessFilter::NeedsAttention;
+            changed |= ui
+                .checkbox(&mut self.filter.show_missing, "Show missing games")
+                .changed();
             if ui.checkbox(&mut attention, "Needs attention").changed() {
                 self.filter.readiness = if attention {
                     super::library::ReadinessFilter::NeedsAttention
@@ -3202,6 +3205,8 @@ impl App {
                 self.go(Route::Game(other));
             }
         }
+        ui.add_space(theme::SPACE_SM);
+        self.editions_panel(ui, game);
         // Amiga format, machine and readiness; links only, never Play.
         if super::amiga_game::machine(game).is_some() {
             ui.add_space(theme::SPACE_SM);
