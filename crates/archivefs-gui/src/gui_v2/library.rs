@@ -19,6 +19,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
         None => "Media",
     }
 }
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -182,6 +183,9 @@ pub(super) struct Game {
     /// its file was replaced since. Display only, never `dat_exact`.
     pub weak_storage: Option<archivefs_core::WeakStorageMatch>,
     pub attention: bool,
+    /// Why its storage cannot be relied on now; a saved Missing mark is then
+    /// not confirmed.
+    pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
     pub(super) search: String,
@@ -270,8 +274,36 @@ impl Game {
             dat_proof_invalidated: false,
             weak_storage: None,
             attention,
+            storage: None,
             screenscraper: None,
             search,
+        }
+    }
+    /// Confirmed gone by a complete scan, on storage that is there now. Files on
+    /// storage that is away are not this.
+    pub fn known_missing(&self) -> bool {
+        self.archive.last_verified_missing_at.is_some() && self.storage.is_none()
+    }
+    /// Its storage is not connected or not answering.
+    pub fn storage_away(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(FolderState::Away | FolderState::NotResponding)
+        )
+    }
+    /// Not there now, but not known to be gone: its storage is away, or its
+    /// Missing mark cannot be confirmed.
+    pub fn unavailable(&self) -> bool {
+        self.storage_away()
+            || self.storage.is_some() && self.archive.last_verified_missing_at.is_some()
+    }
+    /// Why it is not there now, if it is not.
+    pub fn not_here(&self) -> Option<&'static str> {
+        match self.storage {
+            Some(FolderState::Away) => Some("Storage not connected"),
+            Some(FolderState::NotResponding) => Some("Storage not responding"),
+            Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
+            _ => self.known_missing().then_some("Missing file"),
         }
     }
     /// A preservation-only record (an RZX gameplay recording): shown and
@@ -454,6 +486,10 @@ pub(super) struct Library {
     pub games: Vec<Game>,
     pub by_id: HashMap<i64, usize>,
     pub(super) by_platform: BTreeMap<String, Vec<usize>>,
+    /// Games known to be missing, by system.
+    pub(super) known_missing: BTreeMap<String, usize>,
+    /// Games that are not there now but not known to be gone, by system.
+    pub(super) unavailable: BTreeMap<String, usize>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -474,6 +510,8 @@ pub(super) struct Library {
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
+    /// What One per Game reads. Absent until a library is loaded.
+    pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
@@ -578,6 +616,7 @@ impl Library {
                 .or_default() += 1;
             library.attention += usize::from(game.attention);
         }
+        library.set_storage(&[]);
         for (index, game) in library.historical.iter().enumerate() {
             if let Some(link) = links.get(&game.archive.id) {
                 library.historical_links.insert(
@@ -619,6 +658,26 @@ impl Library {
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
+    /// Marks games on storage that cannot be relied on now.
+    pub fn set_storage(&mut self, findings: &[FolderFinding]) {
+        self.known_missing.clear();
+        self.unavailable.clear();
+        for game in &mut self.games {
+            let path = &game.archive.absolute_path;
+            // Away wins over not confirmed.
+            game.storage = findings
+                .iter()
+                .filter(|finding| path.starts_with(&finding.folder))
+                .map(|finding| finding.state)
+                .min_by_key(|state| *state == FolderState::NotConfirmed);
+            let counts = match game.not_here() {
+                None => continue,
+                Some(_) if game.known_missing() => &mut self.known_missing,
+                Some(_) => &mut self.unavailable,
+            };
+            *counts.entry(game.platform.clone()).or_default() += 1;
+        }
+    }
     /// [`Self::filter`] over `members` only, in title order: walks the members,
     /// not the library.
     pub(super) fn filter_members(
@@ -650,6 +709,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && (filter.shows_missing() || !game.known_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
         };
@@ -756,6 +816,10 @@ pub(super) struct Filter {
     pub cache_aware: bool,
     pub unverified_only: bool,
     pub list: bool,
+    /// Also list games whose files are known to be missing. Off by default and
+    /// then not written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_missing: bool,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -774,6 +838,7 @@ struct SavedFilter {
     attention_only: bool,
     unverified_only: bool,
     list: bool,
+    show_missing: bool,
     sort: SortOrder,
 }
 
@@ -791,6 +856,7 @@ impl From<SavedFilter> for Filter {
             cache_aware: false,
             unverified_only: saved.unverified_only,
             list: saved.list,
+            show_missing: saved.show_missing,
             sort: saved.sort,
         }
     }
@@ -911,6 +977,11 @@ impl Filter {
         self.search.clear();
         self.readiness = ReadinessFilter::All;
         self.unverified_only = false;
+    }
+
+    /// Missing games are listed when asked for, and in Needs attention.
+    pub fn shows_missing(&self) -> bool {
+        self.show_missing || self.readiness == ReadinessFilter::NeedsAttention
     }
 
     /// Whether the catalogue-only part of the filter keeps `game`. Views that

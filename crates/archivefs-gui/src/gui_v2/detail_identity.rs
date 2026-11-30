@@ -233,6 +233,7 @@ impl super::App {
             game.dat_proof_invalidated = true;
         }
         library.verification = super::library::VerificationCounts::of(&library.games);
+        self.forget_edition_match(id);
     }
 }
 
