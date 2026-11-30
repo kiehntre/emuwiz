@@ -90,6 +90,7 @@ or copy existing files; an extraction is neither, see "History" under limitation
 
 | System | Stored as | Contents | Detection evidence | Emulator route | Firmware | Safe preparation | Status | Limits |
 |---|---|---|---|---|---|---|---|---|
+| Saturn | `.zip` | cue sheet + data track + audio tracks | ZIP index; cue sheet decoded and CRC-checked; every named track present; Saturn system header checked on the copy | RetroArch Saturn core the person has chosen | sega_101.bin or mpr-17933.bin for Beetle Saturn (your own files) | verified extraction of the set to new files, one game at a time, when the person asks | fixable by verified preparation | top-level files only; at most 128 files, 1 GiB per file, 2 GiB per set; deflate or stored; never in bulk |
 | AmigaCD32 | `.zip` | cue sheet + data track + WAV audio tracks | ZIP index; cue sheet decoded and CRC-checked; every named track present | RetroArch PUAE core | kick40060.CD32 and kick40060.CD32.ext in RetroArch's system folder (your own files) | verified extraction of the set to new files | fixable by verified preparation | top-level files only; at most 128 files, 1 GiB per file, 2 GiB per set; deflate or stored |
 | AmigaCD32 | `.zip` | a single .iso with no cue sheet | ZIP index | RetroArch PUAE core | as above | none yet | not assessed | extraction would be the same operation; launch of a bare ISO is not validated |
 | AmigaCD32 | `.cue` | loose cue sheet with its tracks | catalogue row | RetroArch PUAE core | as above | not needed | playable directly | system known from the folder only: the Launch page asks before the first start |
@@ -107,8 +108,8 @@ or copy existing files; an extraction is neither, see "History" under limitation
 | PS3 | `.pkg` | install package | package header (existing Launch page message) | none | - | none | unsupported | installing a package changes RPCS3's own state and needs a licence file; EmuWiz does neither |
 
 "Fixable by verified preparation" is used only for a transformation that has been
-validated end to end. No format conversion is offered anywhere: the one preparation
-is a byte-exact extraction.
+validated end to end. No format conversion is offered anywhere: preparation is a
+byte-exact extraction.
 
 ## Safety properties of preparation
 
@@ -446,7 +447,8 @@ with `members()`, `fingerprint()` and `verify_structure()` rather than a rewrite
   yet; `emuwiz-cli recovery list` and `diagnose` look at the current folder only.
 - If one of two identical ZIPs is deleted (not moved) and the other is then
   prepared, the remembered launch choice of the deleted one passes to the other.
-- Bulk preparation lists CD32 ZIPs only (the one validated preparation), runs one
+- Bulk preparation lists CD32 ZIPs only (Saturn discs are prepared one at a time,
+  when the person chooses that game), runs one
   batch at a time, and has no schedule or automatic start.
 - Like every `emuwiz-cli` command, `recovery` announces itself in EmuWiz's per-user
   runtime registry (`/run/user/<uid>/emuwiz`) while it runs and removes its record on
@@ -663,7 +665,7 @@ as a record of what the write-boundary checks did, which this change did not tou
    core is shown to play them.
 2. CDTV through the same container once the CDTV route is validated.
 3. Other CD systems whose games arrive as ZIPs of cue + tracks (PC Engine CD, Sega
-   CD, Saturn, PlayStation): same inspector and store, one capability row and one
+   CD, PlayStation): same inspector and store, one capability row and one
    launch validation each.
 4. Xbox: ZIP holding a disc image. Needs the size class raised (DVD), and proof of
    what xemu starts as extracted.
