@@ -51,15 +51,15 @@ pub(crate) fn is_7z(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
 }
 
-/// Whether Play would look for a game's disks in the 7z at `path`. A packed
-/// directory (what 7-Zip normally writes) is not read here: then Play is
-/// offered and decides once the archive is mounted.
-pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> bool {
+/// Whether the 7z at `path` holds one game's disks. A packed directory (what
+/// 7-Zip normally writes) is not read here, so `None`: Play may be offered and
+/// decides once the archive is mounted, but it rules no other system out.
+pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !crate::archive_mount_stage::ratarmount_installed() {
-        return false;
+        return Some(false);
     }
     let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
-        return false;
+        return Some(false);
     };
     match SevenZArchiveSource::open(
         path,
@@ -69,10 +69,10 @@ pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> bool {
     ) {
         Ok(archive) => {
             let entries: Vec<(&str, u64)> = archive.member_metadata().collect();
-            select(&entries, platform_id).is_ok()
+            Some(select(&entries, platform_id).is_ok())
         }
-        Err(ArchiveMemberSourceError::Unsupported { .. }) => true,
-        Err(_) => false,
+        Err(ArchiveMemberSourceError::Unsupported { .. }) => None,
+        Err(_) => Some(false),
     }
 }
 

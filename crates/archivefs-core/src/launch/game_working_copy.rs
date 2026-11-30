@@ -592,6 +592,33 @@ mod tests {
             Some(true)
         );
         assert_eq!(zip_cartridge_member_fits(&source, "Sharp X68000"), None);
+        // A packed directory is no answer, which Play may still be offered on.
+        let packed = dir.path().join("Packed.7z");
+        let header = [0x17, 0, 0, 0, 0, 0, 0, 0, 0];
+        let crc = |bytes: &[u8]| {
+            let mut crc = crate::identity_source::hashing::Crc32::new();
+            crc.update(bytes);
+            crc.finish().to_le_bytes()
+        };
+        let start = [
+            &0u64.to_le_bytes()[..],
+            &(header.len() as u64).to_le_bytes()[..],
+            &crc(&header)[..],
+        ]
+        .concat();
+        let bytes = [
+            &b"7z\xbc\xaf\x27\x1c\x00\x02"[..],
+            &crc(&start)[..],
+            &start[..],
+            &header[..],
+        ]
+        .concat();
+        fs::write(&packed, bytes).unwrap();
+        assert_eq!(zip_cartridge_member_fits(&packed, "NEC PC-8801"), None);
+        assert!(crate::zip_cartridge_stage::zip_cartridge_may_fit(
+            &packed,
+            "NEC PC-8801"
+        ));
         let play = || {
             let staged = stage_zip_cartridge_for_launch(&source, "NEC PC-8801").unwrap();
             let loaded = staged.playlist().unwrap().to_owned();

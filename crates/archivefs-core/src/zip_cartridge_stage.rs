@@ -133,8 +133,8 @@ pub fn is_zipped_cartridge_request(content: &Path, platform_id: &str) -> bool {
 /// cartridge staging would accept: `None` when staging does not apply to that
 /// system (not a `.zip`, or not a loose-cartridge platform), otherwise
 /// whether [`select_zip_cartridge_member`] selects a member (also `None` for
-/// an odd ZIP on remote storage, which is not read whole to find out). Reads
-/// only the
+/// an odd ZIP on remote storage, which is not read whole to find out, or a
+/// 7z whose directory is packed). Reads only the
 /// central directory; nothing is decompressed or written.
 pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     if !is_zipped_cartridge_request(zip, platform_id) {
@@ -181,7 +181,7 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     let platform = staging_platform(platform_id);
     if crate::floppy_set_stage::is_request(zip, platform_id) && crate::floppy_set_stage::is_7z(zip)
     {
-        return Some(crate::floppy_set_stage::sevenz_fits(zip, platform_id));
+        return crate::floppy_set_stage::sevenz_fits(zip, platform_id);
     }
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);

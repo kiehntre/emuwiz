@@ -108,9 +108,23 @@ fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), Stri
         .and_then(|name| name.to_str())
         .filter(|name| name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("this is not a set EmuWiz keeps")?;
-    let folder = path_of("rgui_config_directory")
-        .unwrap_or_else(|| parent.join("config"))
-        .join(CORE);
+    let folder = match path_of("rgui_config_directory") {
+        Some(folder) => folder,
+        None if value(&settings, "rgui_config_directory")
+            .is_none_or(|raw| raw.is_empty() || raw == "default") =>
+        {
+            parent.join("config")
+        }
+        // Options in the wrong folder would not be read, and saves be lost.
+        None => {
+            return Err(
+                "RetroArch's configuration folder (rgui_config_directory) is not one EmuWiz \
+                 can follow"
+                    .into(),
+            );
+        }
+    }
+    .join(CORE);
     // A game's own options come before its folder's.
     let own = started
         .file_stem()
@@ -266,8 +280,13 @@ mod tests {
             assert!(profile.enable(content).is_err());
             assert!(!profile.0.path().join("config").exists());
         }
-        let profile = Profile::new("game_specific_options = \"false\"", &[]);
-        assert!(profile.enable(&started()).is_err());
+        for settings in [
+            "game_specific_options = \"false\"",
+            "rgui_config_directory = \":/config\"",
+        ] {
+            let profile = Profile::new(settings, &[]);
+            assert!(profile.enable(&started()).is_err(), "{settings}");
+        }
         // This file would apply to an original of that name too.
         let profile = Profile::new("", &[("config/QUASI88/Ys (Disk A).opt", NO)]);
         let refusal = profile.enable(&started()).unwrap_err();

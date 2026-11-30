@@ -387,9 +387,34 @@ const SMALL_GAME_RESERVE: u64 = 1024 * 1024 * 1024;
 
 /// [`working_copy_for`] for a cartridge or floppy.
 pub(super) fn small_working_copy_for(original: &Path, root: &Path) -> Result<PathBuf, String> {
-    working_copy_keeping(original, root, &[], &[], &[], &mut |_| Ok(()), &|_| {
-        SMALL_GAME_RESERVE
-    })
+    working_copy_keeping(
+        original,
+        root,
+        &[],
+        &[],
+        &[],
+        &mut |_| Ok(()),
+        CopyOf::SmallGame,
+    )
+}
+
+/// What is being copied: how much space stays free, and what the player can
+/// do when the copy cannot be made.
+#[derive(Clone, Copy, PartialEq)]
+enum CopyOf {
+    AmigaHardDisk,
+    /// A cartridge or floppy, kept in the data folder only: the Amiga storage
+    /// settings do not move it.
+    SmallGame,
+}
+
+impl CopyOf {
+    fn reserve(self, total: u64) -> u64 {
+        match self {
+            Self::AmigaHardDisk => reserve_bytes(total),
+            Self::SmallGame => SMALL_GAME_RESERVE,
+        }
+    }
 }
 
 /// What one storage folder says about a game's copy.
@@ -445,7 +470,7 @@ pub fn working_copy_in(
         must_exist,
         identities,
         before_first_copy,
-        &reserve_bytes,
+        CopyOf::AmigaHardDisk,
     )
 }
 
@@ -456,7 +481,7 @@ fn working_copy_keeping(
     must_exist: &[PathBuf],
     identities: &[FolderIdentity],
     before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
-    reserve: &dyn Fn(u64) -> u64,
+    kind: CopyOf,
 ) -> Result<PathBuf, String> {
     let name = original
         .file_name()
@@ -489,6 +514,11 @@ fn working_copy_keeping(
         match probe(folder, &prefix, &name, required) {
             Probe::Found(path) => found.push(path),
             Probe::Absent => {}
+            Probe::Unavailable(why) if kind == CopyOf::SmallGame => {
+                return Err(format!(
+                    "the folder that keeps this game's private copy and saves cannot be used ({why}). Nothing was changed."
+                ));
+            }
             Probe::Unavailable(why) => {
                 return Err(format!(
                     "a folder that holds Amiga hard-disk game copies and saves is not available ({why}). Reconnect it and try again. If it is gone for good, choose Forget for it in Settings > Amiga hard-disk game copies; its saves will then no longer be used."
@@ -511,7 +541,10 @@ fn working_copy_keeping(
     // Re-check right before creating anything: the drive may have gone
     // between the search and now.
     verify_recorded(root, identities)?;
-    ensure_storage_root(root)?;
+    match kind {
+        CopyOf::AmigaHardDisk => ensure_storage_root(root)?,
+        CopyOf::SmallGame => ensure_private_dir(root)?,
+    }
     let root_identity =
         identify_folder(root).map_err(|e| format!("cannot open {}: {e}", root.display()))?;
     if let Some(parent) = root.parent()
@@ -558,11 +591,17 @@ fn working_copy_keeping(
     // Clear those whose writer is gone, then check there is room.
     remove_abandoned_partials(&dir);
     let (available, total) = space(&dir)?;
-    if !enough_space(available, size, reserve(total)) {
+    if !enough_space(available, size, kind.reserve(total)) {
+        let help = match kind {
+            CopyOf::AmigaHardDisk => {
+                format!("Free some space or set {ROOT_OVERRIDE_ENV} to a folder on a bigger drive.")
+            }
+            CopyOf::SmallGame => "Free some space and try again.".to_string(),
+        };
         return Err(format!(
-            "not enough free space for this game's private working copy: it needs {} MiB and {} MiB must stay free, but only {} MiB is free in {}. Free some space or set {ROOT_OVERRIDE_ENV} to a folder on a bigger drive.",
+            "not enough free space for this game's private working copy: it needs {} MiB and {} MiB must stay free, but only {} MiB is free in {}. {help}",
             size.div_ceil(1024 * 1024),
-            reserve(total) / (1024 * 1024),
+            kind.reserve(total) / (1024 * 1024),
             available / (1024 * 1024),
             dir.display()
         ));
@@ -1378,10 +1417,16 @@ mod tests {
         TEST_DRIVE.set((GIB, 1536 * GIB));
         let error = small_working_copy_for(&path, data.path()).unwrap_err();
         assert!(error.contains("not enough free space"), "{error}");
+        // The Amiga storage settings would not help it.
+        assert!(!error.contains(ROOT_OVERRIDE_ENV), "{error}");
         assert_eq!(
             std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
             0
         );
+        std::fs::create_dir(&copy).unwrap();
+        let error = small_working_copy_for(&path, data.path()).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!error.contains("Amiga"), "{error}");
     }
 
     #[test]
