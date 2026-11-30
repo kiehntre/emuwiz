@@ -13,8 +13,8 @@ use archivefs_core::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_RUN_LOGICA
 use archivefs_core::repair::StorageMap;
 use archivefs_core::repair::archive_loose_duplicate::{
     ArchiveLooseOutcome, ArchiveLoosePair, ListedFile, NameAgreement, compare_archive_with_loose,
+    potential_bytes,
 };
-use archivefs_core::repair::duplicate_storage::physically_recoverable;
 
 fn listed(fields: &[&str]) -> ListedFile {
     ListedFile {
@@ -124,15 +124,20 @@ fn main() {
             .filter(|result| matches!(result.outcome, ArchiveLooseOutcome::Unresolved { .. }))
             .count()
     );
-    let redundant: Vec<_> = results
-        .iter()
-        .filter(|result| result.is_potentially_redundant())
-        .filter_map(|result| result.storage.as_ref())
-        .collect();
     println!(
-        "potential, zips only: {} bytes; loose files only: {} bytes (one or the other, never both)",
-        physically_recoverable(redundant.iter().map(|(zip, _)| zip)),
-        physically_recoverable(redundant.iter().map(|(_, loose)| loose)),
+        "same name, but a disc part or another type (not counted) {}",
+        results
+            .iter()
+            .filter(|result| {
+                result.names == NameAgreement::SameName
+                    && matches!(result.outcome, ArchiveLooseOutcome::SameContents { .. })
+                    && !result.is_potentially_redundant()
+            })
+            .count()
+    );
+    let (zips, loose) = potential_bytes(&results);
+    println!(
+        "potential, zips only: {zips} bytes; loose files only: {loose} bytes (one or the other, never both)"
     );
     println!("elapsed seconds {:.1}", elapsed.as_secs_f64());
 }

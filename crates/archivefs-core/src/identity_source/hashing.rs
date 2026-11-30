@@ -185,6 +185,10 @@ impl FileFingerprint {
         } else {
             metadata
         };
+        Self::from_metadata(path, &metadata)
+    }
+
+    fn from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }
@@ -196,8 +200,21 @@ impl FileFingerprint {
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|elapsed| elapsed.as_secs() as i64),
-            object: FileObjectStamp::of(&metadata),
+            object: FileObjectStamp::of(metadata),
         })
+    }
+
+    /// Whether `file`, already open, is the observed object and still has the
+    /// observed size and times. Asks the handle, never the path, so a path
+    /// that led elsewhere for a moment cannot answer for it. False where the
+    /// object cannot be identified.
+    pub(crate) fn describes_open(&self, file: &std::fs::File) -> bool {
+        self.object.is_some()
+            && file
+                .metadata()
+                .ok()
+                .and_then(|metadata| Self::from_metadata(&self.path, &metadata))
+                .is_some_and(|opened| opened == *self)
     }
 
     /// Whether this fingerprint still describes the file on disk.
