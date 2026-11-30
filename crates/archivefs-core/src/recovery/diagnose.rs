@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
-use super::capability::{AMIGA_CD32, CapabilityStatus, capability_rows};
+use super::capability::{AMIGA_CD32, CapabilityStatus, SATURN, capability_rows};
 use super::disc_zip::{DiscSetInspection, DiscSetLimits, DiscSetRefusal, inspect_disc_zip};
 use super::model::{
     ActionEffect, ActionKind, ActionPerformer, Blocking, Confidence, Evidence, EvidenceSource,
@@ -152,7 +152,14 @@ pub fn may_apply(path: &Path, platform_id: Option<&str>) -> bool {
 
 /// True when the engine's validated preparation is the one for this file.
 pub fn preparation_may_apply(path: &Path, platform_id: Option<&str>) -> bool {
-    platform_id == Some(AMIGA_CD32) && extension_of(path) == "zip"
+    matches!(platform_id, Some(AMIGA_CD32 | SATURN)) && extension_of(path) == "zip"
+}
+
+/// Whether several games of this kind may be prepared in one run. Saturn discs
+/// are prepared one at a time, when the person chooses that game: their ZIPs
+/// are large and may be in a remote-backed folder.
+pub fn bulk_preparation_may_apply(path: &Path, platform_id: Option<&str>) -> bool {
+    platform_id == Some(AMIGA_CD32) && preparation_may_apply(path, platform_id)
 }
 
 pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> RecoveryReport {
@@ -201,19 +208,26 @@ pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> Rec
                     .as_ref()
                     .filter(|listed| listed.state == SetState::Ready)
                     .and_then(|listed| listed.summary.clone())
+                    .filter(|summary| Some(summary.platform_id.as_str()) == platform)
                     .filter(|summary| {
                         linked
                             .as_ref()
                             .is_some_and(|linked| linked.set_id == summary.set_id)
                     });
                 let identical_copy_exists = ready.is_none()
-                    && listed
-                        .as_ref()
-                        .is_some_and(|listed| listed.state == SetState::Ready);
+                    && listed.as_ref().is_some_and(|listed| {
+                        listed.state == SetState::Ready
+                            && listed.summary.as_ref().is_some_and(|summary| {
+                                Some(summary.platform_id.as_str()) == platform
+                            })
+                    });
+                let plays_directly = platform == Some(SATURN)
+                    && crate::archive_mount_stage::disc_plays_directly(&inspection);
                 findings.push(disc_set_finding(
                     &inspection,
                     ready.is_some(),
                     identical_copy_exists,
+                    plays_directly,
                 ));
                 relinkable = identical_copy_exists;
                 match listed {
@@ -224,7 +238,12 @@ pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> Rec
                     }) => match (state, summary) {
                         (SetState::Ready, Some(summary)) => {
                             if ready.is_some() {
-                                findings.push(prepared_ready_finding(&summary));
+                                findings.push(prepared_ready_finding(
+                                    &summary,
+                                    std::fs::symlink_metadata(&subject.path).is_ok_and(|m| {
+                                        super::prepared_media::metadata_is_weak(&subject.path, &m)
+                                    }),
+                                ));
                             } else {
                                 plan = Some(context.store.plan(&inspection));
                             }
@@ -253,7 +272,11 @@ pub fn diagnose(subject: &RecoverySubject, context: &RecoveryContext<'_>) -> Rec
                     findings.push(interrupted_finding(&interrupted.directory));
                 }
                 findings.push(system_finding(subject, ready.as_ref()));
-                findings.extend(cd32_route_findings(context.host, context.cancel));
+                if platform == Some(SATURN) {
+                    findings.extend(saturn_route_findings(context.host));
+                } else {
+                    findings.extend(cd32_route_findings(context.host, context.cancel));
+                }
                 prepared = ready;
             }
             Err(refusal) => findings.push(disc_refusal_finding(&refusal)),
@@ -419,6 +442,7 @@ fn disc_set_finding(
     inspection: &DiscSetInspection,
     already_prepared: bool,
     identical_copy_exists: bool,
+    plays_directly: bool,
 ) -> Finding {
     let tracks = inspection.sheet.track_count();
     let audio = inspection.audio_track_files();
@@ -492,15 +516,18 @@ fn disc_set_finding(
     Finding {
         code: FindingCode::DiscSetInsideZip,
         title: "This CD game is stored inside a ZIP".into(),
-        explanation:
+        explanation: if plays_directly {
+            "This disc is small enough that Play may be able to start it straight from its ZIP, if Ratarmount and native RetroArch are set up for it. A prepared copy is then optional."
+        } else {
             "The emulator needs the disc's cue sheet and track files as ordinary files next to each other. It cannot start them from inside a ZIP."
-                .into(),
+        }
+        .into(),
         confidence: if inspection.irregularities.is_empty() {
             Confidence::High
         } else {
             Confidence::Medium
         },
-        blocking: if already_prepared {
+        blocking: if already_prepared || plays_directly {
             Blocking::Nothing
         } else {
             Blocking::Launch
@@ -559,7 +586,10 @@ fn disc_refusal_finding(refusal: &DiscSetRefusal) -> Finding {
     }
 }
 
-fn prepared_ready_finding(summary: &super::prepared_media::PreparedSetSummary) -> Finding {
+fn prepared_ready_finding(
+    summary: &super::prepared_media::PreparedSetSummary,
+    weak_source: bool,
+) -> Finding {
     let mut evidence = vec![Evidence::new(
         EvidenceSource::PreparedReceipt,
         format!(
@@ -577,14 +607,28 @@ fn prepared_ready_finding(summary: &super::prepared_media::PreparedSetSummary) -
             ),
         ));
     }
+    let mut explanation = format!(
+        "EmuWiz prepared this disc earlier. The game starts from {}.",
+        summary.launch_path.display()
+    );
+    if weak_source {
+        explanation.push_str(
+            " This ZIP is on storage that cannot show whether a file was replaced. Its index (names, sizes and CRC-32) still matches the copy; its contents were not read again, so this is not a full verification. Play checks the index again.",
+        );
+    }
     Finding {
         code: FindingCode::PreparedCopyReady,
-        title: "A verified copy of the disc files is ready".into(),
-        explanation: format!(
-            "EmuWiz prepared this disc earlier. The game starts from {}.",
-            summary.launch_path.display()
-        ),
-        confidence: Confidence::High,
+        title: if weak_source {
+            "A prepared copy matches this ZIP's index".into()
+        } else {
+            "A verified copy of the disc files is ready".into()
+        },
+        explanation,
+        confidence: if weak_source {
+            Confidence::Medium
+        } else {
+            Confidence::High
+        },
         blocking: Blocking::Nothing,
         evidence,
         actions: vec![
@@ -666,13 +710,17 @@ fn system_finding(
 ) -> Finding {
     let source = subject.platform_source.as_deref();
     let folder_only = !matches!(source, Some("manual"));
+    let system = subject
+        .platform_id
+        .as_deref()
+        .map_or("a system", crate::platform::display_name_for);
     let mut evidence = vec![Evidence::new(
         EvidenceSource::Catalogue,
         match source {
             Some(source) => {
-                format!("The library records Amiga CD32 for this file (source: {source})")
+                format!("The library records {system} for this file (source: {source})")
             }
-            None => "The library records Amiga CD32 for this file".to_string(),
+            None => format!("The library records {system} for this file"),
         },
     )];
     let mut confidence = if folder_only {
@@ -680,7 +728,15 @@ fn system_finding(
     } else {
         Confidence::Medium
     };
-    if let Some(disc) = prepared.and_then(|summary| summary.disc.as_ref()) {
+    if subject.platform_id.as_deref() == Some(SATURN) {
+        if prepared.is_some() {
+            evidence.push(Evidence::new(
+                EvidenceSource::DiscStructure,
+                "The prepared disc's own header is the Sega Saturn one; a copy without it is never published",
+            ));
+            confidence = confidence.max(Confidence::Medium);
+        }
+    } else if let Some(disc) = prepared.and_then(|summary| summary.disc.as_ref()) {
         if disc.system_identifier.eq_ignore_ascii_case("CDTV") {
             evidence.push(Evidence::new(
                 EvidenceSource::DiscStructure,
@@ -737,6 +793,136 @@ fn firmware_sha1(path: &Path, cancel: &AtomicBool) -> Option<(u64, String)> {
     )
     .ok()?;
     Some((hashed.bytes_read, hashed.hashes.sha1))
+}
+
+/// RetroArch cores that run Saturn discs. Which one is used is the person's
+/// own choice in Emulator Setup; this engine ranks none of them.
+const SATURN_CORE_STEMS: &[&str] = &["mednafen_saturn", "kronos", "yabasanshiro", "yabause"];
+/// Beetle Saturn needs the BIOS of the disc's region: either file may be it.
+const SATURN_FIRMWARE: &[&str] = &["sega_101.bin", "mpr-17933.bin"];
+
+fn saturn_route_findings(host: &HostFacts) -> Vec<Finding> {
+    let found: Vec<(&RetroArchHost, &str)> = host
+        .retroarch
+        .iter()
+        .flat_map(|installation| {
+            installation
+                .core_stems
+                .iter()
+                .filter(|stem| SATURN_CORE_STEMS.contains(&stem.as_str()))
+                .map(move |stem| (installation, stem.as_str()))
+        })
+        .collect();
+    if found.is_empty() {
+        return vec![Finding {
+            code: FindingCode::EmulatorRouteMissing,
+            title: "No installed emulator can run Saturn discs".into(),
+            explanation: if host.retroarch_discovered {
+                "EmuWiz starts Saturn discs with a RetroArch Saturn core. No RetroArch installation EmuWiz can start has one.".into()
+            } else {
+                "EmuWiz could not look for RetroArch on this machine, so it cannot tell whether a Saturn core is installed.".into()
+            },
+            confidence: if host.retroarch_discovered {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+            blocking: Blocking::Launch,
+            evidence: vec![Evidence::new(
+                EvidenceSource::EmulatorInventory,
+                format!(
+                    "{} RetroArch installation(s) found; none lists a Saturn core",
+                    host.retroarch.len()
+                ),
+            )],
+            actions: vec![ProposedAction::new(
+                ActionKind::InstallEmulatorCore,
+                ActionEffect::ChangesExistingState,
+                ActionPerformer::Person,
+                "Install a RetroArch Saturn core",
+                "Install it with RetroArch's own Core Downloader or your package manager. EmuWiz does not download it for you here.",
+            )],
+        }];
+    }
+    let mut findings = vec![Finding {
+        code: FindingCode::EmulatorRouteAvailable,
+        title: "A RetroArch Saturn core is installed".into(),
+        explanation: "EmuWiz starts the disc with the Saturn core you choose in Emulator Setup."
+            .into(),
+        confidence: Confidence::High,
+        blocking: Blocking::Nothing,
+        evidence: found
+            .iter()
+            .map(|(installation, stem)| {
+                Evidence::new(
+                    EvidenceSource::EmulatorInventory,
+                    format!("{} lists the core \"{stem}\"", installation.label),
+                )
+            })
+            .collect(),
+        actions: Vec::new(),
+    }];
+    // Beside each installation that has Beetle Saturn, if any has it.
+    let has_beetle = found.iter().any(|(_, stem)| *stem == "mednafen_saturn");
+    let present = found
+        .iter()
+        .filter(|(_, stem)| !has_beetle || *stem == "mednafen_saturn")
+        .find_map(|(installation, _)| {
+            let system = installation.system_directory.as_deref()?;
+            SATURN_FIRMWARE
+                .iter()
+                .map(|name| system.join(name))
+                .find(|path| path.is_file())
+        });
+    let folder_known = found
+        .iter()
+        .any(|(installation, _)| installation.system_directory.is_some());
+    // Only Beetle Saturn cannot start without a BIOS file; the Launch page
+    // checks the chosen core's own firmware list in any case.
+    let only_beetle = found.iter().all(|(_, stem)| *stem == "mednafen_saturn");
+    findings.push(match present {
+        Some(path) => Finding {
+            code: FindingCode::FirmwarePresent,
+            title: "A Saturn BIOS file is in place".into(),
+            explanation: "Beetle Saturn also needs it to match the disc's region, which the Launch page and the core decide."
+                .into(),
+            confidence: Confidence::Medium,
+            blocking: Blocking::Nothing,
+            evidence: vec![Evidence::new(
+                EvidenceSource::FirmwareFile,
+                format!("{} is present", path.display()),
+            )],
+            actions: Vec::new(),
+        },
+        None => Finding {
+            code: FindingCode::FirmwareMissing,
+            title: "No Saturn BIOS file was found".into(),
+            explanation: "Beetle Saturn needs sega_101.bin (Japan) or mpr-17933.bin (North America and Europe) in RetroArch's system folder."
+                .into(),
+            confidence: if folder_known {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+            blocking: if only_beetle && folder_known {
+                Blocking::Launch
+            } else {
+                Blocking::Nothing
+            },
+            evidence: vec![Evidence::new(
+                EvidenceSource::FirmwareFile,
+                "Neither file is in a known RetroArch system folder",
+            )],
+            actions: vec![ProposedAction::new(
+                ActionKind::AddOwnFirmware,
+                ActionEffect::ChangesExistingState,
+                ActionPerformer::Person,
+                "Add your own firmware file",
+                "Copy the BIOS dumped from your own Saturn into RetroArch's system folder under exactly that name. EmuWiz never downloads firmware.",
+            )],
+        },
+    });
+    findings
 }
 
 fn cd32_route_findings(host: &HostFacts, cancel: &AtomicBool) -> Vec<Finding> {

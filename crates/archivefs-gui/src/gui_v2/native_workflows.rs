@@ -7,6 +7,10 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod interrupted_installs;
+#[cfg(test)]
+mod interrupted_installs_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
 mod cemu_stop_tests;
@@ -38,6 +42,7 @@ use super::{
     launch_readiness_summary::{self, ReadinessAction, ReadinessFreshness},
     routes::{Route, Section},
 };
+use crate::emulator_setup::firmware_answers::LaunchAnswer;
 use crate::{
     ArchiveFsApp, DolphinLocalProfilesState, FlycastProfilesState, LoadState,
     Pcsx2FirmwareEvidenceState, Pcsx2LaunchProfilesState, RetroArchProfilesState, app_polling,
@@ -63,6 +68,7 @@ pub(super) struct NativeWorkflows {
     romm_title_setting_error: Option<String>,
     romm_title_token_draft: Option<String>,
     native_romm: native_romm::State,
+    interrupted_installs: interrupted_installs::State,
     selected: Option<PathBuf>,
     catalogue_identity_report: Option<archivefs_core::game_identity::GameIdentityReport>,
     selected_game: Option<i64>,
@@ -87,6 +93,18 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The pending Play waits on the card it was pressed on, not on the
+    /// Launch page: only its BIOS check is unfinished.
+    pending_on_card: bool,
+    /// When the Play being answered was pressed, and for which game: its BIOS
+    /// answers are verified after that.
+    play_asked: Option<(i64, std::time::Instant)>,
+    /// The last answer to Play was that its BIOS check is still running.
+    waiting_for_bios: bool,
+    /// The game whose Play was refused because its BIOS check never answered.
+    play_check_failed: Option<i64>,
+    /// A Play that waited on its card was refused: its game, and the pass.
+    card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
     /// thread, so Sources shows real history while the full library snapshot
     /// is still loading.
@@ -544,6 +562,7 @@ impl NativeWorkflows {
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
+            interrupted_installs: Default::default(),
             native_romm: native_romm::State::default(),
             selected: None,
             catalogue_identity_report: None,
@@ -559,6 +578,11 @@ impl NativeWorkflows {
             launch_attempts: Default::default(),
             shown_readiness: None,
             pending_play: None,
+            pending_on_card: false,
+            play_asked: None,
+            waiting_for_bios: false,
+            play_check_failed: None,
+            card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             launch_input_memo: Default::default(),
@@ -705,7 +729,7 @@ impl NativeWorkflows {
     /// nothing unless such a job exists.
     fn observe_readiness_activity_now(&mut self, activity: &mut Activity) {
         if self.readiness_job.is_some() {
-            let input = self.launch_input();
+            let input = self.launch_input_to_show();
             self.observe_readiness_activity(activity, &input);
         }
     }
@@ -800,7 +824,7 @@ impl NativeWorkflows {
             .show(ui, Some(path));
         self.start_launch_readiness(ui.ctx());
 
-        let input = self.launch_input();
+        let input = self.launch_input_to_show();
         // A folder guess or no system at all: the person picks the system for
         // one try (or remembers it); see `unverified_media`.
         let folder_only = matches!(
@@ -879,23 +903,27 @@ impl NativeWorkflows {
         // A Play pressed while the plan was still loading waits, however long
         // the checks take, only while this game's Launch page stays on screen;
         // it can never fire on a later visit or for another game.
-        let pass = ui.ctx().cumulative_pass_nr();
-        if pending_play_is_live(self.pending_play, game_id, pass) {
-            match self.try_play(game_id) {
-                PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
-                PlayOutcome::Waiting => {
-                    self.pending_play = Some((game_id, pass));
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                }
-            }
-        } else {
-            self.pending_play = None;
-        }
+        self.pending_on_card = false;
+        self.continue_pending_play(ui.ctx(), game_id);
+        let play_waiting = self.play_pending() == Some(game_id);
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
             ui.label("Choose an emulator, review its readiness, then launch. EmuWiz will refuse unsafe or incomplete media.");
             show_three_ds_retail_identity(ui, self.catalogue_identity_report.as_ref());
+            if play_waiting && self.play_waits_for_bios() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(CHECKING_BIOS);
+                });
+            }
+            if self.play_check_failed == Some(game_id) {
+                crate::ui::components::banner(
+                    ui,
+                    "The BIOS check did not finish",
+                    "The game was not started. Press Play to check again.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+            }
             if readiness_error.is_some() {
                 crate::ui::components::banner(
                     ui,
@@ -984,6 +1012,11 @@ impl NativeWorkflows {
                     && !trial_systems.iter().any(|system| {
                         crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
+                            || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
+                                path, system,
+                            )
+                            || crate::emulator_setup::prepared_media::for_game(path, Some(system))
+                                .is_some()
                     })
                 {
                     ui.label(ARCHIVE_TRY_NOTE);
@@ -1321,6 +1354,7 @@ impl NativeWorkflows {
         self.select(path);
         self.start_launch_readiness_with(context, checksum);
         let input = self.shown_launch_input().input;
+        self.continue_card_play(context, game_id);
         let error = self.readiness_error();
         let freshness = if error.is_some() {
             ReadinessFreshness::Stale
@@ -1358,6 +1392,9 @@ impl NativeWorkflows {
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
         }
+        if self.play_pending() == Some(game_id) && self.play_waits_for_bios() {
+            summary.warnings.insert(0, CHECKING_BIOS.into());
+        }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
         (summary, input)
     }
@@ -1379,9 +1416,21 @@ impl NativeWorkflows {
             // Play launches. The Launch page is only the fallback for a plan
             // that is still loading, needs an emulator choice, or is blocked.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
-            if self.try_play(game_id) == PlayOutcome::Started {
-                self.pending_play = None;
-                return None;
+            self.pending_on_card = false;
+            self.play_asked = Some((game_id, std::time::Instant::now()));
+            self.play_check_failed = None;
+            match self.try_play(game_id) {
+                PlayOutcome::Started => {
+                    self.pending_play = None;
+                    return None;
+                }
+                // Only the BIOS check is unfinished: wait where it was pressed.
+                PlayOutcome::Waiting if self.play_waits_for_bios() => {
+                    self.pending_on_card = true;
+                    context.request_repaint_after(PLAY_WAIT_REPAINT);
+                    return None;
+                }
+                PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
         }
         route_for_action(action, game_id)
@@ -1398,8 +1447,28 @@ impl NativeWorkflows {
             // Never swallow Play: the Launch page says a launch is running.
             return PlayOutcome::Blocked;
         }
-        match launch_readiness_page::gamer_play_action(&self.launch_input()) {
+        let asked = match self.play_asked {
+            Some((game, asked)) if game == game_id => asked,
+            _ => std::time::Instant::now(),
+        };
+        self.play_asked = Some((game_id, asked));
+        let (input, firmware) = self.play_input(asked);
+        self.waiting_for_bios = false;
+        match firmware {
+            LaunchAnswer::Current => {}
+            LaunchAnswer::Pending => {
+                self.waiting_for_bios = true;
+                return PlayOutcome::Waiting;
+            }
+            LaunchAnswer::Failed => {
+                self.play_asked = None;
+                self.play_check_failed = Some(game_id);
+                return PlayOutcome::Blocked;
+            }
+        }
+        match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
+                self.play_asked = None;
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1414,8 +1483,65 @@ impl NativeWorkflows {
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
                 PlayOutcome::Waiting
             }
-            GamerPlayAction::BlockedTyped(_) => PlayOutcome::Blocked,
+            GamerPlayAction::BlockedTyped(_) => {
+                self.play_asked = None;
+                PlayOutcome::Blocked
+            }
         }
+    }
+
+    /// Only a running BIOS check keeps the pending Play waiting.
+    pub(super) fn play_waits_for_bios(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_bios
+    }
+
+    /// Answers a pending Play again while the page it waits on is drawn, and
+    /// drops it otherwise (see [`pending_play_is_live`]).
+    fn continue_pending_play(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<PlayOutcome> {
+        let pass = context.cumulative_pass_nr();
+        if !pending_play_is_live(self.pending_play, game_id, pass) {
+            self.pending_play = None;
+            return None;
+        }
+        let outcome = self.try_play(game_id);
+        match outcome {
+            PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
+            PlayOutcome::Waiting => {
+                self.pending_play = Some((game_id, pass));
+                context.request_repaint_after(PLAY_WAIT_REPAINT);
+            }
+        }
+        Some(outcome)
+    }
+
+    /// The same for a Play that waits on its own card. A refusal opens the
+    /// Launch page, as a refusal at the press does.
+    fn continue_card_play(&mut self, context: &egui::Context, game_id: i64) {
+        if !self.pending_on_card || self.play_pending() != Some(game_id) {
+            return;
+        }
+        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked) {
+            self.card_play_refused = Some((game_id, context.cumulative_pass_nr()));
+        }
+        if self.pending_play.is_none() {
+            self.pending_on_card = false;
+        }
+    }
+
+    /// Where a Play that waited on its card and was refused goes, once.
+    pub(super) fn take_card_play_route(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<Route> {
+        let (game, pass) = self.card_play_refused.take()?;
+        (game == game_id && context.cumulative_pass_nr() <= pass + 2)
+            .then(|| route_for_action(ReadinessAction::Play, game))
+            .flatten()
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
@@ -1588,7 +1714,7 @@ impl NativeWorkflows {
         }
         let launch_readiness_page::LaunchReadinessInput::Plan {
             plan, retroarch, ..
-        } = self.launch_input()
+        } = self.launch_input_to_show()
         else {
             // RetroArch discovery itself refused (for example an unusable
             // saved installation): say so rather than "not ready".
@@ -4368,14 +4494,44 @@ impl NativeWorkflows {
         }
     }
 
-    /// A launch input built now. Everything that starts or authorises a
-    /// launch (Play, the Launch page, the bezel preview) uses this and never
-    /// the drawing memo. Its BIOS answers are fresh ones, never ones held for
-    /// drawing.
+    /// A launch input built now, with BIOS answers computed here if they are
+    /// not fresh. For tests: the interface never asks for this one.
+    #[cfg(test)]
     fn launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
         self.launch_input_memo.fresh(|| self.build_launch_input())
     }
 
+    /// What Play decides on, built now and never remembered: its BIOS answers
+    /// are verified since `asked`, off this thread, or still pending.
+    fn play_input(
+        &self,
+        asked: std::time::Instant,
+    ) -> (launch_readiness_page::LaunchReadinessInput, LaunchAnswer) {
+        let live = match &self.app.state {
+            LoadState::Ready(data) => Some(data.as_ref()),
+            LoadState::Loading { previous, .. } => previous.as_deref(),
+            LoadState::Error(_) => None,
+        };
+        let mut firmware = LaunchAnswer::Current;
+        let input = self.launch_input_memo.fresh(|| {
+            let (input, answer) = self.app.build_play_readiness_input(live, asked);
+            firmware = answer;
+            input
+        });
+        (input, firmware)
+    }
+
+    /// A launch input built now for the Launch page and the bezel preview.
+    /// Its BIOS answers may be held ones being verified again off this
+    /// thread. A launch button pressed there hands its request to the
+    /// launch's own worker, whose core preflight verifies the BIOS again
+    /// before anything is started.
+    fn launch_input_to_show(&self) -> launch_readiness_page::LaunchReadinessInput {
+        self.launch_input_memo
+            .fresh(|| self.build_shown_launch_input())
+    }
+
+    #[cfg(test)]
     fn build_launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
@@ -5812,6 +5968,13 @@ fn saved_sources_from(
         health: database.source_health(&roots).unwrap_or_default(),
     })
 }
+
+/// Shown while only the BIOS check keeps Play waiting.
+const CHECKING_BIOS: &str =
+    "Checking the BIOS file. The game starts by itself when the check passes.";
+
+/// How soon a waiting Play is looked at again.
+const PLAY_WAIT_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Only checks still running keep a pending Play waiting. Anything that needs
 /// the player (a choice, "Try anyway", setup) or refuses is a definite answer:

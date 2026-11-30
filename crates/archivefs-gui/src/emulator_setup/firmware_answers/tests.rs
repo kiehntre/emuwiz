@@ -667,3 +667,113 @@ fn no_profiles_means_no_answers_and_no_work() {
     }
     assert_eq!((cache.computed(), cache.refreshes()), (0, 0));
 }
+
+/// #486: what Play asks for. Nothing is ever read on the asking thread.
+fn ask_play(
+    cache: &FirmwareAnswerCache<Answer>,
+    profiles: &Vec<Profile>,
+    asked: Instant,
+    now: Instant,
+) -> (LaunchAnswer, Vec<Answer>) {
+    cache.begin_launch();
+    let answers = ask_as(
+        FirmwareUse::Launch { asked },
+        cache,
+        profiles,
+        &Vec::new(),
+        now,
+    );
+    (cache.launch_answer(), answers)
+}
+
+#[test]
+fn play_waits_for_an_answer_verified_since_it_was_pressed() {
+    let dir = folder("play");
+    let profiles = vec![Profile {
+        folder: dir.clone(),
+    }];
+    let cache = FirmwareAnswerCache::with_settled_files();
+    let here = std::thread::current().id();
+    let start = Instant::now();
+    // Nothing held at all: still not read here.
+    let (answer, none) = ask_play(&cache, &profiles, start, start);
+    assert_eq!((answer, none.len()), (LaunchAnswer::Pending, 0));
+    cache.settle();
+    let (answer, first) = ask_play(&cache, &profiles, start, start + Duration::from_secs(30));
+    // However long the check took, it was asked for after the press.
+    assert_eq!(answer, LaunchAnswer::Current);
+    assert_eq!(texts(&first), vec!["missing/"]);
+    assert_ne!(first[0].1, here);
+
+    // A held "missing" never refuses, and a held "there" never starts: the
+    // file changed, so a later press waits for what is there now.
+    for (content, expected) in [("one", "one/"), ("replaced", "replaced/")] {
+        std::fs::write(dir.join("bios.bin"), content).unwrap();
+        let pressed = Instant::now() + Duration::from_secs(60 + 60 * content.len() as u64);
+        let (answer, _) = ask_play(&cache, &profiles, pressed, pressed);
+        assert_eq!(answer, LaunchAnswer::Pending);
+        cache.settle();
+        let (answer, now) = ask_play(&cache, &profiles, pressed, pressed);
+        assert_eq!(answer, LaunchAnswer::Current);
+        assert_eq!(texts(&now), vec![expected]);
+        assert_ne!(now[0].1, here, "verified off this thread");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn play_reuses_an_answer_that_is_still_fresh() {
+    let dir = folder("play-fresh");
+    std::fs::write(dir.join("bios.bin"), "one").unwrap();
+    let profiles = vec![Profile {
+        folder: dir.clone(),
+    }];
+    let cache = FirmwareAnswerCache::with_settled_files();
+    let start = Instant::now();
+    ask_fresh(&cache, &profiles, &Vec::new(), start);
+    let pressed = start + Duration::from_secs(1);
+    let (answer, _) = ask_play(&cache, &profiles, pressed, pressed);
+    assert_eq!(answer, LaunchAnswer::Current);
+    assert_eq!((cache.computed(), cache.refreshes()), (1, 0));
+    // Recheck makes even a fresh answer unusable.
+    cache.verify_again();
+    let (answer, _) = ask_play(&cache, &profiles, pressed, pressed);
+    assert_eq!(answer, LaunchAnswer::Pending);
+    cache.settle();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn play_is_told_when_the_verification_dies_and_the_next_press_tries_again() {
+    let dir = folder("play-dies");
+    let profiles = vec![Profile {
+        folder: dir.clone(),
+    }];
+    let cache = FirmwareAnswerCache::<String>::with_settled_files();
+    let ask = |asked: Instant, die: bool| {
+        cache.begin_launch();
+        cache.answers(
+            FirmwareUse::Launch { asked },
+            &profiles,
+            asked,
+            |index| vec![profiles[index].folder.clone()],
+            move || {
+                move |_: usize| -> String {
+                    assert!(!die, "the verification dies");
+                    "there".into()
+                }
+            },
+        );
+        cache.launch_answer()
+    };
+    let pressed = Instant::now();
+    assert_eq!(ask(pressed, true), LaunchAnswer::Pending);
+    cache.settle();
+    assert_eq!(ask(pressed, true), LaunchAnswer::Failed);
+    assert_eq!(cache.refreshes(), 1, "not tried for ever");
+    let again = pressed + Duration::from_secs(5);
+    assert_eq!(ask(again, false), LaunchAnswer::Pending);
+    cache.settle();
+    assert_eq!(ask(again, false), LaunchAnswer::Current);
+    let _ = std::fs::remove_dir_all(dir);
+}

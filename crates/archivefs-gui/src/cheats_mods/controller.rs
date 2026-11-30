@@ -2247,6 +2247,18 @@ impl ArchiveFsApp {
                         ),
                     )
                 }
+                SharedInterruptedApplyOutcome::NeedsReview if recovery.root_unavailable => {
+                    review += 1;
+                    (
+                        ActivityOutcome::Failed,
+                        format!(
+                            "An interrupted install ({}) cannot be checked: {}. Nothing was changed. This is reported at every start until you review it and set it aside in Blue's History, under Interrupted installs. Its record is {}.",
+                            recovery.operation_id,
+                            recovery.detail,
+                            recovery.pending_journal_path.display
+                        ),
+                    )
+                }
                 SharedInterruptedApplyOutcome::NeedsReview => {
                     review += 1;
                     (

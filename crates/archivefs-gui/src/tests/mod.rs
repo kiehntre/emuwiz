@@ -255,7 +255,7 @@ mod platform_shelf_and_library_shell;
 mod selected;
 mod selected_context_and_bsfree;
 mod selected_page_mount_removal;
-mod startup_shared_recovery;
+pub(crate) mod startup_shared_recovery;
 mod transactions;
 
 // -- Hoisted shared test fixtures ------------------------------------
