@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::dat::archive::ArchiveRunBudget;
 use crate::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_LOGICAL_BYTES};
 use crate::dat::archive::zip::ZipArchiveSource;
+use crate::dat::archive::{ArchiveMemberSource, ArchiveRunBudget};
 use crate::identity_source::hashing::{FileFingerprint, HashRefusal, hash_file};
 use crate::ingestion::content_registry::{ContentKind, content_kind_for_extension};
 use crate::job_progress::ProgressReporter;
