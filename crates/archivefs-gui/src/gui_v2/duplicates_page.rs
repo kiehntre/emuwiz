@@ -28,7 +28,7 @@ pub(super) const PAGE_SIZE: usize = 25;
 const IGNORE_FILE: &str = "duplicate-review.json";
 const IGNORE_VERSION: u32 = 1;
 /// Systems whose file names are part of a set's identity.
-const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
+pub(super) const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
 
 // --- building the report (worker thread) -------------------------------------
 
@@ -613,6 +613,7 @@ impl App {
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         self.duplicates_hero(ui);
         self.equivalent_duplicates_section(ui);
+        self.zip_loose_section(ui);
         ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
         self.duplicate_repair_status(ui);
         let Some(report) = self.duplicate_report.take() else {
@@ -936,7 +937,7 @@ impl App {
 }
 
 /// The page to go to, when one was picked.
-fn pager(ui: &mut egui::Ui, page: usize, total: usize) -> Option<usize> {
+pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize) -> Option<usize> {
     let pages = total.div_ceil(PAGE_SIZE);
     if pages < 2 {
         return None;

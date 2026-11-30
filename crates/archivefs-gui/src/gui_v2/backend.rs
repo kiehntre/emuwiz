@@ -169,6 +169,10 @@ pub(super) enum Command {
         cancel: Arc<AtomicBool>,
     },
     LoadRepairHistory,
+    ZipLooseScan {
+        games: Vec<Game>,
+        cancel: Arc<AtomicBool>,
+    },
     EquivalentScan {
         kind: super::equivalent_duplicates::EquivalentKind,
         cancel: Arc<AtomicBool>,
@@ -324,6 +328,7 @@ pub(super) enum Payload {
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     },
+    ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
     EquivalentApplied(Box<DuplicateRepairRecord>),
     StorageReview(Box<super::storage_review::StorageReview>),
@@ -624,6 +629,15 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
             Ok(Payload::Done)
+        }
+        Command::ZipLooseScan { games, cancel } => {
+            let mut send = |progress| {
+                let _ = answers.send(Event::Progress { id, progress });
+            };
+            let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
+            Ok(Payload::ZipLooseScan(Box::new(
+                super::zip_loose_duplicates::scan(&games, &cancel, &mut reporter)?,
+            )))
         }
         Command::EquivalentScan { kind, cancel } => Ok(Payload::EquivalentScan(Box::new(
             super::equivalent_duplicates::scan(kind, &cancel)?,

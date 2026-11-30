@@ -164,6 +164,7 @@ mod view_history_page;
 mod visual_pages;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
 use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageState};
@@ -2344,7 +2345,11 @@ impl App {
                                         ),
                                         activity::Settled::Done,
                                     );
+                                    // A fresh check changes no file, so the ZIP
+                                    // results beside it still stand.
+                                    let zips = std::mem::take(&mut self.equiv.zips);
                                     self.forget_duplicate_results();
+                                    self.equiv.zips = zips;
                                     self.duplicate_report = Some(report);
                                 }
                                 Payload::ProblemSummary(summary) => {
@@ -2378,6 +2383,9 @@ impl App {
                                     self.canonical_organisation_history = organisations;
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
+                                }
+                                Payload::ZipLooseScan(report) => {
+                                    self.zip_loose_scan_done(id, *report)
                                 }
                                 Payload::EquivalentScan(scan) => self.equivalent_scan_done(*scan),
                                 Payload::EquivalentApplied(record) => {
@@ -2560,6 +2568,7 @@ impl App {
                                 // Untracked jobs share id 0; the flag says ours was out.
                                 self.missing_receipts_failed();
                             }
+                            self.zip_loose_scan_failed(id, &error);
                             if self.equiv.job == Some(id) {
                                 self.equivalent_failed(&error);
                             }

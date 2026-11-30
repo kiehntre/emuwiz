@@ -1,0 +1,328 @@
+//! "ZIPs and loose files": the same game stored as a zip and unpacked. Core
+//! decides every match; this file schedules the check and explains the result.
+//! It only reports: nothing here chooses, moves or deletes a copy.
+use super::{
+    App, Route, Section,
+    activity::{CancelPolicy, Phase},
+    backend::Command,
+    duplicates_page::SET_NAMED_SYSTEMS,
+    equivalent_duplicates::bytes,
+    job_card::count,
+    library::Game,
+};
+use crate::ui::theme;
+use archivefs_core::repair::archive_loose_duplicate::{ArchiveLooseOutcome, NameAgreement};
+use archivefs_core::repair::archive_loose_scan::{
+    ArchiveLooseCandidate, ArchiveLooseMatch, ArchiveLooseScanReport, scan_archive_loose_copies,
+};
+use eframe::egui::{self, RichText};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+const TITLE: &str = "Comparing ZIPs with loose files";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Show {
+    #[default]
+    Same,
+    Labels,
+    Title,
+    Other,
+}
+
+impl Show {
+    const ALL: [Show; 4] = [Show::Same, Show::Labels, Show::Title, Show::Other];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Same => "Same game",
+            Self::Labels => "Different label",
+            Self::Title => "Different title",
+            Self::Other => "Other system or file type",
+        }
+    }
+    fn of(found: &ArchiveLooseMatch) -> Self {
+        match found.result.names {
+            NameAgreement::DifferentLabels => Self::Labels,
+            NameAgreement::DifferentTitle => Self::Title,
+            NameAgreement::SameName if found.is_potentially_redundant() => Self::Same,
+            NameAgreement::SameName => Self::Other,
+        }
+    }
+    fn why(self) -> &'static str {
+        match self {
+            Self::Same => {
+                "The ZIP holds exactly this file under the same name, for the same system."
+            }
+            Self::Labels => {
+                "The contents are identical, but the names state another region, revision, language or release. They are kept apart and not counted."
+            }
+            Self::Title => {
+                "The contents are identical, but the names give different titles. They are kept apart and not counted."
+            }
+            Self::Other => {
+                "The contents and names agree, but the copies are listed under different systems or have different file types. They are not counted."
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub report: Option<ArchiveLooseScanReport>,
+    pub job: Option<u64>,
+    pub error: Option<String>,
+    show: Show,
+    page: usize,
+}
+
+/// The library files worth comparing. Arcade sets depend on each other by
+/// name and preservation recordings are always kept, so neither is offered.
+fn candidates(games: &[Game]) -> Vec<ArchiveLooseCandidate> {
+    games
+        .iter()
+        .filter(|game| {
+            !game.is_preservation_only()
+                && !SET_NAMED_SYSTEMS.contains(&game.platform.as_str())
+                && game.archive.last_verified_missing_at.is_none()
+        })
+        .map(|game| ArchiveLooseCandidate {
+            path: game.archive.absolute_path.clone(),
+            system: game.platform.clone(),
+            saved_crc32: game
+                .saved_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.crc32.clone()),
+        })
+        .collect()
+}
+
+pub(super) fn scan(
+    games: &[Game],
+    cancel: &AtomicBool,
+    progress: &mut archivefs_core::job_progress::ProgressReporter<'_>,
+) -> Result<ArchiveLooseScanReport, String> {
+    scan_archive_loose_copies(&candidates(games), cancel, progress)
+        .map_err(|_| super::activity::CANCELLED.to_string())
+}
+
+impl App {
+    fn start_zip_loose_scan(&mut self) {
+        if self.equiv.zips.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue_with(
+            TITLE,
+            Route::Section(Section::Duplicates),
+            CancelPolicy::SafeNow,
+        );
+        let cancel = self.job_cancel_flag(id);
+        self.equiv.zips = State {
+            job: Some(id),
+            ..State::default()
+        };
+        self.send(
+            id,
+            Command::ZipLooseScan {
+                games: self.library.games.clone(),
+                cancel,
+            },
+        );
+    }
+
+    pub(super) fn zip_loose_scan_done(&mut self, id: u64, report: ArchiveLooseScanReport) {
+        // One that was dropped since describes files as they were.
+        if self.equiv.zips.job == Some(id) {
+            self.equiv.zips.job = None;
+            self.equiv.zips.report = Some(report);
+        }
+    }
+
+    pub(super) fn zip_loose_scan_failed(&mut self, id: u64, error: &str) {
+        if self.equiv.zips.job == Some(id) {
+            self.equiv.zips.job = None;
+            self.equiv.zips.error =
+                (error != super::activity::CANCELLED).then(|| error.to_string());
+        }
+    }
+
+    /// Files moved or the library changed: neither a result nor a check that
+    /// is still running describes them any more.
+    pub(super) fn forget_zip_loose_results(&mut self) {
+        if let Some(job) = self
+            .equiv
+            .zips
+            .job
+            .and_then(|id| self.activity.jobs.get(&id))
+        {
+            job.request_cancel();
+        }
+        self.equiv.zips = State::default();
+    }
+
+    pub(super) fn zip_loose_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("ZIPs and loose files");
+            ui.label("Finds games you have both in a ZIP and as a loose file. Every match is proven by reading both copies completely. This only reports: nothing is moved or deleted, and no copy is chosen for you.");
+            let running = self
+                .equiv
+                .zips
+                .job
+                .and_then(|id| self.activity.jobs.get(&id))
+                .filter(|job| job.phase != Phase::Complete);
+            if let Some(job) = running {
+                if super::job_card::show(ui, job, false).cancel {
+                    job.request_cancel();
+                }
+                return;
+            }
+            let again = self.equiv.zips.report.is_some();
+            let label = if again { "Check ZIPs again" } else { "Check ZIPs and loose files" };
+            let idle = self.equiv.zips.job.is_none();
+            if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+                self.start_zip_loose_scan();
+                return;
+            }
+            if let Some(error) = &self.equiv.zips.error {
+                ui.colored_label(
+                    theme::warning(ui),
+                    "The check could not finish. Nothing was changed; you can try again.",
+                );
+                crate::ui::components::technical_details(ui, "zip_loose_error", |ui| {
+                    ui.label(error);
+                });
+            }
+            zip_loose_results(ui, &mut self.equiv.zips);
+        });
+    }
+}
+
+fn zip_loose_results(ui: &mut egui::Ui, state: &mut State) {
+    let Some(report) = &state.report else {
+        return;
+    };
+    ui.label(format!(
+        "{} ZIPs and {} loose cartridge files examined · {} pairs compared completely",
+        count(report.zips_examined as u64),
+        count(report.loose_examined as u64),
+        count(report.compared as u64),
+    ));
+    let mut groups: [Vec<&ArchiveLooseMatch>; 4] = Default::default();
+    for found in &report.matches {
+        groups[Show::of(found) as usize].push(found);
+    }
+    let (zips, loose) = report.potential_bytes();
+    if !groups[Show::Same as usize].is_empty() {
+        ui.strong(format!(
+            "Possible saving: {} if you kept only the loose files, or {} if you kept only the ZIPs. It is one or the other, never both.",
+            bytes(zips),
+            bytes(loose)
+        ));
+        ui.label(
+            RichText::new("Counts only the \u{201c}Same game\u{201d} matches. EmuWiz does not move or remove any of these files.")
+                .color(theme::muted(ui)),
+        );
+    }
+    let left_out = [
+        (
+            report.zips_with_other_contents,
+            "ZIPs not holding exactly one plain file",
+        ),
+        (
+            report.left_alone,
+            "files outside this computer's own disks, or links",
+        ),
+        (report.unreadable, "files that could not be read"),
+        (
+            report.undecided.len(),
+            "pairs that looked alike but were not proven the same",
+        ),
+    ];
+    let left_out: Vec<String> = left_out
+        .iter()
+        .filter(|(number, _)| *number > 0)
+        .map(|(number, what)| format!("{} {what}", count(*number as u64)))
+        .collect();
+    if !left_out.is_empty() {
+        ui.label(format!("Not matched: {}", left_out.join(" · ")));
+    }
+    if report.matches.is_empty() {
+        ui.label("No game was found both in a ZIP and as a loose file.");
+        return;
+    }
+    let before = state.show;
+    ui.horizontal_wrapped(|ui| {
+        for show in Show::ALL {
+            let number = groups[show as usize].len() as u64;
+            let text = format!("{} ({})", show.label(), count(number));
+            ui.selectable_value(&mut state.show, show, text);
+        }
+    });
+    if state.show != before {
+        state.page = 0;
+    }
+    ui.label(state.show.why());
+    let rows = &groups[state.show as usize];
+    const PAGE: usize = super::duplicates_page::PAGE_SIZE;
+    for found in rows.iter().skip(state.page * PAGE).take(PAGE) {
+        let pair = &found.result.pair;
+        ui.push_id(("zip-loose", &pair.archive.path, &pair.loose.path), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                zip_loose_card(ui, found);
+            });
+        });
+    }
+    if let Some(page) = super::duplicates_page::pager(ui, state.page, rows.len()) {
+        state.page = page;
+    }
+}
+
+fn zip_loose_card(ui: &mut egui::Ui, found: &ArchiveLooseMatch) {
+    let pair = &found.result.pair;
+    let name = |path: &Path| {
+        path.file_stem().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    };
+    let title = name(&pair.archive.path);
+    ui.strong(match name(&pair.loose.path) {
+        other if other == title => title,
+        other => format!("{title}  /  {other}"),
+    });
+    for (kind, path, size, system) in [
+        (
+            "ZIP",
+            &pair.archive.path,
+            pair.archive.size_bytes,
+            &found.archive_system,
+        ),
+        (
+            "Loose file",
+            &pair.loose.path,
+            pair.loose.size_bytes,
+            &found.loose_system,
+        ),
+    ] {
+        ui.label(format!(
+            "{kind} · {system} · {} · {}",
+            bytes(size),
+            path.display()
+        ));
+    }
+    ui.collapsing("Details", |ui| {
+        if let Some(member) = &found.result.member {
+            ui.label(format!("File inside the ZIP: {member}"));
+        }
+        if let ArchiveLooseOutcome::SameContents { sha256, size_bytes } = &found.result.outcome {
+            ui.label(format!(
+                "{size_bytes} bytes, read completely from both copies"
+            ));
+            ui.monospace(format!("SHA-256 {sha256}"));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

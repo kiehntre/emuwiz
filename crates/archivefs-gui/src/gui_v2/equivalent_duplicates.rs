@@ -54,6 +54,7 @@ pub(super) enum EquivalentScan {
 pub(super) struct EquivalentState {
     pub optical: Option<OpticalEquivalentScanReport>,
     pub n64: Option<N64EquivalentScanReport>,
+    pub zips: super::zip_loose_duplicates::State,
     pub job: Option<u64>,
     pub selected: Option<(EquivalentKind, usize)>,
     pub confirm: bool,
