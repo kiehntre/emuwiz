@@ -383,6 +383,20 @@ fn there_is_no_network_and_no_host_processes() {
             .spawn()
             .unwrap(),
     );
+    // `spawn` returns once the program is loaded, which is a moment before
+    // its command line can be read. Wait for that, within a limit, so the
+    // looks below cannot run too early; they decide the test, not this.
+    let own_line = format!("/proc/{}/cmdline", outside.0.id());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read(&own_line)
+        .is_ok_and(|line| String::from_utf8_lossy(&line).contains(&marker))
+    {
+        assert!(
+            std::time::Instant::now() < limit,
+            "the outside process never showed its command line"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     // The same look as the sandboxed program takes, taken from out here,
     // does find it: the look can tell, and the process is there to be found.
     let seen_from_outside = || {
