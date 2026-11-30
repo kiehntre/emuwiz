@@ -236,3 +236,24 @@ fn the_save_state_warning_is_shown_before_and_at_confirmation() {
     assert!(scene.state.prepared.is_some());
     assert!(warned(&mut scene), "at the confirmation");
 }
+
+#[test]
+fn a_worker_that_dies_while_writing_is_never_called_unchanged() {
+    for (writing, expected) in [(true, Notice::Check), (false, Notice::NotDone)] {
+        let mut scene = scene();
+        opened(&mut scene);
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        scene.state.job = Some(receiver);
+        scene.state.writing = writing;
+        scene.state.poll(&scene.ctx.clone());
+        assert_eq!(scene.state.message.as_ref().unwrap().0, expected);
+        assert_eq!(
+            scene.state.job.is_some(),
+            writing,
+            "a write is looked at again"
+        );
+        wait(&mut scene);
+        assert!(scene.state.opened.is_some());
+    }
+}

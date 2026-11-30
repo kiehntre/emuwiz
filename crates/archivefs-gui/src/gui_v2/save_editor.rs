@@ -77,6 +77,8 @@ pub(super) struct State {
     started: bool,
     job: Option<Receiver<Outcome>>,
     busy: Option<&'static str>,
+    /// The running job may write the live save.
+    writing: bool,
     found: Found,
     opened: Option<Box<Opened>>,
     undo: Option<Box<SaveRestoreReceipt>>,
@@ -200,6 +202,7 @@ impl State {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
+        self.writing = self.job.is_none();
         self.start(ctx, "Backing up and replacing the save…", move || {
             Outcome::Applied(
                 commit::apply(&prepared, &dirs, now, &default_closure_observer())
@@ -213,6 +216,7 @@ impl State {
         let Some(receipt) = self.undo.clone() else {
             return;
         };
+        self.writing = self.job.is_none();
         self.start(ctx, "Putting the previous save back…", move || {
             Outcome::Undone(commit::undo(&receipt, &default_closure_observer()).map_err(failure))
         });
@@ -248,15 +252,20 @@ impl State {
             Err(TryRecvError::Disconnected) => {
                 self.job = None;
                 self.busy = None;
-                self.message = Some((
-                    Notice::NotDone,
-                    "The save worker stopped. Try again.".into(),
-                ));
+                if std::mem::take(&mut self.writing) {
+                    let stopped = "the save worker stopped".to_string();
+                    self.message = Some(failed_write("", (true, stopped)));
+                    self.reopen(ctx);
+                } else {
+                    let text = "The save worker stopped. Try again.".to_string();
+                    self.message = Some((Notice::NotDone, text));
+                }
                 return;
             }
         };
         self.job = None;
         self.busy = None;
+        self.writing = false;
         match outcome {
             Outcome::Found(found) => self.found = *found,
             Outcome::Opened(path, result, undo) => {
