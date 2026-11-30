@@ -248,7 +248,7 @@ fn candidates_are_kept_apart_from_verified_matches_and_a_system_can_be_chosen() 
     assert!(!page.contains("Unknown copy.md"));
     app.equiv.zips.show = Show::Unverified;
     let page = shown(&mut app, &context);
-    assert!(page.contains("Unknown copy.md") && page.contains("was not read"));
+    assert!(page.contains("Unknown copy.md") && page.contains("Not read: no checksum"));
     let zips = &mut app.equiv.zips;
     let results = zips.shown.as_mut().unwrap();
     let all = results.saving;
