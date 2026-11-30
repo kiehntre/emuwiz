@@ -63,7 +63,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-
 use crate::content_detector::ContentDetector;
 use crate::content_detector::stream_probe::{MAX_COMPLETE_INPUT_BYTES, probe_content_stream};
 use crate::content_evidence::{ContentEvidence, ContentEvidenceKind, observe_content_evidence};
