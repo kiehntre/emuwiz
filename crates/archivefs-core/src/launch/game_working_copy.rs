@@ -153,13 +153,25 @@ fn create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Replaces `path` whole, so a crash never leaves half a file.
-pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn whole(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let folder = path.parent().ok_or("no folder")?;
     let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
     file.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Replaces `path` whole, so a crash never leaves half a file.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file = whole(path, bytes)?;
     file.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// [`replace`] for a file that must not be there yet.
+pub(super) fn create_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file = whole(path, bytes)?;
+    file.persist_noclobber(path).map_err(|e| e.to_string())?;
     Ok(())
 }
 

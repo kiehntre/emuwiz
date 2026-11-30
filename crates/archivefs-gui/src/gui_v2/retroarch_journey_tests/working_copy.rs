@@ -17,6 +17,8 @@ const REAL_PLAY: &str = "EMUWIZ_REAL_PLAY";
 const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
 /// Where a real play leaves its screenshots.
 const REAL_KEEP: &str = "EMUWIZ_REAL_KEEP";
+/// `true` or `false`: RetroArch's `global_core_options` for a real PC-8801 play.
+const REAL_GLOBAL_OPTIONS: &str = "EMUWIZ_REAL_GLOBAL_OPTIONS";
 /// What to do in each play: `w<seconds>` waits, `s` takes a screenshot,
 /// `+key` holds and `-key` releases an X key, anything else is an X key
 /// pressed once (`k:` before a key of those names).
@@ -104,8 +106,12 @@ fn write_zip(path: &Path, case: &Case) {
 
 const WRITES_OFF: &str = "q88_save_to_disk_image = \"disabled\"\n";
 
-fn core_options(config: &Path) -> PathBuf {
-    config.parent().unwrap().join("config/QUASI88/QUASI88.opt")
+fn core_options(config: &Path, global: bool) -> PathBuf {
+    config.parent().unwrap().join(if global {
+        "retroarch-core-options.cfg"
+    } else {
+        "config/QUASI88/QUASI88.opt"
+    })
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -190,6 +196,14 @@ fn run(index: usize, real: Option<&Path>) {
             .unwrap();
     }
     let mut settings = fs::read_to_string(&fake.config).unwrap();
+    let global = std::env::var(REAL_GLOBAL_OPTIONS)
+        .ok()
+        .filter(|_| real.is_some() && case.core == "quasi88");
+    if let Some(value) = &global {
+        assert!(value == "true" || value == "false", "{value}");
+        settings.push_str(&format!("global_core_options = \"{value}\"\n"));
+    }
+    let global = global.as_deref() == Some("true");
     if real.is_some() {
         install_real(&root, &fake, case.core, &mut settings);
         real_info(&fake, case.core);
@@ -242,7 +256,7 @@ fn run(index: usize, real: Option<&Path>) {
     if case.core == "quasi88" {
         // Off for the core, as on a careful person's machine: EmuWiz turns it
         // on for the kept copy alone.
-        let options = core_options(&fake.config);
+        let options = core_options(&fake.config, global);
         fs::create_dir_all(options.parent().unwrap()).unwrap();
         fs::write(options, WRITES_OFF).unwrap();
     }
@@ -290,12 +304,26 @@ fn run(index: usize, real: Option<&Path>) {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("{text}");
+    if real.is_some() {
+        let settings = fs::read_to_string(&fake.config).unwrap();
+        let log = fs::read_to_string(root.join("logs/retroarch.log")).unwrap_or_default();
+        for line in settings
+            .lines()
+            .filter(|line| line.starts_with("global_core_options"))
+            .chain(
+                log.lines()
+                    .filter(|line| line.to_lowercase().contains("options")),
+            )
+        {
+            println!("{line}");
+        }
+    }
     assert_eq!(fs::read(&archive).unwrap(), before, "the archive changed");
     if case.core == "quasi88" {
-        let options = core_options(&fake.config);
+        let options = core_options(&fake.config, global);
         let shared = fs::read_to_string(&options).unwrap();
         assert!(shared.contains(WRITES_OFF.trim()), "{shared}");
-        let kept = fs::read_dir(options.parent().unwrap())
+        let kept = fs::read_dir(fake.config.parent().unwrap().join("config/QUASI88"))
             .unwrap()
             .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
             .filter(|text| text.contains("q88_save_to_disk_image = \"enabled\""))

@@ -6,10 +6,18 @@
 //! and a set's folder (`launch::game_working_copy`) is named by 24 digits of
 //! its own digest, which no library folder is. `retroarch.cfg`, the core's
 //! options and every other file are left as they are.
+//!
+//! RetroArch (1.21) reads that file instead of the core's options, not on top
+//! of them: an option missing from it gets the core's default, and RetroArch
+//! then saves every option there. One option alone cannot be overridden, so
+//! the file starts as a copy of the options in use. From then on it is
+//! independent: later changes to the core's options do not reach the set. It
+//! is made once and never written again; one that is already there and turns
+//! disk writes off is the person's choice, and Play is refused instead.
 
 use std::path::{Path, PathBuf};
 
-use super::game_working_copy::replace;
+use super::game_working_copy::create_whole as create;
 use crate::emulator_environment::HostReadOnlyFilesystem;
 use crate::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileRef, discover_retroarch_environment, resolve_configured_value,
@@ -113,36 +121,45 @@ fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), Stri
         && value(&text, OPTION).as_deref() != Some("enabled")
     {
         return Err(format!(
-            "what the game writes to its disks would be lost: RetroArch has options for this \
-             game alone ({}) with \"Save to disk image\" off",
+            "your saves would be lost: RetroArch's options for games named like this one ({}) do \
+             not turn \"Save to disk image\" on, and EmuWiz does not change them. Rename or move \
+             that file away and try again: EmuWiz then turns saving on for its private copy of \
+             the game only. Turning it on in that file is not advised, as it would also apply to \
+             an original disk of the same name",
             own.display()
         ));
     }
     let target = folder.join(format!("{set}.opt"));
-    let mut text = read(&target)?;
-    if text.is_none() {
-        // The core's other options stay what they are.
-        let mut files = Vec::new();
-        if !on("global_core_options", false) {
-            files.push(folder.join(format!("{CORE}.opt")));
-        }
-        files.push(
-            path_of("core_options_path")
-                .unwrap_or_else(|| parent.join("retroarch-core-options.cfg")),
-        );
-        for file in files {
-            text = read(&file)?;
-            if text.is_some() {
-                break;
-            }
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return match value(&read(&target)?.unwrap_or_default(), OPTION).as_deref() {
+            Some("enabled") => Ok(()),
+            _ => Err(format!(
+                "your saves would be lost: RetroArch's options for EmuWiz's private copy of this \
+                 game ({}) do not turn \"Save to disk image\" on, and EmuWiz does not change \
+                 options that are already there. With RetroArch closed, set {OPTION} = \
+                 \"enabled\" in that file, or rename it and EmuWiz will make a new one. That file \
+                 applies to the private copy only: your original game is never written. Leave the \
+                 option off in QUASI88's general options",
+                target.display()
+            )),
+        };
+    }
+    // The core's other options stay what they are.
+    let mut files = Vec::new();
+    if !on("global_core_options", false) {
+        files.push(folder.join(format!("{CORE}.opt")));
+    }
+    files.push(
+        path_of("core_options_path").unwrap_or_else(|| parent.join("retroarch-core-options.cfg")),
+    );
+    let mut text = None;
+    for file in files {
+        text = read(&file)?;
+        if text.is_some() {
+            break;
         }
     }
     let text = text.unwrap_or_default();
-    if value(&text, OPTION).as_deref() == Some("enabled")
-        && std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
-    {
-        return Ok(());
-    }
     let mut kept: String = text
         .strip_prefix('\u{feff}')
         .unwrap_or(&text)
@@ -157,7 +174,7 @@ fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), Stri
     kept.push_str(&format!("{OPTION} = \"enabled\"\n"));
     std::fs::create_dir_all(&folder)
         .map_err(|error| error.to_string())
-        .and_then(|()| replace(&target, kept.as_bytes()))
+        .and_then(|()| create(&target, kept.as_bytes()))
         .map_err(|error| {
             format!("disk writes could not be turned on for this game's private copy: {error}")
         })
@@ -214,17 +231,13 @@ mod tests {
         );
         assert_eq!(profile.text("config/QUASI88/QUASI88.opt").unwrap(), NO);
         assert_eq!(profile.text("retroarch.cfg").unwrap(), "");
-        // What RetroArch saved there since is kept, and writes stay on.
-        fs::write(
-            profile.0.path().join(&own),
-            "q88_cpu_clock = \"4\"\nq88_save_to_disk_image = \"disabled\"\n",
-        )
-        .unwrap();
+        // What RetroArch or the person saved there since is left alone, and
+        // so independent of the core's options.
+        let since =
+            "# mine\nother = \"1\"\nq88_cpu_clock = \"4\"\nq88_save_to_disk_image = \"enabled\"\n";
+        fs::write(profile.0.path().join(&own), since).unwrap();
         profile.enable(&started()).unwrap();
-        assert_eq!(
-            profile.text(&own).unwrap(),
-            "q88_cpu_clock = \"4\"\nq88_save_to_disk_image = \"enabled\"\n"
-        );
+        assert_eq!(profile.text(&own).unwrap(), since);
         // No options at all yet, and a folder of the user's choosing.
         let profile = Profile::new("rgui_config_directory = \"ROOT/elsewhere\"", &[]);
         profile.enable(&started()).unwrap();
@@ -255,8 +268,41 @@ mod tests {
         }
         let profile = Profile::new("game_specific_options = \"false\"", &[]);
         assert!(profile.enable(&started()).is_err());
+        // This file would apply to an original of that name too.
         let profile = Profile::new("", &[("config/QUASI88/Ys (Disk A).opt", NO)]);
-        assert!(profile.enable(&started()).is_err());
+        let refusal = profile.enable(&started()).unwrap_err();
+        assert!(refusal.contains("move that file away"), "{refusal}");
+        assert!(refusal.contains("is not advised"), "{refusal}");
+        assert_eq!(
+            profile.text("config/QUASI88/Ys (Disk A).opt").unwrap(),
+            NO
+        );
         assert!(profile.text(&format!("config/QUASI88/{SET}.opt")).is_none());
+    }
+
+    #[test]
+    fn options_already_there_for_the_set_are_never_changed() {
+        let own = format!("config/QUASI88/{SET}.opt");
+        for text in [NO, "q88_cpu_clock = \"8\"\n", ""] {
+            let profile = Profile::new("", &[(&own, text)]);
+            let refusal = profile.enable(&started()).unwrap_err();
+            assert!(refusal.contains(&own), "{refusal}");
+            assert!(
+                refusal.contains("set q88_save_to_disk_image = \"enabled\" in that file")
+                    && refusal.contains("private copy only: your original game is never written"),
+                "{refusal}"
+            );
+            assert_eq!(profile.text(&own).unwrap(), text);
+        }
+        // Nor one reached through a link, or a link that leads nowhere.
+        let profile = Profile::new("", &[("mine.opt", NO), ("config/QUASI88/QUASI88.opt", NO)]);
+        let link = profile.0.path().join(&own);
+        std::os::unix::fs::symlink(profile.0.path().join("mine.opt"), &link).unwrap();
+        assert!(profile.enable(&started()).is_err());
+        assert_eq!(profile.text("mine.opt").unwrap(), NO);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        assert!(profile.enable(&started()).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 }
