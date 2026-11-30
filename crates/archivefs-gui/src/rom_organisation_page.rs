@@ -92,6 +92,9 @@ pub(crate) struct RomOrganisationPageState {
     error: Option<String>,
     /// This error follows a run that may have changed files (not a plain refusal).
     error_after_changes: bool,
+    /// Why the held Undo cannot start as its files stand now (a disc set that
+    /// is not whole): Undo is then not offered until it is checked again.
+    undo_not_ready: Option<String>,
     /// The last apply stopped at a safe point because it was cancelled.
     stopped: bool,
     /// Set when the user asked to apply; holds the count awaiting a typed
@@ -275,6 +278,7 @@ impl RomOrganisationPageState {
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
+            undo_not_ready: None,
             // Shown as soon as the page opens, not only when an action is refused.
             error: applied_journal_unavailable,
             stopped: false,
@@ -437,6 +441,7 @@ impl RomOrganisationPageState {
     fn begin_outcome(&mut self) {
         self.error = None;
         self.error_after_changes = false;
+        self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
         self.last_rollback = None;
@@ -1302,7 +1307,7 @@ impl RomOrganisationPageState {
             && held_needs_recovery(held)
         {
             self.error = Some(format!(
-                "Transaction {} still needs recovery and holds this page. Resolve it first, then open {id} from History. Nothing was changed.",
+                "Transaction {} still needs recovery and holds this page. Nothing was changed. To resolve it, press Undo on this page: it retries only what is still in place and names any file that stops it. Put that file right and press Undo again. Then open {id} from History.",
                 held.transaction_id
             ));
             return;
@@ -1348,7 +1353,17 @@ impl RomOrganisationPageState {
             }
             return;
         }
+        self.undo_not_ready = organisation::disc_sets_not_ready_to_undo(&opened);
         self.applied = Some(opened);
+    }
+
+    /// Looks again at whether the held Undo could start. Changes nothing.
+    fn recheck_undo_ready(&mut self) {
+        self.undo_not_ready = self
+            .applied
+            .as_ref()
+            .and_then(archivefs_core::dat::rom_organisation::disc_sets_not_ready_to_undo);
+        self.reveal = true;
     }
 
     /// Rolls back the last applied transaction.
@@ -1368,6 +1383,7 @@ impl RomOrganisationPageState {
                 Some("There is no applied organisation to undo. Nothing was changed.".into());
             return;
         };
+        let before = transaction.clone();
         let journal = self.applied_journal.clone();
         let Some(master_root) = self.effective_root() else {
             self.applied = Some(transaction);
@@ -1445,9 +1461,12 @@ impl RomOrganisationPageState {
                 )
                 .and_then(|path| archivefs_core::dat::rename_apply::read_journal(&path).ok())
                 .filter(|recorded| recorded.transaction_id == transaction.transaction_id);
+                let refused_untouched = transaction == before && recorded.as_ref() == Some(&before);
                 self.applied = Some(recorded.unwrap_or(transaction));
                 self.error = Some(error);
-                self.error_after_changes = true;
+                // A refusal that left the journal exactly as it was started
+                // nothing, so it must not read as a half-finished Undo.
+                self.error_after_changes = !refused_untouched;
             }
         }
     }
@@ -1497,6 +1516,16 @@ fn held_needs_recovery(transaction: &archivefs_core::dat::rename_apply::RenameTr
             .entries
             .iter()
             .any(|entry| !matches!(entry.state, EntryState::Applied | EntryState::Skipped)),
+        // Every file is at one place or the other, recorded, and History can
+        // open the rest again: nothing here is lost or in flight.
+        TransactionState::RollingBack | TransactionState::RollbackFailed => {
+            transaction.entries.iter().any(|entry| {
+                !matches!(
+                    entry.state,
+                    EntryState::Applied | EntryState::RolledBack | EntryState::Skipped
+                )
+            })
+        }
         _ => true,
     }
 }
@@ -3118,6 +3147,7 @@ fn show_rom_organisation_page_with_options(
                 ui,
                 transaction,
                 !state.advanced_r2_selected
+                    && state.undo_not_ready.is_none()
                     && archivefs_core::dat::rom_organisation::undo_blocker(transaction).is_none(),
             );
         }
@@ -3190,6 +3220,28 @@ fn show_rom_organisation_page_with_options(
     }
     if state.applied.is_some()
         && undo_blocker.is_none()
+        && let Some(reason) = state.undo_not_ready.clone()
+    {
+        widgets::banner(
+            ui,
+            "Undo is not available yet",
+            &reason,
+            widgets::StatusTone::Blocked,
+        );
+        if widgets::action_button(
+            ui,
+            "Check again",
+            widgets::ActionStyle::Secondary,
+            !async_busy,
+        )
+        .clicked()
+        {
+            state.recheck_undo_ready();
+        }
+    }
+    if state.applied.is_some()
+        && undo_blocker.is_none()
+        && state.undo_not_ready.is_none()
         && !state.advanced_r2_selected
         && widgets::action_button(
             ui,
@@ -3209,7 +3261,11 @@ fn show_rom_organisation_page_with_options(
     }
     if state.pending_undo {
         match state.applied.as_ref() {
-            Some(transaction) if undo_blocker.is_none() && !state.advanced_r2_selected => {
+            Some(transaction)
+                if undo_blocker.is_none()
+                    && state.undo_not_ready.is_none()
+                    && !state.advanced_r2_selected =>
+            {
                 let confirmed = show_undo_confirmation(
                     ui,
                     transaction,
