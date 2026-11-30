@@ -1217,9 +1217,8 @@ mod tests {
     fn an_archive_that_cannot_be_looked_into_rules_no_system_out() {
         const PC_8801: &str = "NEC PC-8801";
         let packed: [u8; 41] = [
-            55, 122, 188, 175, 39, 28, 0, 2, 0, 152, 56, 117, 0, 0, 0, 0,
-            0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 22, 59, 168, 46,
-            23, 0, 0, 0, 0, 0, 0, 0, 0,
+            55, 122, 188, 175, 39, 28, 0, 2, 0, 152, 56, 117, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0,
+            0, 0, 0, 0, 22, 59, 168, 46, 23, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Anything.7z");

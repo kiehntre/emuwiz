@@ -12,7 +12,10 @@
 //! It is the route Amiga hard-disk games use ([`super::amiga_hdf_working_copy`]):
 //! made after every launch check, created once, never overwritten, never
 //! pruned, and reused so saves survive. The archive is never written.
-
+//!
+//! Not covered: a loose cartridge (a C64 `.crt` among them) and a loose X68000
+//! hard-disk image (`.hdf`) are started from the original, unprotected.
+//!
 //! A floppy game saves into its disks, so its whole set is kept the same way,
 //! whether it came out of an archive or is a loose disk:
 //!
@@ -587,38 +590,25 @@ mod tests {
         }
         writer.finish().unwrap();
         let before = fs::read(&source).unwrap();
-        assert_eq!(
-            zip_cartridge_member_fits(&source, "NEC PC-8801"),
-            Some(true)
-        );
-        assert_eq!(zip_cartridge_member_fits(&source, "Sharp X68000"), None);
-        // A packed directory is no answer, which Play may still be offered on.
-        let packed = dir.path().join("Packed.7z");
-        let header = [0x17, 0, 0, 0, 0, 0, 0, 0, 0];
-        let crc = |bytes: &[u8]| {
-            let mut crc = crate::identity_source::hashing::Crc32::new();
-            crc.update(bytes);
-            crc.finish().to_le_bytes()
-        };
-        let start = [
-            &0u64.to_le_bytes()[..],
-            &(header.len() as u64).to_le_bytes()[..],
-            &crc(&header)[..],
-        ]
-        .concat();
-        let bytes = [
-            &b"7z\xbc\xaf\x27\x1c\x00\x02"[..],
-            &crc(&start)[..],
-            &start[..],
-            &header[..],
-        ]
-        .concat();
-        fs::write(&packed, bytes).unwrap();
-        assert_eq!(zip_cartridge_member_fits(&packed, "NEC PC-8801"), None);
+        // This writer packs the directory of several files, as 7-Zip does: no
+        // answer, which Play may still be offered on.
+        let fits = |path: &Path| zip_cartridge_member_fits(path, "NEC PC-8801");
+        assert_eq!(fits(&source), None);
         assert!(crate::zip_cartridge_stage::zip_cartridge_may_fit(
-            &packed,
+            &source,
             "NEC PC-8801"
         ));
+        assert_eq!(zip_cartridge_member_fits(&source, "Sharp X68000"), None);
+        // One whose directory can be read is answered.
+        for (name, answer) in [("Solo.d88", true), ("Solo.txt", false)] {
+            let path = dir.path().join(format!("{name}.7z"));
+            let mut writer = ArchiveWriter::create(&path).unwrap();
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(&b"solo"[..]))
+                .unwrap();
+            writer.finish().unwrap();
+            assert_eq!(fits(&path), Some(answer), "{name}");
+        }
         let play = || {
             let staged = stage_zip_cartridge_for_launch(&source, "NEC PC-8801").unwrap();
             let loaded = staged.playlist().unwrap().to_owned();

@@ -17,9 +17,14 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
-- Zipped C64 and MSX cartridges, and X68000 and PC-8801 disk games (zipped, loose, or PC-8801 in a
-  `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
-  last and the archive or original disk is never written.
+- Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
+  in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
+  last and the archive or original floppy image is never written.
+  - Not covered, and still started from the original file, which the emulator may be able to write:
+    loose X68000 hard-disk images (`.hdf`) and loose C64 cartridges (`.crt`). A loose MSX cartridge
+    also plays in place, and its battery save is kept beside it.
+  - A loose floppy image renamed after it was played starts a new private copy. The earlier one, with
+    its saves, is kept but not found by itself.
   - PC-8801 disk writes are turned on for that copy alone, through one RetroArch options file made
     for it (`config/QUASI88/<copy>.opt`). RetroArch needs a complete file there, so it starts as a
     copy of your PC-8801 options and is independent afterwards: later changes to your general options

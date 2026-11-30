@@ -292,10 +292,7 @@ mod tests {
         let refusal = profile.enable(&started()).unwrap_err();
         assert!(refusal.contains("move that file away"), "{refusal}");
         assert!(refusal.contains("is not advised"), "{refusal}");
-        assert_eq!(
-            profile.text("config/QUASI88/Ys (Disk A).opt").unwrap(),
-            NO
-        );
+        assert_eq!(profile.text("config/QUASI88/Ys (Disk A).opt").unwrap(), NO);
         assert!(profile.text(&format!("config/QUASI88/{SET}.opt")).is_none());
     }
 
