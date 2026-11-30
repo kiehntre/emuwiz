@@ -1340,15 +1340,25 @@ pub fn catalogues_needing_validation(
     rows
 }
 
+/// Whether two platform names mean one system. A name may be a canonical id,
+/// an alias or a registry display name: a summary carries the display name,
+/// which is not always an alias (`PC Engine / TurboGrafx-16`). Equivalent ids
+/// agree, by the same rule the verification itself uses.
 fn platform_matches(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
-    match (
-        crate::canonical_platform_for_alias(a),
-        crate::canonical_platform_for_alias(b),
-    ) {
-        (Some(ca), Some(cb)) => ca == cb,
+    match (canonical_platform_id(a), canonical_platform_id(b)) {
+        (Some(ca), Some(cb)) => super::catalogue_recognition::same_platform(ca, cb),
         _ => false,
     }
+}
+
+fn canonical_platform_id(name: &str) -> Option<&'static str> {
+    crate::canonical_platform_for_alias(name).or_else(|| {
+        crate::platform::PLATFORMS
+            .iter()
+            .find(|platform| platform.display_name.eq_ignore_ascii_case(name))
+            .map(|platform| platform.id)
+    })
 }
