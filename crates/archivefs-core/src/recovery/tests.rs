@@ -5023,3 +5023,380 @@ mod disk_identity_tests {
         println!("real ext4 filesystems checked against their UUIDs: {checked}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Saturn
+// ---------------------------------------------------------------------------
+
+fn saturn_zip(lab: &Lab, change: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> PathBuf {
+    let mut files = crate::synthetic_media::saturn_disc_set("Synthetic Saturn (World)");
+    change(&mut files);
+    let borrowed: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let path = lab.root.join("games/Synthetic Saturn (World).zip");
+    std::fs::write(&path, crate::synthetic_media::stored_zip(&borrowed)).unwrap();
+    path
+}
+
+fn diagnose_saturn(lab: &Lab, path: &Path, host: &HostFacts) -> RecoveryReport {
+    diagnose(
+        &RecoverySubject::new(path, Some("Saturn")).with_platform_source(Some("folder_alias")),
+        &RecoveryContext {
+            store: &lab.store,
+            trusted: &lab.trusted,
+            limits: DiscSetLimits::default(),
+            host,
+            cancel: &lab.cancel,
+        },
+    )
+}
+
+#[test]
+fn a_saturn_disc_is_prepared_whole_and_its_zip_is_untouched() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    let before = std::fs::read(&zip).unwrap();
+    let outcome = lab
+        .store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    drop(outcome);
+    let copy = lab.store.prepared_for_source(&zip).expect("linked");
+    assert_eq!(copy.platform_id, "Saturn");
+    assert_eq!(copy.file_count, 3);
+    assert!(copy.launch_path.extension().is_some_and(|e| e == "cue"));
+    for (name, bytes) in crate::synthetic_media::saturn_disc_set("Synthetic Saturn (World)") {
+        assert_eq!(
+            std::fs::read(copy.directory.join("media").join(&name)).unwrap(),
+            bytes,
+            "{name}"
+        );
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), before);
+}
+
+#[test]
+fn a_disc_without_the_saturn_header_is_never_published() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |files| files[0].1[16..31].fill(b'X'));
+    let error = lab
+        .store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .expect_err("refused");
+    assert!(
+        format!("{error:?}").contains("Saturn system header"),
+        "{error:?}"
+    );
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+}
+
+#[test]
+fn saturn_is_prepared_one_game_at_a_time_and_never_in_bulk() {
+    let zip = Path::new("/g/Game.zip");
+    assert!(super::diagnose::preparation_may_apply(zip, Some("Saturn")));
+    assert!(!super::diagnose::bulk_preparation_may_apply(
+        zip,
+        Some("Saturn")
+    ));
+    assert!(super::diagnose::bulk_preparation_may_apply(
+        zip,
+        Some("AmigaCD32")
+    ));
+    assert!(!super::diagnose::preparation_may_apply(zip, Some("PSX")));
+    assert!(!super::diagnose::preparation_may_apply(
+        Path::new("/g/Game.chd"),
+        Some("Saturn")
+    ));
+}
+
+#[test]
+fn saturn_diagnosis_names_the_core_and_bios_and_calls_a_small_disc_optional() {
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    let system = lab.root.join("retroarch-system");
+    let host = |stems: &[&str]| HostFacts {
+        retroarch: vec![RetroArchHost {
+            label: "Native RetroArch".into(),
+            system_directory: Some(system.clone()),
+            core_stems: stems.iter().map(|stem| stem.to_string()).collect(),
+        }],
+        retroarch_discovered: true,
+    };
+    let report = diagnose_saturn(&lab, &zip, &host(&["puae"]));
+    assert!(report.finding(FindingCode::EmulatorRouteMissing).is_some());
+
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn"]));
+    let bios = report.finding(FindingCode::FirmwareMissing).unwrap();
+    assert_eq!(bios.blocking, Blocking::Launch);
+    let disc = report.finding(FindingCode::DiscSetInsideZip).unwrap();
+    assert_eq!(disc.blocking, Blocking::Nothing, "{disc:?}");
+    // Another core can start without it, so nothing is claimed to block.
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn", "yabause"]));
+    let bios = report.finding(FindingCode::FirmwareMissing).unwrap();
+    assert_eq!(bios.blocking, Blocking::Nothing);
+
+    std::fs::write(system.join("mpr-17933.bin"), b"synthetic, not firmware").unwrap();
+    let report = diagnose_saturn(&lab, &zip, &host(&["mednafen_saturn"]));
+    assert!(report.finding(FindingCode::FirmwarePresent).is_some());
+    assert!(report.finding(FindingCode::FirmwareMissing).is_none());
+    let text = format!("{report:?}");
+    assert!(!text.contains("CD32"), "{text}");
+}
+
+#[test]
+fn a_changing_inode_is_tolerated_only_where_the_filesystem_has_no_identity() {
+    let zip_filesystem = |id: Option<u64>| {
+        super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                path.extension()
+                    .is_some_and(|e| e == "zip")
+                    .then_some(super::prepared_media::Filesystem { device: 1, id })
+            }));
+        });
+    };
+    zip_filesystem(Some(9));
+    let lab = Lab::new();
+    let zip = saturn_zip(&lab, |_| {});
+    lab.store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(lab.store.prepared_for_source(&zip).is_some());
+    let link = lab.store.source_link_path(&zip);
+    let saved = std::fs::read_to_string(&link).unwrap();
+    let rewrite = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        change(&mut json);
+        std::fs::write(&link, json.to_string()).unwrap();
+    };
+    // Another inode on a filesystem with an identity: not the same file.
+    rewrite(&|json| json["source"]["inode"] = 1.into());
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    // An identity on one side only is not enough either.
+    rewrite(&|json| {
+        json["source"]["inode"] = 1.into();
+        json["filesystem_id"] = serde_json::Value::Null;
+    });
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    // No identity on both sides: the timestamps and size decide.
+    zip_filesystem(None);
+    assert!(lab.store.prepared_for_source(&zip).is_some());
+    rewrite(&|json| {
+        json["source"]["inode"] = 1.into();
+        json["source"]["modified_ns"] = 5.into();
+        json["filesystem_id"] = serde_json::Value::Null;
+    });
+    assert!(lab.store.prepared_for_source(&zip).is_none());
+    super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+}
+
+#[test]
+fn a_copy_prepared_as_another_system_is_not_reused_for_saturn() {
+    let lab = Lab::new();
+    // A disc that passes both label checks.
+    let zip = saturn_zip(&lab, |files| {
+        let label = 16 * 2352 + 16 + 8;
+        files[0].1[label..label + 4].copy_from_slice(b"CDTV");
+    });
+    let prepare = |platform: &str| {
+        lab.store.prepare(
+            &zip,
+            platform,
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+    };
+    prepare("AmigaCD32").unwrap();
+    let error = prepare("Saturn").expect_err("refused");
+    assert!(
+        format!("{error:?}").contains("already prepared as"),
+        "{error:?}"
+    );
+}
+
+/// A prepared CD32 copy for other modules' tests: what keeps it, its store and
+/// its launch file.
+pub(crate) fn prepared_copy_for_tests() -> (impl Sized, PreparedMediaStore, PathBuf) {
+    let lab = Lab::new();
+    let zip = lab.standard_zip();
+    let launch = lab.prepare(&zip).unwrap().summary.launch_path;
+    let store = lab.store.clone();
+    (lab, store, launch)
+}
+
+/// A prepared Saturn ZIP on a filesystem that, like a FUSE mount, has no
+/// identity, no meaningful change time and inodes that come and go.
+fn weak_saturn_source(lab: &Lab) -> (PathBuf, crate::recovery::PreparedSetSummary) {
+    super::prepared_media::FILESYSTEM_OVERRIDE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|path| {
+            (path.extension().is_some_and(|e| e == "zip")
+                || path.file_name().is_some_and(|name| name == "games"))
+            .then_some(super::prepared_media::Filesystem {
+                device: 1,
+                id: None,
+            })
+        }));
+    });
+    let zip = saturn_zip(lab, |_| {});
+    lab.store
+        .prepare(
+            &zip,
+            "Saturn",
+            &lab.trusted,
+            &DiscSetLimits::default(),
+            &lab.cancel,
+            &|_| {},
+        )
+        .unwrap();
+    let copy = lab.store.prepared_for_source(&zip).expect("linked");
+    (zip, copy)
+}
+
+/// The record as that filesystem would have left it: another inode, and the
+/// change time it reports for the file that is there now.
+fn weak_link(lab: &Lab, zip: &Path) {
+    let now = std::fs::metadata(zip).unwrap();
+    let link = lab.store.source_link_path(zip);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&link).unwrap()).unwrap();
+    assert!(json["filesystem_id"].is_null());
+    json["source"]["inode"] = (now.ino() + 1).into();
+    json["source"]["changed_ns"] = (now.ctime() * 1_000_000_000 + now.ctime_nsec()).into();
+    std::fs::write(link, json.to_string()).unwrap();
+}
+
+fn start_refusal(lab: &Lab, content: &Path) -> Option<String> {
+    super::prepared_media::source_refusal_in(std::slice::from_ref(&lab.store), content)
+}
+
+#[test]
+fn an_unchanged_zip_with_another_inode_keeps_its_prepared_copy() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    let written = || {
+        std::fs::metadata(&copy.launch_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let extracted = written();
+    weak_link(&lab, &zip);
+    assert_eq!(lab.store.prepared_for_source(&zip), Some(copy.clone()));
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
+    assert_eq!(written(), extracted, "nothing was extracted again");
+    let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
+    let ready = report.finding(FindingCode::PreparedCopyReady).unwrap();
+    assert_ne!(ready.confidence, Confidence::High);
+    assert!(ready.explanation.contains("not a full verification"));
+    assert!(!ready.title.contains("verified"));
+}
+
+#[test]
+fn a_replaced_zip_with_the_same_path_size_and_time_never_gets_the_old_copy() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    let before = std::fs::metadata(&zip).unwrap();
+    // Another disc: one byte of the data track differs, with a correct index.
+    saturn_zip(&lab, |files| files[0].1[2352 * 20 + 100] ^= 1);
+    std::fs::File::options()
+        .write(true)
+        .open(&zip)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let after = std::fs::metadata(&zip).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    weak_link(&lab, &zip);
+    let why = start_refusal(&lab, &copy.launch_path).expect("not launched");
+    assert!(why.contains("different contents"), "{why}");
+    let report = diagnose_saturn(&lab, &zip, &HostFacts::default());
+    assert!(report.finding(FindingCode::PreparedCopyReady).is_none());
+    assert_ne!(report.verdict, RecoveryVerdict::PlayableFromPreparedCopy);
+
+    // The same inode proves nothing there either.
+    let link = lab.store.source_link_path(&zip);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&link).unwrap()).unwrap();
+    json["source"]["inode"] = after.ino().into();
+    std::fs::write(link, json.to_string()).unwrap();
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
+
+    // A ZIP that cannot be checked refuses too.
+    let bytes = vec![0_u8; before.len() as usize];
+    std::fs::write(&zip, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&zip)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    assert!(
+        start_refusal(&lab, &copy.launch_path)
+            .unwrap()
+            .contains("could not be checked")
+    );
+}
+
+#[test]
+fn a_prepared_copy_whose_zip_cannot_be_established_is_not_started() {
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
+    let link = lab.store.source_link_path(&zip);
+    let saved = std::fs::read(&link).unwrap();
+    std::fs::write(&link, b"{").unwrap();
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
+    std::fs::write(&link, saved).unwrap();
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
+    let aside = zip.with_extension("aside");
+    std::fs::rename(&zip, &aside).unwrap();
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
+    std::fs::rename(&aside, &zip).unwrap();
+    std::fs::remove_dir_all(link.parent().unwrap()).unwrap();
+    assert!(start_refusal(&lab, &copy.launch_path).is_some());
+}
+
+#[test]
+fn a_launch_never_looks_at_another_games_zip() {
+    use super::prepared_media::SOURCES_TOUCHED;
+    let lab = Lab::new();
+    let (zip, copy) = weak_saturn_source(&lab);
+    // Another game's record, pointing at storage this launch must not touch.
+    let other = lab
+        .store
+        .source_link_path(Path::new("/elsewhere/other.zip"));
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(lab.store.source_link_path(&zip)).unwrap())
+            .unwrap();
+    json["source_path"] = "/elsewhere/other.zip".into();
+    json["set_id"] = "another-set".into();
+    std::fs::write(&other, json.to_string()).unwrap();
+    SOURCES_TOUCHED.with(|seen| seen.borrow_mut().clear());
+    assert_eq!(start_refusal(&lab, &copy.launch_path), None);
+    assert_eq!(SOURCES_TOUCHED.with(|seen| seen.borrow().clone()), [zip]);
+}

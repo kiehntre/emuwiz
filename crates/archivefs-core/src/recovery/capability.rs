@@ -48,7 +48,20 @@ pub struct CapabilityRow {
 
 pub const AMIGA_CD32: &str = crate::amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID;
 
+pub const SATURN: &str = "Saturn";
+
 pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
+    CapabilityRow {
+        platform_id: SATURN,
+        stored_format: "zip",
+        contents: "cue sheet + data track + audio tracks",
+        detection: "ZIP index; cue sheet decoded and CRC-checked; every named track present; Saturn system header checked on the copy",
+        emulator_route: "RetroArch Saturn core the person has chosen",
+        firmware: "sega_101.bin or mpr-17933.bin for Beetle Saturn (your own files)",
+        preparation: "verified extraction of the set to new files, one game at a time, when the person asks",
+        status: CapabilityStatus::FixableByPreparation,
+        limits: "top-level files only; at most 128 files, 1 GiB per file, 2 GiB per set; deflate or stored; never in bulk",
+    },
     CapabilityRow {
         platform_id: AMIGA_CD32,
         stored_format: "zip",
@@ -259,9 +272,9 @@ mod tests {
             .iter()
             .filter(|row| row.status == CapabilityStatus::FixableByPreparation)
             .collect();
-        assert_eq!(fixable.len(), 1);
-        assert_eq!(fixable[0].platform_id, AMIGA_CD32);
-        assert_eq!(fixable[0].stored_format, "zip");
+        let systems: Vec<_> = fixable.iter().map(|row| row.platform_id).collect();
+        assert_eq!(systems, [SATURN, AMIGA_CD32]);
+        assert!(fixable.iter().all(|row| row.stored_format == "zip"));
     }
 
     #[test]

@@ -1511,6 +1511,9 @@ impl super::App {
             if open_cheats {
                 go = Some(Route::Section(Section::Mods));
             }
+            if let Some(workflows) = self.native_workflows.as_mut() {
+                workflows.show_interrupted_installs(ui);
+            }
             // Gold records carry no game, so like cheat activity this is global.
             if let Some(workflows) = self.native_workflows.as_ref() {
                 workflows.show_undo_activity(ui);

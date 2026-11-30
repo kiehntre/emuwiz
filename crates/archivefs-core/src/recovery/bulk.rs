@@ -174,7 +174,7 @@ pub fn plan_bulk(
         let mut fingerprint = None;
         let plan = if !seen_paths.insert(candidate.path.clone()) {
             BulkItemPlan::Refused("This file is in the list twice.".into())
-        } else if !super::diagnose::preparation_may_apply(
+        } else if !super::diagnose::bulk_preparation_may_apply(
             &candidate.path,
             Some(&candidate.platform_id),
         ) {
@@ -494,7 +494,10 @@ pub fn run_queue(
         });
         // The queue file is the store's own, but it is still re-checked:
         // only a game the engine has a preparation for is ever prepared.
-        if !super::diagnose::preparation_may_apply(&candidate.path, Some(&candidate.platform_id)) {
+        if !super::diagnose::bulk_preparation_may_apply(
+            &candidate.path,
+            Some(&candidate.platform_id),
+        ) {
             queue.items[index].state =
                 QueueState::Failed("EmuWiz has no preparation for this kind of file.".into());
             write_queue(&store, &queue)?;

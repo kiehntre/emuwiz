@@ -90,6 +90,17 @@ pub(crate) struct MelonDsPageState {
     identity_key: Option<String>,
 }
 impl MelonDsPageState {
+    /// A task running until the returned sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn running_fixture() -> (Self, Box<dyn std::any::Any>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let state = Self {
+            receiver: Some(receiver),
+            mutating: true,
+            ..Self::default()
+        };
+        (state, Box::new(sender))
+    }
     pub(crate) fn busy(&self) -> bool {
         self.mutating && self.receiver.is_some()
     }
@@ -113,7 +124,8 @@ impl MelonDsPageState {
             ctx.request_repaint();
         });
     }
-    fn poll(&mut self) {
+    /// Takes the result of a finished task, if there is one.
+    pub(crate) fn poll(&mut self) {
         let result = match self.receiver.as_ref().map(|r| r.try_recv()) {
             Some(Ok(r)) => r,
             Some(Err(mpsc::TryRecvError::Disconnected)) => {

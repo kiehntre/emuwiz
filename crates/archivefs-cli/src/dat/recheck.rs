@@ -513,7 +513,9 @@ fn print_first_plan(plan: &FirstPlanJson) {
     print_remote(plan.remote_skipped, plan.remote_included);
     print_needs_validation(&plan.needs_validation);
     let waiting: usize = plan.waiting.iter().map(|w| w.games).sum();
-    println!("Waiting, not matched now ({waiting}):");
+    if let Some(heading) = waiting_heading(waiting) {
+        println!("{heading}");
+    }
     for w in &plan.waiting {
         println!(
             "    {:>7}  {}: {}",
@@ -522,6 +524,11 @@ fn print_first_plan(plan: &FirstPlanJson) {
             w.reason
         );
     }
+}
+
+/// `None` with nothing waiting: an empty heading says nothing.
+fn waiting_heading(waiting: usize) -> Option<String> {
+    (waiting > 0).then(|| format!("Waiting, not matched now ({waiting}):"))
 }
 
 /// Installed catalogues left out only because they were never validated (or
@@ -706,7 +713,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let output = report_json(&report, &plan, seconds);
     if json {
         println!("{}", serde_json::to_string_pretty(&output)?);
-        return Ok(());
+        return ended(&output);
     }
     println!(
         "Checked again in {seconds:.1} s; {} rows saved in {} sets.",
@@ -714,7 +721,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     );
     print_tally(&output.tally, true);
     print_outcome(&output);
-    Ok(())
+    ended(&output)
 }
 
 /// `dat recheck --unchecked`: first-time matching for games with no saved
@@ -799,14 +806,14 @@ fn run_first_time(
                 "run": without_tally(&output)?,
             }))?
         );
-        return Ok(());
+        return ended(&output);
     }
     println!(
         "Matched in {seconds:.1} s; {} rows saved in {} sets: {} verified, {} no match, {} need a choice.",
         output.saved, output.sets_saved, output.verified, output.no_match, output.ambiguous
     );
     print_outcome(&output);
-    Ok(())
+    ended(&output)
 }
 
 fn without_tally(output: &ReportJson) -> Result<serde_json::Value, serde_json::Error> {
@@ -884,6 +891,19 @@ fn execute(
     Ok((report, started.elapsed().as_secs_f64()))
 }
 
+/// A run that stopped early saved what it finished, but it did not finish: the
+/// exit status says so, so a script can tell the two apart.
+fn ended(output: &ReportJson) -> Result<(), Box<dyn std::error::Error>> {
+    match &output.stopped {
+        Some(stopped) => Err(format!(
+            "stopped early ({stopped}); {} games were not reached",
+            output.not_reached
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
 fn print_outcome(output: &ReportJson) {
     if !output.no_longer_matching.is_empty() {
         println!(
@@ -923,7 +943,39 @@ fn print_outcome(output: &ReportJson) {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{ReportJson, ended, report_json, run, waiting_heading};
+    use archivefs_core::dat::reaudit::{ReauditPlan, ReauditReport, ReauditStop};
+
+    fn ended_with(stopped: Option<ReauditStop>) -> Result<(), String> {
+        let report = ReauditReport {
+            stopped,
+            ..Default::default()
+        };
+        let output: ReportJson = report_json(&report, &ReauditPlan::default(), 0.0);
+        ended(&output).map_err(|error| error.to_string())
+    }
+
+    /// #499: Ctrl-C, or anything else that stopped the run, is a failed exit.
+    #[test]
+    fn a_stopped_run_does_not_exit_as_a_finished_one() {
+        assert_eq!(ended_with(None), Ok(()));
+        for stop in [
+            ReauditStop::Cancelled,
+            ReauditStop::Interrupted("disk gone".into()),
+        ] {
+            let error = ended_with(Some(stop)).unwrap_err();
+            assert!(error.starts_with("stopped early ("), "{error}");
+        }
+    }
+
+    #[test]
+    fn nothing_waiting_prints_no_heading() {
+        assert_eq!(waiting_heading(0), None);
+        assert_eq!(
+            waiting_heading(3).as_deref(),
+            Some("Waiting, not matched now (3):")
+        );
+    }
 
     fn refusal(args: &[&str]) -> String {
         run(args.iter().map(|a| a.to_string()).collect())
