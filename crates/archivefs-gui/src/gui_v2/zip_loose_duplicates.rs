@@ -286,7 +286,9 @@ impl App {
         }
         let library = &self.library;
         let scope = &mut self.equiv.zips.scope;
-        egui::ComboBox::from_id_salt("v2_zip_loose_scope")
+        // The list keeps the height it first had: not the one from before the
+        // library was loaded.
+        egui::ComboBox::from_id_salt(("v2_zip_loose_scope", library.games.is_empty()))
             .selected_text(scope.as_deref().unwrap_or("All systems"))
             .show_ui(ui, |ui| {
                 // Only while open: a library has many games.
