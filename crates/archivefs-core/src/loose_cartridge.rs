@@ -22,7 +22,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use zip::ZipArchive;
 
 /// Systems whose loose `.bin` cartridges are recognised from folder evidence.
 pub const PLATFORMS: [&str; 5] = [
@@ -274,7 +273,7 @@ fn read_zip_members(zip: &Path) -> Vec<ZipMember> {
     let Ok(file) = File::open(zip) else {
         return Vec::new();
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
+    let Ok(mut archive) = crate::zip_open::open_zip(file) else {
         return Vec::new();
     };
     if archive.len() > MAX_ZIP_MEMBERS {
@@ -314,7 +313,7 @@ fn member_bytes_equal(zip: &Path, expected: &[u8]) -> bool {
     let Ok(file) = File::open(zip) else {
         return false;
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
+    let Ok(mut archive) = crate::zip_open::open_zip(file) else {
         return false;
     };
     if archive.len() > MAX_ZIP_MEMBERS {

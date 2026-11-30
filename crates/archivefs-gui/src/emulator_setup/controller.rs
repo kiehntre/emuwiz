@@ -964,6 +964,40 @@ impl ArchiveFsApp {
         self.build_launch_readiness_input_for(live, super::firmware_answers::FirmwareUse::Shown)
     }
 
+    /// The input Play decides on, and whether the BIOS answers it depends on
+    /// may decide a launch yet. They are verified since `asked` (when Play was
+    /// pressed), off the interface thread; a game whose routes use none of
+    /// them never waits.
+    pub(crate) fn build_play_readiness_input(
+        &self,
+        live: Option<&LoadedData>,
+        asked: std::time::Instant,
+    ) -> (
+        launch_readiness_page::LaunchReadinessInput,
+        super::firmware_answers::LaunchAnswer,
+    ) {
+        use super::firmware_answers::{FirmwareUse, LaunchAnswer};
+        let pcsx2 = &self.emulator_readiness.pcsx2_bios_cache;
+        let flycast = &self.emulator_readiness.flycast_bios_cache;
+        pcsx2.begin_launch();
+        flycast.begin_launch();
+        let input = self.build_launch_readiness_input_for(live, FirmwareUse::Launch { asked });
+        let mut answer = LaunchAnswer::Current;
+        if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &input {
+            for (adapter, cache) in [
+                ("pcsx2", pcsx2.launch_answer()),
+                ("flycast", flycast.launch_answer()),
+            ] {
+                if cache != LaunchAnswer::Current
+                    && launch_readiness_page::play_may_use(plan, adapter)
+                {
+                    answer = cache;
+                }
+            }
+        }
+        (input, answer)
+    }
+
     fn build_launch_readiness_input_for(
         &self,
         live: Option<&LoadedData>,

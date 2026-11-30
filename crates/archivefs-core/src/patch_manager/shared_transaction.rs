@@ -756,6 +756,10 @@ pub struct SharedInterruptedApplyRecovery {
     /// The terminal journal written (or found) for the operation.
     pub journal_path: Option<SharedTransactionPath>,
     pub detail: String,
+    /// Kept because the folder installed into is gone or cannot be opened
+    /// safely. It stays reported until a person sets the record aside.
+    #[serde(default)]
+    pub root_unavailable: bool,
 }
 
 /// The stable filesystem identity of one directory, captured via `fstat` on
@@ -4038,6 +4042,7 @@ pub fn recover_interrupted_shared_applies(
             entry_states: pending.reconciled_entries.clone(),
             journal_path: None,
             detail: String::new(),
+            root_unavailable: false,
         };
         let Ok(pending_path) = pending.journal_path.to_path_buf() else {
             recovery.detail = "pending journal path cannot be reconstructed".into();
@@ -4058,7 +4063,11 @@ pub fn recover_interrupted_shared_applies(
                 continue;
             }
             Err(kind) => {
-                recovery.detail = format!("destination root is unavailable or unsafe ({kind:?})");
+                recovery.root_unavailable = true;
+                recovery.detail = format!(
+                    "the folder EmuWiz installed into, {}, no longer exists or cannot be opened safely ({kind:?})",
+                    root.display()
+                );
                 recoveries.push(recovery);
                 continue;
             }
@@ -6165,12 +6174,21 @@ fn set_permissions(file: &File, mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// Whether startup recovery would have to keep a record for `root` because
+/// the folder is gone or cannot be opened safely. A locked folder is in use.
+pub(super) fn root_is_unreachable(root: &Path) -> bool {
+    !matches!(
+        RootLock::acquire(root, Duration::ZERO),
+        Ok(_) | Err(SharedApplyFailureKind::LockTimeout)
+    )
+}
+
 fn sync_directory(path: &Path) {
     let _ = File::open(path).and_then(|file| file.sync_all());
 }
 
 #[cfg(target_os = "linux")]
-fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
@@ -6191,7 +6209,7 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(destination).is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
