@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zip::ZipArchive;
 
-use crate::safe_read::{TrustedRoots, open_bounded_read};
+use crate::safe_read::{SafeFile, TrustedRoots, open_bounded_read};
 
 use super::hash::{MemberStreamError, hash_member_stream};
 use super::limits::{
@@ -92,6 +92,18 @@ impl ZipArchiveSource {
             open_bounded_read(path, trusted).map_err(|error| ArchiveMemberSourceError::Open {
                 detail: format!("read policy refused the ZIP: {error:?}"),
             })?;
+        Self::from_safe_file(path, safe, limits, cancel)
+    }
+
+    /// The same source over a file the caller opened under the read policy and
+    /// has already bound to the object it means to read. Nothing is read
+    /// through `path` again; it is only looked at to notice a change.
+    pub(crate) fn from_safe_file(
+        path: &Path,
+        safe: SafeFile,
+        limits: ArchiveLimits,
+        cancel: &AtomicBool,
+    ) -> Result<Self, ArchiveMemberSourceError> {
         let len = safe.len();
         if len > MAX_ZIP_ARCHIVE_BYTES {
             return Err(ArchiveMemberSourceError::RefusedLimits {
@@ -135,6 +147,12 @@ impl ZipArchiveSource {
             #[cfg(test)]
             after_member: None,
         })
+    }
+
+    /// The open file and what the preflight proved about it, for a caller that
+    /// needs a stricter layout than this source itself asks for.
+    pub(crate) fn file_and_preflight(&mut self) -> (&mut File, &ZipPreflightInfo) {
+        (&mut self.file, &self.preflight)
     }
 
     fn outer_identity_unchanged(&self) -> bool {
