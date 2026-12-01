@@ -566,6 +566,57 @@ fn an_iso_is_hidden_only_for_a_whole_listed_disc() {
     );
 }
 
+/// A legacy sheet row of a system whose sheets are not listed, or a Missing
+/// sheet that came back broken, hides no ISO.
+#[test]
+fn an_iso_is_hidden_only_by_a_present_listed_sheet() {
+    use crate::ingestion::disc_sheet::twin_of_listed;
+    let root = tempfile::tempdir().unwrap();
+    let (_, disc) = discs().pop().unwrap();
+    write(root.path(), &disc);
+    let iso = root.path().join("track03.iso");
+    let sheet = root.path().join(disc.sheet);
+    let hidden = |platform: &str, row: Option<bool>| {
+        twin_of_listed(&iso, platform, &|path| {
+            (path == sheet).then_some(row).flatten()
+        })
+    };
+    assert!(hidden("Dreamcast", Some(true)));
+    assert!(!hidden("Dreamcast", Some(false)));
+    assert!(!hidden("Dreamcast", None));
+    assert!(!hidden("PS2", Some(true)));
+    assert!(!hidden("", Some(true)));
+}
+
+/// A library on FUSE (mergerfs, say) is checked like any other; only the
+/// mounts Play makes for itself are exempt.
+#[test]
+fn a_fuse_library_is_not_exempt_from_the_play_gate() {
+    use crate::ingestion::disc_sheet::launch_refusal;
+    use crate::transform::fscompat::test_override;
+    let root = tempfile::tempdir().unwrap();
+    let (_, saturn) = discs().remove(0);
+    write(root.path(), &saturn);
+    // No area markers, so only the row's system says what it is.
+    let sheet = root.path().join(saturn.sheet);
+    let private = tempfile::tempdir_in(crate::archive_mount_stage::mount_base()).unwrap();
+    write(private.path(), &saturn);
+    let staged = private.path().join(saturn.sheet);
+    assert!(launch_refusal(&staged, "Dreamcast").is_some());
+    test_override::set(|_, facts| {
+        let mut facts = facts.clone();
+        facts.fstype = "fuse.mergerfs".into();
+        Some(Ok(facts))
+    });
+    let (library, mounted) = (
+        launch_refusal(&sheet, "Dreamcast"),
+        launch_refusal(&staged, "Dreamcast"),
+    );
+    test_override::clear();
+    assert!(library.is_some());
+    assert_eq!(mounted, None);
+}
+
 /// A disc in the library that loses a track does not turn another of its
 /// tracks into a game, in that scan or a later one.
 #[test]

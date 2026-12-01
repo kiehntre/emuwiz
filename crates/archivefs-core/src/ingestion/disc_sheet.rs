@@ -64,13 +64,45 @@ pub(crate) fn inspect_disc_sheet(
 /// Why a sheet that may be listed must not be handed to an emulator yet.
 /// Flycast's readiness check proves a GDI's tracks, not a CUE's, so a
 /// Dreamcast CUE is listed and checked but not offered for Play. The folder
-/// or the sheet's own GD-ROM areas say so, wherever the sheet is kept.
+/// or the sheet's own GD-ROM areas say so, wherever the sheet is kept. Asked
+/// on every redraw, so a sheet is read again only when it changed.
 pub(crate) fn launch_withheld(path: &Path) -> Option<&'static str> {
-    (!is_gdi(path)
-        && (platform_above(path) == Some("Dreamcast")
-            || (std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
-                && gd_rom_areas(path).is_ok())))
-    .then_some(CUE_WITHHELD)
+    (!is_gdi(path) && (platform_above(path) == Some("Dreamcast") || states_gd_rom_areas(path)))
+        .then_some(CUE_WITHHELD)
+}
+
+fn states_gd_rom_areas(path: &Path) -> bool {
+    use crate::identity_source::hashing::FileFingerprint;
+    type Answers = std::collections::HashMap<PathBuf, (FileFingerprint, bool)>;
+    thread_local! {
+        static ANSWERS: std::cell::RefCell<Answers> = std::cell::RefCell::new(Answers::new());
+    }
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+        return false;
+    }
+    let Some(seen) = FileFingerprint::observe(path) else {
+        return false;
+    };
+    let known = ANSWERS.with(|answers| {
+        answers
+            .borrow()
+            .get(path)
+            .filter(|(then, _)| *then == seen)
+            .map(|(_, answer)| *answer)
+    });
+    known.unwrap_or_else(|| {
+        let answer = gd_rom_areas(path).is_ok();
+        if FileFingerprint::observe(path).as_ref() == Some(&seen) {
+            ANSWERS.with(|answers| {
+                let mut answers = answers.borrow_mut();
+                if answers.len() >= 256 {
+                    answers.clear();
+                }
+                answers.insert(path.to_path_buf(), (seen, answer));
+            });
+        }
+        answer
+    })
 }
 
 const CUE_WITHHELD: &str = "Dreamcast CUE discs can be listed and checked but not played yet: \
@@ -78,15 +110,14 @@ const CUE_WITHHELD: &str = "Dreamcast CUE discs can be listed and checked but no
 
 /// Why a loose sheet must not be started as a disc of `platform`, checked
 /// again as Play begins and whatever folder the sheet is in. Sheets EmuWiz
-/// prepared, or opened inside an archive (a FUSE mount), have checks of their
+/// prepared, or opened in its own private archive mount, have checks of their
 /// own; PlayStation sheets are started by DuckStation's route only.
 pub(crate) fn launch_refusal(path: &Path, platform: &str) -> Option<String> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     if platform == "PSX"
         || !lists_sheet(platform, &extension)
         || crate::recovery::prepared_media::is_prepared_launch(path)
-        || crate::transform::fscompat::inspect(path.parent()?)
-            .is_ok_and(|facts| facts.fstype.starts_with("fuse"))
+        || in_private_mount(path)
     {
         return None;
     }
@@ -96,6 +127,20 @@ pub(crate) fn launch_refusal(path: &Path, platform: &str) -> Option<String> {
     inspect_disc_sheet(path, platform)
         .err()
         .map(|why| format!("the disc cannot be launched: {why}"))
+}
+
+/// Whether `path` lies in a mount Play made for a game inside an archive. A
+/// library that is itself on FUSE is not one.
+fn in_private_mount(path: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    std::fs::canonicalize(crate::archive_mount_stage::mount_base())
+        .is_ok_and(|base| real.starts_with(base))
+        && real.parent().is_some_and(|folder| {
+            crate::transform::fscompat::inspect(folder)
+                .is_ok_and(|facts| facts.fstype.starts_with("fuse"))
+        })
 }
 
 /// A GD-ROM's two areas, which a CUE states only in comments: tracks 1 and 2
@@ -146,16 +191,26 @@ fn gd_rom_areas(path: &Path) -> Result<(), Ps1CueRefusal> {
 ///   the disc is incomplete.
 /// - The same Dreamcast tracks kept as GDI and CUE are one game: whichever is
 ///   in the library, or the GDI, which states where every track lies.
-pub(crate) fn twin_of_listed(path: &Path, platform: &str, listed: &dyn Fn(&Path) -> bool) -> bool {
+///
+/// `listed` answers for a path that has a row: whether the row is present.
+pub(crate) fn twin_of_listed(
+    path: &Path,
+    platform: &str,
+    listed: &dyn Fn(&Path) -> Option<bool>,
+) -> bool {
     let is = |kind: &str| {
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(kind))
     };
-    if listed(path) {
+    if listed(path).is_some() {
         return false;
     }
     if is("iso") {
-        return sheets_naming(path).iter().any(|sheet| listed(sheet));
+        let lists = |kind: &str| lists_sheet(platform, kind);
+        return (lists("cue") || lists("gdi"))
+            && sheets_naming(path).iter().any(|sheet| {
+                lists(if is_gdi(sheet) { "gdi" } else { "cue" }) && listed(sheet) == Some(true)
+            });
     }
     if platform != "Dreamcast" || !(is("cue") || is_gdi(path)) {
         return false;
@@ -166,7 +221,7 @@ pub(crate) fn twin_of_listed(path: &Path, platform: &str, listed: &dyn Fn(&Path)
     files.first().is_some_and(|first| {
         sheets_naming(first).iter().any(|other| {
             is_gdi(other) != is_gdi(path)
-                && (is_gdi(other) || listed(other))
+                && (is_gdi(other) || listed(other).is_some())
                 && inspect_disc_sheet(other, platform).is_ok_and(|named| named == files)
         })
     })

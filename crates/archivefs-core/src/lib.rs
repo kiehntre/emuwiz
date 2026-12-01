@@ -6234,9 +6234,10 @@ pub struct ArchiveScanner<'a> {
     /// Nested mounts whose cached observations may be reused (see
     /// [`ArchiveScanner::with_trusted_nested_areas`]).
     trusted_nested_areas: Vec<PathBuf>,
-    /// The disc sheets and ISOs already in the library (see
+    /// The disc sheets and ISOs already in the library, and whether each is
+    /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
-    listed_discs: HashSet<PathBuf>,
+    listed_discs: HashMap<PathBuf, bool>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6568,13 +6569,14 @@ impl<'a> ArchiveScanner<'a> {
         Self {
             config,
             trusted_nested_areas: Vec::new(),
-            listed_discs: HashSet::new(),
+            listed_discs: HashMap::new(),
         }
     }
 
-    /// The disc sheets and ISOs already in the library. They keep their rows;
+    /// The disc sheets and ISOs already in the library, each with whether it
+    /// is present (not marked Missing). They keep their rows;
     /// a file that is one disc with them never becomes a second game.
-    pub(crate) fn with_listed_discs(mut self, listed: HashSet<PathBuf>) -> Self {
+    pub(crate) fn with_listed_discs(mut self, listed: HashMap<PathBuf, bool>) -> Self {
         self.listed_discs = listed;
         self
     }
@@ -7241,12 +7243,12 @@ impl<'a> ArchiveScanner<'a> {
                 path,
                 source_root,
                 None,
-                self.listed_discs.contains(path),
+                self.listed_discs.contains_key(path),
             )
             .filter(|archive| {
                 let platform = archive.identity.platform.as_deref().unwrap_or_default();
                 !ingestion::disc_sheet::twin_of_listed(path, platform, &|sheet| {
-                    self.listed_discs.contains(sheet)
+                    self.listed_discs.get(sheet).copied()
                 })
             }),
         };

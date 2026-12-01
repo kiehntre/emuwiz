@@ -5456,20 +5456,23 @@ impl Database {
     }
 
     /// The disc sheets and ISOs of one source that are library rows, present
-    /// or not.
-    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashSet<PathBuf>> {
+    /// (`true`) or Missing.
+    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashMap<PathBuf, bool>> {
         let failed = |error| db_error("failed to load listed disc paths", error);
         let mut statement = self
             .connection
             .prepare(
-                "SELECT relative_path FROM archives WHERE source_folder_id = ?1 AND \
+                "SELECT relative_path, last_verified_missing_at IS NULL FROM archives \
+                 WHERE source_folder_id = ?1 AND \
                  lower(CAST(substr(relative_path, -4) AS TEXT)) IN ('.cue', '.gdi', '.iso')",
             )
             .map_err(failed)?;
         statement
-            .query_map([folder.id], |row| row.get::<_, Vec<u8>>(0))
+            .query_map([folder.id], |row| {
+                let path = OsString::from_vec(row.get(0)?);
+                Ok((folder.path.join(path), row.get(1)?))
+            })
             .map_err(failed)?
-            .map(|path| path.map(|bytes| folder.path.join(OsString::from_vec(bytes))))
             .collect::<std::result::Result<_, _>>()
             .map_err(failed)
     }
