@@ -1,5 +1,5 @@
 //! The Legend of Zelda: A Link to the Past (SNES, 8 KiB, US and European
-//! English release).
+//! releases).
 //!
 //! Layout: snesrev/zelda3 (MIT) and the jpdasm disassembly (facts only).
 //! Three files of 0x500 bytes with a marker and a checksum, and a mirror of
@@ -7,6 +7,7 @@
 //! right; its mirror is updated only if it matched before, so a mirror the
 //! game has not written yet stays as it is.
 
+use super::release::{Code, Release, loaded, tested, unsupported};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
     set_bit, u16le,
@@ -23,6 +24,57 @@ const RUPEES: usize = 0x360;
 const RUPEES_SHOWN: usize = 0x362;
 const MAX_HEALTH: usize = 0x36C;
 const HEALTH: usize = 0x36D;
+
+static RELEASES: [Release; 6] = [
+    tested(
+        "usa",
+        "USA",
+        Code::Snes(0xAF0D),
+        "Legend of Zelda, The - A Link to the Past (USA)",
+    ),
+    loaded(
+        "europe",
+        "Europe",
+        Code::Snes(0x75B9),
+        "Legend of Zelda, The - A Link to the Past (Europe)",
+    ),
+    loaded(
+        "germany",
+        "Germany",
+        Code::Snes(0x50B6),
+        "Legend of Zelda, The - A Link to the Past (Germany)",
+    ),
+    loaded(
+        "france",
+        "France",
+        Code::Snes(0x65AE),
+        "Legend of Zelda, The - A Link to the Past (France)",
+    ),
+    loaded(
+        "canada",
+        "Canada (French)",
+        Code::Snes(0xB8BC),
+        "Legend of Zelda, The - A Link to the Past (Canada) (Fr)",
+    ),
+    // The Japanese game treats the western save as none and starts a new one.
+    unsupported(
+        "japan",
+        "Japan",
+        Code::Snes(0xCDC8),
+        "Zelda no Densetsu - Kamigami no Triforce (Japan)",
+    )
+    .also(&[
+        (
+            Code::Snes(0x0D90),
+            "Zelda no Densetsu - Kamigami no Triforce (Japan) (Rev 1)",
+        ),
+        (
+            Code::Snes(0x0BE3),
+            "Zelda no Densetsu - Kamigami no Triforce (Japan) (Rev 2)",
+        ),
+    ])
+    .when(|_| false),
+];
 
 pub(super) struct Lttp;
 
@@ -172,13 +224,16 @@ fn health_ok(file: &[u8]) -> bool {
 }
 
 impl SaveFormat for Lttp {
+    fn releases(&self) -> &'static [Release] {
+        &RELEASES
+    }
+
     fn info(&self) -> FormatInfo {
         FormatInfo {
             id: "zelda-lttp",
             game: "The Legend of Zelda: A Link to the Past",
             platform: "SNES",
-            notes: "English release (US layout). Japanese saves use another layout and are \
-                    refused.",
+            notes: "US and European releases. Japanese saves use another layout and are refused.",
         }
     }
 
