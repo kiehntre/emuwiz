@@ -326,6 +326,12 @@ const UNSEEN: Gap = Gap {
           seen in the game itself. Try an edited copy first.",
 };
 
+const RAW: Gap = Gap {
+    label: "bytes typed in directly",
+    why: "Bytes were changed by place, so EmuWiz does not know what they mean to the game. Try an \
+          edited copy first.",
+};
+
 fn gap(format: &dyn SaveFormat, id: &str) -> Option<Gap> {
     let (partly, why) = format.partly();
     if !seen_in(format.unseen(), id) {
@@ -722,7 +728,7 @@ impl SaveDocument {
             label: "Bytes that differ from the original".into(),
             before: "0".into(),
             after: bytes.to_string(),
-            gap: self.raw.then_some(UNSEEN),
+            gap: self.raw.then_some(RAW),
         });
         changes
     }

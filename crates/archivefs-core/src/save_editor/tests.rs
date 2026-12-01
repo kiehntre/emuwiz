@@ -1829,9 +1829,9 @@ fn untested_edits_are_never_hidden() {
         let scene = scene();
         let mut save = bytes.clone();
         if damage {
-            // One wrong checksum in both copies: a repair is offered.
+            // One wrong checksum in both copies (this file swaps bytes).
             let good = open(bytes.clone()).unwrap().checksums()[0].stored;
-            let words = (good as u16).to_be_bytes();
+            let words = (good as u16).to_le_bytes();
             let at: Vec<_> = (0..save.len() - 1)
                 .filter(|at| save[*at..at + 2] == words)
                 .collect();
