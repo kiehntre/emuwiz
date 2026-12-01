@@ -15,14 +15,12 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
-<<<<<<< HEAD
 - Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
   descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
   Game Boy Advance games, check them, add them to the library and play them.
   - Downloads a small selection of games checked against their developer's own site, from the developer's
     published releases. Every other game can be browsed and links to its official page.
   - The network is used only when asked. A game taken out of the library is kept, not deleted.
-=======
 - The Save Editor knows eleven more games: Super Mario 64, Mario Kart 64, Banjo-Kazooie, Ocarina of
   Time and Majora's Mask (Nintendo 64), Super Metroid and Chrono Trigger (SNES), The Minish Cap,
   Advance Wars, Golden Sun and Golden Sun: The Lost Age (Game Boy Advance). A search box finds a
@@ -41,7 +39,6 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - This also covers the games it already knew. If one of their saves is not recognised by itself,
     choose its release once.
   - "Back up unchanged" copies any save exactly as it is.
->>>>>>> origin/main
 - Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
   RetroArch cheat file. Current limits:
   - Original Game Boy games using the Gambatte core. Game Boy Color games are not supported for
