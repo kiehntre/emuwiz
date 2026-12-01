@@ -104,7 +104,7 @@ mod dat_current;
 mod dat_inventory;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
-mod disc_sheet_tests;
+pub(crate) mod disc_sheet_tests;
 mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
