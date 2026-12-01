@@ -139,7 +139,7 @@ pub struct Receipt {
     pub removed_to: Option<PathBuf>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Receipts {
     receipts: Vec<Receipt>,
 }
@@ -159,7 +159,11 @@ pub fn installed(paths: &HomebrewPaths) -> Result<Vec<Receipt>, String> {
     Ok(load_receipts(paths)?
         .receipts
         .into_iter()
-        .filter(|r| r.removed_to.is_none() && r.path.is_file())
+        .filter(|r| {
+            r.removed_to.is_none()
+                && fs::symlink_metadata(&r.path)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() == r.size_bytes)
+        })
         .collect())
 }
 
@@ -202,7 +206,10 @@ pub fn import(
         released: details.released.clone(),
         removed_to: None,
     };
-    receipts.receipts.retain(|r| r.path != path);
+    // The record of an earlier copy that was taken out is kept.
+    receipts
+        .receipts
+        .retain(|r| r.path != path || r.project != *project || r.removed_to.is_some());
     receipts.receipts.push(receipt.clone());
     save_receipts(&paths, &receipts)?;
 
@@ -228,17 +235,23 @@ pub fn remove(
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let paths = paths.prepared()?;
     let mut receipts = load_receipts(&paths)?;
-    let receipt = receipts
+    let mut done = receipts
         .receipts
-        .iter_mut()
-        .find(|r| r.path == path && r.removed_to.is_none())
+        .iter()
+        .rfind(|r| r.path == path && r.removed_to.is_none())
+        .cloned()
         .ok_or("EmuWiz did not download this file, so it will not move it.")?;
+    // Asked before anything moves.
+    let listed = source(&paths, target).map_err(|e| e.to_string())?;
+    if listed == Some(false) {
+        return Err("Your Homebrew game folder is turned off in Sources. Turn it on first.".into());
+    }
     if !path.starts_with(paths.games())
         || !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
     {
         return Err("The game's file is not where EmuWiz saved it.".into());
     }
-    if sha256(path)? != receipt.sha256 {
+    if sha256(path)? != done.sha256 {
         return Err("The file has changed since EmuWiz saved it, so it was left alone.".into());
     }
     fs::create_dir_all(paths.removed()).map_err(|e| e.to_string())?;
@@ -247,28 +260,36 @@ pub fn remove(
         .map(|n| {
             paths
                 .removed()
-                .join(format!("{}-{n}-{name}", &receipt.sha256[..12]))
+                .join(format!("{}-{n}-{name}", &done.sha256[..12]))
         })
         .find(|candidate| !candidate.exists())
         .ok_or("The removed-games folder is full.")?;
+    // Recorded first: a stop half way leaves a record of where the file goes.
+    let before = receipts.clone();
+    for receipt in &mut receipts.receipts {
+        if receipt.path == path && receipt.removed_to.is_none() {
+            receipt.removed_to = Some(kept.clone());
+        }
+    }
+    done.removed_to = Some(kept.clone());
+    save_receipts(&paths, &receipts)?;
     // Link then unlink: an existing file is never replaced.
-    fs::hard_link(path, &kept).map_err(|e| format!("Could not move the file: {e}"))?;
-    if let Err(error) = fs::remove_file(path) {
-        let _ = fs::remove_file(&kept);
+    let moved = fs::hard_link(path, &kept).and_then(|()| {
+        fs::remove_file(path).inspect_err(|_| {
+            let _ = fs::remove_file(&kept);
+        })
+    });
+    if let Err(error) = moved {
+        save_receipts(&paths, &before)?;
         return Err(format!("Could not move the file: {error}"));
     }
-    receipt.removed_to = Some(kept.clone());
-    let done = receipt.clone();
-    if let Err(error) = save_receipts(&paths, &receipts) {
-        // Put the game back rather than leave an unrecorded move.
-        if fs::hard_link(&kept, path).is_ok() {
-            let _ = fs::remove_file(&kept);
-        }
-        return Err(error);
-    }
     let _ = write_gamelists(&paths, &receipts);
-    register_and_scan(&paths, target)
-        .map_err(|e| format!("The file was moved, but the library could not be updated: {e}"))?;
+    // A folder the person took out of Sources is not put back.
+    if listed.is_some() {
+        register_and_scan(&paths, target).map_err(|e| {
+            format!("The file was moved, but the library could not be updated: {e}")
+        })?;
+    }
     Ok(done)
 }
 
@@ -403,25 +424,31 @@ fn publish(
     Err("Another file already uses this game's name. Nothing was replaced.".into())
 }
 
+/// Whether the Homebrew game folder is in Sources, and turned on.
+fn source(paths: &HomebrewPaths, target: &LibraryTarget) -> crate::Result<Option<bool>> {
+    let games = paths.games();
+    match fs::symlink_metadata(&target.config) {
+        Ok(_) => Ok(crate::load_source_folder_configs_from(&target.config)?
+            .into_iter()
+            .find(|source| source.path == games)
+            .map(|source| source.enabled)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn register_and_scan(paths: &HomebrewPaths, target: &LibraryTarget) -> crate::Result<()> {
     let games = paths.games();
     fs::create_dir_all(&games).map_err(|e| crate::ArchiveFsError::io(games.clone(), e))?;
-    let known = match fs::symlink_metadata(&target.config) {
-        Ok(_) => crate::load_source_folder_configs_from(&target.config)?
-            .into_iter()
-            .find(|source| source.path == games),
-        Err(_) => None,
-    };
-    match known {
+    match source(paths, target)? {
         None => {
             crate::add_source_folder_at(&target.config, &target.database, &games)?;
         }
-        Some(source) if !source.enabled => {
+        Some(false) => {
             return Err(crate::ArchiveFsError::Config(
                 "your Homebrew game folder is turned off in Sources".into(),
             ));
         }
-        Some(_) => {}
+        Some(true) => {}
     }
     let summary =
         crate::scan_source_folder_at(&target.config, &target.database, &games, SCAN_TRIGGER)?;

@@ -57,7 +57,6 @@ pub(super) struct FileOffer {
 }
 
 impl Entry {
-    /// Two catalogues can list one title; downloads are recorded per provider id.
     pub fn import_details(&self) -> ImportDetails {
         ImportDetails {
             title: self.title.clone(),
@@ -125,15 +124,13 @@ pub(super) fn developer_offers(
     repository: &GithubRepositoryFacts,
     listings: &[HomebrewArtifactListing],
 ) -> Vec<FileOffer> {
-    let developer = entry
-        .project
-        .as_ref()
-        .and_then(|(origin, project)| DeveloperRelease::verify(*origin, project, repository));
+    let developer = entry.project.as_ref().and_then(|(origin, project)| {
+        DeveloperRelease::verify(*origin, project, &entry.developers, repository)
+    });
     let mut found = offers(listings, entry.kind, |release| Offer::Github {
         release,
         developer: developer.as_ref(),
     });
-    // Newest release first, games before source bundles and tools.
     found.retain(|f| match &f.decision {
         Decision::Allowed(_) => true,
         Decision::OfficialPage(reason) => !reason.contains("this kind of file"),

@@ -13,7 +13,10 @@ use eframe::egui;
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, Weak,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 mod github;
@@ -39,6 +42,7 @@ const ROW_HEIGHT: f32 = 62.0;
 const TWO_COLUMNS: f32 = 860.0;
 
 type Loading<T> = Option<Receiver<Result<T, String>>>;
+type InLibrary = (Weak<super::library::Library>, PathBuf, Option<usize>);
 type HubLoad = (Vec<Entry>, u64, usize);
 
 #[derive(Default)]
@@ -68,10 +72,12 @@ pub(super) struct State {
     installed: Vec<Receipt>,
     installed_keys: BTreeSet<String>,
     /// Waiting for the person to confirm.
-    confirm: Option<Change>,
+    confirm: Option<(String, Change)>,
     job: Option<Job>,
     result: Option<(bool, String)>,
     library_changed: bool,
+    /// Where the selected download is in the library, for one library and path.
+    in_library: Option<InLibrary>,
     pictures: Pictures,
 }
 
@@ -200,6 +206,9 @@ impl State {
                 Ok(Some((entries, fetched, not_shown))) => {
                     self.hub = entries;
                     self.hub_info = Some((fetched, not_shown));
+                    // Decided from the old list.
+                    self.releases.clear();
+                    self.confirm = None;
                     self.rebuild();
                 }
                 Ok(None) => {}
@@ -236,7 +245,13 @@ impl State {
                 self.library_changed = true;
                 self.reload_installed();
                 self.result = Some(match result {
-                    Ok(text) => (true, text),
+                    Ok(done) => {
+                        let mut text = done.text;
+                        if let Some(Err(error)) = done.folders.map(library::register_artwork) {
+                            text.push_str(&format!(" {error}"));
+                        }
+                        (true, text)
+                    }
                     Err(error) => (false, view::clean_long(&format!("{title}: {error}"))),
                 });
             }
@@ -335,13 +350,15 @@ impl super::App {
         state.open(ui.ctx());
         state.pictures.poll(ui.ctx());
         let busy = self.homebrew_busy();
+        let mut cache = state.in_library.take();
         show(ui, &mut state, &mut |ui, what| match what {
             Ask::Busy => busy,
             Ask::Play(receipt) => {
-                self.homebrew_play(ui, receipt);
+                self.homebrew_play(ui, receipt, &mut cache);
                 None
             }
         });
+        state.in_library = cache;
         self.tools.homebrew_browser = state;
     }
 
@@ -353,19 +370,23 @@ impl super::App {
             Some("The library database is being worked on. Try again when it has finished.")
         } else if self.native_catalogue_writer_busy() {
             Some("A Sources action is still running. Try again when it has finished.")
+        } else if self.folder_check.organise.busy() || self.activity.running() > 0 {
+            Some("Another task is still running. Try again when it has finished.")
         } else {
             None
         }
     }
 
     /// The Library's own Play controls for a downloaded game.
-    fn homebrew_play(&mut self, ui: &mut egui::Ui, receipt: &Receipt) {
+    fn homebrew_play(
+        &mut self,
+        ui: &mut egui::Ui,
+        receipt: &Receipt,
+        cache: &mut Option<InLibrary>,
+    ) {
         let library = self.library.clone();
-        match library
-            .games
-            .iter()
-            .find(|game| game.archive.absolute_path == receipt.path)
-        {
+        let found = in_library(cache, &library, &receipt.path);
+        match found.and_then(|index| library.games.get(index)) {
             Some(game) => {
                 let width = ui.available_width().min(460.0);
                 Self::play_row(self, ui, game, width, true);
@@ -382,6 +403,26 @@ impl super::App {
                     self.load(false);
                 }
             }
+        }
+    }
+}
+
+/// Searched once per library and path, not every frame.
+fn in_library(
+    cache: &mut Option<InLibrary>,
+    library: &Arc<super::library::Library>,
+    path: &std::path::Path,
+) -> Option<usize> {
+    let current = Arc::downgrade(library);
+    match cache {
+        Some((of, at, found)) if of.ptr_eq(&current) && at == path => *found,
+        _ => {
+            let found = library
+                .games
+                .iter()
+                .position(|game| game.archive.absolute_path == path);
+            *cache = Some((current, path.to_path_buf(), found));
+            found
         }
     }
 }
@@ -484,7 +525,7 @@ fn hub_row(ui: &mut egui::Ui, state: &mut State) {
                     state.hub.len()
                 ));
                 if not_shown > 0 {
-                    ui.label(format!("{not_shown} more could not be read."));
+                    ui.label(format!("{not_shown} more are not shown."));
                 }
             }
             None if state.hub_loading.is_none() => {
@@ -776,6 +817,14 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
         ui.colored_label(theme::success(ui), "In your library folder.");
         app(ui, Ask::Play(receipt));
     }
+    // A question asked about another game is not answered here.
+    if state
+        .confirm
+        .as_ref()
+        .is_some_and(|(key, _)| *key != entry.key)
+    {
+        state.confirm = None;
+    }
     if state.confirm.is_some() {
         confirm(ui, state, app);
         return;
@@ -807,10 +856,11 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
             response = response.on_disabled_hover_text(reason);
         }
         if response.clicked() {
-            state.confirm = Some(Change::Add {
+            let change = Change::Add {
                 entry: Box::new(entry.clone()),
                 approved: Box::new(approved.clone()),
-            });
+            };
+            state.confirm = Some((entry.key.clone(), change));
         }
         ui.small(approved.basis());
     }
@@ -861,12 +911,12 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
             .add_enabled(busy.is_none(), egui::Button::new("Take out of library…"))
             .clicked()
     {
-        state.confirm = Some(Change::TakeOut(Box::new(receipt)));
+        state.confirm = Some((entry.key.clone(), Change::TakeOut(Box::new(receipt))));
     }
 }
 
 fn confirm(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
-    let Some(change) = state.confirm.clone() else {
+    let Some((_, change)) = state.confirm.clone() else {
         return;
     };
     let busy = app(ui, Ask::Busy).is_some() || state.job.is_some();
@@ -881,6 +931,9 @@ fn confirm(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
                 ui.add(egui::Label::new(format!("{} ({size})", approved.filename())).wrap());
                 ui.add(egui::Label::new(format!("From {}", approved.url())).wrap());
                 ui.add(egui::Label::new(format!("{}.", approved.basis())).wrap());
+                if !entry.picture_urls.is_empty() {
+                    ui.label("Up to two of its pictures are fetched from hh3.gbdev.io.");
+                }
                 ui.label("EmuWiz checks the file, saves it in its own Homebrew folder and adds it to your library. Nothing is replaced.");
                 "Download and add"
             }
@@ -1083,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn a_free_game_offers_a_download_that_waits_for_confirmation() {
+    fn a_free_game_offers_a_download_and_the_question_names_the_file() {
         let mut state = hub_state();
         let text = texts(&mut state, "homebrew-hub/free");
         for expected in [
@@ -1104,13 +1157,19 @@ mod tests {
         let Decision::Allowed(approved) = entry.offers[0].decision.clone() else {
             panic!()
         };
-        state.confirm = Some(Change::Add {
-            entry: Box::new(entry),
-            approved: Box::new(approved),
-        });
+        state.confirm = Some((
+            entry.key.clone(),
+            Change::Add {
+                entry: Box::new(entry),
+                approved: Box::new(approved),
+            },
+        ));
         let text = texts(&mut state, "homebrew-hub/free");
         assert!(text.contains("Download and add") && text.contains("https://hh3.gbdev.io/"));
         assert!(state.job.is_none(), "nothing starts until it is confirmed");
+        // Another game's page never shows this question.
+        let text = texts(&mut state, "homebrew-hub/sold");
+        assert!(!text.contains("Download and add") && state.confirm.is_none());
     }
 
     #[test]

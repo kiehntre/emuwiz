@@ -27,6 +27,16 @@ pub(crate) fn response() -> Value {
     ]})
 }
 
+#[test]
+fn an_answer_with_no_entries_is_refused() {
+    for empty in [
+        json!({"results": 0, "entries": []}),
+        json!({"entries": [1]}),
+    ] {
+        assert!(HubCatalogue::from_response(&empty, 1).is_err());
+    }
+}
+
 fn find<'a>(catalogue: &'a HubCatalogue, slug: &str) -> &'a HubEntry {
     catalogue
         .entries()
@@ -88,7 +98,7 @@ fn kinds_and_download_permission_follow_the_entry() {
     );
     assert_eq!(
         find(&catalogue, "sample").details.kind,
-        HomebrewKind::GameDemo
+        HomebrewKind::Commercial
     );
     assert_eq!(mode("sample"), ArtifactAcquisitionMode::DirectPermitted);
     assert_eq!(

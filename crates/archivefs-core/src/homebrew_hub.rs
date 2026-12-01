@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::homebrew_acquire::{HomebrewKind, recognised_licence};
+use crate::homebrew_acquire::{HomebrewKind, recognised_licence, says_demo};
 use crate::homebrew_artifact::{
     ArtifactAcquisition, ArtifactAcquisitionMode, ArtifactReleaseProvider, CommercialStatus,
     HomebrewArtifact, HomebrewArtifactListing, HomebrewProject, HomebrewProjectId,
@@ -247,7 +247,7 @@ impl HubCatalogue {
                 entries.insert(entry.project.id.provider_id.clone(), entry);
             }
         }
-        if entries.is_empty() && !rows.is_empty() {
+        if entries.is_empty() {
             return Err(HubError::Malformed("no usable entries".into()));
         }
         Ok(Self {
@@ -380,18 +380,14 @@ fn platform_for(row: &Value, extension: &str) -> Option<PlatformClaim> {
 }
 
 fn kind(row: &Value, title: &str, main_file: &str, main_note: &str) -> HomebrewKind {
-    let says_demo = [title, main_file, main_note].iter().any(|text| {
-        text.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| word == "demo")
-    });
+    let demo = [title, main_file, main_note].into_iter().any(says_demo);
     let commercial = row.get("commercial").and_then(Value::as_bool) == Some(true);
     match row.get("typetag").and_then(Value::as_str) {
         Some("hackrom") => HomebrewKind::Modification,
         Some("tool" | "music") => HomebrewKind::Tool,
         Some("demo") if !commercial => HomebrewKind::Showcase,
-        _ if says_demo => HomebrewKind::GameDemo,
         _ if commercial => HomebrewKind::Commercial,
+        Some("game") if demo => HomebrewKind::GameDemo,
         Some("game") => HomebrewKind::Free,
         _ => HomebrewKind::Unknown,
     }
@@ -489,7 +485,10 @@ fn entry(row: &Value, provider: &HomebrewProviderId) -> Option<HubEntry> {
                 acquisition: ArtifactAcquisition {
                     source_page_url: hub_page.clone(),
                     link_url: Some(url),
-                    mode: if licensed && kind.may_be_downloaded() {
+                    mode: if licensed
+                        && (kind.may_be_downloaded()
+                            || kind == HomebrewKind::Commercial && says_demo(name))
+                    {
                         ArtifactAcquisitionMode::DirectPermitted
                     } else {
                         ArtifactAcquisitionMode::BrowserRequired

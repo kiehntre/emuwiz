@@ -39,9 +39,15 @@ impl Change {
     }
 }
 
+pub(super) struct Done {
+    pub text: String,
+    /// EmuWiz's homebrew artwork and game folders, after a game was added.
+    pub folders: Option<(PathBuf, PathBuf)>,
+}
+
 pub(super) struct Job {
     pub change: Change,
-    pub receiver: Receiver<Result<String, String>>,
+    pub receiver: Receiver<Result<Done, String>>,
 }
 
 pub(super) fn start(change: Change, context: &egui::Context) -> Job {
@@ -55,7 +61,7 @@ pub(super) fn start(change: Change, context: &egui::Context) -> Job {
     Job { change, receiver }
 }
 
-fn run(change: Change) -> Result<String, String> {
+fn run(change: Change) -> Result<Done, String> {
     let paths = HomebrewPaths::default_location()?;
     let target = LibraryTarget::default_location()?;
     match change {
@@ -70,22 +76,38 @@ fn run(change: Change) -> Result<String, String> {
                 &UreqModDownloadBackend::new(),
                 now_unix(),
             )?;
-            let artwork = crate::gui_v2::local_artwork_folders::register(&done.media, &done.games);
             let mut text = format!("{} is in your library.", entry.title);
-            if let Some(note) = done.note.or(artwork.err()) {
+            if let Some(note) = done.note {
                 text.push_str(&format!(" {note}"));
             }
-            Ok(text)
+            Ok(Done {
+                text,
+                folders: Some((done.media, done.games)),
+            })
         }
         Change::TakeOut(receipt) => {
             let done = homebrew_library::remove(&paths, &target, &receipt.path)?;
-            Ok(format!(
-                "{} is out of your library. Its file is kept at {}.",
-                done.title,
-                done.removed_to.unwrap_or_default().display()
-            ))
+            Ok(Done {
+                text: format!(
+                    "{} is out of your library. Its file is kept at {}.",
+                    done.title,
+                    done.removed_to.unwrap_or_default().display()
+                ),
+                folders: None,
+            })
         }
     }
+}
+
+/// Shows the pictures and descriptions in the library. Done once: a folder the
+/// person removes from the artwork sources later is not put back.
+pub(super) fn register_artwork((media, games): (PathBuf, PathBuf)) -> Result<(), String> {
+    let marker = media.join(".registered");
+    if marker.exists() {
+        return Ok(());
+    }
+    crate::gui_v2::local_artwork_folders::register(&media, &games)?;
+    std::fs::write(&marker, b"").map_err(|e| format!("Could not save artwork folders: {e}"))
 }
 
 const MAX_LOADING: usize = 3;

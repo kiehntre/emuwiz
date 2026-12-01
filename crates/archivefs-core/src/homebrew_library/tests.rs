@@ -164,6 +164,35 @@ fn a_game_is_downloaded_checked_added_to_the_library_and_taken_out_again() {
     // And back.
     assert_eq!(w.import().unwrap().receipt.path, path);
     assert_eq!(installed(&w.paths).unwrap().len(), 1);
+    let record = fs::read_to_string(w.paths.receipts()).unwrap();
+    assert!(
+        record.contains("/removed/"),
+        "where the first copy went is kept"
+    );
+}
+
+#[test]
+fn a_folder_taken_out_of_sources_stays_out() {
+    let w = world(synthetic_media::nes_ines());
+    let path = w.import().unwrap().receipt.path;
+    let text = fs::read_to_string(&w.target.config).unwrap();
+    fs::remove_file(&w.target.config).unwrap();
+    remove(&w.paths, &w.target, &path).unwrap();
+    assert!(!w.target.config.exists());
+    fs::write(
+        &w.target.config,
+        text.replace("enabled = true", "enabled = false"),
+    )
+    .unwrap();
+    let _ = w.import();
+    let kept = installed(&w.paths).unwrap();
+    assert!(text.contains("enabled = true") && kept.len() == 1);
+    assert!(
+        remove(&w.paths, &w.target, &path)
+            .unwrap_err()
+            .contains("turned off")
+    );
+    assert!(path.is_file(), "nothing moved");
 }
 
 #[test]

@@ -119,7 +119,8 @@ impl App {
             }
             ToolPage::DatabaseStatus => {
                 use super::database_status_page::{Request, show};
-                let app_scan = self.load_job.is_some();
+                let app_scan =
+                    self.load_job.is_some() || self.tools.homebrew_browser.changing_library();
                 let state = &mut self.tools.database;
                 state.poll(ui.ctx());
                 // The app's own scan finished: show the new status.

@@ -78,7 +78,17 @@ fn save(folders: &[Folder]) -> Result<(), String> {
 /// Adds one of EmuWiz's own artwork folders, once. A folder the person turned
 /// off stays off.
 pub(super) fn register(path: &Path, rom_root: &Path) -> Result<(), String> {
-    let mut folders = configured();
+    let settings = self::path().ok_or("EmuWiz settings folder is unavailable")?;
+    // Unlike `configured`, a list that cannot be read is never replaced.
+    let mut folders = match fs::read(&settings) {
+        Ok(bytes) => {
+            serde_json::from_slice::<Settings>(&bytes)
+                .map_err(|e| format!("Your artwork folders could not be read: {e}"))?
+                .folders
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("Your artwork folders could not be read: {error}")),
+    };
     if folders.iter().any(|folder| folder.path == path) {
         return Ok(());
     }

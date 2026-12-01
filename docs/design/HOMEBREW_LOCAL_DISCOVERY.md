@@ -11,11 +11,11 @@ so redistribution permission is not required (owner decision, 1 December 2026):
 
 | Offered by | Downloaded when |
 | --- | --- |
-| Developer's GitHub release | A trusted catalogue's own record names that repository; the release is published and not a pre-release; no unrecognised terms are stated |
+| Developer's GitHub release | The catalogue entry records that repository, and it belongs to a credited developer, carries a recognised licence, or is in EmuWiz's own list; the release is published and not a pre-release; no unrecognised terms are stated by it or by the entry |
 | Homebrew Hub copy | The entry records a recognised licence. Anyone may add a Hub entry, so listing alone is not enough |
 | A repository the person types, or a catalogue file they open | Never; its page is linked |
 
-Commercial games, modifications, restricted or uncertain offers always link to
+A sold game's own demo file counts as its demo; its other files do not. Commercial games, modifications, restricted or uncertain offers always link to
 the official page. Nothing signs in, pays or works around a protection. Receipts
 keep the source and final address, page, basis, size and SHA-256. An approved
 file must have a valid NES, Game Boy or Game Boy Advance header before it is

@@ -76,6 +76,9 @@ fn licences_are_recognised_as_providers_write_them() {
         "CC-",
         "MITX",
         "Free for personal use",
+        "MIT (source only, ROM may not be redistributed)",
+        "CC-BY-NC (do not download)",
+        "MIT (Code",
     ] {
         assert!(recognised_licence(no).is_none(), "{no}");
     }
@@ -87,6 +90,20 @@ fn only_a_licensed_unsold_file_from_a_known_provider_is_allowed() {
     assert!(allowed(Offer::Hub, Free, &artifact()));
     assert!(allowed(Offer::Hub, GameDemo, &artifact()));
     assert!(!allowed(Offer::Hub, Commercial, &artifact()));
+    let mut sold = artifact();
+    sold.rights.commercial_status = known(CommercialStatus::Commercial);
+    for kind in [Free, GameDemo, Commercial] {
+        assert!(!allowed(Offer::Hub, kind, &sold));
+        sold.filename = "game_full_demo.gb".into();
+        assert!(!allowed(Offer::Hub, kind, &sold));
+        sold.filename = "game_demo.gb".into();
+        assert!(
+            allowed(Offer::Hub, kind, &sold),
+            "only the file that is a demo"
+        );
+        sold.filename = "game.gb".into();
+    }
+    assert!(!says_demo("not a demo") && !says_demo("democracy"));
     assert!(!allowed(Offer::Hub, Modification, &artifact()));
     assert!(
         !allowed(Offer::OpenedFile, Free, &artifact()),
@@ -170,11 +187,38 @@ fn the_developers_own_published_release_needs_no_licence_but_must_be_theirs() {
         artifacts: vec![a.clone()],
     };
     let recorded = project("https://github.com/dev/game");
-    let verify = |origin, answered| DeveloperRelease::verify(origin, &recorded, &answered);
+    let credited = ["Dev".to_string()];
+    let verify =
+        |origin, answered| DeveloperRelease::verify(origin, &recorded, &credited, &answered);
     let theirs = verify(CatalogueOrigin::Hub, facts("Dev/Game", false)).unwrap();
     assert!(verify(CatalogueOrigin::BuiltIn, facts("dev/game", false)).is_some());
     assert!(verify(CatalogueOrigin::OpenedFile, facts("dev/game", false)).is_none());
     assert!(verify(CatalogueOrigin::Hub, facts("someone/game", false)).is_none());
+    let by = |names: &[&str], spdx: Option<&str>| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let mut answered = facts("dev/game", false);
+        answered.spdx_id = spdx.map(str::to_string);
+        DeveloperRelease::verify(CatalogueOrigin::Hub, &recorded, &names, &answered)
+    };
+    assert!(
+        by(&["Somebody"], None).is_none(),
+        "a Hub entry alone proves nothing"
+    );
+    assert!(by(&["Somebody", "Ada (dev)"], None).is_some());
+    let licensed = by(&["Somebody"], Some("MIT")).unwrap();
+    assert!(licensed.basis.contains("under MIT") && !licensed.basis.contains("own"));
+    let mut proprietary = recorded.clone();
+    proprietary.rights.asset_licence = known("All rights reserved".into());
+    let stated = DeveloperRelease::verify(
+        CatalogueOrigin::Hub,
+        &proprietary,
+        &credited,
+        &facts("dev/game", false),
+    );
+    assert!(
+        stated.unwrap().restricted,
+        "what the listing states counts too"
+    );
 
     let check =
         |kind, prerelease, developer: Option<&DeveloperRelease>, artifact: &HomebrewArtifact| {

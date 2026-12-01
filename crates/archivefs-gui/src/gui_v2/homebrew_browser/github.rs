@@ -184,7 +184,7 @@ mod tests {
         let entry = |repository: &str| {
             let hub = archivefs_core::homebrew_hub::HubCatalogue::from_response(
                 &json!({"results": 1, "entries": [{"slug": "g", "title": "G", "platform": "GBA",
-                    "typetag": "game", "basepath": "database-gba", "repository": repository,
+                    "typetag": "game", "developer": "owner", "basepath": "database-gba", "repository": repository,
                     "files": [{"filename": "g.gba"}], "screenshots": []}]}),
                 1,
             )
