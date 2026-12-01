@@ -80,6 +80,7 @@ const fn limited(
 
 /// Offsets here are relative to the file, 0x10 less than in the source.
 pub(super) static SUPER_METROID: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[],
     info: FormatInfo {
         id: "snes-super-metroid",
@@ -237,6 +238,7 @@ fn chrono_sane(view: &[u8], slot: &Slot) -> bool {
 }
 
 pub(super) static CHRONO_TRIGGER: Definition = Definition {
+    partly: (&[], ""),
     unseen: &["*.silver"],
     info: FormatInfo {
         id: "snes-chrono-trigger",

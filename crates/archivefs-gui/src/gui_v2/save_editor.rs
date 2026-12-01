@@ -11,7 +11,7 @@ use crate::ui::components::{
 use crate::ui::theme;
 use archivefs_core::save_continuity::discover::DiscoveryRoots;
 use archivefs_core::save_editor::{
-    self, Change, EditError, Field, FieldKind, SaveDocument, Value,
+    self, Change, EditError, Field, FieldKind, Gap, SaveDocument, Value,
     commit::{self, Applied, Dirs, Found, Opened, Prepared},
     compare_fields, diff, release,
 };
@@ -763,9 +763,10 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                                 edit = Some((field.id.clone(), value));
                             }
                             let editable = !matches!(field.kind, FieldKind::ReadOnly);
-                            if editable && !opened.document.seen(&field.id) {
-                                ui.label(egui::RichText::new(UNSEEN).small().weak())
-                                    .on_hover_text(UNSEEN_WHY);
+                            if let Some(gap) = opened.document.gap(&field.id)
+                                && editable
+                            {
+                                gap_label(ui, gap);
                             }
                         });
                     });
@@ -974,9 +975,8 @@ fn change_table(ui: &mut egui::Ui, changes: &[Change], before: &str, after: &str
                 ui.label(&change.before);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&change.after).strong());
-                    if !change.seen {
-                        ui.label(egui::RichText::new(UNSEEN).small().weak())
-                            .on_hover_text(UNSEEN_WHY);
+                    if let Some(gap) = change.gap {
+                        gap_label(ui, gap);
                     }
                 });
                 ui.end_row();
@@ -1087,13 +1087,14 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     });
 }
 
-const UNSEEN: &str = "edit not tested in the game";
-const UNSEEN_WHY: &str = "The value is stored where this game is documented to keep it, but an \
-                          edited one was not seen in the game itself. Try an edited copy first.";
+fn gap_label(ui: &mut egui::Ui, gap: Gap) {
+    ui.label(egui::RichText::new(gap.label).small().weak())
+        .on_hover_text(gap.why);
+}
 
 fn untried_consent(release: Option<&str>, changes: &[Change]) -> String {
     let mut untested: Vec<&str> = release.into_iter().collect();
-    for change in changes.iter().filter(|change| !change.seen) {
+    for change in changes.iter().filter(|change| change.gap.is_some()) {
         if !untested.contains(&change.label.as_str()) {
             untested.push(&change.label);
         }

@@ -139,6 +139,7 @@ const SM64_COURSES: &[&str] = &[
 ];
 
 pub(super) static SUPER_MARIO_64: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[
         "*.wing-cap-switch",
         "*.metal-cap-switch",
@@ -241,6 +242,7 @@ fn mk64_slots(view: &[u8]) -> Vec<Slot> {
 const CUP: Options = &[(0, "None"), (1, "Bronze"), (2, "Silver"), (3, "Gold")];
 
 pub(super) static MARIO_KART_64: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[],
     info: FormatInfo {
         id: "n64-mario-kart-64",
@@ -361,6 +363,7 @@ fn held(view: &[u8], at: usize, bit: u32, each: u64) -> u64 {
 }
 
 pub(super) static BANJO_KAZOOIE: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[],
     info: FormatInfo {
         id: "n64-banjo-kazooie",
@@ -673,6 +676,7 @@ const OOT_QUEST: &[Item] = &[
 const OOT_UPGRADES: usize = 0xC0;
 
 pub(super) static OCARINA_OF_TIME: Definition = Definition {
+    partly: (&[], ""),
     unseen: &["*.deaths"],
     info: FormatInfo {
         id: "n64-ocarina-of-time",
@@ -1273,6 +1277,7 @@ const MM_BOTTLE: Options = &[
 const MM_UPGRADES: usize = 0xB8;
 
 pub(super) static MAJORAS_MASK: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[
         "*.bank",
         "*.wallet",

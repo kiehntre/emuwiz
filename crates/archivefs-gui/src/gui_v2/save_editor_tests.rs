@@ -433,7 +433,11 @@ fn a_value_no_game_has_shown_is_labelled_before_and_after_the_edit() {
     let document = &mut scene.state.opened.as_mut().unwrap().document;
     let usa = release::chosen(document, "usa");
     document.identify(usa).unwrap();
-    let marks = |scene: &mut Scene| visible(scene).matches(UNSEEN).count();
+    let marks = |scene: &mut Scene| {
+        visible(scene)
+            .matches("edit not tested in the game")
+            .count()
+    };
     assert_eq!(marks(&mut scene), 1, "the Game Corner coins");
     let document = &mut scene.state.opened.as_mut().unwrap().document;
     let result = document.set("coins", &Value::Number(5));

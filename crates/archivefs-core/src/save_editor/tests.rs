@@ -1780,7 +1780,7 @@ fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
     for (id, bytes, ..) in all() {
         let document = open(bytes).unwrap();
         let fields = document.fields();
-        for pattern in document.format.unseen() {
+        for pattern in (document.format.unseen().iter()).chain(document.format.partly().0) {
             let one = |id: &str| !seen_in(&[*pattern], id);
             assert!(
                 pattern.starts_with("bag.")
@@ -1793,11 +1793,19 @@ fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
     }
     for (id, bytes, ..) in all() {
         let document = open(bytes).unwrap();
-        let seen = |f: &&Field| document.seen(&f.id) && f.kind != FieldKind::ReadOnly;
+        let seen = |f: &&Field| document.gap(&f.id).is_none() && f.kind != FieldKind::ReadOnly;
         assert!(document.fields().iter().any(|f| seen(&f)), "{id}");
     }
+    let sun = open(golden_sun(0xD000, 1)).unwrap();
+    for (id, label) in [
+        ("file1.0.attack", Some("edit partly tested")),
+        ("file1.0.luck", Some("edit partly tested")),
+        ("file1.gold", None),
+    ] {
+        assert_eq!(sun.gap(id).map(|gap| gap.label), label);
+    }
     let (party, ball) = ("party.0.hp", "bag.1.0");
-    let seen = |save: Vec<u8>, id: &str| SaveDocument::open(save).unwrap().seen(id);
+    let seen = |save: Vec<u8>, id: &str| SaveDocument::open(save).unwrap().gap(id).is_none();
     assert!(seen(firered(), "money") && seen(firered(), "bag.0.3"));
     assert!(!seen(firered(), ball) && !seen(firered(), party));
     assert!(seen(emerald(), ball) && seen(emerald(), party));

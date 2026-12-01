@@ -68,6 +68,7 @@ fn fit(view: &mut [u8], at: usize, num: Num, most: u64) {
 }
 
 pub(super) static MINISH_CAP: Definition = Definition {
+    partly: (&[], ""),
     unseen: &["*.shells"],
     info: FormatInfo {
         id: "gba-minish-cap",
@@ -287,6 +288,7 @@ fn aw_sum(sector: &[u8]) -> u16 {
 }
 
 pub(super) static ADVANCE_WARS: Definition = Definition {
+    partly: (&[], ""),
     unseen: &[],
     info: FormatInfo {
         id: "gba-advance-wars",
@@ -442,12 +444,29 @@ macro_rules! sun_party {
     };
 }
 
+/// The status screen showed these once an item was taken off; no battle was
+/// fought with them.
+const SUN_PARTLY: (&[&str], &str) = (
+    &[
+        "*.*.base-hp",
+        "*.*.base-pp",
+        "*.*.attack",
+        "*.*.defence",
+        "*.*.agility",
+        "*.*.luck",
+    ],
+    "The equipment preview shows the new value at once. The status screen showed it only after an \
+     item was taken off, when the game works out the character again. Its effect in battle was \
+     not tested.",
+);
+
 const SUN_NOTES: &str = "Coins and each party member's health, psynergy and base values. The game \
                          works out health, psynergy, attack, defence, agility and luck from the \
                          base values, and shows the result once equipment, Djinn or level change. \
                          Djinn, items, classes and story progress are not changed.";
 
 pub(super) static GOLDEN_SUN: Definition = Definition {
+    partly: SUN_PARTLY,
     unseen: &[],
     info: FormatInfo {
         id: "gba-golden-sun",
@@ -510,6 +529,7 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
 };
 
 pub(super) static GOLDEN_SUN_2: Definition = Definition {
+    partly: SUN_PARTLY,
     unseen: &[],
     info: FormatInfo {
         id: "gba-golden-sun-lost-age",

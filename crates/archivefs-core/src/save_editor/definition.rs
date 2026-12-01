@@ -346,6 +346,7 @@ pub(super) struct Definition {
     pub releases: &'static [Release],
     /// Fields whose edits were not seen in the game.
     pub unseen: &'static [&'static str],
+    pub partly: (&'static [&'static str], &'static str),
 }
 
 pub(super) fn no_copies(_: &Slot) -> Vec<Copy> {
@@ -625,6 +626,10 @@ impl SaveFormat for Definition {
 
     fn unseen(&self) -> &'static [&'static str] {
         self.unseen
+    }
+
+    fn partly(&self) -> (&'static [&'static str], &'static str) {
+        self.partly
     }
 
     fn releases(&self) -> &'static [Release] {

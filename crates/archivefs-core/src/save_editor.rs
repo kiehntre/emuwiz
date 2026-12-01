@@ -187,6 +187,10 @@ trait SaveFormat: Sync {
     fn unseen(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Fields whose edits were seen only in part, and in which.
+    fn partly(&self) -> (&'static [&'static str], &'static str) {
+        (&[], "")
+    }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
         false
@@ -305,12 +309,35 @@ pub struct Change {
     pub label: String,
     pub before: String,
     pub after: String,
-    /// Edits of this kind were seen in the game itself.
-    pub seen: bool,
+    /// What was not tested of edits of this kind.
+    pub gap: Option<Gap>,
 }
 
-fn seen(format: &dyn SaveFormat, id: &str) -> bool {
-    seen_in(format.unseen(), id)
+/// Why an edit counts as not fully tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub label: &'static str,
+    pub why: &'static str,
+}
+
+const UNSEEN: Gap = Gap {
+    label: "edit not tested in the game",
+    why: "The value is stored where this game is documented to keep it, but an edited one was not \
+          seen in the game itself. Try an edited copy first.",
+};
+
+fn gap(format: &dyn SaveFormat, id: &str) -> Option<Gap> {
+    let (partly, why) = format.partly();
+    if !seen_in(format.unseen(), id) {
+        Some(UNSEEN)
+    } else if !seen_in(partly, id) {
+        Some(Gap {
+            label: "edit partly tested",
+            why,
+        })
+    } else {
+        None
+    }
 }
 
 fn seen_in(unseen: &[&str], id: &str) -> bool {
@@ -462,7 +489,7 @@ impl SaveDocument {
     /// The release, or the kind of value changed, was not fully tested: a
     /// copy is safer than replacing.
     pub fn untried(&self) -> bool {
-        self.release_untried() || self.changes().iter().any(|change| !change.seen)
+        self.release_untried() || self.changes().iter().any(|change| change.gap.is_some())
     }
 
     pub fn release_untried(&self) -> bool {
@@ -471,9 +498,9 @@ impl SaveDocument {
             .is_none_or(|known| known.release.support != release::Support::Verified)
     }
 
-    /// Whether an edit of this field was seen in the game itself.
-    pub fn seen(&self, id: &str) -> bool {
-        seen(self.format, id)
+    /// What was not tested of edits of this field, if anything.
+    pub fn gap(&self, id: &str) -> Option<Gap> {
+        gap(self.format, id)
     }
 
     fn editable(&self) -> Result<(), EditError> {
@@ -682,7 +709,7 @@ impl SaveDocument {
                     label: new.name.clone(),
                     before: format!("{:X}", old.stored),
                     after: format!("{:X}", new.stored),
-                    seen: true,
+                    gap: None,
                 });
             }
         }
@@ -695,7 +722,7 @@ impl SaveDocument {
             label: "Bytes that differ from the original".into(),
             before: "0".into(),
             after: bytes.to_string(),
-            seen: !self.raw,
+            gap: self.raw.then_some(UNSEEN),
         });
         changes
     }
@@ -708,7 +735,7 @@ pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<C
     }
     let mut changes = field_changes(left.format, &left.fields(), &right.fields());
     // Nothing is edited here.
-    changes.iter_mut().for_each(|change| change.seen = true);
+    changes.iter_mut().for_each(|change| change.gap = None);
     Some(changes)
 }
 
@@ -740,7 +767,7 @@ fn field_changes(format: &dyn SaveFormat, a: &[Field], b: &[Field]) -> Vec<Chang
             label: field.label.clone(),
             before: show(old),
             after: show(new),
-            seen: seen(format, &field.id),
+            gap: gap(format, &field.id),
         });
     }
     changes
