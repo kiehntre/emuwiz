@@ -125,6 +125,7 @@ mod routes;
 mod saturn_manifest;
 mod save_compatibility;
 mod save_continuity_page;
+mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;
@@ -227,6 +228,15 @@ pub fn run() -> eframe::Result<()> {
             } else {
                 1
             },
+        );
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == archivefs_core::save_library::disc_check::HELPER_ARGUMENT)
+    {
+        let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(
+            archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
         );
     }
     crate::init_logging();
