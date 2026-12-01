@@ -1248,7 +1248,7 @@ mod tests {
     #[test]
     fn the_confirmation_buttons_are_scrolled_into_view() {
         let mut state = hub_state();
-        state.selected = Some("homebrew-hub/annalog".into());
+        texts(&mut state, "homebrew-hub/annalog");
         let entry = state
             .entries
             .iter()
