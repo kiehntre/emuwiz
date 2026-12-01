@@ -11,10 +11,19 @@ scratch folder first. Python 3.10+ and gcc, bwrap, Xvfb; MAME/mGBA only for thei
     python3 tools/sweep.py CORES atlas/sweep-NAME.json                              # every core, synthetic content
     python3 tools/cheat_translate.py CORES atlas/cheat-translate-NAME.json atlas/calibration-NAME.json
     tools/ra_sandbox.sh TAG CORE ROM OFFSET LAYOUT                                  # stock RetroArch CORE_RAM
-    CORE_SRC=DIR tools/proxy_sandbox.sh TAG CORE ROM OFFSET LAYOUT HWADDR SPACE     # optional proxy core
+    CORE_SRC=DIR tools/proxy_sandbox.sh TAG CORE ROM OFFSET LAYOUT HWADDR SPACE     # optional proxy core, see below
     tools/box.sh TAG python3 -I /tmp/tools/mame_test.py ...   |   .../mgba_test.py  # MAME Lua, mGBA GDB
     python3 -I tools/static_standalone.py $EX4_SCRATCH atlas/static-standalone.json
     python3 -I tools/build_atlas.py; python3 -I tools/build_matrix.py; python3 -I tools/compare_emuwiz.py INFO_DIR
+
+The proxy core needs a folder of its own (`DIR`, shown in the sandbox as `/tmp/cores`) with its sidecar files before it can start; without
+`.real` it stops at once. It must have the real core's file name (with another name the run was seen to stall). The sandbox shows the
+system read-only, so `.real` may name the installed core:
+
+    mkdir -p DIR && cp $EX4_SCRATCH/proxycore.so DIR/NAME_libretro.so
+    echo CORES/NAME_libretro.so > DIR/NAME_libretro.so.real      # the core the proxy loads, an absolute path
+    echo "2 ff0000" > DIR/NAME_libretro.so.map                   # optional: memory id and hex start, to publish a map (Mega Drive)
+    CORE_SRC=DIR tools/proxy_sandbox.sh TAG /tmp/cores/NAME_libretro.so cal.md 256 swap16 0xff0100 r2
 
 `atlas/rcheevos-regions.json` is generated from rcheevos `consoleinfo.c` (MIT, see `RCHEEVOS-LICENSE`). `poc/libretro.h` is MIT (libretro).
 

@@ -18,10 +18,14 @@ def add(inst,r,x):
     base=r["hw_addr"]-x["offset"]; rr=R[r["system"]]["regions"]
     bb=base&0x1fffffff if r["system"]=="PS1" else base; m=[q for q in rr if q["hardware_start"]==bb]; ok=bool(m); agree+=ok; dis+=not ok
     binds.append({"install":inst,"platform":r["system"],"core_file":r["core"],"resolved_file":r["real_file"],"library_name":r["name"],"library_version":r["version"],"region":{"space":x["space"],"kind":"retro_get_memory_data id" if x["space"][0]=="r" else "SET_MEMORY_MAPS descriptor","length":x["size"]},"hardware_base":base,"host_layout":x["layout"],"address_translation":{"id":"offset = hw - base","swap16":"offset = (hw - base) xor 1","swap32":"offset = (hw - base) xor 3"}[x["layout"]],"capabilities":{"read":"measured","write_reaches_cpu":"measured","frame_step":"measured (headless host)","cheat_engine":"see cheat-translate-flatpak.json"},"rcheevos_region_start_agrees":ok,"note":None if ok else "page-sized descriptor of a region whose start agrees","verification":"calibration_rom","real_game_verified":False,"status":"verified at one address by calibration ROM; region length is the core's own claim"})
+# A pair is published only when its own calibration passed (write seen and counter moving) and the fresh-process run passed every check.
+CHECKS=("pattern_at_hw_address","u16_counter_found","write_seen_by_game")
 for inst in("native","flatpak"):
+    passed={(u["core"],u["system"]) for u in J(f"universal-host-{inst}.json") if all(u.get(k) is True for k in CHECKS)}
     for r in J(f"calibration-{inst}.json"):
+        if (r["core"],r.get("system")) not in passed: continue
         for x in r.get("found",[]):
-            if x["write_seen_by_game"]: add(inst,r,x)
+            if x["write_seen_by_game"] is True and x.get("counter_moves") is True: add(inst,r,x)
 cores=[]
 for inst in("native","flatpak"):
     sw={r["core"]:r for r in J(f"sweep-{inst}.json")}
