@@ -188,7 +188,7 @@ impl State {
     }
 
     /// Runs on every frame, whatever page is open.
-    pub(super) fn poll(&mut self, context: &egui::Context) {
+    pub(super) fn poll(&mut self) {
         if let Some(result) = finished(
             &mut self.loading,
             "Catalogue reader stopped. Choose the file again.",
@@ -346,7 +346,7 @@ impl super::App {
     pub(super) fn homebrew_page(&mut self, ui: &mut egui::Ui) {
         // The page's own state is taken out so Play can use the whole app.
         let mut state = std::mem::take(&mut self.tools.homebrew_browser);
-        state.poll(ui.ctx());
+        state.poll();
         state.open(ui.ctx());
         state.pictures.poll(ui.ctx());
         let busy = self.homebrew_busy();
@@ -858,7 +858,7 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
         if response.clicked() {
             let change = Change::Add {
                 entry: Box::new(entry.clone()),
-                approved: Box::new(approved.clone()),
+                approved: approved.clone(),
             };
             state.confirm = Some((entry.key.clone(), change));
         }
@@ -1035,7 +1035,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // The page as a person sees it, with no list saved yet.
                 state.hub_started = true;
-                state.poll(ui.ctx());
+                state.poll();
                 state.open(ui.ctx());
                 show(ui, state, &mut |_, _| None)
             });
@@ -1161,7 +1161,7 @@ mod tests {
             entry.key.clone(),
             Change::Add {
                 entry: Box::new(entry),
-                approved: Box::new(approved),
+                approved,
             },
         ));
         let text = texts(&mut state, "homebrew-hub/free");
@@ -1199,13 +1199,13 @@ mod tests {
         state.job = Some(Job {
             change: Change::Add {
                 entry: Box::new(entry),
-                approved: Box::new(approved),
+                approved,
             },
             receiver,
         });
         assert!(state.changing_library());
         tx.send(Err("offline".into())).unwrap();
-        state.poll(&egui::Context::default());
+        state.poll();
         assert!(!state.changing_library() && state.take_library_changed());
         assert!(!state.take_library_changed(), "read once");
         assert!(!state.result.as_ref().unwrap().0);

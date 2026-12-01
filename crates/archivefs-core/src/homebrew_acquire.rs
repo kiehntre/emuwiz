@@ -217,7 +217,7 @@ impl ApprovedDownload {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Allowed(ApprovedDownload),
+    Allowed(Box<ApprovedDownload>),
     /// Not downloaded by EmuWiz, and why, in words for the person.
     OfficialPage(String),
 }
@@ -471,7 +471,7 @@ pub fn decide(offer: Offer<'_>, kind: HomebrewKind, artifact: &HomebrewArtifact)
             "EmuWiz cannot yet check and add this kind of file. Download it from the developer's page.",
         );
     };
-    Decision::Allowed(ApprovedDownload {
+    Decision::Allowed(Box::new(ApprovedDownload {
         provider: provider.into(),
         url,
         filename: artifact.filename.clone(),
@@ -485,7 +485,7 @@ pub fn decide(offer: Offer<'_>, kind: HomebrewKind, artifact: &HomebrewArtifact)
             digest.algorithm == crate::homebrew_artifact::ArtifactChecksumAlgorithm::Sha256
         }),
         platform: platform.into(),
-    })
+    }))
 }
 
 /// Streams one approved file into EmuWiz's own download folder.

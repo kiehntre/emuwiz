@@ -291,7 +291,7 @@ impl ModDownloadBackend for Serve {
 
 fn approved(artifact: &HomebrewArtifact) -> ApprovedDownload {
     match decide(Offer::Hub, HomebrewKind::Free, artifact) {
-        Decision::Allowed(approved) => approved,
+        Decision::Allowed(approved) => *approved,
         Decision::OfficialPage(reason) => panic!("{reason}"),
     }
 }

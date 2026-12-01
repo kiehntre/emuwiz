@@ -2905,7 +2905,7 @@ impl eframe::App for App {
             reload_library = true;
         }
         // Whatever page is open, so a finished download reaches the library.
-        self.tools.homebrew_browser.poll(ui.ctx());
+        self.tools.homebrew_browser.poll();
         if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
             reload_artwork = true;

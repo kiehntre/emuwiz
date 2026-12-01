@@ -75,7 +75,7 @@ fn world(rom: Vec<u8>) -> World {
         target,
         site,
         project: entry.project.id.clone(),
-        approved,
+        approved: *approved,
         details: ImportDetails {
             title: entry.project.title.clone(),
             developer: entry.details.developers.first().cloned(),
@@ -127,7 +127,7 @@ fn a_game_is_downloaded_checked_added_to_the_library_and_taken_out_again() {
     let rows = w.library();
     assert_eq!(rows.len(), 1);
     assert_eq!((&rows[0].0, rows[0].1.as_deref()), (&path, Some("NES")));
-    assert_eq!(installed(&w.paths).unwrap(), [done.receipt.clone()]);
+    assert_eq!(installed(&w.paths).unwrap(), vec![done.receipt.clone()]);
     assert_eq!(done.receipt.licence, "GPL-3.0-or-later");
 
     // The artwork index finds the description and picture by exact path.
