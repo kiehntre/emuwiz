@@ -35,7 +35,8 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - "Back up unchanged" copies any save exactly as it is.
 - Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
   RetroArch cheat file. Current limits:
-  - Original Game Boy games using the Gambatte core. No Game Boy Color or mGBA editing support yet.
+  - Original Game Boy games using the Gambatte core. Game Boy Color games are not supported for
+    searching or editing, and there is no mGBA editing support yet.
   - Single-byte writes at 0xC000-0xCFFF only, so some games' lives or health cannot be found or changed.
   - RetroArch export contains verified freeze cheats only, disabled by default.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
