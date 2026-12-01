@@ -437,7 +437,6 @@ enum Ask<'a> {
 type App<'a> = dyn FnMut(&mut egui::Ui, Ask<'_>) -> Option<&'static str> + 'a;
 
 fn show(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
-    ui.heading("Homebrew");
     ui.label(egui::RichText::new(ABOUT).color(theme::muted(ui)));
     if let Some(Err(error)) = &state.builtin {
         ui.colored_label(
@@ -489,9 +488,11 @@ fn show(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
     let width = ui.available_width();
     if width >= TWO_COLUMNS {
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(egui::vec2(width * 0.42, height), |ui| {
-                list(ui, state, &found, height);
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(width * 0.42, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| list(ui, state, &found, height),
+            );
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
@@ -689,7 +690,9 @@ fn row(
         theme::muted(ui)
     };
     line(4.0, &entry.title, 15.0, visuals.text_color());
-    line(22.0, developer, 12.5, muted);
+    if !developer.is_empty() {
+        line(22.0, developer, 12.5, muted);
+    }
     line(38.0, &facts.join(" · "), 12.5, muted);
     response
 }
@@ -746,10 +749,9 @@ fn details(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
                     _ => StatusTone::Info,
                 };
                 widgets::status_badge(ui, entry.kind.label(), tone);
-                for platform in &entry.platforms {
-                    widgets::info_chip(ui, platform);
-                }
             });
+            let platforms: Vec<&str> = entry.platforms.iter().map(String::as_str).collect();
+            widgets::info_chip_row(ui, &platforms);
             for note in &entry.notes {
                 ui.colored_label(theme::warning(ui), *note);
             }
@@ -1193,6 +1195,53 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn rows_are_stacked_beside_the_details() {
+        let mut state = hub_state();
+        let context = egui::Context::default();
+        crate::gui_v2::readable_style(&context);
+        let mut at = HashMap::new();
+        for _ in 0..2 {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        state.hub_started = true;
+                        state.open(ui.ctx());
+                        show(ui, &mut state, &mut |_, _| None);
+                    });
+                },
+            );
+            fn collect(shape: &egui::Shape, out: &mut HashMap<String, egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.entry(t.galley.text().into()).or_insert(t.pos);
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            at.clear();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut at);
+            }
+        }
+        let rows: Vec<egui::Pos2> = ["Free Game", "Nova the Squirrel", "Sold Game"]
+            .iter()
+            .map(|title| at[*title])
+            .collect();
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].x, pair[1].x, "{rows:?}");
+            assert!(pair[0].y + 40.0 < pair[1].y, "{rows:?}");
+        }
     }
 
     #[test]
