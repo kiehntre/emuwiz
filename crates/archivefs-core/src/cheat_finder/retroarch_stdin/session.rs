@@ -63,8 +63,9 @@ use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
     ActiveEntry, Canary, MachineFact, Order, Refusal, SessionIdentity, SessionState, Span, Value,
-    WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_original_game_boy, may_hold,
-    profile_canary, profile_content_header, profile_ram_fact, profile_system,
+    WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_game_boy_color,
+    content_is_original_game_boy, may_hold, profile_canary, profile_content_header,
+    profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -1321,6 +1322,23 @@ pub fn prepare(
     prepare_seeded(launch, read_seed_once(launch.seed_config.as_deref()))
 }
 
+/// The core options for this content, the session's own copy. A Game Boy
+/// Color game keeps the core's own choice of hardware (it is only searched,
+/// never changed: [`content_is_original_game_boy`]); everything else keeps
+/// every option, also when the header cannot be read.
+fn options_for_content(options: &[CoreOption], content: &Path) -> Vec<CoreOption> {
+    let mut header = [0u8; 0x150];
+    let color = fs::File::open(content)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+        && content_is_game_boy_color(&header);
+    options
+        .iter()
+        .copied()
+        .filter(|o| !(color && matches!(o, CoreOption::GambatteHwmode(_))))
+        .collect()
+}
+
 /// [`prepare`] with the real config already read once.
 fn prepare_seeded(
     launch: &FinderLaunch,
@@ -1397,7 +1415,8 @@ fn prepare_seeded(
     };
     let config = launch.scratch.join("config/retroarch.cfg");
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
-    let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
+    let options = core_options_text(&options_for_content(&launch.core_options, &content))
+        .map_err(FinderStartError::Config)?;
     if !options.is_empty() {
         let path = launch.scratch.join(CORE_OPTIONS_FILE);
         fs::OpenOptions::new()

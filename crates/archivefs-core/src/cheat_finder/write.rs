@@ -369,9 +369,10 @@ pub fn profile_content_header(profile_id: &str) -> Option<Span> {
     }
 }
 
-/// W7: a Game Boy game for the original Game Boy only (header Color flag
-/// 0x143 is 0x00; 0x80 and 0xC0 are Color games), with a whole header and
-/// the Nintendo logo. Colour games are refused for writes: the finder pins
+/// W7: a Game Boy game for the original Game Boy only, with a whole header
+/// and the Nintendo logo. The Color flag is the top bit of 0x143 (0x80 and
+/// 0xC0 are Color games); below it the byte is 0x00 or the last character of
+/// a 16-character title, which is an original Game Boy game. Colour games are refused for writes: the finder pins
 /// gambatte to Game Boy hardware ([`crate::cheat_finder::retroarch_stdin::session::GambatteHwmode`]),
 /// and the measured contrast (a copy with the flag set ran Color hardware
 /// under Auto, original hardware under the pin) proves the pin, but only
@@ -379,7 +380,15 @@ pub fn profile_content_header(profile_id: &str) -> Option<Span> {
 pub fn content_is_original_game_boy(bytes: &[u8]) -> bool {
     bytes.len() >= 0x150
         && bytes[0x104..0x134] == crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO
-        && bytes[0x143] == 0x00
+        && bytes[0x143] & 0x80 == 0
+}
+
+/// A whole Game Boy header with the logo and the Color flag (top bit of
+/// 0x143) set. Never true for a file that is not a Game Boy cartridge.
+pub fn content_is_game_boy_color(bytes: &[u8]) -> bool {
+    bytes.len() >= 0x150
+        && bytes[0x104..0x134] == crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO
+        && bytes[0x143] & 0x80 != 0
 }
 
 /// The machine fact checked before every write, kept in the session's

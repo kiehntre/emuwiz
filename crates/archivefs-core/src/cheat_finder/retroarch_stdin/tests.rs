@@ -2561,6 +2561,34 @@ fn core_options_are_written_to_scratch_once_each() {
     );
 }
 
+/// Only a Game Boy Color game loses the original Game Boy pin, so it still
+/// runs (and can be searched); it is never written.
+#[test]
+fn the_game_boy_pin_is_for_games_that_are_not_color_games() {
+    let pin = CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap();
+    let mut rom = vec![0u8; 0x8000];
+    rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
+    for (flag, pinned) in [(0x00, true), (0x45, true), (0x80, false), (0xc0, false)] {
+        rom[0x143] = flag;
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("s");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.content = root.path().join("game.gb");
+        std::fs::write(&launch.content, &rom).unwrap();
+        launch.core_options = vec![pin];
+        super::session::prepare(&launch).unwrap();
+        let options = scratch.join("core-options/retroarch-core-options.cfg");
+        assert_eq!(options.exists(), pinned, "{flag:#x}");
+        if pinned {
+            assert_eq!(
+                std::fs::read_to_string(&options).unwrap(),
+                "gambatte_gb_hwmode = \"GB\"\n"
+            );
+        }
+    }
+}
+
 #[test]
 fn multi_file_games_are_refused_with_a_clear_message() {
     for name in [

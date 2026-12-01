@@ -315,14 +315,23 @@ fn only_original_game_boy_games_with_the_logo_and_a_whole_header_qualify() {
     rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
     rom[0x134..0x139].copy_from_slice(b"P-MAN");
     assert!(content_is_original_game_boy(&rom));
-    for flag in [0x80, 0xc0] {
+    assert!(!content_is_game_boy_color(&rom));
+    for flag in [0x80, 0xc0, 0x84, 0xff] {
         let mut colour = rom.clone();
         colour[0x143] = flag;
         assert!(!content_is_original_game_boy(&colour), "{flag:#x}");
+        assert!(content_is_game_boy_color(&colour), "{flag:#x}");
     }
+    // A 16-character title ends in 0x143; it is not a Color flag.
+    let mut long_title = rom.clone();
+    long_title[0x134..0x144].copy_from_slice(b"CASTLEVANIA ADVE");
+    assert!(content_is_original_game_boy(&long_title));
+    assert!(!content_is_game_boy_color(&long_title));
     let mut no_logo = rom.clone();
     no_logo[0x110] ^= 1;
     assert!(!content_is_original_game_boy(&no_logo));
+    no_logo[0x143] = 0xc0;
+    assert!(!content_is_game_boy_color(&no_logo));
     assert!(!content_is_original_game_boy(&rom[..0x14f]));
     assert!(!content_is_original_game_boy(&[]));
 }

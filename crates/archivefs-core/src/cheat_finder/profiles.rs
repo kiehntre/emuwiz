@@ -375,7 +375,8 @@ pub const PROFILES: &[Profile] = &[
         id: "game-boy-gambatte",
         title: "Game Boy (gambatte core, partial map)",
         core_file: "gambatte_libretro",
-        // W7: pinned to original Game Boy hardware (measured to take effect).
+        // W7: pinned to original Game Boy hardware (measured to take effect);
+        // the session leaves the pin out for a Game Boy Color game.
         core_options: &[("gambatte_gb_hwmode", "GB")],
         support: Support::PartlyUsable,
         find_refusal: None,
