@@ -928,6 +928,61 @@ fn overlapping_transformations_are_refused() {
     fx.assert_complete(&a, "first plan");
 }
 
+/// A process started elsewhere in the program has a copy of every open
+/// descriptor until it execs. Such a copy must not keep a finished
+/// transformation's locks held, or the next one, or a recovery, is refused.
+#[test]
+fn a_child_holding_inherited_descriptors_does_not_keep_released_locks() {
+    use std::process::{Command, Stdio};
+    let fx = Fx::new(false);
+    let (plan, _) = fx.plan();
+    let resources = resources(&plan);
+    super::journal::ensure_root(&fx.journal).unwrap();
+    let txn = tempfile::tempdir_in(&fx.journal).unwrap();
+    let held = lock::acquire(&fx.journal, &resources).unwrap();
+    let txn_held = lock::lock_transaction(txn.path()).unwrap();
+    // Each child's standard input is one lock's own open file description, as
+    // an inherited descriptor would be, for as long as the child lives.
+    let mut copies = held.duplicates_for_test();
+    copies.extend(txn_held.duplicates_for_test());
+    let mut children: Vec<_> = copies
+        .into_iter()
+        .map(|copy| {
+            Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::from(copy))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let while_held =
+        lock::acquire(&fx.journal, &resources).is_err() && lock::transaction_busy(txn.path());
+    // A refused attempt must not release the holder's locks either.
+    let still_held =
+        lock::acquire(&fx.journal, &resources).is_err() && lock::transaction_busy(txn.path());
+    drop(held);
+    drop(txn_held);
+    let after = lock::acquire(&fx.journal, &resources).map(drop);
+    let txn_busy = lock::transaction_busy(txn.path());
+    let alive = children.iter_mut().all(|c| c.try_wait().unwrap().is_none());
+    for child in &mut children {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(
+        while_held && still_held,
+        "the locks must exclude while held"
+    );
+    assert!(
+        alive && !children.is_empty(),
+        "the children must outlive the release for this to mean anything"
+    );
+    after.expect("released locks must be free at once");
+    assert!(!txn_busy, "a released transaction must not look busy");
+}
+
 #[test]
 fn two_threads_racing_on_one_file_move_it_once() {
     let fx = Fx::new(cross_available());
