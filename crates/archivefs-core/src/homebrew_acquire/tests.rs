@@ -6,7 +6,7 @@ use crate::homebrew_artifact::{
 use crate::mod_download_transport::ModDownloadResponse;
 use std::io::Cursor;
 
-const URL: &str = "https://github.com/pinobatch/croom-nes/releases/download/v1/a.nes";
+const URL: &str = "https://github.com/mdsteele/annalog/releases/download/v1/a.nes";
 
 fn artifact() -> HomebrewArtifact {
     HomebrewArtifact {
@@ -14,7 +14,7 @@ fn artifact() -> HomebrewArtifact {
         filename: "a.nes".into(),
         size_bytes: None,
         acquisition: ArtifactAcquisition {
-            source_page_url: "https://github.com/pinobatch/croom-nes/releases/tag/v1".into(),
+            source_page_url: "https://github.com/mdsteele/annalog/releases/tag/v1".into(),
             link_url: Some(URL.into()),
             mode: ArtifactAcquisitionMode::BrowserRequired,
         },
@@ -36,9 +36,9 @@ fn id(provider: &str, id: &str) -> HomebrewProjectId {
 
 fn facts() -> GithubRepositoryFacts {
     GithubRepositoryFacts {
-        repository_id: 74243988,
-        full_name: "Pinobatch/croom-nes".into(),
-        html_url: "https://github.com/pinobatch/croom-nes".into(),
+        repository_id: 443542548,
+        full_name: "MDSteele/annalog".into(),
+        html_url: "https://github.com/mdsteele/annalog".into(),
         spdx_id: Some("GPL-3.0".into()),
         own_terms: false,
         fork: false,
@@ -63,26 +63,26 @@ fn decision(
 }
 
 fn verified() -> DeveloperRelease {
-    DeveloperRelease::verify(CatalogueOrigin::Hub, &id("homebrew-hub", "croom"), &facts()).unwrap()
+    DeveloperRelease::verify(CatalogueOrigin::Hub, &id("homebrew-hub", "annalog"), &facts()).unwrap()
 }
 
 #[test]
 fn only_the_checked_repository_as_it_was_checked_is_the_developers() {
-    let croom = id("homebrew-hub", "croom");
+    let annalog = id("homebrew-hub", "annalog");
     let verify = |edit: fn(&mut GithubRepositoryFacts)| {
         let mut answered = facts();
         edit(&mut answered);
-        DeveloperRelease::verify(CatalogueOrigin::Hub, &croom, &answered).is_some()
+        DeveloperRelease::verify(CatalogueOrigin::Hub, &annalog, &answered).is_some()
     };
     assert!(verify(|_| {}));
     assert!(!verify(|f| f.fork = true), "a fork");
     assert!(!verify(|f| f.own_terms = true), "terms nobody read");
     assert!(!verify(|f| f.spdx_id = None), "the licence changed");
     assert!(!verify(|f| f.repository_id = 1), "the name was taken over");
-    assert!(!verify(|f| f.full_name = "mirror/croom-nes".into()));
+    assert!(!verify(|f| f.full_name = "mirror/annalog".into()));
     let with = |origin, project| DeveloperRelease::verify(origin, &project, &facts()).is_some();
     assert!(
-        !with(CatalogueOrigin::OpenedFile, croom),
+        !with(CatalogueOrigin::OpenedFile, annalog),
         "a file may call itself anything"
     );
     assert!(
@@ -119,11 +119,11 @@ fn only_a_published_file_of_a_free_checked_game_is_allowed() {
         allowed(Some(&theirs), Free, false, &a)
     };
     for elsewhere in [
-        "https://github.com/pinobatch/croom-nes/raw/main/a.nes",
-        "https://github.com/pinobatch/croom-nes-mirror/releases/download/v1/a.nes",
-        "https://github.com/someone/croom-nes/releases/download/v1/a.nes",
-        "https://github.com.evil.example/pinobatch/croom-nes/releases/download/v1/a.nes",
-        "http://github.com/pinobatch/croom-nes/releases/download/v1/a.nes",
+        "https://github.com/mdsteele/annalog/raw/main/a.nes",
+        "https://github.com/mdsteele/annalog-mirror/releases/download/v1/a.nes",
+        "https://github.com/someone/annalog/releases/download/v1/a.nes",
+        "https://github.com.evil.example/mdsteele/annalog/releases/download/v1/a.nes",
+        "http://github.com/mdsteele/annalog/releases/download/v1/a.nes",
     ] {
         let mut a = artifact();
         a.acquisition.link_url = Some(elsewhere.into());
@@ -137,7 +137,7 @@ fn only_a_published_file_of_a_free_checked_game_is_allowed() {
     let Decision::Allowed(approved) = decision(Some(&theirs), Free, false, &artifact()) else {
         panic!()
     };
-    assert_eq!(approved.evidence(), "https://pineight.com/nes/");
+    assert_eq!(approved.evidence(), "https://mdsteele.games/annalog/");
 }
 
 #[test]

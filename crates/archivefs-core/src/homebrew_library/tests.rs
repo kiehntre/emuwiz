@@ -54,7 +54,7 @@ fn world(rom: Vec<u8>) -> World {
     .unwrap();
     let hub = HubCatalogue::from_response(
         &serde_json::json!({"results": 1, "entries": [{
-            "slug": "croom", "title": "Concentration: Room / <b>", "developer": "Damian & Co",
+            "slug": "annalog", "title": "Concentration: Room / <b>", "developer": "Damian & Co",
             "platform": "NES", "typetag": "game", "gameLicense": "GPL-3.0-or-later",
             "basepath": "database-nes", "date": "2010-03-04", "description": "Find <pairs>.",
             "files": [{"filename": "croom.nes", "default": true}], "screenshots": ["t.png"]}]}),

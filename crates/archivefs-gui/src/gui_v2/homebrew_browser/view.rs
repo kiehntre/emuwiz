@@ -559,7 +559,7 @@ mod tests {
     fn hub() -> Vec<Entry> {
         archivefs_core::homebrew_hub::HubCatalogue::from_response(
             &serde_json::json!({"results": 3, "entries": [
-                {"slug": "croom", "title": "Free", "developer": "Ada", "platform": "NES", "typetag": "game",
+                {"slug": "annalog", "title": "Free", "developer": "Ada", "platform": "NES", "typetag": "game",
                  "license": "MIT", "basepath": "database-nes", "description": "One\nTwo",
                  "tags": ["Zebra"], "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
                 {"slug": "sold", "title": "Sold", "platform": "GBA", "typetag": "game", "commercial": true,

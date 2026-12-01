@@ -3,7 +3,7 @@
 //! note is never enough, and neither is a repository being public or not a fork.
 //!
 //! To add one: the developer's own page must offer the game free and lead to
-//! the repository. Record that page, what it says, GitHub's numeric repository
+//! the exact repository. Record that page, what it says, GitHub's numeric repository
 //! id (a name can be taken over) and the licence GitHub reported.
 
 use crate::homebrew_artifact::HomebrewProjectId;
@@ -51,33 +51,6 @@ pub const TRUSTED_SOURCES: &[TrustedSource] = &[
         licence: Some("MIT"),
         evidence: "https://martendo.itch.io/rhythm-land",
         evidence_says: "The developer's page offers the game free, as open source, and links this repository",
-        checked_on: CHECKED,
-    },
-    TrustedSource {
-        listings: &[(HUB_PROVIDER_ID, "ucity")],
-        repository: "AntonioND/ucity",
-        repository_id: 55847756,
-        licence: None,
-        evidence: "https://www.skylyrac.net/p/2018-01-31-ucity-v1-2/",
-        evidence_says: "The developer's site says the game is completely free to download and links this GitHub account",
-        checked_on: CHECKED,
-    },
-    TrustedSource {
-        listings: &[(HUB_PROVIDER_ID, "croom")],
-        repository: "pinobatch/croom-nes",
-        repository_id: 74243988,
-        licence: Some("GPL-3.0"),
-        evidence: "https://pineight.com/nes/",
-        evidence_says: "The developer's site offers the game for download and links this GitHub account",
-        checked_on: CHECKED,
-    },
-    TrustedSource {
-        listings: &[(HUB_PROVIDER_ID, "thwaite")],
-        repository: "pinobatch/thwaite-nes",
-        repository_id: 74238123,
-        licence: Some("GPL-3.0"),
-        evidence: "https://pineight.com/nes/",
-        evidence_says: "The developer's site offers the game for download and links this GitHub account",
         checked_on: CHECKED,
     },
     TrustedSource {

@@ -1088,7 +1088,7 @@ mod tests {
         archivefs_core::test_environment::isolate_test_data();
         let hub = HubCatalogue::from_response(
             &serde_json::json!({"results": 2, "entries": [
-                {"slug": "croom", "title": "Free Game", "developer": "Ada", "platform": "NES",
+                {"slug": "annalog", "title": "Free Game", "developer": "Ada", "platform": "NES",
                  "typetag": "game", "license": "MIT", "basepath": "database-nes",
                  "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
                 {"slug": "sold", "title": "Sold Game", "platform": "GBA", "typetag": "game",
@@ -1192,7 +1192,7 @@ mod tests {
     #[test]
     fn a_free_game_offers_a_download_and_the_question_names_the_file() {
         let mut state = hub_state();
-        let text = texts(&mut state, "homebrew-hub/croom");
+        let text = texts(&mut state, "homebrew-hub/annalog");
         for expected in [
             "Free Game",
             "By Ada",
@@ -1216,10 +1216,10 @@ mod tests {
                 approved,
             },
         ));
-        let text = texts(&mut state, "homebrew-hub/croom");
+        let text = texts(&mut state, "homebrew-hub/annalog");
         assert!(
             text.contains("Download and add")
-                && text.contains("https://github.com/pinobatch/croom-nes/releases/download/")
+                && text.contains("https://github.com/mdsteele/annalog/releases/download/")
         );
         assert!(state.job.is_none(), "nothing starts until it is confirmed");
         // Another game's page never shows this question.
@@ -1262,14 +1262,14 @@ mod tests {
         assert!(!state.changing_library() && state.take_library_changed());
         assert!(!state.take_library_changed(), "read once");
         assert!(!state.result.as_ref().unwrap().0);
-        assert!(texts(&mut state, "homebrew-hub/croom").contains("offline"));
+        assert!(texts(&mut state, "homebrew-hub/annalog").contains("offline"));
     }
 
     #[test]
     fn pictures_are_not_fetched_until_asked_for() {
         let mut state = hub_state();
-        texts(&mut state, "homebrew-hub/croom");
-        let url = "https://hh3.gbdev.io/static/database-nes/entries/croom/a.png";
+        texts(&mut state, "homebrew-hub/annalog");
+        let url = "https://hh3.gbdev.io/static/database-nes/entries/annalog/a.png";
         assert!(!state.pictures.enabled);
         assert!(state.pictures.get(url, &egui::Context::default()).is_none());
         assert!(!state.pictures.started(url));
