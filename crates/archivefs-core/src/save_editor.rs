@@ -14,23 +14,27 @@
 //! replaced: they are only exported as a new file.
 //!
 //! Layout facts (offsets, sizes, checksum rules) were taken from public
-//! documentation and source listed in each format; the code is original.
+//! documentation and source listed in each format. The code is original,
+//! except for value tables ported from game-tools-collection (MIT), which
+//! `docs/THIRD_PARTY_NOTICES.md` lists.
 
 pub mod commit;
-pub mod diff;
 mod definition;
+pub mod diff;
 mod ff7_card;
 mod games_gba;
 mod games_n64;
 mod games_snes;
 mod pokemon_gen1;
 mod pokemon_gen3;
+pub mod release;
 mod sonic3k;
 mod zelda_lttp;
 
 #[cfg(test)]
 mod tests;
 
+use release::{Identified, Release, Standing};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -168,6 +172,14 @@ trait SaveFormat: Sync {
     fn same_layout(&self, _original: &[u8], _next: &[u8]) -> bool {
         true
     }
+    /// The releases EmuWiz knows of, when they have to be told apart.
+    fn releases(&self) -> &'static [Release] {
+        &[]
+    }
+    /// Whether the save's own bytes allow `release`.
+    fn fits(&self, _save: &[u8], _release: &Release) -> bool {
+        true
+    }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
         false
@@ -248,6 +260,8 @@ pub enum EditError {
     WrongType(String),
     BadText(String),
     OutsideEditableArea,
+    /// The release is unknown, untested or does not fit the save.
+    NotEditable(String),
     /// The result no longer passes the game's checks; nothing was kept.
     InvalidResult(String),
 }
@@ -261,7 +275,7 @@ impl std::fmt::Display for EditError {
                 write!(f, "{label} must be between {min} and {max}")
             }
             Self::WrongType(label) => write!(f, "{label} does not take that kind of value"),
-            Self::BadText(why) => f.write_str(why),
+            Self::BadText(why) | Self::NotEditable(why) => f.write_str(why),
             Self::OutsideEditableArea => f.write_str(
                 "that byte belongs to another game's save or to the memory card itself, so it \
                  cannot be changed",
@@ -294,6 +308,8 @@ pub struct SaveDocument {
     working: Vec<u8>,
     /// Opened with wrong checksums; edits wait until they are repaired.
     needs_repair: Option<String>,
+    /// The release of the game that wrote it.
+    identified: Option<Identified>,
 }
 
 impl std::fmt::Debug for SaveDocument {
@@ -344,11 +360,63 @@ impl SaveDocument {
             working: bytes.clone(),
             original: bytes,
             needs_repair,
+            identified: None,
         })
     }
 
     pub fn info(&self) -> FormatInfo {
         self.format.info()
+    }
+
+    /// The releases of this game EmuWiz knows of. Empty for a format whose
+    /// own checks already settle the layout.
+    pub fn releases(&self) -> &'static [Release] {
+        self.format.releases()
+    }
+
+    pub fn identified(&self) -> Option<&Identified> {
+        self.identified.as_ref()
+    }
+
+    /// Records which release wrote the save. Whether it may be edited is
+    /// still decided by [`Self::standing`]. Not while there are changes.
+    pub fn identify(&mut self, identified: Option<Identified>) -> Result<(), EditError> {
+        if self.is_changed() {
+            return Err(EditError::NotEditable(
+                "discard your changes before choosing another release".into(),
+            ));
+        }
+        if let Some(Identified { release, .. }) = &identified
+            && !self.releases().iter().any(|known| known.id == release.id)
+        {
+            return Err(EditError::NotEditable(
+                "that is a release of another game".into(),
+            ));
+        }
+        self.identified = identified;
+        Ok(())
+    }
+
+    /// Whether this save may be changed, and why.
+    pub fn standing(&self) -> Standing {
+        let releases = self.releases();
+        if releases.is_empty() {
+            return Standing {
+                can_edit: true,
+                values_known: true,
+                text: String::new(),
+            };
+        }
+        release::standing(releases, self.identified(), |release| {
+            self.format.fits(&self.original, release)
+        })
+    }
+
+    fn editable(&self) -> Result<(), EditError> {
+        match self.standing() {
+            Standing { can_edit: true, .. } => Ok(()),
+            Standing { text, .. } => Err(EditError::NotEditable(text)),
+        }
     }
 
     pub fn original(&self) -> &[u8] {
@@ -408,6 +476,7 @@ impl SaveDocument {
             .into_iter()
             .find(|field| field.id == id)
             .ok_or_else(|| EditError::UnknownField(id.to_string()))?;
+        self.editable()?;
         match (&field.kind, value) {
             (FieldKind::ReadOnly, _) => return Err(EditError::ReadOnly(field.label)),
             (FieldKind::Number { min, max }, Value::Number(number)) => {
@@ -476,6 +545,7 @@ impl SaveDocument {
 
     /// The rules every edited save must meet before it may leave memory.
     fn check(&self, next: &[u8]) -> Result<(), EditError> {
+        self.editable()?;
         if next.len() != self.original.len() {
             return Err(EditError::InvalidResult("the size changed".into()));
         }

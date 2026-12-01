@@ -6,6 +6,7 @@
 //! the sm64, oot, mm and mk64 decompilation projects (facts only).
 
 use super::definition::*;
+use super::release::{Code, tested, unsupported, untested};
 use super::{FormatInfo, u16be};
 
 // --- Super Mario 64 -------------------------------------------------------
@@ -171,6 +172,27 @@ pub(super) static SUPER_MARIO_64: Definition = Definition {
             ],
         },
     ],
+    releases: &[
+        tested("usa", "USA", Code::Cart("NSME", 0), "Super Mario 64 (USA)"),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("NSMP", 0),
+            "Super Mario 64 (Europe) (En,Fr,De)",
+        ),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("NSMJ", 0),
+            "Super Mario 64 (Japan)",
+        ),
+        tested(
+            "shindou",
+            "Japan (Shindou Edition)",
+            Code::Cart("NSMJ", 3),
+            "Super Mario 64 (Japan) (Rev 3) (Shindou Edition)",
+        ),
+    ],
 };
 
 // --- Mario Kart 64 --------------------------------------------------------
@@ -239,6 +261,33 @@ pub(super) static MARIO_KART_64: Definition = Definition {
             item("special", "Special Cup", 0, bits(6, 2), Kind::Choice(CUP)),
         ],
     }],
+    releases: &[
+        tested("usa", "USA", Code::Cart("NKTE", 0), "Mario Kart 64 (USA)"),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("NKTP", 0),
+            "Mario Kart 64 (Europe)",
+        ),
+        tested(
+            "europe-1",
+            "Europe (Rev 1)",
+            Code::Cart("NKTP", 1),
+            "Mario Kart 64 (Europe) (Rev 1)",
+        ),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("NKTJ", 0),
+            "Mario Kart 64 (Japan)",
+        ),
+        tested(
+            "japan-1",
+            "Japan (Rev 1)",
+            Code::Cart("NKTJ", 1),
+            "Mario Kart 64 (Japan) (Rev 1)",
+        ),
+    ],
 };
 
 // --- Banjo-Kazooie --------------------------------------------------------
@@ -346,6 +395,27 @@ pub(super) static BANJO_KAZOOIE: Definition = Definition {
             ),
         ],
     )],
+    releases: &[
+        tested("usa", "USA", Code::Cart("NBKE", 0), "Banjo-Kazooie (USA)"),
+        tested(
+            "usa-1",
+            "USA (Rev 1)",
+            Code::Cart("NBKE", 1),
+            "Banjo-Kazooie (USA) (Rev 1)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("NBKP", 0),
+            "Banjo-Kazooie (Europe) (En,Fr,De)",
+        ),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("NBKJ", 0),
+            "Banjo to Kazooie no Daibouken (Japan)",
+        ),
+    ],
 };
 
 // --- The Legend of Zelda: Ocarina of Time ---------------------------------
@@ -368,6 +438,21 @@ fn oot_slots(view: &[u8]) -> Vec<Slot> {
             range: at + 0x20..at + 0x20 + OOT_FILE,
         })
         .collect()
+}
+
+/// Unused letters of a file name: the European alphabet pads with 0x3E, the
+/// other one with 0xDF.
+fn oot_pads(view: &[u8], pad: u8) -> bool {
+    oot_slots(view).iter().any(|slot| {
+        let name = &view[slot.base + 0x44..slot.base + 0x4C];
+        name.contains(&pad)
+    })
+}
+fn oot_pal(view: &[u8]) -> bool {
+    !oot_pads(view, 0xDF)
+}
+fn oot_ntsc(view: &[u8]) -> bool {
+    !oot_pads(view, 0x3E) || oot_pads(view, 0xDF)
 }
 
 fn oot_sums(view: &[u8], slot: &Slot) -> Vec<Sum> {
@@ -791,6 +876,64 @@ pub(super) static OCARINA_OF_TIME: Definition = Definition {
         group("Equipment", OOT_EQUIPMENT),
         group("Quest", OOT_QUEST),
     ],
+    releases: &[
+        tested(
+            "usa",
+            "USA",
+            Code::Cart("CZLE", 0),
+            "Legend of Zelda, The - Ocarina of Time (USA)",
+        )
+        .when(oot_ntsc),
+        tested(
+            "usa-1",
+            "USA (Rev 1)",
+            Code::Cart("CZLE", 1),
+            "Legend of Zelda, The - Ocarina of Time (USA) (Rev 1)",
+        )
+        .when(oot_ntsc),
+        tested(
+            "usa-2",
+            "USA (Rev 2)",
+            Code::Cart("CZLE", 2),
+            "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2)",
+        )
+        .when(oot_ntsc),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("NZLP", 0),
+            "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De)",
+        )
+        .when(oot_pal),
+        tested(
+            "europe-1",
+            "Europe (Rev 1)",
+            Code::Cart("NZLP", 1),
+            "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De) (Rev 1)",
+        )
+        .when(oot_pal),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("CZLJ", 0),
+            "Zelda no Densetsu - Toki no Ocarina (Japan)",
+        )
+        .when(oot_ntsc),
+        tested(
+            "japan-1",
+            "Japan (Rev 1)",
+            Code::Cart("CZLJ", 1),
+            "Zelda no Densetsu - Toki no Ocarina (Japan) (Rev 1)",
+        )
+        .when(oot_ntsc),
+        tested(
+            "japan-2",
+            "Japan (Rev 2)",
+            Code::Cart("CZLJ", 2),
+            "Zelda no Densetsu - Toki no Ocarina (Japan) (Rev 2)",
+        )
+        .when(oot_ntsc),
+    ],
 };
 
 /// Whole hearts of a big-endian health capacity.
@@ -827,18 +970,25 @@ fn mm_slots(view: &[u8]) -> Vec<Slot> {
 }
 
 fn mm_refuse(view: &[u8]) -> Option<&'static str> {
+    if mm_japanese(view) {
+        return Some("it is from the Japanese release, which uses another layout");
+    }
     if [0x8000, 0x1_0000].iter().any(|at| mm_marked(view, *at)) {
         return Some(
             "it holds an owl statue save, which EmuWiz does not edit. Load it in the game once \
              (that uses the owl save up), then save by playing the Song of Time.",
         );
     }
-    // The Japanese cartridge keeps its checksum 0x384 bytes later.
-    let japanese = mm_slots(view).iter().any(|slot| {
+    None
+}
+
+/// The Japanese cartridge keeps its checksum 0x384 bytes later (and its
+/// second copy where other releases keep an owl statue save).
+fn mm_japanese(view: &[u8]) -> bool {
+    mm_slots(view).iter().any(|slot| {
         let sum = byte_sum(&view[slot.base..slot.base + 0x138E]);
         sum != 0 && u16be(view, slot.base + 0x138E) == sum
-    });
-    japanese.then_some("it is from the Japanese release, which uses another layout")
+    })
 }
 
 const MM_ITEMS: &[Item] = &[
@@ -1259,5 +1409,39 @@ pub(super) static MAJORAS_MASK: Definition = Definition {
         ),
         group("Quest", MM_QUEST),
         group("Owl statues", MM_OWLS),
+    ],
+    releases: &[
+        tested(
+            "usa",
+            "USA",
+            Code::Cart("NZSE", 0),
+            "Legend of Zelda, The - Majora's Mask (USA)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("NZSP", 0),
+            "Legend of Zelda, The - Majora's Mask (Europe) (En,Fr,De,Es)",
+        ),
+        tested(
+            "europe-1",
+            "Europe (Rev 1)",
+            Code::Cart("NZSP", 1),
+            "Legend of Zelda, The - Majora's Mask (Europe) (En,Fr,De,Es) (Rev 1)",
+        ),
+        unsupported(
+            "japan",
+            "Japan",
+            Code::Cart("NZSJ", 0),
+            "Zelda no Densetsu - Mujura no Kamen (Japan)",
+        )
+        .when(mm_japanese),
+        unsupported(
+            "japan-1",
+            "Japan (Rev 1)",
+            Code::Cart("NZSJ", 1),
+            "Zelda no Densetsu - Mujura no Kamen (Japan) (Rev 1)",
+        )
+        .when(mm_japanese),
     ],
 };

@@ -5,6 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
+use super::release::{Code, tested, unsupported, untested};
 use super::{FormatInfo, u16le};
 
 // --- Super Metroid --------------------------------------------------------
@@ -176,6 +177,20 @@ pub(super) static SUPER_METROID: Definition = Definition {
             ],
         ),
     ],
+    releases: &[
+        tested(
+            "japan-usa",
+            "Japan and USA",
+            Code::Snes(0xF8DF),
+            "Super Metroid (Japan, USA) (En,Ja)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Snes(0x7BFB),
+            "Super Metroid (Europe) (En,Fr,De)",
+        ),
+    ],
 };
 
 // --- Chrono Trigger -------------------------------------------------------
@@ -282,5 +297,20 @@ pub(super) static CHRONO_TRIGGER: Definition = Definition {
                 count("defence", "Base magic defence", 0x211, U8, 99),
             ],
         },
+    ],
+    releases: &[
+        tested("usa", "USA", Code::Snes(0x788C), "Chrono Trigger (USA)"),
+        tested(
+            "japan",
+            "Japan",
+            Code::Snes(0xB3BC),
+            "Chrono Trigger (Japan)",
+        ),
+        untested(
+            "japan-trial",
+            "Japan (trial version)",
+            Code::Snes(0xC101),
+            "Chrono Trigger - Trial Version (Japan) (Demo)",
+        ),
     ],
 };

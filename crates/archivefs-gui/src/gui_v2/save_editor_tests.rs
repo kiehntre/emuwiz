@@ -271,3 +271,86 @@ fn a_search_shows_only_the_values_it_names() {
     scene.state.find = "no such value".into();
     assert!(visible(&mut scene).contains("No value has that name."));
 }
+
+/// A Super Mario 64 save as the game lays it out, with one started file.
+fn mario() -> Vec<u8> {
+    let mut save = vec![0u8; 0x200];
+    for file in 0..8 {
+        save[file * 0x38 + 0x34..][..4].copy_from_slice(&[0x44, 0x41, 0x00, 0x85]);
+    }
+    for copy in [0, 0x38] {
+        save[copy + 0xB] = 1;
+        save[copy + 0x37] = 0x86;
+    }
+    save[0x1DC..0x1DE].copy_from_slice(b"HI");
+    save
+}
+
+#[test]
+fn a_save_of_unknown_release_is_shown_and_becomes_editable_by_choice_or_rom() {
+    let mut scene = scene();
+    fs::write(&scene.save, mario()).unwrap();
+    opened(&mut scene);
+    let text = visible(&mut scene);
+    for expected in [
+        "View only",
+        "Choose it below, or pick the ROM",
+        "Back up unchanged…",
+        "Best coin score",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    let document = scene.state.opened.as_ref().unwrap().document.clone();
+    scene.state.identify(release::chosen(&document, "japan"));
+    let text = visible(&mut scene);
+    assert!(text.contains("Can be edited") && text.contains("Japan, chosen by you"));
+    let rom = scene.save.with_file_name("elsewhere.z64");
+    let mut header = vec![0u8; 0x1000];
+    header[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    header[0x3B..0x3F].copy_from_slice(b"NSMP");
+    fs::write(&rom, &header).unwrap();
+    scene.state.identify_from(&scene.ctx.clone(), rom.clone());
+    wait(&mut scene);
+    let text = visible(&mut scene);
+    assert!(
+        text.contains("Europe, from the header of elsewhere.z64"),
+        "{text}"
+    );
+    // A ROM of another game settles nothing and leaves the choice as it was.
+    header[0x3B..0x3F].copy_from_slice(b"NZLP");
+    fs::write(&rom, &header).unwrap();
+    scene.state.identify_from(&scene.ctx.clone(), rom);
+    wait(&mut scene);
+    let text = visible(&mut scene);
+    assert!(
+        text.contains("another game") && text.contains("Can be edited"),
+        "{text}"
+    );
+    // The choice survives reading the same save again.
+    scene.state.reopen(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("Can be edited"));
+}
+
+#[test]
+fn a_file_that_cannot_be_edited_can_still_be_looked_at_and_copied() {
+    let mut scene = scene();
+    opened(&mut scene);
+    let other = scene.save.with_file_name("notes.bin");
+    fs::write(&other, b"not a save at all").unwrap();
+    scene.state.open_path(&scene.ctx.clone(), other.clone());
+    wait(&mut scene);
+    let text = visible(&mut scene);
+    assert!(text.contains("Not a save EmuWiz can edit"), "{text}");
+    assert!(
+        text.contains("Back up unchanged…") && text.contains("6E 6F 74"),
+        "{text}"
+    );
+    let copy = other.with_file_name("notes (backup).bin");
+    scene
+        .state
+        .export_unchanged(&scene.ctx.clone(), other.clone(), copy.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("Unchanged copy written and checked"));
+    assert_eq!(fs::read(copy).unwrap(), fs::read(other).unwrap());
+}

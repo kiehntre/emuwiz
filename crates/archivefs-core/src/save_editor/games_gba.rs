@@ -5,6 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
+use super::release::{Code, tested, unsupported, untested};
 use super::{FormatInfo, u16le, u32le};
 
 // --- The Legend of Zelda: The Minish Cap ----------------------------------
@@ -13,8 +14,9 @@ const MINISH_FILE: usize = 0x500;
 const MINISH_COPY: usize = 0x1000;
 
 fn minish_slots(view: &[u8]) -> Vec<Slot> {
-    // The number after the name is the release (5 is the US one).
-    if &view[..31] != b"AGBZELDA:THE MINISH CAP:ZELDA 5" {
+    // The number after the name depends on the release: the game rejects a
+    // save with another one.
+    if &view[..30] != b"AGBZELDA:THE MINISH CAP:ZELDA " || !b"35".contains(&view[30]) {
         return Vec::new();
     }
     (0..3)
@@ -70,7 +72,7 @@ pub(super) static MINISH_CAP: Definition = Definition {
         id: "gba-minish-cap",
         game: "The Legend of Zelda: The Minish Cap",
         platform: "Game Boy Advance",
-        notes: "US release. Story and dungeon progress is not changed, so give only what fits \
+        notes: "Story and dungeon progress is not changed, so give only what fits \
                 where you are.",
     },
     store: Store::Swapped8(0x2000),
@@ -216,6 +218,29 @@ pub(super) static MINISH_CAP: Definition = Definition {
             ],
         ),
     ],
+    releases: &[
+        tested(
+            "usa",
+            "USA",
+            Code::Cart("BZME", 0),
+            "Legend of Zelda, The - The Minish Cap (USA)",
+        )
+        .when(|view| view[30] == b'5'),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("BZMP", 0),
+            "Legend of Zelda, The - The Minish Cap (Europe) (En,Fr,De,Es,It)",
+        )
+        .when(|view| view[30] == b'3'),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("BZMJ", 0),
+            "Zelda no Densetsu - Fushigi no Boushi (Japan)",
+        )
+        .when(|view| view[30] == b'3'),
+    ],
 };
 
 // --- Advance Wars ---------------------------------------------------------
@@ -285,6 +310,21 @@ pub(super) static ADVANCE_WARS: Definition = Definition {
             count("advance", "Advance Campaign points", 0x420, U16, 999),
         ],
     )],
+    releases: &[
+        tested("usa", "USA", Code::Cart("AWRE", 0), "Advance Wars (USA)"),
+        tested(
+            "usa-1",
+            "USA (Rev 1)",
+            Code::Cart("AWRE", 1),
+            "Advance Wars (USA) (Rev 1)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("AWRP", 0),
+            "Advance Wars (Europe) (En,Fr,De,Es)",
+        ),
+    ],
 };
 
 // --- Golden Sun and Golden Sun: The Lost Age ------------------------------
@@ -410,6 +450,44 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
         group("Party", &[SUN_GOLD]),
         sun_party!(0x510, &["Isaac", "Garet", "Ivan", "Mia"]),
     ],
+    releases: &[
+        tested(
+            "usa-europe",
+            "USA and Europe (English)",
+            Code::Cart("AGSE", 0),
+            "Golden Sun (USA, Europe)",
+        ),
+        tested(
+            "france",
+            "France",
+            Code::Cart("AGSF", 0),
+            "Golden Sun (France)",
+        ),
+        tested(
+            "germany",
+            "Germany",
+            Code::Cart("AGSD", 0),
+            "Golden Sun (Germany)",
+        ),
+        tested(
+            "italy",
+            "Italy",
+            Code::Cart("AGSI", 0),
+            "Golden Sun (Italy)",
+        ),
+        tested(
+            "spain",
+            "Spain",
+            Code::Cart("AGSS", 0),
+            "Golden Sun (Spain)",
+        ),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("AGSJ", 0),
+            "Ougon no Taiyou - Hirakareshi Fuuin (Japan)",
+        ),
+    ],
 };
 
 pub(super) static GOLDEN_SUN_2: Definition = Definition {
@@ -436,6 +514,44 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
             &[
                 "Isaac", "Garet", "Ivan", "Mia", "Felix", "Jenna", "Sheba", "Piers"
             ]
+        ),
+    ],
+    releases: &[
+        tested(
+            "usa-europe",
+            "USA and Europe (English)",
+            Code::Cart("AGFE", 0),
+            "Golden Sun - The Lost Age (USA, Europe)",
+        ),
+        tested(
+            "france",
+            "France",
+            Code::Cart("AGFF", 0),
+            "Golden Sun - L'Age Perdu (France)",
+        ),
+        tested(
+            "germany",
+            "Germany",
+            Code::Cart("AGFD", 0),
+            "Golden Sun - Die Vergessene Epoche (Germany)",
+        ),
+        tested(
+            "italy",
+            "Italy",
+            Code::Cart("AGFI", 0),
+            "Golden Sun - L'Era Perduta (Italy)",
+        ),
+        tested(
+            "spain",
+            "Spain",
+            Code::Cart("AGFS", 0),
+            "Golden Sun - La Edad Perdida (Spain)",
+        ),
+        tested(
+            "japan",
+            "Japan",
+            Code::Cart("AGFJ", 0),
+            "Ougon no Taiyou - Ushinawareshi Toki (Japan)",
         ),
     ],
 };

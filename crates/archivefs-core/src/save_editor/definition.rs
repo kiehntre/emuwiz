@@ -6,6 +6,7 @@
 //! every checksum of every slot in the file is right. The second copy a game
 //! keeps is updated only if it matched the first before the edit.
 
+use super::release::Release;
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
 };
@@ -342,6 +343,7 @@ pub(super) struct Definition {
     /// (and repaired on request). Otherwise the checksums are the proof.
     pub marker_is_proof: bool,
     pub groups: &'static [Group],
+    pub releases: &'static [Release],
 }
 
 pub(super) fn no_copies(_: &Slot) -> Vec<Copy> {
@@ -617,6 +619,15 @@ impl SaveFormat for Definition {
             }
         }
         joined
+    }
+
+    fn releases(&self) -> &'static [Release] {
+        self.releases
+    }
+
+    fn fits(&self, file: &[u8], release: &Release) -> bool {
+        self.find(file)
+            .is_some_and(|found| (release.fits)(&found.view))
     }
 
     fn same_layout(&self, original: &[u8], next: &[u8]) -> bool {

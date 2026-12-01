@@ -13,7 +13,7 @@ use archivefs_core::save_continuity::discover::DiscoveryRoots;
 use archivefs_core::save_editor::{
     self, Change, EditError, Field, FieldKind, SaveDocument, Value,
     commit::{self, Applied, Dirs, Found, Opened, Prepared},
-    compare_fields, diff,
+    compare_fields, diff, release,
 };
 use archivefs_core::save_snapshots::{SaveRestoreReceipt, history::default_closure_observer};
 use eframe::egui;
@@ -53,14 +53,21 @@ enum Outcome {
     Found(Box<Found>),
     Opened(
         PathBuf,
-        Result<Box<Opened>, String>,
+        Result<(Box<Opened>, Option<String>), Unopened>,
         Option<Box<SaveRestoreReceipt>>,
     ),
     Compared(PathBuf, Result<Box<Compared>, String>),
     Prepared(Result<Box<Prepared>, String>),
     Applied(Result<Box<Applied>, Failure>),
     Undone(Result<bool, Failure>),
-    Exported(Result<PathBuf, String>),
+    Exported(&'static str, Result<PathBuf, String>),
+    Rom(Result<release::Identified, String>),
+}
+
+/// A file that is not a save EmuWiz can edit, and its bytes if it was read.
+struct Unopened {
+    why: String,
+    bytes: Vec<u8>,
 }
 
 struct Compared {
@@ -74,6 +81,8 @@ pub(super) struct State {
     /// `None` until first use: then the current profile. Tests set both.
     roots: Option<DiscoveryRoots>,
     dirs: Option<Dirs>,
+    /// The library, for finding out which release wrote a save.
+    database: Option<PathBuf>,
     started: bool,
     job: Option<Receiver<Outcome>>,
     busy: Option<&'static str>,
@@ -81,6 +90,10 @@ pub(super) struct State {
     writing: bool,
     found: Found,
     opened: Option<Box<Opened>>,
+    /// The file that could not be opened, to look at or copy unchanged.
+    unopened: Option<(PathBuf, Vec<u8>)>,
+    /// Why the release could not be found automatically.
+    release_note: Option<String>,
     undo: Option<Box<SaveRestoreReceipt>>,
     prepared: Option<Box<Prepared>>,
     compared: Option<(PathBuf, Box<Compared>)>,
@@ -107,6 +120,7 @@ impl State {
     fn dirs(&mut self) -> Result<Dirs, String> {
         if self.dirs.is_none() {
             self.dirs = Some(Dirs::live().map_err(|error| error.to_string())?);
+            self.database = archivefs_core::database::default_database_path().ok();
         }
         Ok(self.dirs.clone().expect("set above"))
     }
@@ -147,10 +161,14 @@ impl State {
     /// (nothing on disk changes), so callers ask first when there are any.
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         let dirs = self.dirs().ok();
+        let (found, database) = (self.found.clone(), self.database.clone());
         self.start(ctx, "Reading the save…", move || {
-            let result = commit::read(&path)
-                .map(Box::new)
-                .map_err(|error| error.to_string());
+            let result = commit::read_and_identify(&path, &found, database.as_deref())
+                .map(|(opened, note)| (Box::new(opened), note))
+                .map_err(|error| Unopened {
+                    why: error.to_string(),
+                    bytes: commit::read_bytes(&path).unwrap_or_default(),
+                });
             let undo = dirs
                 .and_then(|dirs| commit::undoable(&path, &dirs))
                 .map(Box::new);
@@ -230,11 +248,42 @@ impl State {
         };
         self.start(ctx, "Writing the copy…", move || {
             Outcome::Exported(
+                "Edited copy",
                 commit::export(&opened, &destination)
                     .map(|()| destination)
                     .map_err(|error| error.to_string()),
             )
         });
+    }
+
+    fn export_unchanged(&mut self, ctx: &egui::Context, path: PathBuf, destination: PathBuf) {
+        self.start(ctx, "Writing the copy…", move || {
+            Outcome::Exported(
+                "Unchanged copy",
+                commit::export_unchanged(&path, &destination)
+                    .map(|()| destination)
+                    .map_err(|error| error.to_string()),
+            )
+        });
+    }
+
+    fn identify_from(&mut self, ctx: &egui::Context, rom: PathBuf) {
+        let Some(opened) = self.opened.clone() else {
+            return;
+        };
+        self.start(ctx, "Reading the ROM's header…", move || {
+            Outcome::Rom(release::from_rom(&opened.document, &rom))
+        });
+    }
+
+    /// Takes a release; whether the save may then be edited is the core's
+    /// decision.
+    fn identify(&mut self, identified: Option<release::Identified>) {
+        if let Some(opened) = &mut self.opened {
+            let result = opened.document.identify(identified);
+            self.release_note = None;
+            self.edited(result);
+        }
     }
 
     /// An edit happened: any earlier preview no longer describes it.
@@ -276,11 +325,25 @@ impl State {
                 self.typing.clear();
                 self.find.clear();
                 self.undo = undo;
+                self.unopened = None;
+                self.release_note = None;
                 match result {
-                    Ok(opened) => self.opened = Some(opened),
-                    Err(error) => {
+                    Ok((mut opened, note)) => {
+                        // Reopened after a replacement: the choice still holds.
+                        if opened.document.identified().is_none()
+                            && let Some(before) = &self.opened
+                            && before.path == opened.path
+                            && let Some(chosen) = before.document.identified()
+                        {
+                            let _ = opened.document.identify(Some(chosen.clone()));
+                        }
+                        self.opened = Some(opened);
+                        self.release_note = note;
+                    }
+                    Err(Unopened { why, bytes }) => {
                         self.opened = None;
-                        let text = format!("{}: {error}", path.display());
+                        let text = format!("{}: {why}", path.display());
+                        self.unopened = Some((path, bytes));
                         self.message = Some(match self.message.take() {
                             Some((notice, earlier)) => (notice, format!("{earlier} {text}")),
                             None => (Notice::NotDone, text),
@@ -344,12 +407,19 @@ impl State {
                     self.reopen(ctx);
                 }
             }
-            Outcome::Exported(result) => {
+            Outcome::Rom(result) => match result {
+                Ok(identified) => self.identify(Some(identified)),
+                Err(error) => {
+                    let text = format!("That ROM does not settle it: {error}.");
+                    self.message = Some((Notice::NotDone, text));
+                }
+            },
+            Outcome::Exported(what, result) => {
                 self.message = Some(match result {
                     Ok(path) => (
                         Notice::Done,
                         format!(
-                            "Edited copy written and checked: {}. The original was not changed.",
+                            "{what} written and checked: {}. The original was not changed.",
                             path.display()
                         ),
                     ),
@@ -470,6 +540,95 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     if state.opened.is_some() {
         card(ui, |ui| opened_save(ui, state, idle));
+    } else if let Some((path, bytes)) = state.unopened.take() {
+        card(ui, |ui| {
+            ui.heading("Not a save EmuWiz can edit");
+            ui.label(egui::RichText::new(path.display().to_string()).small());
+            copy_unchanged(ui, state, &path, idle);
+            hex_rows(ui, &bytes, "save_editor_unopened", &[]);
+        });
+        state.unopened = Some((path, bytes));
+    }
+}
+
+/// Always offered, whatever the file holds.
+fn copy_unchanged(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool) {
+    if action_button(ui, "Back up unchanged…", ActionStyle::Secondary, idle)
+        .on_hover_text("Copies the file exactly as it is to a new file.")
+        .clicked()
+        && let Some(destination) = rfd::FileDialog::new()
+            .set_title("Choose a new file for the unchanged copy")
+            .set_file_name(copy_name(path, "backup"))
+            .save_file()
+    {
+        state.export_unchanged(&ui.ctx().clone(), path.to_path_buf(), destination);
+    }
+}
+
+/// Which release of the game wrote the save, and how to say so.
+fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    let Some(opened) = &state.opened else { return };
+    let releases = opened.document.releases();
+    if releases.is_empty() {
+        return;
+    }
+    let standing = opened.document.standing();
+    let identified = opened.document.identified();
+    let current = identified.map(|known| known.release.id);
+    let idle = idle && !opened.document.is_changed();
+    let mut choice = None;
+    let mut rom = None;
+    ui.horizontal_wrapped(|ui| {
+        let (label, tone) = if standing.can_edit {
+            ("Can be edited", StatusTone::Success)
+        } else if standing.values_known {
+            ("View only", StatusTone::Warning)
+        } else {
+            ("Cannot be edited", StatusTone::Blocked)
+        };
+        status_badge(ui, label, tone);
+        ui.label("Release");
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ComboBox::from_id_salt("save_editor_release")
+                .width(260.0)
+                .selected_text(identified.map_or("Choose…", |known| known.release.name))
+                .show_ui(ui, |ui| {
+                    for release in releases {
+                        let name = format!("{} ({})", release.name, release.support.label());
+                        let selected = current == Some(release.id);
+                        if ui.selectable_label(selected, name).clicked() && !selected {
+                            choice = release::chosen(&opened.document, release.id);
+                        }
+                    }
+                });
+        });
+        if action_button(ui, "Pick the ROM…", ActionStyle::Secondary, idle)
+            .on_hover_text(
+                "Reads the header of any ROM, in your library or not, to find its region and \
+                 revision. The ROM is not changed.",
+            )
+            .clicked()
+        {
+            rom = rfd::FileDialog::new()
+                .set_title("Choose the game this save belongs to")
+                .add_filter("ROMs", &["z64", "v64", "n64", "gba", "sfc", "smc", "zip"])
+                .pick_file();
+        }
+    });
+    if let Some(known) = identified {
+        ui.label(egui::RichText::new(format!("{}, {}", known.release.name, known.how())).small());
+    } else if let Some(note) = &state.release_note {
+        ui.label(egui::RichText::new(format!("Not found automatically: {note}.")).small());
+    }
+    if standing.can_edit {
+        ui.label(egui::RichText::new(&standing.text).small());
+    } else {
+        ui.colored_label(theme::warning(ui), &standing.text);
+    }
+    if choice.is_some() {
+        state.identify(choice);
+    } else if let Some(rom) = rom {
+        state.identify_from(&ui.ctx().clone(), rom);
     }
 }
 
@@ -502,13 +661,24 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             status_badge(ui, "Edited copy only", StatusTone::Info);
         }
     });
+    let path = opened.path.clone();
+    copy_unchanged(ui, state, &path, idle);
+    release_choice(ui, state, idle);
+    let Some(opened) = &state.opened else { return };
+    let can_edit = opened.document.standing().can_edit;
     if let Some(reason) = opened.document.needs_repair().map(str::to_string) {
         ui.colored_label(theme::warning(ui), reason);
         ui.label(
             "EmuWiz can recompute the documented checksum. That makes the save load again; it \
              cannot tell whether the data itself was damaged.",
         );
-        if action_button(ui, "Repair the checksum", ActionStyle::Secondary, idle).clicked()
+        if action_button(
+            ui,
+            "Repair the checksum",
+            ActionStyle::Secondary,
+            idle && can_edit,
+        )
+        .clicked()
             && let Some(opened) = &mut state.opened
         {
             let result = opened.document.repair_checksums();
@@ -527,8 +697,8 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     }
     ui.add_space(theme::SPACE_XS);
     match state.tab {
-        Tab::Values => values(ui, state, idle),
-        Tab::Hex => hex(ui, state, idle),
+        Tab::Values => values(ui, state, idle && can_edit),
+        Tab::Hex => hex(ui, state, idle && can_edit),
         Tab::Compare => compare(ui, state, idle),
     }
     ui.separator();
@@ -540,6 +710,10 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &mut state.opened else {
         return;
     };
+    if !opened.document.standing().values_known {
+        ui.label("The named values are not shown, because they would be read from wrong places.");
+        return;
+    }
     let fields = opened.document.fields();
     let mut edit: Option<(String, Value)> = None;
     ui.horizontal(|ui| {
@@ -844,7 +1018,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
         if action_button(ui, "Save an edited copy…", ActionStyle::Secondary, idle).clicked()
             && let Some(destination) = rfd::FileDialog::new()
                 .set_title("Choose a new file for the edited copy")
-                .set_file_name(copy_name(&path))
+                .set_file_name(copy_name(&path, "edited"))
                 .save_file()
         {
             state.export(&ctx, destination);
@@ -860,11 +1034,11 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     });
 }
 
-fn copy_name(path: &Path) -> String {
+fn copy_name(path: &Path, what: &str) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     match path.extension() {
-        Some(extension) => format!("{stem} (edited).{}", extension.to_string_lossy()),
-        None => format!("{stem} (edited)"),
+        Some(extension) => format!("{stem} ({what}).{}", extension.to_string_lossy()),
+        None => format!("{stem} ({what})"),
     }
 }
 

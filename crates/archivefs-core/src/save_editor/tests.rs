@@ -178,7 +178,7 @@ fn mario64() -> Vec<u8> {
         put(&mut eeprom, file * 0x38 + 0x34, &[0x44, 0x41, 0x00, 0x85]);
     }
     for copy in 0..2 {
-        put(&mut eeprom, copy * 0x38 + 8, &[0, 0, 0, 1, 3]);
+        put(&mut eeprom, copy * 0x38 + 8, &[0, 0, 0, 1, 2]);
     }
     put(&mut eeprom, 0x1DC, b"HI");
     settle(&games_n64::SUPER_MARIO_64, n64(0, &eeprom, false))
@@ -188,9 +188,10 @@ fn kart64() -> Vec<u8> {
     let mut eeprom = vec![0u8; 0x200];
     for record in 0..16 {
         let at = record * 0x18;
-        for index in 0..0x15 {
+        for index in 0..0x12 {
             eeprom[at + index] = [0xC0, 0x27, 0x09][index % 3];
         }
+        eeprom[at + 0x13..at + 0x17].fill(0xFF);
         eeprom[at + 0x17] = 0x30;
     }
     put(&mut eeprom, 0x180, &[0, 0, 0, 0, 0, 0xFF, 0x19, 0x73]);
@@ -213,6 +214,7 @@ fn ocarina(swapped: bool) -> Vec<u8> {
     put(&mut sram, 3, b"\x98\x09\x10\x21ZELDA");
     for base in [0usize, 0x3CF0] {
         put(&mut sram, base + 0x3C, b"ZELDAZ");
+        put(&mut sram, base + 0x44, b"\xAB\xAB\xDF\xDF\xDF\xDF\xDF\xDF");
         put(&mut sram, base + 0x4E, &[0, 0x30, 0, 0x30]);
         put(&mut sram, base + 0x94, &[0xFF; 24]);
     }
@@ -280,11 +282,29 @@ fn golden_sun(at: usize, sectors: usize) -> Vec<u8> {
     let who = at + if sectors == 1 { 0x510 } else { 0x530 };
     save[who + 0xF] = 1;
     put(&mut save, who + 0x34, &[30, 0, 13, 0, 30, 0, 13, 0]);
+    // The Lost Age fills all its sectors, so its first one alone sums differently.
+    if sectors > 1 {
+        save[at + 0x1800] = 7;
+    }
     let sum = save[at + 0x10..at + len]
         .iter()
         .fold(0u16, |sum, byte| sum.wrapping_add((*byte).into()));
     put(&mut save, at + 8, &sum.to_le_bytes());
     save
+}
+
+/// Opens a save as the first release that lets it be edited.
+fn open(bytes: Vec<u8>) -> Result<SaveDocument, OpenError> {
+    let mut document = SaveDocument::open(bytes)?;
+    for release in document.releases() {
+        document
+            .identify(release::chosen(&document, release.id))
+            .unwrap();
+        if document.standing().can_edit {
+            break;
+        }
+    }
+    Ok(document)
 }
 
 fn all() -> Vec<(&'static str, Vec<u8>, &'static str, u64)> {
@@ -323,8 +343,7 @@ fn all() -> Vec<(&'static str, Vec<u8>, &'static str, u64)> {
 #[test]
 fn each_format_is_recognised_edited_and_checksummed() {
     for (id, bytes, field, value) in all() {
-        let mut document =
-            SaveDocument::open(bytes.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let mut document = open(bytes.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(document.info().id, id);
         assert!(document.checksums().iter().all(Checksum::ok), "{id}");
         // Recomputing untouched checksums changes nothing.
@@ -332,7 +351,7 @@ fn each_format_is_recognised_edited_and_checksummed() {
         assert_eq!(document.working(), bytes, "{id}");
         document.set(field, &number(value)).unwrap();
         let edited = document.finished().unwrap().to_vec();
-        let again = SaveDocument::open(edited).unwrap();
+        let again = open(edited).unwrap();
         assert_eq!(again.info().id, id);
         let stored = again.fields().into_iter().find(|f| f.id == field).unwrap();
         assert_eq!(stored.value, number(value), "{id}");
@@ -351,7 +370,7 @@ fn each_format_is_recognised_edited_and_checksummed() {
 #[test]
 fn every_editable_field_round_trips_at_its_limits() {
     for (id, bytes, ..) in all() {
-        let fields = SaveDocument::open(bytes.clone()).unwrap().fields();
+        let fields = open(bytes.clone()).unwrap().fields();
         assert!(!fields.is_empty());
         for field in fields {
             let values = match &field.kind {
@@ -362,7 +381,7 @@ fn every_editable_field_round_trips_at_its_limits() {
                 FieldKind::ReadOnly => continue,
             };
             for value in values {
-                let mut document = SaveDocument::open(bytes.clone()).unwrap();
+                let mut document = open(bytes.clone()).unwrap();
                 document
                     .set(&field.id, &value)
                     .unwrap_or_else(|e| panic!("{id} {} {value}: {e}", field.id));
@@ -371,7 +390,7 @@ fn every_editable_field_round_trips_at_its_limits() {
                 }
             }
             if let FieldKind::Number { max, .. } = field.kind {
-                let mut document = SaveDocument::open(bytes.clone()).unwrap();
+                let mut document = open(bytes.clone()).unwrap();
                 assert!(document.set(&field.id, &number(max + 1)).is_err());
                 assert!(!document.is_changed());
             }
@@ -381,23 +400,14 @@ fn every_editable_field_round_trips_at_its_limits() {
 
 #[test]
 fn unknown_blank_truncated_and_corrupt_files_are_refused() {
-    assert_eq!(
-        SaveDocument::open(vec![0xFF; 0x2000]).unwrap_err(),
-        OpenError::Blank
-    );
-    assert_eq!(
-        SaveDocument::open(Vec::new()).unwrap_err(),
-        OpenError::Blank
-    );
+    assert_eq!(open(vec![0xFF; 0x2000]).unwrap_err(), OpenError::Blank);
+    assert_eq!(open(Vec::new()).unwrap_err(), OpenError::Blank);
     let noise: Vec<u8> = (0..0x8000u32).map(|i| ((i * 31) >> 3) as u8).collect();
-    assert_eq!(
-        SaveDocument::open(noise).unwrap_err(),
-        OpenError::Unsupported
-    );
+    assert_eq!(open(noise).unwrap_err(), OpenError::Unsupported);
     for (id, bytes, ..) in all() {
         let mut short = bytes.clone();
         short.truncate(bytes.len() / 2);
-        assert!(SaveDocument::open(short).is_err(), "{id}");
+        assert!(open(short).is_err(), "{id}");
     }
     // One wrong byte under a checksum.
     for (bytes, at) in [
@@ -414,7 +424,7 @@ fn unknown_blank_truncated_and_corrupt_files_are_refused() {
                 bad[sector * 0x1000 + 4] ^= 1;
             }
         }
-        assert!(SaveDocument::open(bad).is_err());
+        assert!(open(bad).is_err());
     }
 }
 
@@ -423,14 +433,14 @@ fn yellow_is_named_and_refused() {
     let mut save = red();
     save[0x271C] = 90;
     pokemon_gen1::Gen1.repair(&[], &mut save);
-    let error = SaveDocument::open(save).unwrap_err().to_string();
+    let error = open(save).unwrap_err().to_string();
     assert!(error.contains("Yellow"), "{error}");
 }
 
 #[test]
 fn gen3_edits_only_the_newest_slot() {
     let bytes = emerald();
-    let mut document = SaveDocument::open(bytes.clone()).unwrap();
+    let mut document = open(bytes.clone()).unwrap();
     document.set("money", &number(7)).unwrap();
     // Counter 5 (the second slot) is the newer one.
     assert_eq!(document.working()[..14 * 0x1000], bytes[..14 * 0x1000]);
@@ -442,18 +452,18 @@ fn gen3_edits_only_the_newest_slot() {
     // A damaged newer slot is not made valid: the older one is used.
     let mut damaged = bytes;
     damaged[20 * 0x1000] ^= 1;
-    let mut document = SaveDocument::open(damaged.clone()).unwrap();
+    let mut document = open(damaged.clone()).unwrap();
     document.set("money", &number(7)).unwrap();
     assert_eq!(document.working()[14 * 0x1000..], damaged[14 * 0x1000..]);
 }
 
 #[test]
 fn zelda_mirror_follows_only_when_it_matched() {
-    let mut document = SaveDocument::open(zelda(true)).unwrap();
+    let mut document = open(zelda(true)).unwrap();
     document.set("file.0.rupees", &number(5)).unwrap();
     let save = document.working();
     assert_eq!(save[..0x500], save[0xF00..0x1400]);
-    let mut document = SaveDocument::open(zelda(false)).unwrap();
+    let mut document = open(zelda(false)).unwrap();
     document.set("file.0.rupees", &number(5)).unwrap();
     assert!(document.working()[0xF00..0x1400].iter().all(|b| *b == 0));
 }
@@ -462,7 +472,7 @@ fn zelda_mirror_follows_only_when_it_matched() {
 fn only_documented_checksums_are_repaired_and_only_on_request() {
     for (mut bytes, at) in [(zelda(false), 0x360usize), (ff7(), 0x2000 + 0x300)] {
         bytes[at] ^= 1;
-        let mut document = SaveDocument::open(bytes).unwrap();
+        let mut document = open(bytes).unwrap();
         assert!(document.needs_repair().is_some() && document.fields().is_empty());
         assert!(document.set_byte(at, 0).is_err());
         document.repair_checksums().unwrap();
@@ -474,23 +484,17 @@ fn only_documented_checksums_are_repaired_and_only_on_request() {
     // A good mirror is the game's own repair: not offered.
     let mut bytes = zelda(true);
     bytes[0x360] ^= 1;
-    assert!(matches!(
-        SaveDocument::open(bytes),
-        Err(OpenError::Damaged { .. })
-    ));
+    assert!(matches!(open(bytes), Err(OpenError::Damaged { .. })));
     // One damaged Sonic copy: the game restores it, EmuWiz does not choose.
     let mut bytes = sonic();
     bytes[(0x140 + 8) * 2 + 1] = 9;
-    assert!(matches!(
-        SaveDocument::open(bytes),
-        Err(OpenError::Damaged { .. })
-    ));
+    assert!(matches!(open(bytes), Err(OpenError::Damaged { .. })));
 }
 
 #[test]
 fn card_edits_never_touch_another_games_block_or_the_directory() {
     let bytes = ff7();
-    let mut document = SaveDocument::open(bytes.clone()).unwrap();
+    let mut document = open(bytes.clone()).unwrap();
     assert!(document.export_only());
     for offset in [0x81, 0x4000, 0x5FFF] {
         assert_eq!(
@@ -507,13 +511,13 @@ fn card_edits_never_touch_another_games_block_or_the_directory() {
 
 #[test]
 fn hex_edits_are_checked_like_any_other() {
-    let mut document = SaveDocument::open(sonic()).unwrap();
+    let mut document = open(sonic()).unwrap();
     // Only one of the two copies: refused, since the game needs both alike.
     assert!(document.set_byte((0x140 + 8) * 2 + 1, 9).is_err());
     // The unused even bytes must stay unused.
     assert!(document.set_byte((0x140 + 8) * 2, 9).is_err());
     assert!(!document.is_changed());
-    let mut document = SaveDocument::open(zelda(false)).unwrap();
+    let mut document = open(zelda(false)).unwrap();
     document.set_byte(0x360, 50).unwrap();
     assert!(document.checksums().iter().all(Checksum::ok));
     assert!(
@@ -527,7 +531,7 @@ fn hex_edits_are_checked_like_any_other() {
 
 #[test]
 fn comparing_two_saves_names_what_differs() {
-    let left = SaveDocument::open(red()).unwrap();
+    let left = open(red()).unwrap();
     let mut right = left.clone();
     right.set("money", &number(42)).unwrap();
     let changes = compare_fields(&left, &right).unwrap();
@@ -536,7 +540,7 @@ fn comparing_two_saves_names_what_differs() {
         (changes[0].before.as_str(), changes[0].after.as_str()),
         ("3000", "42")
     );
-    assert!(compare_fields(&left, &SaveDocument::open(sonic()).unwrap()).is_none());
+    assert!(compare_fields(&left, &open(sonic()).unwrap()).is_none());
     assert_eq!(diff::ranges(b"abc", b"aXcd"), vec![1..2, 3..4]);
     assert_eq!(diff::rows(&[1..2, 3..4, 40..41]), vec![0, 2]);
     assert!(diff::hex_row(b"AB", 0).contains("41 42"));
@@ -546,14 +550,14 @@ fn comparing_two_saves_names_what_differs() {
 #[test]
 fn a_hex_edit_may_not_change_which_slot_or_file_the_game_loads() {
     for at in [0xFF4usize, 0xFF8, 0xFFC] {
-        let mut document = SaveDocument::open(emerald()).unwrap();
+        let mut document = open(emerald()).unwrap();
         assert!(document.set_byte(14 * 0x1000 + at, 0x77).is_err(), "{at:X}");
         assert!(!document.is_changed());
     }
     // Two Zelda files; removing the first one's marker would lose it.
     let mut save = zelda(false);
     save.copy_within(0..0x500, 0x500);
-    let mut document = SaveDocument::open(save).unwrap();
+    let mut document = open(save).unwrap();
     assert!(document.set_byte(0x3E5, 0).is_err());
     assert!(!document.is_changed());
 }
@@ -566,7 +570,7 @@ fn a_value_that_disappears_or_changes_meaning_is_listed() {
     put(&mut save, bag + 0x560, &68u16.to_le_bytes());
     put(&mut save, bag + 0x562, &(5 ^ key).to_le_bytes());
     gen3_fix(&mut save);
-    let open = || SaveDocument::open(save.clone()).unwrap();
+    let open = || open(save.clone()).unwrap();
     let mut document = open();
     document.set_byte(bag + 0x560, 0).unwrap();
     let changes = document.changes();
@@ -592,10 +596,7 @@ fn a_repair_never_covers_a_zelda_file_with_an_intact_mirror() {
     save.copy_within(0x500..0xA00, 0x1400);
     save[0x360] ^= 1; // file 1: no mirror, repairable alone
     save[0x860] ^= 1; // file 2: intact mirror
-    assert!(matches!(
-        SaveDocument::open(save),
-        Err(OpenError::Damaged { .. })
-    ));
+    assert!(matches!(open(save), Err(OpenError::Damaged { .. })));
 }
 
 /// Recomputes both slots' section 1 checksums of a fixture.
@@ -878,6 +879,7 @@ fn edit_scratch_saves() {
     {
         let (name, edits) = job.split_once(':').unwrap();
         let mut opened = commit::read(&folder.join(format!("{name}.srm"))).unwrap();
+        opened.document = open(opened.document.original().to_vec()).unwrap();
         for edit in edits.split(',') {
             let (field, value) = edit.split_once('=').unwrap();
             let kind = opened.document.fields().into_iter().find(|f| f.id == field);
@@ -901,7 +903,7 @@ fn edit_scratch_saves() {
 
 #[test]
 fn ff7_names_a_shared_record_by_the_character_stored_in_it() {
-    let fields = SaveDocument::open(ff7()).unwrap().fields();
+    let fields = open(ff7()).unwrap().fields();
     assert!(fields.iter().any(|f| f.group == "Block 1: Sephiroth"));
     assert!(!fields.iter().any(|f| f.group.contains("Vincent")));
     let item = fields.iter().find(|f| f.id == "block.1.it0").unwrap();
@@ -910,7 +912,7 @@ fn ff7_names_a_shared_record_by_the_character_stored_in_it() {
 
 #[test]
 fn mario_kart_cups_are_edited_and_mirrored() {
-    let mut document = SaveDocument::open(kart64()).unwrap();
+    let mut document = open(kart64()).unwrap();
     assert_eq!(document.info().id, "n64-mario-kart-64");
     document.set("gp.2.star", &number(3)).unwrap();
     let saved = document.finished().unwrap();
@@ -921,16 +923,13 @@ fn mario_kart_cups_are_edited_and_mirrored() {
     // A wrong checksum is not this game's save at all.
     let mut broken = kart64();
     broken[0x186] ^= 1;
-    assert_eq!(
-        SaveDocument::open(broken).unwrap_err(),
-        OpenError::Unsupported
-    );
+    assert_eq!(open(broken).unwrap_err(), OpenError::Unsupported);
 }
 
 /// Sums the games themselves wrote into their first saves.
 #[test]
 fn checksums_match_what_the_games_wrote() {
-    let sums = |bytes: Vec<u8>| SaveDocument::open(bytes).unwrap().checksums();
+    let sums = |bytes: Vec<u8>| open(bytes).unwrap().checksums();
     assert_eq!(sums(kart64())[0].stored, 0x1973);
     let mut unused = vec![0u8; 0x78];
     unused[1] = 2;
@@ -963,7 +962,7 @@ fn n64_edits_stay_in_the_games_own_part_of_the_combined_save() {
         ),
         (majora(), "file1.bank", 0x2_8800, 0x2_8800 + 0x4000),
     ] {
-        let mut document = SaveDocument::open(bytes.clone()).unwrap();
+        let mut document = open(bytes.clone()).unwrap();
         let value = match document
             .fields()
             .into_iter()
@@ -994,7 +993,7 @@ fn a_second_copy_follows_only_when_it_matched() {
     let mut save = ocarina(true);
     let copy = 0x2_0800 + 0x20 + 0x3CF0;
     save[copy + 0x100] ^= 1;
-    let mut document = SaveDocument::open(save.clone()).unwrap();
+    let mut document = open(save.clone()).unwrap();
     document.set("file1.rupees", &number(5)).unwrap();
     assert_eq!(
         document.working()[copy..copy + 0x1450],
@@ -1003,13 +1002,13 @@ fn a_second_copy_follows_only_when_it_matched() {
     // The main copy is wrong but the second is intact: the game's own job.
     let mut save = ocarina(true);
     save[0x2_0800 + 0x60] ^= 1;
-    let error = SaveDocument::open(save).unwrap_err().to_string();
+    let error = open(save).unwrap_err().to_string();
     assert!(error.contains("second copy is intact"), "{error}");
 }
 
 #[test]
 fn zelda_rules_hold_between_values() {
-    let mut document = SaveDocument::open(ocarina(true)).unwrap();
+    let mut document = open(ocarina(true)).unwrap();
     let get = |document: &SaveDocument, id: &str| {
         let fields = document.fields();
         fields.into_iter().find(|f| f.id == id).unwrap()
@@ -1040,7 +1039,7 @@ fn majora_owl_and_japanese_saves_are_named_and_refused() {
     for (index, byte) in b"ZELDA3".iter().enumerate() {
         owl[0x2_8800 + ((0x8024 + index) ^ 3)] = *byte;
     }
-    let error = SaveDocument::open(owl).unwrap_err().to_string();
+    let error = open(owl).unwrap_err().to_string();
     assert!(error.contains("owl statue"), "{error}");
     let mut japanese = majora();
     let view = |at: usize| 0x2_8800 + (at ^ 3);
@@ -1049,20 +1048,20 @@ fn majora_owl_and_japanese_saves_are_named_and_refused() {
         .sum::<u32>() as u16;
     japanese[view(0x138E)] = (sum >> 8) as u8;
     japanese[view(0x138F)] = sum as u8;
-    let error = SaveDocument::open(japanese).unwrap_err().to_string();
+    let error = open(japanese).unwrap_err().to_string();
     assert!(error.contains("Japanese"), "{error}");
 }
 
 #[test]
 fn advance_wars_edits_only_the_newest_save() {
     let save = advance_wars();
-    let mut document = SaveDocument::open(save.clone()).unwrap();
+    let mut document = open(save.clone()).unwrap();
     document.set("profile.coins", &number(321)).unwrap();
     let ranges = diff::ranges(&save, document.working());
     assert!(ranges.iter().all(|r| r.start >= 0xF000));
     let mut twice = save;
     twice[0xE008] = 5;
-    let error = SaveDocument::open(twice).unwrap_err().to_string();
+    let error = open(twice).unwrap_err().to_string();
     assert!(error.contains("same number"), "{error}");
 }
 
@@ -1070,7 +1069,7 @@ fn advance_wars_edits_only_the_newest_save() {
 fn a_file_stored_twice_is_refused() {
     let mut save = golden_sun(0xD000, 1);
     save.copy_within(0xD000..0xE000, 0x3000);
-    let error = SaveDocument::open(save).unwrap_err().to_string();
+    let error = open(save).unwrap_err().to_string();
     assert!(error.contains("stored twice"), "{error}");
 }
 
@@ -1080,7 +1079,7 @@ fn metroid_equipment_taken_away_is_switched_off() {
     save[0x12] = 4; // morphing ball owned
     save[0x10] = 4; // and on
     let save = settle(&games_snes::SUPER_METROID, save);
-    let mut document = SaveDocument::open(save).unwrap();
+    let mut document = open(save).unwrap();
     document.set("samus1.morph", &Value::Toggle(false)).unwrap();
     assert_eq!(document.working()[0x10], 0);
     assert_eq!(
@@ -1092,8 +1091,367 @@ fn metroid_equipment_taken_away_is_switched_off() {
 #[test]
 fn every_definition_id_is_unique_within_its_save() {
     for (id, bytes, ..) in all() {
-        let fields = SaveDocument::open(bytes).unwrap().fields();
+        let fields = open(bytes).unwrap().fields();
         let unique: BTreeSet<_> = fields.iter().map(|f| &f.id).collect();
         assert_eq!(unique.len(), fields.len(), "{id}");
+    }
+}
+
+// --- which release wrote a save --------------------------------------------
+
+fn header(kind: &str, code: &str, revision: u8) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1000];
+    if kind == "gba" {
+        put(&mut rom, 0xAC, code.as_bytes());
+        rom[0xB2] = 0x96;
+        rom[0xBC] = revision;
+        rom[0xBD] = crate::gba_header_evidence::compute_complement_check(&rom).unwrap();
+    } else {
+        put(&mut rom, 0, &[0x80, 0x37, 0x12, 0x40]);
+        put(&mut rom, 0x3B, code.as_bytes());
+        rom[0x3F] = revision;
+        if kind == "v64" {
+            rom.chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1));
+        }
+    }
+    rom
+}
+
+fn snes_header(sum: u16) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1_0000];
+    put(&mut rom, 0xFFDC, &(!sum).to_le_bytes());
+    put(&mut rom, 0xFFDE, &sum.to_le_bytes());
+    rom
+}
+
+fn opened_as(bytes: Vec<u8>, release: &str) -> release::Standing {
+    let mut document = SaveDocument::open(bytes).unwrap();
+    let chosen = release::chosen(&document, release);
+    assert!(chosen.is_some(), "{release}");
+    document.identify(chosen).unwrap();
+    document.standing()
+}
+
+#[test]
+fn a_good_checksum_alone_never_makes_a_save_editable() {
+    for (id, bytes, field, value) in all() {
+        let mut document = SaveDocument::open(bytes).unwrap();
+        if document.releases().is_empty() {
+            continue;
+        }
+        let standing = document.standing();
+        assert!(!standing.can_edit && standing.values_known, "{id}");
+        assert!(standing.text.contains("does not know which release"));
+        let fields = document.fields();
+        let kind = &fields.iter().find(|f| f.id == field).unwrap().kind;
+        assert_ne!(*kind, FieldKind::ReadOnly);
+        for refused in [
+            document.set(field, &number(value)),
+            document.set_byte(0x40, 1),
+            document.repair_checksums(),
+        ] {
+            assert!(matches!(refused, Err(EditError::NotEditable(_))), "{id}");
+        }
+        assert!(!document.is_changed());
+        assert!(document.finished().is_err());
+    }
+}
+
+#[test]
+fn a_renamed_save_is_edited_by_choosing_or_by_picking_the_rom() {
+    let folder = tempfile::tempdir().unwrap();
+    let save = folder.path().join("my old holiday save.bin");
+    std::fs::write(&save, mario64()).unwrap();
+    let (opened, note) = commit::read_and_identify(&save, &commit::Found::default(), None).unwrap();
+    assert!(opened.document.identified().is_none() && note.is_none());
+    // Outside the library, another name, byte-swapped: the header is enough.
+    let rom = folder.path().join("anything.v64");
+    std::fs::write(&rom, header("v64", "NSMP", 0)).unwrap();
+    let by_rom = release::from_rom(&opened.document, &rom).unwrap();
+    assert_eq!(by_rom.release.id, "europe");
+    for identified in [by_rom, release::chosen(&opened.document, "europe").unwrap()] {
+        let mut document = opened.document.clone();
+        document.identify(Some(identified)).unwrap();
+        document.set("file1.0.coins", &number(99)).unwrap();
+        document.finished().unwrap();
+    }
+}
+
+#[test]
+fn every_kind_of_rom_names_its_release() {
+    let folder = tempfile::tempdir().unwrap();
+    let check = |name: &str, rom: &[u8], save: Vec<u8>, expected: Result<&str, &str>| {
+        let path = folder.path().join(name);
+        if name.ends_with(".zip") {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("readme.txt", options).unwrap();
+            zip.start_file("game.gba", options).unwrap();
+            std::io::Write::write_all(&mut zip, rom).unwrap();
+            zip.finish().unwrap();
+        } else {
+            std::fs::write(&path, rom).unwrap();
+        }
+        let document = SaveDocument::open(save).unwrap();
+        match (release::from_rom(&document, &path), expected) {
+            (Ok(found), Ok(id)) => assert_eq!(found.release.id, id),
+            (Err(why), Err(text)) => assert!(why.contains(text), "{why}"),
+            (got, _) => panic!("{name}: {got:?}"),
+        }
+    };
+    check(
+        "a.z64",
+        &header("z64", "NZLP", 1),
+        ocarina(true),
+        Ok("europe-1"),
+    );
+    check("b.gba", &header("gba", "BZME", 0), minish(), Ok("usa"));
+    check(
+        "c.zip",
+        &header("gba", "AWRE", 1),
+        advance_wars(),
+        Ok("usa-1"),
+    );
+    check("d.sfc", &snes_header(0xB3BC), chrono(), Ok("japan"));
+    let mut copier = vec![0; 0x200];
+    copier.extend(snes_header(0x788C));
+    check("e.smc", &copier, chrono(), Ok("usa"));
+    check(
+        "f.gba",
+        &header("gba", "BZME", 0),
+        advance_wars(),
+        Err("another game"),
+    );
+    check(
+        "g.gba",
+        &header("gba", "AWRE", 9),
+        advance_wars(),
+        Err("no release"),
+    );
+    check(
+        "h.gba",
+        &[0; 0x1000],
+        advance_wars(),
+        Err("header could not be read"),
+    );
+    check(
+        "i.zip",
+        &[0; 4],
+        advance_wars(),
+        Err("header could not be read"),
+    );
+    check("j.txt", b"hello", advance_wars(), Err("pick a ZIP"));
+}
+
+#[test]
+fn a_wrong_choice_cannot_overrule_the_save() {
+    // The US game pads names with 0xDF, the European one with 0x3E.
+    let usa = opened_as(ocarina(true), "usa-2");
+    assert!(usa.can_edit, "{}", usa.text);
+    let wrong = opened_as(ocarina(true), "europe");
+    assert!(!wrong.can_edit && !wrong.values_known);
+    assert!(wrong.text.contains("not what the Europe release writes"));
+    assert!(opened_as(minish(), "usa").can_edit);
+    assert!(!opened_as(minish(), "japan").can_edit);
+    // A release of another game is not accepted at all.
+    let mut document = SaveDocument::open(minish()).unwrap();
+    let other = SaveDocument::open(mario64()).unwrap();
+    let foreign = release::chosen(&other, "shindou");
+    assert!(document.identify(foreign).is_err());
+    assert!(release::chosen(&document, "shindou").is_none());
+}
+
+#[test]
+fn untested_and_unsupported_releases_are_read_only() {
+    let untested = opened_as(chrono(), "japan-trial");
+    assert!(!untested.can_edit && untested.values_known);
+    assert!(untested.text.contains("not been tested"));
+    let unsupported = opened_as(majora(), "japan");
+    assert!(!unsupported.can_edit && !unsupported.values_known);
+}
+
+#[test]
+fn bytes_that_two_layouts_allow_are_ambiguous() {
+    static RELEASES: [release::Release; 2] = [
+        release::tested("usa", "USA", release::Code::Cart("AAAE", 0), "Game (USA)"),
+        release::unsupported(
+            "japan",
+            "Japan",
+            release::Code::Cart("AAAJ", 0),
+            "Game (Japan)",
+        ),
+    ];
+    let chosen = release::Identified {
+        release: &RELEASES[0],
+        route: release::Route::Manual,
+    };
+    let both = release::standing(&RELEASES, Some(&chosen), |_| true);
+    assert!(!both.can_edit && !both.values_known);
+    assert!(both.text.contains("nothing in the save tells them apart"));
+    let one = release::standing(&RELEASES, Some(&chosen), |r| r.id == "usa");
+    assert!(one.can_edit);
+}
+
+#[test]
+fn a_release_is_not_changed_while_there_are_changes() {
+    let mut document = open(minish()).unwrap();
+    document.set("file1.shells", &number(5)).unwrap();
+    let usa = release::chosen(&document, "usa");
+    assert!(document.identify(usa).is_err());
+    document.discard_changes();
+    document.identify(None).unwrap();
+    assert!(!document.standing().can_edit);
+}
+
+#[test]
+fn the_game_retroarch_ran_is_used_before_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let save = folder.path().join("Game.srm");
+    std::fs::write(&save, mario64()).unwrap();
+    let rom = folder.path().join("Other.z64");
+    std::fs::write(&rom, header("z64", "NSMJ", 3)).unwrap();
+    let document = SaveDocument::open(mario64()).unwrap();
+    let found = release::automatic(&document, &save, Some(&rom), None).identified;
+    let found = found.unwrap();
+    assert_eq!(found.release.id, "shindou");
+    let file = rom.clone();
+    let verified = false;
+    assert_eq!(found.route, release::Route::Automatic { file, verified });
+    // A played game that does not fit leaves the choice to the person.
+    std::fs::write(&rom, header("z64", "NZLP", 0)).unwrap();
+    let none = release::automatic(&document, &save, Some(&rom), None);
+    assert!(none.identified.is_none());
+    assert!(none.note.unwrap().contains("another game"));
+    // Nothing known at all is not an error.
+    let none = release::automatic(&document, &save, None, None);
+    assert!(none.identified.is_none() && none.note.is_none());
+}
+
+fn add_file(library: &rusqlite::Connection, file: &std::path::Path) -> i64 {
+    use std::os::unix::ffi::OsStrExt;
+    let name = file.file_name().unwrap();
+    library
+        .execute(
+            "INSERT OR IGNORE INTO source_folders \
+             (id, path, first_seen_at, last_seen_in_config_at) VALUES (1, X'2F', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+    library
+        .execute(
+            "INSERT INTO archives \
+             (source_folder_id, relative_path, absolute_path_cached, file_name_cached, \
+              archive_kind, display_name, normalized_name, last_known_health, \
+              first_seen_at, last_seen_at, created_at, updated_at) \
+             VALUES (1, ?1, ?2, ?1, 'DirectGameImage', 'x', 'x', 'Present', \
+                     'now', 'now', 'now', 'now')",
+            rusqlite::params![name.as_bytes(), file.as_os_str().as_bytes()],
+        )
+        .unwrap();
+    library.last_insert_rowid()
+}
+
+/// What Check Games records for a file that matched one catalogue entry.
+fn verify(library: &rusqlite::Connection, archive: i64, name: &str) {
+    let facts = serde_json::json!({
+        "verification_state": {"state": "verified_single_match", "algorithm": "SHA-1"},
+        "source": {
+            "source_id": "185", "source_name": "No-Intro: Nintendo - Nintendo 64",
+            "ecosystem": "no_intro", "variant": "unknown", "source_revision": "1",
+            "catalogue_sha256": "00", "author": null,
+            "catalogue_names": ["Nintendo - Nintendo 64 (BigEndian)"], "dat_path": "/x.dat"
+        },
+        "canonical": {
+            "canonical_dat_name": name, "canonical_rom_name": name,
+            "region": null, "revision": null
+        },
+        "hash_evidence": {
+            "matched_algorithm": "SHA-1", "matched_value": "00",
+            "available_algorithms": ["SHA-1"]
+        },
+        "ambiguous_candidates": [], "candidate_provenance": [], "matched_entries": [],
+        "audited_hashes": {
+            "size_bytes": 1, "crc32": null, "md5": null, "sha1": "00", "sha256": null
+        },
+        "audited_at": "2026-11-14T05:40:17Z", "completeness": "exhaustive",
+        "audit_file": null
+    });
+    library
+        .execute("DELETE FROM library_dat_identities", [])
+        .unwrap();
+    library
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, '185', 'verified_single_match', 'exhaustive', 'now', ?2, 'now', 'now')",
+            rusqlite::params![archive, facts.to_string().into_bytes()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_library_file_is_used_verified_or_not_and_doubt_is_left_to_the_person() {
+    let folder = tempfile::tempdir().unwrap();
+    let database = folder.path().join("library.sqlite3");
+    let roms = folder.path().join("roms");
+    std::fs::create_dir(&roms).unwrap();
+    let rom = roms.join("Mario.z64");
+    std::fs::write(&rom, header("z64", "NSME", 0)).unwrap();
+    let library = crate::database::Database::open_or_create(&database).unwrap();
+    library.close().unwrap();
+    let library = rusqlite::Connection::open(&database).unwrap();
+    let id = add_file(&library, &rom);
+    let document = SaveDocument::open(mario64()).unwrap();
+    let save = folder.path().join("Mario.srm");
+    let find = || release::automatic(&document, &save, None, Some(&database));
+    let found = find().identified.unwrap();
+    assert_eq!(found.release.id, "usa");
+    assert!(matches!(
+        found.route,
+        release::Route::Automatic {
+            verified: false,
+            ..
+        }
+    ));
+    // Verified against a catalogue, and the header agrees.
+    verify(&library, id, "Super Mario 64 (USA)");
+    let found = find().identified.unwrap();
+    assert!(found.how().contains("verified in your library"));
+    // Verified as something else than its header says: not used.
+    verify(&library, id, "Super Mario 64 (Europe) (En,Fr,De)");
+    let doubt = find();
+    assert!(doubt.identified.is_none());
+    assert!(doubt.note.unwrap().contains("but its header says"));
+    verify(&library, id, "Super Mario 64 (USA)");
+    // Two releases of one name: the person decides.
+    let second = roms.join("Mario.v64");
+    std::fs::write(&second, header("v64", "NSMP", 0)).unwrap();
+    add_file(&library, &second);
+    let both = find();
+    assert!(both.identified.is_none());
+    assert!(both.note.unwrap().contains("more than one release"));
+    // A renamed save has no library file of its name.
+    let renamed = folder.path().join("Renamed.srm");
+    let none = release::automatic(&document, &renamed, None, Some(&database));
+    assert!(none.identified.is_none());
+}
+
+#[test]
+fn any_save_can_be_copied_unchanged() {
+    let folder = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("not-a-save", b"hello".to_vec()),
+        ("blank", vec![0; 0x2000]),
+        ("unidentified", minish()),
+        ("large", vec![7; MAX_SAVE_BYTES as usize + 1]),
+    ] {
+        let save = folder.path().join(name);
+        std::fs::write(&save, &bytes).unwrap();
+        let copy = folder.path().join(format!("{name}.copy"));
+        commit::export_unchanged(&save, &copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&save).unwrap(), bytes);
+        assert!(commit::export_unchanged(&save, &copy).is_err());
     }
 }
