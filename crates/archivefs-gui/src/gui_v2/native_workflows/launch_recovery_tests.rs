@@ -362,6 +362,16 @@ fn blue_and_gold_dosbox_folder_review_is_reachable_without_release_identity() {
         report: Box::new(report),
         hasheous: HasheousState::Idle,
     };
+    // The folder is read on a worker, so the review appears once it answers.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline
+        && !matches!(
+            workflows.launch_input(),
+            launch_readiness_page::LaunchReadinessInput::DosBoxReview
+        )
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(matches!(
         workflows.launch_input(),
         launch_readiness_page::LaunchReadinessInput::DosBoxReview

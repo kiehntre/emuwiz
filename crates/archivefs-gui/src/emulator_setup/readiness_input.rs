@@ -538,9 +538,8 @@ impl ReadinessSources<'_> {
                     return LaunchReadinessInput::DiscFilesUnresolved(detail);
                 }
                 return if !evidence_freshness.is_incomplete()
-                    && focused.is_some_and(|path| {
-                        archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
-                    }) {
+                    && focused.is_some_and(crate::emulator_setup::dosbox_folder::has_one)
+                {
                     LaunchReadinessInput::DosBoxReview
                 } else if evidence_freshness.is_incomplete() {
                     LaunchReadinessInput::InspectionIncomplete
