@@ -24,7 +24,9 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - It takes the release from your library, from a ROM you pick, or from your own choice. File names
     and library checks are not needed. A memory card names its own games.
   - European, US and Japanese releases that keep the same save are edited alike. A release that was
-    not tried, or keeps its save in another way, is shown or refused, with the reason.
+    not tried but is known to keep the same save is marked so: an edited copy is the first choice,
+    and replacing the save takes an extra tick. Any other release is shown or refused, with the
+    reason.
   - This also covers the games it already knew. If one of their saves is not recognised by itself,
     choose its release once.
   - "Back up unchanged" copies any save exactly as it is.

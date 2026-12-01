@@ -680,6 +680,36 @@ fn replace_backs_up_journals_and_undo_restores_the_exact_bytes() {
 }
 
 #[test]
+fn an_untried_release_is_replaced_only_once_accepted() {
+    let scene = scene();
+    let closed = Says(EmulatorQuiescence::Closed);
+    fs::write(&scene.save, red()).unwrap();
+    let found = commit::find(&scene.roots);
+    let mut opened = commit::read(&scene.save).unwrap();
+    for (release, untried) in [("spain", false), ("other", true)] {
+        let chosen = release::chosen(&opened.document, release);
+        opened.document.identify(chosen).unwrap();
+        assert_eq!(opened.document.untried(), untried);
+    }
+    opened.document.set("money", &number(321)).unwrap();
+    // A copy needs nothing more.
+    let copy = scene.save.with_file_name("copy.srm");
+    commit::export(&opened, &copy).unwrap();
+    let mut prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+    assert!(prepared.needs_acceptance() && prepared.refusals().is_empty());
+    assert!(matches!(
+        commit::apply(&prepared, &scene.dirs, 1000, &closed),
+        Err(commit::CommitError::NotAccepted)
+    ));
+    assert_eq!(fs::read(&scene.save).unwrap(), red());
+    prepared.accept();
+    let applied = commit::apply(&prepared, &scene.dirs, 1000, &closed).unwrap();
+    assert_eq!(fs::read(&scene.save).unwrap(), opened.document.working());
+    commit::undo(&applied.receipt, &closed).unwrap();
+    assert_eq!(fs::read(&scene.save).unwrap(), red());
+}
+
+#[test]
 fn replace_is_refused_when_unsafe_and_nothing_changes() {
     let scene = scene();
     let closed = Says(EmulatorQuiescence::Closed);
@@ -1598,11 +1628,11 @@ fn the_older_formats_take_their_release_from_any_rom() {
         rom
     };
     assert_eq!(named(red(), "a.gb", &gb(0x9D0A)), Ok("western"));
-    assert_eq!(named(red(), "b.gb", &gb(0x2EBC)), Ok("germany"));
+    assert_eq!(named(red(), "b.gb", &gb(0x2EBC)), Ok("other"));
     assert_eq!(named(red(), "c.gb", &gb(0xB866)), Ok("japan"));
     assert!(named(red(), "d.gb", &gb(0x1234)).is_err());
     let sapphire = header("gba", "AXPI", 1);
-    assert_eq!(named(ruby(), "e.gba", &sapphire), Ok("italy"));
+    assert_eq!(named(ruby(), "e.gba", &sapphire), Ok("other"));
     assert!(named(emerald(), "f.gba", &sapphire).is_err());
     assert_eq!(
         named(zelda(true), "g.sfc", &snes_header(0x50B6)),

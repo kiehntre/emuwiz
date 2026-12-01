@@ -428,6 +428,13 @@ impl SaveDocument {
         })
     }
 
+    /// The release was not tried itself: a copy is safer than replacing.
+    pub fn untried(&self) -> bool {
+        self.identified
+            .as_ref()
+            .is_none_or(|known| known.release.support != release::Support::Verified)
+    }
+
     fn editable(&self) -> Result<(), EditError> {
         match self.standing() {
             Standing { can_edit: true, .. } => Ok(()),

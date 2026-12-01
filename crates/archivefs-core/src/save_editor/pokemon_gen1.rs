@@ -33,7 +33,7 @@ const BADGE_NAMES: [&str; 8] = [
     "Boulder", "Cascade", "Thunder", "Rainbow", "Soul", "Marsh", "Volcano", "Earth",
 ];
 
-static RELEASES: [Release; 7] = [
+static RELEASES: [Release; 8] = [
     tested(
         "western",
         "USA, Europe",
@@ -49,41 +49,45 @@ static RELEASES: [Release; 7] = [
         "Germany",
         Code::GameBoy(0x5CDC),
         "Pokemon - Rote Edition (Germany) (SGB Enhanced)",
-    )
-    .also(&[(
-        Code::GameBoy(0x2EBC),
-        "Pokemon - Blaue Edition (Germany) (SGB Enhanced)",
-    )]),
+    ),
     tested(
         "france",
         "France",
         Code::GameBoy(0x7AFC),
         "Pokemon - Version Rouge (France) (SGB Enhanced)",
-    )
-    .also(&[(
-        Code::GameBoy(0x56A4),
-        "Pokemon - Version Bleue (France) (SGB Enhanced)",
-    )]),
-    same_layout(
+    ),
+    tested(
         "italy",
         "Italy",
         Code::GameBoy(0x89D2),
         "Pokemon - Versione Rossa (Italy) (SGB Enhanced)",
-    )
-    .also(&[(
-        Code::GameBoy(0x5E9C),
-        "Pokemon - Versione Blu (Italy) (SGB Enhanced)",
-    )]),
-    same_layout(
+    ),
+    tested(
         "spain",
         "Spain",
         Code::GameBoy(0x384A),
         "Pokemon - Edicion Roja (Spain) (SGB Enhanced)",
+    ),
+    same_layout(
+        "other",
+        "Blue in other languages",
+        Code::GameBoy(0x2EBC),
+        "Pokemon - Blaue Edition (Germany) (SGB Enhanced)",
     )
-    .also(&[(
-        Code::GameBoy(0x14D7),
-        "Pokemon - Edicion Azul (Spain) (SGB Enhanced)",
-    )]),
+    .also(&[
+        (
+            Code::GameBoy(0x56A4),
+            "Pokemon - Version Bleue (France) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0x5E9C),
+            "Pokemon - Versione Blu (Italy) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0x14D7),
+            "Pokemon - Edicion Azul (Spain) (SGB Enhanced)",
+        ),
+    ]),
     // The Japanese game calls the western save broken.
     unsupported(
         "japan",

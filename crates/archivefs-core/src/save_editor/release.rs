@@ -94,7 +94,7 @@ pub struct Release {
     pub(super) code: Code,
     /// Its name in the No-Intro catalogue.
     pub(super) catalogue: &'static str,
-    /// Other ROMs (revisions, sister versions) that keep the same save.
+    /// Other ROMs (revisions, sister versions) of the same standing.
     pub(super) also: &'static [(Code, &'static str)],
     /// Whether the save's own bytes allow this release.
     pub(super) fits: fn(&[u8]) -> bool,
@@ -287,24 +287,17 @@ pub(super) fn standing(
         Support::Verified => Standing {
             can_edit: true,
             values_known: true,
-            text: if release.also.is_empty() {
-                format!(
-                    "{}: editing was tested with this release in a real emulator.",
-                    release.name
-                )
-            } else {
-                format!(
-                    "{}: editing was tested in a real emulator. Its other versions keep the same \
-                     save.",
-                    release.name
-                )
-            },
+            text: format!(
+                "{}: editing was tested with this release in a real emulator.",
+                release.name
+            ),
         },
         Support::SameLayout => Standing {
             can_edit: true,
             values_known: true,
             text: format!(
-                "{}: not tried itself, but it keeps the same save as a release that was tested.",
+                "{}: not tried itself, but it keeps the same save as a release that was tested. \
+                 Save an edited copy and try it in the game first.",
                 release.name
             ),
         },
@@ -364,7 +357,8 @@ pub fn read_rom(path: &Path, asked: bool) -> Result<RomId, String> {
         let mut roms: Vec<(usize, String)> = Vec::new();
         for index in 0..archive.len() {
             let member = archive.by_index_raw(index).map_err(zip)?;
-            let kind = ending(Path::new(member.name()));
+            let name = crate::zip_member_name::owned(member.name()).map_err(zip)?;
+            let kind = ending(Path::new(&name));
             if ROM_ENDINGS.contains(&kind.as_str()) {
                 roms.push((index, kind));
             }

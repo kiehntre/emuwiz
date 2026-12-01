@@ -24,25 +24,51 @@ const NAME_BYTES: usize = 8;
 const MONEY_MAX: u32 = 999_999;
 const COINS_MAX: u16 = 9_999;
 
-static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
+static RUBY_SAPPHIRE_RELEASES: [Release; 7] = [
     tested(
         "western",
         "USA, Europe",
         Rom::Cart("AXVE", 0),
         "Pokemon - Ruby Version (USA, Europe)",
     )
+    .also(&[(
+        Rom::Cart("AXPE", 0),
+        "Pokemon - Sapphire Version (USA, Europe)",
+    )]),
+    tested(
+        "germany",
+        "Germany",
+        Rom::Cart("AXVD", 0),
+        "Pokemon - Rubin-Edition (Germany)",
+    ),
+    tested(
+        "france",
+        "France",
+        Rom::Cart("AXVF", 0),
+        "Pokemon - Version Rubis (France)",
+    ),
+    tested(
+        "italy",
+        "Italy",
+        Rom::Cart("AXVI", 0),
+        "Pokemon - Versione Rubino (Italy)",
+    ),
+    tested(
+        "spain",
+        "Spain",
+        Rom::Cart("AXVS", 0),
+        "Pokemon - Edicion Rubi (Spain)",
+    ),
+    same_layout(
+        "other",
+        "Other US and European versions",
+        Rom::Cart("AXVE", 1),
+        "Pokemon - Ruby Version (USA, Europe) (Rev 1)",
+    )
     .also(&[
-        (
-            Rom::Cart("AXVE", 1),
-            "Pokemon - Ruby Version (USA, Europe) (Rev 1)",
-        ),
         (
             Rom::Cart("AXVE", 2),
             "Pokemon - Ruby Version (USA, Europe) (Rev 2)",
-        ),
-        (
-            Rom::Cart("AXPE", 0),
-            "Pokemon - Sapphire Version (USA, Europe)",
         ),
         (
             Rom::Cart("AXPE", 1),
@@ -52,14 +78,6 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
             Rom::Cart("AXPE", 2),
             "Pokemon - Sapphire Version (USA, Europe) (Rev 2)",
         ),
-    ]),
-    tested(
-        "germany",
-        "Germany",
-        Rom::Cart("AXVD", 0),
-        "Pokemon - Rubin-Edition (Germany)",
-    )
-    .also(&[
         (
             Rom::Cart("AXVD", 1),
             "Pokemon - Rubin-Edition (Germany) (Rev 1)",
@@ -69,14 +87,6 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
             Rom::Cart("AXPD", 1),
             "Pokemon - Saphir-Edition (Germany) (Rev 1)",
         ),
-    ]),
-    same_layout(
-        "france",
-        "France",
-        Rom::Cart("AXVF", 0),
-        "Pokemon - Version Rubis (France)",
-    )
-    .also(&[
         (
             Rom::Cart("AXVF", 1),
             "Pokemon - Version Rubis (France) (Rev 1)",
@@ -86,14 +96,6 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
             Rom::Cart("AXPF", 1),
             "Pokemon - Version Saphir (France) (Rev 1)",
         ),
-    ]),
-    same_layout(
-        "italy",
-        "Italy",
-        Rom::Cart("AXVI", 0),
-        "Pokemon - Versione Rubino (Italy)",
-    )
-    .also(&[
         (
             Rom::Cart("AXVI", 1),
             "Pokemon - Versione Rubino (Italy) (Rev 1)",
@@ -103,14 +105,6 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
             Rom::Cart("AXPI", 1),
             "Pokemon - Versione Zaffiro (Italy) (Rev 1)",
         ),
-    ]),
-    same_layout(
-        "spain",
-        "Spain",
-        Rom::Cart("AXVS", 0),
-        "Pokemon - Edicion Rubi (Spain)",
-    )
-    .also(&[
         (
             Rom::Cart("AXVS", 1),
             "Pokemon - Edicion Rubi (Spain) (Rev 1)",
@@ -159,13 +153,13 @@ static EMERALD_RELEASES: [Release; 6] = [
         Rom::Cart("BPEF", 0),
         "Pokemon - Version Emeraude (France)",
     ),
-    same_layout(
+    tested(
         "italy",
         "Italy",
         Rom::Cart("BPEI", 0),
         "Pokemon - Versione Smeraldo (Italy)",
     ),
-    same_layout(
+    tested(
         "spain",
         "Spain",
         Rom::Cart("BPES", 0),
@@ -179,64 +173,66 @@ static EMERALD_RELEASES: [Release; 6] = [
     ),
 ];
 
-static FIRERED_LEAFGREEN_RELEASES: [Release; 6] = [
+static FIRERED_LEAFGREEN_RELEASES: [Release; 7] = [
     tested(
         "western",
         "USA, Europe",
         Rom::Cart("BPRE", 0),
         "Pokemon - FireRed Version (USA, Europe)",
     )
-    .also(&[
-        (
-            Rom::Cart("BPRE", 1),
-            "Pokemon - FireRed Version (USA, Europe) (Rev 1)",
-        ),
-        (
-            Rom::Cart("BPGE", 0),
-            "Pokemon - LeafGreen Version (USA, Europe)",
-        ),
-        (
-            Rom::Cart("BPGE", 1),
-            "Pokemon - LeafGreen Version (USA, Europe) (Rev 1)",
-        ),
-    ]),
+    .also(&[(
+        Rom::Cart("BPGE", 0),
+        "Pokemon - LeafGreen Version (USA, Europe)",
+    )]),
     tested(
         "germany",
         "Germany",
         Rom::Cart("BPRD", 0),
         "Pokemon - Feuerrote Edition (Germany)",
-    )
-    .also(&[(
-        Rom::Cart("BPGD", 0),
-        "Pokemon - Blattgruene Edition (Germany)",
-    )]),
-    same_layout(
+    ),
+    tested(
         "france",
         "France",
         Rom::Cart("BPRF", 0),
         "Pokemon - Version Rouge Feu (France)",
-    )
-    .also(&[(
-        Rom::Cart("BPGF", 0),
-        "Pokemon - Version Vert Feuille (France)",
-    )]),
-    same_layout(
+    ),
+    tested(
         "italy",
         "Italy",
         Rom::Cart("BPRI", 0),
         "Pokemon - Versione Rosso Fuoco (Italy)",
-    )
-    .also(&[(
-        Rom::Cart("BPGI", 0),
-        "Pokemon - Versione Verde Foglia (Italy)",
-    )]),
-    same_layout(
+    ),
+    tested(
         "spain",
         "Spain",
         Rom::Cart("BPRS", 0),
         "Pokemon - Edicion Rojo Fuego (Spain)",
+    ),
+    same_layout(
+        "other",
+        "Other US and European versions",
+        Rom::Cart("BPRE", 1),
+        "Pokemon - FireRed Version (USA, Europe) (Rev 1)",
     )
-    .also(&[(Rom::Cart("BPGS", 0), "Pokemon - Edicion Verde Hoja (Spain)")]),
+    .also(&[
+        (
+            Rom::Cart("BPGE", 1),
+            "Pokemon - LeafGreen Version (USA, Europe) (Rev 1)",
+        ),
+        (
+            Rom::Cart("BPGD", 0),
+            "Pokemon - Blattgruene Edition (Germany)",
+        ),
+        (
+            Rom::Cart("BPGF", 0),
+            "Pokemon - Version Vert Feuille (France)",
+        ),
+        (
+            Rom::Cart("BPGI", 0),
+            "Pokemon - Versione Verde Foglia (Italy)",
+        ),
+        (Rom::Cart("BPGS", 0), "Pokemon - Edicion Verde Hoja (Spain)"),
+    ]),
     // The Japanese game does not take the western save for a save at all.
     unsupported(
         "japan",

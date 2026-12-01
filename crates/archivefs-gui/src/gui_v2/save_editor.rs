@@ -98,6 +98,8 @@ pub(super) struct State {
     kept: Option<release::Identified>,
     undo: Option<Box<SaveRestoreReceipt>>,
     prepared: Option<Box<Prepared>>,
+    /// Ticked at the confirmation; belongs to that preview alone.
+    accepts_untried: bool,
     compared: Option<(PathBuf, Box<Compared>)>,
     tab: Tab,
     /// Text being typed, by field id.
@@ -194,6 +196,7 @@ impl State {
     }
 
     fn preview(&mut self, ctx: &egui::Context) {
+        self.accepts_untried = false;
         let Some(opened) = self.opened.clone() else {
             return;
         };
@@ -212,9 +215,12 @@ impl State {
 
     fn apply(&mut self, ctx: &egui::Context) {
         let Ok(dirs) = self.dirs() else { return };
-        let Some(prepared) = self.prepared.take() else {
+        let Some(mut prepared) = self.prepared.take() else {
             return;
         };
+        if std::mem::take(&mut self.accepts_untried) {
+            prepared.accept();
+        }
         if !self
             .opened
             .as_ref()
@@ -585,7 +591,9 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let mut choice = None;
     let mut rom = None;
     ui.horizontal_wrapped(|ui| {
-        let (label, tone) = if standing.can_edit {
+        let (label, tone) = if standing.can_edit && opened.document.untried() {
+            ("Can be edited, not tried", StatusTone::Warning)
+        } else if standing.can_edit {
             ("Can be edited", StatusTone::Success)
         } else if standing.values_known {
             ("View only", StatusTone::Warning)
@@ -982,6 +990,9 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     change_table(ui, &changes, "Original", "Proposed");
     banner(ui, "Save states", SAVE_STATE_WARNING, StatusTone::Warning);
     let path = opened.path.clone();
+    let untried = opened.document.untried();
+    let release = opened.document.identified();
+    let release = release.map_or_else(String::new, |known| known.release.name.to_string());
     let refusals = state.prepared.as_ref().map(|prepared| prepared.refusals());
     match refusals {
         Some(refusals) if refusals.is_empty() => {
@@ -996,9 +1007,18 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
                 StatusTone::Warning,
             );
             let (mut confirm, mut cancel) = (false, false);
+            if untried {
+                ui.checkbox(&mut state.accepts_untried, untried_consent(&release));
+            }
+            let accepted = !untried || state.accepts_untried;
             ui.horizontal(|ui| {
-                confirm =
-                    action_button(ui, "Replace the save", ActionStyle::Primary, idle).clicked();
+                confirm = action_button(
+                    ui,
+                    "Replace the save",
+                    ActionStyle::Primary,
+                    idle && accepted,
+                )
+                .clicked();
                 cancel = action_button(ui, "Cancel", ActionStyle::Quiet, idle).clicked();
             });
             if confirm {
@@ -1018,14 +1038,18 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
         }
         None => {}
     }
+    // A copy is the first choice when replacing is not possible or not tried.
+    let (copy, replace) = if untried || export_only {
+        (ActionStyle::Primary, ActionStyle::Secondary)
+    } else {
+        (ActionStyle::Secondary, ActionStyle::Primary)
+    };
     ui.horizontal_wrapped(|ui| {
-        if !export_only
-            && action_button(ui, "Replace the save…", ActionStyle::Primary, idle).clicked()
-        {
+        if !export_only && action_button(ui, "Replace the save…", replace, idle).clicked() {
             state.message = None;
             state.preview(&ctx);
         }
-        if action_button(ui, "Save an edited copy…", ActionStyle::Secondary, idle).clicked()
+        if action_button(ui, "Save an edited copy…", copy, idle).clicked()
             && let Some(destination) = rfd::FileDialog::new()
                 .set_title("Choose a new file for the edited copy")
                 .set_file_name(copy_name(&path, "edited"))
@@ -1042,6 +1066,10 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
             state.message = None;
         }
     });
+}
+
+fn untried_consent(release: &str) -> String {
+    format!("{release} was not tried. Replace my save anyway")
 }
 
 fn copy_name(path: &Path, what: &str) -> String {

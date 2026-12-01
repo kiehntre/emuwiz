@@ -36,6 +36,8 @@ pub enum CommitError {
     Open(OpenError),
     Edit(EditError),
     ExportOnly,
+    /// The person has not accepted that this release was not tried.
+    NotAccepted,
     NotARetroArchSave,
     ChangedOnDisk,
     /// The receipt belongs to another EmuWiz feature, or has no backup.
@@ -52,6 +54,9 @@ impl std::fmt::Display for CommitError {
             Self::Edit(error) => error.fmt(f),
             Self::ExportOnly => f.write_str(
                 "a memory card is shared with other games, so EmuWiz only exports an edited copy",
+            ),
+            Self::NotAccepted => f.write_str(
+                "editing was not tried with this release, and replacing its save was not accepted",
             ),
             Self::NotARetroArchSave => f.write_str(
                 "EmuWiz can only replace a .srm file in RetroArch's own save folder, because that \
@@ -287,6 +292,8 @@ pub struct Prepared {
     snapshot: SaveSnapshot,
     pub preflight: SaveRestorePreflight,
     edited_sha256: String,
+    /// The release was not tried, and the person has not accepted that.
+    unaccepted: bool,
     /// Removed again when this is dropped; the backup is kept elsewhere.
     _staging: tempfile::TempDir,
 }
@@ -296,6 +303,16 @@ impl Prepared {
     pub fn matches(&self, opened: &Opened) -> bool {
         self.snapshot.manifest.original_save_path == opened.path
             && self.edited_sha256 == sha256_hex(opened.document.working())
+    }
+
+    /// Whether the person still has to accept that this release was not tried.
+    pub fn needs_acceptance(&self) -> bool {
+        self.unaccepted
+    }
+
+    /// The person accepts replacing the save of a release that was not tried.
+    pub fn accept(&mut self) {
+        self.unaccepted = false;
     }
 
     /// Why it cannot be replaced right now, in plain words.
@@ -379,6 +396,7 @@ pub fn prepare(
         snapshot,
         preflight,
         edited_sha256: sha256_hex(bytes),
+        unaccepted: opened.document.untried(),
         _staging: staging,
     })
 }
@@ -397,6 +415,9 @@ pub fn apply(
     now_unix_seconds: u64,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Applied, CommitError> {
+    if prepared.unaccepted {
+        return Err(CommitError::NotAccepted);
+    }
     restore_single_file_guarded(
         &prepared.snapshot,
         &prepared.preflight,

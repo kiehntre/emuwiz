@@ -365,3 +365,46 @@ fn a_file_that_cannot_be_edited_can_still_be_looked_at_and_copied() {
     assert!(visible(&mut scene).contains("Unchanged copy written and checked"));
     assert_eq!(fs::read(copy).unwrap(), fs::read(other).unwrap());
 }
+
+/// A Pokémon Red save with one started file and no Pokémon.
+fn red() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    save[0x2598..0x259A].copy_from_slice(&[0x80, 0x50]);
+    save[0x25F6..0x25F8].copy_from_slice(&[0x81, 0x50]);
+    for end in [0x25CA, 0x2F2D, 0x30C1] {
+        save[end] = 0xFF;
+    }
+    let sum = save[0x2598..0x3523]
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    save[0x3523] = !sum;
+    save
+}
+
+#[test]
+fn an_untried_release_is_replaced_only_after_a_tick() {
+    let mut scene = scene();
+    fs::write(&scene.save, red()).unwrap();
+    read(&mut scene);
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let other = release::chosen(document, "other");
+    document.identify(other).unwrap();
+    let result = document.set("money", &Value::Number(5));
+    scene.state.edited(result);
+    assert!(visible(&mut scene).contains("Can be edited, not tried"));
+    let confirm = |scene: &mut Scene| {
+        scene.state.preview(&scene.ctx.clone());
+        wait(scene);
+        assert!(scene.state.prepared.is_some(), "{:?}", scene.state.message);
+        assert!(!scene.state.accepts_untried, "ticked anew each time");
+        assert!(visible(scene).contains("was not tried. Replace my save anyway"));
+    };
+    confirm(&mut scene);
+    scene.state.apply(&scene.ctx.clone());
+    wait(&mut scene);
+    let (notice, text) = scene.state.message.clone().unwrap();
+    assert_eq!(notice, Notice::NotDone);
+    assert!(text.contains("was not accepted"), "{text}");
+    assert_eq!(fs::read(&scene.save).unwrap(), red());
+    wait(&mut scene);
+}
