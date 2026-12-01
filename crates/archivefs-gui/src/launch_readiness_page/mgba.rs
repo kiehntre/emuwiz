@@ -586,19 +586,31 @@ mod tests {
         panic!("Bubblewrap capability check did not complete")
     }
 
+    /// Writes a script to run, from a process of its own. If this process wrote
+    /// it, a process another test starts at that moment would hold a copy of the
+    /// writable descriptor until it execs, and running the script meanwhile fails
+    /// with "Text file busy" (ETXTBSY).
+    fn write_script(path: &Path, body: &str) {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), body.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+
     fn fake_bubblewrap(path: &Path, supported: bool) {
-        use std::os::unix::fs::PermissionsExt;
         let help = if supported {
             "--bind-fd --ro-bind-data --bind --dev-bind --proc --perms"
         } else {
             "--ro-bind-data --bind --dev-bind --proc --perms"
         };
-        std::fs::write(
+        write_script(
             path,
-            format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 91\nprintf '%s\\n' '{help}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 91\nprintf '%s\\n' '{help}'\n"),
+        );
     }
 
     #[test]
@@ -695,13 +707,11 @@ mod tests {
         LaunchPlan,
         LaunchCandidate,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let game = dir.path().join("game.gba");
         std::fs::write(&game, b"synthetic-gba-cartridge-bytes").unwrap();
         let executable = dir.path().join("mgba");
-        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&executable, &format!("#!/bin/sh\nexit {code}\n"));
         let config = dir.path().join("config");
         std::fs::create_dir(&config).unwrap();
         let roots = MgbaProfileDiscoveryRoots {
