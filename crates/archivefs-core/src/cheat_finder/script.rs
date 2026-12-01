@@ -35,6 +35,40 @@ pub enum Compare {
     Exact(Value),
 }
 
+/// A SHA-256 as typed in a command.
+pub type Fingerprint = [u8; 32];
+
+/// W8: one step of the RetroArch cheat file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChtStep {
+    /// The plan only.
+    Plan,
+    /// Written new, every cheat turned off; never replaces a file.
+    Write,
+    /// W8.1: add to the file already there, exactly as previewed: the
+    /// existing file's SHA-256 and the result's.
+    Update {
+        file: Fingerprint,
+        result: Fingerprint,
+    },
+}
+
+/// 64 lowercase hex digits.
+pub fn parse_fingerprint(h: &str) -> Option<Fingerprint> {
+    if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn fingerprint_hex(f: &Fingerprint) -> String {
+    f.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     /// Take the first snapshot and start a search.
@@ -123,6 +157,9 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
+    /// W8 `retroarch-cht [write | update <file> <result>]`: this game's
+    /// verified Game Boy freeze cheats as a RetroArch cheat file.
+    RetroArchCht(ChtStep),
     // ---- Phase 2 W6: play with saved cheats (this session only). ----
     /// `pick <n>` / `unpick <n>`: choose verified cheat n for this session.
     Pick {
@@ -339,7 +376,8 @@ Commands (the game is paused whenever memory is read):
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
-Changing a value (Spectrum 48K, game paused; checked before and after):
+Changing a value (Spectrum 48K, or an original Game Boy game on gambatte; game paused;
+checked before and after; Game Boy: single bytes at 0xc000-0xcfff only):
   set <address> <n> [u8|u16]   set a place to n once (address in hex)
   read <address> [u8|u16]      read a place again
   restore <address>            put back the value it had before this session
@@ -355,16 +393,22 @@ Changing a value (Spectrum 48K, game paused; checked before and after):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
+  retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
+                               cheat file for this game: verified freeze cheats only, all
+                               turned off; never replaces a file
+  retroarch-cht update <file> <result>
+                               add new cheats (off) to the file already there, with the two
+                               fingerprints its plan shows; backed up; every cheat in it stays
 Playing with kept cheats (this session only; nothing is applied by itself):
   pick <n> | unpick <n>        choose verified cheat n for this session, or not
   allow-freezes                allow the chosen freeze cheats to be held (best effort)
   apply-picked                 apply the chosen cheats now (game paused)
   reverify <n>                 try cheat n on this emulator version; answer seen, only yes
                                records it for this version, for that cheat only
-Holding a value (Spectrum 48K; best effort, while the game runs):
+Holding a value (Spectrum 48K or original Game Boy; best effort, while the game runs):
   freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
-A scratch state (Spectrum 48K, game paused; this session only):
+A scratch state (Spectrum 48K only, game paused; this session only):
   save-state                   keep the game's state now (one; a new save replaces it)
                                (at most 144 changed bytes; with more nothing is saved:
                                restore some originals first)
@@ -439,6 +483,29 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
             "decreased-by <n>",
         )?)),
         "exact" => Command::Compare(Compare::Exact(compare_value("exact", "exact <n>")?)),
+        "retroarch-cht" => Command::RetroArchCht(match rest {
+            [] => ChtStep::Plan,
+            [w] if w.eq_ignore_ascii_case("write") => ChtStep::Write,
+            [w, file, result]
+                if w.eq_ignore_ascii_case("update")
+                    && parse_fingerprint(file).is_some()
+                    && parse_fingerprint(result).is_some() =>
+            {
+                ChtStep::Update {
+                    file: parse_fingerprint(file).unwrap_or_default(),
+                    result: parse_fingerprint(result).unwrap_or_default(),
+                }
+            }
+            _ => {
+                return Err(ParseError::Usage {
+                    command: "retroarch-cht",
+                    usage: "retroarch-cht [write | update <file> <result>]",
+                    problem: "give nothing to see the plan, write for a new file, or update \
+                              with the two fingerprints the plan shows"
+                        .into(),
+                });
+            }
+        }),
         "order" => Command::Order(match rest {
             [o] if o.eq_ignore_ascii_case("little") => ByteOrder::Little,
             [o] if o.eq_ignore_ascii_case("big") => ByteOrder::Big,
@@ -1102,5 +1169,38 @@ decreased-by 1
         );
         let err = parse_script("start u8 unknown\nexact 300\n").unwrap_err();
         assert_eq!(err.0, 2);
+    }
+}
+
+#[cfg(test)]
+mod w8_tests {
+    use super::*;
+
+    #[test]
+    fn retroarch_cht_is_a_plan_unless_write_is_said() {
+        let one = |l: &str| parse_line(l, None);
+        assert_eq!(
+            one("retroarch-cht").unwrap(),
+            Some(Command::RetroArchCht(ChtStep::Plan))
+        );
+        assert_eq!(
+            one("retroarch-cht write").unwrap(),
+            Some(Command::RetroArchCht(ChtStep::Write))
+        );
+        assert!(one("retroarch-cht now").is_err());
+        assert!(one("retroarch-cht write again").is_err());
+        // W8.1: an update names the previewed file and result exactly.
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        assert_eq!(
+            one(&format!("retroarch-cht update {a} {b}")).unwrap(),
+            Some(Command::RetroArchCht(ChtStep::Update {
+                file: [0xab; 32],
+                result: [0xcd; 32],
+            }))
+        );
+        assert!(one("retroarch-cht update").is_err());
+        assert!(one(&format!("retroarch-cht update {a}")).is_err());
+        assert!(one(&format!("retroarch-cht update {a} xyz")).is_err());
+        assert!(HELP.contains("retroarch-cht [write]"));
     }
 }
