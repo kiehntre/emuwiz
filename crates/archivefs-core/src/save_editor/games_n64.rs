@@ -959,6 +959,7 @@ const HEARTS: Num = Num {
     big: true,
     shift: 4,
     bits: 12,
+    bcd: false,
 };
 
 // --- The Legend of Zelda: Majora's Mask -----------------------------------

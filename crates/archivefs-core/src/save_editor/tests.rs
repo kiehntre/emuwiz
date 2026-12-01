@@ -2012,3 +2012,144 @@ fn a_byte_typed_into_a_second_copy_keeps_every_safeguard() {
     commit::undo(receipt, &closed).unwrap();
     assert_eq!(fs::read(&scene.save).unwrap(), save);
 }
+
+// --- Oracle of Ages and Oracle of Seasons -----------------------------------
+
+fn oracle(
+    game: &'static definition::Definition,
+    marker: &[u8; 8],
+    at: usize,
+    values: &[(usize, &[u8])],
+) -> Vec<u8> {
+    let mut save = vec![0u8; 0x2000];
+    put(&mut save, at + 0x12, marker);
+    for (offset, bytes) in values {
+        put(&mut save, at + offset, bytes);
+    }
+    let mut save = settle(game, save);
+    // The game writes the same file a second time.
+    save.copy_within(at + 0x10..at + 0x560, at + 0x1000);
+    save
+}
+
+fn ages() -> Vec<u8> {
+    let values: [(usize, &[u8]); 4] = [
+        (0x10A, &[12, 20]),
+        (0x110, &[0x05, 0x10]),
+        (0x114, &[1]),
+        (0xFE, &[1]), // Ember Seeds found
+    ];
+    oracle(&games_gb::ORACLE_OF_AGES, b"Z21216-0", 0x550, &values)
+}
+
+fn seasons() -> Vec<u8> {
+    let values: [(usize, &[u8]); 4] = [
+        (0x102, &[12, 20]),
+        (0x10A, &[0x05, 0x10]),
+        (0x10E, &[1]),
+        (0xF6, &[1]),
+    ];
+    oracle(&games_gb::ORACLE_OF_SEASONS, b"Z11216-0", 0, &values)
+}
+
+#[test]
+fn the_oracle_games_are_told_apart_by_their_markers() {
+    for (save, id) in [
+        (ages(), "gbc-oracle-of-ages"),
+        (seasons(), "gbc-oracle-of-seasons"),
+    ] {
+        assert_eq!(SaveDocument::open(save).unwrap().info().id, id);
+    }
+    let mut none = ages();
+    none[0x550 + 0x12] = b'X';
+    assert!(SaveDocument::open(none).is_err());
+}
+
+#[test]
+fn an_oracle_edit_is_decimal_summed_and_copied() {
+    for (game, save, at, rupees) in [
+        (
+            &games_gb::ORACLE_OF_AGES,
+            ages(),
+            0x550usize,
+            0x550usize + 0x10D,
+        ),
+        (&games_gb::ORACLE_OF_SEASONS, seasons(), 0, 0x105),
+    ] {
+        let id = if at == 0 { "file1" } else { "file2" };
+        let mut edited = save.clone();
+        game.write(&mut edited, &format!("{id}.rupees"), &number(345))
+            .unwrap();
+        game.repair(&save, &mut edited);
+        assert_eq!(edited[rupees..rupees + 2], [0x45, 0x03]);
+        assert_eq!(
+            edited[at + 0x10..at + 0x560],
+            edited[at + 0x1000..at + 0x1550]
+        );
+        assert_eq!(game.probe(&edited), Probe::Valid);
+        // A second copy that was not the same before is left as it was.
+        let mut broken = save.clone();
+        broken[at + 0x1300] ^= 1;
+        let mut after = broken.clone();
+        game.write(&mut after, &format!("{id}.rupees"), &number(345))
+            .unwrap();
+        game.repair(&broken, &mut after);
+        assert_eq!(
+            after[at + 0x1000..at + 0x1550],
+            broken[at + 0x1000..at + 0x1550]
+        );
+    }
+}
+
+#[test]
+fn an_oracle_save_refuses_what_the_game_could_not_have_written() {
+    let (game, save) = (&games_gb::ORACLE_OF_AGES, ages());
+    let damaged = |at: usize, value: u8| {
+        let mut save = save.clone();
+        save[0x550 + at] = value;
+        let save = settle(game, save);
+        matches!(game.probe(&save), Probe::Damaged { .. })
+    };
+    assert!(damaged(0x10D, 0x0A)); // not a decimal digit
+    assert!(damaged(0x10A, 60)); // more energy than hearts
+    assert!(damaged(0x110, 0x11)); // more bombs than the bag holds
+    assert!(damaged(0x119, 0x21)); // more seeds than the satchel holds
+    let fields = game.fields(&save);
+    let field = |id: &str| {
+        fields
+            .iter()
+            .find(|f| f.id == format!("file2.{id}"))
+            .unwrap()
+    };
+    assert_eq!(field("ember").kind, FieldKind::Number { min: 0, max: 20 });
+    assert_eq!(field("scent").kind, FieldKind::ReadOnly);
+    assert_eq!(field("bombs").kind, FieldKind::Number { min: 0, max: 10 });
+    // Fewer hearts: the energy follows.
+    let mut lower = save.clone();
+    lower[0x550 + 0x10A] = 20;
+    let lower = settle(game, lower);
+    let mut edited = lower.clone();
+    game.write(&mut edited, "file2.max-health", &number(12))
+        .unwrap();
+    assert_eq!(edited[0x550 + 0x10A], 12);
+}
+
+#[test]
+fn the_oracle_games_are_only_shown_until_an_edit_was_seen() {
+    for save in [ages(), seasons()] {
+        for release in SaveDocument::open(save.clone()).unwrap().releases() {
+            let standing = opened_as(save.clone(), release.id);
+            assert!(!standing.can_edit && standing.values_known);
+        }
+    }
+}
+
+#[test]
+fn decimal_numbers_keep_their_digits() {
+    let mut bytes = [0u8; 4];
+    definition::bcd(2).set(&mut bytes, 1, 987);
+    assert_eq!(bytes, [0, 0x87, 0x09, 0]);
+    assert_eq!(definition::bcd(2).get(&bytes, 1), 987);
+    bytes[1] = 0xA0;
+    assert!(!definition::bcd(2).digits(&bytes, 1));
+}

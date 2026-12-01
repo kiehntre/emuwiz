@@ -22,6 +22,7 @@ pub mod commit;
 mod definition;
 pub mod diff;
 mod ff7_card;
+mod games_gb;
 mod games_gba;
 mod games_n64;
 mod games_snes;
@@ -197,7 +198,7 @@ trait SaveFormat: Sync {
     }
 }
 
-static FORMATS: [&dyn SaveFormat; 18] = [
+static FORMATS: [&dyn SaveFormat; 20] = [
     &pokemon_gen1::Gen1,
     &pokemon_gen3::RUBY_SAPPHIRE,
     &pokemon_gen3::EMERALD,
@@ -212,6 +213,8 @@ static FORMATS: [&dyn SaveFormat; 18] = [
     &games_n64::MAJORAS_MASK,
     &games_snes::SUPER_METROID,
     &games_snes::CHRONO_TRIGGER,
+    &games_gb::ORACLE_OF_AGES,
+    &games_gb::ORACLE_OF_SEASONS,
     &games_gba::MINISH_CAP,
     &games_gba::ADVANCE_WARS,
     &games_gba::GOLDEN_SUN,

@@ -167,6 +167,8 @@ pub(super) struct Num {
     pub big: bool,
     pub shift: u32,
     pub bits: u32,
+    /// Binary-coded decimal: each group of four bits is one digit.
+    pub bcd: bool,
 }
 
 const fn whole(bytes: usize, big: bool) -> Num {
@@ -175,6 +177,7 @@ const fn whole(bytes: usize, big: bool) -> Num {
         big,
         shift: 0,
         bits: bytes as u32 * 8,
+        bcd: false,
     }
 }
 pub(super) const U8: Num = whole(1, false);
@@ -183,6 +186,14 @@ pub(super) const U24: Num = whole(3, false);
 pub(super) const U32: Num = whole(4, false);
 pub(super) const U16BE: Num = whole(2, true);
 
+/// `bytes` bytes of decimal digits, lowest first.
+pub(super) const fn bcd(bytes: usize) -> Num {
+    Num {
+        bcd: true,
+        ..whole(bytes, false)
+    }
+}
+
 /// `bits` bits of one byte.
 pub(super) const fn bits(shift: u32, bits: u32) -> Num {
     Num {
@@ -190,6 +201,7 @@ pub(super) const fn bits(shift: u32, bits: u32) -> Num {
         big: false,
         shift,
         bits,
+        bcd: false,
     }
 }
 
@@ -200,6 +212,7 @@ pub(super) const fn bits32(shift: u32, bits: u32) -> Num {
         big: true,
         shift,
         bits,
+        bcd: false,
     }
 }
 
@@ -219,11 +232,18 @@ impl Num {
     }
 
     pub(super) fn get(self, view: &[u8], at: usize) -> u64 {
-        (self.raw(view, at) & self.mask()) >> self.shift
+        let stored = (self.raw(view, at) & self.mask()) >> self.shift;
+        if self.bcd { from_bcd(stored) } else { stored }
+    }
+
+    /// Whether what is stored is decimal digits (always, for a plain number).
+    pub(super) fn digits(self, view: &[u8], at: usize) -> bool {
+        !self.bcd || (0..self.bytes * 2).all(|n| self.raw(view, at) >> (4 * n) & 0xF <= 9)
     }
 
     /// `value` must fit; a field's range guarantees it.
     pub(super) fn set(self, view: &mut [u8], at: usize, value: u64) {
+        let value = if self.bcd { to_bcd(value) } else { value };
         let raw = self.raw(view, at) & !self.mask() | (value << self.shift) & self.mask();
         for index in 0..self.bytes {
             let place = if self.big {
@@ -234,6 +254,21 @@ impl Num {
             view[at + place] = (raw >> (8 * index)) as u8;
         }
     }
+}
+
+fn from_bcd(stored: u64) -> u64 {
+    (0..16)
+        .rev()
+        .fold(0, |sum, n| sum * 10 + (stored >> (4 * n) & 0xF))
+}
+
+fn to_bcd(mut value: u64) -> u64 {
+    let mut out = 0;
+    for n in 0..16 {
+        out |= (value % 10) << (4 * n);
+        value /= 10;
+    }
+    out
 }
 
 pub(super) type Options = &'static [(u64, &'static str)];
