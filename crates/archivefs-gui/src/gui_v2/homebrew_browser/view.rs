@@ -92,10 +92,10 @@ impl Entry {
     }
 }
 
-pub(super) fn offers(
-    listings: &[HomebrewArtifactListing],
+pub(super) fn offers<'a>(
+    listings: &'a [HomebrewArtifactListing],
     kind: HomebrewKind,
-    offer: impl for<'a> Fn(&'a HomebrewArtifactListing) -> Offer<'a>,
+    offer: impl Fn(&'a HomebrewArtifactListing) -> Offer<'a>,
 ) -> Vec<FileOffer> {
     listings
         .iter()
