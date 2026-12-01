@@ -5,9 +5,9 @@
 //! pass the strict parsers the launchers already use: each reference beside
 //! the sheet, present, a regular file, whole sectors, and named by no other
 //! sheet. Nothing is modified and no track content is read.
-use super::gdi::{GdiError, data_track_from_descriptor, parse_gdi_descriptor};
+use super::gdi::{GdiError, GdiTrackType, parse_gdi_descriptor};
 use super::ps1_cue_disc::{
-    DiscLayout, Ps1CueRefusal, inspect_cue_layout, is_gdi, reject_shared_companions,
+    DiscLayout, Ps1CueRefusal, inspect_cue_layout, is_gdi, reject_shared_companions, sheets_naming,
 };
 use std::path::{Path, PathBuf};
 
@@ -57,23 +57,45 @@ pub(crate) fn inspect_disc_sheet(
     let files = inspect_cue_layout(path, layout)?.companions;
     if layout == DiscLayout::GdRom {
         gd_rom_areas(path)?;
-        // The same tracks kept as GDI and CUE are one game; the GDI, which
-        // states where every track lies, is the entry.
-        if let Some(gdi) = gdi_naming(path, &files) {
-            return Err(Ps1CueRefusal::SharedCompanion(gdi));
-        }
     }
     Ok(files)
 }
 
 /// Why a sheet that may be listed must not be handed to an emulator yet.
 /// Flycast's readiness check proves a GDI's tracks, not a CUE's, so a
-/// Dreamcast CUE is listed and checked but not offered for Play.
+/// Dreamcast CUE is listed and checked but not offered for Play. The folder
+/// or the sheet's own GD-ROM areas say so, wherever the sheet is kept.
 pub(crate) fn launch_withheld(path: &Path) -> Option<&'static str> {
-    (!is_gdi(path) && platform_above(path) == Some("Dreamcast")).then_some(
-        "Dreamcast CUE discs can be listed and checked but not played yet: Flycast's track check \
-         covers GDI only",
-    )
+    (!is_gdi(path)
+        && (platform_above(path) == Some("Dreamcast")
+            || (std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
+                && gd_rom_areas(path).is_ok())))
+    .then_some(CUE_WITHHELD)
+}
+
+const CUE_WITHHELD: &str = "Dreamcast CUE discs can be listed and checked but not played yet: \
+     Flycast's track check covers GDI only";
+
+/// Why a loose sheet must not be started as a disc of `platform`, checked
+/// again as Play begins and whatever folder the sheet is in. Sheets EmuWiz
+/// prepared, or opened inside an archive (a FUSE mount), have checks of their
+/// own; PlayStation sheets are started by DuckStation's route only.
+pub(crate) fn launch_refusal(path: &Path, platform: &str) -> Option<String> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if platform == "PSX"
+        || !lists_sheet(platform, &extension)
+        || crate::recovery::prepared_media::is_prepared_launch(path)
+        || crate::transform::fscompat::inspect(path.parent()?)
+            .is_ok_and(|facts| facts.fstype.starts_with("fuse"))
+    {
+        return None;
+    }
+    if platform == "Dreamcast" && extension == "cue" {
+        return Some(CUE_WITHHELD.into());
+    }
+    inspect_disc_sheet(path, platform)
+        .err()
+        .map(|why| format!("the disc cannot be launched: {why}"))
 }
 
 /// A GD-ROM's two areas, which a CUE states only in comments: tracks 1 and 2
@@ -116,30 +138,45 @@ fn gd_rom_areas(path: &Path) -> Result<(), Ps1CueRefusal> {
     Ok(())
 }
 
-/// An accepted GDI beside `cue` that names any of `files`.
-fn gdi_naming(cue: &Path, files: &[PathBuf]) -> Option<PathBuf> {
-    std::fs::read_dir(cue.parent()?)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|sheet| {
-            is_gdi(sheet)
-                && inspect_gdi(sheet)
-                    .is_ok_and(|named| named.iter().any(|file| files.contains(file)))
+/// Whether a scan must not add `path` as a new entry, because a sheet beside
+/// it already is (`listed`) or will be the entry for the same files. An entry
+/// the library has is never dropped for a twin: both then stay.
+///
+/// - An ISO named by a sheet in the library is that disc's track, even while
+///   the disc is incomplete.
+/// - The same Dreamcast tracks kept as GDI and CUE are one game: whichever is
+///   in the library, or the GDI, which states where every track lies.
+pub(crate) fn twin_of_listed(path: &Path, platform: &str, listed: &dyn Fn(&Path) -> bool) -> bool {
+    let is = |kind: &str| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(kind))
+    };
+    if listed(path) {
+        return false;
+    }
+    if is("iso") {
+        return sheets_naming(path).iter().any(|sheet| listed(sheet));
+    }
+    if platform != "Dreamcast" || !(is("cue") || is_gdi(path)) {
+        return false;
+    }
+    let Ok(files) = inspect_disc_sheet(path, platform) else {
+        return false;
+    };
+    files.first().is_some_and(|first| {
+        sheets_naming(first).iter().any(|other| {
+            is_gdi(other) != is_gdi(path)
+                && (is_gdi(other) || listed(other))
+                && inspect_disc_sheet(other, platform).is_ok_and(|named| named == files)
         })
+    })
 }
 
 /// Whether `path` is a track of a sheet beside it that `platform` lists as a
 /// whole disc. A sheet that is not accepted claims nothing: hiding a file for
 /// it would hide the game altogether.
 pub(crate) fn is_listed_discs_track(path: &Path, platform: &str) -> bool {
-    if !super::ps1_cue_disc::named_by_a_sheet(path) {
-        return false;
-    }
-    let Some(Ok(entries)) = path.parent().map(std::fs::read_dir) else {
-        return false;
-    };
-    entries.flatten().map(|entry| entry.path()).any(|sheet| {
+    sheets_naming(path).into_iter().any(|sheet| {
         sheet
             .extension()
             .and_then(|e| e.to_str())
@@ -164,6 +201,42 @@ pub(crate) fn play_station_rules(path: &Path) -> bool {
             == DiscLayout::PlayStation
 }
 
+/// A GD-ROM as its GDI states it: tracks numbered in order, data then audio in
+/// the single-density area, data at exactly the start of the high-density
+/// area, then audio or data (a game with CD audio often ends in a second data
+/// track). Each track is a whole file, and none runs into the next.
+fn gdi_layout(tracks: &[super::gdi::GdiTrack]) -> Result<(), Ps1CueRefusal> {
+    let refuse = |why: String| Err(Ps1CueRefusal::UnsupportedLayout(why));
+    if tracks.len() < 3 {
+        return refuse("a Dreamcast GD-ROM has at least three tracks".into());
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        let number = track.number;
+        let frames = track.source_length_bytes / u64::from(track.sector_size.bytes());
+        let in_place = match index {
+            0 => track.track_type == GdiTrackType::Data && track.start_lba == 0,
+            1 => track.track_type == GdiTrackType::Audio,
+            2 => {
+                track.track_type == GdiTrackType::Data
+                    && track.start_lba == crate::chd_identity::GDROM_HIGH_DENSITY_START_FRAME
+            }
+            _ => true,
+        };
+        if number as usize != index + 1 || !in_place || track.file_offset != 0 {
+            return refuse(format!(
+                "track {number} is not where a Dreamcast GD-ROM keeps that kind of track"
+            ));
+        }
+        if tracks
+            .get(index + 1)
+            .is_some_and(|next| u64::from(track.start_lba) + frames > u64::from(next.start_lba))
+        {
+            return refuse(format!("track {number} overlaps the next track"));
+        }
+    }
+    Ok(())
+}
+
 fn inspect_gdi(path: &Path) -> Result<Vec<PathBuf>, Ps1CueRefusal> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
@@ -175,7 +248,7 @@ fn inspect_gdi(path: &Path) -> Result<Vec<PathBuf>, Ps1CueRefusal> {
     }
     let refuse = |e: GdiError| Ps1CueRefusal::Malformed(e.to_string());
     let disc = parse_gdi_descriptor(path).map_err(refuse)?;
-    data_track_from_descriptor(&disc).map_err(refuse)?;
+    gdi_layout(&disc.tracks)?;
     let parent = path.parent().unwrap_or(Path::new(""));
     let mut files: Vec<PathBuf> = Vec::new();
     for track in &disc.tracks {
@@ -195,10 +268,7 @@ fn inspect_gdi(path: &Path) -> Result<Vec<PathBuf>, Ps1CueRefusal> {
             )));
         }
         let sector = u64::from(track.sector_size.bytes());
-        let offset = u64::try_from(track.file_offset).unwrap_or(u64::MAX);
-        if track.source_length_bytes <= offset
-            || !(track.source_length_bytes - offset).is_multiple_of(sector)
-        {
+        if track.source_length_bytes == 0 || !track.source_length_bytes.is_multiple_of(sector) {
             return Err(Ps1CueRefusal::UnsupportedLayout(format!(
                 "track {} is truncated or empty",
                 track.number

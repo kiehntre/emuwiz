@@ -5455,6 +5455,25 @@ impl Database {
         Ok(outcome)
     }
 
+    /// The disc sheets and ISOs of one source that are library rows, present
+    /// or not.
+    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashSet<PathBuf>> {
+        let failed = |error| db_error("failed to load listed disc paths", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path FROM archives WHERE source_folder_id = ?1 AND \
+                 lower(CAST(substr(relative_path, -4) AS TEXT)) IN ('.cue', '.gdi', '.iso')",
+            )
+            .map_err(failed)?;
+        statement
+            .query_map([folder.id], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(failed)?
+            .map(|path| path.map(|bytes| folder.path.join(OsString::from_vec(bytes))))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
+    }
+
     pub(crate) fn load_scan_fingerprints(
         &self,
         source_folder_id: i64,
@@ -10853,6 +10872,7 @@ fn scan_and_persist_folders_transaction(
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_listed_discs(database.listed_disc_paths(folder)?)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,

@@ -268,11 +268,13 @@ impl MultiDiscLaunchContext {
             return Ok(audited);
         }
         for disc in &playlist.discs {
-            let is_cue = disc
+            let is_sheet = disc
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
-            if !is_cue {
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+                });
+            if !is_sheet {
                 continue;
             }
             let Some(members) = self.disc_members.get(disc) else {

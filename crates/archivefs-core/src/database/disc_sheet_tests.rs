@@ -327,6 +327,20 @@ fn an_incomplete_ambiguous_or_foreign_sheet_is_reported_and_not_listed() {
             lib.rows().iter().all(|r| r.absolute_path != copy),
             "{folder}"
         );
+        // Neither is listed when both are there from the start.
+        let mut two = Disc {
+            files: disc.files.clone(),
+            ..discs().into_iter().find(|(f, _)| *f == folder).unwrap().1
+        };
+        two.files
+            .push((format!("Copy of {}", disc.sheet), disc.files[0].1.clone()));
+        assert!(
+            library(folder, &two).rows().iter().all(|r| {
+                let e = r.absolute_path.extension().unwrap();
+                e != "cue" && e != "gdi"
+            }),
+            "{folder}"
+        );
     }
     // The same sheet where no folder names a listed system.
     let (_, saturn) = discs().remove(0);
@@ -390,10 +404,13 @@ fn a_dreamcast_cue_is_listed_only_as_a_whole_gd_rom() {
             .iter()
             .all(|r| r.platform.as_deref() == Some("Saturn"))
     );
-    // Kept as GDI and CUE over the same files: the GDI is the one entry.
-    let disc = gd_rom_cue();
-    let mut lib = library("dreamcast", &disc);
-    let gdi = lib.folder.join("Tide (USA).gdi");
+}
+
+/// The same tracks kept as GDI and CUE are one game, and which of them is the
+/// entry never changes under a library that already has one.
+#[test]
+fn a_gd_rom_kept_as_gdi_and_cue_is_one_entry() {
+    let gdi = "Tide (USA).gdi";
     let mut text = String::from("3\n");
     for (n, (lba, kind)) in [(0, 4), (600, 0), (45000, 4)].iter().enumerate() {
         text.push_str(&format!(
@@ -402,17 +419,114 @@ fn a_dreamcast_cue_is_listed_only_as_a_whole_gd_rom() {
             n + 1
         ));
     }
-    fs::write(&gdi, text).unwrap();
-    let summary = lib.rescan();
-    assert!(lib.rows().iter().any(|r| r.absolute_path == gdi));
-    assert!(
-        summary
-            .skipped_files
+    let sheets = |lib: &Library| {
+        lib.rows()
             .iter()
-            .any(|s| s.path.extension().is_some_and(|e| e == "cue")),
-        "{:?}",
-        summary.skipped_files
+            .map(|r| r.absolute_path.file_name().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Both new: the GDI, and only it, scan after scan.
+    let mut both = gd_rom_cue();
+    both.files.push((gdi.into(), text.clone().into_bytes()));
+    let mut lib = library("dreamcast", &both);
+    assert_eq!(sheets(&lib), [gdi]);
+    lib.rescan();
+    assert_eq!(sheets(&lib), [gdi]);
+    // The CUE was the entry first: it stays, with its id, and is the only one.
+    let disc = gd_rom_cue();
+    let mut lib = library("dreamcast", &disc);
+    let id = lib.rows()[0].id;
+    fs::write(lib.folder.join(gdi), &text).unwrap();
+    for _ in 0..2 {
+        lib.rescan();
+        let rows = lib.rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].last_verified_missing_at, None);
+        assert_eq!(sheets(&lib), [disc.sheet]);
+    }
+    // A GDI that names fewer tracks than the CUE is another disc's: both stay.
+    let mut longer = cue(
+        "Dreamcast",
+        "Tide (USA).cue",
+        &[
+            ("MODE1/2352", 2352),
+            ("AUDIO", 2352),
+            ("MODE1/2352", 2352),
+            ("AUDIO", 2352),
+        ],
     );
+    let all = String::from_utf8(longer.files[0].1.clone()).unwrap();
+    let third = all.find("FILE \"Tide (USA) (Track 3)").unwrap();
+    longer.files[0].1 = format!(
+        "REM SINGLE-DENSITY AREA\n{}REM HIGH-DENSITY AREA\n{}",
+        &all[..third],
+        &all[third..]
+    )
+    .into_bytes();
+    longer.files.push((gdi.into(), text.into_bytes()));
+    assert_eq!(library("dreamcast", &longer).rows().len(), 2);
+}
+
+/// A GDI is listed for what it states, with one or more data tracks in the
+/// high-density area, and never with tracks out of place.
+#[test]
+fn a_gdi_is_listed_by_its_stated_layout() {
+    let listed = |text: &str| {
+        let mut disc = discs().pop().unwrap().1;
+        disc.files[0].1 = text.as_bytes().to_vec();
+        disc.files.push(("track04.raw".into(), vec![4; 2352 * 10]));
+        disc.files.push(("track05.bin".into(), vec![5; 2352 * 10]));
+        let lib = library("dreamcast", &disc);
+        let sheet = lib.folder.join(disc.sheet);
+        lib.rows().iter().any(|r| r.absolute_path == sheet)
+    };
+    let head = "1 0 4 2352 track01.bin 0\n2 600 0 2352 track02.raw 0\n";
+    let three = "3 45000 4 2048 track03.iso 0\n";
+    let four = "4 46000 0 2352 track04.raw 0\n";
+    let five = "5 47000 4 2352 track05.bin 0\n";
+    assert!(listed(&format!("3\n{head}{three}")));
+    assert!(listed(&format!("5\n{head}{three}{four}{five}")));
+    for refused in [
+        "1\n1 45000 4 2048 track03.iso 0\n".to_string(),
+        format!("3\n{head}3 45001 4 2048 track03.iso 0\n"),
+        format!("3\n{head}3 45000 0 2352 track04.raw 0\n"),
+        format!("3\n{head}3 45000 4 2048 track03.iso 2048\n"),
+        format!("3\n{head}4 45000 4 2048 track03.iso 0\n"),
+        format!("4\n{head}{three}4 45039 0 2352 track04.raw 0\n"),
+        format!("3\n1 0 4 2352 track01.bin 0\n2 9 0 2352 track02.raw 0\n{three}"),
+    ] {
+        assert!(!listed(&refused), "{refused}");
+    }
+}
+
+/// Play refuses a Dreamcast CUE by what it is, not where it is kept, and a
+/// listed disc that is no longer whole.
+#[test]
+fn play_is_withheld_whatever_folder_a_sheet_is_in() {
+    use crate::ingestion::disc_sheet::{launch_refusal, launch_withheld};
+    let root = tempfile::tempdir().unwrap();
+    for folder in ["dreamcast", "new", "saturn"] {
+        let games = root.path().join(folder);
+        write(&games, &gd_rom_cue());
+        let sheet = games.join("Tide (USA).cue");
+        assert!(launch_withheld(&sheet).is_some(), "{folder}");
+        assert!(launch_refusal(&sheet, "Dreamcast").is_some(), "{folder}");
+        let content = launch_content_ref_for_unmounted(ArchiveKind::DirectGameImage, &sheet);
+        assert_eq!(content.unwrap().resolved_path, None, "{folder}");
+        let playlist = crate::launch::multidisc_launch::cue_companions_ok(&[sheet]);
+        assert!(playlist.unwrap_err().contains("not played yet"));
+    }
+    for (folder, disc) in discs() {
+        let games = root.path().join("whole").join(folder);
+        write(&games, &disc);
+        let sheet = games.join(disc.sheet);
+        let withheld = disc.platform == "Dreamcast" && disc.sheet.ends_with(".cue");
+        assert_eq!(launch_refusal(&sheet, disc.platform).is_some(), withheld);
+        fs::remove_file(games.join(&disc.files.last().unwrap().0)).unwrap();
+        assert!(launch_refusal(&sheet, disc.platform).is_some(), "{folder}");
+        assert_eq!(launch_refusal(&sheet, "PSX"), None);
+    }
 }
 
 /// An ISO already in the library keeps its entry (and everything recorded on
@@ -442,6 +556,30 @@ fn an_iso_is_hidden_only_for_a_whole_listed_disc() {
         rows.iter()
             .any(|r| r.absolute_path == lib.folder.join("Wave (USA).gdi"))
     );
+    // Nor when its own facts change, so nothing cached can answer for it.
+    fs::write(lib.folder.join("track03.iso"), vec![9; 2048 * 41]).unwrap();
+    lib.rescan();
+    assert!(
+        lib.rows()
+            .iter()
+            .any(|r| r.id == id && r.last_verified_missing_at.is_none())
+    );
+}
+
+/// A disc in the library that loses a track does not turn another of its
+/// tracks into a game, in that scan or a later one.
+#[test]
+fn a_broken_listed_disc_never_turns_a_track_into_a_game() {
+    let (_, disc) = discs().pop().unwrap();
+    let mut lib = library("dreamcast", &disc);
+    assert_eq!(lib.rows().len(), 1);
+    fs::remove_file(lib.folder.join("track01.bin")).unwrap();
+    for _ in 0..3 {
+        lib.rescan();
+        let rows = lib.rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].absolute_path, lib.folder.join(disc.sheet));
+    }
 }
 
 /// What a scan by this build would list or change for disc sheets, against a
@@ -457,6 +595,16 @@ fn disc_discovery_report() {
     use std::os::unix::fs::MetadataExt;
     let copy = PathBuf::from(std::env::var_os("EMUWIZ_DISC_REPORT_DB").unwrap());
     let out = PathBuf::from(std::env::var_os("EMUWIZ_DISC_REPORT_OUT").unwrap());
+    for path in [&copy, out.parent().unwrap()] {
+        let real = fs::canonicalize(path).unwrap();
+        for live in ["emuwiz", "archivefs"] {
+            assert!(
+                !real.ends_with(live) && !real.parent().unwrap().ends_with(live),
+                "{} is an application folder, not a scratch copy",
+                real.display()
+            );
+        }
+    }
     let db = Database::open_read_only(&copy).unwrap();
     let rows = db.load_archives().unwrap();
     let by_path: HashMap<&Path, &PersistedArchive> = rows
@@ -599,5 +747,10 @@ fn disc_discovery_report() {
         "incomplete_or_ambiguous": refused, "possible_duplicates": twins, "track_isos": tracks,
         "sheets_of_systems_not_listed": other,
     });
-    fs::write(&out, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out)
+        .unwrap();
+    serde_json::to_writer_pretty(file, &report).unwrap();
 }

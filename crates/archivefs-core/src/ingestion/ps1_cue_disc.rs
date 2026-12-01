@@ -87,14 +87,17 @@ pub(crate) fn is_gdi(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gdi"))
 }
 
-/// Whether a sheet beside `path` (accepted or not) names it.
-pub(crate) fn named_by_a_sheet(path: &Path) -> bool {
+/// The sheets beside `path` (accepted or not) that name it.
+pub(crate) fn sheets_naming(path: &Path) -> Vec<PathBuf> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
+        return Vec::new();
     };
     [false, true]
         .into_iter()
-        .any(|gdi| folder_index(parent, gdi).is_ok_and(|index| index.contains_key(name)))
+        .filter_map(|gdi| folder_index(parent, gdi).ok())
+        .flat_map(|index| index.get(name).cloned().unwrap_or_default())
+        .map(|sheet| parent.join(sheet))
+        .collect()
 }
 
 fn refusal(error: CueError) -> Ps1CueRefusal {
@@ -329,9 +332,9 @@ pub(crate) fn inspect_cue_layout(
     })
 }
 
-/// What a folder's sheets reference: for each file name, how many sheets name
+/// What a folder's sheets reference: for each file name, the sheets that name
 /// it. Rebuilt whenever the folder, or any sheet in it, changes.
-type FolderIndex = std::collections::HashMap<std::ffi::OsString, usize>;
+type FolderIndex = std::collections::HashMap<std::ffi::OsString, Vec<std::ffi::OsString>>;
 /// The folder's own modified time plus each sheet's name, size and modified
 /// time: anything that could change which sheets reference which files.
 type FolderSignature = (
@@ -436,8 +439,8 @@ fn folder_index(parent: &Path, gdi: bool) -> Result<std::rc::Rc<FolderIndex>, Ps
             .iter()
             .filter_map(|path| path.file_name().map(ToOwned::to_owned))
             .collect();
-        for name in names {
-            *index.entry(name).or_default() += 1;
+        for referenced in names {
+            index.entry(referenced).or_default().push(name.clone());
         }
     }
     let index = std::rc::Rc::new(index);
@@ -470,8 +473,7 @@ pub(crate) fn reject_shared_companions(cue: &Path, mine: &[PathBuf]) -> Result<(
         let named_by = companion
             .file_name()
             .and_then(|name| index.get(name))
-            .copied()
-            .unwrap_or(0);
+            .map_or(0, Vec::len);
         if named_by > 1 {
             return Err(Ps1CueRefusal::SharedCompanion(companion.clone()));
         }

@@ -236,7 +236,7 @@ pub fn plan_multidisc_launch(
     })
 }
 
-fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {
     for disc in discs {
         let is_cue = disc
             .extension()
