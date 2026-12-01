@@ -519,16 +519,22 @@ fn private_copy(root: &Path, disc: &Disc) -> Result<PathBuf, String> {
 /// game. `expected_sha256` binds the disc to the one that was checked.
 pub fn launch(content: &Path, expected_sha256: &str) -> Result<WatchedProcess, String> {
     let installation = discover().map_err(|e| e.explanation())?;
-    let disc = read_disc(content)?;
-    if disc.sha256 != expected_sha256 {
-        return Err("the disc changed after it was checked; nothing was started".into());
-    }
+    let disc = launch_disc(content, expected_sha256)?;
     let root = crate::app_dirs::data_dir()
         .map_err(|e| e.to_string())?
         .join("bbc-sessions");
     let copy = private_copy(&root, &disc)?;
     spawn_watched_process(&command(&installation, &copy))
         .map_err(|e| format!("beebjit could not start: {e}"))
+}
+
+/// The disc read now, refused when its content is not what was checked.
+fn launch_disc(content: &Path, expected_sha256: &str) -> Result<Disc, String> {
+    let disc = read_disc(content)?;
+    if disc.sha256 != expected_sha256 {
+        return Err("the disc changed after it was checked; nothing was started".into());
+    }
+    Ok(disc)
 }
 
 #[cfg(test)]

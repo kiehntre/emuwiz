@@ -208,3 +208,28 @@ fn the_private_copy_is_read_only_and_old_ones_go() {
     assert!(!copy.exists());
     assert!(other.exists());
 }
+
+/// What a remembered choice does and does not notice. The choice is bound to
+/// path, size and modification time, so an edit that keeps both keeps it; the
+/// new content is still read and checked as a disc, and a disc that changed
+/// after it was checked is refused at launch by its content.
+#[test]
+fn a_same_size_same_time_edit_keeps_a_remembered_choice_but_not_a_checked_launch() {
+    use crate::launch::remembered_launch_system::RememberedLaunchSystem;
+    let file = tempfile::Builder::new().suffix(".ssd").tempfile().unwrap();
+    let mut bytes = standard();
+    std::fs::write(file.path(), &bytes).unwrap();
+    let time = std::fs::metadata(file.path()).unwrap().modified().unwrap();
+    let remembered =
+        RememberedLaunchSystem::for_current_file(file.path(), super::PLATFORM_ID).unwrap();
+    let checked = read_disc(file.path()).unwrap().sha256;
+
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(file.path(), &bytes).unwrap();
+    file.as_file().set_modified(time).unwrap();
+
+    assert!(remembered.matches_unchanged(file.path()));
+    assert_ne!(read_disc(file.path()).unwrap().sha256, checked);
+    let refused = launch_disc(file.path(), &checked).err().unwrap();
+    assert!(refused.contains("changed after it was checked"));
+}
