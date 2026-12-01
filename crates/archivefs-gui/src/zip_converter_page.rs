@@ -1182,7 +1182,9 @@ mod tests {
         let text = frame(&context, &mut state);
         let folder = locked.display().to_string();
         assert!(text.contains(&folder), "{text}");
-        let outside = text.replace(&folder, "<folder>");
+        // The page also shows the source file; the random name of this test's own
+        // folder may contain what is looked for below (".tmpV2FHfd/").
+        let outside = text.replace(&root.path().display().to_string(), "<root>");
         for internal in ["/proc", "fd/", ".emuwiz-zip"] {
             assert!(!outside.contains(internal), "{internal} leaked: {text}");
         }
