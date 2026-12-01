@@ -64,6 +64,8 @@ fn a_disc_that_does_not_start_itself_says_what_to_type() {
     let file = file(&disc(false));
     let snapshot = gather(file.path().into(), installed());
     assert!(snapshot.reason().contains("CHAIN\"GAME\""));
+    // beebjit keeps the BBC's key positions, so a typed " needs saying.
+    assert!(snapshot.reason().contains("Shift+2 types \""));
     assert!(snapshot.launch_request().is_some());
 }
 

@@ -95,7 +95,7 @@ impl Snapshot {
         let commands = &self.disc.as_ref()?.commands;
         (!commands.is_empty()).then(|| {
             format!(
-                "When the BBC prompt (>) appears, type one of these and press Return: {}",
+                "When the BBC prompt (>) appears, type one of these and press Return: {}. The keys are in BBC positions: Shift+2 types \" and Shift+' types *.",
                 commands.join("  ·  ")
             )
         })
@@ -186,7 +186,6 @@ impl Snapshot {
             details.push("Machine: BBC Model B with 16K sideways RAM.".into());
             details.push("The disc is write-protected in the game, so saving a game to disc is not possible yet.".into());
         }
-        details.extend(self.manual_start());
         details
     }
 
