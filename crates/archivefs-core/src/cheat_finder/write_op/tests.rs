@@ -55,6 +55,15 @@ fn identity() -> SessionIdentity {
     }
 }
 
+fn fact(may_differ: bool) -> MachineFact {
+    MachineFact {
+        address: 0x5cb4,
+        bytes: vec![0xff, 0xff],
+        may_differ,
+        what: "memory size",
+    }
+}
+
 fn canary() -> Canary {
     Canary {
         address: 0,
@@ -98,7 +107,7 @@ fn run(l: &mut Link, lock: &mut WriteLock, profile: &str) -> WriteOutcome {
         &request(),
         identity(),
         canary(),
-        false,
+        &fact(false),
         Duration::from_secs(2),
     )
 }
@@ -170,7 +179,7 @@ fn an_unbounded_link_or_a_gate_refusal_sends_nothing() {
         &other,
         identity(),
         canary(),
-        false,
+        &fact(false),
         Duration::from_secs(2),
     );
     assert!(matches!(out, WriteOutcome::Refused(_)));
@@ -210,7 +219,7 @@ fn a_batch_cut_short_closes_the_lock_and_breaks_the_link() {
         &request(),
         identity(),
         canary(),
-        false,
+        &fact(false),
         Duration::from_millis(200),
     );
     let WriteOutcome::Failed { failure, evidence } = out else {
@@ -266,7 +275,7 @@ fn a_failed_identity_check_writes_nothing_and_closes_the_lock() {
             &request(),
             identity(),
             canary(),
-            false,
+            &fact(false),
             Duration::from_millis(300),
         );
         let WriteOutcome::NotVerified { reason, .. } = out else {
@@ -308,7 +317,7 @@ fn an_identity_check_that_times_out_writes_nothing() {
         &request(),
         identity(),
         canary(),
-        false,
+        &fact(false),
         Duration::from_millis(200),
     );
     assert!(matches!(out, WriteOutcome::NotVerified { .. }), "{out:?}");
@@ -371,7 +380,7 @@ fn a_game_owned_memory_size_is_accepted_only_when_the_content_fixed_the_machine(
             &request(),
             identity(),
             canary(),
-            from_content,
+            &fact(from_content),
             Duration::from_millis(300),
         );
         if written {
@@ -415,7 +424,7 @@ fn a_freeze_tick_has_the_identity_check_too_and_may_find_the_game_playing() {
         &tick,
         identity(),
         canary(),
-        false,
+        &fact(false),
         Duration::from_secs(2),
     );
     let WriteOutcome::Written(ok) = out else {
@@ -453,7 +462,7 @@ fn a_freeze_tick_has_the_identity_check_too_and_may_find_the_game_playing() {
             &tick,
             identity(),
             canary(),
-            false,
+            &fact(false),
             Duration::from_millis(300),
         );
         assert!(
@@ -472,4 +481,89 @@ fn a_freeze_tick_has_the_identity_check_too_and_may_find_the_game_playing() {
         "{out:?}"
     );
     assert!(!sent_text(l, stdin).contains("WRITE"));
+}
+
+/// W7 (owner 2026-11-28): before every Game Boy write, the live cartridge
+/// header must equal the one bound from the session's own game copy, in
+/// addition to the game's name and CRC and the logo. It is never excused,
+/// and only the profile's own kind of fact is accepted.
+#[test]
+fn a_game_boy_write_needs_the_bound_header_and_it_is_never_excused() {
+    use crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO;
+    const GB: &str = "game-boy-gambatte";
+    let hex = |b: &[u8]| {
+        b.iter()
+            .map(|x| format!("{x:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut header = vec![0u8; 28];
+    header[..5].copy_from_slice(b"P-MAN");
+    let mut other = header.clone();
+    other[0] = b'Q';
+    let status = "GET_STATUS PAUSED game_boy,pman,crc32=727d5509\n";
+    let logo = format!("READ_CORE_MEMORY 104 {}\n", hex(&GAME_BOY_HEADER_LOGO));
+    let batch = "READ_CORE_MEMORY c080 02\nWRITE_CORE_MEMORY c080 1\nREAD_CORE_MEMORY c080 09\n";
+    let bound = MachineFact {
+        address: 0x134,
+        bytes: header.clone(),
+        may_differ: false,
+        what: "game header",
+    };
+    let identity = SessionIdentity {
+        session: SESSION.into(),
+        system: "game_boy".into(),
+        basename: "pman".into(),
+        crc32: 0x727d_5509,
+    };
+    let canary = Canary {
+        address: 0x104,
+        bytes: GAME_BOY_HEADER_LOGO.to_vec(),
+    };
+    let req = WriteRequest {
+        session: SESSION.into(),
+        address: 0xc080,
+        value: Value::U8(9),
+        kind: WriteKind::SetOnce,
+    };
+    let core = SameCore;
+    for (case, live, fact_used, written) in [
+        ("bound header", &header, bound.clone(), true),
+        ("another header", &other, bound.clone(), false),
+        (
+            "another header, fact claims it may differ",
+            &other,
+            MachineFact {
+                may_differ: true,
+                ..bound.clone()
+            },
+            false,
+        ),
+        ("the Spectrum's RAM fact", &header, fact(false), false),
+    ] {
+        let pre = format!("{status}{logo}READ_CORE_MEMORY 134 {}\n", hex(live));
+        let (mut l, stdin, _out) = link(&format!("{pre}{status}{logo}{batch}{status}"));
+        let mut lock = WriteLock::Open;
+        let out = write_once(
+            &mut l,
+            &mut lock,
+            &inputs(GB, &core),
+            &req,
+            identity.clone(),
+            canary.clone(),
+            &fact_used,
+            Duration::from_millis(300),
+        );
+        if written {
+            assert!(matches!(out, WriteOutcome::Written(_)), "{case}: {out:?}");
+            assert!(lock.is_open());
+        } else {
+            assert!(
+                matches!(out, WriteOutcome::NotVerified { .. }),
+                "{case}: {out:?}"
+            );
+            assert!(!lock.is_open(), "{case}");
+            assert!(!sent_text(l, stdin).contains("WRITE"), "{case}");
+        }
+    }
 }
