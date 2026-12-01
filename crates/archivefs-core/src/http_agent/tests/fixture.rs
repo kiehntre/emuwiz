@@ -12,6 +12,8 @@ pub(super) const HEADER_LIMIT: usize = 8192;
 const FRAME_LIMIT: usize = 65536;
 const READ_DEADLINE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(10);
+/// How long another thread's removal of a child's tree may take.
+const CLEAR_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(super) enum Reply {
@@ -276,16 +278,27 @@ impl ManagedChild {
     }
 
     /// Called only once the child is reaped, so its owner lock is released.
+    /// Another thread or process may be removing the tree at that moment: it
+    /// holds the lock, so the clear-up here skips it. Its removal is waited
+    /// for, briefly; a tree that is still there then is an error.
     fn clear_isolation(&self) -> io::Result<()> {
         let Some(report) = &self.child_tree_report else {
             return Ok(());
         };
-        crate::test_environment::clear_abandoned_test_environments();
-        match crate::test_environment::reported_child_tree(report) {
-            Some(tree) if std::fs::symlink_metadata(&tree).is_ok() => Err(io::Error::other(
-                format!("child isolation tree survived its reaped owner: {tree:?}"),
-            )),
-            _ => Ok(()),
+        let deadline = Instant::now() + CLEAR_DEADLINE;
+        loop {
+            crate::test_environment::clear_abandoned_test_environments();
+            match crate::test_environment::reported_child_tree(report) {
+                Some(tree) if std::fs::symlink_metadata(&tree).is_ok() => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(format!(
+                            "child isolation tree survived its reaped owner: {tree:?}"
+                        )));
+                    }
+                    thread::sleep(POLL);
+                }
+                _ => return Ok(()),
+            }
         }
     }
 }
@@ -305,4 +318,54 @@ fn read_output(file: &mut File) -> io::Result<String> {
         return Err(io::Error::other("child output limit exceeded"));
     }
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Another thread may be removing the child's tree: it holds the tree's lock,
+/// so this parent's own clear-up skips the tree. The parent waits for that
+/// removal, and still reports a tree that is not removed.
+#[test]
+fn clearing_a_reaped_childs_tree_waits_for_another_cleaner_and_still_reports_a_leftover() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(base) = crate::test_environment::isolated_root().and_then(|root| root.parent()) else {
+        return; // not isolated: there are no child trees
+    };
+    // A reaped child whose reported tree is one whose lock this test holds.
+    let reaped_child = |name: &str| {
+        let tree = base.join(format!("{name}-{}", std::process::id()));
+        let lock_path = base.join(format!("{name}-{}.lock", std::process::id()));
+        // Locked under a name the clear-up ignores, then given its real name:
+        // a clear-up must never find the lock file before it is locked.
+        let claim = base.join(format!("{name}-{}.claim", std::process::id()));
+        let lock = File::create_new(&claim).unwrap();
+        // SAFETY: `flock` on a descriptor borrowed for the call.
+        let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0);
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::rename(&claim, &lock_path).unwrap();
+        let mut child = ManagedChild::spawn(&mut super::command("hang")).unwrap();
+        child.terminate();
+        let report = crate::test_environment::child_tree_report().unwrap();
+        std::fs::write(&report, tree.as_os_str().as_bytes()).unwrap();
+        child.child_tree_report = Some(report);
+        (child, tree, lock_path, lock)
+    };
+    let (child, tree, lock_path, lock) = reaped_child("slow-removal");
+    let removed = tree.clone();
+    let cleaner = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        std::fs::remove_dir_all(removed).unwrap();
+        std::fs::remove_file(lock_path).unwrap();
+        drop(lock);
+    });
+    let cleared = child.clear_isolation();
+    let left = tree.exists();
+    cleaner.join().unwrap();
+    assert!(cleared.is_ok() && !left, "{cleared:?}, left: {left}");
+    // A lock that stays held is a leftover, and is reported.
+    let (child, tree, _, lock) = reaped_child("kept");
+    assert!(child.clear_isolation().is_err() && tree.exists());
+    drop(lock);
+    child.clear_isolation().unwrap();
+    assert!(!tree.exists());
 }
