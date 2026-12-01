@@ -1507,7 +1507,7 @@ fn a_library_file_is_used_verified_or_not_and_doubt_is_left_to_the_person() {
     let doubt = find();
     assert!(doubt.identified.is_none());
     assert!(doubt.note.unwrap().contains("no release of this game"));
-    std::fs::write(&unknown, header("z64", "NZLE", 0)).unwrap();
+    std::fs::write(&unknown, header("z64", "CZLE", 0)).unwrap();
     assert!(find().identified.is_some(), "another game settles nothing");
     // Two releases of one name: the person decides.
     let second = roms.join("Mario.v64");
