@@ -5,7 +5,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 /// A formatted PS1 card, with one one-block save when `name` is given.
-fn ps1_card(name: &[u8]) -> Vec<u8> {
+pub(in crate::gui_v2) fn ps1_card(name: &[u8]) -> Vec<u8> {
     fn seal(frame: &mut [u8]) {
         frame[127] = frame[..127].iter().fold(0, |sum, byte| sum ^ byte);
     }
