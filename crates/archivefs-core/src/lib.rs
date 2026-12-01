@@ -5024,6 +5024,9 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     if extension == "prg" && folder_refuses_commodore_program(path, source_root) {
         return None;
     }
+    if extension == "zip" && is_amiga_firmware_zip(path, source_root) {
+        return None;
+    }
     if let Some(kind) = archive_kind(path) {
         return Some(kind);
     }
@@ -5059,6 +5062,33 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     }
     let header_match = !nested_match && !source_root_match && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
+}
+
+/// A catalogue's `[BIOS]` ZIP in an Amiga folder that holds only ROM chips (a
+/// Kickstart or bootstrap): firmware, never a game. Anything that cannot be
+/// read stays listed.
+fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("[BIOS] "))
+        && (detect_platform_from_folder_alias_with_match(path, source_root)
+            .is_some_and(|(platform, _)| platform == "Amiga")
+            || source_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(folder_platform_alias)
+                == Some("Amiga"))
+        && game_identity::open_read_only_regular(path, &safe_read::TrustedRoots::none())
+            .ok()
+            .and_then(|file| zip_open::open_zip(file).ok())
+            .is_some_and(|archive| {
+                archive.len() > 0
+                    && archive.file_names().all(|name| {
+                        Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("rom"))
+                    })
+            })
 }
 
 /// Whether the nearest folder (or the source root) names a platform whose

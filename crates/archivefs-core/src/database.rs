@@ -22065,6 +22065,39 @@ echo "$out"
     }
 
     #[test]
+    fn kickstart_zips_in_an_amiga_folder_are_not_games() {
+        let root = temp_dir("ingestion-kickstart");
+        let source = root.join("Commodore - Amiga");
+        zip_fixture(&source, "[BIOS] Kickstart (v1.3).zip", "Kick.rom", b"rom");
+        zip_fixture(&source, "[BIOS] Really a game.zip", "Game.ipf", b"ipf");
+        zip_fixture(&source, "Kickstart story.zip", "Kick.rom", b"rom");
+        write_archive_file(&source, "[BIOS] Damaged.zip", b"not a zip");
+        let other = root.join("Sega - Master System");
+        zip_fixture(&other, "[BIOS] Console.zip", "Bios.rom", b"rom");
+        let mut database = Database::open_or_create(&root.join("library.sqlite3")).unwrap();
+        for folder in [&source, &other] {
+            let config = config_for(folder, &root.join("mount"));
+            scan_and_persist(&mut database, &config, "initial").unwrap();
+        }
+        let mut names: Vec<String> = database
+            .load_archives()
+            .unwrap()
+            .iter()
+            .filter_map(|row| Some(row.absolute_path.file_name()?.to_str()?.to_string()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Kickstart story.zip",
+                "[BIOS] Console.zip",
+                "[BIOS] Damaged.zip",
+                "[BIOS] Really a game.zip"
+            ]
+        );
+    }
+
+    #[test]
     fn whdload_folder_is_visible_in_ingestion_stats() {
         let root = temp_dir("ingestion-whdload");
         let source = root.join("amiga");
