@@ -166,6 +166,19 @@ fn a_game_is_downloaded_checked_added_to_the_library_and_taken_out_again() {
     assert_eq!(w.library().len(), 1);
     assert_eq!(installed(&w.paths).unwrap().len(), 1);
 
+    // Another catalogue's listing of the same file adds no second entry.
+    let mut again = w.details.clone();
+    again.developer = None;
+    let other = HomebrewProjectId {
+        provider_id: "other".into(),
+        ..w.project.clone()
+    };
+    let second = import(&w.paths, &w.target, &other, &w.approved, &again, &w.site, 8).unwrap();
+    assert_eq!(second.receipt.path, path);
+    assert_eq!(installed(&w.paths).unwrap().len(), 2);
+    let list = fs::read_to_string(done.media.join("gamelists/nes/gamelist.xml")).unwrap();
+    assert_eq!(list.matches("<game>").count(), 1);
+
     let removed = remove(&w.paths, &w.target, &path).unwrap();
     assert!(!path.exists());
     assert_eq!(

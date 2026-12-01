@@ -209,6 +209,7 @@ impl State {
                     // Decided from the old list.
                     self.releases.clear();
                     self.confirm = None;
+                    self.github_pending = None;
                     self.rebuild();
                 }
                 Ok(None) => {}
@@ -370,8 +371,8 @@ impl super::App {
             Some("The library database is being worked on. Try again when it has finished.")
         } else if self.native_catalogue_writer_busy() {
             Some("A Sources action is still running. Try again when it has finished.")
-        } else if self.folder_check.organise.busy() || self.activity.running() > 0 {
-            Some("Another task is still running. Try again when it has finished.")
+        } else if self.folder_check.organise.busy() {
+            Some("Games are being moved. Try again when it has finished.")
         } else {
             None
         }
@@ -836,7 +837,12 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
         .then_some("Another game is in progress."));
     let checked = state.releases.get(&entry.key);
     let mut offered = false;
-    for offer in checked.into_iter().flatten().take(24) {
+    for offer in checked
+        .into_iter()
+        .flatten()
+        .filter(|_| entry.can_download())
+        .take(24)
+    {
         let Decision::Allowed(approved) = &offer.decision else {
             continue;
         };

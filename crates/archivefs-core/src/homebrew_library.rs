@@ -504,9 +504,13 @@ fn artwork(
 /// Rewrites EmuWiz's own gamelists from the receipts.
 fn write_gamelists(paths: &HomebrewPaths, receipts: &Receipts) -> Result<(), String> {
     let mut systems: BTreeMap<&str, String> = BTreeMap::new();
-    for receipt in &receipts.receipts {
+    for (index, receipt) in receipts.receipts.iter().enumerate() {
         let body = systems.entry(receipt.system.as_str()).or_default();
-        if receipt.removed_to.is_some() {
+        // One entry for each file, although two catalogues may list it.
+        let superseded = receipts.receipts[index + 1..]
+            .iter()
+            .any(|later| later.removed_to.is_none() && later.path == receipt.path);
+        if receipt.removed_to.is_some() || superseded {
             continue;
         }
         let Some(name) = receipt.path.file_name().and_then(|n| n.to_str()) else {

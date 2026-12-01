@@ -2908,7 +2908,6 @@ impl eframe::App for App {
         self.tools.homebrew_browser.poll();
         if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
-            reload_artwork = true;
         }
         if reload_library {
             self.load(false);

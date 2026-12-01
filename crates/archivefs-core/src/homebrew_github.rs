@@ -346,6 +346,10 @@ pub struct GithubAssetDetails {
     pub updated_at_unix: Option<u64>,
 }
 
+fn unstated_is_a_copy() -> bool {
+    true
+}
+
 /// The repository facts needed for identity and software-licence evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRepositoryFacts {
@@ -357,7 +361,8 @@ pub struct GithubRepositoryFacts {
     /// its own, which nobody has read.
     #[serde(default)]
     pub own_terms: bool,
-    #[serde(default)]
+    /// A copy, or not stated.
+    #[serde(default = "unstated_is_a_copy")]
     pub fork: bool,
 }
 

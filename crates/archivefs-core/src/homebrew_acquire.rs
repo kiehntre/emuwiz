@@ -247,7 +247,9 @@ pub fn decide(
         return no(reason);
     }
     let Some(DeveloperRelease { source }) = developer else {
-        return no(NOT_CHECKED);
+        return no(
+            "This repository is not as it was when EmuWiz checked it, or was never checked. See the official page.",
+        );
     };
     let Some(url) = artifact.acquisition.link_url.clone() else {
         return no("No direct file is listed. See the developer's page.");

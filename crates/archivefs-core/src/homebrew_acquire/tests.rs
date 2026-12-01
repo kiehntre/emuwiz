@@ -63,7 +63,12 @@ fn decision(
 }
 
 fn verified() -> DeveloperRelease {
-    DeveloperRelease::verify(CatalogueOrigin::Hub, &id("homebrew-hub", "annalog"), &facts()).unwrap()
+    DeveloperRelease::verify(
+        CatalogueOrigin::Hub,
+        &id("homebrew-hub", "annalog"),
+        &facts(),
+    )
+    .unwrap()
 }
 
 #[test]
