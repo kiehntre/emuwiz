@@ -408,8 +408,8 @@ fn an_untried_release_is_replaced_only_after_a_tick() {
     wait(&mut scene);
     assert!(!scene.state.accepts_untried, "ticked anew each time");
     // Whether an emulator runs on this machine is not the point here.
-    let opened = scene.state.opened.as_ref().unwrap();
     let dirs = scene.state.dirs().unwrap();
+    let opened = scene.state.opened.as_ref().unwrap();
     let prepared = commit::prepare(opened, &scene.state.found, &dirs, &Closed).unwrap();
     scene.state.prepared = Some(Box::new(prepared));
     assert!(
