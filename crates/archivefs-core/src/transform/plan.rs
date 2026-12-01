@@ -1,6 +1,11 @@
-//! Planning and preview of a single-file relocation. Read-only: planning
-//! hashes only the one file being moved (no library rehash), reads the
+//! Planning and preview of one game's relocation. Read-only: planning
+//! hashes only the files being moved (no library rehash), reads the
 //! catalogue, and builds the immutable plan whose digest the user approves.
+//!
+//! A game is whole: picking a CUE, GDI or M3U brings everything it names,
+//! and progress RetroArch keeps beside the game file goes with it. Nothing
+//! else is inferred from a file name: discs that only look like the same
+//! game's other discs are reported, and the person includes them.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -11,9 +16,11 @@ use super::engine;
 use super::graph::{self, Verdict};
 use super::journal;
 use super::model::*;
+use super::shape::{self, Moving};
 use crate::Database;
 use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::rename_apply::model::RenameTransaction;
+use crate::dat::rom_organisation::game_rename::{RetroArchSaveLocations, find_retroarch_saves};
 use crate::database::organisation_paths;
 
 pub(crate) fn now_unix() -> u64 {
@@ -36,19 +43,38 @@ pub struct Preview {
     pub effects: Vec<String>,
     pub dependencies: Option<Verdict>,
     pub strategy: Option<Strategy>,
+    /// Every file that moves, the lead first.
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    /// Files in the same folder whose names say they are the same game's
+    /// other discs. They block the move until they are included.
+    #[serde(default)]
+    pub other_discs: Vec<PathBuf>,
 }
 
 use super::shape::plain_absolute;
 
-/// Plans moving the loose file `source` into the folder `destination_dir`
-/// (keeping its name). Both must lie in enabled, registered `games` library
-/// roots in `db`.
+/// Plans moving the game `source` (a loose file, or the CUE/GDI/M3U of a
+/// set, which moves whole) into the folder `destination_dir`, keeping its
+/// names. Both must lie in enabled, registered `games` library roots in `db`.
 pub fn plan_relocation(db: &Database, source: &Path, destination_dir: &Path) -> Preview {
-    plan_with(db, source, destination_dir, None)
+    plan_relocation_of(db, &[source.to_path_buf()], destination_dir)
+}
+
+/// As [`plan_relocation`], for a game of several files picked together (its
+/// discs): all of them move in one transaction, or none does.
+pub fn plan_relocation_of(db: &Database, sources: &[PathBuf], destination_dir: &Path) -> Preview {
+    plan_with(
+        db,
+        sources,
+        destination_dir,
+        None,
+        &RetroArchSaveLocations::discover(),
+    )
 }
 
 /// This crate's unit tests only: plans for scratch roots `authority`
-/// created, under the test scratch filesystem policy.
+/// created, under its test filesystem policy.
 #[cfg(test)]
 pub(crate) fn plan_relocation_scratch(
     db: &Database,
@@ -56,17 +82,36 @@ pub(crate) fn plan_relocation_scratch(
     destination_dir: &Path,
     authority: &super::authority::ScratchAuthority,
 ) -> Preview {
-    plan_with(db, source, destination_dir, Some(authority))
+    plan_relocation_scratch_of(
+        db,
+        &[source.to_path_buf()],
+        destination_dir,
+        Some(authority),
+        &RetroArchSaveLocations::default(),
+    )
+}
+
+/// This crate's unit tests only. No authority means a Production plan.
+#[cfg(test)]
+pub(crate) fn plan_relocation_scratch_of(
+    db: &Database,
+    sources: &[PathBuf],
+    destination_dir: &Path,
+    authority: Option<&super::authority::ScratchAuthority>,
+    saves: &RetroArchSaveLocations,
+) -> Preview {
+    plan_with(db, sources, destination_dir, authority, saves)
 }
 
 fn plan_with(
     db: &Database,
-    source: &Path,
+    sources: &[PathBuf],
     destination_dir: &Path,
     authority: Option<&super::authority::ScratchAuthority>,
+    saves: &RetroArchSaveLocations,
 ) -> Preview {
     let mut preview = Preview {
-        source: source.to_path_buf(),
+        source: sources.first().cloned().unwrap_or_default(),
         destination: PathBuf::new(),
         plan: None,
         digest: None,
@@ -74,8 +119,10 @@ fn plan_with(
         effects: Vec::new(),
         dependencies: None,
         strategy: None,
+        files: Vec::new(),
+        other_discs: Vec::new(),
     };
-    match build(db, source, destination_dir, authority, &mut preview) {
+    match build(db, sources, destination_dir, authority, saves, &mut preview) {
         Ok(plan) if preview.blockers.is_empty() => {
             preview.digest = Some(engine::plan_digest(&plan));
             preview.plan = Some(plan);
@@ -86,18 +133,199 @@ fn plan_with(
     preview
 }
 
+/// One file the move includes, before its identity is captured.
+struct Picked {
+    path: PathBuf,
+    role: CompanionRole,
+    /// The sheet (or picked file) this file moves with, for the catalogue
+    /// binding; its own path for the sheet itself.
+    lead: PathBuf,
+    /// Part of a set of several files.
+    set: bool,
+}
+
+/// The whole game the picked files are: each one's package, every file once.
+fn whole_game(sources: &[PathBuf]) -> Result<Vec<Picked>, String> {
+    use crate::game_package::{self, PackageResolver, PackageShape};
+    let mut resolver = PackageResolver::new();
+    let mut out: Vec<Picked> = Vec::new();
+    for source in sources {
+        let package = resolver.package_of(source)?;
+        let set = match &package.shape {
+            PackageShape::GameFolder => {
+                return Err("a game that is a whole folder is not moved by this tool".into());
+            }
+            PackageShape::SingleFile => false,
+            PackageShape::FileSet { .. } => true,
+        };
+        for path in package.paths() {
+            if out.iter().any(|p| p.path == path) {
+                continue;
+            }
+            // A track belongs to the sheet that names it, a sheet to itself.
+            let mut lead = package.lead.clone();
+            if set && game_package::is_descriptor(&path) {
+                lead.clone_from(&path);
+            } else if let Some(sheet) = package.paths().into_iter().find(|s| {
+                game_package::is_descriptor(s)
+                    && *s != package.lead
+                    && game_package::descriptor_references(s).is_ok_and(|t| t.contains(&path))
+            }) {
+                lead = sheet;
+            }
+            out.push(Picked {
+                path,
+                role: CompanionRole::Media,
+                lead,
+                set,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Files beside `picked` that name themselves another disc, disk or tape of
+/// the same title. A name is only a reason to ask, never to move a file.
+fn other_discs(folder: &Path, picked: &[Picked]) -> Result<Vec<PathBuf>, String> {
+    use crate::media_set::{family_for_format, filename_evidence};
+    let claim = |path: &Path| {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        let evidence =
+            filename_evidence(path.file_stem()?.to_str()?, family_for_format(&extension));
+        let ordinal = evidence.ordinal?;
+        Some((extension, evidence.title, evidence.variant, ordinal))
+    };
+    let ours: Vec<_> = picked.iter().filter_map(|p| claim(&p.path)).collect();
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if picked.iter().any(|p| p.path == path)
+            || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        if let Some(theirs) = claim(&path)
+            && ours
+                .iter()
+                .any(|o| (&o.0, &o.1, &o.2) == (&theirs.0, &theirs.1, &theirs.2) && o.3 != theirs.3)
+        {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Progress RetroArch keeps for the picked files. What lies beside the game
+/// moves with it; what RetroArch finds by the game's file name in its own
+/// folders keeps working; anything else blocks.
+fn saved_progress(
+    db: &Database,
+    folder: &Path,
+    destination_dir: &Path,
+    picked: &[Picked],
+    locations: &RetroArchSaveLocations,
+    preview: &mut Preview,
+) -> Vec<PathBuf> {
+    let mut beside: Vec<PathBuf> = Vec::new();
+    let mut elsewhere: Vec<PathBuf> = Vec::new();
+    let renamed_folder = folder.file_name() != destination_dir.file_name();
+    for p in picked {
+        let found = match find_retroarch_saves(&p.path, locations) {
+            Ok(found) => found,
+            Err(why) => {
+                preview.blockers.push(why);
+                continue;
+            }
+        };
+        for save in found {
+            if picked.iter().any(|q| q.path == save)
+                || beside.contains(&save)
+                || elsewhere.contains(&save)
+            {
+                continue;
+            }
+            if save.parent() == Some(folder) {
+                // Another game here with this name could own the save.
+                let stem = p.path.file_stem();
+                let shared = std::fs::read_dir(folder).is_ok_and(|entries| {
+                    entries.flatten().map(|e| e.path()).any(|other| {
+                        other.file_stem() == stem
+                            && !picked.iter().any(|q| q.path == other)
+                            && db
+                                .find_archive_id_by_absolute_path(&other)
+                                .is_ok_and(|id| id.is_some())
+                    })
+                });
+                if shared {
+                    preview.blockers.push(format!(
+                        "{} is saved progress that another game in this folder may own",
+                        save.display()
+                    ));
+                }
+                beside.push(save);
+                continue;
+            }
+            if save.starts_with(folder) {
+                preview.blockers.push(format!(
+                    "{} is saved progress in a folder inside the game's folder; it would be left behind",
+                    save.display()
+                ));
+                continue;
+            }
+            let by_folder = save
+                .ancestors()
+                .skip(1)
+                .take(2)
+                .any(|a| a.file_name() == folder.file_name());
+            if renamed_folder && by_folder {
+                preview.blockers.push(format!(
+                    "RetroArch keeps this game's progress in a folder named after the game's folder ({}); choose a \
+                     destination folder with the same name ({}) so it is still found",
+                    save.display(),
+                    folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+            }
+            elsewhere.push(save);
+        }
+    }
+    if !beside.is_empty() && locations.retroarch_running {
+        preview.blockers.push(
+            "RetroArch is running and may be writing this game's progress; close it first".into(),
+        );
+    }
+    if !elsewhere.is_empty() {
+        preview.effects.push(format!(
+            "{} RetroArch save file(s) stay where they are: RetroArch finds them by the game's file name, which does not change",
+            elsewhere.len()
+        ));
+    }
+    beside.sort();
+    beside
+}
+
 fn build(
     db: &Database,
-    source: &Path,
+    sources: &[PathBuf],
     destination_dir: &Path,
     authority: Option<&super::authority::ScratchAuthority>,
+    saves: &RetroArchSaveLocations,
     preview: &mut Preview,
 ) -> Result<Plan, String> {
-    if !plain_absolute(source) || !plain_absolute(destination_dir) {
+    let first = sources.first().ok_or("no game was picked")?;
+    if !sources.iter().all(|s| plain_absolute(s)) || !plain_absolute(destination_dir) {
         return Err("source and destination must be absolute, normalised paths".into());
     }
-    let name = source.file_name().ok_or("the source has no file name")?;
-    let source_parent = source.parent().ok_or("the source has no folder")?;
+    let source_parent = first.parent().ok_or("the source has no folder")?;
+    if sources.iter().any(|s| s.parent() != Some(source_parent)) {
+        return Err("every file of a game must be in the same folder".into());
+    }
     let real_parent =
         std::fs::canonicalize(source_parent).map_err(|e| format!("source folder: {e}"))?;
     if real_parent != source_parent {
@@ -110,11 +338,13 @@ fn build(
             "the destination path passes through a symbolic link; give its real path".into(),
         );
     }
-    let meta = std::fs::symlink_metadata(source).map_err(|e| format!("source: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(
-            "only a loose regular file can be relocated (not a link, folder or device)".into(),
-        );
+    for source in sources {
+        let meta = std::fs::symlink_metadata(source).map_err(|e| format!("source: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(
+                "only a loose regular file can be relocated (not a link, folder or device)".into(),
+            );
+        }
     }
     if !std::fs::metadata(destination_dir)
         .map_err(|e| e.to_string())?
@@ -122,18 +352,63 @@ fn build(
     {
         return Err("the destination is not a folder".into());
     }
-    let destination = destination_dir.join(name);
-    preview.destination = destination.clone();
-    if destination == source {
+    let into = |path: &Path| -> Result<PathBuf, String> {
+        Ok(destination_dir.join(path.file_name().ok_or("the source has no file name")?))
+    };
+    preview.destination = into(first)?;
+    if preview.destination == *first {
         return Err("the file is already in that folder".into());
     }
-    if std::fs::symlink_metadata(&destination).is_ok() {
-        return Err(
-            "a file with that name already exists at the destination; nothing will be overwritten"
-                .into(),
-        );
+    let mut picked = whole_game(sources)?;
+    preview.other_discs = other_discs(source_parent, &picked)?;
+    for other in &preview.other_discs {
+        preview.blockers.push(format!(
+            "{} looks like another disc of this game; include it so the game stays whole",
+            other.display()
+        ));
     }
-    let (sid, sroot, sbind, srole) = organisation_paths::catalogue_root(db, source)?;
+    let beside = saved_progress(db, source_parent, destination_dir, &picked, saves, preview);
+    for save in beside {
+        if !std::fs::symlink_metadata(&save).is_ok_and(|m| m.is_file()) {
+            preview
+                .blockers
+                .push(format!("{} is not a plain file", save.display()));
+            continue;
+        }
+        picked.push(Picked {
+            path: save,
+            role: CompanionRole::Save,
+            lead: first.clone(),
+            set: true,
+        });
+    }
+    // The plan's lead is the first file the library has a row for.
+    let bound = |p: &Picked| {
+        db.find_archive_id_by_absolute_path(&p.path)
+            .is_ok_and(|id| id.is_some())
+    };
+    let lead = picked
+        .iter()
+        .position(|p| p.role == CompanionRole::Media && bound(p))
+        .ok_or("the catalogue has no row for this game; scan it first")?;
+    picked.swap(0, lead);
+    let source = picked[0].path.clone();
+    let destination = into(&source)?;
+    preview.source.clone_from(&source);
+    preview.destination.clone_from(&destination);
+    preview.files = picked.iter().map(|p| p.path.clone()).collect();
+    for p in &picked {
+        if std::fs::symlink_metadata(into(&p.path)?).is_ok() {
+            return Err(format!(
+                "a file named {} already exists at the destination; nothing will be overwritten",
+                p.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    let (sid, sroot, sbind, srole) = organisation_paths::catalogue_root(db, &source)?;
     let (did, droot, dbind, drole) = organisation_paths::catalogue_root(db, &destination)?;
     for (root, role) in [(&sroot, &srole), (&droot, &drole)] {
         if role != "games" {
@@ -158,10 +433,10 @@ fn build(
             a.policy()
         }
     };
-    for (root, paths) in [
-        (&sroot, vec![source_parent, source]),
-        (&droot, vec![destination_dir]),
-    ] {
+    let source_paths: Vec<&Path> = std::iter::once(source_parent)
+        .chain(picked.iter().map(|p| p.path.as_path()))
+        .collect();
+    for (root, paths) in [(&sroot, source_paths), (&droot, vec![destination_dir])] {
         match super::fscompat::check_root(root, &paths, filesystem_policy) {
             Ok((facts, notes)) => {
                 fs_notes.push(format!("filesystem: {}", facts.summary()));
@@ -190,45 +465,61 @@ fn build(
         }
         Err(e) => preview.blockers.push(format!("the catalogue's drive: {e}")),
     }
-    let verdict = graph::relocation_verdict(source);
+    let moving: Vec<&Path> = picked.iter().map(|p| p.path.as_path()).collect();
+    let verdict = graph::relocation_verdict(&moving);
     preview.blockers.extend(verdict.blockers.iter().cloned());
     preview.dependencies = Some(verdict.clone());
-    let declared = organisation_paths::audited_set_dependencies(db, source)?;
-    if !declared.is_empty() {
+    let mut declared = 0;
+    for p in &picked {
+        declared += organisation_paths::audited_set_dependencies(db, &p.path)?.len();
+    }
+    if declared != 0 {
         preview.blockers.push(format!(
-            "the DAT audit records {} set dependenc{} (parent, BIOS, device or merged files) for this file; \
-             arcade-style sets are not relocated by this slice",
-            declared.len(),
-            if declared.len() == 1 { "y" } else { "ies" }
+            "the DAT audit records {declared} set dependenc{} (parent, BIOS, device or merged files) for this file; \
+             arcade-style sets are not relocated",
+            if declared == 1 { "y" } else { "ies" }
         ));
     }
-    let identity =
-        capture_identity(source).map_err(|e| format!("the source cannot be read: {e}"))?;
     let txn_id = journal::new_txn_id().map_err(|e| e.to_string())?;
 
     // The shared catalogue move binding: validated now (row identity,
     // size/time, collisions, projections) and carried verbatim to apply.
+    let mut entries = Vec::new();
+    for p in &picked {
+        let identity =
+            capture_identity(&p.path).map_err(|e| format!("the source cannot be read: {e}"))?;
+        let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut entry = serde_json::json!({
+            "source_path": p.path,
+            "destination_path": into(&p.path)?,
+            "original_basename": name,
+            "proposed_basename": name,
+            "identity": identity,
+            "operation": { "kind": "rename_move" },
+        });
+        if p.set {
+            entry[organisation_paths::COMPANION_KEY] =
+                serde_json::json!({ "lead": p.lead.to_string_lossy() });
+        }
+        entries.push(entry);
+    }
     let mut transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
         "transaction_id": txn_id,
         "plan_generation": 0,
         "created_at_unix": now_unix(),
         "source_scan_root": sroot,
-        "entries": [{
-            "source_path": source,
-            "destination_path": destination,
-            "original_basename": name.to_string_lossy(),
-            "proposed_basename": name.to_string_lossy(),
-            "identity": identity,
-            "operation": { "kind": "rename_move" },
-        }],
+        "entries": entries,
     }))
     .map_err(|e| e.to_string())?;
     organisation_paths::bind(&mut transaction, db)?;
-    let binding = transaction.entries[0]
-        .unknown
-        .get(organisation_paths::CATALOGUE_BINDING_KEY)
-        .cloned()
-        .ok_or("the catalogue has no row for this file; scan it first")?;
+    let binding_of = |i: usize| {
+        transaction.entries[i]
+            .unknown
+            .get(organisation_paths::CATALOGUE_BINDING_KEY)
+            .cloned()
+    };
+    let identity = transaction.entries[0].identity.clone();
+    let binding = binding_of(0).ok_or("the catalogue has no row for this file; scan it first")?;
     let catalogue = std::fs::canonicalize(db.path()).map_err(|e| e.to_string())?;
 
     let same_fs = std::fs::metadata(source_parent)
@@ -243,19 +534,75 @@ fn build(
         Strategy::CopyVerifyRetire
     };
     preview.strategy = Some(strategy);
-    let (steps, pnr, retired_path) =
-        super::shape::forward(strategy, source, &destination, &sroot, &droot, &txn_id)?;
+    let members: Vec<Moving> = transaction
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Moving {
+            source: e.source_path.clone(),
+            destination: e.destination_path.clone(),
+            bound: binding_of(i).is_some(),
+            released: false,
+        })
+        .collect();
+    let (steps, pnr, retired) = shape::forward(strategy, &members, &sroot, &droot, &txn_id)?;
+    let retired_path = retired[0].clone();
+    let total: u64 = transaction
+        .entries
+        .iter()
+        .map(|e| e.identity.size_bytes)
+        .sum();
+    if strategy == Strategy::CopyVerifyRetire {
+        // The copy, and a margin for the folders and journal it needs.
+        let needed = total.saturating_add(16 << 20);
+        match crate::archive_workflow::available_bytes(destination_dir) {
+            Ok(free) if free >= needed => {}
+            Ok(free) => preview.blockers.push(format!(
+                "the destination has {free} bytes free and this game needs {needed}"
+            )),
+            Err(e) => preview
+                .blockers
+                .push(format!("the destination's free space is unknown ({e})")),
+        }
+    }
+    let companions: Vec<Companion> = transaction
+        .entries
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, e)| Companion {
+            source_path: e.source_path.clone(),
+            destination_path: e.destination_path.clone(),
+            source_identity: e.identity.clone(),
+            role: picked[i].role,
+            catalogue_binding: binding_of(i),
+            retired_path: retired[i].clone(),
+            published_identity: None,
+        })
+        .collect();
     let mut effects = vec![
         format!("the catalogue row for this game will name {}", destination.display()),
-        "saved DAT and verified-identity evidence is bound to the old file identity; it becomes \
-         non-current and must be re-checked (it is never carried over)"
+        "the game stays the same library entry (verified identity, system, editions, collections). A saved check that \
+         is current goes with it once the moved file is proved byte-identical; any other saved check must be re-checked"
+            .into(),
+        "launcher playlists and databases outside EmuWiz (RetroArch, ES-DE, RomM) still name the old place, and \
+         per-game emulator settings that name the file by path are not changed"
             .into(),
         "scan-run discovery records and MAME member evidence keep the path they observed, by design".into(),
     ];
+    for c in &companions {
+        effects.push(format!(
+            "{} moves with it{}",
+            c.source_path.display(),
+            match c.role {
+                CompanionRole::Media => "",
+                CompanionRole::Save => " (saved progress)",
+            }
+        ));
+    }
     match strategy {
-        Strategy::AtomicRename => {
-            effects.push("same filesystem: one atomic no-overwrite rename; no copy".into())
-        }
+        Strategy::AtomicRename => effects
+            .push("same filesystem: an atomic no-overwrite rename of each file; no copy".into()),
         Strategy::CopyVerifyRetire => {
             effects.push(format!(
                 "different filesystems ({} -> {}): copy to private staging, verify by full re-read, publish without overwrite",
@@ -263,18 +610,20 @@ fn build(
                 dbind.filesystem_name()
             ));
             effects.push(format!(
-                "the original is never deleted: it is retained byte-for-byte at {} until explicitly released",
-                retired_path.as_ref().expect("retired path").display()
+                "the original is never deleted: it is retained byte-for-byte in {}, where it still takes up its space",
+                retired_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(source_parent)
+                    .display()
             ));
-            effects.push(format!(
-                "needs {} bytes free on the destination",
-                identity.size_bytes
-            ));
+            effects.push(format!("needs {total} bytes free on the destination"));
         }
     }
     effects.extend(verdict.notes.iter().cloned());
     effects.extend(fs_notes);
-    preview.effects = effects.clone();
+    effects.append(&mut preview.effects);
+    preview.effects.clone_from(&effects);
     Ok(Plan {
         format: PLAN_FORMAT.into(),
         version: PLAN_VERSION,
@@ -294,7 +643,7 @@ fn build(
             binding: dbind,
             source_folder_id: did,
         },
-        source_path: source.into(),
+        source_path: source,
         destination_path: destination,
         source_identity: identity,
         strategy,
@@ -307,5 +656,6 @@ fn build(
         filesystem_policy,
         published_identity: None,
         retired_path,
+        companions,
     })
 }

@@ -256,7 +256,7 @@ jobs:
   r2-filesystem-gate:
     name: R2 filesystem gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -282,6 +282,25 @@ jobs:
           findmnt -no FSTYPE "$mnt" | grep -qx ext4
           TMPDIR="$mnt" EMUWIZ_R2_REQUIRE_QUALIFIED=1 \
             cargo test -p archivefs-cli --test r2_blue
+      # Moves, recovery and permanent removal across two real ext4 filesystems
+      # mounted errors=continue, then with real ext4 errors and a failing
+      # device. Every filesystem is an image made for this job.
+      - name: Ouroboros on disposable ext4, with real ext4 errors
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/ouroboros-ext4"
+          fixture="$PWD/scripts/qa/ouroboros-ext4-fixture.sh"
+          sudo -E "$fixture" setup "$dir"
+          EMUWIZ_OUROBOROS_SECOND_FS="$dir/b" \
+            cargo test -p archivefs-core --lib -- transform::
+          EMUWIZ_OUROBOROS_ERROR_FS="$dir/a:$dir/b" \
+          EMUWIZ_OUROBOROS_ERROR_CTL="sudo -E $fixture $dir" \
+            cargo test -p archivefs-core --lib -- --nocapture \
+              real_ext4_errors_stop_moves_and_permanent_removals | tee "$RUNNER_TEMP/ouroboros.log"
+          grep -q '1 passed' "$RUNNER_TEMP/ouroboros.log"
+          if grep -q SKIPPED "$RUNNER_TEMP/ouroboros.log"; then exit 1; fi
 
   # The DOSBox sandbox tests skip (and pass) where bubblewrap or DOSBox is missing.
   # Here both are installed, Ubuntu's AppArmor user-namespace restriction stays

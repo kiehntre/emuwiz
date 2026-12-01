@@ -2852,6 +2852,13 @@ impl eframe::App for App {
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reload_library = true;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.tools.relocation.poll();
+            if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
+                reload_library = true;
+            }
+        }
         if reload_library {
             self.load(false);
         }

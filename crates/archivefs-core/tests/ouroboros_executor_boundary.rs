@@ -5,7 +5,9 @@
 //! on (including `--all-features`). From here the scratch authority does not
 //! exist, so even a hand-forged plan that is structurally valid, correctly
 //! digested, names real directories and selects the test scratch policy must
-//! be refused by every mutating entry point, before anything is written.
+//! be refused by every mutating entry point, before anything is written. A
+//! person's approval covers only a plan the planner could have produced for
+//! their own library.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -18,8 +20,8 @@ use archivefs_core::transform::model::{
     ENGINE, Event, Expect, PLAN_FORMAT, PLAN_VERSION, RootBinding,
 };
 use archivefs_core::transform::{
-    Context, EngineError, PRODUCTION_UNAVAILABLE, Plan, PlanKind, RetentionPolicy, Step, Strategy,
-    apply, apply_undo, engine::plan_bytes, plan_digest, recover, recover_all,
+    Context, EngineError, LibraryApproval, NOT_APPROVED, Plan, PlanKind, RetentionPolicy, Step,
+    Strategy, apply, apply_undo, engine::plan_bytes, plan_digest, recover, recover_all,
 };
 
 struct Forged {
@@ -73,11 +75,15 @@ fn forge(policy: FsPolicy, kind: PlanKind) -> (Forged, Plan) {
                 to: destination,
                 roots: vec![root_a.clone(), root_b.clone()],
                 expect: Expect::Original,
+                member: 0,
             },
-            Step::CommitCatalogue { reverse: false },
+            Step::CommitCatalogue {
+                reverse: false,
+                member: 0,
+            },
             Step::FinalVerify,
         ],
-        point_of_no_return: 1,
+        point_of_no_return: 2,
         retention: RetentionPolicy::RetainUntilReleased,
         dependency_digest: String::new(),
         effects: Vec::new(),
@@ -85,6 +91,7 @@ fn forge(policy: FsPolicy, kind: PlanKind) -> (Forged, Plan) {
         filesystem_policy: policy,
         published_identity: None,
         retired_path: None,
+        companions: Vec::new(),
     };
     let journal = tmp.path().join("journals");
     (
@@ -101,7 +108,7 @@ fn forge(policy: FsPolicy, kind: PlanKind) -> (Forged, Plan) {
 
 fn refused_as_unavailable<T: std::fmt::Debug>(r: Result<T, EngineError>) {
     match r {
-        Err(EngineError::Refused(m)) => assert_eq!(m, PRODUCTION_UNAVAILABLE),
+        Err(EngineError::Refused(m)) => assert_eq!(m, NOT_APPROVED),
         other => panic!("expected the production refusal, got {other:?}"),
     }
 }
@@ -117,6 +124,26 @@ fn untouched(f: &Forged) {
         .flatten()
         .collect();
     assert_eq!(entries.len(), 1, "nothing was staged next to the source");
+}
+
+#[test]
+fn an_approval_never_runs_a_test_plan_or_a_plan_without_its_library() {
+    for policy in [
+        FsPolicy::TestScratch,
+        FsPolicy::TestStrict,
+        FsPolicy::Production,
+    ] {
+        let (f, plan) = forge(policy, PlanKind::Relocate);
+        let digest = plan_digest(&plan);
+        let ctx = Context::new(&f.journal).with_approval(LibraryApproval::of_plan(&digest));
+        let result = apply(&ctx, &plan, &digest);
+        assert!(
+            matches!(result, Err(EngineError::Refused(_))),
+            "{policy:?}: {result:?}"
+        );
+        untouched(&f);
+        assert!(!f.journal.exists(), "no journal was created");
+    }
 }
 
 #[test]

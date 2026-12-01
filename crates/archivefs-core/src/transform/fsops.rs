@@ -166,6 +166,84 @@ pub(crate) fn drop_cache(file: &File) {
     }
 }
 
+/// SHA-256 of `path` as the drive returns it: the file and its folder are
+/// synced, and the content is read past the page cache (`O_DIRECT`). A
+/// filesystem that cannot do that is an error, never a cached read.
+pub(crate) fn device_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::OpenOptionsExt;
+    const ALIGN: usize = 4096;
+    const CHUNK: usize = 1 << 20;
+    let file = File::open(path)?;
+    let before = file.metadata()?;
+    file.sync_all()?;
+    File::open(path.parent().ok_or_else(|| io::Error::other("no folder"))?)?.sync_all()?;
+    drop_cache(&file);
+    let direct = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut space = vec![0u8; CHUNK + ALIGN];
+    let skip = space.as_ptr().align_offset(ALIGN);
+    let buffer = &mut space[skip..skip + CHUNK];
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        // SAFETY: the descriptor is open and the buffer is CHUNK bytes long.
+        let n = unsafe {
+            libc::pread(
+                direct.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                CHUNK,
+                i64::try_from(total).map_err(io::Error::other)?,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        let n = usize::try_from(n).map_err(io::Error::other)?;
+        hash.update(&buffer[..n]);
+        total += n as u64;
+        // A short direct read is the end of the file; anything else is not
+        // where the size says the file ends, and is refused below.
+        if n < CHUNK {
+            break;
+        }
+    }
+    let after = direct.metadata()?;
+    use std::os::unix::fs::MetadataExt;
+    let of = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if of(&before) != of(&after) || total != after.len() {
+        return Err(io::Error::other("the file changed while it was read"));
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Writes out everything pending on the filesystem holding `dir` and reports
+/// a write error the kernel knows of.
+pub(crate) fn sync_drive(dir: &Path) -> io::Result<()> {
+    let dir = File::open(dir)?;
+    // SAFETY: valid descriptor.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn not_found(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
