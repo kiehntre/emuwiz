@@ -61,6 +61,12 @@ use super::backend::{RetroArchStdinBackend, StdinOptions};
 use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
+use crate::cheat_finder::write::{
+    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, Span, Value, WriteKind,
+    WriteLock, WriteRequest, content_fixes_48k, may_hold, profile_canary, profile_ram_fact,
+    profile_system,
+};
+use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
 /// The only environment the child gets. Nothing is inherited. `HOME` and
 /// `DBUS_SESSION_BUS_ADDRESS` are not fields: they are always the session's
@@ -396,6 +402,107 @@ pub fn seed_fingerprint(path: &Path) -> Result<Option<[u8; 32]>, String> {
         hash.update(&buf[..n]);
     }
     Ok(Some(hash.finalize().into()))
+}
+
+/// R0 core identity (Phase 2 W1b, design rev 3 §4 R0): what the session
+/// started with, re-checked before every write batch (R2.2).
+///
+/// - The core file's SHA-256 is recorded once, just before RetroArch starts
+///   (and loads it). Every batch then re-checks the file's identity cheaply
+///   ([`FileStamp`]: device, inode, size, modification and change times): a
+///   replaced file has another inode, a rewritten one new times, and the
+///   change time cannot be set back without root. A full re-hash on every
+///   50 ms freeze tick would cost more than the tick.
+/// - The generated core-options file is small and is fully re-hashed on
+///   every batch. `None`: the session wrote none (so none may appear).
+/// - Read without following links, like the seed: a core that is a link is
+///   refused for writing (the record fails), never followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreIdentity {
+    core: PathBuf,
+    core_sha256: [u8; 32],
+    core_stamp: FileStamp,
+    options: PathBuf,
+    options_sha256: Option<[u8; 32]>,
+}
+
+/// Where the session writes its generated core options, under scratch.
+pub const CORE_OPTIONS_FILE: &str = "core-options/retroarch-core-options.cfg";
+
+/// A file's identity as `stat` reports it, without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !m.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+impl CoreIdentity {
+    /// Records the core and options files. The core's stamp is taken before
+    /// and after hashing and must agree, so the hash is of the file stamped.
+    pub fn record(core: &Path, options: &Path) -> Result<Self, String> {
+        let before = FileStamp::of(core)?;
+        let core_sha256 =
+            seed_fingerprint(core)?.ok_or_else(|| format!("{} is missing", core.display()))?;
+        if FileStamp::of(core)? != before {
+            return Err(format!("{} changed while it was read", core.display()));
+        }
+        Ok(Self {
+            core: core.to_path_buf(),
+            core_sha256,
+            core_stamp: before,
+            options: options.to_path_buf(),
+            options_sha256: seed_fingerprint(options)?,
+        })
+    }
+
+    pub fn core_sha256(&self) -> [u8; 32] {
+        self.core_sha256
+    }
+
+    pub fn options_sha256(&self) -> Option<[u8; 32]> {
+        self.options_sha256
+    }
+}
+
+/// Limits of the cheap stamp check (review of W1b): a same-size rewrite in
+/// place within one timestamp tick of the stamp is not seen by it (the full
+/// re-hash for set-once writes and restores sees it); a FUSE or network
+/// filesystem reports whatever stamps it likes. The gap between recording
+/// and RetroArch loading the core is the same: a same-user process that can
+/// rewrite the core can also do worse. Any error is "changed".
+impl crate::cheat_finder::write::CoreCheck for CoreIdentity {
+    fn core_unchanged(&self) -> bool {
+        FileStamp::of(&self.core).is_ok_and(|s| s == self.core_stamp)
+    }
+
+    fn core_hash_unchanged(&self) -> bool {
+        FileStamp::of(&self.core).is_ok_and(|s| s == self.core_stamp)
+            && seed_fingerprint(&self.core).is_ok_and(|h| h == Some(self.core_sha256))
+    }
+
+    fn options_unchanged(&self) -> bool {
+        seed_fingerprint(&self.options).is_ok_and(|h| h == self.options_sha256)
+    }
 }
 
 pub(super) fn seed_check(
@@ -983,9 +1090,24 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("auto_remaps_enable", "\"false\"".into()),
         ("game_specific_options", "\"false\"".into()),
         ("pause_nonactive", "\"false\"".into()),
+        // An on-screen overlay can carry a menu button (O4, rev 3 R0).
+        ("input_overlay_enable", "\"false\"".into()),
+        // O4 defence in depth (W1b review): no desktop companion UI, settings
+        // locked, and the mouse does nothing in a menu.
+        ("ui_companion_enable", "\"false\"".into()),
+        ("ui_companion_start_on_boot", "\"false\"".into()),
+        ("kiosk_mode_enable", "\"true\"".into()),
+        ("menu_mouse_enable", "\"false\"".into()),
+        ("menu_pointer_enable", "\"false\"".into()),
         ("savestate_auto_save", "\"false\"".into()),
         ("savestate_auto_load", "\"false\"".into()),
         ("savestate_auto_index", "\"false\"".into()),
+        // W4 §7: the slot is fixed and its file name exact (measured:
+        // `<scratch>/states/<content stem>.state`).
+        ("state_slot", "\"0\"".into()),
+        ("sort_savestates_enable", "\"false\"".into()),
+        ("sort_savestates_by_content_enable", "\"false\"".into()),
+        ("savestate_thumbnail_enable", "\"false\"".into()),
         ("autosave_interval", "\"0\"".into()),
         ("savefiles_in_content_dir", "\"false\"".into()),
         ("savestates_in_content_dir", "\"false\"".into()),
@@ -1008,7 +1130,7 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("input_remapping_directory", dir("config")?),
         (
             "core_options_path",
-            quoted(&scratch.join("core-options/retroarch-core-options.cfg"))?,
+            quoted(&scratch.join(CORE_OPTIONS_FILE))?,
         ),
         ("cache_directory", dir("cache")?),
         ("screenshot_directory", dir("screenshots")?),
@@ -1241,9 +1363,7 @@ fn prepare_seeded(
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
     let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
     if !options.is_empty() {
-        let path = launch
-            .scratch
-            .join("core-options/retroarch-core-options.cfg");
+        let path = launch.scratch.join(CORE_OPTIONS_FILE);
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1273,6 +1393,39 @@ pub struct FinderSession {
     seed_path: Option<PathBuf>,
     /// The seed's SHA-256 before the session started.
     seed_before: Option<Result<Option<[u8; 32]>, String>>,
+    /// R0: the core and options files as RetroArch was started with them.
+    /// `Err`: they could not be recorded, so the session can never write.
+    core_identity: Result<CoreIdentity, String>,
+    /// W1c: what writes are bound to ([`Self::write_binding`]); `None`:
+    /// nothing can be written.
+    write_bound: Option<WriteBinding>,
+    /// The session's own copy of the content (`scratch/content/<name>`),
+    /// read at binding only.
+    content_copy: Option<PathBuf>,
+    /// W1c, R3/O1: the session's own write lock; closed for good by any
+    /// failed batch or binding.
+    write_lock: WriteLock,
+    /// W3: the values this session holds (freezes). Owned here, so a tick
+    /// can write only an entry the session itself holds (delta review B3).
+    held: Vec<Held>,
+}
+
+/// W3: a value the session holds, written again on every freeze tick
+/// (design rev 3 §5.1-5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub address: u32,
+    pub value: Value,
+}
+
+/// The session's write binding: private, set once by the session itself.
+#[derive(Debug)]
+struct WriteBinding {
+    identity: SessionIdentity,
+    canary: Canary,
+    profile_id: String,
+    /// The content copy fixed a 48K machine ([`content_fixes_48k`]).
+    machine_from_content: bool,
 }
 
 impl FinderSession {
@@ -1303,6 +1456,14 @@ impl FinderSession {
         let env = launch
             .environment
             .pairs(&launch.scratch.join("home"), bus.address());
+        // R0: recorded just before RetroArch starts and loads the core. A
+        // failure does not stop a read-only session; it only means this
+        // session can never write (logged once).
+        let core_identity =
+            CoreIdentity::record(&launch.core, &launch.scratch.join(CORE_OPTIONS_FILE));
+        if let Err(why) = &core_identity {
+            log::info!("cheat finder: core identity not recorded, no writes: {why}");
+        }
         let (mut child, stdin, stdout) = match FinderChild::spawn(&launch.program, &args, &env) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1311,7 +1472,10 @@ impl FinderSession {
                 return Err(FinderStartError::Spawn { error, bus });
             }
         };
-        let link = Link::new(stdin, stdout);
+        let link = Link::new_bounded(
+            super::link::BoundedPipe::new(stdin, super::link::BATCH_TIMEOUT),
+            stdout,
+        );
         match RetroArchStdinBackend::connect(link, launch.options) {
             Ok(backend) => Ok(Self {
                 child,
@@ -1322,6 +1486,14 @@ impl FinderSession {
                 seed,
                 seed_path: launch.seed_config.clone(),
                 seed_before,
+                core_identity,
+                write_bound: None,
+                write_lock: WriteLock::Open,
+                held: Vec::new(),
+                content_copy: launch
+                    .content
+                    .file_name()
+                    .map(|n| launch.scratch.join("content").join(n)),
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1344,6 +1516,397 @@ impl FinderSession {
 
     pub fn backend(&mut self) -> &mut RetroArchStdinBackend {
         &mut self.backend
+    }
+
+    /// R0 core identity, or why it could not be recorded (no writes then).
+    pub fn core_identity(&self) -> Result<&CoreIdentity, &str> {
+        self.core_identity.as_ref().map_err(String::as_str)
+    }
+
+    /// Phase 2 W1c, R0: binds this session's writes, once, before any
+    /// write. Reads (never writes): the game's identity from GET_STATUS (the
+    /// profile's system, CRC32 of the content file, never 0), the profile's
+    /// canary at its exact span (the measured bytes), and the profile's RAM
+    /// fact ([`profile_ram_fact`]; Fuse 48K: P-RAMT = 0xFFFF, so not a 16K
+    /// machine: the ROM alone cannot tell). The binding is kept inside the
+    /// session; no caller can supply or change it. Any failure closes the
+    /// session's write lock for good. `finder_session` is the finder's own
+    /// session id (the scratch folder name).
+    pub fn write_binding(&mut self, finder_session: &str, profile_id: &str) -> Result<(), String> {
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(format!("writing is closed for this session: {reason}"));
+        }
+        if self.write_bound.is_some() {
+            return Err("this session's writes are already bound".into());
+        }
+        match self.read_binding(finder_session, profile_id) {
+            Ok((identity, canary)) => {
+                let machine_from_content = self
+                    .content_copy
+                    .as_deref()
+                    .is_some_and(|p| fs::read(p).is_ok_and(|bytes| content_fixes_48k(p, &bytes)));
+                self.write_bound = Some(WriteBinding {
+                    identity,
+                    canary,
+                    profile_id: profile_id.to_string(),
+                    machine_from_content,
+                });
+                Ok(())
+            }
+            Err(why) => {
+                self.write_lock.close(&why);
+                Err(why)
+            }
+        }
+    }
+
+    fn read_binding(
+        &mut self,
+        finder_session: &str,
+        profile_id: &str,
+    ) -> Result<(SessionIdentity, Canary), String> {
+        use super::protocol::{MemoryReply, Request};
+        let Some((span, expected)) = profile_canary(profile_id) else {
+            return Err("writing is not available for this machine and core".into());
+        };
+        let status = self
+            .backend
+            .content_status()
+            .map_err(|e| format!("the game's status could not be read: {e}"))?;
+        if profile_system(profile_id) != Some(status.system.as_str()) {
+            return Err(format!(
+                "RetroArch reports system {:?}, not this profile's",
+                status.system
+            ));
+        }
+        if status.crc32 == 0 {
+            return Err("RetroArch reports no CRC for the game, so nothing is written".into());
+        }
+        let len = span.len() as u32;
+        let link = self.backend.link_mut();
+        link.send(&[Request::ReadCoreMemory {
+            address: span.start,
+            len,
+        }])
+        .map_err(|e| e.to_string())?;
+        let reply = link
+            .expect_memory(super::link::BATCH_TIMEOUT, span.start)
+            .map_err(|e| e.to_string())?;
+        let bytes = match reply {
+            MemoryReply::Bytes { bytes, .. } if bytes == expected => bytes,
+            MemoryReply::Bytes { .. } => {
+                return Err("this is not the machine the profile was measured on".into());
+            }
+            MemoryReply::Refused { message, .. } => {
+                return Err(format!("the machine check could not be read: {message}"));
+            }
+        };
+        // Not the ROM alone (owner 2026-11-27): a RAM fact the machine set.
+        let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
+            return Err("writing is not available for this machine and core".into());
+        };
+        link.send(&[Request::ReadCoreMemory {
+            address: fact_at,
+            len: fact.len() as u32,
+        }])
+        .map_err(|e| e.to_string())?;
+        match link
+            .expect_memory(super::link::BATCH_TIMEOUT, fact_at)
+            .map_err(|e| e.to_string())?
+        {
+            MemoryReply::Bytes { bytes, .. } if bytes == fact => {}
+            MemoryReply::Bytes { bytes, .. } => {
+                return Err(format!(
+                    "this machine's memory size is not the profile's ({fact_at:#x} holds \
+                     {bytes:02x?}), so nothing is written"
+                ));
+            }
+            MemoryReply::Refused { message, .. } => {
+                return Err(format!("the memory size could not be read: {message}"));
+            }
+        }
+        Ok((
+            SessionIdentity {
+                session: finder_session.to_string(),
+                system: status.system,
+                basename: status.basename,
+                crc32: status.crc32,
+            },
+            Canary {
+                address: span.start,
+                bytes,
+            },
+        ))
+    }
+
+    /// Phase 2 W1c: one write through the crate's one protected write
+    /// operation, with everything that binds it taken from the session
+    /// itself: its binding (identity, canary, profile, session id), its own
+    /// write lock (a failure closes it for the rest of the session), its own
+    /// recorded core identity, its own link. Refused without a binding.
+    /// The caller gives only the request and what only it can know: the
+    /// session state, the byte order, the active entries and whether it
+    /// confirmed the pause (the batch's own status line checks the pause
+    /// again).
+    pub fn write_once(
+        &mut self,
+        request: &WriteRequest,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        // Delta review B3: a freeze tick is only ever the session's own
+        // ([`Self::freeze_tick`]), for an entry it holds; never a caller's.
+        if request.kind == WriteKind::FreezeTick {
+            return WriteOutcome::Refused(Refusal(
+                "a held value is written only by the session's own freeze tick".into(),
+            ));
+        }
+        // Every held entry counts as active, whatever the caller passed.
+        let mut all: Vec<ActiveEntry> = active.to_vec();
+        all.extend(self.held_spans());
+        self.write_inner(request, state, byte_order, &all, pause_confirmed, timeout)
+    }
+
+    fn held_spans(&self) -> Vec<ActiveEntry> {
+        self.held
+            .iter()
+            .map(|h| ActiveEntry {
+                span: Span::of(h.address, h.value.width()),
+            })
+            .collect()
+    }
+
+    /// W4: close writing for the rest of the session (after a state load).
+    pub fn close_writes(&mut self, reason: &str) {
+        self.write_lock.close(reason);
+    }
+
+    /// W4: this session's slot file path (slot 0 in its scratch folder).
+    pub fn state_slot_path(&self) -> Option<PathBuf> {
+        self.content_copy
+            .as_deref()
+            .and_then(crate::cheat_finder::state_op::slot_path)
+    }
+
+    /// W4 §7: save a scratch savestate. Only while writing is bound and the
+    /// lock is open, with nothing held. A serious failure closes the lock.
+    pub fn save_state(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::cheat_finder::state_op::SlotFile, crate::cheat_finder::state_op::StateFailure>
+    {
+        use crate::cheat_finder::state_op::{self, StateFailure};
+        let refuse = |why: &str| Err(StateFailure::Refused(why.into()));
+        if !self.held.is_empty() {
+            return refuse("held values must be released first");
+        }
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(StateFailure::Refused(format!(
+                "writes are off for this session: {reason}"
+            )));
+        }
+        let Some(path) = self.state_slot_path() else {
+            return refuse("this session has no slot path");
+        };
+        let Some(bound) = self.write_bound.as_ref() else {
+            return refuse("writing has not been bound to this game and machine");
+        };
+        let b = state_op::Bound {
+            profile_id: &bound.profile_id,
+            identity: &bound.identity,
+            canary: &bound.canary,
+            machine_from_content: bound.machine_from_content,
+        };
+        let out = state_op::save_state(self.backend.link_mut(), &b, &path, timeout);
+        if let Err(StateFailure::Serious { reason, .. }) = &out {
+            self.write_lock.close(reason);
+        }
+        out
+    }
+
+    /// W4 §7: load the slot and confirm it by the verification set. Allowed
+    /// while the lock is open, or once more after an unconfirmed restore
+    /// (`retry`); anything not confirmed closes the lock for good.
+    pub fn load_state(
+        &mut self,
+        set: &[(u32, u8)],
+        retry: bool,
+        timeout: Duration,
+    ) -> Result<(), crate::cheat_finder::state_op::StateFailure> {
+        use crate::cheat_finder::state_op::{self, StateFailure};
+        if !self.held.is_empty() {
+            return Err(StateFailure::Refused(
+                "held values must be released first".into(),
+            ));
+        }
+        if !self.write_lock.is_open() && !retry {
+            return Err(StateFailure::Refused(
+                "writes are off for this session".into(),
+            ));
+        }
+        let Some(bound) = self.write_bound.as_ref() else {
+            return Err(StateFailure::Refused(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        };
+        let b = state_op::Bound {
+            profile_id: &bound.profile_id,
+            identity: &bound.identity,
+            canary: &bound.canary,
+            machine_from_content: bound.machine_from_content,
+        };
+        let out = state_op::load_state(self.backend.link_mut(), &b, set, timeout);
+        if let Err(StateFailure::Serious { reason, .. }) = &out {
+            self.write_lock.close(reason);
+        }
+        out
+    }
+
+    /// W3: what the session holds now.
+    pub fn held(&self) -> &[Held] {
+        &self.held
+    }
+
+    /// W3: start holding a value (written by the next [`Self::freeze_tick`]).
+    /// At most four entries, none overlapping (D2, R2.5); only while writing
+    /// is bound and the lock is open. Sends nothing.
+    pub fn hold(&mut self, address: u32, value: Value) -> Result<(), Refusal> {
+        if self.write_bound.is_none() {
+            return Err(Refusal(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        }
+        if let WriteLock::Closed { reason } = &self.write_lock {
+            return Err(Refusal(format!(
+                "writes are off for this session: {reason}"
+            )));
+        }
+        may_hold(&self.held_spans(), Span::of(address, value.width()))?;
+        self.held.push(Held { address, value });
+        Ok(())
+    }
+
+    /// W3 §5.3: stop holding one value. Ticks run on the caller's own
+    /// thread, one at a time, so no batch is in flight once this returns:
+    /// the cancellation is confirmed, and nothing is written for it again.
+    pub fn release(&mut self, address: u32) -> Option<Held> {
+        let i = self.held.iter().position(|h| h.address == address)?;
+        Some(self.held.remove(i))
+    }
+
+    /// W3 §5.3: stop holding everything (Stop, close, a failure).
+    pub fn release_all(&mut self) -> usize {
+        let n = self.held.len();
+        self.held.clear();
+        n
+    }
+
+    /// W3 §5.1-5.2: one freeze tick. For each held entry in turn, one full
+    /// protected write (identity check, atomic batch, read-back), never two
+    /// at once; the game may be running (best effort). Anything but a clean
+    /// write releases every held value and ends the tick: a failure has
+    /// also closed the write lock (R3).
+    pub fn freeze_tick(&mut self, timeout: Duration) -> Vec<(Held, WriteOutcome)> {
+        let mut out = Vec::new();
+        let Some(session) = self
+            .write_bound
+            .as_ref()
+            .map(|b| b.identity.session.clone())
+        else {
+            self.held.clear();
+            return out;
+        };
+        let active = self.held_spans();
+        for h in self.held.clone() {
+            let req = WriteRequest {
+                session: session.clone(),
+                address: h.address,
+                value: h.value,
+                kind: WriteKind::FreezeTick,
+            };
+            let o = self.write_inner(
+                &req,
+                SessionState::Active,
+                Some(Order::Little),
+                &active,
+                false,
+                timeout,
+            );
+            let clean = matches!(o, WriteOutcome::Written(_));
+            out.push((h, o));
+            if !clean {
+                self.held.clear();
+                break;
+            }
+        }
+        out
+    }
+
+    fn write_inner(
+        &mut self,
+        request: &WriteRequest,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        let Some(bound) = self.write_bound.as_ref() else {
+            return WriteOutcome::Refused(Refusal(
+                "writing has not been bound to this game and machine".into(),
+            ));
+        };
+        let core = self
+            .core_identity
+            .as_ref()
+            .ok()
+            .map(|c| c as &dyn crate::cheat_finder::write::CoreCheck);
+        let inputs = GateInputs {
+            session: &bound.identity.session,
+            state,
+            profile_id: &bound.profile_id,
+            core,
+            byte_order,
+            active,
+            pause_confirmed,
+        };
+        write_once(
+            self.backend.link_mut(),
+            &mut self.write_lock,
+            &inputs,
+            request,
+            bound.identity.clone(),
+            bound.canary.clone(),
+            bound.machine_from_content,
+            timeout,
+        )
+    }
+
+    /// Whether the bound content fixed the machine (see
+    /// [`content_fixes_48k`]); `None` before binding.
+    pub fn write_machine_from_content(&self) -> Option<bool> {
+        self.write_bound.as_ref().map(|b| b.machine_from_content)
+    }
+
+    /// The session's write lock: open until a failure, never reopened.
+    pub fn write_lock(&self) -> &WriteLock {
+        &self.write_lock
+    }
+
+    /// The bound game, once [`Self::write_binding`] succeeded.
+    pub fn write_identity(&self) -> Option<&SessionIdentity> {
+        self.write_bound.as_ref().map(|b| &b.identity)
+    }
+
+    /// Test only: corrupts the bound CRC, to force a failed batch live.
+    #[cfg(test)]
+    pub(crate) fn corrupt_bound_crc_for_test(&mut self) {
+        if let Some(b) = self.write_bound.as_mut() {
+            b.identity.crc32 ^= 1;
+        }
     }
 
     pub fn seed(&self) -> &SeedOutcome {
