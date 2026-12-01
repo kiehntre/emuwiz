@@ -302,6 +302,7 @@ fn a2600_rom(len: usize) -> Vec<u8> {
 
 #[test]
 fn single_atari_2600_bin_member_is_verified_as_local_identity() {
+    let _serial = crate::launch::execution::tests::staging_serial();
     let dir = tempfile::tempdir().unwrap();
     for len in [2048, 4096, 6144, 8192, 8448, 10_495, 16_384, 25_344, 65_536] {
         let rom = a2600_rom(len);
@@ -328,6 +329,7 @@ fn single_atari_2600_bin_member_is_verified_as_local_identity() {
 
 #[test]
 fn headerless_nes_unh_member_is_staged_as_nes_with_bytes_unchanged() {
+    let _serial = crate::launch::execution::tests::staging_serial();
     let dir = tempfile::tempdir().unwrap();
     let rom: Vec<u8> = (0..32_768u32).map(|i| (i * 7) as u8).collect();
     let zip = write_zip(
@@ -347,6 +349,7 @@ fn headerless_nes_unh_member_is_staged_as_nes_with_bytes_unchanged() {
 
 #[test]
 fn atari_2600_bin_zip_refusals_are_honest() {
+    let _serial = crate::launch::execution::tests::staging_serial();
     let dir = tempfile::tempdir().unwrap();
     for len in [0usize, 1, 1000, 1024, 2049, 4097, 10_494, 262_144 + 1024] {
         let zip = write_zip(dir.path(), "bad.zip", &[("bad.bin", &a2600_rom(len))]);
