@@ -127,6 +127,8 @@ pub struct Receipt {
     pub page: String,
     pub licence: String,
     pub licence_basis: String,
+    /// The developer's page that shows the offer.
+    pub evidence: String,
     pub downloaded_at_unix: u64,
     #[serde(default)]
     pub developer: Option<String>,
@@ -200,6 +202,7 @@ pub fn import(
         page: approved.page().into(),
         licence: approved.licence().into(),
         licence_basis: approved.basis().into(),
+        evidence: approved.evidence().into(),
         downloaded_at_unix: now_unix,
         developer: details.developer.clone(),
         description: details.description.clone(),

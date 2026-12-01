@@ -3,7 +3,7 @@
 
 use archivefs_core::{
     homebrew_acquire::{
-        CatalogueOrigin, Decision, DeveloperRelease, HomebrewKind, Offer, decide,
+        CatalogueOrigin, Decision, DeveloperRelease, HomebrewKind, NOT_CHECKED, decide,
         recorded_github_repository,
     },
     homebrew_artifact::{
@@ -15,6 +15,7 @@ use archivefs_core::{
     homebrew_github::{GithubReleaseDetails, GithubRepositoryFacts},
     homebrew_hub::{HUB_NAME, HubEntry},
     homebrew_library::ImportDetails,
+    homebrew_trusted::{TrustedSource, trusted_source},
 };
 use std::collections::BTreeSet;
 
@@ -45,7 +46,8 @@ pub(super) struct Entry {
     /// Something to know before choosing it: unfinished, adult content.
     pub notes: Vec<&'static str>,
     pub project: Option<(CatalogueOrigin, HomebrewProject)>,
-    pub offers: Vec<FileOffer>,
+    /// Where its developer offers it, for the games that were checked.
+    pub trusted: Option<&'static TrustedSource>,
 }
 
 /// One file and whether EmuWiz may fetch it.
@@ -68,20 +70,12 @@ impl Entry {
     }
 
     pub fn can_download(&self) -> bool {
-        self.offers
-            .iter()
-            .any(|offer| matches!(offer.decision, Decision::Allowed(_)))
+        self.trusted.is_some() && self.kind.refusal().is_none()
     }
 
-    /// Why not, when nothing can be fetched here.
-    pub fn refusal(&self) -> &str {
-        self.offers
-            .iter()
-            .find_map(|offer| match &offer.decision {
-                Decision::OfficialPage(reason) => Some(reason.as_str()),
-                Decision::Allowed(_) => None,
-            })
-            .unwrap_or("No file EmuWiz can fetch is listed. See the developer's page.")
+    /// Why not, when EmuWiz will not download it.
+    pub fn refusal(&self) -> &'static str {
+        self.kind.refusal().unwrap_or(NOT_CHECKED)
     }
 
     pub fn page(&self) -> &str {
@@ -91,51 +85,30 @@ impl Entry {
     }
 }
 
-pub(super) fn offers<'a>(
-    listings: &'a [HomebrewArtifactListing],
-    kind: HomebrewKind,
-    offer: impl Fn(&'a HomebrewArtifactListing) -> Offer<'a>,
-) -> Vec<FileOffer> {
-    listings
-        .iter()
-        .flat_map(|listing| {
-            let release = listing
-                .release
-                .as_ref()
-                .and_then(|r| r.tag.as_deref().or(r.version.as_deref()))
-                .map(clean);
-            let source = offer(listing);
-            listing
-                .artifacts
-                .iter()
-                .map(move |artifact| FileOffer {
-                    release: release.clone(),
-                    filename: clean(&artifact.filename),
-                    decision: decide(source, kind, artifact),
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// The developer's releases, for an entry whose own record names the repository.
-pub(super) fn developer_offers(
+/// The files of the developer's releases, newest first, for a checked game.
+pub(super) fn developer_files(
     entry: &Entry,
     repository: &GithubRepositoryFacts,
     listings: &[HomebrewArtifactListing],
 ) -> Vec<FileOffer> {
-    let developer = entry.project.as_ref().and_then(|(origin, project)| {
-        DeveloperRelease::verify(*origin, project, &entry.developers, repository)
-    });
-    let mut found = offers(listings, entry.kind, |release| Offer::Github {
-        release,
-        developer: developer.as_ref(),
-    });
-    found.retain(|f| match &f.decision {
-        Decision::Allowed(_) => true,
-        Decision::OfficialPage(reason) => !reason.contains("this kind of file"),
-    });
-    found
+    let developer = entry
+        .project
+        .as_ref()
+        .and_then(|(origin, project)| DeveloperRelease::verify(*origin, &project.id, repository));
+    let mut files = Vec::new();
+    for listing in listings {
+        let release = listing
+            .release
+            .as_ref()
+            .and_then(|r| r.tag.as_deref().or(r.version.as_deref()))
+            .map(clean);
+        files.extend(listing.artifacts.iter().map(|artifact| FileOffer {
+            release: release.clone(),
+            filename: clean(&artifact.filename),
+            decision: decide(developer.as_ref(), entry.kind, listing, artifact),
+        }));
+    }
+    files
 }
 
 pub(super) fn from_hub(hub: &HubEntry) -> Entry {
@@ -170,7 +143,7 @@ pub(super) fn from_hub(hub: &HubEntry) -> Entry {
         official_page: hub.details.official_page.clone(),
         picture_urls: hub.details.picture_urls.clone(),
         notes,
-        offers: offers(&listings, hub.details.kind, |_| Offer::Hub),
+        trusted: trusted_source(&project.id),
         project: Some((CatalogueOrigin::Hub, project.clone())),
     }
 }
@@ -286,7 +259,9 @@ pub(super) fn from_catalogue(
         official_page: Some(project.source_page_url.clone()),
         picture_urls: Vec::new(),
         notes: Vec::new(),
-        offers: offers(&record.listings, kind, |_| Offer::OpenedFile),
+        trusted: (origin == CatalogueOrigin::BuiltIn)
+            .then(|| trusted_source(&project.id))
+            .flatten(),
         project: Some((origin, project.clone())),
     }
 }
@@ -334,10 +309,7 @@ pub(super) fn from_github(
         official_page: Some(repository.html_url.clone()),
         picture_urls: Vec::new(),
         notes: Vec::new(),
-        offers: offers(listings, HomebrewKind::Unknown, |release| Offer::Github {
-            release,
-            developer: None,
-        }),
+        trusted: None,
         project: None,
     }
 }
@@ -475,7 +447,7 @@ pub(super) enum Availability {
     #[default]
     All,
     DownloadHere,
-    DeveloperReleases,
+    OnGithub,
     InLibrary,
 }
 
@@ -483,14 +455,14 @@ impl Availability {
     pub const ALL: [Self; 4] = [
         Self::All,
         Self::DownloadHere,
-        Self::DeveloperReleases,
+        Self::OnGithub,
         Self::InLibrary,
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "Everything",
             Self::DownloadHere => "Can download here",
-            Self::DeveloperReleases => "Has a developer release page",
+            Self::OnGithub => "Has a GitHub page",
             Self::InLibrary => "Downloaded",
         }
     }
@@ -529,9 +501,7 @@ pub(super) fn filter(
                 && match filter.availability {
                     Availability::All => true,
                     Availability::DownloadHere => e.can_download(),
-                    Availability::DeveloperReleases => {
-                        e.github_repository.is_some() && e.kind.may_be_downloaded()
-                    }
+                    Availability::OnGithub => e.github_repository.is_some(),
                     Availability::InLibrary => installed.contains(&e.key),
                 }
         })
@@ -589,7 +559,7 @@ mod tests {
     fn hub() -> Vec<Entry> {
         archivefs_core::homebrew_hub::HubCatalogue::from_response(
             &serde_json::json!({"results": 3, "entries": [
-                {"slug": "free", "title": "Free", "developer": "Ada", "platform": "NES", "typetag": "game",
+                {"slug": "croom", "title": "Free", "developer": "Ada", "platform": "NES", "typetag": "game",
                  "license": "MIT", "basepath": "database-nes", "description": "One\nTwo",
                  "tags": ["Zebra"], "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
                 {"slug": "sold", "title": "Sold", "platform": "GBA", "typetag": "game", "commercial": true,
@@ -633,8 +603,11 @@ mod tests {
         assert_eq!(titles(&entries, f, &[]), ["Sold"]);
         let mut f = by("");
         f.availability = Availability::DownloadHere;
-        assert_eq!(titles(&entries, f.clone(), &[]), ["Free"]);
-        f.availability = Availability::DeveloperReleases;
+        assert_eq!(
+            titles(&entries, f.clone(), &[]),
+            ["Free", "Nova the Squirrel"]
+        );
+        f.availability = Availability::OnGithub;
         assert!(titles(&entries, f.clone(), &[]).contains(&"Repo".to_string()));
         f.availability = Availability::InLibrary;
         assert_eq!(titles(&entries, f, &["homebrew-hub/sold"]), ["Sold"]);
@@ -652,7 +625,8 @@ mod tests {
         assert_eq!(of("Repo").page(), "https://github.com/dev/repo");
         assert_eq!(of("Free").summary.as_deref(), Some("One\nTwo"));
         for entry in starter() {
-            assert!(!entry.can_download() && !entry.page().is_empty());
+            assert_eq!(entry.can_download(), entry.title == "Nova the Squirrel");
+            assert!(!entry.page().is_empty());
         }
     }
 

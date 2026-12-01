@@ -1,7 +1,7 @@
 //! Homebrew: find games in EmuWiz's built-in list, the Homebrew Hub catalogue
-//! or a catalogue file; download the ones their developer or an authorised
-//! publisher offers free; add them to the library and play them. Everything
-//! else links to its official page. The network is used only after a click.
+//! or a catalogue file; download the ones checked against their developer's
+//! own site; add them to the library and play them. Everything else links to
+//! its official page. The network is used only after a click.
 use archivefs_core::{
     homebrew_acquire::{CatalogueOrigin, Decision, HomebrewKind},
     homebrew_artifact::ProjectDiscoveryProvider,
@@ -31,7 +31,7 @@ use library::{Change, Job, Pictures};
 use view::{Availability, Entry, FileOffer, Filter};
 
 const BUILTIN_SOURCE: &str = "Built into EmuWiz";
-const ABOUT: &str = "Free games made by independent developers. EmuWiz downloads a game only where its developer, or a publisher they authorised, offers it free. For anything else it opens the official page.";
+const ABOUT: &str = "Free games made by independent developers. EmuWiz downloads the ones it has checked against their developer's own site. For anything else it links to the official page.";
 const CLAIMS: &str = "Titles, platforms, licences and links are the catalogue's claims, not verified game identity. A download is checked to be a real game for its system before it is added.";
 const NETWORK_NOTE: &str =
     "Contacts api.github.com only when you press the button, and reads release details only.";
@@ -803,6 +803,7 @@ fn details(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
             ui.small(format!("File: {}", receipt.path.display()));
             ui.small(format!("From: {}", receipt.source_url));
             ui.small(format!("Offered: {}", receipt.licence_basis));
+            ui.small(format!("Shown by: {}", receipt.evidence));
             ui.small(format!(
                 "{} bytes, SHA-256 {}",
                 receipt.size_bytes, receipt.sha256
@@ -833,11 +834,9 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
         .job
         .is_some()
         .then_some("Another game is in progress."));
-    let mut offers: Vec<FileOffer> = entry.offers.clone();
     let checked = state.releases.get(&entry.key);
-    offers.splice(0..0, checked.into_iter().flatten().take(24).cloned());
     let mut offered = false;
-    for offer in &offers {
+    for offer in checked.into_iter().flatten().take(24) {
         let Decision::Allowed(approved) = &offer.decision else {
             continue;
         };
@@ -862,19 +861,52 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
             };
             state.confirm = Some((entry.key.clone(), change));
         }
-        ui.small(approved.basis());
     }
-    if !offered && receipt.is_none() {
-        ui.add(egui::Label::new(entry.refusal()).wrap());
-        if checked.is_some() {
-            let why = offers.iter().find_map(|offer| match &offer.decision {
-                Decision::OfficialPage(reason) => Some(reason.as_str()),
-                Decision::Allowed(_) => None,
+    if !offered && let Some(files) = checked {
+        let why = files.iter().find_map(|offer| match &offer.decision {
+            Decision::OfficialPage(reason) => Some(reason.as_str()),
+            Decision::Allowed(_) => None,
+        });
+        ui.label(why.unwrap_or("The developer's releases hold no game file EmuWiz can add."));
+    }
+    match entry.trusted.filter(|_| entry.can_download()) {
+        Some(source) => {
+            let label = if receipt.is_some() {
+                "Look for other versions"
+            } else {
+                "Get it from the developer…"
+            };
+            ui.horizontal_wrapped(|ui| {
+                let button = egui::Button::new(label);
+                let button = if offered || receipt.is_some() {
+                    button
+                } else {
+                    button.fill(theme::primary_action_fill(ui))
+                };
+                if ui
+                    .add_enabled(state.github_pending.is_none(), button)
+                    .on_hover_text(format!("{}. {NETWORK_NOTE}", source.repository))
+                    .clicked()
+                {
+                    state.start_github(source.repository.into(), Some(entry.clone()), ui.ctx());
+                }
+                if state.github_pending.is_some() {
+                    ui.spinner();
+                }
             });
-            ui.small(match why {
-                Some(reason) => format!("The developer's releases: {reason}"),
-                None => "The developer's releases hold no game file EmuWiz can add.".into(),
+            if let Some(error) = &state.github_error {
+                ui.colored_label(theme::warning(ui), error);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.small(format!(
+                    "{} (checked {}).",
+                    source.evidence_says, source.checked_on
+                ));
+                ui.hyperlink_to("Developer's page", source.evidence);
             });
+        }
+        None => {
+            ui.add(egui::Label::new(entry.refusal()).wrap());
         }
     }
     ui.horizontal_wrapped(|ui| {
@@ -883,29 +915,6 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
             ui.hyperlink_to("Open the catalogue page", &entry.source_page_url);
         }
     });
-    if let Some(repository) = &entry.github_repository
-        && entry.kind.may_be_downloaded()
-        && entry.project.is_some()
-    {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    state.github_pending.is_none(),
-                    egui::Button::new("Check the developer's releases"),
-                )
-                .on_hover_text(format!("{repository}. {NETWORK_NOTE}"))
-                .clicked()
-            {
-                state.start_github(repository.clone(), Some(entry.clone()), ui.ctx());
-            }
-            if state.github_pending.is_some() {
-                ui.spinner();
-            }
-        });
-        if let Some(error) = &state.github_error {
-            ui.colored_label(theme::warning(ui), error);
-        }
-    }
     if let Some(receipt) = receipt
         && ui
             .add_enabled(busy.is_none(), egui::Button::new("Take out of library…"))
@@ -1079,7 +1088,7 @@ mod tests {
         archivefs_core::test_environment::isolate_test_data();
         let hub = HubCatalogue::from_response(
             &serde_json::json!({"results": 2, "entries": [
-                {"slug": "free", "title": "Free Game", "developer": "Ada", "platform": "NES",
+                {"slug": "croom", "title": "Free Game", "developer": "Ada", "platform": "NES",
                  "typetag": "game", "license": "MIT", "basepath": "database-nes",
                  "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
                 {"slug": "sold", "title": "Sold Game", "platform": "GBA", "typetag": "game",
@@ -1092,6 +1101,51 @@ mod tests {
             hub: hub.entries().map(view::from_hub).collect(),
             hub_info: Some((1, 0)),
             ..Default::default()
+        }
+    }
+
+    fn approved(entry: &Entry) -> Box<archivefs_core::homebrew_acquire::ApprovedDownload> {
+        let source = entry.trusted.unwrap();
+        let facts = archivefs_core::homebrew_github::GithubRepositoryFacts {
+            repository_id: source.repository_id,
+            full_name: source.repository.into(),
+            html_url: format!("https://github.com/{}", source.repository),
+            spdx_id: source.licence.map(str::to_string),
+            own_terms: false,
+            fork: false,
+        };
+        let mut listing = archivefs_core::homebrew_artifact::HomebrewArtifactListing {
+            project: entry.project.as_ref().unwrap().1.id.clone(),
+            release: Some(Default::default()),
+            artifacts: Vec::new(),
+        };
+        listing
+            .artifacts
+            .push(archivefs_core::homebrew_artifact::HomebrewArtifact {
+                provider_asset_id: "1".into(),
+                filename: "f.nes".into(),
+                size_bytes: Some(1),
+                acquisition: archivefs_core::homebrew_artifact::ArtifactAcquisition {
+                    source_page_url: facts.html_url.clone(),
+                    link_url: Some(format!("{}/releases/download/v1/f.nes", facts.html_url)),
+                    mode:
+                        archivefs_core::homebrew_artifact::ArtifactAcquisitionMode::BrowserRequired,
+                },
+                provider_digest: None,
+                platform_claims: vec![archivefs_core::homebrew_artifact::PlatformClaim {
+                    platform: "NES".into(),
+                    evidence: archivefs_core::homebrew_artifact::PlatformClaimEvidence::Extension(
+                        "nes".into(),
+                    ),
+                }],
+                rights: Default::default(),
+            });
+        match view::developer_files(entry, &facts, &[listing])
+            .remove(0)
+            .decision
+        {
+            Decision::Allowed(approved) => approved,
+            Decision::OfficialPage(reason) => panic!("{reason}"),
         }
     }
 
@@ -1138,12 +1192,12 @@ mod tests {
     #[test]
     fn a_free_game_offers_a_download_and_the_question_names_the_file() {
         let mut state = hub_state();
-        let text = texts(&mut state, "homebrew-hub/free");
+        let text = texts(&mut state, "homebrew-hub/croom");
         for expected in [
             "Free Game",
             "By Ada",
             "NES",
-            "Download f.nes",
+            "Get it from the developer…",
             "Open the official page",
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
@@ -1154,9 +1208,7 @@ mod tests {
             .find(|e| e.title == "Free Game")
             .unwrap()
             .clone();
-        let Decision::Allowed(approved) = entry.offers[0].decision.clone() else {
-            panic!()
-        };
+        let approved = approved(&entry);
         state.confirm = Some((
             entry.key.clone(),
             Change::Add {
@@ -1164,8 +1216,11 @@ mod tests {
                 approved,
             },
         ));
-        let text = texts(&mut state, "homebrew-hub/free");
-        assert!(text.contains("Download and add") && text.contains("https://hh3.gbdev.io/"));
+        let text = texts(&mut state, "homebrew-hub/croom");
+        assert!(
+            text.contains("Download and add")
+                && text.contains("https://github.com/pinobatch/croom-nes/releases/download/")
+        );
         assert!(state.job.is_none(), "nothing starts until it is confirmed");
         // Another game's page never shows this question.
         let text = texts(&mut state, "homebrew-hub/sold");
@@ -1178,7 +1233,7 @@ mod tests {
         let text = texts(&mut state, "homebrew-hub/sold");
         assert!(text.contains("sold by its developer") && text.contains("Open the official page"));
         assert!(!text.contains("Download s.gba"));
-        assert!(!text.contains("Check the developer's releases"));
+        assert!(!text.contains("Get it from the developer"));
     }
 
     #[test]
@@ -1192,9 +1247,7 @@ mod tests {
             .find(|e| e.title == "Free Game")
             .unwrap()
             .clone();
-        let Decision::Allowed(approved) = entry.offers[0].decision.clone() else {
-            panic!()
-        };
+        let approved = approved(&entry);
         let (tx, receiver) = mpsc::channel();
         state.job = Some(Job {
             change: Change::Add {
@@ -1209,14 +1262,14 @@ mod tests {
         assert!(!state.changing_library() && state.take_library_changed());
         assert!(!state.take_library_changed(), "read once");
         assert!(!state.result.as_ref().unwrap().0);
-        assert!(texts(&mut state, "homebrew-hub/free").contains("offline"));
+        assert!(texts(&mut state, "homebrew-hub/croom").contains("offline"));
     }
 
     #[test]
     fn pictures_are_not_fetched_until_asked_for() {
         let mut state = hub_state();
-        texts(&mut state, "homebrew-hub/free");
-        let url = "https://hh3.gbdev.io/static/database-nes/entries/free/a.png";
+        texts(&mut state, "homebrew-hub/croom");
+        let url = "https://hh3.gbdev.io/static/database-nes/entries/croom/a.png";
         assert!(!state.pictures.enabled);
         assert!(state.pictures.get(url, &egui::Context::default()).is_none());
         assert!(!state.pictures.started(url));

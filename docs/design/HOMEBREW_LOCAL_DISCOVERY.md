@@ -7,17 +7,21 @@ to obtain an `ApprovedDownload`, and `homebrew_library` fetches, checks, records
 and adds the file.
 
 A download is for the person's own use; EmuWiz hosts and redistributes nothing,
-so redistribution permission is not required (owner decision, 1 December 2026):
+so redistribution permission is not required. What is required is independent
+evidence that the developer offers the game (owner decisions, 1 December 2026).
 
-| Offered by | Downloaded when |
-| --- | --- |
-| Developer's GitHub release | The catalogue entry records that repository, and it belongs to a credited developer, carries a recognised licence, or is in EmuWiz's own list; the release is published and not a pre-release; no unrecognised terms are stated by it or by the entry |
-| Homebrew Hub copy | The entry records a recognised licence. Anyone may add a Hub entry, so listing alone is not enough |
-| A repository the person types, or a catalogue file they open | Never; its page is linked |
+Homebrew Hub is for discovery. Anyone may add an entry there, so its links and
+licence notes never establish permission and its copies are never fetched. EmuWiz
+downloads only games in `homebrew_trusted`, a short list checked by hand against
+the developer's own page. The file must be in a published release of exactly that
+repository: same numeric id, name and licence as when checked, and not a fork. A
+public repository, or one that is not a fork, proves nothing by itself.
 
-A sold game's own demo file counts as its demo; its other files do not. Commercial games, modifications, restricted or uncertain offers always link to
-the official page. Nothing signs in, pays or works around a protection. Receipts
-keep the source and final address, page, basis, size and SHA-256. An approved
+Everything else links to its official page and can be browsed normally:
+commercial games, modifications, uncertain offers, a repository the person types,
+and anything a catalogue file says. Nothing signs in, pays or works around a
+protection. Receipts
+keep the source and final address, page, evidence, size and SHA-256. An approved
 file must have a valid NES, Game Boy or Game Boy Advance header before it is
 added. Files live in `<data>/homebrew/games/<system>`; taking one out moves it to
 `<data>/homebrew/removed`.
@@ -126,8 +130,8 @@ assertion**, never permission for EmuWiz to download, install, distribute or
 republish anything. Loading accepts such a value so the claim and its evidence
 can be reviewed, and returns it unchanged; nothing in this module acts on it,
 and it has no acquisition path. The existing download and acquisition policies
-remain authoritative. `homebrew_acquire` refuses every file
-offered by a local catalogue for this reason.
+remain authoritative. `homebrew_acquire` never downloads on the
+word of a local catalogue file.
 
 ## Display text and platform claims
 

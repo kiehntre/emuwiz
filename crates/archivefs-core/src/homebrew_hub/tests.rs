@@ -78,13 +78,13 @@ fn entries_carry_developer_description_pictures_and_release() {
     );
     assert_eq!(
         file.acquisition.mode,
-        ArtifactAcquisitionMode::DirectPermitted
+        ArtifactAcquisitionMode::BrowserRequired
     );
     assert_eq!(croom.platform(), Some("NES"));
 }
 
 #[test]
-fn kinds_and_download_permission_follow_the_entry() {
+fn kinds_follow_the_entry_and_no_hub_copy_is_for_direct_download() {
     let catalogue = HubCatalogue::from_response(&response(), 5).unwrap();
     let mode = |slug: &str| find(&catalogue, slug).listing.artifacts[0].acquisition.mode;
     assert_eq!(
@@ -100,7 +100,7 @@ fn kinds_and_download_permission_follow_the_entry() {
         find(&catalogue, "sample").details.kind,
         HomebrewKind::Commercial
     );
-    assert_eq!(mode("sample"), ArtifactAcquisitionMode::DirectPermitted);
+    assert_eq!(mode("sample"), ArtifactAcquisitionMode::BrowserRequired);
     assert_eq!(
         find(&catalogue, "hack").details.kind,
         HomebrewKind::Modification

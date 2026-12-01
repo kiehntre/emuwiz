@@ -65,7 +65,7 @@ pub(super) fn lookup<T: GithubTransport>(
             let developer = from.map(|from| {
                 (
                     from.key.clone(),
-                    view::developer_offers(from, &found.repository, &found.listings),
+                    view::developer_files(from, &found.repository, &found.listings),
                 )
             });
             Ok(Found { entry, developer })
@@ -91,6 +91,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     struct Fake {
+        repository: (u64, &'static str),
         urls: Arc<Mutex<Vec<String>>>,
         fail: Option<fn() -> GithubProviderError>,
     }
@@ -111,6 +112,7 @@ mod tests {
             request: &GithubRequest,
             _max: usize,
         ) -> Result<GithubResponse, GithubProviderError> {
+            let (id, name) = self.repository;
             self.urls.lock().unwrap().push(request.url.clone());
             if let Some(fail) = self.fail {
                 return Err(fail());
@@ -127,15 +129,15 @@ mod tests {
                             "id": 5, "name": "demo.gba", "size": 100,
                             "content_type": "application/octet-stream", "state": "uploaded",
                             "created_at": "2024-03-01T10:00:00Z", "updated_at": "2024-03-01T10:00:00Z",
-                            "browser_download_url": "https://github.com/owner/demo/releases/download/v1.2/demo.gba"
+                            "browser_download_url": format!("https://github.com/{name}/releases/download/v1.2/demo.gba")
                         }]
                     }]))
                 } else {
                     ok(json!([]))
                 }
             } else {
-                ok(json!({"id": 4242, "full_name": "owner/demo",
-                          "html_url": "https://github.com/owner/demo",
+                ok(json!({"id": id, "full_name": name, "fork": false,
+                          "html_url": format!("https://github.com/{name}"),
                           "license": {"spdx_id": "MIT"}}))
             })
         }
@@ -147,6 +149,7 @@ mod tests {
             Fake {
                 urls: urls.clone(),
                 fail,
+                repository: (4242, "owner/demo"),
             },
             urls,
         )
@@ -180,20 +183,20 @@ mod tests {
     }
 
     #[test]
-    fn a_game_that_records_the_repository_gets_the_developers_files() {
-        let entry = |repository: &str| {
+    fn only_a_checked_game_gets_the_developers_files() {
+        let files = |slug: &str, repository: (u64, &'static str)| {
             let hub = archivefs_core::homebrew_hub::HubCatalogue::from_response(
-                &json!({"results": 1, "entries": [{"slug": "g", "title": "G", "platform": "GBA",
-                    "typetag": "game", "developer": "owner", "basepath": "database-gba", "repository": repository,
+                &json!({"results": 1, "entries": [{"slug": slug, "title": "G", "platform": "GBA",
+                    "typetag": "game", "basepath": "database-gba",
+                    "repository": format!("https://github.com/{}", repository.1),
                     "files": [{"filename": "g.gba"}], "screenshots": []}]}),
                 1,
             )
             .unwrap();
-            view::from_hub(hub.entries().next().unwrap())
-        };
-        let files = |repository: &str| {
-            let from = entry(repository);
-            let (key, files) = lookup(fake(None).0, "owner/demo", Some(&from))
+            let from = view::from_hub(hub.entries().next().unwrap());
+            let (mut transport, _) = fake(None);
+            transport.repository = repository;
+            let (key, files) = lookup(transport, repository.1, Some(&from))
                 .unwrap()
                 .developer
                 .unwrap();
@@ -208,10 +211,14 @@ mod tests {
                 )
             })
         };
-        let theirs = files("https://github.com/Owner/Demo");
+        let theirs = files("rhythm-land", (389153348, "sinusoid-studios/rhythm-land"));
         assert!(allowed(&theirs));
         assert_eq!(theirs[0].release.as_deref(), Some("v1.2"));
-        assert!(!allowed(&files("https://github.com/other/demo")));
+        assert!(!allowed(&files("rhythm-land", (1, "someone/rhythm-land"))));
+        assert!(
+            !allowed(&files("g", (4242, "owner/demo"))),
+            "nobody checked it"
+        );
     }
 
     #[test]

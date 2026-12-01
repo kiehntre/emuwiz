@@ -105,6 +105,7 @@ pub mod homebrew_github;
 pub mod homebrew_hub;
 /// Importing downloaded homebrew into the library, and undoing it.
 pub mod homebrew_library;
+pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod identity_attention;

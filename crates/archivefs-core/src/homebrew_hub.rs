@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::homebrew_acquire::{HomebrewKind, recognised_licence, says_demo};
+use crate::homebrew_acquire::HomebrewKind;
 use crate::homebrew_artifact::{
     ArtifactAcquisition, ArtifactAcquisitionMode, ArtifactReleaseProvider, CommercialStatus,
     HomebrewArtifact, HomebrewArtifactListing, HomebrewProject, HomebrewProjectId,
@@ -379,6 +379,14 @@ fn platform_for(row: &Value, extension: &str) -> Option<PlatformClaim> {
         })
 }
 
+/// "Not a demo" is not one.
+fn says_demo(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    words.clone().any(|word| word == "demo")
+        && !words.any(|word| matches!(word, "not" | "no" | "non"))
+}
+
 fn kind(row: &Value, title: &str, main_file: &str, main_note: &str) -> HomebrewKind {
     let demo = [title, main_file, main_note].into_iter().any(says_demo);
     let commercial = row.get("commercial").and_then(Value::as_bool) == Some(true);
@@ -469,11 +477,6 @@ fn entry(row: &Value, provider: &HomebrewProviderId) -> Option<HubEntry> {
             None => RightsFact::Unknown,
         },
     };
-    let licensed = [licence.as_deref(), asset_licence.as_deref()]
-        .into_iter()
-        .flatten()
-        .all(|text| recognised_licence(text).is_some())
-        && licence.is_some();
     let artifacts: Vec<HomebrewArtifact> = files
         .iter()
         .filter_map(|(name, extension, _)| {
@@ -485,14 +488,8 @@ fn entry(row: &Value, provider: &HomebrewProviderId) -> Option<HubEntry> {
                 acquisition: ArtifactAcquisition {
                     source_page_url: hub_page.clone(),
                     link_url: Some(url),
-                    mode: if licensed
-                        && (kind.may_be_downloaded()
-                            || kind == HomebrewKind::Commercial && says_demo(name))
-                    {
-                        ArtifactAcquisitionMode::DirectPermitted
-                    } else {
-                        ArtifactAcquisitionMode::BrowserRequired
-                    },
+                    // Anyone may add a Hub entry: its copies are never fetched.
+                    mode: ArtifactAcquisitionMode::BrowserRequired,
                 },
                 provider_digest: None,
                 platform_claims: platform_for(row, extension).into_iter().collect(),

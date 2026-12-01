@@ -1,5 +1,5 @@
 use super::*;
-use crate::homebrew_acquire::{Decision, HomebrewKind, Offer, decide};
+use crate::homebrew_acquire::{CatalogueOrigin, Decision, DeveloperRelease, HomebrewKind, decide};
 use crate::homebrew_hub::HubCatalogue;
 use crate::mod_download_transport::{ModDownloadFailure, ModDownloadResponse};
 use crate::synthetic_media;
@@ -62,8 +62,26 @@ fn world(rom: Vec<u8>) -> World {
     )
     .unwrap();
     let entry = hub.entries().next().unwrap().clone();
-    let artifact = &entry.listing.artifacts[0];
-    let Decision::Allowed(approved) = decide(Offer::Hub, HomebrewKind::Free, artifact) else {
+    let source = crate::homebrew_trusted::trusted_source(&entry.project.id).unwrap();
+    let answered = crate::homebrew_github::GithubRepositoryFacts {
+        repository_id: source.repository_id,
+        full_name: source.repository.into(),
+        html_url: format!("https://github.com/{}", source.repository),
+        spdx_id: source.licence.map(str::to_string),
+        own_terms: false,
+        fork: false,
+    };
+    let developer = DeveloperRelease::verify(CatalogueOrigin::Hub, &entry.project.id, &answered);
+    let mut release = entry.listing.clone();
+    release.release = Some(Default::default());
+    release.artifacts[0].acquisition.link_url = Some(format!(
+        "https://github.com/{}/releases/download/v0.02a/croom.nes",
+        source.repository
+    ));
+    let artifact = &release.artifacts[0];
+    let Decision::Allowed(approved) =
+        decide(developer.as_ref(), HomebrewKind::Free, &release, artifact)
+    else {
         panic!("not allowed")
     };
     let mut site = Site::default();
@@ -128,7 +146,7 @@ fn a_game_is_downloaded_checked_added_to_the_library_and_taken_out_again() {
     assert_eq!(rows.len(), 1);
     assert_eq!((&rows[0].0, rows[0].1.as_deref()), (&path, Some("NES")));
     assert_eq!(installed(&w.paths).unwrap(), vec![done.receipt.clone()]);
-    assert_eq!(done.receipt.licence, "GPL-3.0-or-later");
+    assert_eq!(done.receipt.licence, "GPL-3.0");
 
     // The artwork index finds the description and picture by exact path.
     let provider =

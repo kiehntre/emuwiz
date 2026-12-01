@@ -1,261 +1,143 @@
 use super::*;
 use crate::homebrew_artifact::{
-    ArtifactAcquisition, ArtifactChecksumAlgorithm, PlatformClaim, PlatformClaimEvidence,
-    RightsEvidence,
+    ArtifactAcquisition, ArtifactAcquisitionMode, ArtifactChecksumAlgorithm, HomebrewProviderId,
+    HomebrewRelease, PlatformClaim, PlatformClaimEvidence, RightsEvidence,
 };
 use crate::mod_download_transport::ModDownloadResponse;
 use std::io::Cursor;
 
-fn known<T>(value: T) -> RightsFact<T> {
-    RightsFact::Known {
-        value,
-        evidence: "test".into(),
-    }
-}
+const URL: &str = "https://github.com/pinobatch/croom-nes/releases/download/v1/a.nes";
 
 fn artifact() -> HomebrewArtifact {
     HomebrewArtifact {
         provider_asset_id: "a".into(),
-        filename: "a.gb".into(),
+        filename: "a.nes".into(),
         size_bytes: None,
         acquisition: ArtifactAcquisition {
-            source_page_url: "https://hh.gbdev.io/game/a".into(),
-            link_url: Some("https://hh3.gbdev.io/static/database-gb/entries/a/a.gb".into()),
-            mode: ArtifactAcquisitionMode::DirectPermitted,
+            source_page_url: "https://github.com/pinobatch/croom-nes/releases/tag/v1".into(),
+            link_url: Some(URL.into()),
+            mode: ArtifactAcquisitionMode::BrowserRequired,
         },
         provider_digest: None,
         platform_claims: vec![PlatformClaim {
-            platform: "Game Boy".into(),
-            evidence: PlatformClaimEvidence::Extension("gb".into()),
+            platform: "NES".into(),
+            evidence: PlatformClaimEvidence::Extension("nes".into()),
         }],
-        rights: RightsEvidence {
-            software_licence: known("MIT".into()),
+        rights: RightsEvidence::default(),
+    }
+}
+
+fn id(provider: &str, id: &str) -> HomebrewProjectId {
+    HomebrewProjectId {
+        provider: HomebrewProviderId::new(provider).unwrap(),
+        provider_id: id.into(),
+    }
+}
+
+fn facts() -> GithubRepositoryFacts {
+    GithubRepositoryFacts {
+        repository_id: 74243988,
+        full_name: "Pinobatch/croom-nes".into(),
+        html_url: "https://github.com/pinobatch/croom-nes".into(),
+        spdx_id: Some("GPL-3.0".into()),
+        own_terms: false,
+        fork: false,
+    }
+}
+
+fn decision(
+    developer: Option<&DeveloperRelease>,
+    kind: HomebrewKind,
+    prerelease: bool,
+    artifact: &HomebrewArtifact,
+) -> Decision {
+    let listing = HomebrewArtifactListing {
+        project: id("github-releases", "1"),
+        release: Some(HomebrewRelease {
+            prerelease,
             ..Default::default()
-        },
-    }
+        }),
+        artifacts: vec![artifact.clone()],
+    };
+    decide(developer, kind, &listing, artifact)
 }
 
-fn allowed(offer: Offer, kind: HomebrewKind, artifact: &HomebrewArtifact) -> bool {
-    matches!(decide(offer, kind, artifact), Decision::Allowed(_))
-}
-
-#[test]
-fn licences_are_recognised_as_providers_write_them() {
-    for yes in [
-        "MIT",
-        "Zlib",
-        "ZLib",
-        "GPL-3.0",
-        "GPL-3.0-only",
-        "GPL-2.0-or-later",
-        "MPL-2.0",
-        "CC-BY-4.0",
-        "CC-BY-SA 4.0",
-        "CC-BY-NC-SA",
-        "CC-BY-NC-ND-4.0",
-        "CC0-1.0",
-        "0BSD",
-        "WTFPL-2.0",
-        "WTFPL",
-        "FSFAP",
-        "Unlicense",
-        "Apache-2.0",
-        "MIT / CC-BY-4.0 (Assets)",
-    ] {
-        assert!(recognised_licence(yes).is_some(), "{yes}");
-    }
-    for no in [
-        "",
-        " ",
-        "CC-BY ish",
-        "Beta Cat",
-        "Proprietary",
-        "MIT / All rights reserved",
-        "NOASSERTION",
-        "Other",
-        "CC-",
-        "MITX",
-        "Free for personal use",
-        "MIT (source only, ROM may not be redistributed)",
-        "CC-BY-NC (do not download)",
-        "MIT (Code",
-    ] {
-        assert!(recognised_licence(no).is_none(), "{no}");
-    }
+fn verified() -> DeveloperRelease {
+    DeveloperRelease::verify(CatalogueOrigin::Hub, &id("homebrew-hub", "croom"), &facts()).unwrap()
 }
 
 #[test]
-fn only_a_licensed_unsold_file_from_a_known_provider_is_allowed() {
-    use HomebrewKind::*;
-    assert!(allowed(Offer::Hub, Free, &artifact()));
-    assert!(allowed(Offer::Hub, GameDemo, &artifact()));
-    assert!(!allowed(Offer::Hub, Commercial, &artifact()));
-    let mut sold = artifact();
-    sold.rights.commercial_status = known(CommercialStatus::Commercial);
-    for kind in [Free, GameDemo, Commercial] {
-        assert!(!allowed(Offer::Hub, kind, &sold));
-        sold.filename = "game_full_demo.gb".into();
-        assert!(!allowed(Offer::Hub, kind, &sold));
-        sold.filename = "game_demo.gb".into();
-        assert!(
-            allowed(Offer::Hub, kind, &sold),
-            "only the file that is a demo"
-        );
-        sold.filename = "game.gb".into();
-    }
-    assert!(!says_demo("not a demo") && !says_demo("democracy"));
-    assert!(!allowed(Offer::Hub, Modification, &artifact()));
+fn only_the_checked_repository_as_it_was_checked_is_the_developers() {
+    let croom = id("homebrew-hub", "croom");
+    let verify = |edit: fn(&mut GithubRepositoryFacts)| {
+        let mut answered = facts();
+        edit(&mut answered);
+        DeveloperRelease::verify(CatalogueOrigin::Hub, &croom, &answered).is_some()
+    };
+    assert!(verify(|_| {}));
+    assert!(!verify(|f| f.fork = true), "a fork");
+    assert!(!verify(|f| f.own_terms = true), "terms nobody read");
+    assert!(!verify(|f| f.spdx_id = None), "the licence changed");
+    assert!(!verify(|f| f.repository_id = 1), "the name was taken over");
+    assert!(!verify(|f| f.full_name = "mirror/croom-nes".into()));
+    let with = |origin, project| DeveloperRelease::verify(origin, &project, &facts()).is_some();
     assert!(
-        !allowed(Offer::OpenedFile, Free, &artifact()),
-        "a catalogue file's own claim is not permission"
+        !with(CatalogueOrigin::OpenedFile, croom),
+        "a file may call itself anything"
+    );
+    assert!(
+        !with(CatalogueOrigin::Hub, id("homebrew-hub", "other")),
+        "another entry that names this repository"
+    );
+}
+
+#[test]
+fn only_a_published_file_of_a_free_checked_game_is_allowed() {
+    use HomebrewKind::*;
+    let theirs = verified();
+    let allowed = |developer, kind, prerelease, artifact: &HomebrewArtifact| {
+        matches!(
+            decision(developer, kind, prerelease, artifact),
+            Decision::Allowed(_)
+        )
+    };
+    for kind in HomebrewKind::ALL {
+        let expected = !matches!(kind, Commercial | Modification | Unknown);
+        assert_eq!(allowed(Some(&theirs), kind, false, &artifact()), expected);
+        assert!(
+            !allowed(None, kind, false, &artifact()),
+            "nobody checked it"
+        );
+    }
+    assert!(
+        !allowed(Some(&theirs), Free, true, &artifact()),
+        "a pre-release"
     );
     let change = |edit: fn(&mut HomebrewArtifact)| {
         let mut a = artifact();
         edit(&mut a);
-        allowed(Offer::Hub, Free, &a)
+        allowed(Some(&theirs), Free, false, &a)
     };
-    assert!(!change(|a| a.rights.software_licence = RightsFact::Unknown));
-    assert!(!change(
-        |a| a.rights.software_licence = known("Beta Cat".into())
-    ));
-    assert!(!change(
-        |a| a.rights.asset_licence = known("All rights reserved".into())
-    ));
-    assert!(!change(
-        |a| a.rights.commercial_status = known(CommercialStatus::Commercial)
-    ));
+    for elsewhere in [
+        "https://github.com/pinobatch/croom-nes/raw/main/a.nes",
+        "https://github.com/pinobatch/croom-nes-mirror/releases/download/v1/a.nes",
+        "https://github.com/someone/croom-nes/releases/download/v1/a.nes",
+        "https://github.com.evil.example/pinobatch/croom-nes/releases/download/v1/a.nes",
+        "http://github.com/pinobatch/croom-nes/releases/download/v1/a.nes",
+    ] {
+        let mut a = artifact();
+        a.acquisition.link_url = Some(elsewhere.into());
+        assert!(!allowed(Some(&theirs), Free, false, &a), "{elsewhere}");
+    }
     assert!(!change(|a| a.acquisition.link_url = None));
-    assert!(!change(
-        |a| a.acquisition.mode = ArtifactAcquisitionMode::BrowserRequired
-    ));
-    assert!(!change(
-        |a| a.acquisition.link_url = Some("https://hh3.gbdev.io.evil.example/a.gb".into())
-    ));
     assert!(!change(
         |a| a.platform_claims[0].platform = "PlayStation".into()
     ));
     assert!(!change(|a| a.platform_claims.clear()));
-    // Saying "permitted" does not stand in for a licence.
-    assert!(!change(|a| {
-        a.rights.software_licence = RightsFact::Unknown;
-        a.rights.redistribution =
-            known(crate::homebrew_artifact::RedistributionPermission::Permitted);
-    }));
-}
-
-fn project(repository: &str) -> HomebrewProject {
-    HomebrewProject {
-        id: crate::homebrew_artifact::HomebrewProjectId {
-            provider: crate::homebrew_artifact::HomebrewProviderId::new("homebrew-hub").unwrap(),
-            provider_id: "a".into(),
-        },
-        title: "A".into(),
-        summary: None,
-        source_page_url: "https://hh.gbdev.io/game/a".into(),
-        links: Vec::new(),
-        rights: RightsEvidence {
-            source_availability: known(SourceAvailability::Available {
-                source_url: Some(repository.into()),
-            }),
-            ..Default::default()
-        },
-    }
-}
-
-fn facts(full_name: &str, own_terms: bool) -> GithubRepositoryFacts {
-    GithubRepositoryFacts {
-        repository_id: 1,
-        full_name: full_name.into(),
-        html_url: format!("https://github.com/{full_name}"),
-        spdx_id: None,
-        own_terms,
-    }
-}
-
-#[test]
-fn the_developers_own_published_release_needs_no_licence_but_must_be_theirs() {
-    let mut a = artifact();
-    a.rights = RightsEvidence::default();
-    a.acquisition.mode = ArtifactAcquisitionMode::BrowserRequired;
-    a.acquisition.link_url = Some("https://github.com/Dev/Game/releases/download/v1/a.gb".into());
-    let listing = |prerelease| HomebrewArtifactListing {
-        project: project("").id,
-        release: Some(crate::homebrew_artifact::HomebrewRelease {
-            prerelease,
-            ..Default::default()
-        }),
-        artifacts: vec![a.clone()],
+    let Decision::Allowed(approved) = decision(Some(&theirs), Free, false, &artifact()) else {
+        panic!()
     };
-    let recorded = project("https://github.com/dev/game");
-    let credited = ["Dev".to_string()];
-    let verify =
-        |origin, answered| DeveloperRelease::verify(origin, &recorded, &credited, &answered);
-    let theirs = verify(CatalogueOrigin::Hub, facts("Dev/Game", false)).unwrap();
-    assert!(verify(CatalogueOrigin::BuiltIn, facts("dev/game", false)).is_some());
-    assert!(verify(CatalogueOrigin::OpenedFile, facts("dev/game", false)).is_none());
-    assert!(verify(CatalogueOrigin::Hub, facts("someone/game", false)).is_none());
-    let by = |names: &[&str], spdx: Option<&str>| {
-        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        let mut answered = facts("dev/game", false);
-        answered.spdx_id = spdx.map(str::to_string);
-        DeveloperRelease::verify(CatalogueOrigin::Hub, &recorded, &names, &answered)
-    };
-    assert!(
-        by(&["Somebody"], None).is_none(),
-        "a Hub entry alone proves nothing"
-    );
-    assert!(by(&["Somebody", "Ada (dev)"], None).is_some());
-    let licensed = by(&["Somebody"], Some("MIT")).unwrap();
-    assert!(licensed.basis.contains("under MIT") && !licensed.basis.contains("own"));
-    let mut proprietary = recorded.clone();
-    proprietary.rights.asset_licence = known("All rights reserved".into());
-    let stated = DeveloperRelease::verify(
-        CatalogueOrigin::Hub,
-        &proprietary,
-        &credited,
-        &facts("dev/game", false),
-    );
-    assert!(
-        stated.unwrap().restricted,
-        "what the listing states counts too"
-    );
-
-    let check =
-        |kind, prerelease, developer: Option<&DeveloperRelease>, artifact: &HomebrewArtifact| {
-            let release = listing(prerelease);
-            allowed(
-                Offer::Github {
-                    release: &release,
-                    developer,
-                },
-                kind,
-                artifact,
-            )
-        };
-    use HomebrewKind::*;
-    assert!(check(Free, false, Some(&theirs), &a));
-    assert!(check(GameDemo, false, Some(&theirs), &a));
-    assert!(
-        !check(Free, false, None, &a),
-        "a repository alone is not permission"
-    );
-    assert!(!check(Commercial, false, Some(&theirs), &a));
-    assert!(!check(Unknown, false, Some(&theirs), &a));
-    assert!(
-        !check(Free, true, Some(&theirs), &a),
-        "not a published release"
-    );
-    let restricted = verify(CatalogueOrigin::Hub, facts("dev/game", true)).unwrap();
-    assert!(
-        !check(Free, false, Some(&restricted), &a),
-        "stated terms are respected"
-    );
-    let mut stated = a.clone();
-    stated.rights.software_licence = known("No redistribution or emulation".into());
-    assert!(!check(Free, false, Some(&theirs), &stated));
-    let mut raw = a.clone();
-    raw.acquisition.link_url = Some("https://github.com/dev/game/raw/main/a.gb".into());
-    assert!(!check(Free, false, Some(&theirs), &raw));
+    assert_eq!(approved.evidence(), "https://pineight.com/nes/");
 }
 
 #[test]
@@ -290,7 +172,7 @@ impl ModDownloadBackend for Serve {
 }
 
 fn approved(artifact: &HomebrewArtifact) -> ApprovedDownload {
-    match decide(Offer::Hub, HomebrewKind::Free, artifact) {
+    match decision(Some(&verified()), HomebrewKind::Free, false, artifact) {
         Decision::Allowed(approved) => *approved,
         Decision::OfficialPage(reason) => panic!("{reason}"),
     }
@@ -321,11 +203,11 @@ fn a_download_that_is_not_what_was_published_is_not_kept() {
     assert!(
         download(
             &approved(&artifact()),
-            &serve(302, Some("https://elsewhere.example/a.gb".into())),
+            &serve(302, Some("http://elsewhere.example/a.nes".into())),
             dir.path()
         )
         .is_err(),
-        "the Hub may not send the download to another site"
+        "never over an open connection"
     );
     let left: Vec<_> = walk(dir.path());
     assert!(left.is_empty(), "{left:?}");

@@ -2,17 +2,15 @@
 //!
 //! EmuWiz fetches a file for the person's own use, as their browser would; it
 //! does not host or pass on anything, so no redistribution right is needed.
-//! What is needed is somebody entitled to offer the file openly offering it:
+//! What is needed is the developer openly offering it, shown by something other
+//! than a catalogue anyone can add to. So a file is downloaded only when it is
+//! in a published release of a repository in [`crate::homebrew_trusted`], a
+//! short list checked by hand, and GitHub still answers with that repository.
 //!
-//! - the developer's own published GitHub release, from the repository recorded
-//!   for that game and shown to be theirs ([`DeveloperRelease`]); or
-//! - a Homebrew Hub copy whose recorded licence lets the Hub offer it. Anyone
-//!   may add a Hub entry, so being listed there is not enough by itself.
-//!
-//! A sold game, a modified game, stated terms EmuWiz does not recognise, a
-//! repository nobody vouched for, or a catalogue file the person opened all
-//! end at a link to the official page. Nothing signs in, pays or works around
-//! a restriction.
+//! Every other game ends at a link to its official page: sold, modified or
+//! uncertain ones, Homebrew Hub's copies, repositories nobody checked, and
+//! whatever a catalogue file the person opened says. Nothing signs in, pays or
+//! works around a restriction.
 //!
 //! An [`ApprovedDownload`] can only be made by [`decide`], so nothing can be
 //! transported without passing it. Transport, size limits, redirects and
@@ -22,11 +20,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::homebrew_artifact::{
-    ArtifactAcquisitionMode, ArtifactChecksum, CommercialStatus, HomebrewArtifact,
-    HomebrewArtifactListing, HomebrewProject, RightsFact, SourceAvailability,
+    ArtifactChecksum, HomebrewArtifact, HomebrewArtifactListing, HomebrewProject,
+    HomebrewProjectId, RightsFact, SourceAvailability,
 };
 use crate::homebrew_github::{GITHUB_PROVIDER_ID, GithubRepositoryFacts, GithubRepositoryRef};
-use crate::homebrew_hub::{HUB_HOST, HUB_NAME, HUB_PROVIDER_ID};
+use crate::homebrew_hub::HUB_HOST;
+use crate::homebrew_trusted::{TrustedSource, trusted_source};
 use crate::mod_download_policy::{
     ModDownloadPolicyInput, ModRedirectPolicy, evaluate_mod_download_policy,
 };
@@ -82,94 +81,19 @@ impl HomebrewKind {
         }
     }
 
-    pub fn may_be_downloaded(self) -> bool {
-        !matches!(self, Self::Commercial | Self::Modification | Self::Unknown)
-    }
-}
-
-/// The licences that let anyone keep a copy, written the ways providers write
-/// them. `A / B` is recognised only when every part is.
-pub fn recognised_licence(text: &str) -> Option<String> {
-    const FAMILIES: &[&str] = &[
-        "MIT",
-        "ISC",
-        "ZLIB",
-        "0BSD",
-        "UNLICENSE",
-        "FSFAP",
-        "WTFPL",
-        "BSD-2-CLAUSE",
-        "BSD-3-CLAUSE",
-        "APACHE-2.0",
-        "MPL-2.0",
-        "GPL-2.0",
-        "GPL-3.0",
-        "LGPL-2.1",
-        "LGPL-3.0",
-        "AGPL-3.0",
-        "CC0-1.0",
-        "CC-BY",
-        "CC-BY-SA",
-        "CC-BY-NC",
-        "CC-BY-NC-SA",
-        "CC-BY-ND",
-        "CC-BY-NC-ND",
-        "BSL-1.0",
-        "ARTISTIC-2.0",
-    ];
-    // "MIT (Code) / CC-BY-4.0 (Assets)" says what each covers. Anything else in
-    // brackets may be a condition, and is not skipped.
-    const SCOPES: &[&str] = &[
-        "code",
-        "source",
-        "source code",
-        "asset",
-        "assets",
-        "art",
-        "artwork",
-        "graphics",
-        "music",
-        "sound",
-        "audio",
-        "media",
-    ];
-    let part_known = |part: &str| {
-        let part = part.trim();
-        let part = match part.split_once('(') {
-            None => part,
-            Some((name, rest)) => match rest.strip_suffix(')') {
-                Some(scope) if SCOPES.contains(&scope.trim().to_ascii_lowercase().as_str()) => {
-                    name.trim()
-                }
-                _ => return false,
-            },
-        };
-        let mut name = part.to_ascii_uppercase().replace([' ', '_'], "-");
-        for suffix in ["-OR-LATER", "-ONLY"] {
-            if let Some(stem) = name.strip_suffix(suffix) {
-                name = stem.into();
+    /// Why no file of this kind is downloaded.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Commercial => Some("This game is sold by its developer. Get it from their page."),
+            Self::Modification => {
+                Some("This changes somebody else's game, so EmuWiz does not download it.")
             }
+            Self::Unknown => {
+                Some("EmuWiz does not know whether this is offered free. See the developer's page.")
+            }
+            Self::Free | Self::GameDemo | Self::Showcase | Self::Tool => None,
         }
-        if let Some(stem) = name
-            .strip_prefix("CC-")
-            .and_then(|rest| rest.rsplit_once('-'))
-            .filter(|(_, version)| {
-                version.contains('.') && version.chars().all(|c| c.is_ascii_digit() || c == '.')
-            })
-            .map(|(stem, _)| format!("CC-{stem}"))
-        {
-            name = stem;
-        }
-        if name == "CC0" {
-            name = "CC0-1.0".into();
-        }
-        if name.starts_with("WTFPL") && name[5..].chars().all(|c| !c.is_alphabetic()) {
-            name = "WTFPL".into();
-        }
-        FAMILIES.contains(&name.as_str())
-    };
-    let trimmed = text.trim();
-    (!trimmed.is_empty() && trimmed.split('/').all(part_known)).then(|| trimmed.to_string())
+    }
 }
 
 /// A download [`decide`] has allowed. Fields are private so it cannot be made
@@ -182,6 +106,7 @@ pub struct ApprovedDownload {
     page: String,
     licence: String,
     basis: String,
+    evidence: String,
     size: Option<u64>,
     expected: Option<ArtifactChecksum>,
     platform: String,
@@ -203,6 +128,10 @@ impl ApprovedDownload {
     pub fn basis(&self) -> &str {
         &self.basis
     }
+    /// The page that shows the developer offers it.
+    pub fn evidence(&self) -> &str {
+        &self.evidence
+    }
     pub fn provider(&self) -> &str {
         &self.provider
     }
@@ -221,6 +150,8 @@ pub enum Decision {
     /// Not downloaded by EmuWiz, and why, in words for the person.
     OfficialPage(String),
 }
+
+pub const NOT_CHECKED: &str = "EmuWiz has not checked where its developer offers this game, so it links to the official page instead.";
 
 /// Where a project's record was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,189 +209,62 @@ pub fn github_repository_from_url(url: &str) -> Option<String> {
         .map(|_| candidate)
 }
 
-/// Whether a file calls itself a demo. "Not a demo" does not.
-pub fn says_demo(text: &str) -> bool {
-    let text = text.to_lowercase();
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.contains(&"demo")
-        && !words
-            .iter()
-            .any(|word| matches!(*word, "not" | "no" | "non" | "full"))
-}
-
-fn known(fact: &RightsFact<String>) -> Option<&str> {
-    match fact {
-        RightsFact::Known { value, .. } => Some(value),
-        RightsFact::Unknown => None,
-    }
-}
-
-/// Proof that a repository GitHub answered for is the one a catalogue records
-/// for a game, and whose it is. Made only by [`DeveloperRelease::verify`].
+/// Proof that GitHub answered with the repository checked for a game. Made only
+/// by [`DeveloperRelease::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeveloperRelease {
-    restricted: bool,
-    basis: String,
+    source: &'static TrustedSource,
 }
 
 impl DeveloperRelease {
-    /// `credited` is who the catalogue says made the game. Anyone may add a
-    /// Hub entry, so there the repository must also belong to a credited
-    /// developer, or carry a recognised licence.
     pub fn verify(
         origin: CatalogueOrigin,
-        project: &HomebrewProject,
-        credited: &[String],
+        project: &HomebrewProjectId,
         answered: &GithubRepositoryFacts,
     ) -> Option<Self> {
-        if origin == CatalogueOrigin::OpenedFile
-            || !recorded_github_repository(project)?.eq_ignore_ascii_case(&answered.full_name)
-        {
+        if origin == CatalogueOrigin::OpenedFile || answered.fork || answered.own_terms {
             return None;
         }
-        let plain = |text: &str| -> String {
-            text.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect()
-        };
-        let owner = plain(answered.full_name.split('/').next()?);
-        let theirs = origin == CatalogueOrigin::BuiltIn
-            || owner.len() > 2
-                && credited.iter().any(|name| {
-                    plain(name) == owner
-                        || name
-                            .split(['(', ')', ',', '/', '&'])
-                            .any(|part| plain(part) == owner)
-                });
-        let stated = [
-            known(&project.rights.software_licence),
-            known(&project.rights.asset_licence),
-        ];
-        let licence = answered
-            .spdx_id
-            .as_deref()
-            .or(stated[0])
-            .and_then(recognised_licence);
-        let basis = match licence {
-            _ if theirs => "The developer's own published release on GitHub".into(),
-            Some(licence) => format!(
-                "A published release of the game's recorded GitHub repository, under {licence}"
-            ),
-            None => return None,
-        };
-        Some(Self {
-            restricted: answered.own_terms
-                || stated
-                    .into_iter()
-                    .flatten()
-                    .any(|text| recognised_licence(text).is_none()),
-            basis,
-        })
+        trusted_source(project)
+            .filter(|source| {
+                source.repository_id == answered.repository_id
+                    && source.repository.eq_ignore_ascii_case(&answered.full_name)
+                    && source.licence == answered.spdx_id.as_deref()
+            })
+            .map(|source| Self { source })
     }
 }
 
-/// Who is offering a file.
-#[derive(Clone, Copy, Debug)]
-pub enum Offer<'a> {
-    Hub,
-    /// A release on GitHub, with proof it is the developer's, if there is any.
-    Github {
-        release: &'a HomebrewArtifactListing,
-        developer: Option<&'a DeveloperRelease>,
-    },
-    OpenedFile,
-}
-
-/// Decides one file.
-pub fn decide(offer: Offer<'_>, kind: HomebrewKind, artifact: &HomebrewArtifact) -> Decision {
+/// Decides one file of a release. `developer` is the proof, if there is any.
+pub fn decide(
+    developer: Option<&DeveloperRelease>,
+    kind: HomebrewKind,
+    release: &HomebrewArtifactListing,
+    artifact: &HomebrewArtifact,
+) -> Decision {
     let no = |reason: &str| Decision::OfficialPage(reason.into());
-    let sold = kind == HomebrewKind::Commercial
-        || matches!(
-            artifact.rights.commercial_status,
-            RightsFact::Known {
-                value: CommercialStatus::Commercial,
-                ..
-            }
-        );
-    match kind {
-        HomebrewKind::Modification => {
-            return no("This changes somebody else's game, so EmuWiz does not download it.");
-        }
-        HomebrewKind::Unknown => {
-            return no(
-                "EmuWiz does not know whether this is offered free. See the developer's page.",
-            );
-        }
-        // Each file of a sold game stands for itself.
-        _ if sold && !says_demo(&artifact.filename) => {
-            return no("This game is sold by its developer. Get it from their page.");
-        }
-        _ => {}
+    if let Some(reason) = kind.refusal() {
+        return no(reason);
     }
-    let licence = known(&artifact.rights.software_licence);
-    if [licence, known(&artifact.rights.asset_licence)]
-        .into_iter()
-        .flatten()
-        .any(|text| recognised_licence(text).is_none())
-    {
-        return no("Its stated licence is not one EmuWiz recognises. See the developer's page.");
-    }
+    let Some(DeveloperRelease { source }) = developer else {
+        return no(NOT_CHECKED);
+    };
     let Some(url) = artifact.acquisition.link_url.clone() else {
         return no("No direct file is listed. See the developer's page.");
     };
-    let on_host = |host: &str| {
-        url.strip_prefix("https://")
-            .and_then(|rest| rest.strip_prefix(host))
-            .is_some_and(|path| path.starts_with('/'))
-    };
-    let (provider, basis) = match offer {
-        Offer::OpenedFile => {
-            return no(
-                "This comes from a catalogue file. What a file says about itself is not permission to download.",
-            );
-        }
-        Offer::Hub => {
-            let Some(licence) = licence else {
-                return no(
-                    "Homebrew Hub does not record that its developer offers this file. See the developer's page.",
-                );
-            };
-            if !on_host(HUB_HOST)
-                || artifact.acquisition.mode != ArtifactAcquisitionMode::DirectPermitted
-            {
-                return no("Homebrew Hub does not offer this file for direct download.");
-            }
-            (
-                HUB_PROVIDER_ID,
-                format!("{HUB_NAME} offers it under its recorded licence, {licence}"),
-            )
-        }
-        Offer::Github { release, developer } => {
-            let Some(developer) = developer else {
-                return no(
-                    "EmuWiz cannot tell that this repository belongs to the game's developer. See its page.",
-                );
-            };
-            if developer.restricted {
-                return no("The developer states terms of their own. Read them on their page.");
-            }
-            let published = release.release.as_ref().is_some_and(|r| !r.prerelease)
-                && release
-                    .artifacts
-                    .iter()
-                    .any(|a| a.provider_asset_id == artifact.provider_asset_id);
-            if !published || !on_host("github.com") || !url.contains("/releases/download/") {
-                return no(
-                    "This is not a file from a published release. See the developer's page.",
-                );
-            }
-            (GITHUB_PROVIDER_ID, developer.basis.clone())
-        }
-    };
+    let published = release.release.as_ref().is_some_and(|r| !r.prerelease)
+        && release
+            .artifacts
+            .iter()
+            .any(|a| a.provider_asset_id == artifact.provider_asset_id);
+    let theirs = url
+        .to_ascii_lowercase()
+        .strip_prefix("https://github.com/")
+        .and_then(|rest| rest.strip_prefix(&source.repository.to_ascii_lowercase()))
+        .is_some_and(|rest| rest.starts_with("/releases/download/"));
+    if !published || !theirs {
+        return no("This is not a file from a published release. See the developer's page.");
+    }
     let Some(platform) = artifact
         .platform_claims
         .iter()
@@ -472,12 +276,16 @@ pub fn decide(offer: Offer<'_>, kind: HomebrewKind, artifact: &HomebrewArtifact)
         );
     };
     Decision::Allowed(Box::new(ApprovedDownload {
-        provider: provider.into(),
+        provider: GITHUB_PROVIDER_ID.into(),
         url,
         filename: artifact.filename.clone(),
         page: artifact.acquisition.source_page_url.clone(),
-        licence: licence.unwrap_or("none stated").into(),
-        basis,
+        licence: source.licence.unwrap_or("see the developer's page").into(),
+        basis: format!(
+            "The developer's own release. {} (checked {})",
+            source.evidence_says, source.checked_on
+        ),
+        evidence: source.evidence.into(),
         size: artifact.size_bytes,
         // Only SHA-256 is enforced by the transport; a weaker provider digest
         // is not turned into a blocker or a guarantee.
@@ -507,11 +315,7 @@ pub fn download(
         expected_hash: approved.expected.clone(),
         payload_filename: Some(approved.filename.clone()),
         // GitHub serves release files from its own storage host.
-        redirect_policy: if approved.provider == GITHUB_PROVIDER_ID {
-            ModRedirectPolicy::AllowHttpsHostChange
-        } else {
-            ModRedirectPolicy::HttpsOnly
-        },
+        redirect_policy: ModRedirectPolicy::AllowHttpsHostChange,
         max_redirects: MAX_REDIRECTS,
         allow_http_with_review: false,
     };

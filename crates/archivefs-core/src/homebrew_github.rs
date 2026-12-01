@@ -357,6 +357,8 @@ pub struct GithubRepositoryFacts {
     /// its own, which nobody has read.
     #[serde(default)]
     pub own_terms: bool,
+    #[serde(default)]
+    pub fork: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,6 +551,8 @@ impl<T: GithubTransport> GithubReleasesProvider<T> {
             html_url,
             spdx_id,
             own_terms,
+            // Not knowing counts as a copy.
+            fork: value.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
         })
     }
 
