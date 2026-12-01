@@ -22,6 +22,9 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - RetroArch export contains verified freeze cheats only, disabled by default.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
+- Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
+  the library game each belongs to and how that is known, and verified backup and export. Originals
+  are only read.
 - Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
   in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
   last and the archive or original floppy image is never written.
