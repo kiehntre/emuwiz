@@ -551,6 +551,12 @@ fn probing_an_amiga_setup_file_is_refused_on_the_page() {
         std::fs::write(&content, b"cdimage0=/prepared/game.cue\n").unwrap();
         let scratch_parent = folder.join("finder");
         std::fs::create_dir(&scratch_parent).unwrap();
+        // Private whatever the umask, as the scratch folder check requires.
+        std::fs::set_permissions(
+            &scratch_parent,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         app.mods
             .open_finder_page(GAME, || Availability::for_launch(&core, &[]))
             .unwrap();

@@ -85,7 +85,7 @@ const PROVIDER_REGION_TOKENS: &[&str] = &[
     "Singapore",
 ];
 
-fn recognized_region(token: &str) -> Option<&'static str> {
+pub(crate) fn recognized_region(token: &str) -> Option<&'static str> {
     PROVIDER_REGION_TOKENS
         .iter()
         .find(|region| region.eq_ignore_ascii_case(token))
@@ -105,7 +105,7 @@ const LANGUAGE_BASE_CODES: &[&str] = &[
 /// ISO-style language tags only: a base code from [`LANGUAGE_BASE_CODES`],
 /// optionally followed by one script/region suffix (`Pt-BR`, `Zh-Hans`,
 /// `Fr-CA`). Nothing else is a language.
-fn recognized_language(token: &str) -> Option<String> {
+pub(crate) fn recognized_language(token: &str) -> Option<String> {
     let mut parts = token.split('-');
     let base = parts.next()?;
     let code = LANGUAGE_BASE_CODES
@@ -129,7 +129,7 @@ fn recognized_language(token: &str) -> Option<String> {
     Some(language)
 }
 
-fn parse_revision_token(token: &str) -> Option<RevisionNumber> {
+pub(crate) fn parse_revision_token(token: &str) -> Option<RevisionNumber> {
     // Exactly `Rev <digits>[.<digits>][<letter>]`. Anything else ("Reversi"
     // in a title) is not evidence.
     let rest = token.strip_prefix("Rev ")?;

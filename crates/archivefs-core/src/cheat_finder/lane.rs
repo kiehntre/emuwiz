@@ -37,12 +37,14 @@ use super::script::Command;
 /// Only the child's exit status is looked at; nothing is sent to it.
 pub const IDLE_CHECK: Duration = Duration::from_millis(500);
 
-/// How long a close may take when RetroArch hangs: the two status round
-/// trips between the two `QUIT`s, the finder's `QUIT` wait, its one SIGTERM
-/// wait, the private bus's one SIGTERM wait, and a margin for the scratch
-/// folder (4 + 4 + 3 + 3 + 1 = 15 s).
+/// How long a close may take when RetroArch hangs: W2's put-back of
+/// changed values (its pause: one reply wait, since a hang breaks the link
+/// and every later write is then refused without waiting), the two status round trips
+/// between the two `QUIT`s, the finder's `QUIT` wait, its one SIGTERM wait,
+/// the private bus's one SIGTERM wait, and a margin for the scratch folder
+/// (2 + 4 + 4 + 3 + 3 + 1 = 17 s; the reply wait is 2 s).
 pub fn close_wait() -> Duration {
-    2 * DEFAULT_REPLY_TIMEOUT
+    3 * DEFAULT_REPLY_TIMEOUT
         + FinderLaunch::DEFAULT_QUIT_WAIT
         + FinderLaunch::DEFAULT_TERM_WAIT
         + BUS_TERM_WAIT
@@ -61,6 +63,14 @@ pub trait LaneSession {
     fn child_exited(&mut self) -> bool;
     /// The normal quit path.
     fn close(self) -> Reply;
+    /// W3: how long until a freeze tick is due (`None`: nothing held).
+    fn tick_due(&self) -> Option<Duration> {
+        None
+    }
+    /// W3: one freeze tick if due; a reply only when holding stopped.
+    fn tick(&mut self) -> Option<Reply> {
+        None
+    }
 }
 
 impl LaneSession for FinderRun {
@@ -78,6 +88,12 @@ impl LaneSession for FinderRun {
     }
     fn close(self) -> Reply {
         FinderRun::close(self)
+    }
+    fn tick_due(&self) -> Option<Duration> {
+        FinderRun::tick_due(self)
+    }
+    fn tick(&mut self) -> Option<Reply> {
+        FinderRun::tick(self)
     }
 }
 
@@ -110,6 +126,12 @@ pub enum LaneEvent {
         request: u64,
         result: Result<Reply, String>,
     },
+    /// W3: holding values stopped by itself between commands (a freeze tick
+    /// failed or was refused); every held value was released.
+    Notice {
+        session: u64,
+        reply: Reply,
+    },
     /// The session was closed through the normal quit path; `closing` says
     /// what happened to RetroArch and to the scratch folder.
     Ended {
@@ -125,6 +147,7 @@ impl LaneEvent {
             Self::Started { session, .. }
             | Self::StartFailed { session, .. }
             | Self::Answer { session, .. }
+            | Self::Notice { session, .. }
             | Self::Ended { session, .. } => *session,
         }
     }
@@ -145,6 +168,9 @@ pub enum Refused {
     Closing,
 }
 
+// One message at a time; a command keeps its (W5) file path inline so it
+// stays `Copy`, which makes this variant large on purpose.
+#[allow(clippy::large_enum_variant)]
 enum Msg {
     Run { request: u64, cmd: Command },
     Close,
@@ -343,6 +369,8 @@ impl FinderLane {
                 self.started = true;
                 Some(event)
             }
+            // W3: not an answer; never matched against a request.
+            LaneEvent::Notice { .. } => Some(event),
             LaneEvent::StartFailed { .. } | LaneEvent::Ended { .. } => {
                 self.ended = true;
                 self.waiting = None;
@@ -473,7 +501,9 @@ fn worker<S, F>(
             owned: run.owned_paths(),
         });
         loop {
-            match msgs.recv_timeout(IDLE_CHECK) {
+            // W3: freeze ticks run here, between requests, never during one.
+            let wait = run.tick_due().map_or(IDLE_CHECK, |d| d.min(IDLE_CHECK));
+            match msgs.recv_timeout(wait) {
                 Ok(Msg::Run { request, cmd }) => {
                     match catch_unwind(AssertUnwindSafe(|| run.run(&cmd))) {
                         Ok(result) => send(LaneEvent::Answer {
@@ -500,6 +530,9 @@ fn worker<S, F>(
                 Err(RecvTimeoutError::Timeout) => {
                     if run.child_exited() {
                         break EndReason::ChildExited;
+                    }
+                    if let Some(reply) = run.tick() {
+                        send(LaneEvent::Notice { session, reply });
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break EndReason::CallerGone,

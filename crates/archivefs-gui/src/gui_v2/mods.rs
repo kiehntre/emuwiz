@@ -512,7 +512,8 @@ fn finder_entry(ui: &mut egui::Ui, state: &ModsPageState, game: Option<i64>) -> 
     ui.strong("Cheat Finder");
     ui.label(
         "Find the place in memory that holds something you see in the game, like your \
-         lives. It only looks: nothing in the game, its saves or its settings is changed.",
+         lives. Searching only reads memory. On a Spectrum 48K you can then change one value \
+         at a time to prove it. Your game file, saves and settings are never changed.",
     );
     let label = if state.finder_game() == Some(id) {
         "Back to my search"

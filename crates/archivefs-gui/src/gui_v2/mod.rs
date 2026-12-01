@@ -85,6 +85,7 @@ mod netplay_preview;
 mod next_disc_guidance;
 mod nkit;
 mod onboarding;
+mod one_per_game;
 mod optical_compare;
 mod organisation;
 mod organise;
@@ -165,6 +166,7 @@ mod view_history_page;
 mod visual_pages;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
 use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageState};
@@ -400,6 +402,7 @@ pub(super) struct App {
     indices: Vec<usize>,
     filter: Filter,
     collections: collections::State,
+    one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     filter_generation: u64,
     filter_inflight: bool,
@@ -565,6 +568,7 @@ impl App {
                 archivefs_core::default_database_path().ok(),
                 context.clone(),
             ),
+            one_per_game: one_per_game::State::default(),
             game_rename: game_rename::State::default(),
             filter_generation: 0,
             filter_inflight: false,
@@ -1342,6 +1346,7 @@ impl App {
             classic_view: !self.simple.enabled,
             ui_scale: self.simple.ui_scale,
             collection_sort: self.collections.sort,
+            one_per_game: self.one_per_game.view,
         }
     }
 
@@ -1367,6 +1372,7 @@ impl App {
             }
             self.filter = preferences.filter;
             self.collections.sort = preferences.collection_sort;
+            self.one_per_game.view = preferences.one_per_game;
             self.filter_dirty = Some(Instant::now());
         }
         self.preferences_restored = true;
@@ -1639,6 +1645,13 @@ impl App {
                 "The preview was discarded because the organisation settings changed. Preview again.".into(),
             );
             return;
+        }
+        if matches!(
+            kind,
+            CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+        ) {
+            // Files may have moved, also when it stopped part way.
+            self.forget_zip_loose_results();
         }
         let previous_transaction_id = self
             .canonical_organisation
@@ -2177,6 +2190,7 @@ impl App {
         self.imagery.begin_frame(context);
         let library = self.library.clone();
         self.collections.poll(&library);
+        self.one_per_game.poll(&library);
         for _ in 0..32 {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
@@ -2345,7 +2359,11 @@ impl App {
                                         ),
                                         activity::Settled::Done,
                                     );
+                                    // A fresh check changes no file, so the ZIP
+                                    // results beside it still stand.
+                                    let zips = std::mem::take(&mut self.equiv.zips);
                                     self.forget_duplicate_results();
+                                    self.equiv.zips = zips;
                                     self.duplicate_report = Some(report);
                                 }
                                 Payload::ProblemSummary(summary) => {
@@ -2379,6 +2397,12 @@ impl App {
                                     self.canonical_organisation_history = organisations;
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
+                                }
+                                Payload::LooseChecksums(report) => {
+                                    self.loose_checksums_done(id, report)
+                                }
+                                Payload::ZipLooseScan(report) => {
+                                    self.zip_loose_scan_done(id, *report)
                                 }
                                 Payload::EquivalentScan(scan) => self.equivalent_scan_done(*scan),
                                 Payload::EquivalentApplied(record) => {
@@ -2510,6 +2534,7 @@ impl App {
                                 .is_some_and(|job| job.id == id)
                             {
                                 self.canonical_organisation_job = None;
+                                self.forget_zip_loose_results();
                             }
                             if self.environment_job == Some(id) {
                                 self.environment_job = None;
@@ -2561,6 +2586,7 @@ impl App {
                                 // Untracked jobs share id 0; the flag says ours was out.
                                 self.missing_receipts_failed();
                             }
+                            self.zip_loose_scan_failed(id, &error);
                             if self.equiv.job == Some(id) {
                                 self.equivalent_failed(&error);
                             }
@@ -2582,8 +2608,17 @@ impl App {
                                 self.romm_library.refresh_baseline = None;
                                 self.romm_library.operation_error = Some(error.clone());
                             }
-                            self.detail_failed = self.detail_pending.take();
-                            self.filter_inflight = false;
+                            // The ZIP check runs beside the other commands: its end says
+                            // nothing about a detail or a filter still on its way.
+                            if !self
+                                .activity
+                                .jobs
+                                .get(&id)
+                                .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
+                            {
+                                self.detail_failed = self.detail_pending.take();
+                                self.filter_inflight = false;
+                            }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.

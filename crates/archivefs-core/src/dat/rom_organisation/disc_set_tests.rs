@@ -1597,3 +1597,407 @@ mod never_split {
         );
     }
 }
+
+/// #540: a moved disc set taken apart by hand, then put right, is undone
+/// without help from the command line.
+mod put_right_by_hand {
+    use super::*;
+
+    struct Set {
+        lib: Lib,
+        tx: RenameTransaction,
+        /// The disc handled by hand: where it was, and where Apply put it.
+        old: PathBuf,
+        new: PathBuf,
+        sources: Vec<PathBuf>,
+    }
+
+    fn scan(lib: &mut Lib) {
+        let config = crate::Config {
+            configured_source_roots: None,
+            source_folders: vec![lib.root.clone()],
+            mount_root: lib.temp.path().join("mount"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        crate::scan_and_persist(&mut lib.db, &config, "test").unwrap();
+    }
+
+    fn moved_set() -> Set {
+        let mut lib = Lib::new();
+        let m3u = lib.file(
+            "Saga.m3u",
+            "#EXTM3U\nSaga (Disc 1).chd\nSaga (Disc 2).chd\n",
+        );
+        let one = lib.game("Saga (Disc 1).chd", "disc one", "PSX");
+        let two = lib.game("Saga (Disc 2).chd", "disc two", "PSX");
+        // As in a real library: every file was scanned before it was moved.
+        scan(&mut lib);
+        let plan = lib.preview(OrganisationMode::MoveRealFile, &[&m3u, &one, &two]);
+        let new = plan
+            .entries
+            .iter()
+            .find(|entry| entry.source_path == one)
+            .unwrap()
+            .destination_path
+            .clone();
+        let tx = lib.apply(&plan, &all_of(&plan)).unwrap();
+        assert_eq!(tx.state, TransactionState::Applied);
+        scan(&mut lib);
+        Set {
+            lib,
+            tx,
+            old: one.clone(),
+            new,
+            sources: vec![m3u, one, two],
+        }
+    }
+
+    /// As [`Lib::undo`], from the journal, keeping a refusal.
+    fn undo(set: &mut Set) -> Result<RollbackResult, String> {
+        let path =
+            crate::dat::rename_apply::journal_path(&set.lib.journal(), &set.tx.transaction_id)
+                .unwrap();
+        set.tx = crate::dat::rename_apply::read_journal(&path).unwrap();
+        let before = set.tx.clone();
+        let result = rollback_organisation_transaction(
+            &mut set.tx,
+            &set.lib.journal(),
+            &AtomicBool::new(false),
+            &set.lib.root,
+        )
+        .map(|outcome| outcome.rollback.result);
+        if result.is_err() {
+            assert_eq!(set.tx, before, "a refused Undo starts nothing");
+            assert_eq!(
+                crate::dat::rename_apply::read_journal(&path).unwrap(),
+                before,
+                "and leaves the journal as it was"
+            );
+        }
+        result
+    }
+
+    /// The disc goes back by hand, a scan sees it there, and it returns to
+    /// where Apply put it. The library is not scanned again yet.
+    fn out_and_back(set: &mut Set) {
+        std::fs::rename(&set.new, &set.old).unwrap();
+        scan(&mut set.lib);
+        let split = undo(set).unwrap_err();
+        assert!(split.contains("Undo cannot start yet"), "{split}");
+        assert!(split.contains("kept with its disc set"), "{split}");
+        std::fs::rename(&set.old, &set.new).unwrap();
+    }
+
+    fn leftover(set: &Set) -> i64 {
+        set.lib
+            .sql()
+            .query_row(
+                "SELECT id FROM archives WHERE absolute_path_cached=?1 AND last_verified_missing_at IS NOT NULL",
+                [std::os::unix::ffi::OsStrExt::as_bytes(set.old.as_os_str())],
+                |row| row.get(0),
+            )
+            .expect("the scan left a missing entry at the original path")
+    }
+
+    #[test]
+    fn undo_works_after_the_file_is_put_back_and_scanned() {
+        let mut set = moved_set();
+        let game = set.lib.id(&set.new);
+        out_and_back(&mut set);
+        // Put back, but the library has not looked since.
+        let unscanned = undo(&mut set).unwrap_err();
+        assert!(unscanned.contains("scan its game folder"), "{unscanned}");
+        assert!(!unscanned.contains("Query returned no rows"), "{unscanned}");
+        scan(&mut set.lib);
+        let left = leftover(&set);
+        // Everything the person saved for the game, and for another game.
+        set.lib.db.set_manual_platform(game, "PSX").unwrap();
+        favourite(&set, game);
+        let other = other_game(&mut set);
+        favourite(&set, other);
+        let saved = saved_rows(&set);
+        assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
+        assert_eq!(saved_rows(&set), saved, "no saved row changed");
+        assert_eq!(
+            place(&set, left),
+            (set.new.clone(), true),
+            "the leftover entry is kept, still missing"
+        );
+        for path in &set.sources {
+            assert!(path.exists(), "{path:?} not back");
+        }
+        assert_eq!(set.lib.id(&set.old), game, "the game keeps its own entry");
+        let rows: i64 = set
+            .lib
+            .sql()
+            .query_row(
+                "SELECT COUNT(*) FROM archives WHERE absolute_path_cached=?1",
+                [std::os::unix::ffi::OsStrExt::as_bytes(set.old.as_os_str())],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Organising again: only the set whose place the kept entry holds is
+        // refused, in plain words; an unrelated game still moves.
+        let other_path = set.lib.root.join("incoming/psx/Elsewhere.chd");
+        assert!(other_path.is_file());
+        let mut again: Vec<&Path> = set.sources.iter().map(PathBuf::as_path).collect();
+        again.push(&other_path);
+        let plan = set.lib.preview(OrganisationMode::MoveRealFile, &again);
+        let entry = |path: &Path| plan.entries.iter().find(|e| e.source_path == path).unwrap();
+        for path in &set.sources {
+            assert_eq!(entry(path).status, OrganisationStatus::Blocked, "{path:?}");
+        }
+        let why = entry(&set.old).reason.clone().unwrap();
+        assert!(why.contains(&format!("missing entry (id {left})")), "{why}");
+        assert_eq!(entry(&other_path).status, OrganisationStatus::Suggested);
+        set.lib.apply(&plan, &all_of(&plan)).unwrap();
+        assert!(!other_path.exists() && set.old.exists());
+        assert_eq!(place(&set, left), (set.new.clone(), true), "still kept");
+    }
+
+    fn place(set: &Set, id: i64) -> (PathBuf, bool) {
+        set.lib
+            .sql()
+            .query_row(
+                "SELECT absolute_path_cached,last_verified_missing_at IS NOT NULL FROM archives WHERE id=?1",
+                [id],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?)),
+            )
+            .map(|(path, missing)| {
+                let path = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path);
+                (PathBuf::from(path), missing)
+            })
+            .unwrap()
+    }
+
+    fn other_game(set: &mut Set) -> i64 {
+        let path = set.lib.game("Elsewhere.chd", "another game", "PSX");
+        set.lib.id(&path)
+    }
+
+    fn favourite(set: &Set, id: i64) {
+        set.lib
+            .sql()
+            .execute_batch(&format!(
+                "INSERT INTO game_collection_items(collection_id,archive_id,archive_created_at,source_folder_id,relative_path,absolute_path,title,added_at)\
+                 SELECT (SELECT id FROM game_collections WHERE kind='favourites'),id,created_at,source_folder_id,relative_path,absolute_path_cached,'T','t' FROM archives WHERE id={id}"
+            ))
+            .unwrap();
+    }
+
+    /// Every row of every table but the ones Undo itself moves, and the
+    /// counter a trigger raises whenever a library entry changes.
+    fn saved_rows(set: &Set) -> std::collections::BTreeMap<String, Vec<String>> {
+        let sql = set.lib.sql();
+        let tables: Vec<String> = sql
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('archives','scan_fingerprints','catalogue_health_epoch')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut stmt = sql.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+                let n = stmt.column_count();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |r| {
+                        (0..n)
+                            .map(|i| r.get_ref(i).map(|v| format!("{v:?}")))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(|v| v.join("|"))
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// The journal's record lets a roll-forward, and recovery after a crash,
+    /// put both entries exactly where they belong; without it, neither may.
+    #[test]
+    fn the_exchange_is_reversible_and_recovery_accepts_only_the_recorded_entry() {
+        use crate::database::organisation_paths::{begin, begin_undo, leftover::EXCHANGE_KEY};
+        let mut set = moved_set();
+        let game = set.lib.id(&set.new);
+        out_and_back(&mut set);
+        scan(&mut set.lib);
+        let left = leftover(&set);
+        let path =
+            crate::dat::rename_apply::journal_path(&set.lib.journal(), &set.tx.transaction_id)
+                .unwrap();
+        let tx = crate::dat::rename_apply::read_journal(&path).unwrap();
+        let mut entry = tx
+            .entries
+            .iter()
+            .find(|entry| entry.destination_path == set.new)
+            .unwrap()
+            .clone();
+        let before = (place(&set, game), place(&set, left));
+
+        assert!(
+            begin(&entry, true, false).is_err(),
+            "nothing would journal it"
+        );
+        let undo = begin_undo(&entry).unwrap().unwrap();
+        let record = undo.exchange().unwrap();
+        undo.commit().unwrap();
+        let exchanged = (place(&set, game), place(&set, left));
+        assert_eq!(
+            exchanged,
+            ((set.old.clone(), false), (set.new.clone(), true))
+        );
+        // A later move to that place is refused, and says what is there.
+        let later = begin(&entry, false, false).err().expect("not recorded");
+        for part in [
+            format!("missing entry (id {left})"),
+            set.new.display().to_string(),
+            "Choose another name or folder".into(),
+        ] {
+            assert!(later.contains(&part), "{part} not in {later}");
+        }
+        assert!(begin(&entry, true, true).is_err(), "not recorded");
+        entry.unknown.insert(EXCHANGE_KEY.into(), record);
+        // What a person saves for that entry meanwhile never blocks recovery.
+        favourite(&set, left);
+        let recovered = begin(&entry, true, true).unwrap().unwrap();
+        assert!(recovered.already());
+        recovered.commit().unwrap();
+        assert_eq!((place(&set, game), place(&set, left)), exchanged);
+        begin(&entry, false, false)
+            .unwrap()
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!((place(&set, game), place(&set, left)), before);
+        // Recovery may stamp the move later than the entry: still the same one.
+        set.lib
+            .sql()
+            .execute(
+                "DELETE FROM game_collection_items WHERE archive_id=?1",
+                [left],
+            )
+            .unwrap();
+        entry.applied_at_unix = entry.applied_at_unix.map(|at| at + 1_000_000);
+        assert!(begin_undo(&entry).is_ok());
+        entry.unknown.remove(EXCHANGE_KEY);
+        assert!(begin_undo(&entry).is_err());
+    }
+
+    /// A refusal first met between the check and the move keeps the whole set
+    /// together, and never stops an unrelated game of the same operation.
+    #[test]
+    fn a_refused_member_keeps_its_set_whole_and_the_rest_is_undone() {
+        let mut lib = Lib::new();
+        let m3u = lib.file(
+            "Saga.m3u",
+            "#EXTM3U\nSaga (Disc 1).chd\nSaga (Disc 2).chd\n",
+        );
+        let one = lib.game("Saga (Disc 1).chd", "disc one", "PSX");
+        let two = lib.game("Saga (Disc 2).chd", "disc two", "PSX");
+        let single = lib.game("Single.chd", "single game", "PSX");
+        scan(&mut lib);
+        let plan = lib.preview(OrganisationMode::MoveRealFile, &[&m3u, &one, &two, &single]);
+        let mut tx = lib.apply(&plan, &all_of(&plan)).unwrap();
+        let disc = tx
+            .entries
+            .iter()
+            .position(|e| e.source_path == one)
+            .unwrap();
+        // The library no longer lists disc one where Apply put it.
+        lib.sql()
+            .execute(
+                "UPDATE archives SET last_verified_missing_at='2026-01-01T00:00:00Z' WHERE absolute_path_cached=?1",
+                [std::os::unix::ffi::OsStrExt::as_bytes(
+                    tx.entries[disc].destination_path.as_os_str(),
+                )],
+            )
+            .unwrap();
+        let outcome = rollback_organisation_transaction(
+            &mut tx,
+            &lib.journal(),
+            &AtomicBool::new(false),
+            &lib.root,
+        )
+        .unwrap();
+        assert_ne!(outcome.rollback.result, RollbackResult::FullyRolledBack);
+        assert!(single.exists(), "the unrelated game went back");
+        for old in [&m3u, &one, &two] {
+            assert!(!old.exists(), "{old:?} left its set");
+        }
+    }
+
+    #[test]
+    fn a_leftover_entry_that_is_someones_favourite_refuses_undo() {
+        let mut set = moved_set();
+        out_and_back(&mut set);
+        scan(&mut set.lib);
+        let id = leftover(&set);
+        favourite(&set, id);
+        let saved = saved_rows(&set);
+        let refused = undo(&mut set).unwrap_err();
+        assert!(refused.contains("game_collection_items"), "{refused}");
+        assert_eq!(leftover(&set), id);
+        assert_eq!(saved_rows(&set), saved);
+        assert!(set.new.exists() && !set.old.exists(), "no file moved");
+    }
+
+    #[test]
+    fn an_entry_older_than_the_move_refuses_undo() {
+        let mut set = moved_set();
+        out_and_back(&mut set);
+        scan(&mut set.lib);
+        let id = leftover(&set);
+        set.lib
+            .sql()
+            .execute(
+                "UPDATE archives SET created_at='2001-01-01T00:00:00Z' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        let refused = undo(&mut set).unwrap_err();
+        assert!(refused.contains("before this file was moved"), "{refused}");
+        assert_eq!(leftover(&set), id);
+        assert!(set.new.exists() && !set.old.exists(), "no file moved");
+    }
+
+    #[test]
+    fn a_leftover_entry_with_the_persons_own_choice_is_never_removed() {
+        let mut set = moved_set();
+        out_and_back(&mut set);
+        scan(&mut set.lib);
+        let id = leftover(&set);
+        set.lib.db.set_manual_platform(id, "PSX").unwrap();
+        let refused = undo(&mut set).unwrap_err();
+        assert!(
+            refused.contains("information saved for that entry")
+                && refused.contains(&format!("(id {id})")),
+            "{refused}"
+        );
+        assert_eq!(leftover(&set), id);
+        assert!(set.new.exists() && !set.old.exists(), "no file moved");
+    }
+
+    #[test]
+    fn a_leftover_entry_for_a_different_file_is_never_removed() {
+        let mut set = moved_set();
+        out_and_back(&mut set);
+        scan(&mut set.lib);
+        let id = leftover(&set);
+        set.lib
+            .sql()
+            .execute("UPDATE archives SET size_bytes=999 WHERE id=?1", [id])
+            .unwrap();
+        let refused = undo(&mut set).unwrap_err();
+        assert!(refused.contains("a different file"), "{refused}");
+        assert_eq!(leftover(&set), id);
+        assert!(set.new.exists() && !set.old.exists(), "no file moved");
+    }
+}
