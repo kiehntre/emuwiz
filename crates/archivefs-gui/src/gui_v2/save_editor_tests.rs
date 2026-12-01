@@ -1,4 +1,7 @@
 use super::*;
+use archivefs_core::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider,
+};
 use std::fs;
 
 /// A Zelda save built from the documented layout: file 1, three hearts.
@@ -381,6 +384,14 @@ fn red() -> Vec<u8> {
     save
 }
 
+struct Closed;
+
+impl QuiescenceProvider for Closed {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Closed
+    }
+}
+
 #[test]
 fn an_untried_release_is_replaced_only_after_a_tick() {
     let mut scene = scene();
@@ -392,14 +403,19 @@ fn an_untried_release_is_replaced_only_after_a_tick() {
     let result = document.set("money", &Value::Number(5));
     scene.state.edited(result);
     assert!(visible(&mut scene).contains("Can be edited, not fully tested"));
-    let confirm = |scene: &mut Scene| {
-        scene.state.preview(&scene.ctx.clone());
-        wait(scene);
-        assert!(scene.state.prepared.is_some(), "{:?}", scene.state.message);
-        assert!(!scene.state.accepts_untried, "ticked anew each time");
-        assert!(visible(scene).contains("was not fully tested. Replace my save anyway"));
-    };
-    confirm(&mut scene);
+    scene.state.accepts_untried = true;
+    scene.state.preview(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(!scene.state.accepts_untried, "ticked anew each time");
+    // Whether an emulator runs on this machine is not the point here.
+    let opened = scene.state.opened.as_ref().unwrap();
+    let dirs = scene.state.dirs().unwrap();
+    let prepared = commit::prepare(opened, &scene.state.found, &dirs, &Closed).unwrap();
+    scene.state.prepared = Some(Box::new(prepared));
+    assert!(
+        visible(&mut scene)
+            .contains("Blue in other languages was not fully tested. Replace my save anyway")
+    );
     scene.state.apply(&scene.ctx.clone());
     wait(&mut scene);
     let (notice, text) = scene.state.message.clone().unwrap();
@@ -407,4 +423,26 @@ fn an_untried_release_is_replaced_only_after_a_tick() {
     assert!(text.contains("was not accepted"), "{text}");
     assert_eq!(fs::read(&scene.save).unwrap(), red());
     wait(&mut scene);
+}
+
+#[test]
+fn a_value_no_game_has_shown_is_labelled_before_and_after_the_edit() {
+    let mut scene = scene();
+    fs::write(&scene.save, red()).unwrap();
+    read(&mut scene);
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let usa = release::chosen(document, "usa");
+    document.identify(usa).unwrap();
+    let marks = |scene: &mut Scene| visible(scene).matches(UNSEEN).count();
+    assert_eq!(marks(&mut scene), 1, "the Game Corner coins");
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let result = document.set("coins", &Value::Number(5));
+    scene.state.edited(result);
+    assert_eq!(marks(&mut scene), 2, "and their proposed value");
+    let opened = scene.state.opened.as_ref().unwrap();
+    let changes = opened.document.changes();
+    assert_eq!(
+        untried_consent(None, &changes),
+        "Game Corner coins was not fully tested. Replace my save anyway"
+    );
 }

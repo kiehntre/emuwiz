@@ -935,6 +935,22 @@ fn edit_scratch_saves() {
             );
         }
         commit::export(&opened, &folder.join(format!("{name}.edited.srm"))).unwrap();
+        // The same edit, as a replacement with its backup and Undo, on a copy.
+        let closed = Says(EmulatorQuiescence::Closed);
+        let scene = scene();
+        fs::write(&scene.save, opened.document.original()).unwrap();
+        opened.path = scene.save.clone();
+        if opened.document.export_only() {
+            continue;
+        }
+        let found = commit::find(&scene.roots);
+        let mut prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+        prepared.accept();
+        let applied = commit::apply(&prepared, &scene.dirs, 1000, &closed).unwrap();
+        assert!(fs::read(&scene.save).unwrap() == opened.document.working());
+        commit::undo(&applied.receipt, &closed).unwrap();
+        assert!(fs::read(&scene.save).unwrap() == opened.document.original());
+        println!("{name}: replaced, undone, original bytes back");
     }
 }
 

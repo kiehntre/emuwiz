@@ -27,6 +27,8 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
     whose own saves were not tested, but which is known to keep the same save, is marked so: an
     edited copy is the first choice, and replacing the save takes an extra tick. Any other release
     is shown or refused, with the reason.
+  - A value whose edit was not seen in the game itself is labelled, and replacing a save with it
+    changed takes the same tick.
   - Pokémon saves whose player name has accented letters or signs are recognised.
   - This also covers the games it already knew. If one of their saves is not recognised by itself,
     choose its release once.

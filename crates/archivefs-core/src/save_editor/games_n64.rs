@@ -184,7 +184,7 @@ pub(super) static SUPER_MARIO_64: Definition = Definition {
     ],
     releases: &[
         tested("usa", "USA", Code::Cart("NSME", 0), "Super Mario 64 (USA)"),
-        loaded(
+        tested(
             "europe",
             "Europe",
             Code::Cart("NSMP", 0),
@@ -1445,7 +1445,7 @@ pub(super) static MAJORAS_MASK: Definition = Definition {
             Code::Cart("NZSE", 0),
             "Legend of Zelda, The - Majora's Mask (USA)",
         ),
-        loaded(
+        tested(
             "europe",
             "Europe",
             Code::Cart("NZSP", 0),
