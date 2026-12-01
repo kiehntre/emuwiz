@@ -92,7 +92,7 @@ pub(super) struct State {
     opened: Option<Box<Opened>>,
     /// The file that could not be opened, to look at or copy unchanged.
     unopened: Option<(PathBuf, Vec<u8>)>,
-    /// Why the release could not be found automatically.
+    /// Why the release could not be found, beside the choice itself.
     release_note: Option<String>,
     /// The person's choice of release, while EmuWiz reads its own change back.
     kept: Option<release::Identified>,
@@ -345,7 +345,8 @@ impl State {
                             let _ = opened.document.identify(Some(chosen));
                         }
                         self.opened = Some(opened);
-                        self.release_note = note;
+                        self.release_note =
+                            note.map(|note| format!("Not found automatically: {note}."));
                     }
                     Err(Unopened { why, bytes }) => {
                         self.opened = None;
@@ -417,8 +418,7 @@ impl State {
             Outcome::Rom(result) => match result {
                 Ok(identified) => self.identify(Some(identified)),
                 Err(error) => {
-                    let text = format!("That ROM does not settle it: {error}.");
-                    self.message = Some((Notice::NotDone, text));
+                    self.release_note = Some(format!("That ROM does not settle it: {error}."));
                 }
             },
             Outcome::Exported(what, result) => {
@@ -631,8 +631,9 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     });
     if let Some(known) = identified {
         ui.label(egui::RichText::new(format!("{}, {}", known.release.name, known.how())).small());
-    } else if let Some(note) = &state.release_note {
-        ui.label(egui::RichText::new(format!("Not found automatically: {note}.")).small());
+    }
+    if let Some(note) = &state.release_note {
+        ui.colored_label(theme::warning(ui), note);
     }
     if standing.can_edit {
         ui.label(egui::RichText::new(&standing.text).small());
