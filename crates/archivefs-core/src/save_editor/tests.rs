@@ -1905,3 +1905,49 @@ fn the_first_pokemon_settles_only_an_unclear_name() {
         );
     }
 }
+
+/// The Minish Cap keeps a second copy of each file as a header (with the
+/// checksum) and its data. Both halves follow an edit, or neither does.
+#[test]
+fn a_second_copy_is_updated_whole_or_not_at_all() {
+    // Bytes are stored reversed in groups of eight.
+    let place = |at: usize| at ^ 7;
+    let backup = |save: &[u8]| -> Vec<u8> {
+        (0x1030..0x1040)
+            .chain(0x1080..0x1580)
+            .map(|at| save[place(at)])
+            .collect()
+    };
+    let edited = |damage: Option<usize>| {
+        let mut save = minish();
+        if let Some(at) = damage {
+            save[place(at)] ^= 0x40;
+        }
+        let mut document = open(save.clone()).unwrap();
+        document.set("file1.rupees", &number(55)).unwrap();
+        (backup(&save), backup(document.working()), document)
+    };
+    // Both halves matched: the second copy follows and stays valid.
+    let (before, after, document) = edited(None);
+    assert_ne!(before, after);
+    let primary: Vec<u8> = (0x30..0x40)
+        .chain(0x80..0x580)
+        .map(|at| document.working()[place(at)])
+        .collect();
+    assert_eq!(after, primary);
+    // A header byte outside the checksum, or a data byte, differed: the second
+    // copy keeps every byte, so a valid one stays valid.
+    for at in [0x1038, 0x1500] {
+        let (before, after, _) = edited(Some(at));
+        assert_eq!(before, after, "{at:#x}");
+    }
+    // Repairing follows the same rule.
+    for at in [0x1038, 0x1500] {
+        let mut save = minish();
+        save[place(at)] ^= 0x40;
+        let mut fixed = save.clone();
+        fixed[place(0x140)] ^= 1;
+        games_gba::MINISH_CAP.repair(&save, &mut fixed);
+        assert_eq!(backup(&save), backup(&fixed), "{at:#x}");
+    }
+}

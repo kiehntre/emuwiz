@@ -582,9 +582,14 @@ impl SaveFormat for Definition {
             for sum in (self.sums)(&view, slot) {
                 put(&mut view, sum.at, &sum.expected);
             }
-            for copy in (self.copies)(slot) {
-                let to = copy.to..copy.to + copy.from.len();
-                if before.view[copy.from.clone()] == before.view[to] {
+            // The parts of a second copy belong together (a header holds the
+            // checksum of its data), so all of them follow or none does.
+            let copies = (self.copies)(slot);
+            let matched = copies.iter().all(|copy| {
+                before.view[copy.from.clone()] == before.view[copy.to..copy.to + copy.from.len()]
+            });
+            if matched {
+                for copy in copies {
                     view.copy_within(copy.from, copy.to);
                 }
             }
