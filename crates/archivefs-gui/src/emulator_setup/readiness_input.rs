@@ -3,7 +3,9 @@
 //! the same code serves the selected game (borrowing the app) and any later
 //! caller that supplies its own immutable snapshots.
 
+use super::media_checks::{self, Checked};
 use crate::*;
+use archivefs_core::launch::unverified_media::MediaSystemEvidence;
 
 use super::controller::disc_files_diagnostic;
 use super::profile_resolution::ppsspp::PpssppResolutionInputs;
@@ -51,6 +53,13 @@ pub(crate) struct ReadinessSources<'a> {
     /// readiness card may ask for `Shown`; everything that can lead to a
     /// launch asks for `Fresh` (see `firmware_answers`).
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
+}
+
+/// The file's own bytes could not be checked: nothing is started on that.
+fn not_checked(why: &'static str) -> launch_readiness_page::LaunchReadinessInput {
+    launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
+        launch_readiness_page::IdentityUnknownReason::FileNotChecked(why),
+    )
 }
 
 impl ReadinessSources<'_> {
@@ -394,6 +403,17 @@ impl ReadinessSources<'_> {
             // copy confers no system or identity; a folder-only system still
             // needs the person's confirmation below.
             prepared_copy = crate::emulator_setup::prepared_media::for_game(path, hint.as_deref());
+            // The reasons below depend on what the archive holds.
+            if let Some(system) = hint
+                .as_deref()
+                .and_then(archivefs_core::canonical_platform_for_alias)
+            {
+                match media_checks::mounted(path, system) {
+                    Checked::Known(_) => {}
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
             // A format EmuWiz explicitly does not start from here (Amiga HDF
             // and IPF, unsupported archives, cartridge formats the system's
             // check does not read) stays unsupported: the unverified lane
@@ -420,7 +440,7 @@ impl ReadinessSources<'_> {
                 let source = (catalogued.as_deref() == Some(hint.as_str()))
                     .then(|| (self.platform_source)(path))
                     .flatten();
-                use crate::emulator_setup::unverified_media::Outcome;
+                use crate::emulator_setup::unverified_media::{self, Outcome};
                 // The try and the remembered choice belong to the library
                 // file; for a prepared copy only its own system applies.
                 let own_system = |system: Option<&'static str>| {
@@ -475,34 +495,38 @@ impl ReadinessSources<'_> {
                             },
                         );
                     }
-                    Outcome::NotApplicable => {
-                        if system_unknown
-                            && !crate::emulator_setup::unverified_media::trial_systems(
-                                path,
-                                None,
-                                &|system| {
-                                    archivefs_core::launch::planning::retroarch_core_installed_for(
-                                        system,
-                                        retroarch_environment,
-                                    )
-                                },
-                            )
-                            .is_empty()
-                        {
+                    Outcome::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Outcome::NotChecked(why) => return not_checked(why),
+                    Outcome::NotApplicable if system_unknown => {
+                        let offered =
+                            match unverified_media::checked_trial_systems(path, None, &|system| {
+                                archivefs_core::launch::planning::retroarch_core_installed_for(
+                                    system,
+                                    retroarch_environment,
+                                )
+                            }) {
+                                Ok(systems) => !systems.is_empty(),
+                                Err(Outcome::NotChecked(why)) => return not_checked(why),
+                                Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                            };
+                        let pico = archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM;
+                        if offered {
                             lane_reason =
                                 Some(launch_readiness_page::IdentityUnknownReason::SystemUnknown);
-                        } else if system_unknown
-                            && archivefs_core::launch::unverified_media::is_sega_pico_rom(path)
-                        {
+                        } else if match media_checks::system(path, pico) {
+                            Checked::Known(media) => media == MediaSystemEvidence::Agrees,
+                            Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                            Checked::Failed(why) => return not_checked(why),
+                        } {
                             // The header names the Pico and rules out every
                             // other system: say so instead of a generic
                             // "choose a system" (owner ruling 2026-11-10).
-                            lane_reason =
-                                Some(launch_readiness_page::IdentityUnknownReason::NoLaunchRoute(
-                                    archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM,
-                                ));
+                            lane_reason = Some(
+                                launch_readiness_page::IdentityUnknownReason::NoLaunchRoute(pico),
+                            );
                         }
                     }
+                    Outcome::NotApplicable => {}
                 }
             }
         }
@@ -515,18 +539,20 @@ impl ReadinessSources<'_> {
             && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
             && let Some(recorded) =
                 archivefs_core::canonical_platform_for_alias(&resolved.platform_id)
-            && let archivefs_core::launch::unverified_media::MediaSystemEvidence::Contradicts(
-                content,
-            ) = archivefs_core::launch::unverified_media::media_system_evidence_cached(
-                path, recorded,
-            )
         {
-            return LaunchReadinessInput::IdentityUnknown(
-                launch_readiness_page::IdentityUnknownReason::MediaConflict {
-                    recorded: archivefs_core::platform::display_name_for(recorded),
-                    content: archivefs_core::platform::display_name_for(content),
-                },
-            );
+            match media_checks::system(path, recorded) {
+                Checked::Known(MediaSystemEvidence::Contradicts(content)) => {
+                    return LaunchReadinessInput::IdentityUnknown(
+                        launch_readiness_page::IdentityUnknownReason::MediaConflict {
+                            recorded: archivefs_core::platform::display_name_for(recorded),
+                            content: archivefs_core::platform::display_name_for(content),
+                        },
+                    );
+                }
+                Checked::Known(_) => {}
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            }
         }
         match identity_status {
             archivefs_core::launch::CanonicalIdentityStatus::Unknown => {
@@ -652,10 +678,7 @@ impl ReadinessSources<'_> {
             && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
                 &identity_status
             && let Some(path) = focused
-            && archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
-                path,
-                &resolved.platform_id,
-            )
+            && media_checks::cartridge_may_fit(path, &resolved.platform_id) == Checked::Known(true)
         {
             // The same extraction for a zipped cartridge the unverified lane
             // resolved (a try, a remembered or a saved choice): staging still
@@ -673,12 +696,31 @@ impl ReadinessSources<'_> {
             && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
                 &identity_status
             && let Some(path) = focused
-            && archivefs_core::archive_mount_stage::mounted_member_fits(path, &resolved.platform_id)
-                == Some(true)
+            && media_checks::mounted(path, &resolved.platform_id) == Checked::Known(Some(true))
         {
             // Not extracted at all: Play mounts the archive read-only for as
             // long as the emulator runs, with the same click-time checks.
             content = archivefs_core::launch::launch_content_ref_for_mounted_archive(path);
+        }
+
+        // Whether an archive's game can be staged or mounted decides what
+        // would be started; until that is known there is no plan to show.
+        if (content.requires_mount || content.resolved_path.is_none())
+            && identity_unverified.is_some()
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && let Some(path) = focused
+        {
+            for asked in [
+                media_checks::cartridge(path, &resolved.platform_id),
+                media_checks::mounted(path, &resolved.platform_id),
+            ] {
+                match asked {
+                    Checked::Known(_) => {}
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
         }
 
         if let Some((_, selected_content)) = flycast_inputs {
@@ -1975,7 +2017,7 @@ pub(crate) fn identity_unknown_reason(
     if let (Some(path), Some(system)) = (
         focused,
         hint.and_then(archivefs_core::canonical_platform_for_alias),
-    ) && archivefs_core::archive_mount_stage::mounted_member_fits(path, system) == Some(true)
+    ) && super::media_checks::mounted(path, system) == Checked::Known(Some(true))
     {
         return Reason::NotConfirmed;
     }

@@ -193,10 +193,21 @@ fn cached_dual_cartridge(context: &egui::Context, path: &Path) -> NativeWorkflow
         report: Box::new(report),
         hasheous: HasheousState::Idle,
     };
+    // Nothing is offered until the file's own bytes have been checked, off
+    // this thread; then the plan appears by itself.
     assert!(matches!(
         workflows.launch_input(),
-        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
     ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(
+        workflows.launch_input(),
+        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+    ) {
+        assert!(std::time::Instant::now() < deadline, "never checked");
+        crate::emulator_setup::media_checks::poll(context);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     workflows
 }
 

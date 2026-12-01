@@ -386,7 +386,8 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
         | IdentityUnknownReason::UnsupportedFormat(_)
         | IdentityUnknownReason::AmigaHardDisk
         | IdentityUnknownReason::AmigaIpf
-        | IdentityUnknownReason::NoLaunchRoute(_)) => base(
+        | IdentityUnknownReason::NoLaunchRoute(_)
+        | IdentityUnknownReason::FileNotChecked(_)) => base(
             ReadinessPresentationState::Blocked,
             &match reason {
                 IdentityUnknownReason::NoIdentityCheck(system) => {

@@ -174,6 +174,9 @@ pub(crate) enum IdentityUnknownReason {
         recorded: &'static str,
         content: &'static str,
     },
+    /// The file could not be read to check it (why). Nothing is known about
+    /// it, so nothing is started; a recheck tries again.
+    FileNotChecked(&'static str),
 }
 
 impl IdentityUnknownReason {
@@ -200,7 +203,8 @@ impl IdentityUnknownReason {
             | Self::UnsupportedFormat(_)
             | Self::AmigaHardDisk
             | Self::AmigaIpf
-            | Self::NoLaunchRoute(_) => Some(self.banner_body()),
+            | Self::NoLaunchRoute(_)
+            | Self::FileNotChecked(_) => Some(self.banner_body()),
             _ => None,
         }
     }
@@ -236,6 +240,9 @@ impl IdentityUnknownReason {
             Self::MediaConflict { recorded, content } => format!(
                 "This game is recorded as {recorded}, but the file's own header says {content}. EmuWiz will not start it as {recorded}. Change the system on the identity screen."
             ),
+            Self::FileNotChecked(why) => format!(
+                "EmuWiz could not check this game's file: {why}. Press Retry readiness check to try again."
+            ),
         }
     }
 
@@ -252,6 +259,7 @@ impl IdentityUnknownReason {
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
+            Self::FileNotChecked(_) => "Could not check this game's file",
         }
     }
 
@@ -303,6 +311,7 @@ impl IdentityUnknownReason {
                  this unchanged file. Neither sets the game's system or identifies the game; \
                  choose the system permanently on the identity screen for that.".into()
             }
+            Self::FileNotChecked(_) => self.blocker_text(),
             Self::NoLaunchRoute(system) => format!(
                 "The file's own header says this is a {system} game. No installed emulator \
                  starts {system} games, and the header rules out every other system, so nothing \
@@ -4022,7 +4031,10 @@ pub(crate) fn show_launch_readiness_panel(
         ),
         LaunchReadinessInput::EvidenceNotLoaded => {
             widgets::card(ui, |ui| {
-                ui.label("Load ROM Identity & Evidence first.");
+                ui.label(
+                    "EmuWiz is checking this game's file. Play stays off until it has finished.",
+                );
+                ui.label("If nothing is being checked: Load ROM Identity & Evidence first.");
             });
         }
         LaunchReadinessInput::RetroArchNotScanned => {

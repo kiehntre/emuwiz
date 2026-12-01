@@ -545,6 +545,7 @@ impl NativeWorkflows {
         crate::emulator_setup::zx_snapshot::poll(&context);
         crate::emulator_setup::archive_member::poll(&context);
         crate::emulator_setup::dosbox_folder::poll(&context);
+        crate::emulator_setup::media_checks::poll(&context);
         #[cfg(not(test))]
         let mut app = ArchiveFsApp::new_without_initial_load(context.clone());
         #[cfg(test)]
@@ -1013,9 +1014,8 @@ impl NativeWorkflows {
                     && !trial_systems.iter().any(|system| {
                         crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
-                            || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
-                                path, system,
-                            )
+                            || crate::emulator_setup::media_checks::cartridge_may_fit(path, system)
+                                != crate::emulator_setup::media_checks::Checked::Known(false)
                             || crate::emulator_setup::prepared_media::for_game(path, Some(system))
                                 .is_some()
                     })
@@ -4377,6 +4377,7 @@ impl NativeWorkflows {
         // An explicit recheck also forgets any cached MAME answer for this game,
         // and the launch input the pages were drawing.
         crate::arcade_mame_probe::invalidate_path(&path);
+        crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
