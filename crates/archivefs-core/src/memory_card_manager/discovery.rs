@@ -90,11 +90,26 @@ pub fn sniff_format(path: &Path) -> CardFormat {
 /// The cards directly inside `folder` (not its sub-folders, except that a
 /// PCSX2 folder card is itself a sub-folder). Sorted by path.
 pub fn find_cards_in(folder: &Path, emulator: Option<&str>) -> Vec<FoundCard> {
+    find_cards_in_where(folder, emulator, &|_| true)
+}
+
+/// Like [`find_cards_in`], but lists only a folder, and opens only items in
+/// it, that `allowed` says may be read.
+pub(crate) fn find_cards_in_where(
+    folder: &Path,
+    emulator: Option<&str>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    if !allowed(folder) {
+        return Vec::new();
+    }
     let mut cards: Vec<FoundCard> = fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| found(&entry.path(), emulator))
+        .map(|entry| entry.path())
+        .filter(|path| allowed(path))
+        .filter_map(|path| found(&path, emulator))
         .collect();
     cards.sort_by(|left, right| left.path.cmp(&right.path));
     cards
@@ -118,8 +133,20 @@ fn found(path: &Path, emulator: Option<&str>) -> Option<FoundCard> {
 /// holds shared ones. Looks only in those folders; a folder that is not
 /// there is simply skipped.
 pub fn find_rpcs3_cards(dev_hdd0: &Path) -> Vec<FoundCard> {
-    let mut cards = find_cards_in(&dev_hdd0.join("savedata/vmc"), Some("RPCS3"));
-    let mut titles: Vec<PathBuf> = fs::read_dir(dev_hdd0.join("game"))
+    find_rpcs3_cards_where(dev_hdd0, &|_| true)
+}
+
+pub(crate) fn find_rpcs3_cards_where(
+    dev_hdd0: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    let cards_in = |folder: &Path| find_cards_in_where(folder, Some("RPCS3"), allowed);
+    let mut cards = cards_in(&dev_hdd0.join("savedata/vmc"));
+    let games = dev_hdd0.join("game");
+    if !allowed(&games) {
+        return cards;
+    }
+    let mut titles: Vec<PathBuf> = fs::read_dir(games)
         .into_iter()
         .flatten()
         .flatten()
@@ -127,7 +154,7 @@ pub fn find_rpcs3_cards(dev_hdd0: &Path) -> Vec<FoundCard> {
         .collect();
     titles.sort();
     for title in titles.into_iter().take(4096) {
-        cards.extend(find_cards_in(&title.join("USRDIR/SAVEDATA"), Some("RPCS3")));
+        cards.extend(cards_in(&title.join("USRDIR/SAVEDATA")));
     }
     cards
 }
@@ -147,33 +174,79 @@ pub fn without_duplicates(cards: Vec<FoundCard>) -> Vec<FoundCard> {
     unique
 }
 
+/// The standard save folders of a native install and of the Flatpak of each.
+pub(crate) struct StandardFolders {
+    pub pcsx2: [PathBuf; 2],
+    pub duckstation: [PathBuf; 4],
+    pub retroarch: [PathBuf; 2],
+    /// Storage folders (`dev_hdd0`).
+    pub rpcs3: [PathBuf; 2],
+}
+
+impl StandardFolders {
+    pub fn of(home: &Path, config: &Path, data: &Path) -> Self {
+        let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
+        Self {
+            pcsx2: [
+                config.join("PCSX2/memcards"),
+                flatpak("net.pcsx2.PCSX2", "config/PCSX2/memcards"),
+            ],
+            duckstation: [
+                data.join("duckstation/memcards"),
+                config.join("duckstation/memcards"),
+                flatpak("org.duckstation.DuckStation", "data/duckstation/memcards"),
+                flatpak("org.duckstation.DuckStation", "config/duckstation/memcards"),
+            ],
+            retroarch: [
+                config.join("retroarch/saves"),
+                flatpak("org.libretro.RetroArch", "config/retroarch/saves"),
+            ],
+            rpcs3: [
+                config.join("rpcs3/dev_hdd0"),
+                flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
+            ],
+        }
+    }
+
+    pub fn all(self) -> impl Iterator<Item = PathBuf> {
+        self.pcsx2
+            .into_iter()
+            .chain(self.duckstation)
+            .chain(self.retroarch)
+            .chain(self.rpcs3)
+    }
+}
+
 /// Cards in the standard save folders of PCSX2, DuckStation, RetroArch and
 /// RPCS3, for a native install and for the Flatpak of each. Only these
 /// folders are listed; nothing is read beyond each file's header.
 pub fn find_cards_in_standard_folders(home: &Path, config: &Path, data: &Path) -> Vec<FoundCard> {
-    let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
+    find_cards_in_standard_folders_where(home, config, data, &|_| true)
+}
+
+pub(crate) fn find_cards_in_standard_folders_where(
+    home: &Path,
+    config: &Path,
+    data: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<FoundCard> {
+    let find_cards_in =
+        |folder: &Path, emulator: Option<&str>| find_cards_in_where(folder, emulator, allowed);
+    let folders = StandardFolders::of(home, config, data);
     let mut cards = Vec::new();
-    for folder in [
-        config.join("PCSX2/memcards"),
-        flatpak("net.pcsx2.PCSX2", "config/PCSX2/memcards"),
-    ] {
+    for folder in folders.pcsx2 {
         cards.extend(find_cards_in(&folder, Some("PCSX2")));
     }
-    for folder in [
-        data.join("duckstation/memcards"),
-        config.join("duckstation/memcards"),
-        flatpak("org.duckstation.DuckStation", "data/duckstation/memcards"),
-        flatpak("org.duckstation.DuckStation", "config/duckstation/memcards"),
-    ] {
+    for folder in folders.duckstation {
         cards.extend(find_cards_in(&folder, Some("DuckStation")));
     }
-    for folder in [
-        config.join("retroarch/saves"),
-        flatpak("org.libretro.RetroArch", "config/retroarch/saves"),
-    ] {
+    for folder in folders.retroarch {
         cards.extend(find_cards_in(&folder, Some("RetroArch")));
         // RetroArch can sort saves into one sub-folder per core or per game
         // folder: look one level down as well, never deeper.
+        if !allowed(&folder) {
+            continue;
+        }
         let mut sub_folders: Vec<PathBuf> = fs::read_dir(&folder)
             .into_iter()
             .flatten()
@@ -190,11 +263,8 @@ pub fn find_cards_in_standard_folders(home: &Path, config: &Path, data: &Path) -
             );
         }
     }
-    for folder in [
-        config.join("rpcs3/dev_hdd0"),
-        flatpak("net.rpcs3.RPCS3", "config/rpcs3/dev_hdd0"),
-    ] {
-        cards.extend(find_rpcs3_cards(&folder));
+    for folder in folders.rpcs3 {
+        cards.extend(find_rpcs3_cards_where(&folder, allowed));
     }
     cards
 }
