@@ -235,7 +235,6 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
     assert!(profile_may_write(PROFILE));
     for id in [
         "spectrum-128k-fuse",
-        "game-boy-gambatte",
         "game-boy-mgba",
         "amiga-puae",
         "atari-st-hatari",
@@ -246,17 +245,95 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
         assert!(profile_ram_fact(id).is_none(), "{id}");
     }
     assert!(write_allowlist("spectrum-128k-fuse").is_empty());
-    assert_eq!(write_allowlist("game-boy-gambatte")[0].start, 0xc000);
-    assert_eq!(write_allowlist("game-boy-gambatte")[0].end, 0xd000);
+    assert_eq!(write_allowlist("game-boy-gambatte").len(), 1);
+}
+
+/// W7 (owner 2026-11-28): the original Game Boy on gambatte writes single
+/// bytes in fixed WRAM 0xC000-0xCFFF only; its machine check is the whole
+/// logo, its game check the cartridge header; no scratch states.
+#[test]
+fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
+    const GB: &str = "game-boy-gambatte";
+    assert!(profile_may_write(GB));
+    assert!(!profile_may_savestate(GB));
+    assert!(profile_may_savestate("spectrum-48k-fuse"));
+    assert_eq!(profile_max_width(GB), 1);
+    assert_eq!(profile_max_width("spectrum-48k-fuse"), 2);
+    assert_eq!(profile_system(GB), Some("game_boy"));
+    let (span, logo) = profile_canary(GB).unwrap();
+    assert_eq!((span.start, span.end, logo.len()), (0x104, 0x134, 48));
+    assert_eq!(&logo[..4], &[0xce, 0xed, 0x66, 0x66]);
+    let header = profile_content_header(GB).unwrap();
+    assert_eq!((header.start, header.end), (0x134, 0x150));
+    assert!(profile_content_header("spectrum-48k-fuse").is_none());
+    assert!(profile_ram_fact(GB).is_none());
+    // Neither check lies in writable memory.
+    for s in [span, header] {
+        assert!(!write_allowlist(GB).iter().any(|w| w.overlaps(&s)));
+    }
     let lock = WriteLock::Open;
     let g = WriteGate {
-        profile_id: "game-boy-gambatte",
+        profile_id: GB,
         ..gate(&lock, &[], true)
     };
+    let set = |a: u32, v: Value| g.check(&request(a, v, WriteKind::SetOnce));
+    assert!(set(0xc000, Value::U8(1)).is_ok());
+    assert!(set(0xcfff, Value::U8(1)).is_ok());
+    for a in [
+        0xbfff, 0xd000, 0xdfff, 0xa000, 0xe000, 0xfe00, 0xff80, 0x0134,
+    ] {
+        let why = set(a, Value::U8(1)).unwrap_err().0;
+        assert!(
+            why.contains("not in the machine's writable memory"),
+            "{a:#x}: {why}"
+        );
+    }
+    let wide = Value::U16 {
+        value: 1,
+        order: Order::Little,
+    };
     assert!(
-        g.check(&request(0xc000, Value::U8(1), WriteKind::SetOnce))
-            .is_err()
+        set(0xc000, wide)
+            .unwrap_err()
+            .0
+            .contains("single bytes only")
     );
+    // The Spectrum keeps its 16-bit writes.
+    let spectrum = gate(&lock, &[], true);
+    assert!(
+        spectrum
+            .check(&request(0x5c78, wide, WriteKind::SetOnce))
+            .is_ok()
+    );
+}
+
+/// W7: only a whole header for the original Game Boy (Color flag 0x00) with
+/// the Nintendo logo is a game whose values may change.
+#[test]
+fn only_original_game_boy_games_with_the_logo_and_a_whole_header_qualify() {
+    let mut rom = vec![0u8; 0x8000];
+    rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
+    rom[0x134..0x139].copy_from_slice(b"P-MAN");
+    assert!(content_is_original_game_boy(&rom));
+    assert!(!content_is_game_boy_color(&rom));
+    for flag in [0x80, 0xc0, 0x84, 0xff] {
+        let mut colour = rom.clone();
+        colour[0x143] = flag;
+        assert!(!content_is_original_game_boy(&colour), "{flag:#x}");
+        assert!(content_is_game_boy_color(&colour), "{flag:#x}");
+    }
+    // A 16-character title ends in 0x143; it is not a Color flag.
+    let mut long_title = rom.clone();
+    long_title[0x134..0x144].copy_from_slice(b"CASTLEVANIA ADVE");
+    assert!(content_is_original_game_boy(&long_title));
+    assert!(!content_is_game_boy_color(&long_title));
+    let mut no_logo = rom.clone();
+    no_logo[0x110] ^= 1;
+    assert!(!content_is_original_game_boy(&no_logo));
+    no_logo[0x143] = 0xc0;
+    assert!(!content_is_game_boy_color(&no_logo));
+    assert!(!content_is_original_game_boy(&rom[..0x14f]));
+    assert!(!content_is_original_game_boy(&[]));
 }
 
 #[test]
