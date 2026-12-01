@@ -972,7 +972,7 @@ impl CatalogueMove {
                 return Err("catalogue source folder changed or is unavailable".into());
             }
         }
-        let current: (i64,Vec<u8>,Vec<u8>) = c.query_row("SELECT source_folder_id,relative_path,absolute_path_cached FROM archives WHERE id=?1 AND last_verified_missing_at IS NULL",[b.archive],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|e.to_string())?.ok_or_else(|| leftover::not_present(entry, reverse))?;
+        let current: (i64,Vec<u8>,Vec<u8>) = c.query_row("SELECT source_folder_id,relative_path,absolute_path_cached FROM archives WHERE id=?1 AND last_verified_missing_at IS NULL",[b.archive],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|e.to_string())?.ok_or_else(|| leftover::not_present(entry, reverse, recovery))?;
         let observed: (Option<i64>, Option<i64>) = c
             .query_row(
                 "SELECT size_bytes,modified_time_unix_seconds FROM archives WHERE id=?1",
@@ -1330,6 +1330,11 @@ pub(crate) fn begin_undo(
     CatalogueMove::open(binding, entry, true, false).map(Some)
 }
 
+/// Whether a refusal only says another program holds the library just now.
+pub(crate) fn is_busy(reason: &str) -> bool {
+    reason.contains("database is locked")
+}
+
 /// Why the catalogue would refuse to follow an Undo of each move of
 /// `transaction` still in its new place, by entry index. Read-only.
 pub(crate) fn undo_problems(
@@ -1339,6 +1344,8 @@ pub(crate) fn undo_problems(
     let mut problems = std::collections::BTreeMap::new();
     // The path lookup is read once per database, as a preview does.
     let mut paths: Option<(PathBuf, ArchivePaths)> = None;
+    // A library another program holds is waited for once, not per entry.
+    let mut busy: Option<String> = None;
     for (index, entry) in transaction.entries.iter().enumerate() {
         let Some(value) = entry.unknown.get(KEY).filter(|_| {
             matches!(
@@ -1348,6 +1355,10 @@ pub(crate) fn undo_problems(
         }) else {
             continue;
         };
+        if let Some(problem) = &busy {
+            problems.insert(index, problem.clone());
+            continue;
+        }
         let checked = serde_json::from_value::<Binding>(value.clone())
             .map_err(|e| format!("invalid catalogue binding: {e}"))
             .and_then(|binding| {
@@ -1359,6 +1370,9 @@ pub(crate) fn undo_problems(
                 CatalogueMove::open_with(binding, entry, true, false, false, lookup).map(drop)
             });
         if let Err(problem) = checked {
+            if is_busy(&problem) {
+                busy = Some(problem.clone());
+            }
             problems.insert(index, problem);
         }
     }

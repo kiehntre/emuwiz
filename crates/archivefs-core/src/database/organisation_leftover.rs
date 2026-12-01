@@ -5,14 +5,20 @@
 use super::*;
 
 /// The bound library entry is not listed as present, in plain words.
-pub(super) fn not_present(entry: &TransactionEntry, reverse: bool) -> String {
+pub(super) fn not_present(entry: &TransactionEntry, reverse: bool, recovery: bool) -> String {
     let (path, what) = if reverse {
         (&entry.destination_path, "Undo")
     } else {
         (&entry.source_path, "this")
     };
+    // An interrupted move may already have moved its file.
+    let end = if recovery {
+        "an earlier move was interrupted, so the file may already have moved"
+    } else {
+        "nothing was changed"
+    };
     format!(
-        "the library does not list {} as present. If the file is there now, scan its game folder, then try {what} again; nothing was changed",
+        "the library does not list {} as present. If the file is there now, scan its game folder, then try {what} again; {end}",
         path.display()
     )
 }
