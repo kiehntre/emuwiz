@@ -596,6 +596,64 @@ impl Run<'_> {
     }
 }
 
+/// One reviewed change of a whole card file. Everything that protects the card
+/// (lock, closure, leases, backup, journal, exchange, Undo, recovery) is here in
+/// this module; a change only says what the card becomes and how to know it.
+pub(crate) trait CardChange {
+    fn card_path(&self) -> &Path;
+    /// The card as it was reviewed.
+    fn card_sha256(&self) -> &str;
+    /// The size it has before and after.
+    fn card_size(&self) -> u64;
+    /// The file the new content comes from; re-read before publication.
+    fn source_path(&self) -> &Path;
+    fn source_sha256(&self) -> &str;
+    fn backup_path(&self) -> &Path;
+    fn label(&self) -> &str;
+    fn file_count(&self) -> usize;
+    fn allowed(&self) -> Result<(), Ps2PsuRestoreError>;
+    /// The whole new card, made from the reviewed bytes.
+    fn candidate(&self, original: &[u8]) -> Result<Vec<u8>, Ps2PsuRestoreError>;
+    /// Whether the card now at `path` is what was reviewed.
+    fn accepts(&self, card: &MemoryCardInventory, path: &Path) -> bool;
+}
+
+impl CardChange for Ps2PsuRestorePlan {
+    fn card_path(&self) -> &Path {
+        &self.source_card_path
+    }
+    fn card_sha256(&self) -> &str {
+        &self.target_card_sha256
+    }
+    fn card_size(&self) -> u64 {
+        self.target_card_size_bytes
+    }
+    fn source_path(&self) -> &Path {
+        &self.source_psu_path
+    }
+    fn source_sha256(&self) -> &str {
+        &self.source_psu_sha256
+    }
+    fn backup_path(&self) -> &Path {
+        &self.backup_path
+    }
+    fn label(&self) -> &str {
+        &self.save_display_name
+    }
+    fn file_count(&self) -> usize {
+        self.file_count
+    }
+    fn allowed(&self) -> Result<(), Ps2PsuRestoreError> {
+        restore_require_data_only_pages(&self.geometry)
+    }
+    fn candidate(&self, original: &[u8]) -> Result<Vec<u8>, Ps2PsuRestoreError> {
+        build_restored_card(self, original)
+    }
+    fn accepts(&self, card: &MemoryCardInventory, path: &Path) -> bool {
+        restore_contains_expected_at(card, self, path)
+    }
+}
+
 /// Guarded restore. See the module documentation for the guarantees.
 pub fn apply_ps2_psu_restore_guarded(
     plan: &Ps2PsuRestorePlan,
@@ -605,32 +663,41 @@ pub fn apply_ps2_psu_restore_guarded(
     apply_with_hook(plan, quiescence, options, &no_hook)
 }
 
+/// Any reviewed card change, with the same guarantees.
+pub(crate) fn apply_card_change(
+    change: &dyn CardChange,
+    quiescence: &dyn QuiescenceProvider,
+    options: &Ps2RestoreGuardOptions,
+) -> Result<Ps2GuardedRestore, Ps2PsuRestoreError> {
+    apply_with_hook(change, quiescence, options, &no_hook)
+}
+
 pub(crate) fn apply_with_hook(
-    plan: &Ps2PsuRestorePlan,
+    plan: &dyn CardChange,
     quiescence: &dyn QuiescenceProvider,
     options: &Ps2RestoreGuardOptions,
     hook: Hook<'_>,
 ) -> Result<Ps2GuardedRestore, Ps2PsuRestoreError> {
     // Everything that can be refused without side effects happens first.
     validate_journal_dir(&options.journal_dir)?;
-    validate_source_path(&plan.source_card_path)
+    validate_source_path(plan.card_path())
         .map_err(|error| Ps2PsuRestoreError::InvalidPlan(error.to_string()))?;
-    validate_backup_path(&plan.backup_path, &plan.source_card_path)?;
-    restore_require_data_only_pages(&plan.geometry)?;
-    let _operation_lock = ownership::lock(&plan.source_card_path)?;
-    let binding = ps2_card_binding(&plan.source_card_path, &plan.save_display_name);
+    validate_backup_path(plan.backup_path(), plan.card_path())?;
+    plan.allowed()?;
+    let _operation_lock = ownership::lock(plan.card_path())?;
+    let binding = ps2_card_binding(plan.card_path(), plan.label());
     // Early refusal only; the publication gate below is held under leases.
     check_quiescence(
-        observe_card_now(quiescence, &binding, &plan.source_card_path),
-        &plan.source_card_path,
+        observe_card_now(quiescence, &binding, plan.card_path()),
+        plan.card_path(),
     )?;
-    let psu = fs::read(&plan.source_psu_path).map_err(restore_error)?;
-    if sha256_hex(&psu) != plan.source_psu_sha256 {
+    let psu = fs::read(plan.source_path()).map_err(restore_error)?;
+    if sha256_hex(&psu) != plan.source_sha256() {
         return Err(Ps2PsuRestoreError::SourceChanged);
     }
-    let mut pinned = fs::File::open(&plan.source_card_path).map_err(restore_error)?;
+    let mut pinned = fs::File::open(plan.card_path()).map_err(restore_error)?;
     let pinned_identity = identity_of(&ownership::validate(&pinned)?);
-    if path_identity(&plan.source_card_path)? != pinned_identity {
+    if path_identity(plan.card_path())? != pinned_identity {
         return Err(Ps2PsuRestoreError::CardChanged);
     }
     let mut original = Vec::new();
@@ -638,9 +705,7 @@ pub(crate) fn apply_with_hook(
         .take(PS2_MAX_CARD_BYTES as u64 + 1)
         .read_to_end(&mut original)
         .map_err(restore_error)?;
-    if sha256_hex(&original) != plan.target_card_sha256
-        || original.len() as u64 != plan.target_card_size_bytes
-    {
+    if sha256_hex(&original) != plan.card_sha256() || original.len() as u64 != plan.card_size() {
         return Err(Ps2PsuRestoreError::CardChanged);
     }
     // Close our own descriptor: the publication lease is granted only while
@@ -657,21 +722,21 @@ pub(crate) fn apply_with_hook(
         operation_id,
         phase: Ps2RestorePhase::Intent,
         binding,
-        card_path: plan.source_card_path.clone(),
-        psu_path: plan.source_psu_path.clone(),
-        psu_sha256: plan.source_psu_sha256.clone(),
-        backup_path: plan.backup_path.clone(),
+        card_path: plan.card_path().to_path_buf(),
+        psu_path: plan.source_path().to_path_buf(),
+        psu_sha256: plan.source_sha256().to_string(),
+        backup_path: plan.backup_path().to_path_buf(),
         backup_sha256: None,
-        original_sha256: plan.target_card_sha256.clone(),
-        original_size: plan.target_card_size_bytes,
+        original_sha256: plan.card_sha256().to_string(),
+        original_size: plan.card_size(),
         original_identity: pinned_identity,
         staged_path: None,
         staged_sha256: None,
         post_sha256: None,
         post_identity: None,
         undo_identity: None,
-        save_display_name: plan.save_display_name.clone(),
-        file_count: plan.file_count,
+        save_display_name: plan.label().to_string(),
+        file_count: plan.file_count(),
         detail: None,
         history: vec![(Ps2RestorePhase::Intent, options.unix_seconds)],
     };
@@ -698,7 +763,7 @@ pub(crate) fn apply_with_hook(
 }
 
 fn execute(
-    plan: &Ps2PsuRestorePlan,
+    plan: &dyn CardChange,
     run: &mut Run<'_>,
     psu: &[u8],
     hook: Hook<'_>,
@@ -711,10 +776,10 @@ fn execute(
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&plan.backup_path)
+        .open(plan.backup_path())
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
-                Ps2PsuRestoreError::BackupExists(plan.backup_path.clone())
+                Ps2PsuRestoreError::BackupExists(plan.backup_path().to_path_buf())
             } else {
                 restore_error(error)
             }
@@ -726,12 +791,12 @@ fn execute(
     if let Err(error) = written {
         return Err(restore_error(error).into());
     }
-    if let Some(parent) = plan.backup_path.parent() {
+    if let Some(parent) = plan.backup_path().parent() {
         fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(restore_error)?;
     }
-    let backup_bytes = fs::read(&plan.backup_path).map_err(restore_error)?;
+    let backup_bytes = fs::read(plan.backup_path()).map_err(restore_error)?;
     let backup_sha256 = sha256_hex(&backup_bytes);
     if backup_bytes.len() != run.original.len() || backup_sha256 != run.journal.original_sha256 {
         return Err(Ps2PsuRestoreError::BackupVerificationFailed.into());
@@ -742,14 +807,14 @@ fn execute(
 
     // Stage the full candidate next to the card and verify it before any
     // publication. The live card is untouched until the rename.
-    let staged_bytes = build_restored_card(plan, &run.original)?;
+    let staged_bytes = plan.candidate(&run.original)?;
     let staged_sha256 = sha256_hex(&staged_bytes);
     let card_dir = plan
-        .source_card_path
+        .card_path()
         .parent()
         .ok_or_else(|| Ps2PsuRestoreError::InvalidPlan("card has no parent".into()))?;
     let staged_path = card_dir.join(format!("{STAGE_PREFIX}{}.tmp", run.journal.operation_id));
-    if staged_path == plan.source_card_path || staged_path == plan.backup_path {
+    if staged_path == plan.card_path() || staged_path == plan.backup_path() {
         return Err(Ps2PsuRestoreError::InvalidPlan(
             "Staging path collides with the card or backup; publication refused".into(),
         )
@@ -761,7 +826,7 @@ fn execute(
     run.set_phase(Ps2RestorePhase::BackupVerified)?;
     step(hook, Ps2RestoreStep::BeforeStageCreate)?;
     {
-        let permissions = fs::metadata(&plan.source_card_path).map_err(restore_error)?;
+        let permissions = fs::metadata(plan.card_path()).map_err(restore_error)?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -772,9 +837,9 @@ fn execute(
         file.sync_all().map_err(restore_error)?;
     }
     let inspected = inspect_memory_card(&staged_path).map_err(Ps2PsuRestoreError::Io)?;
-    if inspected.card_size_bytes != plan.target_card_size_bytes
+    if inspected.card_size_bytes != plan.card_size()
         || inspected.health != MemoryCardHealth::Healthy
-        || !restore_contains_expected_at(&inspected, plan, &staged_path)
+        || !plan.accepts(&inspected, &staged_path)
     {
         return Err(Ps2PsuRestoreError::VerificationFailed(
             "the staged card did not match the reviewed package".into(),
@@ -791,8 +856,7 @@ fn execute(
     run.set_phase(Ps2RestorePhase::Publishing)?;
     run.lease_publication(&staged_path)?;
     run.quiet()?;
-    if sha256_hex(&fs::read(&plan.source_psu_path).map_err(restore_error)?)
-        != run.journal.psu_sha256
+    if sha256_hex(&fs::read(plan.source_path()).map_err(restore_error)?) != run.journal.psu_sha256
         || sha256_hex(psu) != run.journal.psu_sha256
     {
         return Err(Ps2PsuRestoreError::SourceChanged.into());
@@ -803,7 +867,7 @@ fn execute(
 
     exchange::publish(
         &staged_path,
-        &plan.source_card_path,
+        plan.card_path(),
         run.journal.original_identity,
         &run.journal.original_sha256,
         &staged_sha256,
@@ -815,17 +879,17 @@ fn execute(
         .and_then(|directory| directory.sync_all())
         .map_err(restore_error)?;
 
-    let live = read_source_card(&plan.source_card_path)
+    let live = read_source_card(plan.card_path())
         .map_err(|error| Ps2PsuRestoreError::Io(error.to_string()))?;
-    let after = inspect_memory_card(&plan.source_card_path).map_err(Ps2PsuRestoreError::Io)?;
-    if path_identity(&plan.source_card_path)?
+    let after = inspect_memory_card(plan.card_path()).map_err(Ps2PsuRestoreError::Io)?;
+    if path_identity(plan.card_path())?
         != run.journal.post_identity.ok_or_else(|| {
             Ps2PsuRestoreError::RecoveryRequired("Missing publication identity".into())
         })?
         || sha256_hex(&live) != staged_sha256
-        || after.card_size_bytes != plan.target_card_size_bytes
+        || after.card_size_bytes != plan.card_size()
         || after.health != MemoryCardHealth::Healthy
-        || !restore_contains_expected(&after, plan)
+        || !plan.accepts(&after, plan.card_path())
     {
         return Err(Ps2PsuRestoreError::VerificationFailed(
             "card structure or restored save did not match the reviewed package".into(),
@@ -833,7 +897,7 @@ fn execute(
         .into());
     }
     run.leases_settled(&staged_path)?;
-    run.journal.post_identity = Some(path_identity(&plan.source_card_path)?);
+    run.journal.post_identity = Some(path_identity(plan.card_path())?);
     run.set_phase(Ps2RestorePhase::Published)?;
     // The displaced original is removed only while its lease shows nobody
     // opened it; checked again afterwards, since an open already past its
@@ -854,21 +918,21 @@ fn execute(
         run.set_phase(Ps2RestorePhase::Published)?;
     }
     Ok(Ps2PsuRestoreResult {
-        source_card_path: plan.source_card_path.clone(),
-        source_psu_path: plan.source_psu_path.clone(),
-        backup_path: plan.backup_path.clone(),
+        source_card_path: plan.card_path().to_path_buf(),
+        source_psu_path: plan.source_path().to_path_buf(),
+        backup_path: plan.backup_path().to_path_buf(),
         backup_sha256,
         original_card_sha256: run.journal.original_sha256.clone(),
         post_restore_card_sha256: staged_sha256,
         card_size_bytes: staged_bytes.len() as u64,
-        save_display_name: plan.save_display_name.clone(),
-        file_count: plan.file_count,
+        save_display_name: plan.label().to_string(),
+        file_count: plan.file_count(),
     })
 }
 
 /// A failure happened: leave the card as it was and say so in the journal.
 fn unwind(
-    plan: &Ps2PsuRestorePlan,
+    plan: &dyn CardChange,
     run: &mut Run<'_>,
     cause: Ps2PsuRestoreError,
     hook: Hook<'_>,
@@ -957,7 +1021,7 @@ fn unwind(
             }
             Ps2PsuRestoreError::RollbackFailed {
                 detail,
-                backup_path: plan.backup_path.clone(),
+                backup_path: plan.backup_path().to_path_buf(),
                 journal_path: Some(run.journal_path.clone()),
             }
         }

@@ -37,7 +37,7 @@ impl CardBackup {
     }
 }
 
-fn record_path(backup_file: &Path) -> PathBuf {
+pub(super) fn record_path(backup_file: &Path) -> PathBuf {
     let mut name = backup_file.as_os_str().to_os_string();
     name.push(".json");
     PathBuf::from(name)
