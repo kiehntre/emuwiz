@@ -80,9 +80,9 @@ pub mod atari800_setup;
 pub mod azahar_command;
 pub mod azahar_execution;
 pub mod azahar_homebrew;
-pub mod beebjit;
 #[cfg(target_os = "linux")]
 pub mod b_em;
+pub mod beebjit;
 #[cfg(target_os = "linux")]
 pub mod caprice32;
 pub mod cemu_command;
