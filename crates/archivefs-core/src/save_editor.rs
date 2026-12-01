@@ -408,7 +408,10 @@ impl SaveDocument {
             ));
         }
         if let Some(Identified { release, .. }) = &identified
-            && !self.releases().iter().any(|known| known.id == release.id)
+            && !self
+                .releases()
+                .iter()
+                .any(|known| std::ptr::eq(known, *release))
         {
             return Err(EditError::NotEditable(
                 "that is a release of another game".into(),

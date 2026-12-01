@@ -94,6 +94,8 @@ pub(super) struct State {
     unopened: Option<(PathBuf, Vec<u8>)>,
     /// Why the release could not be found automatically.
     release_note: Option<String>,
+    /// The person's choice of release, while EmuWiz reads its own change back.
+    kept: Option<release::Identified>,
     undo: Option<Box<SaveRestoreReceipt>>,
     prepared: Option<Box<Prepared>>,
     compared: Option<(PathBuf, Box<Compared>)>,
@@ -160,6 +162,7 @@ impl State {
     /// Opens `path` in the editor. Unsaved edits to another save are dropped
     /// (nothing on disk changes), so callers ask first when there are any.
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.kept = None;
         let dirs = self.dirs().ok();
         let (found, database) = (self.found.clone(), self.database.clone());
         self.start(ctx, "Reading the save…", move || {
@@ -320,6 +323,7 @@ impl State {
         match outcome {
             Outcome::Found(found) => self.found = *found,
             Outcome::Opened(path, result, undo) => {
+                let kept = self.kept.take();
                 self.prepared = None;
                 self.compared = None;
                 self.typing.clear();
@@ -329,13 +333,10 @@ impl State {
                 self.release_note = None;
                 match result {
                     Ok((mut opened, note)) => {
-                        // Reopened after a replacement: the choice still holds.
-                        if opened.document.identified().is_none()
-                            && let Some(before) = &self.opened
-                            && before.path == opened.path
-                            && let Some(chosen) = before.document.identified()
+                        if let Some(chosen) = kept
+                            && opened.document.identified().is_none()
                         {
-                            let _ = opened.document.identify(Some(chosen.clone()));
+                            let _ = opened.document.identify(Some(chosen));
                         }
                         self.opened = Some(opened);
                         self.release_note = note;
@@ -431,7 +432,14 @@ impl State {
 
     fn reopen(&mut self, ctx: &egui::Context) {
         if let Some(path) = self.opened.as_ref().map(|opened| opened.path.clone()) {
+            let chosen = self.opened.as_ref().and_then(|opened| {
+                opened.document.identified().filter(|known| {
+                    matches!(known.route, release::Route::Manual | release::Route::Rom(_))
+                })
+            });
+            let chosen = chosen.cloned();
             self.open_path(ctx, path);
+            self.kept = chosen;
         }
     }
 
@@ -683,6 +691,8 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             state.edited(result);
         }
         message(ui, state);
+        ui.separator();
+        hex(ui, state, false);
         return;
     }
     let tabs = [
@@ -897,9 +907,11 @@ fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             "{bytes} byte(s) differ, in {} place(s).",
             ranges.len()
         ));
+        let named = opened.document.standing().values_known;
         match other
             .document
             .as_ref()
+            .filter(|_| named)
             .and_then(|other| compare_fields(&opened.document, other))
         {
             Some(changes) if changes.is_empty() => {
@@ -908,7 +920,7 @@ fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             Some(changes) => change_table(ui, &changes, "This save", "The other save"),
             None => {
                 ui.label(
-                    "The other file is not a save of the same game that EmuWiz can edit, so only \
+                    "These are not two saves of one game whose values EmuWiz can read, so only \
                      bytes are compared.",
                 );
             }

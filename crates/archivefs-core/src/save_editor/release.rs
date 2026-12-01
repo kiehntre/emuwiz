@@ -8,7 +8,7 @@
 //! picks, or from the person's own choice; a memory card names it itself.
 //! None of those can overrule what the save itself shows.
 
-use super::{FORMATS, SaveDocument};
+use super::{FORMATS, SaveDocument, SaveFormat};
 use crate::dat::library_identity_summary::DatVerificationState;
 use crate::database::Database;
 use crate::gb_header_evidence::parse_gb_header;
@@ -17,8 +17,9 @@ use crate::megadrive_header_evidence::parse_megadrive_header;
 use crate::n64_byte_order::{detect_n64_byte_order, normalize_to_z64};
 use crate::snes_header_evidence::best_snes_header_candidate;
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,10 +287,18 @@ pub(super) fn standing(
         Support::Verified => Standing {
             can_edit: true,
             values_known: true,
-            text: format!(
-                "{}: editing was tested with this release in a real emulator.",
-                release.name
-            ),
+            text: if release.also.is_empty() {
+                format!(
+                    "{}: editing was tested with this release in a real emulator.",
+                    release.name
+                )
+            } else {
+                format!(
+                    "{}: editing was tested in a real emulator. Its other versions keep the same \
+                     save.",
+                    release.name
+                )
+            },
         },
         Support::SameLayout => Standing {
             can_edit: true,
@@ -331,26 +340,35 @@ fn ending(path: &Path) -> String {
     ending.to_string_lossy().to_ascii_lowercase()
 }
 
-/// Reads how a ROM (or the only ROM in a ZIP) names itself.
-pub fn read_rom(path: &Path) -> Result<RomId, String> {
-    let open = || File::open(path).map_err(|error| format!("{}: {error}", path.display()));
-    let file = open()?;
+/// Reads how a ROM (or the only ROM in a ZIP) names itself. `asked`: the
+/// person picked this file, so an unusual ZIP may be searched in full.
+pub fn read_rom(path: &Path, asked: bool) -> Result<RomId, String> {
+    // Never waits for a writer, should this be a pipe.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Err(format!("{} is not a file", path.display()));
     }
     let (bytes, size, kind) = if ending(path) == "zip" {
         let zip = |error: zip::result::ZipError| format!("{}: {error}", path.display());
-        let mut archive = crate::zip_open::open_zip_for_use(file).map_err(zip)?;
-        let roms: Vec<(usize, String)> = (0..archive.len())
-            .filter_map(|index| {
-                let member = archive.by_index(index).ok()?;
-                let name = crate::zip_member_name::owned(member.name()).ok()?;
-                let kind = ending(Path::new(&name));
-                ROM_ENDINGS
-                    .contains(&kind.as_str())
-                    .then_some((index, kind))
-            })
-            .collect();
+        let mut archive = if asked {
+            crate::zip_open::open_zip_for_use(file)
+        } else {
+            crate::zip_open::open_zip(file)
+        }
+        .map_err(zip)?;
+        // Every name counts, whether or not that member can be unpacked.
+        let mut roms: Vec<(usize, String)> = Vec::new();
+        for index in 0..archive.len() {
+            let member = archive.by_index_raw(index).map_err(zip)?;
+            let kind = ending(Path::new(member.name()));
+            if ROM_ENDINGS.contains(&kind.as_str()) {
+                roms.push((index, kind));
+            }
+        }
         let [(index, kind)] = roms.as_slice() else {
             return Err("the ZIP does not hold exactly one ROM".into());
         };
@@ -421,16 +439,19 @@ fn head(reader: impl Read, kind: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The game a ROM is a known release of.
+fn known(id: &RomId) -> Option<&'static dyn SaveFormat> {
+    FORMATS
+        .into_iter()
+        .find(|format| format.releases().iter().any(|release| release.has(id)))
+}
+
 /// The release of `document`'s game that a ROM names.
 pub(super) fn release_of(document: &SaveDocument, id: &RomId) -> Result<&'static Release, String> {
     if let Some(release) = document.releases().iter().find(|release| release.has(id)) {
         return Ok(release);
     }
-    let other = FORMATS.iter().find(|format| {
-        let releases = format.releases();
-        releases.iter().any(|release| release.has(id))
-    });
-    Err(match other {
+    Err(match known(id) {
         Some(format) => format!("that is {}, another game", format.info().game),
         None => format!("EmuWiz knows no release of this game with that header ({id})"),
     })
@@ -438,7 +459,7 @@ pub(super) fn release_of(document: &SaveDocument, id: &RomId) -> Result<&'static
 
 /// The release named by a ROM the person picked, in the library or not.
 pub fn from_rom(document: &SaveDocument, rom: &Path) -> Result<Identified, String> {
-    let release = release_of(document, &read_rom(rom)?)?;
+    let release = release_of(document, &read_rom(rom, true)?)?;
     Ok(Identified {
         release,
         route: Route::Rom(rom.to_path_buf()),
@@ -454,14 +475,28 @@ pub fn chosen(document: &SaveDocument, id: &str) -> Option<Identified> {
     })
 }
 
+/// Why a file does not settle the release.
+enum Unsettled {
+    /// It is not a ROM of this game at all.
+    Elsewhere(String),
+    /// It may be a ROM of this game, of a release EmuWiz cannot name.
+    Doubt(String),
+}
+
 /// The release of one file, and whether the library verified that file.
 fn of_file(
     document: &SaveDocument,
     file: &Path,
     database: Option<&Database>,
-) -> Result<(&'static Release, bool), String> {
-    let id = read_rom(file)?;
-    let release = release_of(document, &id)?;
+) -> Result<(&'static Release, bool), Unsettled> {
+    let id = read_rom(file, false).map_err(Unsettled::Elsewhere)?;
+    let release = release_of(document, &id).map_err(|why| {
+        if known(&id).is_some() {
+            Unsettled::Elsewhere(why)
+        } else {
+            Unsettled::Doubt(why)
+        }
+    })?;
     let names = release.names(&id);
     let identities = database
         .and_then(|database| {
@@ -484,10 +519,10 @@ fn of_file(
             continue;
         };
         if !names.contains(&name) {
-            return Err(format!(
-                "your library verified it as {name}, but its header says {}",
+            return Err(Unsettled::Doubt(format!(
+                "your library calls it {name}, which does not match its header ({})",
                 release.name
-            ));
+            )));
         }
         verified = true;
     }
@@ -527,7 +562,7 @@ pub fn automatic(
             .collect(),
     };
     let mut found: BTreeMap<&str, Identified> = BTreeMap::new();
-    let mut note = None;
+    let (mut note, mut doubt) = (None, None);
     for file in files {
         match of_file(document, &file, database.as_ref()) {
             Ok((release, verified)) => {
@@ -542,8 +577,15 @@ pub fn automatic(
                     })
                     .or_insert(better);
             }
-            Err(why) => note = Some(format!("{}: {why}", file.display())),
+            Err(Unsettled::Elsewhere(why)) => note = Some(format!("{}: {why}", file.display())),
+            Err(Unsettled::Doubt(why)) => doubt = Some(format!("{}: {why}", file.display())),
         }
+    }
+    if doubt.is_some() {
+        return Automatic {
+            identified: None,
+            note: doubt,
+        };
     }
     let mut found = found.into_values();
     match (found.next(), found.next()) {

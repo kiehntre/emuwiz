@@ -209,10 +209,12 @@ fn chrono_slots(view: &[u8]) -> Vec<Slot> {
         .collect()
 }
 
-/// Added from the last word to the first, with the carry going round.
+/// Added from the last word to the first; each carry goes into the next one.
 fn chrono_sum(file: &[u8]) -> u16 {
     let words = file.chunks_exact(2).rev();
-    words.fold(0u32, |sum, word| sum % 0xFFFF + u32::from(u16le(word, 0))) as u16
+    words.fold(0u32, |sum, word| {
+        (sum & 0xFFFF) + (sum >> 16) + u32::from(u16le(word, 0))
+    }) as u16
 }
 
 fn chrono_sane(view: &[u8], slot: &Slot) -> bool {

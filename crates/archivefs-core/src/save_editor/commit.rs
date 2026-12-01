@@ -244,10 +244,12 @@ pub fn read_and_identify(
     let played = found.saves.iter().find(|save| save.path == path);
     let played = played.and_then(|save| save.played.as_deref());
     let automatic = release::automatic(&opened.document, path, played, database);
-    opened
-        .document
-        .identify(automatic.identified)
-        .map_err(CommitError::Edit)?;
+    if automatic.identified.is_some() {
+        opened
+            .document
+            .identify(automatic.identified)
+            .map_err(CommitError::Edit)?;
+    }
     Ok((opened, automatic.note))
 }
 

@@ -1191,6 +1191,33 @@ fn a_renamed_save_is_edited_by_choosing_or_by_picking_the_rom() {
 }
 
 #[test]
+fn a_pipe_or_a_zip_of_several_roms_names_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let pipe = folder.path().join("pipe.z64");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(
+        release::read_rom(&pipe, true)
+            .unwrap_err()
+            .contains("not a file")
+    );
+    let path = folder.path().join("two.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for name in ["a.gba", "b.gba"] {
+        zip.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut zip, &header("gba", "BZME", 0)).unwrap();
+    }
+    zip.finish().unwrap();
+    assert!(
+        release::read_rom(&path, true)
+            .unwrap_err()
+            .contains("exactly one")
+    );
+}
+
+#[test]
 fn every_kind_of_rom_names_its_release() {
     let folder = tempfile::tempdir().unwrap();
     let check = |name: &str, rom: &[u8], save: Vec<u8>, expected: Result<&str, &str>| {
@@ -1272,6 +1299,8 @@ fn a_wrong_choice_cannot_overrule_the_save() {
     let foreign = release::chosen(&other, "shindou");
     assert!(document.identify(foreign).is_err());
     assert!(release::chosen(&document, "shindou").is_none());
+    // Not even when it goes by the same name.
+    assert!(document.identify(release::chosen(&other, "usa")).is_err());
 }
 
 #[test]
@@ -1435,8 +1464,17 @@ fn a_library_file_is_used_verified_or_not_and_doubt_is_left_to_the_person() {
     verify(&library, id, "Super Mario 64 (Europe) (En,Fr,De)");
     let doubt = find();
     assert!(doubt.identified.is_none());
-    assert!(doubt.note.unwrap().contains("but its header says"));
+    assert!(doubt.note.unwrap().contains("does not match its header"));
     verify(&library, id, "Super Mario 64 (USA)");
+    // A revision EmuWiz does not know, under the same name: in doubt.
+    let unknown = roms.join("Mario.n64");
+    std::fs::write(&unknown, header("z64", "NSME", 9)).unwrap();
+    add_file(&library, &unknown);
+    let doubt = find();
+    assert!(doubt.identified.is_none());
+    assert!(doubt.note.unwrap().contains("no release of this game"));
+    std::fs::write(&unknown, header("z64", "NZLE", 0)).unwrap();
+    assert!(find().identified.is_some(), "another game settles nothing");
     // Two releases of one name: the person decides.
     let second = roms.join("Mario.v64");
     std::fs::write(&second, header("v64", "NSMP", 0)).unwrap();
@@ -1493,6 +1531,13 @@ fn a_memory_card_names_its_own_release() {
         let other = release::chosen(&document, "france");
         assert!(document.identify(other).is_err());
     }
+    // Reading one from a file keeps what it says.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("card.mcd");
+    fs::write(&path, card(b"BASCUS-94163")).unwrap();
+    let (opened, note) = commit::read_and_identify(&path, &commit::Found::default(), None).unwrap();
+    assert!(opened.document.named_by_save() && note.is_none());
+    assert!(opened.document.standing().can_edit);
     // The Japanese game is not taken for one of these.
     assert_eq!(
         SaveDocument::open(card(b"BISLPS-00700")).unwrap_err(),

@@ -338,6 +338,9 @@ fn a_save_of_unknown_release_is_shown_and_becomes_editable_by_choice_or_rom() {
     scene.state.reopen(&scene.ctx.clone());
     wait(&mut scene);
     assert!(visible(&mut scene).contains("Can be edited"));
+    // Opening the file again asks again: it may be another save by now.
+    read(&mut scene);
+    assert!(visible(&mut scene).contains("View only"));
 }
 
 #[test]
