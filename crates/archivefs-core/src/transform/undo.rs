@@ -41,6 +41,24 @@ pub(crate) fn forward_still_undoable(
             continue;
         }
         let Some(plan) = plan else { continue };
+        if let PlanKind::Release { of_txn: target, .. } = &plan.kind
+            && target == of_txn
+        {
+            match state {
+                TxnState::Compensated { .. } => {}
+                TxnState::Complete => {
+                    return Err(
+                        "the originals of this move were permanently removed to free space; move the game back instead"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "the originals of this move are being removed, so it can no longer be undone".into(),
+                    );
+                }
+            }
+        }
         if let PlanKind::Undo { of_txn: target, .. } = &plan.kind
             && target == of_txn
         {
@@ -67,16 +85,20 @@ fn complete_sum(loaded: &engine::Loaded) -> Option<String> {
     })
 }
 
-fn published_identity(loaded: &engine::Loaded) -> Option<ObjectIdentity> {
+fn published_identity(loaded: &engine::Loaded, member: usize) -> Option<ObjectIdentity> {
     let plan = &loaded.plan;
     match plan.strategy {
-        Strategy::AtomicRename => Some(plan.source_identity.clone()),
+        Strategy::AtomicRename => Some(plan.member(member)?.source_identity.clone()),
         Strategy::CopyVerifyRetire => loaded.journal.records.iter().find_map(|r| match &r.event {
             Event::Done {
                 step,
                 direction: Direction::Forward,
                 evidence: StepEvidence::Identity { identity },
-            } if matches!(plan.steps.get(*step), Some(Step::CopyToStaging { .. })) => {
+            } if matches!(
+                plan.steps.get(*step),
+                Some(Step::CopyToStaging { member: m, .. }) if *m == member
+            ) =>
+            {
                 Some(identity.clone())
             }
             _ => None,
@@ -116,7 +138,20 @@ pub(crate) fn undo_matches_relocation(ctx: &Context<'_>, undo: &Plan) -> Result<
         Some(sum) if !of_complete_sum.is_empty() && sum == *of_complete_sum => {}
         _ => return refuse("the relocation's recorded outcome"),
     }
-    let checks: [(&str, bool); 12] = [
+    let companions = fwd.companions.len() == undo.companions.len()
+        && fwd
+            .companions
+            .iter()
+            .zip(&undo.companions)
+            .enumerate()
+            .all(|(i, (f, u))| {
+                let published = published_identity(&loaded, i + 1);
+                let mut expected = f.clone();
+                expected.published_identity.clone_from(&published);
+                published.is_some() && expected == *u
+            });
+    let checks: [(&str, bool); 13] = [
+        ("the game's other files", companions),
         ("catalogue", undo.catalogue == fwd.catalogue),
         (
             "catalogue binding",
@@ -146,13 +181,29 @@ pub(crate) fn undo_matches_relocation(ctx: &Context<'_>, undo: &Plan) -> Result<
         (
             "published identity",
             undo.published_identity.is_some()
-                && undo.published_identity == published_identity(&loaded),
+                && undo.published_identity == published_identity(&loaded, 0),
         ),
     ];
     match checks.iter().find(|(_, ok)| !ok) {
         Some((what, _)) => refuse(what),
         None => Ok(()),
     }
+}
+
+/// The drives a plan for `fwd`'s files depends on, checked now.
+pub(crate) fn filesystems(fwd: &Plan) -> Result<Vec<super::fscompat::MountFacts>, String> {
+    let mut v = Vec::new();
+    for root in [&fwd.source_root.path, &fwd.destination_root.path] {
+        v.push(super::fscompat::check_root(root, &[], fwd.filesystem_policy)?.0);
+    }
+    let catalogue_dir = fwd
+        .catalogue
+        .parent()
+        .ok_or("the catalogue has no folder")?;
+    let (facts, _) = super::fscompat::check_path(catalogue_dir, fwd.filesystem_policy)
+        .map_err(|e| format!("the catalogue's drive: {e}"))?;
+    v.push(facts);
+    Ok(v)
 }
 
 /// Plans an Undo, or explains why Undo is not available now. Read-only.
@@ -162,37 +213,45 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
     let undo_id = journal::new_txn_id().map_err(|e| e.to_string())?;
     forward_still_undoable(ctx, txn_id, "", &undo_id)?;
     let sum = complete_sum(&loaded).ok_or("the relocation has no recorded outcome")?;
-    let published =
-        published_identity(&loaded).ok_or("the relocation recorded no published identity")?;
-    let current = capture_identity(&fwd.destination_path)
-        .map_err(|e| format!("the relocated file cannot be read: {e}"))?;
-    if !identity_matches(&published, &current) {
-        return Err(
-            "the relocated file changed since it was relocated; Undo would discard that change"
-                .into(),
-        );
-    }
-    if !fsops::not_found(&fwd.source_path).map_err(|e| e.to_string())? {
-        return Err(
-            "something now exists at the original location; Undo will not overwrite it".into(),
-        );
-    }
-    if let Some(retired) = &fwd.retired_path {
-        let r = capture_identity(retired)
-            .map_err(|e| format!("the retained original cannot be read: {e}"))?;
-        if !identity_matches(&fwd.source_identity, &r) {
-            return Err("the retained original no longer matches its recorded identity".into());
+    let mut published = Vec::new();
+    for (i, m) in fwd.members().enumerate() {
+        let identity = published_identity(&loaded, i)
+            .ok_or("the relocation recorded no published identity")?;
+        let current = capture_identity(m.destination_path)
+            .map_err(|e| format!("the relocated file cannot be read: {e}"))?;
+        if !identity_matches(&identity, &current) {
+            return Err(format!(
+                "{} changed since it was relocated; Undo would discard that change",
+                m.destination_path.display()
+            ));
         }
+        if !fsops::not_found(m.source_path).map_err(|e| e.to_string())? {
+            return Err(
+                "something now exists at the original location; Undo will not overwrite it".into(),
+            );
+        }
+        if let Some(retired) = m.retired_path {
+            let r = capture_identity(retired)
+                .map_err(|e| format!("the retained original cannot be read: {e}"))?;
+            if !identity_matches(m.source_identity, &r) {
+                return Err("the retained original no longer matches its recorded identity".into());
+            }
+        }
+        published.push(identity);
     }
+    let retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
     let (steps, pnr) = super::shape::undo(
         fwd.strategy,
-        &fwd.source_path,
-        &fwd.destination_path,
-        fwd.retired_path.as_deref(),
+        &super::shape::moving(fwd),
+        &retired,
         &fwd.source_root.path,
         &fwd.destination_root.path,
         &undo_id,
     )?;
+    let mut companions = fwd.companions.clone();
+    for (c, identity) in companions.iter_mut().zip(&published[1..]) {
+        c.published_identity = Some(identity.clone());
+    }
     Ok(Plan {
         format: PLAN_FORMAT.into(),
         version: PLAN_VERSION,
@@ -219,23 +278,11 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         effects: vec![
             "restores the original to its library location and the catalogue to name it".into(),
         ],
-        filesystems: {
-            let mut v = Vec::new();
-            for root in [&fwd.source_root.path, &fwd.destination_root.path] {
-                v.push(super::fscompat::check_root(root, &[], fwd.filesystem_policy)?.0);
-            }
-            let catalogue_dir = fwd
-                .catalogue
-                .parent()
-                .ok_or("the catalogue has no folder")?;
-            let (facts, _) = super::fscompat::check_path(catalogue_dir, fwd.filesystem_policy)
-                .map_err(|e| format!("the catalogue's drive: {e}"))?;
-            v.push(facts);
-            v
-        },
+        filesystems: filesystems(fwd)?,
         filesystem_policy: fwd.filesystem_policy,
-        published_identity: Some(published),
+        published_identity: published.into_iter().next(),
         retired_path: fwd.retired_path.clone(),
+        companions,
     })
 }
 
@@ -244,10 +291,29 @@ pub fn undo_blocker(ctx: &Context<'_>, txn_id: &str) -> Option<String> {
     plan_undo(ctx, txn_id).err()
 }
 
+/// Whether an Undo of this completed move could be planned, as far as can be
+/// told without reading the game's contents (a list of many moves must not
+/// read every game). [`plan_undo`] and the Undo itself prove the contents.
+pub fn undo_available(ctx: &Context<'_>, txn_id: &str) -> Result<(), String> {
+    let loaded = engine::load(ctx, txn_id)?;
+    forward_still_undoable(ctx, txn_id, "", "")?;
+    for m in loaded.plan.members() {
+        if !fsops::not_found(m.source_path).map_err(|e| e.to_string())? {
+            return Err("something now exists at the original location".into());
+        }
+        for path in std::iter::once(m.destination_path).chain(m.retired_path) {
+            if fsops::not_found(path).map_err(|e| e.to_string())? {
+                return Err(format!("{} is missing", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// After an Undo completes, records it in the relocation's own journal for
 /// audit. Status never depends on this record (it scans Undo journals), so
 /// a crash before it is harmless.
-pub fn mark_undone(ctx: &Context<'_>, undo_plan: &Plan) -> Result<(), String> {
+pub(crate) fn mark_undone(ctx: &Context<'_>, undo_plan: &Plan) -> Result<(), String> {
     let PlanKind::Undo { of_txn, .. } = &undo_plan.kind else {
         return Ok(());
     };

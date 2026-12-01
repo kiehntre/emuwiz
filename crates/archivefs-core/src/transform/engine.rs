@@ -27,11 +27,11 @@
 //!
 //! # Execution authority
 //!
-//! Execution requires a test-only `ScratchAuthority` (see
-//! [`super::authority`]); a production build cannot construct one, so
-//! production relocation, and therefore retirement of production originals,
-//! is unavailable. No file in a game folder grants anything. Planning,
-//! preview, status and Undo planning are read-only and work everywhere.
+//! Execution of a real library's plan requires a [`LibraryApproval`]: a
+//! person's approval of that exact plan (see [`super::approval`]). The test
+//! suite instead uses a test-only `ScratchAuthority` ([`super::authority`]).
+//! No file in a game folder, setting or environment variable grants
+//! anything. Planning, preview, status and Undo planning are read-only.
 
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -50,6 +50,7 @@ use crate::dat::rename_apply::noclobber::NoClobberError;
 use crate::database::organisation_paths;
 use crate::safe_read::TrustedRoots;
 
+use super::approval::LibraryApproval;
 use super::authority::ScratchAuthority;
 use super::fault::{self, FaultPlan};
 use super::fsops;
@@ -57,13 +58,15 @@ use super::journal::{self, JournalDamage, JournalWriter, LoadedJournal};
 use super::lock;
 use super::model::*;
 
-/// Per-call configuration. Production callers pass no fault plan and have
-/// no execution authority.
+/// Per-call configuration. Production callers pass no fault plan; they
+/// execute only under a [`LibraryApproval`].
 pub struct Context<'a> {
     pub journal_root: PathBuf,
     pub fault: Option<FaultPlan>,
     pub cancel: Option<&'a AtomicBool>,
     pub(crate) authority: Option<&'a ScratchAuthority>,
+    /// A person's approval of one exact plan (see [`super::approval`]).
+    pub(crate) approval: Option<LibraryApproval>,
 }
 
 impl<'a> Context<'a> {
@@ -73,7 +76,19 @@ impl<'a> Context<'a> {
             fault: None,
             cancel: None,
             authority: None,
+            approval: None,
         }
+    }
+
+    /// Executes the one plan `approval` covers, and nothing else.
+    pub fn with_approval(mut self, approval: LibraryApproval) -> Self {
+        self.approval = Some(approval);
+        self
+    }
+
+    /// Whether anything at all may be executed here.
+    fn may_execute(&self) -> bool {
+        self.authority.is_some() || self.approval.is_some()
     }
 
     /// This crate's unit tests only (`cfg(test)`, never a feature): execute
@@ -153,6 +168,16 @@ impl std::fmt::Display for EngineError {
     }
 }
 
+/// The last question before an unlink: both files are exactly what the proof
+/// read (a long read, a sync and a wait lie between).
+fn unchanged(proved: [[i64; 7]; 2], path: &Path, keeper: &Path) -> Result<(), StepError> {
+    let now = [fsops::stamp(path)?, fsops::stamp(keeper)?];
+    if now == proved {
+        return Ok(());
+    }
+    refused("a file changed after it was verified, so nothing more is removed")
+}
+
 enum StepError {
     Crash(io::Error),
     /// No change that compensation cannot find by probing.
@@ -214,42 +239,46 @@ fn crash_or(e: io::Error) -> EngineError {
     }
 }
 
-/// The authorisation gate in front of every execution: a test-only
-/// `ScratchAuthority` that created both roots, under the scratch policy.
-/// There is no other way to execute in this release.
+/// The authorisation gate in front of every execution, checked at apply, at
+/// recovery and before every step: either a person's approval of exactly
+/// this Production plan, or a test-only `ScratchAuthority` that created both
+/// roots, for a plan of its own test policy. Neither can run the other's.
 pub(crate) fn authorise(ctx: &Context<'_>, plan: &Plan) -> Result<(), String> {
-    let Some(authority) = ctx.authority else {
-        return Err(super::authority::PRODUCTION_UNAVAILABLE.into());
-    };
-    // Production plans are never executable; a test plan only by an
-    // authority of its own policy.
-    if plan.filesystem_policy == super::fscompat::FsPolicy::Production
-        || plan.filesystem_policy != authority.policy()
-    {
-        return Err(super::authority::PRODUCTION_UNAVAILABLE.into());
-    }
-    for root in [&plan.source_root.path, &plan.destination_root.path] {
-        authority.admits(root)?;
+    let production = plan.filesystem_policy == super::fscompat::FsPolicy::Production;
+    match (ctx.authority, &ctx.approval) {
+        (Some(authority), None) if !production && plan.filesystem_policy == authority.policy() => {
+            for root in [&plan.source_root.path, &plan.destination_root.path] {
+                authority.admits(root)?;
+            }
+        }
+        (None, Some(approval)) if production => approval.covers(ctx, plan)?,
+        _ => return Err(super::authority::NOT_APPROVED.into()),
     }
     // Only the step sequences the planner produces, entirely inside the
     // admitted roots, are ever executed.
     super::shape::validate(plan)?;
     // The catalogue whose drive the plan checked is the database it writes.
-    if organisation_paths::bound_database(&plan.catalogue_binding)? != plan.catalogue {
-        return Err(
-            "the plan's catalogue is not the database its binding writes; nothing was changed"
-                .into(),
-        );
+    for binding in plan.members().filter_map(|m| m.catalogue_binding) {
+        if organisation_paths::bound_database(binding)? != plan.catalogue {
+            return Err(
+                "the plan's catalogue is not the database its binding writes; nothing was changed"
+                    .into(),
+            );
+        }
     }
     // An Undo only ever reverses its own relocation.
-    super::undo::undo_matches_relocation(ctx, plan)
+    super::undo::undo_matches_relocation(ctx, plan)?;
+    // A release only ever removes what its own move kept.
+    super::release::matches_relocation(ctx, plan)
 }
 
 /// Paths a plan may touch, for resource locking.
-pub fn resources(plan: &Plan) -> Vec<PathBuf> {
-    let mut out = vec![plan.source_path.clone(), plan.destination_path.clone()];
-    if let Some(r) = &plan.retired_path {
-        out.push(r.clone());
+pub(crate) fn resources(plan: &Plan) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for m in plan.members() {
+        out.push(m.source_path.clone());
+        out.push(m.destination_path.clone());
+        out.extend(m.retired_path.cloned());
     }
     for step in &plan.steps {
         match step {
@@ -260,7 +289,7 @@ pub fn resources(plan: &Plan) -> Vec<PathBuf> {
             Step::CreatePrivateDir { dir, .. } | Step::RemovePrivateDir { dir, .. } => {
                 out.push(dir.clone())
             }
-            Step::CopyToStaging { staged } | Step::VerifyStaged { staged } => {
+            Step::CopyToStaging { staged, .. } | Step::VerifyStaged { staged, .. } => {
                 out.push(staged.clone())
             }
             Step::DiscardDuplicate { path, keeper, .. } => {
@@ -489,12 +518,10 @@ pub fn apply(
     plan: &Plan,
     approved_digest: &str,
 ) -> Result<TxnState, EngineError> {
-    // First, before reading anything the caller supplied: without the
-    // test-only authority there is no execution at all.
-    if ctx.authority.is_none() {
-        return Err(EngineError::Refused(
-            super::authority::PRODUCTION_UNAVAILABLE.into(),
-        ));
+    // First, before reading anything the caller supplied: without an
+    // approval (or the test-only authority) there is no execution at all.
+    if !ctx.may_execute() {
+        return Err(EngineError::Refused(super::authority::NOT_APPROVED.into()));
     }
     let bytes = plan_bytes(plan);
     let digest = journal::hex(&Sha256::digest(&bytes));
@@ -509,8 +536,10 @@ pub fn apply(
         .map_err(|e| EngineError::Refused(e.to_string()))?;
     let writer = JournalWriter::create(&ctx.journal_root, &plan.txn_id, &bytes, ctx.fault.clone())
         .map_err(crash_or)?;
-    let _txn_lock =
-        lock::lock_transaction(writer.dir()).map_err(|e| EngineError::Refused(e.to_string()))?;
+    // Journalled from here on, so not a plain refusal: the transaction stays
+    // listed until it is recovered.
+    let _txn_lock = lock::lock_transaction(writer.dir())
+        .map_err(|e| EngineError::Interrupted(e.to_string()))?;
     let mut run = Run {
         plan,
         ctx,
@@ -536,12 +565,10 @@ fn finished(ctx: &Context<'_>, plan: &Plan, state: &TxnState) {
 /// Recovers (resumes or compensates) one transaction. Terminal transactions
 /// are returned as they are, with nothing appended (I3).
 pub fn recover(ctx: &Context<'_>, txn_id: &str) -> Result<TxnState, EngineError> {
-    // As in `apply`: no authority, no recovery, before any journal is read
+    // As in `apply`: no approval, no recovery, before any journal is read
     // or locked. Status reading uses `status`, not this.
-    if ctx.authority.is_none() {
-        return Err(EngineError::Refused(
-            super::authority::PRODUCTION_UNAVAILABLE.into(),
-        ));
+    if !ctx.may_execute() {
+        return Err(EngineError::Refused(super::authority::NOT_APPROVED.into()));
     }
     let journal = match journal::load(&ctx.journal_root, txn_id) {
         Ok(j) => j,
@@ -617,6 +644,31 @@ pub fn recover_all(ctx: &Context<'_>) -> Vec<(String, Result<TxnState, EngineErr
         .collect()
 }
 
+/// The catalogue move of one member, as the shared path code reads it.
+pub(crate) fn catalogue_entry(plan: &Plan, member: usize) -> Result<TransactionEntry, String> {
+    let p = plan
+        .member(member)
+        .ok_or("the plan names a file it does not have")?;
+    let Some(binding) = p.catalogue_binding else {
+        return Err("this file has no catalogue binding".into());
+    };
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut value = serde_json::json!({
+        "source_path": p.source_path,
+        "destination_path": p.destination_path,
+        "original_basename": name(p.source_path),
+        "proposed_basename": name(p.destination_path),
+        "identity": p.source_identity,
+        "operation": { "kind": "rename_move" },
+    });
+    value[organisation_paths::CATALOGUE_BINDING_KEY] = binding.clone();
+    serde_json::from_value(value).map_err(|e| format!("catalogue entry: {e}"))
+}
+
 struct Run<'p, 'c, 'x> {
     plan: &'p Plan,
     ctx: &'c Context<'x>,
@@ -645,14 +697,21 @@ impl Run<'_, '_, '_> {
                 facts.push(format!("step {i} ({}) reversed", step.label()));
             }
         }
-        facts.push(format!(
-            "the original is retained (never deleted) at {}",
-            self.plan
-                .retired_path
-                .as_ref()
-                .unwrap_or(&self.plan.source_path)
-                .display()
-        ));
+        for m in self.plan.members() {
+            // What is observably true now: later members may not have
+            // reached retention yet.
+            let at = [
+                m.retired_path,
+                Some(m.source_path),
+                Some(m.destination_path),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|p| std::fs::symlink_metadata(p).is_ok());
+            if let Some(at) = at {
+                facts.push(format!("a copy is kept at {}", at.display()));
+            }
+        }
         facts
     }
 
@@ -675,17 +734,32 @@ impl Run<'_, '_, '_> {
         })
     }
 
+    /// Whether the point of no return was, or may have been, passed. A
+    /// release's first removal cannot be reversed, so one that was started
+    /// and whose file is not plainly still there counts as passed even when
+    /// the crash came before it was recorded.
+    fn past_pnr(&self) -> bool {
+        let pnr = self.plan.point_of_no_return;
+        self.h.fwd_done[pnr].is_some()
+            || (matches!(self.plan.kind, PlanKind::Release { .. })
+                && self.h.fwd_attempted[pnr]
+                && !self
+                    .plan
+                    .retired_path
+                    .as_ref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()))
+    }
+
     fn drive(&mut self) -> Result<TxnState, EngineError> {
         let n = self.plan.steps.len();
-        let pnr = self.plan.point_of_no_return;
-        let mut compensate = self.h.fwd_done[pnr].is_none()
+        let mut compensate = !self.past_pnr()
             && (self.h.compensating || self.h.cancelled || self.h.failed_before_pnr);
         if !compensate {
             for i in 0..n {
                 if self.h.fwd_done[i].is_some() {
                     continue;
                 }
-                let past = self.h.fwd_done[pnr].is_some();
+                let past = self.past_pnr();
                 if !past && self.ctx.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                     self.append(Event::CancelRequested)?;
                     compensate = true;
@@ -712,7 +786,7 @@ impl Run<'_, '_, '_> {
                             direction: Direction::Forward,
                             error: error.clone(),
                         })?;
-                        if self.h.fwd_done[pnr].is_none() {
+                        if !self.past_pnr() {
                             compensate = true;
                             break;
                         }
@@ -776,15 +850,22 @@ impl Run<'_, '_, '_> {
 
     // ---- evidence ------------------------------------------------------
 
-    fn staged_identity(&self) -> Option<ObjectIdentity> {
+    fn member(&self, index: usize) -> Result<Member<'_>, StepError> {
+        self.plan
+            .member(index)
+            .map_or_else(|| refused("the plan names a file it does not have"), Ok)
+    }
+
+    fn staged_identity(&self, member: usize) -> Option<ObjectIdentity> {
         self.plan
             .steps
             .iter()
             .enumerate()
             .find_map(|(i, s)| match (s, &self.h.fwd_done[i]) {
-                (Step::CopyToStaging { .. }, Some(StepEvidence::Identity { identity })) => {
-                    Some(identity.clone())
-                }
+                (
+                    Step::CopyToStaging { member: m, .. },
+                    Some(StepEvidence::Identity { identity }),
+                ) if *m == member => Some(identity.clone()),
                 _ => None,
             })
     }
@@ -804,56 +885,43 @@ impl Run<'_, '_, '_> {
             })
     }
 
-    fn expected(&self, expect: Expect) -> Result<ObjectIdentity, StepError> {
+    fn expected(&self, expect: Expect, member: usize) -> Result<ObjectIdentity, StepError> {
         match expect {
-            Expect::Original => Ok(self.plan.source_identity.clone()),
-            Expect::Staged => self.staged_identity().map_or_else(
+            Expect::Original => Ok(self.member(member)?.source_identity.clone()),
+            Expect::Staged => self.staged_identity(member).map_or_else(
                 || unsafe_("the staged copy's identity was never recorded", vec![]),
                 Ok,
             ),
             Expect::Published => self
-                .plan
+                .member(member)?
                 .published_identity
-                .clone()
+                .cloned()
                 .map_or_else(|| unsafe_("the plan has no published identity", vec![]), Ok),
         }
     }
 
     /// The identity the destination must carry once published.
-    fn destination_identity(&self) -> Result<ObjectIdentity, StepError> {
-        match (&self.plan.kind, self.plan.strategy) {
-            (PlanKind::Undo { .. }, _) => self.expected(Expect::Published),
-            (PlanKind::Relocate, Strategy::AtomicRename) => self.expected(Expect::Original),
-            (PlanKind::Relocate, Strategy::CopyVerifyRetire) => self.expected(Expect::Staged),
-        }
+    fn destination_identity(&self, member: usize) -> Result<ObjectIdentity, StepError> {
+        let expect = match (&self.plan.kind, self.plan.strategy) {
+            (PlanKind::Undo { .. } | PlanKind::Release { .. }, _) => Expect::Published,
+            (PlanKind::Relocate, Strategy::AtomicRename) => Expect::Original,
+            (PlanKind::Relocate, Strategy::CopyVerifyRetire) => Expect::Staged,
+        };
+        self.expected(expect, member)
     }
 
-    fn catalogue_entry(&self) -> Result<TransactionEntry, StepError> {
-        let p = self.plan;
-        let name = |path: &Path| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        let mut value = serde_json::json!({
-            "source_path": p.source_path,
-            "destination_path": p.destination_path,
-            "original_basename": name(&p.source_path),
-            "proposed_basename": name(&p.destination_path),
-            "identity": p.source_identity,
-            "operation": { "kind": "rename_move" },
-        });
-        value[organisation_paths::CATALOGUE_BINDING_KEY] = p.catalogue_binding.clone();
-        serde_json::from_value(value).map_or_else(|e| refused(format!("catalogue entry: {e}")), Ok)
+    fn catalogue_entry(&self, member: usize) -> Result<TransactionEntry, StepError> {
+        catalogue_entry(self.plan, member).map_err(StepError::Refused)
     }
 
     /// Opens the shared catalogue move. `towards_destination` is the row's
     /// direction (forward relocation = true).
     fn catalogue(
         &self,
+        member: usize,
         towards_destination: bool,
     ) -> Result<organisation_paths::CatalogueMove, StepError> {
-        let entry = self.catalogue_entry()?;
+        let entry = self.catalogue_entry(member)?;
         match organisation_paths::begin(&entry, !towards_destination, true) {
             Ok(Some(mv)) => Ok(mv),
             Ok(None) => refused("the plan has no catalogue binding"),
@@ -864,10 +932,17 @@ impl Run<'_, '_, '_> {
     fn roots_current(&self) -> Result<(), StepError> {
         let p = self.plan;
         let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
-        for (root, folder) in [
-            (&p.source_root, parent(&p.source_path)),
-            (&p.destination_root, parent(&p.destination_path)),
+        let folders = |of: fn(&Member<'_>) -> PathBuf| {
+            let mut v: Vec<PathBuf> = p.members().map(|m| parent(&of(&m))).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        for (root, folders) in [
+            (&p.source_root, folders(|m| m.source_path.clone())),
+            (&p.destination_root, folders(|m| m.destination_path.clone())),
         ] {
+            let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
             if SourceRootBinding::inspect(&root.path).as_ref() != Some(&root.binding) {
                 return refused(format!(
                     "library root {} is unavailable or is no longer the same filesystem",
@@ -882,7 +957,7 @@ impl Run<'_, '_, '_> {
             // or substituted).
             authorise(self.ctx, p).map_err(StepError::Refused)?;
             let policy = p.filesystem_policy;
-            let (facts, _) = super::fscompat::check_root(&root.path, &[&folder], policy)
+            let (facts, _) = super::fscompat::check_root(&root.path, &folders, policy)
                 .map_err(StepError::Refused)?;
             if !p.filesystems.contains(&facts) {
                 return refused(format!(
@@ -920,16 +995,25 @@ impl Run<'_, '_, '_> {
         match &self.plan.steps[i] {
             Step::CheckPreconditions => self.check_preconditions(),
             Step::CreatePrivateDir { dir, root } => self.create_private_dir(i, dir, root),
-            Step::CopyToStaging { staged } => self.copy_to_staging(i, staged),
-            Step::VerifyStaged { staged } => self.verify_staged(staged),
+            Step::CopyToStaging { staged, member } => self.copy_to_staging(i, staged, *member),
+            Step::VerifyStaged { staged, member } => self.verify_staged(staged, *member),
             Step::Rename {
                 from,
                 to,
                 roots,
                 expect,
-            } => self.rename(i, from, to, roots, *expect, false),
-            Step::CommitCatalogue { reverse } => self.commit(i, !*reverse, false),
-            Step::DiscardDuplicate { path, keeper, root } => self.discard(i, path, keeper, root),
+                member,
+            } => {
+                let expected = self.expected(*expect, *member)?;
+                self.rename(i, from, to, roots, expected, false)
+            }
+            Step::CommitCatalogue { reverse, member } => self.commit(i, *member, !*reverse, false),
+            Step::DiscardDuplicate {
+                path,
+                keeper,
+                root,
+                member,
+            } => self.discard(i, path, keeper, root, *member),
             Step::RemovePrivateDir { dir, root } => self.remove_private_dir(i, dir, root, false),
             Step::FinalVerify => self.final_verify(),
         }
@@ -940,16 +1024,19 @@ impl Run<'_, '_, '_> {
         self.roots_current()?;
         match &p.kind {
             PlanKind::Relocate => {
-                let current = capture_identity(&p.source_path)?;
-                if !identity_matches(&p.source_identity, &current) {
-                    return refused(
-                        "the source changed since planning (content, inode or time); regenerate the plan",
-                    );
+                for m in p.members() {
+                    let current = capture_identity(m.source_path)?;
+                    if !identity_matches(m.source_identity, &current) {
+                        return refused(
+                            "the source changed since planning (content, inode or time); regenerate the plan",
+                        );
+                    }
+                    if !fsops::not_found(m.destination_path)? {
+                        return refused("the destination already exists; nothing was overwritten");
+                    }
                 }
-                if !fsops::not_found(&p.destination_path)? {
-                    return refused("the destination already exists; nothing was overwritten");
-                }
-                let verdict = super::graph::relocation_verdict(&p.source_path);
+                let moving: Vec<&Path> = p.members().map(|m| m.source_path.as_path()).collect();
+                let verdict = super::graph::relocation_verdict(&moving);
                 if !verdict.blockers.is_empty() || verdict.digest != p.dependency_digest {
                     return refused(
                         "the game's dependencies changed since planning; regenerate the plan",
@@ -960,24 +1047,30 @@ impl Run<'_, '_, '_> {
                 let db = crate::Database::open_read_only(&p.catalogue).map_err(|e| {
                     StepError::Refused(format!("the catalogue cannot be read: {e}"))
                 })?;
-                let declared = crate::database::organisation_paths::audited_set_dependencies(
-                    &db,
-                    &p.source_path,
-                )
-                .map_err(StepError::Refused)?;
+                let mut declared = Vec::new();
+                for m in p.members() {
+                    declared.extend(
+                        organisation_paths::audited_set_dependencies(&db, m.source_path)
+                            .map_err(StepError::Refused)?,
+                    );
+                }
+                let saves = super::plan::saved_progress_is_current(&db, p);
                 drop(db);
+                saves.map_err(StepError::Refused)?;
                 if !declared.is_empty() {
                     return refused(
                         "the DAT audit now records set dependencies for this file; it is not relocated by this slice",
                     );
                 }
-                // The row must still name the original (not already the
+                // Each row must still name the original (not already the
                 // destination: that would be a catalogue this plan did not
                 // see).
-                if self.catalogue(true)?.already() {
-                    return refused(
-                        "the catalogue already names the destination; regenerate the plan",
-                    );
+                for i in self.bound() {
+                    if self.catalogue(i, true)?.already() {
+                        return refused(
+                            "the catalogue already names the destination; regenerate the plan",
+                        );
+                    }
                 }
             }
             PlanKind::Undo {
@@ -987,33 +1080,47 @@ impl Run<'_, '_, '_> {
             } => {
                 super::undo::forward_still_undoable(self.ctx, of_txn, of_complete_sum, &p.txn_id)
                     .map_err(StepError::Refused)?;
-                let published = self.expected(Expect::Published)?;
-                let current = capture_identity(&p.destination_path)?;
-                if !identity_matches(&published, &current) {
-                    return refused(
-                        "the relocated file changed since it was relocated; Undo would discard that change",
-                    );
-                }
-                if !fsops::not_found(&p.source_path)? {
-                    return refused(
-                        "something now exists at the original location; nothing was overwritten",
-                    );
-                }
-                if let Some(retired) = &p.retired_path {
-                    let r = capture_identity(retired)?;
-                    if !identity_matches(&p.source_identity, &r) {
+                for (i, m) in p.members().enumerate() {
+                    let published = self.expected(Expect::Published, i)?;
+                    let current = capture_identity(m.destination_path)?;
+                    if !identity_matches(&published, &current) {
                         return refused(
-                            "the retained original no longer matches its recorded identity",
+                            "the relocated file changed since it was relocated; Undo would discard that change",
                         );
+                    }
+                    if !fsops::not_found(m.source_path)? {
+                        return refused(
+                            "something now exists at the original location; nothing was overwritten",
+                        );
+                    }
+                    if let Some(retired) = m.retired_path {
+                        let r = capture_identity(retired)?;
+                        if !identity_matches(m.source_identity, &r) {
+                            return refused(
+                                "the retained original no longer matches its recorded identity",
+                            );
+                        }
                     }
                 }
                 // Undo starts only while the catalogue still names the
                 // relocated location.
-                if self.catalogue(false)?.already() {
-                    return refused(
-                        "the catalogue no longer names the relocated location; Undo would not match it",
-                    );
+                for i in self.bound() {
+                    if self.catalogue(i, false)?.already() {
+                        return refused(
+                            "the catalogue no longer names the relocated location; Undo would not match it",
+                        );
+                    }
                 }
+            }
+            PlanKind::Release { of_txn, .. } => {
+                super::release::still_releasable(self.ctx, of_txn, Some(p))
+                    .map_err(StepError::Refused)?;
+                super::release::only_ours(p).map_err(StepError::Refused)?;
+                super::release::library_names_game(p).map_err(StepError::Refused)?;
+                for m in p.members().filter(|m| m.published_identity.is_some()) {
+                    super::release::duplicate_is_proved(&m).map_err(StepError::Refused)?;
+                }
+                return Ok(super::release::measure(p));
             }
         }
         Ok(StepEvidence::Verified {
@@ -1052,12 +1159,18 @@ impl Run<'_, '_, '_> {
         })
     }
 
-    fn copy_to_staging(&self, i: usize, staged: &Path) -> Result<StepEvidence, StepError> {
+    fn copy_to_staging(
+        &self,
+        i: usize,
+        staged: &Path,
+        member: usize,
+    ) -> Result<StepEvidence, StepError> {
         let p = self.plan;
-        let Some(proof) = p.source_identity.freshness.clone() else {
+        let m = self.member(member)?;
+        let Some(proof) = m.source_identity.freshness.clone() else {
             return refused("the plan has no content proof for the source");
         };
-        let (sdir, sname) = fsops::open_parent(&p.source_path, &p.source_root.path)?;
+        let (sdir, sname) = fsops::open_parent(m.source_path, &p.source_root.path)?;
         let (ddir, dname) = fsops::open_parent(staged, &p.destination_root.path)?;
         if let Some(parent) = staged.parent()
             && let Some(id) = self.dir_id(parent)
@@ -1072,7 +1185,7 @@ impl Run<'_, '_, '_> {
             // A previous attempt left a (possibly partial) copy. Remove it
             // only while the original is proven intact.
             let current = capture_identity(&sdir.entry(sname))?;
-            if !identity_matches(&p.source_identity, &current) {
+            if !identity_matches(m.source_identity, &current) {
                 return refused("the source changed; an earlier partial copy is retained");
             }
             ddir.unlink(dname)?;
@@ -1080,7 +1193,7 @@ impl Run<'_, '_, '_> {
         }
         let mut source = sdir.open_read(sname)?;
         let meta = source.metadata()?;
-        let id = &p.source_identity;
+        let id = m.source_identity;
         if !meta.is_file()
             || meta.dev() != id.dev
             || meta.ino() != id.ino
@@ -1139,22 +1252,23 @@ impl Run<'_, '_, '_> {
         Ok(StepEvidence::Identity { identity })
     }
 
-    fn verify_staged(&self, staged: &Path) -> Result<StepEvidence, StepError> {
+    fn verify_staged(&self, staged: &Path, member: usize) -> Result<StepEvidence, StepError> {
         let p = self.plan;
-        let recorded = self.expected(Expect::Staged)?;
+        let m = self.member(member)?;
+        let recorded = self.expected(Expect::Staged, member)?;
         let (ddir, dname) = fsops::open_parent(staged, &p.destination_root.path)?;
         if let Ok(f) = ddir.open_read(dname) {
             fsops::drop_cache(&f);
         }
         let current = capture_identity(&ddir.entry(dname))?;
         if !identity_matches(&recorded, &current)
-            || !content_identity_matches(&p.source_identity, &current)
+            || !content_identity_matches(m.source_identity, &current)
         {
             return refused("the staged copy does not match the source content");
         }
-        let (sdir, sname) = fsops::open_parent(&p.source_path, &p.source_root.path)?;
+        let (sdir, sname) = fsops::open_parent(m.source_path, &p.source_root.path)?;
         let source = capture_identity(&sdir.entry(sname))?;
-        if !identity_matches(&p.source_identity, &source) {
+        if !identity_matches(m.source_identity, &source) {
             return refused("the source changed after it was copied");
         }
         Ok(StepEvidence::Identity { identity: current })
@@ -1166,10 +1280,9 @@ impl Run<'_, '_, '_> {
         from: &Path,
         to: &Path,
         roots: &[PathBuf],
-        expect: Expect,
+        expected: ObjectIdentity,
         compensate: bool,
     ) -> Result<StepEvidence, StepError> {
-        let expected = self.expected(expect)?;
         let trusted = TrustedRoots::from_paths(roots);
         if trusted.roots().len() != {
             let mut r = roots.to_vec();
@@ -1301,21 +1414,34 @@ impl Run<'_, '_, '_> {
         unsafe_("neither location holds the expected object", describe())
     }
 
-    /// Moves the catalogue row towards the destination (`towards = true`) or
-    /// back towards the source. The content the row will name is re-proved
-    /// first.
+    /// The members the library has a row for.
+    fn bound(&self) -> Vec<usize> {
+        self.plan
+            .members()
+            .enumerate()
+            .filter(|(_, m)| m.catalogue_binding.is_some())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Moves a member's catalogue row towards the destination
+    /// (`towards_destination`) or back towards the source. The content the
+    /// row will name is re-proved first, and the row's saved checks go with
+    /// it when the file it will name holds exactly the checked content.
     fn commit(
         &self,
         i: usize,
+        member: usize,
         towards_destination: bool,
         compensating: bool,
     ) -> Result<StepEvidence, StepError> {
         let p = self.plan;
+        let m = self.member(member)?;
         if compensating {
             // Reversing: if the row never moved (or is already back), there is
             // nothing to do, whatever other rows a concurrent scan added at
             // the other path; those are separate entries and are left alone.
-            let entry = self.catalogue_entry()?;
+            let entry = self.catalogue_entry(member)?;
             match organisation_paths::bound_row_at(&entry, !towards_destination) {
                 Ok(true) => {
                     return Ok(StepEvidence::AlreadyDone {
@@ -1328,22 +1454,33 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
-        let mv = self.catalogue(towards_destination)?;
+        // Read in full before the catalogue's write lock is taken.
+        let landed = self.landed(member, towards_destination);
+        let mut mv = self.catalogue(member, towards_destination)?;
         if mv.already() {
             return Ok(StepEvidence::AlreadyDone {
                 finding: "the catalogue already names the target".into(),
             });
         }
+        // A first save made while an interrupted copy waited for Recover
+        // would be left behind.
+        if !compensating
+            && towards_destination
+            && matches!(p.kind, PlanKind::Relocate)
+            && p.strategy == Strategy::CopyVerifyRetire
+        {
+            super::plan::no_new_saved_progress(p).map_err(StepError::Refused)?;
+        }
         // Re-prove the content the row is about to name, and that the
         // original is unmodified (I6), immediately before the swap.
-        let source = capture_identity(&p.source_path);
+        let source = capture_identity(m.source_path);
         let source_ok = source
             .as_ref()
-            .is_ok_and(|s| identity_matches(&p.source_identity, s));
+            .is_ok_and(|s| identity_matches(m.source_identity, s));
         let forward_relocation = matches!(p.kind, PlanKind::Relocate) == towards_destination;
         if towards_destination {
-            let dest = capture_identity(&p.destination_path)?;
-            if !identity_matches(&self.destination_identity()?, &dest) {
+            let dest = capture_identity(m.destination_path)?;
+            if !identity_matches(&self.destination_identity(member)?, &dest) {
                 return refused(
                     "the destination does not hold the verified copy; the catalogue was not changed",
                 );
@@ -1357,9 +1494,73 @@ impl Run<'_, '_, '_> {
             return refused("the restored original does not match its recorded identity");
         }
         self.point(i, "before_commit")?;
+        let carried = mv.carry_relocated(&landed).map_err(StepError::Refused)?;
         mv.commit().map_err(StepError::Refused)?;
         self.point(i, "after_commit")?;
-        Ok(StepEvidence::Catalogue { rows_changed: 1 })
+        Ok(StepEvidence::Catalogue {
+            rows_changed: 1 + carried,
+        })
+    }
+
+    /// Where `member`'s row is about to point, and (for the row of a disc
+    /// set's sheet) where the set's other files are, each read in full and
+    /// observed unchanged around the read. A file that cannot be proved is
+    /// left out, and the checks that need it then stay where they were.
+    fn landed(&self, member: usize, towards_destination: bool) -> Vec<organisation_paths::Landed> {
+        use crate::identity_source::hashing::FileFingerprint;
+        let sheet = self
+            .plan
+            .member(member)
+            .is_some_and(|m| crate::game_package::is_descriptor(m.source_path));
+        self.plan
+            .members()
+            .enumerate()
+            .filter(|(i, _)| *i == member || sheet)
+            .filter_map(|(i, m)| {
+                let (from, to, before) = if towards_destination {
+                    (m.source_path, m.destination_path, m.source_identity.clone())
+                } else {
+                    let published = self.destination_identity(i).ok()?;
+                    (m.destination_path, m.source_path, published)
+                };
+                if !std::fs::symlink_metadata(to).ok()?.is_file() {
+                    return None;
+                }
+                let first = FileFingerprint::observe(to)?;
+                let now = capture_identity(to).ok()?;
+                let same = content_identity_matches(m.source_identity, &now)
+                    && FileFingerprint::observe(to)? == first;
+                same.then(|| organisation_paths::Landed {
+                    from: from.clone(),
+                    to: to.clone(),
+                    sha256: now.freshness.as_ref().map(|f| f.sha256),
+                    before,
+                    observed: first,
+                })
+            })
+            .collect()
+    }
+
+    /// The last check before a file is permanently removed: everything
+    /// pending on both drives is written out (a write error is reported
+    /// here), and the drives' facts, their error counters among them, are
+    /// compared again. ext4 records an error it found a moment later, from a
+    /// worker, so that worker is given time.
+    fn settle(&self, i: usize, path: &Path, keeper: &Path) -> Result<(), StepError> {
+        self.point(i, "before_settle")?;
+        for p in [path, keeper] {
+            let dir = p.parent().unwrap_or(Path::new("/"));
+            fsops::sync_drive(dir).map_err(|e| {
+                StepError::Refused(format!(
+                    "{} reports a write error ({e}); nothing more was removed",
+                    dir.display()
+                ))
+            })?;
+        }
+        if self.plan.filesystem_policy == super::fscompat::FsPolicy::Production {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        self.roots_current()
     }
 
     fn discard(
@@ -1368,20 +1569,43 @@ impl Run<'_, '_, '_> {
         path: &Path,
         keeper: &Path,
         root: &Path,
+        member: usize,
     ) -> Result<StepEvidence, StepError> {
-        let p = self.plan;
+        let m = self.member(member)?;
         let (dir, name) = fsops::open_parent(path, root)?;
-        if dir.stat(name)?.is_none() {
+        let Some(st) = dir.stat(name)? else {
             // The unlink may be visible but not yet durable.
             dir.sync()?;
             return Ok(StepEvidence::AlreadyDone {
                 finding: "the duplicate is already removed".into(),
             });
+        };
+        if matches!(self.plan.kind, PlanKind::Release { .. }) {
+            // The library row is asked again before every removal: a move or
+            // rescan elsewhere must stop the rest.
+            super::release::library_names_game(self.plan).map_err(StepError::Refused)?;
+            let proved = [fsops::stamp(path)?, fsops::stamp(keeper)?];
+            super::release::duplicate_is_proved(&m).map_err(StepError::Refused)?;
+            self.settle(i, path, keeper)?;
+            self.point(i, "before_unlink")?;
+            super::release::library_names_game(self.plan).map_err(StepError::Refused)?;
+            unchanged(proved, path, keeper)?;
+            dir.unlink(name)?;
+            self.point(i, "after_unlink").map_err(after_irreversible)?;
+            dir.sync().map_err(after_irreversible)?;
+            return Ok(StepEvidence::Freed {
+                bytes: if st.st_nlink == 1 {
+                    u64::try_from(st.st_blocks).unwrap_or(0) * 512
+                } else {
+                    0
+                },
+            });
         }
-        let published = self.expected(Expect::Published)?;
+        let published = self.expected(Expect::Published, member)?;
+        let proved = [fsops::stamp(path)?, fsops::stamp(keeper)?];
         let current = capture_identity(&dir.entry(name))?;
         if !identity_matches(&published, &current)
-            || !content_identity_matches(&p.source_identity, &current)
+            || !content_identity_matches(m.source_identity, &current)
         {
             return unsafe_(
                 "the private directory does not hold the recorded duplicate; it is retained",
@@ -1389,10 +1613,12 @@ impl Run<'_, '_, '_> {
             );
         }
         let kept = capture_identity(keeper)?;
-        if !identity_matches(&p.source_identity, &kept) {
+        if !identity_matches(m.source_identity, &kept) {
             return refused("the original is not verified intact; the duplicate is retained");
         }
+        self.settle(i, path, keeper)?;
         self.point(i, "before_unlink")?;
+        unchanged(proved, path, keeper)?;
         dir.unlink(name)?;
         self.point(i, "after_unlink").map_err(after_irreversible)?;
         dir.sync().map_err(after_irreversible)?;
@@ -1454,44 +1680,66 @@ impl Run<'_, '_, '_> {
         let p = self.plan;
         let fail = |what: String| unsafe_(format!("final verification failed: {what}"), vec![]);
         self.roots_current()?;
-        match p.kind {
-            PlanKind::Relocate => {
-                let dest = capture_identity(&p.destination_path)?;
-                if !identity_matches(&self.destination_identity()?, &dest)
-                    || !content_identity_matches(&p.source_identity, &dest)
+        if matches!(p.kind, PlanKind::Release { .. }) {
+            for m in p.members() {
+                let Some(published) = m.published_identity else {
+                    continue;
+                };
+                let found = capture_identity(m.destination_path)?;
+                if !identity_matches(published, &found) {
+                    return fail(format!(
+                        "{} does not hold the verified content",
+                        m.destination_path.display()
+                    ));
+                }
+                if let Some(retired) = m.retired_path
+                    && !fsops::not_found(retired)?
                 {
-                    return fail("the destination does not hold the verified content".into());
-                }
-                if !fsops::not_found(&p.source_path)? {
-                    return fail("the original location is still occupied".into());
-                }
-                if let Some(retired) = &p.retired_path {
-                    let r = capture_identity(retired)?;
-                    if !identity_matches(&p.source_identity, &r) {
-                        return fail(
-                            "the retained original does not match its recorded identity".into(),
-                        );
-                    }
-                }
-                let mv = self.catalogue(true)?;
-                if !mv.already() {
-                    return fail("the catalogue does not name the destination".into());
+                    return fail(format!("{} still exists", retired.display()));
                 }
             }
-            PlanKind::Undo { .. } => {
-                let source = capture_identity(&p.source_path)?;
-                if !identity_matches(&p.source_identity, &source) {
+            super::release::library_names_game(p).or_else(|e| fail(e).map(|_: StepEvidence| ()))?;
+            return Ok(StepEvidence::Verified {
+                summary: "the game is intact at its new place and its kept originals are gone"
+                    .into(),
+            });
+        }
+        let relocate = matches!(p.kind, PlanKind::Relocate);
+        for (i, m) in p.members().enumerate() {
+            let (here, gone) = if relocate {
+                (m.destination_path, m.source_path)
+            } else {
+                (m.source_path, m.destination_path)
+            };
+            let wanted = if relocate {
+                self.destination_identity(i)?
+            } else {
+                m.source_identity.clone()
+            };
+            let found = capture_identity(here)?;
+            if !identity_matches(&wanted, &found)
+                || !content_identity_matches(m.source_identity, &found)
+            {
+                return fail(format!(
+                    "{} does not hold the verified content",
+                    here.display()
+                ));
+            }
+            if !fsops::not_found(gone)? {
+                return fail(format!("{} is still occupied", gone.display()));
+            }
+            if relocate && let Some(retired) = m.retired_path {
+                let r = capture_identity(retired)?;
+                if !identity_matches(m.source_identity, &r) {
                     return fail(
-                        "the restored original does not match its recorded identity".into(),
+                        "the retained original does not match its recorded identity".into(),
                     );
                 }
-                if !fsops::not_found(&p.destination_path)? {
-                    return fail("the relocated location is still occupied".into());
-                }
-                let mv = self.catalogue(false)?;
-                if !mv.already() {
-                    return fail("the catalogue does not name the original location".into());
-                }
+            }
+        }
+        for i in self.bound() {
+            if !self.catalogue(i, relocate)?.already() {
+                return fail("the catalogue does not name the moved file".into());
             }
         }
         for step in &p.steps {
@@ -1520,20 +1768,27 @@ impl Run<'_, '_, '_> {
         match &p.steps[i] {
             Step::CheckPreconditions | Step::VerifyStaged { .. } | Step::FinalVerify => nothing(),
             // Only reached when these failed before mutating: a Done discard
-            // or removal is past the point of no return.
+            // or removal is past the point of no return. A release cannot
+            // put a removed original back, so it never claims to have.
+            Step::DiscardDuplicate { .. }
+                if matches!(p.kind, PlanKind::Release { .. }) && self.past_pnr() =>
+            {
+                unsafe_("an original may already be removed", vec![])
+            }
             Step::DiscardDuplicate { .. } | Step::RemovePrivateDir { .. } => nothing(),
             Step::CreatePrivateDir { dir, root } => self.remove_private_dir(i, dir, root, true),
-            Step::CopyToStaging { staged } => {
+            Step::CopyToStaging { staged, member } => {
+                let m = self.member(*member)?;
                 let (ddir, dname) = fsops::open_parent(staged, &p.destination_root.path)?;
                 let Some(st) = ddir.stat(dname)? else {
                     // An earlier removal may be visible but not yet durable.
                     ddir.sync()?;
                     return nothing();
                 };
-                let source = capture_identity(&p.source_path);
+                let source = capture_identity(m.source_path);
                 let intact = source
                     .as_ref()
-                    .is_ok_and(|s| identity_matches(&p.source_identity, s));
+                    .is_ok_and(|s| identity_matches(m.source_identity, s));
                 if !fsops::is_regular(&st) || !intact {
                     // Make the retained copy durable so the residue the
                     // outcome lists still exists after a power loss.
@@ -1555,8 +1810,12 @@ impl Run<'_, '_, '_> {
                 to,
                 roots,
                 expect,
-            } => self.rename(i, from, to, roots, *expect, true),
-            Step::CommitCatalogue { reverse } => self.commit(i, *reverse, true),
+                member,
+            } => {
+                let expected = self.expected(*expect, *member)?;
+                self.rename(i, from, to, roots, expected, true)
+            }
+            Step::CommitCatalogue { reverse, member } => self.commit(i, *member, *reverse, true),
         }
     }
 }

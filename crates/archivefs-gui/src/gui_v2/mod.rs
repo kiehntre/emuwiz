@@ -51,6 +51,7 @@ mod hasheous_check;
 mod hdf_contents;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_retroarch_cheats;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;
@@ -510,6 +511,8 @@ pub(super) struct App {
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     duckstation_history: history_duckstation::State,
+    /// Boxed: `App` values are large and some tests hold several on one stack.
+    retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     canonical_organisation_generation: u64,
@@ -665,6 +668,7 @@ impl App {
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
+            retroarch_cheat_history: Default::default(),
             recently_played: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
@@ -2891,6 +2895,13 @@ impl eframe::App for App {
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reload_library = true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.tools.relocation.poll();
+            if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
+                reload_library = true;
+            }
         }
         if reload_library {
             self.load(false);

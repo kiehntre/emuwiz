@@ -190,8 +190,12 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// `continuity` is the same: it reads saves and writes only new files in its
 /// own snapshot folder or a new folder the person names.
 /// `collection` reads the library database read-only and lists folders; it
-/// writes nothing.
+/// writes nothing. `transform` is read-only except `apply` and `recover`,
+/// which move files and write the library database.
 fn is_read_only_invocation(cli: &CliArgs) -> bool {
+    if cli.command == "transform" {
+        return transform::is_read_only(&cli.args);
+    }
     matches!(
         cli.command.as_str(),
         "--version"
@@ -1135,6 +1139,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 run_id: generate_cheat_install_run_id(),
                 started_at_unix_seconds: unix_seconds_now(),
                 catalogue_source: snapshot.source_name.clone(),
+                destination_folder: None,
             };
 
             let outcome: CheatInstallRunOutcome =
@@ -1264,6 +1269,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dry_run,
                 confirmed,
             };
+            if confirmed && !dry_run {
+                archivefs_core::cheat_finder::native_undo::check_cli_rollback(
+                    &journal_path,
+                    &options.destination_root,
+                )?;
+            }
             let outcome = execute_cheat_rollback_run(&journal_path, &options);
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome.run)?);
@@ -7605,6 +7616,13 @@ mod tests {
             &["config-check"],
             &["config-dir"],
             &["data-dir"],
+            &["transform"],
+            &["transform", "plan", "--journal", "/j"],
+            &["transform", "status", "--journal", "/j"],
+            &["transform", "undo-plan", "--journal", "/j"],
+            &["transform", "retained", "--journal", "/j"],
+            &["transform", "release-plan", "--journal", "/j"],
+            &["transform", "apply", "--help"],
             &["launch-history"],
             &["launch-history", "clear"],
             &["launch-history", "off"],
@@ -7628,6 +7646,9 @@ mod tests {
             &["library-scan"],
             &["library-upgrade", "--confirm"],
             &["organise"],
+            &["transform", "apply", "--journal", "/j"],
+            &["transform", "recover", "--journal", "/j"],
+            &["transform", "something-new"],
             &["--r2-operator"],
             &["unknown-command"],
         ] {

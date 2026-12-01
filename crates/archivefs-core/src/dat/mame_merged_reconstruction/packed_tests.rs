@@ -1280,25 +1280,56 @@ fn packed_and_mixed_reconstructions_publish_verify_and_undo_identically() {
 // Streaming: a large member is never buffered whole.
 #[test]
 fn a_large_member_is_streamed_with_bounded_memory() {
-    // Peak RSS is per process, so other parallel tests would pollute it: the
-    // measurement runs alone in a child copy of this test binary.
-    if std::env::var_os("EMUWIZ_PACKED_STREAM_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "dat::mame_merged_reconstruction::packed_tests::a_large_member_is_streamed_with_bounded_memory",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("EMUWIZ_PACKED_STREAM_CHILD", "1")
-            .output()
-            .unwrap();
-        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    // Peak RSS is per process, so other parallel tests would pollute it: each
+    // measurement runs alone in a child copy of this test binary. Staging has a
+    // fixed cost that does not depend on the member (21-22 MiB at 4, 32 and
+    // 64 MiB alike; 25 MiB seen once in CI), so what is asserted is how much
+    // *more* a large member costs than a small one. Buffering the large member
+    // whole would add all of the difference in size.
+    const SMALL_MIB: usize = 4;
+    const LARGE_MIB: usize = 32;
+    const CHILD: &str = "EMUWIZ_PACKED_STREAM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let growth_of = |mib: usize| -> u64 {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "dat::mame_merged_reconstruction::packed_tests::a_large_member_is_streamed_with_bounded_memory",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, mib.to_string())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("{stderr}");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            stderr
+                .lines()
+                .find_map(|line| {
+                    line.split_once("peak RSS grew ")?
+                        .1
+                        .split_whitespace()
+                        .next()
+                })
+                .expect("the child reports its growth")
+                .parse()
+                .unwrap()
+        };
+        let small = growth_of(SMALL_MIB);
+        let large = growth_of(LARGE_MIB);
+        // Half of what buffering the larger member whole would add.
+        let allowed = ((LARGE_MIB - SMALL_MIB) / 2) as u64;
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            large.saturating_sub(small) < allowed,
+            "peak grew by {small} MiB for {SMALL_MIB} MiB but {large} MiB for {LARGE_MIB} MiB"
         );
+        // The fixed cost stays below the size of the member itself.
+        assert!(large < LARGE_MIB as u64, "peak grew by {large} MiB");
         return;
     }
     fn peak_kib() -> u64 {
@@ -1311,7 +1342,8 @@ fn a_large_member_is_streamed_with_bounded_memory() {
             })
             .unwrap_or(0)
     }
-    const SIZE: usize = 32 * 1024 * 1024;
+    let mib: usize = std::env::var(CHILD).unwrap().parse().unwrap();
+    let size = mib * 1024 * 1024;
     let lab = Lab::new();
     let path = lab.root().join("big.zip");
     let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -1326,7 +1358,7 @@ fn a_large_member_is_streamed_with_bounded_memory() {
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut state = 0x1234_5678_9abc_def1u64;
     let mut sha = sha1::Sha1::new();
-    for _ in 0..SIZE / chunk.len() {
+    for _ in 0..size / chunk.len() {
         for byte in chunk.iter_mut() {
             state ^= state << 13;
             state ^= state >> 7;
@@ -1346,7 +1378,7 @@ fn a_large_member_is_streamed_with_bounded_memory() {
     plan.required_members = vec![ReconstructionMemberRequirement {
         owner_set: "parent".into(),
         member_name: "big.rom".into(),
-        size_bytes: Some(SIZE as u64),
+        size_bytes: Some(size as u64),
         sha1: Some(sha1.clone()),
         crc32: None,
     }];
@@ -1364,18 +1396,10 @@ fn a_large_member_is_streamed_with_bounded_memory() {
     let staged = lab.stage(&plan).unwrap();
     let elapsed = started.elapsed();
     let growth_mib = peak_kib().saturating_sub(before) / 1024;
-    eprintln!(
-        "streamed a {} MiB member in {elapsed:?}; peak RSS grew {growth_mib} MiB",
-        SIZE / 1024 / 1024
-    );
+    eprintln!("streamed a {mib} MiB member in {elapsed:?}; peak RSS grew {growth_mib} MiB");
     assert_eq!(
-        std::fs::metadata(&staged).unwrap().len() > SIZE as u64,
+        std::fs::metadata(&staged).unwrap().len() > size as u64,
         true
-    );
-    // buffering the whole member would add at least its size to the peak
-    assert!(
-        growth_mib < (SIZE / 1024 / 1024 * 3 / 4) as u64,
-        "peak grew by {growth_mib} MiB"
     );
 }
 

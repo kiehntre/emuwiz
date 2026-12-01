@@ -777,6 +777,7 @@ impl Search {
             | Command::Delete(_)
             | Command::Export { .. }
             | Command::Import(_)
+            | Command::RetroArchCht(_)
             | Command::Pick { .. }
             | Command::AllowFreezes
             | Command::ApplyPicked
@@ -2264,6 +2265,12 @@ mod tests {
         assert!(refusal(mgba, Mode::Probe).is_none());
         let r = refusal(mgba, Mode::Find).unwrap();
         assert!(r.contains("not working with the finder yet"), "{r}");
+        // Gambatte is named for original Game Boy games only.
+        assert!(
+            r.contains("For an original Game Boy game, the gambatte core"),
+            "{r}"
+        );
+        assert!(r.contains("Game Boy Color games are not supported"), "{r}");
     }
 
     #[test]
@@ -2271,6 +2278,12 @@ mod tests {
         for p in crate::cheat_finder::profiles::PROFILES {
             assert!(core_options(p).is_ok(), "{}", p.id);
         }
+        // W7: the gambatte profile always pins original Game Boy hardware.
+        let gb = by_id("game-boy-gambatte").unwrap();
+        assert_eq!(
+            core_options(gb).unwrap(),
+            [CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap()]
+        );
     }
 
     #[test]

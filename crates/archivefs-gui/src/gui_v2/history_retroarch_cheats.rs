@@ -1,0 +1,273 @@
+//! GUI-v2 History: RetroArch cheat files the Cheat Finder wrote or updated,
+//! with Undo. No undo engine of its own: records and Undo are
+//! [`native_undo`], which reads the cheat installer's journals and runs the
+//! existing exact-match rollback. A changed file or a running RetroArch is
+//! refused there and explained here; nothing is ever forced.
+//!
+//! Reading and undoing run off the UI thread.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use archivefs_core::cheat_finder::native_undo::{self, CheatFileRecord, UndoState};
+use eframe::egui;
+
+use super::history_view::format_time;
+
+/// How stale the list may get while the page stays open.
+const REFRESH_AFTER: Duration = Duration::from_secs(5);
+
+/// Where the records are, RetroArch's cheat folder now, and whether
+/// RetroArch is closed.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub data_dir: PathBuf,
+    pub target_root: Result<PathBuf, String>,
+    pub idle: fn(&Path) -> Result<(), String>,
+}
+
+/// The person's own (never in tests).
+#[cfg(not(test))]
+fn real_source() -> Option<Source> {
+    use archivefs_core::cheat_finder::{cheat_store::CheatStore, native_export, running_guard};
+    Some(Source {
+        data_dir: CheatStore::default_root().ok()?.parent()?.to_path_buf(),
+        target_root: native_export::discover_target().map(|t| t.cheat_root),
+        idle: running_guard::retroarch_idle,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    records: Vec<CheatFileRecord>,
+    warnings: Vec<String>,
+    loading: Option<Receiver<(Vec<CheatFileRecord>, Vec<String>)>>,
+    undoing: Option<(String, Receiver<Result<String, String>>)>,
+    loaded_at: Option<Instant>,
+    /// The run whose Undo waits for its confirmation.
+    confirm: Option<String>,
+    /// The last Undo's run and result, shown in that record.
+    notice: Option<(String, Result<String, String>)>,
+    #[cfg(test)]
+    pub(super) test_source: Option<Source>,
+}
+
+impl State {
+    /// Finds the source on the worker thread (it reads RetroArch's setup).
+    fn source(&self) -> impl FnOnce() -> Option<Source> + Send + use<> {
+        #[cfg(test)]
+        {
+            let given = self.test_source.clone();
+            move || given
+        }
+        #[cfg(not(test))]
+        real_source
+    }
+
+    /// Applies a finished load or Undo.
+    pub(super) fn poll(&mut self, context: &egui::Context) {
+        if let Some((run_id, receiver)) = &self.undoing {
+            let run_id = run_id.clone();
+            match receiver.try_recv() {
+                Ok(said) => {
+                    self.notice = Some((run_id, said));
+                    self.undoing = None;
+                    self.loading = None;
+                    self.ensure_fresh(context, true);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.undoing = None;
+                    self.notice = Some((
+                        run_id,
+                        Err("Undo stopped unexpectedly; check the file.".into()),
+                    ));
+                    self.ensure_fresh(context, true);
+                }
+            }
+        }
+        if let Some(receiver) = &self.loading {
+            match receiver.try_recv() {
+                Ok((records, warnings)) => {
+                    self.records = records;
+                    self.warnings = warnings;
+                    self.loading = None;
+                    self.loaded_at = Some(Instant::now());
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.loading = None,
+            }
+        }
+    }
+
+    /// Starts a (re)load when none is running and the data is old or missing.
+    pub(super) fn ensure_fresh(&mut self, context: &egui::Context, force: bool) {
+        let stale = self
+            .loaded_at
+            .is_none_or(|loaded| loaded.elapsed() > REFRESH_AFTER);
+        if self.loading.is_some() || self.undoing.is_some() || !(force || stale) {
+            return;
+        }
+        #[cfg(test)]
+        if self.test_source.is_none() {
+            return;
+        }
+        let source = self.source();
+        let (sender, receiver) = mpsc::channel();
+        self.loading = Some(receiver);
+        let context = context.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                source().map_or_else(Default::default, |s| native_undo::records(&s.data_dir)),
+            );
+            context.request_repaint();
+        });
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.warnings.is_empty()
+    }
+
+    fn start_undo(&mut self, run_id: String, context: &egui::Context) {
+        self.confirm = None;
+        self.notice = None;
+        let source = self.source();
+        let (sender, receiver) = mpsc::channel();
+        self.undoing = Some((run_id.clone(), receiver));
+        let context = context.clone();
+        std::thread::spawn(move || {
+            let said = match source() {
+                None => Err("EmuWiz's data folder was not found".to_string()),
+                Some(s) => s
+                    .target_root
+                    .and_then(|root| native_undo::undo(&s.data_dir, &run_id, &root, &s.idle)),
+            };
+            let _ = sender.send(said);
+            context.request_repaint();
+        });
+    }
+
+    /// Paints the section (nothing when there is nothing to show).
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        if self.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        let busy = self.undoing.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("RetroArch cheat files");
+            if ui
+                .add_enabled(
+                    !busy && !self.is_loading(),
+                    egui::Button::new("Refresh cheat files"),
+                )
+                .clicked()
+            {
+                self.ensure_fresh(ui.ctx(), true);
+            }
+            if busy || self.is_loading() {
+                ui.spinner();
+            }
+        });
+        ui.label(
+            "Cheat files the Cheat Finder wrote for RetroArch. Undo puts back exactly what was \
+             there before, only while the file is exactly as EmuWiz left it and RetroArch is \
+             closed. Cheats you or RetroArch changed since are never discarded.",
+        );
+        for warning in &self.warnings {
+            ui.weak(warning);
+        }
+        let mut ask = None;
+        let mut cancel = false;
+        let mut go = None;
+        for record in &self.records {
+            ui.push_id(("retroarch-cheat-file", &record.run_id), |ui| {
+                crate::ui::components::card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "{} · {}",
+                            if record.update {
+                                "Cheats added to the RetroArch file"
+                            } else {
+                                "RetroArch cheat file written"
+                            },
+                            record.game
+                        ));
+                        ui.label(match record.state {
+                            UndoState::Available => "Undo available",
+                            UndoState::AlreadyUndone => "Already undone",
+                            UndoState::NothingToUndo => "Nothing to undo",
+                            UndoState::Refused => "Cannot be undone",
+                        });
+                    });
+                    ui.label(format_time(record.at));
+                    for line in &record.did {
+                        ui.label(format!("• {line}"));
+                    }
+                    for line in &record.why {
+                        ui.label(line);
+                    }
+                    match &self.notice {
+                        Some((run, Ok(said))) if *run == record.run_id => {
+                            ui.label(said);
+                        }
+                        // Once the record itself says why not, that stands.
+                        Some((run, Err(why)))
+                            if *run == record.run_id && record.state == UndoState::Available =>
+                        {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("Not undone: {why}"),
+                            );
+                        }
+                        _ => {}
+                    }
+                    ui.collapsing("Details", |ui| {
+                        ui.monospace(record.destination.display().to_string());
+                        ui.monospace(record.journal.display().to_string());
+                    });
+                    if record.state == UndoState::Available {
+                        if self.confirm.as_deref() == Some(&record.run_id) {
+                            ui.label(if record.update {
+                                "Put back the file as it was before these cheats were added? \
+                                 Close RetroArch first."
+                            } else {
+                                "Remove this cheat file? Close RetroArch first."
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Yes, undo it"))
+                                    .clicked()
+                                {
+                                    go = Some(record.run_id.clone());
+                                }
+                                if ui.button("Keep it").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        } else if ui.add_enabled(!busy, egui::Button::new("Undo…")).clicked() {
+                            ask = Some(record.run_id.clone());
+                        }
+                    }
+                });
+            });
+        }
+        if cancel {
+            self.confirm = None;
+        }
+        if ask.is_some() {
+            self.confirm = ask;
+        }
+        if let Some(run_id) = go {
+            self.start_undo(run_id, ui.ctx());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

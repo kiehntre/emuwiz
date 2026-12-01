@@ -199,6 +199,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             .source_id
             .clone()
             .unwrap_or_else(|| "local-catalogue".to_string()),
+        destination_folder: None,
     };
     let outcome = execute_cheat_install_run(&plan.installer_entries, &installer_options);
     let failed = matches!(

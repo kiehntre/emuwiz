@@ -216,6 +216,16 @@ impl PackageResolver {
         })
     }
 
+    /// The sheet that names `path`, if one does; more than one is refused.
+    pub(crate) fn owner_of(&mut self, path: &Path) -> Result<Option<PathBuf>, String> {
+        let folder = path.parent().ok_or("file has no folder")?.to_path_buf();
+        match self.users_in(&folder).get(path).map(Vec::as_slice) {
+            None | Some([]) => Ok(None),
+            Some([one]) => Ok(Some(one.clone())),
+            Some(_) => Err(format!("{} belongs to more than one set", name(path))),
+        }
+    }
+
     /// The package `path` leads, or why it cannot move on its own.
     pub fn package_of(&mut self, path: &Path) -> Result<GamePackage, String> {
         let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;

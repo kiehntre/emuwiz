@@ -14,19 +14,27 @@
 //! replaced: they are only exported as a new file.
 //!
 //! Layout facts (offsets, sizes, checksum rules) were taken from public
-//! documentation and source listed in each format; the code is original.
+//! documentation and source listed in each format. The code is original,
+//! except for value tables ported from game-tools-collection (MIT), which
+//! `docs/THIRD_PARTY_NOTICES.md` lists.
 
 pub mod commit;
+mod definition;
 pub mod diff;
 mod ff7_card;
+mod games_gba;
+mod games_n64;
+mod games_snes;
 mod pokemon_gen1;
 mod pokemon_gen3;
+pub mod release;
 mod sonic3k;
 mod zelda_lttp;
 
 #[cfg(test)]
 mod tests;
 
+use release::{Identified, Release, Route, Standing};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -164,13 +172,32 @@ trait SaveFormat: Sync {
     fn same_layout(&self, _original: &[u8], _next: &[u8]) -> bool {
         true
     }
+    /// The releases EmuWiz knows of.
+    fn releases(&self) -> &'static [Release];
+    /// Whether the save's own bytes allow `release`.
+    fn fits(&self, save: &[u8], release: &Release) -> bool {
+        (release.fits)(save)
+    }
+    /// The release a save names itself, as a memory card does.
+    fn names(&self, _save: &[u8]) -> Option<&'static Release> {
+        None
+    }
+    /// Fields whose edited values were not seen in the game yet, by id. A `*`
+    /// stands for the rest of one part of an id.
+    fn unseen(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Fields whose edits were seen only in part, and in which.
+    fn partly(&self) -> (&'static [&'static str], &'static str) {
+        (&[], "")
+    }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
         false
     }
 }
 
-static FORMATS: [&dyn SaveFormat; 7] = [
+static FORMATS: [&dyn SaveFormat; 18] = [
     &pokemon_gen1::Gen1,
     &pokemon_gen3::RUBY_SAPPHIRE,
     &pokemon_gen3::EMERALD,
@@ -178,6 +205,17 @@ static FORMATS: [&dyn SaveFormat; 7] = [
     &zelda_lttp::Lttp,
     &sonic3k::Sonic3K,
     &ff7_card::Ff7Card,
+    &games_n64::SUPER_MARIO_64,
+    &games_n64::MARIO_KART_64,
+    &games_n64::BANJO_KAZOOIE,
+    &games_n64::OCARINA_OF_TIME,
+    &games_n64::MAJORAS_MASK,
+    &games_snes::SUPER_METROID,
+    &games_snes::CHRONO_TRIGGER,
+    &games_gba::MINISH_CAP,
+    &games_gba::ADVANCE_WARS,
+    &games_gba::GOLDEN_SUN,
+    &games_gba::GOLDEN_SUN_2,
 ];
 
 /// Every format the editor supports, for display.
@@ -233,6 +271,8 @@ pub enum EditError {
     WrongType(String),
     BadText(String),
     OutsideEditableArea,
+    /// The release is unknown, untested or does not fit the save.
+    NotEditable(String),
     /// The result no longer passes the game's checks; nothing was kept.
     InvalidResult(String),
 }
@@ -246,7 +286,7 @@ impl std::fmt::Display for EditError {
                 write!(f, "{label} must be between {min} and {max}")
             }
             Self::WrongType(label) => write!(f, "{label} does not take that kind of value"),
-            Self::BadText(why) => f.write_str(why),
+            Self::BadText(why) | Self::NotEditable(why) => f.write_str(why),
             Self::OutsideEditableArea => f.write_str(
                 "that byte belongs to another game's save or to the memory card itself, so it \
                  cannot be changed",
@@ -269,6 +309,58 @@ pub struct Change {
     pub label: String,
     pub before: String,
     pub after: String,
+    /// What was not tested of edits of this kind.
+    pub gap: Option<Gap>,
+}
+
+/// Why an edit counts as not fully tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub label: &'static str,
+    pub why: &'static str,
+}
+
+const UNSEEN: Gap = Gap {
+    label: "edit not tested in the game",
+    why: "The value is stored where this game is documented to keep it, but an edited one was not \
+          seen in the game itself. Try an edited copy first.",
+};
+
+const RAW: Gap = Gap {
+    label: "bytes typed in directly",
+    why: "Bytes were changed by place, so EmuWiz does not know what they mean to the game. Try an \
+          edited copy first.",
+};
+
+fn gap(format: &dyn SaveFormat, id: &str) -> Option<Gap> {
+    let (partly, why) = format.partly();
+    if !seen_in(format.unseen(), id) {
+        Some(UNSEEN)
+    } else if !seen_in(partly, id) {
+        Some(Gap {
+            label: "edit partly tested",
+            why,
+        })
+    } else {
+        None
+    }
+}
+
+fn seen_in(unseen: &[&str], id: &str) -> bool {
+    !unseen.iter().any(|pattern| {
+        let (mut want, mut have) = (pattern.split('.'), id.split('.'));
+        loop {
+            match (want.next(), have.next()) {
+                (None, None) => return true,
+                (Some(want), Some(have))
+                    if want == have
+                        || want
+                            .strip_suffix('*')
+                            .is_some_and(|it| have.starts_with(it)) => {}
+                _ => return false,
+            }
+        }
+    })
 }
 
 /// An opened save: the original bytes, and the edited copy.
@@ -277,8 +369,12 @@ pub struct SaveDocument {
     format: &'static dyn SaveFormat,
     original: Vec<u8>,
     working: Vec<u8>,
+    /// Bytes were typed in directly, which no field's evidence covers.
+    raw: bool,
     /// Opened with wrong checksums; edits wait until they are repaired.
     needs_repair: Option<String>,
+    /// The release of the game that wrote it.
+    identified: Option<Identified>,
 }
 
 impl std::fmt::Debug for SaveDocument {
@@ -324,16 +420,100 @@ impl SaveDocument {
             }
             (None, None) => return Err(OpenError::Unsupported),
         };
+        let identified = format.names(&bytes).map(|release| Identified {
+            release,
+            route: Route::Save,
+        });
         Ok(Self {
             format,
             working: bytes.clone(),
+            raw: false,
             original: bytes,
             needs_repair,
+            identified,
         })
     }
 
     pub fn info(&self) -> FormatInfo {
         self.format.info()
+    }
+
+    /// The releases of this game EmuWiz knows of.
+    pub fn releases(&self) -> &'static [Release] {
+        self.format.releases()
+    }
+
+    /// The save says itself which release wrote it, so there is no choice.
+    pub fn named_by_save(&self) -> bool {
+        matches!(
+            self.identified,
+            Some(Identified {
+                route: Route::Save,
+                ..
+            })
+        )
+    }
+
+    pub fn identified(&self) -> Option<&Identified> {
+        self.identified.as_ref()
+    }
+
+    /// Records which release wrote the save. Whether it may be edited is
+    /// still decided by [`Self::standing`]. Not while there are changes.
+    pub fn identify(&mut self, identified: Option<Identified>) -> Result<(), EditError> {
+        if self.is_changed() {
+            return Err(EditError::NotEditable(
+                "discard your changes before choosing another release".into(),
+            ));
+        }
+        if self.named_by_save() {
+            return Err(EditError::NotEditable(
+                "the save names its own release".into(),
+            ));
+        }
+        if let Some(Identified { release, .. }) = &identified
+            && !self
+                .releases()
+                .iter()
+                .any(|known| std::ptr::eq(known, *release))
+        {
+            return Err(EditError::NotEditable(
+                "that is a release of another game".into(),
+            ));
+        }
+        self.identified = identified;
+        Ok(())
+    }
+
+    /// Whether this save may be changed, and why.
+    pub fn standing(&self) -> Standing {
+        release::standing(self.releases(), self.identified(), |release| {
+            self.format.fits(&self.original, release)
+        })
+    }
+
+    /// The release, or the kind of value changed, was not fully tested: a
+    /// copy is safer than replacing.
+    pub fn untried(&self) -> bool {
+        self.release_untried() || self.changes().iter().any(|change| change.gap.is_some())
+    }
+
+    pub fn release_untried(&self) -> bool {
+        self.identified
+            .as_ref()
+            .is_none_or(|known| known.release.support != release::Support::Verified)
+    }
+
+    /// What was not tested of edits of this field, if anything.
+    pub fn gap(&self, id: &str) -> Option<Gap> {
+        gap(self.format, id)
+    }
+
+    fn editable(&self) -> Result<(), EditError> {
+        match self.standing() {
+            Standing { can_edit: true, .. } => Ok(()),
+            Standing { text, .. } => Err(EditError::NotEditable(text)),
+        }
     }
 
     pub fn original(&self) -> &[u8] {
@@ -372,6 +552,7 @@ impl SaveDocument {
 
     pub fn discard_changes(&mut self) {
         self.working.clone_from(&self.original);
+        self.raw = false;
         if let Probe::Damaged { reason, .. } = self.format.probe(&self.original) {
             self.needs_repair = Some(reason);
         }
@@ -393,6 +574,7 @@ impl SaveDocument {
             .into_iter()
             .find(|field| field.id == id)
             .ok_or_else(|| EditError::UnknownField(id.to_string()))?;
+        self.editable()?;
         match (&field.kind, value) {
             (FieldKind::ReadOnly, _) => return Err(EditError::ReadOnly(field.label)),
             (FieldKind::Number { min, max }, Value::Number(number)) => {
@@ -450,7 +632,9 @@ impl SaveDocument {
         let mut next = self.working.clone();
         *next.get_mut(offset).ok_or(EditError::OutsideEditableArea)? = value;
         self.format.repair(&self.original, &mut next);
-        self.accept(next)
+        self.accept(next)?;
+        self.raw = true;
+        Ok(())
     }
 
     fn accept(&mut self, next: Vec<u8>) -> Result<(), EditError> {
@@ -461,6 +645,7 @@ impl SaveDocument {
 
     /// The rules every edited save must meet before it may leave memory.
     fn check(&self, next: &[u8]) -> Result<(), EditError> {
+        self.editable()?;
         if next.len() != self.original.len() {
             return Err(EditError::InvalidResult("the size changed".into()));
         }
@@ -513,9 +698,13 @@ impl SaveDocument {
         if !self.is_changed() {
             return Vec::new();
         }
-        // A damaged original has no values to compare with.
-        let mut changes = match self.format.probe(&self.original) {
-            Probe::Valid => field_changes(&self.format.fields(&self.original), &self.fields()),
+        // A damaged original is compared as it reads once repaired.
+        let mut base = self.original.clone();
+        if !matches!(self.format.probe(&base), Probe::Valid) {
+            self.format.repair(&self.original, &mut base);
+        }
+        let mut changes = match self.format.probe(&base) {
+            Probe::Valid => field_changes(self.format, &self.format.fields(&base), &self.fields()),
             _ => Vec::new(),
         };
         let after = self.format.checksums(&self.working);
@@ -526,6 +715,7 @@ impl SaveDocument {
                     label: new.name.clone(),
                     before: format!("{:X}", old.stored),
                     after: format!("{:X}", new.stored),
+                    gap: None,
                 });
             }
         }
@@ -538,6 +728,7 @@ impl SaveDocument {
             label: "Bytes that differ from the original".into(),
             before: "0".into(),
             after: bytes.to_string(),
+            gap: self.raw.then_some(RAW),
         });
         changes
     }
@@ -548,16 +739,19 @@ pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<C
     if left.info().id != right.info().id {
         return None;
     }
-    Some(field_changes(&left.fields(), &right.fields()))
+    let mut changes = field_changes(left.format, &left.fields(), &right.fields());
+    // Nothing is edited here.
+    changes.iter_mut().for_each(|change| change.gap = None);
+    Some(changes)
 }
 
 /// Every value that differs, including those only one side has and those
 /// whose meaning changed (another item in the same bag slot).
-fn field_changes(a: &[Field], b: &[Field]) -> Vec<Change> {
-    let mut seen = BTreeSet::new();
+fn field_changes(format: &dyn SaveFormat, a: &[Field], b: &[Field]) -> Vec<Change> {
+    let mut met = BTreeSet::new();
     let mut changes = Vec::new();
     for field in a.iter().chain(b) {
-        if !seen.insert(&field.id) {
+        if !met.insert(&field.id) {
             continue;
         }
         let old = a.iter().find(|other| other.id == field.id);
@@ -579,6 +773,7 @@ fn field_changes(a: &[Field], b: &[Field]) -> Vec<Change> {
             label: field.label.clone(),
             before: show(old),
             after: show(new),
+            gap: gap(format, &field.id),
         });
     }
     changes
