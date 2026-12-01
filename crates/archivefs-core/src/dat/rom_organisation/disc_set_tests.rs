@@ -2056,6 +2056,63 @@ mod put_right_by_hand {
         }
     }
 
+    /// The unconfirmed file cannot come forward either (its new place is
+    /// taken), and EmuWiz stops dead at any journal write: the journal never
+    /// calls it settled, so a later Undo finishes with the game's own entry.
+    #[test]
+    fn an_unconfirmed_file_that_cannot_come_forward_is_never_called_settled() {
+        use crate::dat::rename_apply::dirsync::{DirSyncEvent, set_test_hook};
+        let mut stopped_at = 0;
+        for companion_only in [false, true] {
+            for write in 1..=14 {
+                let case = format!("{companion_only} {write}");
+                let mut set = moved_set();
+                if companion_only {
+                    companion_tags_only(&mut set);
+                }
+                let ids: Vec<i64> = set.tx.entries.iter().map(|e| row_at(&set, e)).collect();
+                let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (fire, old, new) = (fired.clone(), set.old.clone(), set.new.clone());
+                set_test_hook(Some(Box::new(move |event| {
+                    if matches!(event, DirSyncEvent::Before(_)) && !fire.get() && old.exists() {
+                        fire.set(true);
+                        std::fs::write(&new, "something else").unwrap();
+                        return Err(std::io::Error::other("injected"));
+                    }
+                    Ok(())
+                })));
+                crate::dat::rename_apply::seal::stop_dead_at_journal_write(write);
+                let stopped =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(&mut set)));
+                crate::dat::rename_apply::seal::no_stop_at_journal_write();
+                set_test_hook(None);
+                stopped_at += usize::from(stopped.is_err() && fired.get());
+                if fired.get() {
+                    assert_eq!(
+                        std::fs::read(&set.new).unwrap(),
+                        b"something else",
+                        "{case}"
+                    );
+                    std::fs::remove_file(&set.new).unwrap();
+                }
+                let finished = (0..3).any(|_| {
+                    matches!(undo(&mut set), Ok(RollbackResult::FullyRolledBack))
+                        || set.sources.iter().all(|path| path.exists())
+                            && set.tx.state == TransactionState::RolledBack
+                });
+                assert!(finished, "{case}");
+                scan(&mut set.lib);
+                for (entry, id) in set.tx.entries.iter().zip(ids) {
+                    assert!(entry.source_path.exists(), "{case}");
+                    if id != 0 {
+                        assert_eq!(set.lib.id(&entry.source_path), id, "{case}");
+                    }
+                }
+            }
+        }
+        assert!(stopped_at > 2, "stopped after the failure: {stopped_at}");
+    }
+
     /// EmuWiz stops dead again, while recovery joins the files a scan listed:
     /// at each of its journal writes, with and without another scan.
     #[test]

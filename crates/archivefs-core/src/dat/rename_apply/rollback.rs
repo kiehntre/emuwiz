@@ -356,6 +356,10 @@ struct OpenGroup {
     lead: Option<String>,
     hold: Option<crate::database::organisation_paths::UndoHold>,
     recorded: Vec<usize>,
+    /// A file whose reversal could not be confirmed. Unless it comes forward
+    /// it stays in flight, and recovery decides from the disk: no journal
+    /// write may call it settled, and the library is not told where it is.
+    unconfirmed: Option<usize>,
 }
 
 /// Files of a group that cannot all go back are moved forward again (an
@@ -413,9 +417,13 @@ fn roll_forward_set(
                 transaction.entries[member].failure_reason = Some(reason.clone());
                 // `Applying`: where it is is not known yet, and recovery
                 // settles either answer.
-                if state != EntryState::Applying && group.recorded.contains(&member) {
-                    transaction.entries[member].state = EntryState::RollingBack;
-                    still_back.push((member, state));
+                if state != EntryState::Applying {
+                    if group.unconfirmed == Some(member) {
+                        transaction.entries[member].state = EntryState::RollingBack;
+                    } else if group.recorded.contains(&member) {
+                        transaction.entries[member].state = EntryState::RollingBack;
+                        still_back.push((member, state));
+                    }
                 }
                 reported.insert(member);
                 failed.push((transaction.entries[member].source_path.clone(), reason));
@@ -1175,6 +1183,7 @@ fn rollback_transaction_inner(
                             TransactionOperation::RenameMove
                         );
                     if unconfirmed {
+                        open.unconfirmed = Some(index);
                         back.push(index);
                     }
                     if !back.is_empty() {
@@ -1190,15 +1199,6 @@ fn rollback_transaction_inner(
                             &mut reported,
                             &mut failed,
                         )?;
-                    }
-                    // Still not known to be with its group: recovery decides.
-                    if unconfirmed
-                        && !matches!(
-                            transaction.entries[index].state,
-                            EntryState::Applied | EntryState::Applying
-                        )
-                    {
-                        transaction.entries[index].state = EntryState::RollingBack;
                     }
                 }
                 // An in-flight or replacement failure stops the pass; any other

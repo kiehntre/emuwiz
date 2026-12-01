@@ -744,6 +744,11 @@ pub(crate) fn stop_dead_at_journal_write(nth: usize) {
 }
 
 #[cfg(test)]
+pub(crate) fn no_stop_at_journal_write() {
+    hooks::AFTER_INTENT.with(|hook| *hook.borrow_mut() = None);
+}
+
+#[cfg(test)]
 pub(super) mod hooks {
     use std::cell::RefCell;
     thread_local! {
