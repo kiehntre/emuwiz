@@ -26,6 +26,24 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
     choose, after checking the moved game and the library again. Undo of those moves then ends.
   - Drives must be ext4 with no filesystem error on record.
 - The installer and the upgrade preflight stop while a game move is unfinished.
+- The Save Editor knows eleven more games: Super Mario 64, Mario Kart 64, Banjo-Kazooie, Ocarina of
+  Time and Majora's Mask (Nintendo 64), Super Metroid and Chrono Trigger (SNES), The Minish Cap,
+  Advance Wars, Golden Sun and Golden Sun: The Lost Age (Game Boy Advance). A search box finds a
+  value by name, and the supported games are listed by system.
+  Advance Wars is shown but not edited yet.
+- The Save Editor changes a save only when it knows which release of the game wrote it.
+  - It takes the release from your library, from a ROM you pick, or from your own choice. File names
+    and library checks are not needed. A memory card names its own games.
+  - European, US and Japanese releases that keep the same save are edited alike. A release
+    whose own saves were not tested, but which is known to keep the same save, is marked so: an
+    edited copy is the first choice, and replacing the save takes an extra tick. Any other release
+    is shown or refused, with the reason.
+  - A value whose edit was not seen in the game itself, or only in part, is labelled, and replacing
+    a save with it changed takes the same tick.
+  - Pokémon saves whose player name has accented letters or signs are recognised.
+  - This also covers the games it already knew. If one of their saves is not recognised by itself,
+    choose its release once.
+  - "Back up unchanged" copies any save exactly as it is.
 - Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
   RetroArch cheat file. Current limits:
   - Original Game Boy games using the Gambatte core. No Game Boy Color or mGBA editing support yet.
