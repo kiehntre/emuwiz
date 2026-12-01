@@ -88,7 +88,7 @@ fn visible(scene: &mut Scene) -> String {
     all
 }
 
-fn opened(scene: &mut Scene) {
+fn read(scene: &mut Scene) {
     scene.state.started = true;
     scene.state.refresh(&scene.ctx.clone());
     wait(scene);
@@ -96,6 +96,14 @@ fn opened(scene: &mut Scene) {
         .state
         .open_path(&scene.ctx.clone(), scene.save.clone());
     wait(scene);
+}
+
+/// Read, and its release chosen.
+fn opened(scene: &mut Scene) {
+    read(scene);
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let usa = release::chosen(document, "usa");
+    document.identify(usa).unwrap();
 }
 
 #[test]
@@ -290,7 +298,7 @@ fn mario() -> Vec<u8> {
 fn a_save_of_unknown_release_is_shown_and_becomes_editable_by_choice_or_rom() {
     let mut scene = scene();
     fs::write(&scene.save, mario()).unwrap();
-    opened(&mut scene);
+    read(&mut scene);
     let text = visible(&mut scene);
     for expected in [
         "View only",

@@ -310,15 +310,17 @@ pub(super) static ADVANCE_WARS: Definition = Definition {
             count("advance", "Advance Campaign points", 0x420, U16, 999),
         ],
     )],
+    // The game keeps its coins screen behind a long tutorial, so no edited
+    // value has been seen in it yet.
     releases: &[
-        tested("usa", "USA", Code::Cart("AWRE", 0), "Advance Wars (USA)"),
-        tested(
+        untested("usa", "USA", Code::Cart("AWRE", 0), "Advance Wars (USA)"),
+        untested(
             "usa-1",
             "USA (Rev 1)",
             Code::Cart("AWRE", 1),
             "Advance Wars (USA) (Rev 1)",
         ),
-        tested(
+        untested(
             "europe",
             "Europe",
             Code::Cart("AWRP", 0),

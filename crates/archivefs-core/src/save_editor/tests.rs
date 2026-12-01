@@ -324,7 +324,6 @@ fn all() -> Vec<(&'static str, Vec<u8>, &'static str, u64)> {
         ("snes-super-metroid", metroid(), "samus1.max-missiles", 230),
         ("snes-chrono-trigger", chrono(), "file1.gold", 9_999_999),
         ("gba-minish-cap", minish(), "file1.shells", 999),
-        ("gba-advance-wars", advance_wars(), "profile.coins", 999),
         (
             "gba-golden-sun",
             golden_sun(0xD000, 1),
@@ -659,6 +658,7 @@ fn replace_backs_up_journals_and_undo_restores_the_exact_bytes() {
     assert_eq!(found.saves[0].path, scene.save);
     let original = fs::read(&scene.save).unwrap();
     let mut opened = commit::read(&scene.save).unwrap();
+    opened.document = open(opened.document.original().to_vec()).unwrap();
     opened.document.set("file.0.rupees", &number(321)).unwrap();
     let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
     assert!(prepared.refusals().is_empty());
@@ -685,6 +685,7 @@ fn replace_is_refused_when_unsafe_and_nothing_changes() {
     let closed = Says(EmulatorQuiescence::Closed);
     let found = commit::find(&scene.roots);
     let mut opened = commit::read(&scene.save).unwrap();
+    opened.document = open(opened.document.original().to_vec()).unwrap();
     assert!(
         commit::prepare(&opened, &found, &scene.dirs, &closed).is_err(),
         "no changes yet"
@@ -732,6 +733,7 @@ fn undo_takes_only_the_editors_own_receipts() {
     let closed = Says(EmulatorQuiescence::Closed);
     let found = commit::find(&scene.roots);
     let mut opened = commit::read(&scene.save).unwrap();
+    opened.document = open(opened.document.original().to_vec()).unwrap();
     opened.document.set("file.0.rupees", &number(9)).unwrap();
     let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
     assert!(prepared.matches(&opened));
@@ -802,6 +804,7 @@ fn undo_refuses_once_the_game_has_saved_again() {
     let closed = Says(EmulatorQuiescence::Closed);
     let found = commit::find(&scene.roots);
     let mut opened = commit::read(&scene.save).unwrap();
+    opened.document = open(opened.document.original().to_vec()).unwrap();
     opened.document.set("file.0.rupees", &number(9)).unwrap();
     let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
     let applied = commit::apply(&prepared, &scene.dirs, 1000, &closed).unwrap();
@@ -1055,10 +1058,18 @@ fn majora_owl_and_japanese_saves_are_named_and_refused() {
 #[test]
 fn advance_wars_edits_only_the_newest_save() {
     let save = advance_wars();
-    let mut document = open(save.clone()).unwrap();
-    document.set("profile.coins", &number(321)).unwrap();
-    let ranges = diff::ranges(&save, document.working());
-    assert!(ranges.iter().all(|r| r.start >= 0xF000));
+    // No edited value was seen in the game yet, so it is only shown.
+    for release in SaveDocument::open(save.clone()).unwrap().releases() {
+        let standing = opened_as(save.clone(), release.id);
+        assert!(!standing.can_edit && standing.values_known);
+    }
+    let mut edited = save.clone();
+    let game = &games_gba::ADVANCE_WARS;
+    game.write(&mut edited, "profile.coins", &number(321))
+        .unwrap();
+    game.repair(&save, &mut edited);
+    let ranges = diff::ranges(&save, &edited);
+    assert!(!ranges.is_empty() && ranges.iter().all(|r| r.start >= 0xF000));
     let mut twice = save;
     twice[0xE008] = 5;
     let error = open(twice).unwrap_err().to_string();
@@ -1136,7 +1147,9 @@ fn opened_as(bytes: Vec<u8>, release: &str) -> release::Standing {
 fn a_good_checksum_alone_never_makes_a_save_editable() {
     for (id, bytes, field, value) in all() {
         let mut document = SaveDocument::open(bytes).unwrap();
-        if document.releases().is_empty() {
+        // A memory card names its games itself.
+        assert_eq!(document.named_by_save(), id == "ff7-ps1-card");
+        if document.named_by_save() {
             continue;
         }
         let standing = document.standing();
@@ -1454,4 +1467,116 @@ fn any_save_can_be_copied_unchanged() {
         assert_eq!(std::fs::read(&save).unwrap(), bytes);
         assert!(commit::export_unchanged(&save, &copy).is_err());
     }
+}
+
+fn card(product: &[u8; 12]) -> Vec<u8> {
+    let mut card = ff7();
+    put(&mut card, 0x80 + 0x0A, product);
+    card[0xFF] = card[0x80..0xFF].iter().fold(0, |x, b| x ^ b);
+    card
+}
+
+#[test]
+fn a_memory_card_names_its_own_release() {
+    for (product, id, support) in [
+        (b"BASCUS-94163", "usa", release::Support::Verified),
+        (b"BESCES-00867", "europe", release::Support::SameLayout),
+        (b"BESCES-00900", "spain", release::Support::SameLayout),
+    ] {
+        let mut document = SaveDocument::open(card(product)).unwrap();
+        let known = document.identified().unwrap();
+        assert_eq!((known.release.id, known.release.support), (id, support));
+        assert!(document.standing().can_edit);
+        document.set("block.1.gil", &number(7)).unwrap();
+        // Nobody can call it another one.
+        let mut document = SaveDocument::open(card(product)).unwrap();
+        let other = release::chosen(&document, "france");
+        assert!(document.identify(other).is_err());
+    }
+    // The Japanese game is not taken for one of these.
+    assert_eq!(
+        SaveDocument::open(card(b"BISLPS-00700")).unwrap_err(),
+        OpenError::Unsupported
+    );
+}
+
+#[test]
+fn the_older_formats_share_their_layout_between_releases_and_refuse_others() {
+    let shared: [(Vec<u8>, &[&str], &[&str]); 6] = [
+        (
+            red(),
+            &["western", "germany", "spain"],
+            &["japan", "yellow"],
+        ),
+        (ruby(), &["western", "germany", "france"], &["japan"]),
+        (emerald(), &["western", "france", "italy"], &["japan"]),
+        (firered(), &["western", "germany", "spain"], &["japan"]),
+        (
+            zelda(true),
+            &["usa", "europe", "germany", "france", "canada"],
+            &["japan"],
+        ),
+        (sonic(), &["all"], &[]),
+    ];
+    for (save, yes, no) in shared {
+        for release in yes {
+            let standing = opened_as(save.clone(), release);
+            assert!(standing.can_edit, "{release}: {}", standing.text);
+        }
+        for release in no {
+            let standing = opened_as(save.clone(), release);
+            assert!(!standing.can_edit, "{release}: {}", standing.text);
+        }
+    }
+    // A choice does not let a save through that its own checks refuse.
+    let mut yellow = red();
+    yellow[0x271C] = 1;
+    pokemon_gen1::Gen1.repair(&[], &mut yellow);
+    assert!(SaveDocument::open(yellow).is_err());
+}
+
+#[test]
+fn the_older_formats_take_their_release_from_any_rom() {
+    let folder = tempfile::tempdir().unwrap();
+    let named = |save: Vec<u8>, name: &str, rom: &[u8]| {
+        let path = folder.path().join(name);
+        fs::write(&path, rom).unwrap();
+        let document = SaveDocument::open(save).unwrap();
+        release::from_rom(&document, &path).map(|found| found.release.id)
+    };
+    let gb = |sum: u16| {
+        let mut rom = vec![0u8; 0x8000];
+        put(&mut rom, 0x104, &crate::gb_header_evidence::NINTENDO_LOGO);
+        put(&mut rom, 0x134, b"POKEMON RED");
+        rom[0x14D] = crate::gb_header_evidence::compute_header_checksum(&rom).unwrap();
+        put(&mut rom, 0x14E, &sum.to_be_bytes());
+        rom
+    };
+    assert_eq!(named(red(), "a.gb", &gb(0x9D0A)), Ok("western"));
+    assert_eq!(named(red(), "b.gb", &gb(0x2EBC)), Ok("germany"));
+    assert_eq!(named(red(), "c.gb", &gb(0xB866)), Ok("japan"));
+    assert!(named(red(), "d.gb", &gb(0x1234)).is_err());
+    let sapphire = header("gba", "AXPI", 1);
+    assert_eq!(named(ruby(), "e.gba", &sapphire), Ok("italy"));
+    assert!(named(emerald(), "f.gba", &sapphire).is_err());
+    assert_eq!(
+        named(zelda(true), "g.sfc", &snes_header(0x50B6)),
+        Ok("germany")
+    );
+    let mega_drive = |locked_on: Option<&[u8]>| {
+        let mut rom = vec![0u8; 0x40_0000];
+        for (at, serial) in [(0, Some(&b"GM MK-1563 -00"[..])), (0x20_0000, locked_on)] {
+            if let Some(serial) = serial {
+                put(&mut rom, at + 0x100, b"SEGA GENESIS    ");
+                put(&mut rom, at + 0x180, serial);
+            }
+        }
+        rom
+    };
+    let sonic3 = mega_drive(Some(b"GM MK-1079 -00"));
+    assert_eq!(named(sonic(), "h.md", &sonic3), Ok("all"));
+    // Sonic & Knuckles alone, or with another game, keeps no such save.
+    assert!(named(sonic(), "i.md", &mega_drive(None)).is_err());
+    let sonic2 = mega_drive(Some(b"GM 00001051-01"));
+    assert!(named(sonic(), "j.md", &sonic2).is_err());
 }

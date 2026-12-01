@@ -5,6 +5,7 @@
 //! party lists, the current box and the money must also be well formed.
 //! Yellow and Japanese saves are refused.
 
+use super::release::{Code, Release, same_layout, tested, unsupported};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, bcd, number, put,
     put_bcd, set_bit, u16be,
@@ -30,6 +31,111 @@ const NAME_BYTES: usize = 11;
 
 const BADGE_NAMES: [&str; 8] = [
     "Boulder", "Cascade", "Thunder", "Rainbow", "Soul", "Marsh", "Volcano", "Earth",
+];
+
+static RELEASES: [Release; 7] = [
+    tested(
+        "western",
+        "USA, Europe",
+        Code::GameBoy(0x91E6),
+        "Pokemon - Red Version (USA, Europe) (SGB Enhanced)",
+    )
+    .also(&[(
+        Code::GameBoy(0x9D0A),
+        "Pokemon - Blue Version (USA, Europe) (SGB Enhanced)",
+    )]),
+    tested(
+        "germany",
+        "Germany",
+        Code::GameBoy(0x5CDC),
+        "Pokemon - Rote Edition (Germany) (SGB Enhanced)",
+    )
+    .also(&[(
+        Code::GameBoy(0x2EBC),
+        "Pokemon - Blaue Edition (Germany) (SGB Enhanced)",
+    )]),
+    tested(
+        "france",
+        "France",
+        Code::GameBoy(0x7AFC),
+        "Pokemon - Version Rouge (France) (SGB Enhanced)",
+    )
+    .also(&[(
+        Code::GameBoy(0x56A4),
+        "Pokemon - Version Bleue (France) (SGB Enhanced)",
+    )]),
+    same_layout(
+        "italy",
+        "Italy",
+        Code::GameBoy(0x89D2),
+        "Pokemon - Versione Rossa (Italy) (SGB Enhanced)",
+    )
+    .also(&[(
+        Code::GameBoy(0x5E9C),
+        "Pokemon - Versione Blu (Italy) (SGB Enhanced)",
+    )]),
+    same_layout(
+        "spain",
+        "Spain",
+        Code::GameBoy(0x384A),
+        "Pokemon - Edicion Roja (Spain) (SGB Enhanced)",
+    )
+    .also(&[(
+        Code::GameBoy(0x14D7),
+        "Pokemon - Edicion Azul (Spain) (SGB Enhanced)",
+    )]),
+    // The Japanese game calls the western save broken.
+    unsupported(
+        "japan",
+        "Japan",
+        Code::GameBoy(0xA2C1),
+        "Pocket Monsters - Aka (Japan) (SGB Enhanced)",
+    )
+    .also(&[
+        (
+            Code::GameBoy(0xB866),
+            "Pocket Monsters - Aka (Japan) (Rev 1) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0xDDD5),
+            "Pocket Monsters - Midori (Japan) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0xF547),
+            "Pocket Monsters - Midori (Japan) (Rev 1) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0xDC36),
+            "Pocket Monsters - Ao (Japan) (SGB Enhanced)",
+        ),
+    ])
+    .when(|_| false),
+    // A Yellow save is told apart by the bytes it keeps; see `probe`.
+    unsupported(
+        "yellow",
+        "Yellow",
+        Code::GameBoy(0x047C),
+        "Pokemon - Yellow Version - Special Pikachu Edition (USA, Europe) (CGB+SGB Enhanced)",
+    )
+    .also(&[
+        (
+            Code::GameBoy(0x66FB),
+            "Pokemon - Gelbe Edition - Special Pikachu Edition (Germany) (CGB+SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0xB7C1),
+            "Pokemon - Version Jaune - Edition Speciale Pikachu (France) (CGB+SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0x4E8F),
+            "Pokemon - Versione Gialla - Speciale Edizione Pikachu (Italy) (CGB+SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0x5637),
+            "Pokemon - Edicion Amarilla - Edicion Especial Pikachu (Spain) (CGB+SGB Enhanced)",
+        ),
+    ])
+    .when(|_| false),
 ];
 
 pub(super) struct Gen1;
@@ -98,6 +204,10 @@ fn structure(save: &[u8]) -> bool {
 }
 
 impl SaveFormat for Gen1 {
+    fn releases(&self) -> &'static [Release] {
+        &RELEASES
+    }
+
     fn info(&self) -> FormatInfo {
         FormatInfo {
             id: "pokemon-red-blue",

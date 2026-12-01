@@ -19,6 +19,15 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   Time and Majora's Mask (Nintendo 64), Super Metroid and Chrono Trigger (SNES), The Minish Cap,
   Advance Wars, Golden Sun and Golden Sun: The Lost Age (Game Boy Advance). A search box finds a
   value by name, and the supported games are listed by system.
+  Advance Wars is shown but not edited yet.
+- The Save Editor changes a save only when it knows which release of the game wrote it.
+  - It takes the release from your library, from a ROM you pick, or from your own choice. File names
+    and library checks are not needed. A memory card names its own games.
+  - European, US and Japanese releases that keep the same save are edited alike. A release that was
+    not tried, or keeps its save in another way, is shown or refused, with the reason.
+  - This also covers the games it already knew. If one of their saves is not recognised by itself,
+    choose its release once.
+  - "Back up unchanged" copies any save exactly as it is.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
 - A zipped cue/bin Saturn disc can be prepared as a verified copy from its own page and played from

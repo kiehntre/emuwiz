@@ -34,7 +34,7 @@ mod zelda_lttp;
 #[cfg(test)]
 mod tests;
 
-use release::{Identified, Release, Standing};
+use release::{Identified, Release, Route, Standing};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -172,13 +172,15 @@ trait SaveFormat: Sync {
     fn same_layout(&self, _original: &[u8], _next: &[u8]) -> bool {
         true
     }
-    /// The releases EmuWiz knows of, when they have to be told apart.
-    fn releases(&self) -> &'static [Release] {
-        &[]
-    }
+    /// The releases EmuWiz knows of.
+    fn releases(&self) -> &'static [Release];
     /// Whether the save's own bytes allow `release`.
-    fn fits(&self, _save: &[u8], _release: &Release) -> bool {
-        true
+    fn fits(&self, save: &[u8], release: &Release) -> bool {
+        (release.fits)(save)
+    }
+    /// The release a save names itself, as a memory card does.
+    fn names(&self, _save: &[u8]) -> Option<&'static Release> {
+        None
     }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
@@ -355,12 +357,16 @@ impl SaveDocument {
             }
             (None, None) => return Err(OpenError::Unsupported),
         };
+        let identified = format.names(&bytes).map(|release| Identified {
+            release,
+            route: Route::Save,
+        });
         Ok(Self {
             format,
             working: bytes.clone(),
             original: bytes,
             needs_repair,
-            identified: None,
+            identified,
         })
     }
 
@@ -368,10 +374,20 @@ impl SaveDocument {
         self.format.info()
     }
 
-    /// The releases of this game EmuWiz knows of. Empty for a format whose
-    /// own checks already settle the layout.
+    /// The releases of this game EmuWiz knows of.
     pub fn releases(&self) -> &'static [Release] {
         self.format.releases()
+    }
+
+    /// The save says itself which release wrote it, so there is no choice.
+    pub fn named_by_save(&self) -> bool {
+        matches!(
+            self.identified,
+            Some(Identified {
+                route: Route::Save,
+                ..
+            })
+        )
     }
 
     pub fn identified(&self) -> Option<&Identified> {
@@ -384,6 +400,11 @@ impl SaveDocument {
         if self.is_changed() {
             return Err(EditError::NotEditable(
                 "discard your changes before choosing another release".into(),
+            ));
+        }
+        if self.named_by_save() {
+            return Err(EditError::NotEditable(
+                "the save names its own release".into(),
             ));
         }
         if let Some(Identified { release, .. }) = &identified
@@ -399,15 +420,7 @@ impl SaveDocument {
 
     /// Whether this save may be changed, and why.
     pub fn standing(&self) -> Standing {
-        let releases = self.releases();
-        if releases.is_empty() {
-            return Standing {
-                can_edit: true,
-                values_known: true,
-                text: String::new(),
-            };
-        }
-        release::standing(releases, self.identified(), |release| {
+        release::standing(self.releases(), self.identified(), |release| {
             self.format.fits(&self.original, release)
         })
     }

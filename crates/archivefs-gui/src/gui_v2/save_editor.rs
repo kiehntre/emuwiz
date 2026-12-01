@@ -120,7 +120,7 @@ impl State {
     fn dirs(&mut self) -> Result<Dirs, String> {
         if self.dirs.is_none() {
             self.dirs = Some(Dirs::live().map_err(|error| error.to_string())?);
-            self.database = archivefs_core::database::default_database_path().ok();
+            self.database = archivefs_core::default_database_path().ok();
         }
         Ok(self.dirs.clone().expect("set above"))
     }
@@ -569,13 +569,11 @@ fn copy_unchanged(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool)
 fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &state.opened else { return };
     let releases = opened.document.releases();
-    if releases.is_empty() {
-        return;
-    }
+    let by_save = opened.document.named_by_save();
     let standing = opened.document.standing();
     let identified = opened.document.identified();
     let current = identified.map(|known| known.release.id);
-    let idle = idle && !opened.document.is_changed();
+    let idle = idle && !opened.document.is_changed() && !by_save;
     let mut choice = None;
     let mut rom = None;
     ui.horizontal_wrapped(|ui| {
@@ -611,7 +609,7 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         {
             rom = rfd::FileDialog::new()
                 .set_title("Choose the game this save belongs to")
-                .add_filter("ROMs", &["z64", "v64", "n64", "gba", "sfc", "smc", "zip"])
+                .add_filter("ROMs", &[&release::ROM_ENDINGS[..], &["zip"]].concat())
                 .pick_file();
         }
     });

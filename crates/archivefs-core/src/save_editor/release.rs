@@ -5,13 +5,15 @@
 //! changed only once its release is known, that release was tried in a real
 //! emulator, and the save's own bytes fit it. The release can come from the
 //! game RetroArch ran or a library file of that name, from a ROM the person
-//! picks, or from the person's own choice. None of those can overrule what
-//! the save itself shows.
+//! picks, or from the person's own choice; a memory card names it itself.
+//! None of those can overrule what the save itself shows.
 
 use super::{FORMATS, SaveDocument};
 use crate::dat::library_identity_summary::DatVerificationState;
 use crate::database::Database;
+use crate::gb_header_evidence::parse_gb_header;
 use crate::gba_header_evidence::parse_gba_header;
+use crate::megadrive_header_evidence::parse_megadrive_header;
 use crate::n64_byte_order::{detect_n64_byte_order, normalize_to_z64};
 use crate::snes_header_evidence::best_snes_header_candidate;
 use std::collections::BTreeMap;
@@ -24,6 +26,9 @@ pub enum Support {
     /// This release loaded an edited save in a real emulator and showed the
     /// new values.
     Verified,
+    /// Not tried itself, but documented to keep the same save layout as a
+    /// release that was.
+    SameLayout,
     /// Nothing is known to differ, but it was never tried.
     Untested,
     /// Known to keep its save in another way.
@@ -34,6 +39,7 @@ impl Support {
     pub fn label(self) -> &'static str {
         match self {
             Self::Verified => "tested",
+            Self::SameLayout => "same save as a tested release",
             Self::Untested => "not tested",
             Self::Unsupported => "not supported",
         }
@@ -47,6 +53,11 @@ pub enum RomId {
     Cart(String, u8),
     /// SNES: the checksum in its header (the header has no game code).
     Snes(u16),
+    /// Game Boy: the checksum of the whole game in its header, for the same
+    /// reason.
+    GameBoy(u16),
+    /// Mega Drive: the serial, and that of the game locked on to it.
+    MegaDrive(String, Option<String>),
 }
 
 impl std::fmt::Display for RomId {
@@ -54,6 +65,9 @@ impl std::fmt::Display for RomId {
         match self {
             Self::Cart(code, revision) => write!(f, "{code}, revision {revision}"),
             Self::Snes(sum) => write!(f, "SNES checksum {sum:04X}"),
+            Self::GameBoy(sum) => write!(f, "Game Boy checksum {sum:04X}"),
+            Self::MegaDrive(serial, None) => write!(f, "{serial}"),
+            Self::MegaDrive(serial, Some(other)) => write!(f, "{serial} with {other}"),
         }
     }
 }
@@ -62,6 +76,11 @@ impl std::fmt::Display for RomId {
 pub(super) enum Code {
     Cart(&'static str, u8),
     Snes(u16),
+    GameBoy(u16),
+    /// A game with another locked on.
+    LockOn(&'static str, &'static str),
+    /// The product code in a memory card's directory.
+    Card(&'static str),
 }
 
 #[derive(Debug)]
@@ -74,19 +93,34 @@ pub struct Release {
     pub(super) code: Code,
     /// Its name in the No-Intro catalogue.
     pub(super) catalogue: &'static str,
+    /// Other ROMs (revisions, sister versions) that keep the same save.
+    pub(super) also: &'static [(Code, &'static str)],
     /// Whether the save's own bytes allow this release.
     pub(super) fits: fn(&[u8]) -> bool,
 }
 
 impl Release {
+    /// The catalogue names of its ROMs that name themselves this way.
+    fn names(&self, id: &RomId) -> Vec<&'static str> {
+        std::iter::once((self.code, self.catalogue))
+            .chain(self.also.iter().copied())
+            .filter(|(code, _)| match (code, id) {
+                (Code::Cart(code, revision), RomId::Cart(other, their)) => {
+                    code == other && revision == their
+                }
+                (Code::Snes(sum), RomId::Snes(other))
+                | (Code::GameBoy(sum), RomId::GameBoy(other)) => sum == other,
+                (Code::LockOn(base, top), RomId::MegaDrive(serial, Some(other))) => {
+                    base == serial && top == other
+                }
+                _ => false,
+            })
+            .map(|(_, name)| name)
+            .collect()
+    }
+
     fn has(&self, id: &RomId) -> bool {
-        match (self.code, id) {
-            (Code::Cart(code, revision), RomId::Cart(other, their)) => {
-                code == other && revision == *their
-            }
-            (Code::Snes(sum), RomId::Snes(other)) => sum == *other,
-            _ => false,
-        }
+        !self.names(id).is_empty()
     }
 }
 
@@ -103,6 +137,7 @@ const fn release(
         support,
         code,
         catalogue,
+        also: &[],
         fits: |_| true,
     }
 }
@@ -114,6 +149,15 @@ pub(super) const fn tested(
     catalogue: &'static str,
 ) -> Release {
     release(id, name, code, catalogue, Support::Verified)
+}
+
+pub(super) const fn same_layout(
+    id: &'static str,
+    name: &'static str,
+    code: Code,
+    catalogue: &'static str,
+) -> Release {
+    release(id, name, code, catalogue, Support::SameLayout)
 }
 
 pub(super) const fn untested(
@@ -139,6 +183,11 @@ impl Release {
         self.fits = fits;
         self
     }
+
+    pub(super) const fn also(mut self, also: &'static [(Code, &'static str)]) -> Self {
+        self.also = also;
+        self
+    }
 }
 
 /// How the release became known.
@@ -151,6 +200,8 @@ pub enum Route {
     Manual,
     /// Read from a ROM the person picked.
     Rom(PathBuf),
+    /// Written in the save itself.
+    Save,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +224,7 @@ impl Identified {
             } => format!("from {}, verified in your library", name(file)),
             Route::Automatic { file, .. } => format!("from the header of {}", name(file)),
             Route::Manual => "chosen by you".into(),
+            Route::Save => "named on the memory card itself".into(),
             Route::Rom(file) => format!("from the header of {}", name(file)),
         }
     }
@@ -239,6 +291,14 @@ pub(super) fn standing(
                 release.name
             ),
         },
+        Support::SameLayout => Standing {
+            can_edit: true,
+            values_known: true,
+            text: format!(
+                "{}: not tried itself, but it keeps the same save as a release that was tested.",
+                release.name
+            ),
+        },
         Support::Untested => refuse(
             true,
             format!(
@@ -260,7 +320,11 @@ pub(super) fn standing(
 /// Enough for the header of every game here (SNES headers end at 0xFFE0, after
 /// a copier header of 0x200).
 const HEADER_BYTES: u64 = 0x1_0200;
-const ROM_ENDINGS: [&str; 6] = ["z64", "v64", "n64", "gba", "sfc", "smc"];
+/// Where a game locked on to a Mega Drive cartridge starts.
+const LOCKED_ON: usize = 0x20_0000;
+pub const ROM_ENDINGS: [&str; 10] = [
+    "z64", "v64", "n64", "gba", "sfc", "smc", "gb", "gbc", "md", "gen",
+];
 
 fn ending(path: &Path) -> String {
     let ending = path.extension().unwrap_or_default();
@@ -292,10 +356,11 @@ pub fn read_rom(path: &Path) -> Result<RomId, String> {
         };
         let member = archive.by_index(*index).map_err(zip)?;
         let size = member.size();
-        (head(member)?, size, kind.clone())
+        (head(member, kind)?, size, kind.clone())
     } else {
         let size = file.metadata().map_or(0, |metadata| metadata.len());
-        (head(file)?, size, ending(path))
+        let kind = ending(path);
+        (head(file, &kind)?, size, kind)
     };
     let unknown = || "its header could not be read as a game of this system".to_string();
     match kind.as_str() {
@@ -319,6 +384,23 @@ pub fn read_rom(path: &Path) -> Result<RomId, String> {
             let header = best_snes_header_candidate(rom).ok_or_else(unknown)?;
             Ok(RomId::Snes(header.checksum))
         }
+        "gb" | "gbc" => {
+            let header = parse_gb_header(&bytes).ok_or_else(unknown)?;
+            if !header.logo_valid || !header.header_checksum_valid {
+                return Err(unknown());
+            }
+            Ok(RomId::GameBoy(header.global_checksum))
+        }
+        "md" | "gen" => {
+            let serial = |at: usize| {
+                let header = parse_megadrive_header(bytes.get(at..)?)?;
+                header
+                    .console_name_recognized
+                    .then(|| header.serial_number.trim().to_string())
+            };
+            let own = serial(0).ok_or_else(unknown)?;
+            Ok(RomId::MegaDrive(own, serial(LOCKED_ON)))
+        }
         _ => Err(format!(
             "pick a ZIP or a file ending in {}",
             ROM_ENDINGS.join(", ")
@@ -326,10 +408,14 @@ pub fn read_rom(path: &Path) -> Result<RomId, String> {
     }
 }
 
-fn head(reader: impl Read) -> Result<Vec<u8>, String> {
+fn head(reader: impl Read, kind: &str) -> Result<Vec<u8>, String> {
+    let limit = match kind {
+        "md" | "gen" => LOCKED_ON as u64 + HEADER_BYTES,
+        _ => HEADER_BYTES,
+    };
     let mut bytes = Vec::new();
     reader
-        .take(HEADER_BYTES)
+        .take(limit)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     Ok(bytes)
@@ -374,7 +460,9 @@ fn of_file(
     file: &Path,
     database: Option<&Database>,
 ) -> Result<(&'static Release, bool), String> {
-    let release = release_of(document, &read_rom(file)?)?;
+    let id = read_rom(file)?;
+    let release = release_of(document, &id)?;
+    let names = release.names(&id);
     let identities = database
         .and_then(|database| {
             let id = database.find_archive_id_by_absolute_path(file).ok()??;
@@ -395,7 +483,7 @@ fn of_file(
         else {
             continue;
         };
-        if name != release.catalogue {
+        if !names.contains(&name) {
             return Err(format!(
                 "your library verified it as {name}, but its header says {}",
                 release.name
@@ -422,7 +510,7 @@ pub fn automatic(
     played: Option<&Path>,
     database: Option<&Path>,
 ) -> Automatic {
-    if document.releases().is_empty() {
+    if document.named_by_save() {
         return Automatic::default();
     }
     let database = database.and_then(|path| Database::open_read_only(path).ok());
