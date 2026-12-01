@@ -7,15 +7,21 @@
 //! session is in `mods.rs` (Tier A): one session at a time, always closed
 //! through the finder's normal quit path.
 //!
-//! Read only: the finder only looks at memory. Nothing is written to the
-//! game, its saves or its settings.
+//! Phase 1 searches only read memory. Phase 2 W2 (Spectrum 48K only) can
+//! change one value at a time while the game is paused, through the
+//! finder's own checked write path; the page only sends finder commands
+//! (`set`, `restore`, `undo-write`, `seen`, `save`, `saved`, `apply`) and
+//! shows the finder's own replies. Saved cheats are never applied by
+//! themselves. Nothing is written to the game's files, saves or settings.
 
+use archivefs_core::cheat_finder::cheat_store::NOT_OFFERED;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
 use archivefs_core::cheat_finder::profiles::{self, Basis, CoreProfiles, Profile, Support};
-use archivefs_core::cheat_finder::script::{Command, parse_line};
+use archivefs_core::cheat_finder::script::{CheatId, Command, Seen, parse_line};
+use archivefs_core::cheat_finder::workshop::Workshop;
 use serde_json::Value as Json;
 
 #[path = "cheat_finder_page/launch.rs"]
@@ -34,8 +40,28 @@ pub(super) const UNDO_NOTE: &str = "Your last answer was taken back. Your next a
                                     everything since the check before it.";
 
 /// Shown on the candidates screen.
-pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. Proving it \
-                                       needs the later \"change a value\" stage.";
+pub(super) const LIKELY_MATCH: &str = "This is a likely match, not a proven cheat. It is proven \
+                                       only when changing its value visibly changes the game.";
+
+/// Shown with the workshop panel (W2, Spectrum 48K).
+pub(super) const WORKSHOP_NOTE: &str = "To prove a place, pause the game, set a new value, \
+     resume and watch. Every change is checked before it is sent and read back after. Anything \
+     you changed is put back before the game closes. Saved cheats are never applied by \
+     themselves.";
+
+/// W4, the scratch state section (design rev 3 §7).
+pub(super) const STATE_NOTE: &str = "Save the game's state here to come back to it in this \
+     session (Spectrum 48K, game paused). The state is saved exactly where you paused. While the \
+     game plays, EmuWiz quietly watches its memory to pick the bytes that prove a restore later, \
+     so let it play a few seconds first. Every byte you changed is checked, at most 144 at once: \
+     with more, nothing is saved or restored until you restore some originals. A restore is \
+     checked, and after it changing values turns off for this session (searching still works).";
+
+/// W3, shown before the first freeze (design rev 3 §5.1, §11).
+pub(super) const FREEZE_NOTE: &str = "Freeze keeps writing the value while the game runs, up to \
+     20 times a second. It is best effort: the game can still change it between writes. Every \
+     write is checked and read back; any problem stops all freezes and turns changing values \
+     off for this session.";
 
 /// Shown when no place is left.
 pub(super) const NONE_LEFT: &str = "No place matched all your answers. Usually one answer came \
@@ -268,10 +294,114 @@ pub(super) enum Action {
     Close,
     /// "Start again" after the session closed.
     StartAgain,
+    // ---- W2 workshop (shown only when the session says writing is on) ----
+    /// The value typed for "Set value".
+    SetValueText(String),
+    /// "Set value" on one place (its address as shown, e.g. `0x85cc`).
+    SetAt(String),
+    /// "Read again" on one place.
+    ReadAt(String),
+    /// "Restore original" on one changed place.
+    RestoreAt(String),
+    /// "Undo my last change".
+    UndoWrite,
+    /// "Did the game change?" for the last place set.
+    Seen(Seen),
+    SetCheatName(String),
+    /// "Save as a cheat" for the last place set.
+    SaveCheat,
+    /// "Show saved cheats for this game".
+    ShowSaved,
+    /// "Apply now" on saved cheat n (1-based): the person's own click. For
+    /// an imported cheat it is "Try it": the same protected write, and the
+    /// usual question afterwards; only a yes verifies it.
+    ApplySaved(CheatId),
+    // ---- W5: managing saved cheats ----
+    /// "Rename…" on saved cheat n: shows a name field.
+    RenameSaved(CheatId),
+    SetRenameText(String),
+    /// "Rename" in that field.
+    ConfirmRename,
+    CancelRename,
+    /// "Delete…" on saved cheat n: asks first.
+    DeleteSaved(CheatId),
+    /// "Delete" in that question.
+    ConfirmDelete,
+    CancelDelete,
+    /// The file typed (or chosen) for export or import.
+    SetFileText(String),
+    /// "Export" (one cheat, or all with `None`) to that file.
+    ExportSaved(Option<CheatId>),
+    /// "Import" from that file.
+    ImportFile,
+    // ---- W3: holding a value (best effort, the game may run) ----
+    /// "Freeze" one place at the typed value.
+    FreezeAt(String),
+    /// "Unfreeze" one held place.
+    UnfreezeAt(String),
+    // ---- W4: one scratch state ----
+    /// "Save scratch state".
+    SaveState,
+    /// "Restore scratch state…": asks first.
+    RestoreState,
+    /// "Restore" in that question.
+    ConfirmRestore,
+    /// "Cancel" in that question.
+    CancelRestore,
+    // ---- W6: play with saved cheats (this session only) ----
+    /// "Play with saved cheats": the same isolated session, no search.
+    PlayWithCheats,
+    /// A tick box on saved cheat n: chosen for this session, or not.
+    PickSaved(CheatId, bool),
+    /// "Allow freezes this session" (best-effort consent).
+    AllowFreezes,
+    /// "Apply cheats now" (game paused).
+    ApplyPicked,
+    /// "Re-verify on this version" on saved cheat n.
+    ReverifySaved(CheatId),
+}
+
+/// One place this session changed, as the finder's `writes` reply says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChangedRow {
+    pub address: String,
+    pub original: String,
+    pub set: Option<u64>,
+    /// W3: the finder holds it now.
+    pub held: bool,
+}
+
+/// One saved cheat, as the finder's `saved` reply says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedRow {
+    /// Only what is shown; every action goes by `id`.
+    pub n: usize,
+    pub id: CheatId,
+    pub name: String,
+    pub label: String,
+    pub seen_to_work: bool,
+    /// W5: the finder's words for its stage.
+    pub stage_words: String,
+    /// W5: imported, not verified here (a candidate).
+    pub imported: bool,
+    /// W5: what an imported cheat's file claimed (shown, never trusted).
+    pub carried: Option<String>,
+    /// §9.3: recorded with the running emulator core (or one measured
+    /// compatible); otherwise Apply and Try it are not offered.
+    pub offered: bool,
+    /// W6: may be chosen for play here, and is chosen this session.
+    pub playable: bool,
+    pub picked: bool,
+    /// W6: recorded for another emulator version; may be re-verified here.
+    pub reverify: bool,
+    pub freeze: bool,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
 /// event.
+// One effect at a time; a command keeps its (W5) file path inline so it
+// stays `Copy`, which makes `Send` large on purpose.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Effect {
     Start {
@@ -296,6 +426,8 @@ pub(super) enum Screen {
     Answer,
     /// The result of an answer, still paused: "Keep playing".
     Result,
+    /// W6: playing with saved cheats (no search).
+    Play,
     /// The probe's report (probe only), closing afterwards.
     Probed(String),
     /// 8. Closed. `probe` keeps the probe's report on screen.
@@ -386,6 +518,41 @@ pub(super) struct FinderPage {
     /// The `pause` or `play` on its way came from Pause game / Resume game
     /// (or the resume after the start): its reply keeps the screen.
     toggling: bool,
+    /// W2: `Ok` when the finder said values can be changed, `Err(why)`
+    /// when it said they cannot; `None` before the start reply.
+    pub writing: Option<Result<(), String>>,
+    pub set_value: String,
+    /// The finder's last workshop reply, and whether it was a refusal or a
+    /// stop (shown as a warning).
+    pub workshop_line: Option<(String, bool)>,
+    /// True once the finder stopped a change: writing is off.
+    pub writing_stopped: bool,
+    pub changed: Vec<ChangedRow>,
+    /// The place last set, for "Did the game change?" and "Save".
+    pub last_set: Option<String>,
+    pub seen: Option<Seen>,
+    /// W3: the place last set was frozen (its own question, §8).
+    pub last_freeze: bool,
+    /// W3 nit: the finder says its last change can be undone (not held).
+    pub undo_ready: bool,
+    /// W4: the finder's words for the saved scratch state, once saved.
+    pub state_saved: Option<String>,
+    /// W4: "Restore scratch state…" was clicked; the question is shown.
+    pub confirm_restore: bool,
+    /// W4 §7: a restore was not confirmed; only Stop or one more restore.
+    pub restore_retry: bool,
+    pub cheat_name: String,
+    pub saved: Option<Vec<SavedRow>>,
+    /// W5: the cheat being renamed and the name typed.
+    pub renaming: Option<(CheatId, String)>,
+    /// W5: the cheat whose delete question is shown.
+    pub deleting: Option<CheatId>,
+    /// W5: the file for export and import.
+    pub file_text: String,
+    /// W6: this session plays with saved cheats (no search).
+    pub play: bool,
+    /// W6: the finder confirmed freeze consent for this session.
+    pub freeze_consent: bool,
 }
 
 impl FinderPage {
@@ -424,6 +591,25 @@ impl FinderPage {
             sent: None,
             game_state: GameState::Unknown,
             toggling: false,
+            writing: None,
+            set_value: String::new(),
+            workshop_line: None,
+            writing_stopped: false,
+            changed: Vec::new(),
+            last_set: None,
+            seen: None,
+            last_freeze: false,
+            undo_ready: false,
+            state_saved: None,
+            confirm_restore: false,
+            restore_retry: false,
+            cheat_name: String::new(),
+            saved: None,
+            renaming: None,
+            deleting: None,
+            file_text: String::new(),
+            play: false,
+            freeze_consent: false,
         }
     }
 
@@ -502,6 +688,34 @@ impl FinderPage {
                 self.number = n;
                 None
             }
+            (Action::SetValueText(v), _) => {
+                self.set_value = v;
+                None
+            }
+            (Action::SetCheatName(n), _) => {
+                self.cheat_name = n;
+                None
+            }
+            (Action::SetRenameText(t), _) => {
+                if let Some((_, name)) = &mut self.renaming {
+                    *name = t;
+                }
+                None
+            }
+            (Action::SetFileText(t), _) => {
+                self.file_text = t;
+                None
+            }
+            (a, Screen::Result) if self.workshop_open() => self.workshop_act(a),
+            (a, Screen::Play) if self.workshop_open() => self.workshop_act(a),
+            (Action::PlayWithCheats, Screen::Before) => {
+                let profile = self.profile?;
+                self.play = true;
+                Some(Effect::Start {
+                    profile,
+                    mode: Mode::Find,
+                })
+            }
             (Action::SetOrder(o), Screen::Setup) => {
                 self.order = Some(o);
                 None
@@ -576,6 +790,373 @@ impl FinderPage {
         }
     }
 
+    /// The workshop panel is offered: the finder said writing is on, and
+    /// the search is down to the candidates.
+    pub(super) fn workshop_open(&self) -> bool {
+        matches!(self.writing, Some(Ok(())))
+            && self.running()
+            && (self.play || matches!(self.places, Some(n) if n > 0 && n <= CANDIDATES_AT))
+    }
+
+    fn width(&self) -> &'static str {
+        self.search
+            .as_ref()
+            .and_then(Command::search_width)
+            .unwrap_or("u8")
+    }
+
+    /// A workshop click, on the Result screen. Changes need the game
+    /// paused (the finder checks it again before every change).
+    fn workshop_act(&mut self, action: Action) -> Option<Effect> {
+        let paused = self.game_state == GameState::Paused;
+        let need_pause = |page: &mut Self| {
+            page.error = Some("Pause the game first (Pause game), then try again.".into());
+            None
+        };
+        match action {
+            Action::SetAt(address) => {
+                if !paused {
+                    return need_pause(self);
+                }
+                let value = self.set_value.trim().to_string();
+                if value.is_empty() {
+                    self.error = Some("Type the value to set.".into());
+                    return None;
+                }
+                self.command(&format!("set {address} {value} {}", self.width()))
+            }
+            Action::ReadAt(address) => self.command(&format!("read {address} {}", self.width())),
+            Action::FreezeAt(address) => {
+                let value = self.set_value.trim().to_string();
+                if value.is_empty() {
+                    self.error = Some("Type the value to freeze at.".into());
+                    return None;
+                }
+                self.command(&format!("freeze {address} {value} {}", self.width()))
+            }
+            Action::UnfreezeAt(address) => self.command(&format!("unfreeze {address}")),
+            Action::SaveState => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("save-state")
+            }
+            Action::RestoreState => {
+                self.confirm_restore = self.state_saved.is_some();
+                None
+            }
+            Action::CancelRestore => {
+                self.confirm_restore = false;
+                None
+            }
+            Action::ConfirmRestore => {
+                self.confirm_restore = false;
+                if !paused && !self.restore_retry {
+                    return need_pause(self);
+                }
+                self.command("restore-state")
+            }
+            Action::RestoreAt(address) => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("restore {address}"))
+            }
+            Action::UndoWrite => {
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("undo-write")
+            }
+            Action::Seen(seen) => {
+                let address = self.last_set.clone()?;
+                let word = match seen {
+                    Seen::Yes => "yes",
+                    Seen::No => "no",
+                    Seen::Unsure => "unsure",
+                };
+                self.command(&format!("seen {address} {word}"))
+            }
+            Action::SaveCheat => {
+                let address = self.last_set.clone()?;
+                if self.seen != Some(Seen::Yes) {
+                    self.error = Some(if self.last_freeze {
+                        "Save is for a freeze that held: answer \"Yes, it stayed fixed\" first, \
+                         after the game tried to change it."
+                            .into()
+                    } else {
+                        "Save is for a change you saw in the game: answer \"Yes, it changed\" \
+                         first."
+                            .into()
+                    });
+                    return None;
+                }
+                let name = self.cheat_name.trim().to_string();
+                if name.is_empty() {
+                    self.error = Some("Give the cheat a name first.".into());
+                    return None;
+                }
+                self.command(&format!("save {address} {name}"))
+            }
+            Action::ShowSaved => self.command("saved"),
+            Action::RenameSaved(id) => {
+                let name = self.saved_row(id)?.name.clone();
+                self.deleting = None;
+                self.renaming = Some((id, name));
+                None
+            }
+            Action::CancelRename => {
+                self.renaming = None;
+                None
+            }
+            Action::ConfirmRename => {
+                let (id, name) = self.renaming.clone()?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.error = Some("Give the cheat a name first.".into());
+                    return None;
+                }
+                self.renaming = None;
+                self.command(&format!("rename id:{} {name}", id.as_str()))
+            }
+            Action::DeleteSaved(id) => {
+                self.saved_row(id)?;
+                self.renaming = None;
+                self.deleting = Some(id);
+                None
+            }
+            Action::CancelDelete => {
+                self.deleting = None;
+                None
+            }
+            Action::ConfirmDelete => {
+                let id = self.deleting.take()?;
+                self.command(&format!("delete id:{}", id.as_str()))
+            }
+            Action::ExportSaved(which) => {
+                let file = self.file_line()?;
+                let which =
+                    which.map_or_else(|| "all".to_string(), |id| format!("id:{}", id.as_str()));
+                self.command(&format!("export {which} {file}"))
+            }
+            Action::ImportFile => {
+                let file = self.file_line()?;
+                self.command(&format!("import {file}"))
+            }
+            Action::PickSaved(id, on) => {
+                self.saved_row(id)?;
+                let word = if on { "pick" } else { "unpick" };
+                self.command(&format!("{word} id:{}", id.as_str()))
+            }
+            Action::AllowFreezes => self.command("allow-freezes"),
+            Action::ApplyPicked => {
+                if !self.saved.iter().flatten().any(|r| r.picked) {
+                    self.error = Some("Tick the cheats to use first.".into());
+                    return None;
+                }
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command("apply-picked")
+            }
+            Action::ReverifySaved(id) => {
+                if !self.saved_row(id).is_some_and(|r| r.reverify) {
+                    return None;
+                }
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("reverify id:{}", id.as_str()))
+            }
+            Action::ApplySaved(id) => {
+                if !self.saved_row(id).is_some_and(|r| r.offered) {
+                    self.error = Some(NOT_OFFERED.into());
+                    return None;
+                }
+                if !paused {
+                    return need_pause(self);
+                }
+                self.command(&format!("apply id:{}", id.as_str()))
+            }
+            other => {
+                // Not a workshop click: the Result screen's own handling.
+                self.workshop_fallthrough(other)
+            }
+        }
+    }
+
+    /// The Result screen's non-workshop clicks, as before W2.
+    fn workshop_fallthrough(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::KeepPlaying => self.command("play"),
+            Action::Undo if self.undo_available => self.command("undo"),
+            Action::PauseGame if self.game_state != GameState::Paused => self.toggle("pause"),
+            Action::ResumeGame if self.game_state != GameState::Running => self.toggle("play"),
+            Action::Close if self.running() => {
+                self.stopping();
+                Some(Effect::Close)
+            }
+            _ => None,
+        }
+    }
+
+    /// A workshop reply: the finder's own words; after any change the page
+    /// asks for `writes` so the table is the finder's record.
+    fn on_workshop_reply(&mut self, sent: Command, reply: &Reply) -> Option<Effect> {
+        let j = &reply.json;
+        // A refusal is a reason in words; an import's "refused" is its list
+        // of rows not imported (F-w5-import-refresh).
+        let refusal = j["refused"].is_string();
+        let warn = refusal || j.get("stopped").is_some();
+        if j.get("stopped").is_some() {
+            self.writing_stopped = true;
+        }
+        match sent {
+            Command::SaveState if j["saved"] == true => {
+                self.state_saved = Some(reply.text.clone());
+            }
+            Command::RestoreState => {
+                if j["restored"] == true {
+                    self.restore_retry = false;
+                    self.last_set = None;
+                    self.seen = None;
+                    self.game_state = GameState::Paused;
+                } else if j["game"] == "unknown" {
+                    // Never report a state it may not be in.
+                    self.restore_retry = true;
+                    self.game_state = GameState::Unknown;
+                }
+            }
+            Command::Writes => {
+                self.undo_ready = j["undo_ready"] != false;
+                self.changed = j["changes"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| ChangedRow {
+                                address: r["address"].as_str().unwrap_or("?").to_string(),
+                                original: r["original"].as_str().unwrap_or("?").to_string(),
+                                set: r["set"].as_u64(),
+                                held: r["held"] == true,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return None;
+            }
+            Command::Saved => {
+                // The panel lists them itself; the finder's own text is
+                // worded for the command line ("use apply <n>").
+                self.workshop_line = None;
+                self.saved = Some(
+                    j["cheats"]
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(|r| {
+                                    Some(SavedRow {
+                                        n: r["n"].as_u64().unwrap_or(0) as usize,
+                                        id: CheatId::parse(r["id"].as_str()?)?,
+                                        name: r["name"].as_str().unwrap_or("?").to_string(),
+                                        label: r["label"].as_str().unwrap_or("").to_string(),
+                                        seen_to_work: r["stage"] == 3,
+                                        stage_words: r["stage_words"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        imported: r["imported"] == true,
+                                        carried: r["carried"].as_str().map(str::to_string),
+                                        offered: r["offered"] == true,
+                                        playable: r["playable"] == true,
+                                        picked: r["picked"] == true,
+                                        reverify: r["reverify"] == true,
+                                        freeze: r["kind"] == "freeze",
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
+                // A question about a cheat that is no longer listed is over.
+                if self.deleting.is_some_and(|id| self.saved_row(id).is_none()) {
+                    self.deleting = None;
+                }
+                if self
+                    .renaming
+                    .as_ref()
+                    .is_some_and(|(id, _)| self.saved_row(*id).is_none())
+                {
+                    self.renaming = None;
+                }
+                return None;
+            }
+            // Deleted since the list was shown, in another window say: show
+            // the list again, and why nothing was done.
+            Command::Rename { .. }
+            | Command::Delete(_)
+            | Command::Export { .. }
+            | Command::Pick { .. }
+            | Command::Apply(_)
+            | Command::Reverify(_)
+                if j["gone"] == true =>
+            {
+                self.workshop_line = Some((reply.text.clone(), true));
+                return self.command("saved");
+            }
+            // W5: a change to the saved list: show it again, with the
+            // finder's own words.
+            Command::Rename { .. }
+            | Command::Delete(_)
+            | Command::Import(_)
+            | Command::Pick { .. }
+                if !refusal =>
+            {
+                self.workshop_line = Some((reply.text.clone(), false));
+                return self.command("saved");
+            }
+            Command::Seen { seen, .. } if j["verified"] == true => {
+                self.seen = Some(seen);
+                self.workshop_line = Some((reply.text.clone(), false));
+                return self.command("saved");
+            }
+            Command::AllowFreezes if j["freeze_consent"] == true => {
+                self.freeze_consent = true;
+            }
+            Command::SetValue { .. }
+            | Command::Freeze { .. }
+            | Command::Apply(_)
+            | Command::Reverify(_)
+                if j["written"] == true =>
+            {
+                self.last_set = j["address"].as_str().map(str::to_string);
+                self.last_freeze = j["held"] == true;
+                self.seen = None;
+                self.cheat_name.clear();
+            }
+            Command::RestoreOriginal { .. } | Command::UndoWrite if j["written"] == true => {
+                if self.last_set.as_deref() == j["address"].as_str() {
+                    self.last_set = None;
+                }
+            }
+            // A refused answer (a freeze Yes before the game tried to
+            // change the value) is not an answer.
+            Command::Seen { seen, .. } if !refusal => self.seen = Some(seen),
+            _ => {}
+        }
+        self.workshop_line = Some((reply.text.clone(), warn));
+        let changed = j["written"] == true
+            || j["restored"] == true
+            || j.get("stopped").is_some()
+            || j["event"] == "unfreeze"
+            || j["held"] == false
+            || j["released"].as_u64().is_some_and(|n| n > 0);
+        if changed {
+            self.command("writes")
+        } else {
+            None
+        }
+    }
+
     /// The typed number needs two bytes and this game's profile does not
     /// know their order, so the finder would refuse the search without one.
     pub(super) fn needs_order(&self) -> bool {
@@ -625,6 +1206,26 @@ impl FinderPage {
         }
     }
 
+    fn saved_row(&self, id: CheatId) -> Option<&SavedRow> {
+        self.saved.as_ref()?.iter().find(|r| r.id == id)
+    }
+
+    /// W5: the file typed for export or import, checked for what the
+    /// command line cannot carry (`#` starts a comment there).
+    /// `None`: refused, with the reason shown.
+    fn file_line(&mut self) -> Option<String> {
+        let file = self.file_text.trim().to_string();
+        if file.is_empty() {
+            self.error = Some("Type or choose the file first.".into());
+            return None;
+        }
+        if file.contains('#') {
+            self.error = Some("A file name with # cannot be used here; choose another.".into());
+            return None;
+        }
+        Some(file)
+    }
+
     /// One finder command through the finder's own parser.
     fn command(&mut self, line: &str) -> Option<Effect> {
         let ty = match self.search {
@@ -663,6 +1264,13 @@ impl FinderPage {
             LaneEvent::Started { reply, .. } => {
                 self.waiting = false;
                 self.details = Some(reply.text.clone());
+                self.writing = Some(match &reply.json["writing"] {
+                    w if w["available"] == true => Ok(()),
+                    w => Err(w["reason"]
+                        .as_str()
+                        .unwrap_or("this session cannot change values")
+                        .to_string()),
+                });
                 if self.mode == Mode::Probe {
                     self.screen = Screen::Probed(reply.text);
                     self.waiting = true;
@@ -672,6 +1280,12 @@ impl FinderPage {
                 // The start leaves the game paused (the adapter measured
                 // pausing); resume it so Setup is what it says.
                 self.game_state = GameState::Paused;
+                if self.play {
+                    // W6: stays paused; the saved cheats are listed and
+                    // nothing is applied until the person chooses.
+                    self.screen = Screen::Play;
+                    return self.command("saved");
+                }
                 self.screen = Screen::Setup;
                 self.toggle("play")
             }
@@ -717,6 +1331,18 @@ impl FinderPage {
                     }
                     Ok(reply) => self.on_reply(sent, toggling, &reply),
                 }
+            }
+            LaneEvent::Notice { reply, .. } => {
+                // W3: holding stopped by itself; the finder released every
+                // held value. Shown as a warning; the table says so at once.
+                if reply.json.get("stopped").is_some() {
+                    self.writing_stopped = true;
+                }
+                for row in &mut self.changed {
+                    row.held = false;
+                }
+                self.workshop_line = Some((reply.text, true));
+                None
             }
             LaneEvent::Ended { why, closing, .. } => {
                 self.waiting = false;
@@ -784,6 +1410,7 @@ impl FinderPage {
                 self.screen = Screen::Result;
                 None
             }
+            Some(cmd) if Workshop::is_workshop(&cmd) => self.on_workshop_reply(cmd, reply),
             Some(Command::Undo) => {
                 // Undo does not touch the game: the state stays as it was
                 // confirmed (never "paused" after a failed resume).
