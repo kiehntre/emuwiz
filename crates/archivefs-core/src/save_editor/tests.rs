@@ -293,9 +293,13 @@ fn golden_sun(at: usize, sectors: usize) -> Vec<u8> {
     save
 }
 
-/// Opens a save as the first release that lets it be edited.
+/// Opens a save as the first release that lets it be edited, if it has to be
+/// chosen.
 fn open(bytes: Vec<u8>) -> Result<SaveDocument, OpenError> {
     let mut document = SaveDocument::open(bytes)?;
+    if document.named_by_save() {
+        return Ok(document);
+    }
     for release in document.releases() {
         document
             .identify(release::chosen(&document, release.id))
