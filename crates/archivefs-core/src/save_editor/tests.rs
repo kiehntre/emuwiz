@@ -1951,3 +1951,64 @@ fn a_second_copy_is_updated_whole_or_not_at_all() {
         assert_eq!(backup(&save), backup(&fixed), "{at:#x}");
     }
 }
+
+/// A byte typed into the second copy is not corrected there, so everything
+/// else has to hold: the main slot, the acceptance, the backup and Undo.
+#[test]
+fn a_byte_typed_into_a_second_copy_keeps_every_safeguard() {
+    let place = |at: usize| at ^ 7;
+    // Where the copy follows the main slot, the byte typed there has no effect.
+    let mut document = open(minish()).unwrap();
+    document.set_byte(place(0x1500), 0x55).unwrap();
+    assert!(!document.is_changed() && document.finished().is_err());
+
+    let mut save = minish();
+    save[place(0x1038)] ^= 0x40;
+    let scene = scene();
+    let closed = Says(EmulatorQuiescence::Closed);
+    fs::write(&scene.save, &save).unwrap();
+    let found = commit::find(&scene.roots);
+    let mut opened = commit::read(&scene.save).unwrap();
+    let usa = release::chosen(&opened.document, "usa");
+    opened.document.identify(usa).unwrap();
+    opened.document = open(save.clone()).unwrap();
+    opened.document.set_byte(place(0x1500), 0x55).unwrap();
+    // Only that byte differs, and the main slot is still valid.
+    let working = opened.document.working().to_vec();
+    let differs = (0..save.len()).filter(|at| save[*at] != working[*at]);
+    assert_eq!(differs.collect::<Vec<_>>(), [place(0x1500)]);
+    assert!(
+        opened
+            .document
+            .checksums()
+            .iter()
+            .all(|sum| sum.stored == sum.expected)
+    );
+    assert!(opened.document.untried());
+    // A byte outside the slots and their copies is still refused.
+    assert_eq!(
+        opened.document.set_byte(place(0x1800), 1).unwrap_err(),
+        EditError::OutsideEditableArea
+    );
+    let mut prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+    assert!(prepared.refusals().is_empty() && prepared.needs_acceptance());
+    assert!(matches!(
+        commit::apply(&prepared, &scene.dirs, 1000, &closed),
+        Err(commit::CommitError::NotAccepted)
+    ));
+    assert_eq!(fs::read(&scene.save).unwrap(), save);
+    prepared.accept();
+    let running = Says(EmulatorQuiescence::Running);
+    assert!(commit::apply(&prepared, &scene.dirs, 1000, &running).is_err());
+    assert_eq!(fs::read(&scene.save).unwrap(), save);
+    let applied = commit::apply(&prepared, &scene.dirs, 1000, &closed).unwrap();
+    let receipt = &applied.receipt;
+    assert_eq!(fs::read(&scene.save).unwrap(), working);
+    assert_eq!(
+        receipt.post_restore_actual_sha256,
+        receipt.post_restore_expected_sha256
+    );
+    assert!(receipt.backup_snapshot_path.is_some());
+    commit::undo(receipt, &closed).unwrap();
+    assert_eq!(fs::read(&scene.save).unwrap(), save);
+}
