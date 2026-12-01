@@ -5,6 +5,7 @@
 //! shared with other games, so it is only ever exported as a new file, and no
 //! byte outside FF7's own blocks may change.
 
+use super::release::{Code, Release, same_layout, tested};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
     u16le, u32le,
@@ -48,13 +49,44 @@ const NAMES: [&str; 11] = [
     "Young Cloud",
     "Sephiroth",
 ];
-/// Western releases; the Japanese ones differ and are refused.
-const PRODUCTS: [&[u8]; 5] = [
-    b"BASCUS-94163FF7-S",
-    b"BESCES-00867FF7-S",
-    b"BESCES-00868FF7-S",
-    b"BESCES-00869FF7-S",
-    b"BESCES-00900FF7-S",
+/// Western releases, named by the product code in the card's directory. The
+/// Japanese ones differ, so their blocks are never taken for these.
+static RELEASES: [Release; 5] = [
+    tested(
+        "usa",
+        "USA",
+        Code::Card("BASCUS-94163FF7-S"),
+        "Final Fantasy VII (USA)",
+    )
+    .when(|card| holds(card, 0)),
+    same_layout(
+        "europe",
+        "Europe",
+        Code::Card("BESCES-00867FF7-S"),
+        "Final Fantasy VII (Europe)",
+    )
+    .when(|card| holds(card, 1)),
+    same_layout(
+        "france",
+        "France",
+        Code::Card("BESCES-00868FF7-S"),
+        "Final Fantasy VII (France)",
+    )
+    .when(|card| holds(card, 2)),
+    same_layout(
+        "germany",
+        "Germany",
+        Code::Card("BESCES-00869FF7-S"),
+        "Final Fantasy VII (Germany)",
+    )
+    .when(|card| holds(card, 3)),
+    same_layout(
+        "spain",
+        "Spain",
+        Code::Card("BESCES-00900FF7-S"),
+        "Final Fantasy VII (Spain)",
+    )
+    .when(|card| holds(card, 4)),
 ];
 
 pub(super) struct Ff7Card;
@@ -75,6 +107,24 @@ fn directory_ok(card: &[u8]) -> bool {
         })
 }
 
+/// Which release a directory frame's product code names.
+fn release_in(frame: &[u8]) -> Option<usize> {
+    RELEASES.iter().position(|release| match release.code {
+        Code::Card(id) => frame[0x0A..].starts_with(id.as_bytes()),
+        _ => false,
+    })
+}
+
+fn release_of_block(card: &[u8], block: usize) -> Option<usize> {
+    release_in(&card[block * FRAME..(block + 1) * FRAME])
+}
+
+fn holds(card: &[u8], release: usize) -> bool {
+    saves(card)
+        .into_iter()
+        .any(|block| release_of_block(card, block) == Some(release))
+}
+
 /// Card blocks (1 to 15) that hold a live, single-block FF7 save.
 fn saves(card: &[u8]) -> Vec<usize> {
     (1..16)
@@ -83,7 +133,7 @@ fn saves(card: &[u8]) -> Vec<usize> {
             frame[0] == 0x51
                 && u32le(frame, 4) == BLOCK as u32
                 && u16le(frame, 8) == 0xFFFF
-                && PRODUCTS.iter().any(|id| frame[0x0A..].starts_with(id))
+                && release_in(frame).is_some()
         })
         .collect()
 }
@@ -100,6 +150,28 @@ fn layout_ok(save: &[u8]) -> bool {
 }
 
 impl SaveFormat for Ff7Card {
+    fn unseen(&self) -> &'static [&'static str] {
+        // Gil, the first stat and current HP were.
+        &[
+            "block.*.vi*",
+            "block.*.ma*",
+            "block.*.sp*",
+            "block.*.de*",
+            "block.*.lu*",
+            "block.*.mp*",
+            "block.*.it*",
+        ]
+    }
+
+    fn releases(&self) -> &'static [Release] {
+        &RELEASES
+    }
+
+    fn names(&self, card: &[u8]) -> Option<&'static Release> {
+        let block = *saves(card).first()?;
+        RELEASES.get(release_of_block(card, block)?)
+    }
+
     fn info(&self) -> FormatInfo {
         FormatInfo {
             id: "ff7-ps1-card",

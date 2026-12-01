@@ -11,9 +11,9 @@ use crate::ui::components::{
 use crate::ui::theme;
 use archivefs_core::save_continuity::discover::DiscoveryRoots;
 use archivefs_core::save_editor::{
-    self, Change, EditError, Field, FieldKind, SaveDocument, Value,
+    self, Change, EditError, Field, FieldKind, Gap, SaveDocument, Value,
     commit::{self, Applied, Dirs, Found, Opened, Prepared},
-    compare_fields, diff,
+    compare_fields, diff, release,
 };
 use archivefs_core::save_snapshots::{SaveRestoreReceipt, history::default_closure_observer};
 use eframe::egui;
@@ -53,14 +53,21 @@ enum Outcome {
     Found(Box<Found>),
     Opened(
         PathBuf,
-        Result<Box<Opened>, String>,
+        Result<(Box<Opened>, Option<String>), Unopened>,
         Option<Box<SaveRestoreReceipt>>,
     ),
     Compared(PathBuf, Result<Box<Compared>, String>),
     Prepared(Result<Box<Prepared>, String>),
     Applied(Result<Box<Applied>, Failure>),
     Undone(Result<bool, Failure>),
-    Exported(Result<PathBuf, String>),
+    Exported(&'static str, Result<PathBuf, String>),
+    Rom(Result<release::Identified, String>),
+}
+
+/// A file that is not a save EmuWiz can edit, and its bytes if it was read.
+struct Unopened {
+    why: String,
+    bytes: Vec<u8>,
 }
 
 struct Compared {
@@ -74,6 +81,8 @@ pub(super) struct State {
     /// `None` until first use: then the current profile. Tests set both.
     roots: Option<DiscoveryRoots>,
     dirs: Option<Dirs>,
+    /// The library, for finding out which release wrote a save.
+    database: Option<PathBuf>,
     started: bool,
     job: Option<Receiver<Outcome>>,
     busy: Option<&'static str>,
@@ -81,12 +90,22 @@ pub(super) struct State {
     writing: bool,
     found: Found,
     opened: Option<Box<Opened>>,
+    /// The file that could not be opened, to look at or copy unchanged.
+    unopened: Option<(PathBuf, Vec<u8>)>,
+    /// Why the release could not be found, beside the choice itself.
+    release_note: Option<String>,
+    /// The person's choice of release, while EmuWiz reads its own change back.
+    kept: Option<release::Identified>,
     undo: Option<Box<SaveRestoreReceipt>>,
     prepared: Option<Box<Prepared>>,
+    /// Ticked at the confirmation; belongs to that preview alone.
+    accepts_untried: bool,
     compared: Option<(PathBuf, Box<Compared>)>,
     tab: Tab,
     /// Text being typed, by field id.
     typing: BTreeMap<String, String>,
+    /// Shows only values whose name has these words.
+    find: String,
     hex_offset: String,
     hex_value: String,
     message: Option<(Notice, String)>,
@@ -105,6 +124,7 @@ impl State {
     fn dirs(&mut self) -> Result<Dirs, String> {
         if self.dirs.is_none() {
             self.dirs = Some(Dirs::live().map_err(|error| error.to_string())?);
+            self.database = archivefs_core::default_database_path().ok();
         }
         Ok(self.dirs.clone().expect("set above"))
     }
@@ -144,11 +164,16 @@ impl State {
     /// Opens `path` in the editor. Unsaved edits to another save are dropped
     /// (nothing on disk changes), so callers ask first when there are any.
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.kept = None;
         let dirs = self.dirs().ok();
+        let (found, database) = (self.found.clone(), self.database.clone());
         self.start(ctx, "Reading the save…", move || {
-            let result = commit::read(&path)
-                .map(Box::new)
-                .map_err(|error| error.to_string());
+            let result = commit::read_and_identify(&path, &found, database.as_deref())
+                .map(|(opened, note)| (Box::new(opened), note))
+                .map_err(|error| Unopened {
+                    why: error.to_string(),
+                    bytes: commit::read_bytes(&path).unwrap_or_default(),
+                });
             let undo = dirs
                 .and_then(|dirs| commit::undoable(&path, &dirs))
                 .map(Box::new);
@@ -171,6 +196,7 @@ impl State {
     }
 
     fn preview(&mut self, ctx: &egui::Context) {
+        self.accepts_untried = false;
         let Some(opened) = self.opened.clone() else {
             return;
         };
@@ -189,9 +215,12 @@ impl State {
 
     fn apply(&mut self, ctx: &egui::Context) {
         let Ok(dirs) = self.dirs() else { return };
-        let Some(prepared) = self.prepared.take() else {
+        let Some(mut prepared) = self.prepared.take() else {
             return;
         };
+        if std::mem::take(&mut self.accepts_untried) {
+            prepared.accept();
+        }
         if !self
             .opened
             .as_ref()
@@ -228,11 +257,42 @@ impl State {
         };
         self.start(ctx, "Writing the copy…", move || {
             Outcome::Exported(
+                "Edited copy",
                 commit::export(&opened, &destination)
                     .map(|()| destination)
                     .map_err(|error| error.to_string()),
             )
         });
+    }
+
+    fn export_unchanged(&mut self, ctx: &egui::Context, path: PathBuf, destination: PathBuf) {
+        self.start(ctx, "Writing the copy…", move || {
+            Outcome::Exported(
+                "Unchanged copy",
+                commit::export_unchanged(&path, &destination)
+                    .map(|()| destination)
+                    .map_err(|error| error.to_string()),
+            )
+        });
+    }
+
+    fn identify_from(&mut self, ctx: &egui::Context, rom: PathBuf) {
+        let Some(opened) = self.opened.clone() else {
+            return;
+        };
+        self.start(ctx, "Reading the ROM's header…", move || {
+            Outcome::Rom(release::from_rom(&opened.document, &rom))
+        });
+    }
+
+    /// Takes a release; whether the save may then be edited is the core's
+    /// decision.
+    fn identify(&mut self, identified: Option<release::Identified>) {
+        if let Some(opened) = &mut self.opened {
+            let result = opened.document.identify(identified);
+            self.release_note = None;
+            self.edited(result);
+        }
     }
 
     /// An edit happened: any earlier preview no longer describes it.
@@ -269,15 +329,29 @@ impl State {
         match outcome {
             Outcome::Found(found) => self.found = *found,
             Outcome::Opened(path, result, undo) => {
+                let kept = self.kept.take();
                 self.prepared = None;
                 self.compared = None;
                 self.typing.clear();
+                self.find.clear();
                 self.undo = undo;
+                self.unopened = None;
+                self.release_note = None;
                 match result {
-                    Ok(opened) => self.opened = Some(opened),
-                    Err(error) => {
+                    Ok((mut opened, note)) => {
+                        if let Some(chosen) = kept
+                            && opened.document.identified().is_none()
+                        {
+                            let _ = opened.document.identify(Some(chosen));
+                        }
+                        self.opened = Some(opened);
+                        self.release_note =
+                            note.map(|note| format!("Not found automatically: {note}."));
+                    }
+                    Err(Unopened { why, bytes }) => {
                         self.opened = None;
-                        let text = format!("{}: {error}", path.display());
+                        let text = format!("{}: {why}", path.display());
+                        self.unopened = Some((path, bytes));
                         self.message = Some(match self.message.take() {
                             Some((notice, earlier)) => (notice, format!("{earlier} {text}")),
                             None => (Notice::NotDone, text),
@@ -341,12 +415,18 @@ impl State {
                     self.reopen(ctx);
                 }
             }
-            Outcome::Exported(result) => {
+            Outcome::Rom(result) => match result {
+                Ok(identified) => self.identify(Some(identified)),
+                Err(error) => {
+                    self.release_note = Some(format!("That ROM does not settle it: {error}."));
+                }
+            },
+            Outcome::Exported(what, result) => {
                 self.message = Some(match result {
                     Ok(path) => (
                         Notice::Done,
                         format!(
-                            "Edited copy written and checked: {}. The original was not changed.",
+                            "{what} written and checked: {}. The original was not changed.",
                             path.display()
                         ),
                     ),
@@ -358,7 +438,14 @@ impl State {
 
     fn reopen(&mut self, ctx: &egui::Context) {
         if let Some(path) = self.opened.as_ref().map(|opened| opened.path.clone()) {
+            let chosen = self.opened.as_ref().and_then(|opened| {
+                opened.document.identified().filter(|known| {
+                    matches!(known.route, release::Route::Manual | release::Route::Rom(_))
+                })
+            });
+            let chosen = chosen.cloned();
             self.open_path(ctx, path);
+            self.kept = chosen;
         }
     }
 
@@ -448,11 +535,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.colored_label(theme::warning(ui), format!("Not checked: {line}"));
         }
         ui.collapsing("Supported games", |ui| {
-            for format in save_editor::supported() {
-                ui.label(format!(
-                    "{} ({}). {}",
-                    format.game, format.platform, format.notes
-                ));
+            let mut games = save_editor::supported();
+            games.sort_by_key(|format| (format.platform, format.game));
+            let mut platform = "";
+            for format in games {
+                if platform != format.platform {
+                    platform = format.platform;
+                    ui.add_space(theme::SPACE_XS);
+                    ui.strong(platform);
+                }
+                ui.label(format!("{}. {}", format.game, format.notes));
             }
         });
     });
@@ -462,6 +554,96 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     if state.opened.is_some() {
         card(ui, |ui| opened_save(ui, state, idle));
+    } else if let Some((path, bytes)) = state.unopened.take() {
+        card(ui, |ui| {
+            ui.heading("Not a save EmuWiz can edit");
+            ui.label(egui::RichText::new(path.display().to_string()).small());
+            copy_unchanged(ui, state, &path, idle);
+            hex_rows(ui, &bytes, "save_editor_unopened", &[]);
+        });
+        state.unopened = Some((path, bytes));
+    }
+}
+
+/// Always offered, whatever the file holds.
+fn copy_unchanged(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool) {
+    if action_button(ui, "Back up unchanged…", ActionStyle::Secondary, idle)
+        .on_hover_text("Copies the file exactly as it is to a new file.")
+        .clicked()
+        && let Some(destination) = rfd::FileDialog::new()
+            .set_title("Choose a new file for the unchanged copy")
+            .set_file_name(copy_name(path, "backup"))
+            .save_file()
+    {
+        state.export_unchanged(&ui.ctx().clone(), path.to_path_buf(), destination);
+    }
+}
+
+/// Which release of the game wrote the save, and how to say so.
+fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    let Some(opened) = &state.opened else { return };
+    let releases = opened.document.releases();
+    let by_save = opened.document.named_by_save();
+    let standing = opened.document.standing();
+    let identified = opened.document.identified();
+    let current = identified.map(|known| known.release.id);
+    let idle = idle && !opened.document.is_changed() && !by_save;
+    let mut choice = None;
+    let mut rom = None;
+    ui.horizontal_wrapped(|ui| {
+        let (label, tone) = if standing.can_edit && opened.document.release_untried() {
+            ("Can be edited, not fully tested", StatusTone::Warning)
+        } else if standing.can_edit {
+            ("Can be edited", StatusTone::Success)
+        } else if standing.values_known {
+            ("View only", StatusTone::Warning)
+        } else {
+            ("Cannot be edited", StatusTone::Blocked)
+        };
+        status_badge(ui, label, tone);
+        ui.label("Release");
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ComboBox::from_id_salt("save_editor_release")
+                .width(260.0)
+                .selected_text(identified.map_or("Choose…", |known| known.release.name))
+                .show_ui(ui, |ui| {
+                    for release in releases {
+                        let name = format!("{} ({})", release.name, release.support.label());
+                        let selected = current == Some(release.id);
+                        if ui.selectable_label(selected, name).clicked() && !selected {
+                            choice = release::chosen(&opened.document, release.id);
+                        }
+                    }
+                });
+        });
+        if action_button(ui, "Pick the ROM…", ActionStyle::Secondary, idle)
+            .on_hover_text(
+                "Reads the header of any ROM, in your library or not, to find its region and \
+                 revision. The ROM is not changed.",
+            )
+            .clicked()
+        {
+            rom = rfd::FileDialog::new()
+                .set_title("Choose the game this save belongs to")
+                .add_filter("ROMs", &[&release::ROM_ENDINGS[..], &["zip"]].concat())
+                .pick_file();
+        }
+    });
+    if let Some(known) = identified {
+        ui.label(egui::RichText::new(format!("{}, {}", known.release.name, known.how())).small());
+    }
+    if let Some(note) = &state.release_note {
+        ui.colored_label(theme::warning(ui), note);
+    }
+    if standing.can_edit {
+        ui.label(egui::RichText::new(&standing.text).small());
+    } else {
+        ui.colored_label(theme::warning(ui), &standing.text);
+    }
+    if choice.is_some() {
+        state.identify(choice);
+    } else if let Some(rom) = rom {
+        state.identify_from(&ui.ctx().clone(), rom);
     }
 }
 
@@ -494,19 +676,32 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             status_badge(ui, "Edited copy only", StatusTone::Info);
         }
     });
+    let path = opened.path.clone();
+    copy_unchanged(ui, state, &path, idle);
+    release_choice(ui, state, idle);
+    let Some(opened) = &state.opened else { return };
+    let can_edit = opened.document.standing().can_edit;
     if let Some(reason) = opened.document.needs_repair().map(str::to_string) {
         ui.colored_label(theme::warning(ui), reason);
         ui.label(
             "EmuWiz can recompute the documented checksum. That makes the save load again; it \
              cannot tell whether the data itself was damaged.",
         );
-        if action_button(ui, "Repair the checksum", ActionStyle::Secondary, idle).clicked()
+        if action_button(
+            ui,
+            "Repair the checksum",
+            ActionStyle::Secondary,
+            idle && can_edit,
+        )
+        .clicked()
             && let Some(opened) = &mut state.opened
         {
             let result = opened.document.repair_checksums();
             state.edited(result);
         }
         message(ui, state);
+        ui.separator();
+        hex(ui, state, false);
         return;
     }
     let tabs = [
@@ -519,8 +714,8 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     }
     ui.add_space(theme::SPACE_XS);
     match state.tab {
-        Tab::Values => values(ui, state, idle),
-        Tab::Hex => hex(ui, state, idle),
+        Tab::Values => values(ui, state, idle && can_edit),
+        Tab::Hex => hex(ui, state, idle && can_edit),
         Tab::Compare => compare(ui, state, idle),
     }
     ui.separator();
@@ -532,14 +727,25 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &mut state.opened else {
         return;
     };
+    if !opened.document.standing().values_known {
+        ui.label("The named values are not shown, because they would be read from wrong places.");
+        return;
+    }
     let fields = opened.document.fields();
     let mut edit: Option<(String, Value)> = None;
+    ui.horizontal(|ui| {
+        ui.label("Find a value");
+        ui.add(egui::TextEdit::singleline(&mut state.find).desired_width(200.0));
+    });
     let mut groups: Vec<(&str, Vec<&Field>)> = Vec::new();
-    for field in &fields {
+    for field in fields.iter().filter(|field| found(field, &state.find)) {
         match groups.last_mut() {
             Some((name, list)) if *name == field.group => list.push(field),
             _ => groups.push((&field.group, vec![field])),
         }
+    }
+    if groups.is_empty() {
+        ui.label("No value has that name.");
     }
     for (group, fields) in groups {
         ui.add_space(theme::SPACE_XS);
@@ -552,9 +758,17 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                     ui.label(&field.label);
                     let typing = &mut state.typing;
                     ui.add_enabled_ui(idle, |ui| {
-                        if let Some(value) = field_editor(ui, field, typing) {
-                            edit = Some((field.id.clone(), value));
-                        }
+                        ui.horizontal(|ui| {
+                            if let Some(value) = field_editor(ui, field, typing) {
+                                edit = Some((field.id.clone(), value));
+                            }
+                            let editable = !matches!(field.kind, FieldKind::ReadOnly);
+                            if let Some(gap) = opened.document.gap(&field.id)
+                                && editable
+                            {
+                                gap_label(ui, gap);
+                            }
+                        });
                     });
                     ui.end_row();
                 }
@@ -564,6 +778,13 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         let result = opened.document.set(&id, &value);
         state.edited(result);
     }
+}
+
+/// Every word of `find` is in the value's name or its group's.
+fn found(field: &Field, find: &str) -> bool {
+    let name = format!("{} {}", field.group, field.label).to_lowercase();
+    let find = find.to_lowercase();
+    find.split_whitespace().all(|word| name.contains(word))
 }
 
 /// The control for one value. Returns the new value once it is entered.
@@ -703,9 +924,11 @@ fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             "{bytes} byte(s) differ, in {} place(s).",
             ranges.len()
         ));
+        let named = opened.document.standing().values_known;
         match other
             .document
             .as_ref()
+            .filter(|_| named)
             .and_then(|other| compare_fields(&opened.document, other))
         {
             Some(changes) if changes.is_empty() => {
@@ -714,7 +937,7 @@ fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             Some(changes) => change_table(ui, &changes, "This save", "The other save"),
             None => {
                 ui.label(
-                    "The other file is not a save of the same game that EmuWiz can edit, so only \
+                    "These are not two saves of one game whose values EmuWiz can read, so only \
                      bytes are compared.",
                 );
             }
@@ -750,7 +973,12 @@ fn change_table(ui: &mut egui::Ui, changes: &[Change], before: &str, after: &str
                 ui.label(&change.group);
                 ui.label(&change.label);
                 ui.label(&change.before);
-                ui.label(egui::RichText::new(&change.after).strong());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&change.after).strong());
+                    if let Some(gap) = change.gap {
+                        gap_label(ui, gap);
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -776,6 +1004,11 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     change_table(ui, &changes, "Original", "Proposed");
     banner(ui, "Save states", SAVE_STATE_WARNING, StatusTone::Warning);
     let path = opened.path.clone();
+    let untried = opened.document.untried();
+    let release = opened.document.identified();
+    let release = release
+        .filter(|_| opened.document.release_untried())
+        .map(|known| known.release.name);
     let refusals = state.prepared.as_ref().map(|prepared| prepared.refusals());
     match refusals {
         Some(refusals) if refusals.is_empty() => {
@@ -790,9 +1023,21 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
                 StatusTone::Warning,
             );
             let (mut confirm, mut cancel) = (false, false);
+            if untried {
+                ui.checkbox(
+                    &mut state.accepts_untried,
+                    untried_consent(release, &changes),
+                );
+            }
+            let accepted = !untried || state.accepts_untried;
             ui.horizontal(|ui| {
-                confirm =
-                    action_button(ui, "Replace the save", ActionStyle::Primary, idle).clicked();
+                confirm = action_button(
+                    ui,
+                    "Replace the save",
+                    ActionStyle::Primary,
+                    idle && accepted,
+                )
+                .clicked();
                 cancel = action_button(ui, "Cancel", ActionStyle::Quiet, idle).clicked();
             });
             if confirm {
@@ -812,17 +1057,21 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
         }
         None => {}
     }
+    // A copy is the first choice when replacing is not possible or not tried.
+    let (copy, replace) = if untried || export_only {
+        (ActionStyle::Primary, ActionStyle::Secondary)
+    } else {
+        (ActionStyle::Secondary, ActionStyle::Primary)
+    };
     ui.horizontal_wrapped(|ui| {
-        if !export_only
-            && action_button(ui, "Replace the save…", ActionStyle::Primary, idle).clicked()
-        {
+        if !export_only && action_button(ui, "Replace the save…", replace, idle).clicked() {
             state.message = None;
             state.preview(&ctx);
         }
-        if action_button(ui, "Save an edited copy…", ActionStyle::Secondary, idle).clicked()
+        if action_button(ui, "Save an edited copy…", copy, idle).clicked()
             && let Some(destination) = rfd::FileDialog::new()
                 .set_title("Choose a new file for the edited copy")
-                .set_file_name(copy_name(&path))
+                .set_file_name(copy_name(&path, "edited"))
                 .save_file()
         {
             state.export(&ctx, destination);
@@ -838,11 +1087,30 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     });
 }
 
-fn copy_name(path: &Path) -> String {
+fn gap_label(ui: &mut egui::Ui, gap: Gap) {
+    ui.label(egui::RichText::new(gap.label).small().weak())
+        .on_hover_text(gap.why);
+}
+
+fn untried_consent(release: Option<&str>, changes: &[Change]) -> String {
+    let mut untested: Vec<&str> = release.into_iter().collect();
+    for change in changes.iter().filter(|change| change.gap.is_some()) {
+        if !untested.contains(&change.label.as_str()) {
+            untested.push(&change.label);
+        }
+    }
+    let verb = if untested.len() == 1 { "was" } else { "were" };
+    format!(
+        "{} {verb} not fully tested. Replace my save anyway",
+        untested.join(", ")
+    )
+}
+
+fn copy_name(path: &Path, what: &str) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     match path.extension() {
-        Some(extension) => format!("{stem} (edited).{}", extension.to_string_lossy()),
-        None => format!("{stem} (edited)"),
+        Some(extension) => format!("{stem} ({what}).{}", extension.to_string_lossy()),
+        None => format!("{stem} ({what})"),
     }
 }
 

@@ -179,8 +179,9 @@ pub(crate) const GAME_BOY_HEADER_LOGO: [u8; 48] = [
 
 /// Why the mgba profile is refused (F-mgba-stdin).
 const MGBA_NOT_WORKING: &str = "The mgba core is not working with the finder yet: in a real \
-     test it answered none of the commands sent to RetroArch, so nothing could be read. For a \
-     Game Boy or Game Boy Color game, the gambatte core can be used instead.";
+     test it answered none of the commands sent to RetroArch, so nothing could be read. For an \
+     original Game Boy game, the gambatte core can be used instead. Game Boy Color games are not \
+     supported yet.";
 
 const GAME_BOY_COMMON_AREAS: [Area; 5] = [
     Area {
@@ -595,14 +596,6 @@ pub fn for_core(core: &Path) -> CoreProfiles {
     }
 }
 
-/// True when `head` (the first bytes of the game file, at least 0x134)
-/// carries the Game Boy cartridge logo. Game Boy and Game Boy Color games
-/// do; Game Boy Advance games and anything packed (for example a ZIP) do
-/// not, so they are never offered another core.
-pub fn is_game_boy_cartridge(head: &[u8]) -> bool {
-    head.get(0x104..0x134) == Some(&GAME_BOY_HEADER_LOGO[..])
-}
-
 impl Support {
     /// The status itself, in plain words.
     pub fn word(self) -> &'static str {
@@ -628,12 +621,16 @@ impl Profile {
     }
 
     /// Another profile to offer when this one is not working yet, only for
-    /// a game it suits: gambatte for an mgba Game Boy or Game Boy Color
-    /// cartridge, judged by the file's own header (`head`), never by its
-    /// name or system. Whether the gambatte core is installed is for the
+    /// a game it suits: gambatte for an mgba original Game Boy cartridge,
+    /// judged by the file's own header (`head`, at least 0x150 bytes), never
+    /// by its name or system. Not for a Game Boy Color game, which the
+    /// gambatte profile refuses. Whether the gambatte core is installed is for the
     /// caller to check.
     pub fn alternative_for(&self, head: &[u8]) -> Option<&'static Profile> {
-        if self.not_working_yet && self.id == "game-boy-mgba" && is_game_boy_cartridge(head) {
+        if self.not_working_yet
+            && self.id == "game-boy-mgba"
+            && super::write::content_is_original_game_boy(head)
+        {
             by_id("game-boy-gambatte")
         } else {
             None
@@ -884,14 +881,26 @@ mod tests {
     }
 
     #[test]
-    fn gambatte_is_offered_only_for_a_game_boy_cartridge_on_mgba() {
+    fn gambatte_is_offered_only_for_an_original_game_boy_cartridge_on_mgba() {
         let mgba = by_id("game-boy-mgba").unwrap();
         let gb = cartridge_head(&GAME_BOY_HEADER_LOGO);
         assert_eq!(mgba.alternative_for(&gb).unwrap().id, "game-boy-gambatte");
-        // A Game Boy Color game has the same logo (its colour flag is at 0x143).
-        let mut gbc = gb.clone();
-        gbc[0x143] = 0xC0;
-        assert_eq!(mgba.alternative_for(&gbc).unwrap().id, "game-boy-gambatte");
+        // A 16-character title ends at 0x143; still an original Game Boy game.
+        let mut long_title = gb.clone();
+        long_title[0x143] = 0x45;
+        assert_eq!(
+            mgba.alternative_for(&long_title).unwrap().id,
+            "game-boy-gambatte"
+        );
+        // A Game Boy Color game has the same logo (its colour flag is at
+        // 0x143); gambatte's profile refuses it, so it is not offered.
+        for flag in [0x80, 0xC0] {
+            let mut gbc = gb.clone();
+            gbc[0x143] = flag;
+            assert!(mgba.alternative_for(&gbc).is_none(), "{flag:#x}");
+        }
+        // Too short to tell.
+        assert!(mgba.alternative_for(&gb[..0x14F]).is_none());
         // Game Boy Advance (logo elsewhere), a ZIP, a short or damaged file.
         let mut gba = vec![0u8; 0x150];
         gba[0x04..0x08].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
