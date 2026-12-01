@@ -41,7 +41,28 @@ impl std::fmt::Display for LockError {
 }
 
 pub struct Held {
-    _files: Vec<File>,
+    files: Vec<File>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // A lock belongs to the open file description, and any process started
+        // elsewhere in this program has a copy of the descriptor until it
+        // execs. Closing ours would leave the lock held by that copy, and the
+        // next transformation refused as busy; unlocking releases it for every
+        // copy. Nothing is lost if it fails: the close still follows.
+        for file in &self.files {
+            let _ = file.unlock();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Held {
+    pub(super) fn duplicates_for_test(&self) -> Vec<File> {
+        let copy = |file: &File| file.try_clone().unwrap();
+        self.files.iter().map(copy).collect()
+    }
 }
 
 fn try_flock(file: &File) -> io::Result<bool> {
@@ -66,7 +87,8 @@ pub fn acquire(journal_root: &Path, resources: &[PathBuf]) -> Result<Held, LockE
     let mut sorted: Vec<&PathBuf> = resources.iter().collect();
     sorted.sort();
     sorted.dedup();
-    let mut files = Vec::new();
+    // Whatever is locked so far is released if a later one is refused.
+    let mut held = Held { files: Vec::new() };
     for resource in sorted {
         let name = super::journal::hex(&Sha256::digest(resource.as_os_str().as_bytes()));
         let file = OpenOptions::new()
@@ -81,9 +103,9 @@ pub fn acquire(journal_root: &Path, resources: &[PathBuf]) -> Result<Held, LockE
         if !try_flock(&file).map_err(LockError::Io)? {
             return Err(LockError::Busy(resource.clone()));
         }
-        files.push(file);
+        held.files.push(file);
     }
-    Ok(Held { _files: files })
+    Ok(held)
 }
 
 /// Locks one transaction's journal directory.
@@ -96,7 +118,7 @@ pub fn lock_transaction(txn_dir: &Path) -> Result<Held, LockError> {
     if !try_flock(&file).map_err(LockError::Io)? {
         return Err(LockError::Busy(txn_dir.to_path_buf()));
     }
-    Ok(Held { _files: vec![file] })
+    Ok(Held { files: vec![file] })
 }
 
 /// Whether another process currently holds the transaction's lock.
