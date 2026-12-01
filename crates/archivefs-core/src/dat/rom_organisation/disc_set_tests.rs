@@ -1998,11 +1998,55 @@ mod put_right_by_hand {
                             assert_eq!(set.lib.id(&entry.source_path), id, "{case}");
                         }
                     }
+                    let present = all_rows(&set).iter().filter(|row| !row.2).count();
+                    assert_eq!(present, rows.len(), "{case}: no second game is listed");
                     assert_eq!(
                         saved_rows(&set).remove("game_collection_items"),
                         saved,
                         "{case}: the favourite stays with the game"
                     );
+                }
+            }
+        }
+    }
+
+    /// EmuWiz stops dead again, while recovery joins the files a scan listed:
+    /// at each of its journal writes, with and without another scan.
+    #[test]
+    fn a_recovery_interrupted_after_a_scan_is_finished_by_the_next_undo() {
+        for write in [1, 2, 3] {
+            for scanned_again in [false, true] {
+                let case = format!("{write} {scanned_again}");
+                let mut set = moved_set();
+                let ids: Vec<i64> = set.tx.entries.iter().map(|e| row_at(&set, e)).collect();
+                stopped_dead(&mut set, 3);
+                scan(&mut set.lib);
+                let rows = all_rows(&set);
+                crate::dat::rename_apply::seal::stop_dead_at_journal_write(write);
+                let stopped =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(&mut set)));
+                assert!(stopped.is_err(), "{case}: {stopped:?}");
+                let after = all_rows(&set);
+                assert_eq!(after == rows, write == 1, "{case}: joined one at a time");
+                let missing = |rows: &[Row]| rows.iter().filter(|row| row.2).count();
+                assert!(
+                    missing(&after) <= missing(&rows),
+                    "{case}: none made missing"
+                );
+                if scanned_again {
+                    scan(&mut set.lib);
+                }
+                assert_eq!(
+                    undo(&mut set).unwrap(),
+                    RollbackResult::FullyRolledBack,
+                    "{case}"
+                );
+                scan(&mut set.lib);
+                for (entry, id) in set.tx.entries.iter().zip(ids) {
+                    assert!(entry.source_path.exists(), "{case}");
+                    if id != 0 {
+                        assert_eq!(set.lib.id(&entry.source_path), id, "{case}");
+                    }
                 }
             }
         }

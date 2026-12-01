@@ -1040,7 +1040,7 @@ impl CatalogueMove {
             _ if scanned.is_some() => scanned.clone(),
             [id] if reverse && !recovery => Some(leftover::find(&c, *id, entry, free, b.archive)?),
             [id] if leftover::recorded(entry).is_some() => {
-                let known = leftover::is_recorded(&c, *id, entry, free)?;
+                let known = leftover::is_recorded(&c, *id, entry, free, already)?;
                 Some(known.ok_or_else(|| leftover::occupied(&c, *id, free))?)
             }
             [] => None,
@@ -1074,11 +1074,7 @@ impl CatalogueMove {
                 return Err(format!("catalogue {t} path associations changed"));
             }
         }
-        // A scan that found the game gone from `at` may have dropped its
-        // fingerprint there; the next scan writes it again.
-        if (scanned.is_none() && fingerprint(&c, at)? != b.fingerprint)
-            || (leftover.is_none() && fingerprint(&c, free)?)
-        {
+        if fingerprint(&c, at)? != b.fingerprint || (leftover.is_none() && fingerprint(&c, free)?) {
             return Err("catalogue fingerprint path collision or stale association".into());
         }
         if already {
@@ -1110,6 +1106,15 @@ impl CatalogueMove {
     /// What the journal must record before this move's file moves.
     pub(crate) fn exchange(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self.leftover.as_ref()?).ok()
+    }
+    /// The exchange recovery is about to start, which its journal must record
+    /// before [`Self::commit`].
+    pub(crate) fn unrecorded_exchange(
+        &self,
+        entry: &TransactionEntry,
+    ) -> Option<serde_json::Value> {
+        let new = self.scanned && leftover::recorded(entry) != self.leftover;
+        new.then(|| self.exchange()).flatten()
     }
     /// Whether recovery found the row already at the move's target.
     pub(crate) fn already(&self) -> bool {
@@ -1158,7 +1163,7 @@ impl CatalogueMove {
                 .file_name()
                 .ok_or("destination has no file name")?;
             if let Some(exchange) = &self.leftover {
-                leftover::step_aside(&self.connection, exchange, to)?;
+                leftover::step_aside(&self.connection, exchange, to, self.scanned)?;
             }
             let changed = self.connection.execute("UPDATE archives SET source_folder_id=?1,relative_path=?2,absolute_path_cached=?3,file_name_cached=?4 WHERE id=?5 AND source_folder_id=?6 AND relative_path=?7 AND absolute_path_cached=?8",params![to.folder,to.relative,to.absolute,file.as_bytes(),b.archive,from.folder,from.relative,from.absolute]).map_err(|e|e.to_string())?;
             if changed != 1 {
@@ -1356,7 +1361,7 @@ pub(crate) fn begin(
         .map_err(|e| format!("invalid catalogue binding: {e}"))?;
     let opened = CatalogueMove::open(binding, entry, reverse, recovery)?;
     // Only a caller that journals the exchange may start one ([`begin_undo`]).
-    // Recovery completes one whose file has already moved.
+    // Recovery also starts one, and journals it, for a file a scan listed.
     if opened.leftover.is_some() && !opened.scanned && leftover::recorded(entry).is_none() {
         return Err("catalogue absolute path collision".into());
     }
