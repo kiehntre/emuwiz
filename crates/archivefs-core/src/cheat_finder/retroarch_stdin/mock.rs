@@ -44,6 +44,8 @@ pub struct MockFaults {
     /// (like an I/O latch). With one read per snapshot it rises by one per
     /// step, yet it changes while paused.
     pub read_ticker: Option<u32>,
+    /// Bytes set the first time the game is paused.
+    pub at_pause: Vec<(u32, u8)>,
 }
 
 pub struct MockRetroArch {
@@ -58,6 +60,7 @@ pub struct MockRetroArch {
     steps: u64,
     old_quit: bool,
     last_quit: Option<std::time::Instant>,
+    paused_once: bool,
 }
 
 pub struct MockHandle {
@@ -89,6 +92,7 @@ impl MockRetroArch {
             steps: 0,
             old_quit: false,
             last_quit: None,
+            paused_once: false,
         }
     }
 
@@ -293,6 +297,12 @@ impl MockRetroArch {
                 self.paused = true;
             }
             let step = advance_trigger && !self.faults.frame_advance_stuck;
+            if self.paused && !self.paused_once {
+                self.paused_once = true;
+                for (address, value) in self.faults.at_pause.clone() {
+                    *self.byte_mut(address).unwrap() = value;
+                }
+            }
             if step {
                 self.steps += 1;
             }

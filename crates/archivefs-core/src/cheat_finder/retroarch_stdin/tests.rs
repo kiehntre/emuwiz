@@ -687,6 +687,60 @@ fn witness_search_takes_the_lowest_address() {
     }
 }
 
+fn found_witness(at_pause: Vec<(u32, u8)>, second_counter: Option<u32>) -> Option<u64> {
+    let faults = MockFaults {
+        frozen_frames: true,
+        game_counter: Some(0x9123),
+        second_counter,
+        at_pause,
+        ..MockFaults::default()
+    };
+    let (b, _h) = connect_searching(MockRetroArch::spectrum().with_faults(faults), None).unwrap();
+    match b.witness() {
+        WitnessState::Trusted {
+            witness,
+            source: WitnessSource::FoundByScan,
+        } => Some(witness.address),
+        _ => None,
+    }
+}
+
+/// A one-byte counter goes from 255 to 0 somewhere in the search for some of
+/// its starting values; every one of the 256 is found.
+#[test]
+fn witness_search_finds_a_counter_from_every_starting_value() {
+    let missed: Vec<u8> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8u8)
+            .map(|worker| {
+                scope.spawn(move || {
+                    (0..=255u8)
+                        .filter(|value| value % 8 == worker)
+                        .filter(|value| found_witness(vec![(0x9123, *value)], None) != Some(0x9123))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(missed, Vec::<u8>::new());
+}
+
+/// The counter that wraps during the search is the lower one, or the higher.
+#[test]
+fn witness_search_takes_the_lowest_address_when_a_counter_wraps() {
+    for (low, high) in [(254, 10), (10, 254)] {
+        let at_pause = vec![(0x8000, low), (0x9123, high)];
+        assert_eq!(
+            found_witness(at_pause, Some(0x8000)),
+            Some(0x8000),
+            "low {low}, high {high}"
+        );
+    }
+}
+
 #[test]
 fn a_found_witness_that_disagrees_is_only_unverified() {
     // Setup takes 3 (profile trial) + 4 (search) + 3 (trust) = 10 steps.
