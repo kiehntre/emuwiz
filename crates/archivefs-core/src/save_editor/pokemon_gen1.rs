@@ -36,7 +36,7 @@ const BADGE_NAMES: [&str; 8] = [
 static RELEASES: [Release; 8] = [
     tested(
         "western",
-        "USA, Europe",
+        "Red or Blue, USA, Europe",
         Code::GameBoy(0x91E6),
         "Pokemon - Red Version (USA, Europe) (SGB Enhanced)",
     )
@@ -46,25 +46,25 @@ static RELEASES: [Release; 8] = [
     )]),
     tested(
         "germany",
-        "Germany",
+        "Red, Germany",
         Code::GameBoy(0x5CDC),
         "Pokemon - Rote Edition (Germany) (SGB Enhanced)",
     ),
     tested(
         "france",
-        "France",
+        "Red, France",
         Code::GameBoy(0x7AFC),
         "Pokemon - Version Rouge (France) (SGB Enhanced)",
     ),
     tested(
         "italy",
-        "Italy",
+        "Red, Italy",
         Code::GameBoy(0x89D2),
         "Pokemon - Versione Rossa (Italy) (SGB Enhanced)",
     ),
     tested(
         "spain",
-        "Spain",
+        "Red, Spain",
         Code::GameBoy(0x384A),
         "Pokemon - Edicion Roja (Spain) (SGB Enhanced)",
     ),

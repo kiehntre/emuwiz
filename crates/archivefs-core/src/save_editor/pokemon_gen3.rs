@@ -27,7 +27,7 @@ const COINS_MAX: u16 = 9_999;
 static RUBY_SAPPHIRE_RELEASES: [Release; 7] = [
     tested(
         "western",
-        "USA, Europe",
+        "Ruby or Sapphire, USA, Europe (Rev 0)",
         Rom::Cart("AXVE", 0),
         "Pokemon - Ruby Version (USA, Europe)",
     )
@@ -37,31 +37,31 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 7] = [
     )]),
     tested(
         "germany",
-        "Germany",
+        "Ruby, Germany (Rev 0)",
         Rom::Cart("AXVD", 0),
         "Pokemon - Rubin-Edition (Germany)",
     ),
     tested(
         "france",
-        "France",
+        "Ruby, France (Rev 0)",
         Rom::Cart("AXVF", 0),
         "Pokemon - Version Rubis (France)",
     ),
     tested(
         "italy",
-        "Italy",
+        "Ruby, Italy (Rev 0)",
         Rom::Cart("AXVI", 0),
         "Pokemon - Versione Rubino (Italy)",
     ),
     tested(
         "spain",
-        "Spain",
+        "Ruby, Spain (Rev 0)",
         Rom::Cart("AXVS", 0),
         "Pokemon - Edicion Rubi (Spain)",
     ),
     same_layout(
         "other",
-        "Other US and European versions",
+        "Other US and European revisions, and Sapphire in other languages",
         Rom::Cart("AXVE", 1),
         "Pokemon - Ruby Version (USA, Europe) (Rev 1)",
     )
@@ -176,7 +176,7 @@ static EMERALD_RELEASES: [Release; 6] = [
 static FIRERED_LEAFGREEN_RELEASES: [Release; 7] = [
     tested(
         "western",
-        "USA, Europe",
+        "FireRed or LeafGreen, USA, Europe (Rev 0)",
         Rom::Cart("BPRE", 0),
         "Pokemon - FireRed Version (USA, Europe)",
     )
@@ -186,31 +186,31 @@ static FIRERED_LEAFGREEN_RELEASES: [Release; 7] = [
     )]),
     tested(
         "germany",
-        "Germany",
+        "FireRed, Germany (Rev 0)",
         Rom::Cart("BPRD", 0),
         "Pokemon - Feuerrote Edition (Germany)",
     ),
     tested(
         "france",
-        "France",
+        "FireRed, France (Rev 0)",
         Rom::Cart("BPRF", 0),
         "Pokemon - Version Rouge Feu (France)",
     ),
     tested(
         "italy",
-        "Italy",
+        "FireRed, Italy (Rev 0)",
         Rom::Cart("BPRI", 0),
         "Pokemon - Versione Rosso Fuoco (Italy)",
     ),
     tested(
         "spain",
-        "Spain",
+        "FireRed, Spain (Rev 0)",
         Rom::Cart("BPRS", 0),
         "Pokemon - Edicion Rojo Fuego (Spain)",
     ),
     same_layout(
         "other",
-        "Other US and European versions",
+        "USA, Europe Rev 1, and LeafGreen in other languages",
         Rom::Cart("BPRE", 1),
         "Pokemon - FireRed Version (USA, Europe) (Rev 1)",
     )
