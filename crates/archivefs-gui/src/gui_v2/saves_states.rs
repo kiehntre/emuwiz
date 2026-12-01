@@ -269,15 +269,25 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             {
                 app.go(Route::Section(Section::Emulators));
             }
-            // Restoring happens in the established Save Vault, in its own
-            // window; this page stays read-only.
-            if ui
-                .button("Open PS2 Save Vault")
-                .on_hover_text(SAVE_VAULT_PURPOSE)
-                .clicked()
-            {
-                app.saves_states.vault_open = true;
-            }
+            // One row: the saves themselves must stay in view below.
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Open Save Manager")
+                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                    .clicked()
+                {
+                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+                }
+                // Restoring happens in the established Save Vault, in its own
+                // window; this page stays read-only.
+                if ui
+                    .button("Open PS2 Save Vault")
+                    .on_hover_text(SAVE_VAULT_PURPOSE)
+                    .clicked()
+                {
+                    app.saves_states.vault_open = true;
+                }
+            });
         },
     );
     if app.saves_states.vault_open {

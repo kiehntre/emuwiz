@@ -20,8 +20,9 @@ use crate::cheat_finder::retroarch_stdin::protocol::{MemoryReply, Request, Statu
 
 use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::write::{
-    ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, Order, Refusal, SeriousFailure,
-    SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest, profile_ram_fact,
+    ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, MachineFact, Order, Refusal,
+    SeriousFailure, SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest,
+    profile_content_header, profile_ram_fact,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
@@ -73,7 +74,7 @@ pub(crate) fn write_once(
     request: &WriteRequest,
     identity: SessionIdentity,
     canary: Canary,
-    machine_from_content: bool,
+    fact: &MachineFact,
     timeout: Duration,
 ) -> WriteOutcome {
     if !link.writes_bounded() {
@@ -117,7 +118,7 @@ pub(crate) fn write_once(
         batch.profile_id(),
         batch.identity(),
         batch.canary(),
-        machine_from_content,
+        fact,
         request.kind != WriteKind::FreezeTick,
         timeout.min(BATCH_TIMEOUT),
     ) {
@@ -142,11 +143,13 @@ pub(crate) fn write_once(
 
 /// The read-only check: GET_STATUS (this game: system, name, CRC, and
 /// paused when `need_pause`), the canary at its span (the measured bytes) and the profile's
-/// RAM fact, sent as one read-only exchange, all answers within `timeout`.
-/// The RAM fact must match unless `machine_from_content` (the content fixed
-/// a 48K machine at binding, and the unchanged CRC here proves it is still
-/// that content): then the game may have used that memory for itself, and
-/// its value is kept as evidence only.
+/// machine fact bound for the session ([`MachineFact`]), sent as one
+/// read-only exchange, all answers within `timeout`. The fact must be the
+/// profile's own kind (Spectrum: its RAM fact; Game Boy: its cartridge
+/// header span) and must match unless `may_differ` (Spectrum: the content
+/// fixed a 48K machine at binding, and the unchanged CRC here proves it is
+/// still that content; the game may have used that memory for itself, and
+/// its value is kept as evidence only). A Game Boy header never may differ.
 /// Sends no write. Any error, timeout or mismatch is a failure. A one-off
 /// write may therefore take up to two waits of at most [`BATCH_TIMEOUT`]
 /// each: this check, then the batch (O1's 2 s is per exchange; the batch's
@@ -157,16 +160,26 @@ pub(crate) fn identity_check(
     profile_id: &str,
     identity: &SessionIdentity,
     canary: &Canary,
-    machine_from_content: bool,
+    fact: &MachineFact,
     need_pause: bool,
     timeout: Duration,
 ) -> Result<(), (String, Vec<String>)> {
-    let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
+    let profiles_own = match profile_content_header(profile_id) {
+        Some(span) => {
+            span.start == fact.address
+                && u64::from(span.start) + fact.bytes.len() as u64 == span.end
+                && !fact.may_differ
+        }
+        None => profile_ram_fact(profile_id)
+            .is_some_and(|(at, bytes)| at == fact.address && bytes == fact.bytes.as_slice()),
+    };
+    if !profiles_own || fact.bytes.is_empty() {
         return Err((
-            "this profile has no RAM fact, so nothing is written".into(),
+            "this profile has no machine fact like this one, so nothing is written".into(),
             vec![],
         ));
-    };
+    }
+    let (fact_at, machine_from_content) = (fact.address, fact.may_differ);
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut seen = Vec::new();
@@ -179,7 +192,7 @@ pub(crate) fn identity_check(
         },
         Request::ReadCoreMemory {
             address: fact_at,
-            len: fact.len() as u32,
+            len: fact.bytes.len() as u32,
         },
     ]) {
         return fail(format!("could not be sent: {e}"), seen);
@@ -195,7 +208,7 @@ pub(crate) fn identity_check(
     let mut memory = Vec::new();
     for (at, want, what) in [
         (canary.address, canary.bytes.as_slice(), "machine check"),
-        (fact_at, fact, "memory size"),
+        (fact_at, fact.bytes.as_slice(), fact.what),
     ] {
         match link.expect_memory(left(), at) {
             Ok(reply) => memory.push((at, want, what, reply)),

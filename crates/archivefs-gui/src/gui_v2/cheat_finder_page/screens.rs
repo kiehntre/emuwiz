@@ -7,9 +7,9 @@ use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head};
 use super::{
-    Action, Answer, Availability, CANDIDATES_AT, FREEZE_NOTE, FinderPage, GAME_FOCUS_HINT,
-    GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder, SETUP_STEPS,
-    STATE_NOTE, Scratch, Screen, UNDO_NOTE, WORKSHOP_NOTE, thousands,
+    Action, Answer, Availability, CANDIDATES_AT, CHT_NOTE, FREEZE_NOTE, FinderPage,
+    GAME_FOCUS_HINT, GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder,
+    SETUP_STEPS, STATE_NOTE, Scratch, Screen, UNDO_NOTE, WORKSHOP_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
@@ -339,7 +339,7 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             ui.label(
                 "A separate game window will open. It uses a temporary copy: your real saves \
                  and settings are not used or changed. Searching only reads memory; a value \
-                 changes only when you choose Set value (Spectrum 48K).",
+                 changes only when you choose Set value (Spectrum 48K, and games for the original Game Boy).",
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
@@ -783,7 +783,7 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             });
         }
     }
-    if !page.play {
+    if page.states_offered() {
         scratch_state(ui, page, idle, paused, click);
     }
     if ui
@@ -985,6 +985,66 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
              cheats start as \"imported, not verified here\" and are never applied by \
              themselves.",
         );
+        if page.cht_offered() {
+            retroarch_file(ui, page, free, click);
+        }
+    }
+}
+
+/// W8: RetroArch's own cheat file for this game: why only verified
+/// freezes, the finder's plan, and "Write it" only for a plan that can be
+/// written.
+fn retroarch_file(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    free: bool,
+    click: &mut impl FnMut(Action),
+) {
+    ui.separator();
+    ui.strong("RetroArch cheat file");
+    ui.weak(CHT_NOTE);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(free, egui::Button::new("Prepare RetroArch cheat file…"))
+            .clicked()
+        {
+            click(Action::PrepareCht);
+        }
+        let can = page.cht.as_ref().is_some_and(|c| c.can_write);
+        if ui
+            .add_enabled(free && can, egui::Button::new("Write it"))
+            .clicked()
+        {
+            click(Action::WriteCht);
+        }
+        let can = page.cht.as_ref().is_some_and(|c| c.update.is_some());
+        if ui
+            .add_enabled(free && can, egui::Button::new("Update the file…"))
+            .clicked()
+        {
+            click(Action::AskUpdateCht);
+        }
+    });
+    if let Some(c) = &page.cht {
+        if c.warn {
+            ui.colored_label(ui.visuals().warn_fg_color, &c.text);
+        } else {
+            ui.label(&c.text);
+        }
+        if c.confirming {
+            ui.strong("Add these cheats to the file already there?");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(free, egui::Button::new("Yes, update the file"))
+                    .clicked()
+                {
+                    click(Action::UpdateCht);
+                }
+                if ui.button("Leave it as it is").clicked() {
+                    click(Action::CancelUpdateCht);
+                }
+            });
+        }
     }
 }
 

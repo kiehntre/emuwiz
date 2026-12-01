@@ -26,8 +26,16 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
     choose, after checking the moved game and the library again. Undo of those moves then ends.
   - Drives must be ext4 with no filesystem error on record.
 - The installer and the upgrade preflight stop while a game move is unfinished.
+- Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
+  RetroArch cheat file. Current limits:
+  - Original Game Boy games using the Gambatte core. No Game Boy Color or mGBA editing support yet.
+  - Single-byte writes at 0xC000-0xCFFF only, so some games' lives or health cannot be found or changed.
+  - RetroArch export contains verified freeze cheats only, disabled by default.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
+- Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
+  the library game each belongs to and how that is known, and verified backup and export. Originals
+  are only read.
 - Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
   in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
   last and the archive or original floppy image is never written.

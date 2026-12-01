@@ -1380,6 +1380,8 @@ impl super::App {
         // Starting a load also makes its pending outcome distinct from empty.
         self.duckstation_history.poll();
         self.duckstation_history.ensure_fresh(ui.ctx(), false);
+        self.retroarch_cheat_history.poll(ui.ctx());
+        self.retroarch_cheat_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
 
@@ -1415,6 +1417,8 @@ impl super::App {
                     || has_trainer_history
                     || self.duckstation_history.is_loading()
                     || !self.duckstation_history.operations().is_empty()
+                    || self.retroarch_cheat_history.is_loading()
+                    || !self.retroarch_cheat_history.is_empty()
                     || self.discovery_import_history.has_records()
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
@@ -1498,6 +1502,12 @@ impl super::App {
         }
         if refresh {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
+        }
+
+        // RetroArch cheat files (Cheat Finder): Undo runs here, through the
+        // existing exact-match rollback.
+        if scoped_game.is_none() {
+            self.retroarch_cheat_history.show(ui);
         }
 
         if trainer_scope_available && let Some(workflows) = self.native_workflows.as_mut() {

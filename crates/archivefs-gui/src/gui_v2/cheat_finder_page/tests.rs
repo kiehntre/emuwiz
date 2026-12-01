@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::cheat_finder::finder::{Mode, Reply, StartFailure};
 use archivefs_core::cheat_finder::lane::{EndReason, LaneEvent};
-use archivefs_core::cheat_finder::script::{Command, Which, parse_line};
+use archivefs_core::cheat_finder::script::{ChtStep, Command, Which, parse_line};
 use serde_json::json;
 
 use super::*;
@@ -1677,4 +1677,143 @@ fn a_question_about_a_saved_cheat_never_moves_to_another_one() {
         assert_eq!(follow, Some(Effect::Send(Command::Saved)));
         page.waiting = false;
     }
+}
+
+/// W7 (owner 2026-11-28): Game Boy scratch states stay off, so the page
+/// does not offer the section there; the Spectrum keeps it (not in play).
+#[test]
+fn scratch_states_are_offered_for_the_spectrum_only() {
+    let mut spectrum = spectrum_page();
+    assert!(spectrum.states_offered());
+    spectrum.play = true;
+    assert!(!spectrum.states_offered());
+    let game_boy = FinderPage::new(8, Availability::for_launch(&core("gambatte"), &[]));
+    assert!(
+        matches!(&game_boy.availability, Availability::Search { profile, .. } if profile.id == "game-boy-gambatte"),
+        "{:?}",
+        game_boy.availability
+    );
+    assert!(!game_boy.states_offered());
+}
+
+/// W8 (owner 2026-11-28): the RetroArch cheat file is offered on the Game
+/// Boy only; it explains why set-once cheats cannot go in; "Write it" is
+/// possible only after a plan the finder says can be written, and a result
+/// never enables it again.
+#[test]
+fn the_retroarch_file_is_planned_first_and_written_only_from_a_writable_plan() {
+    assert!(!spectrum_page().cht_offered());
+    assert!(CHT_NOTE.contains("every frame") && CHT_NOTE.contains("stay usable here"));
+    assert!(CHT_NOTE.contains("never replaced") && CHT_NOTE.contains("turned off"));
+    assert!(CHT_NOTE.contains("remembers a cheat you turned on"));
+    let mut page = FinderPage::new(8, Availability::for_launch(&core("gambatte"), &[]));
+    assert!(page.cht_offered());
+    assert!(matches!(
+        page.act(Action::PlayWithCheats),
+        Some(Effect::Start { .. })
+    ));
+    page.started_as(3);
+    page.on_event(LaneEvent::Started {
+        session: 3,
+        reply: Reply {
+            text: "started".into(),
+            json: json!({"writing": {"available": true}}),
+        },
+        owned: Vec::new(),
+    });
+    page.on_event(answer(3, reply(json!({"event": "saved", "cheats": []}))));
+    assert!(page.workshop_open());
+    // No plan yet: nothing is written.
+    assert_eq!(page.act(Action::WriteCht), None);
+    assert_eq!(
+        page.act(Action::PrepareCht),
+        Some(Effect::Send(Command::RetroArchCht(ChtStep::Plan)))
+    );
+    // A plan whose file is already there cannot be written.
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "different",
+            "included": [{"name": "Level time held"}], "text": "already there"}),
+        ),
+    ));
+    assert!(!page.cht.as_ref().unwrap().can_write);
+    assert_eq!(page.act(Action::WriteCht), None);
+    page.act(Action::PrepareCht);
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "absent",
+            "included": [{"name": "Level time held"}],
+            "left_out": [{"name": "More level time", "why": "it changes the value once"}],
+            "text": "plan"}),
+        ),
+    ));
+    assert!(page.cht.as_ref().unwrap().can_write);
+    assert_eq!(
+        page.act(Action::WriteCht),
+        Some(Effect::Send(Command::RetroArchCht(ChtStep::Write)))
+    );
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": true, "file": "absent",
+            "included": [{"name": "Level time held"}], "text": "Wrote 1 cheat"}),
+        ),
+    ));
+    let view = page.cht.clone().unwrap();
+    assert!(!view.can_write && !view.warn && view.text == "Wrote 1 cheat");
+    assert_eq!(page.act(Action::WriteCht), None);
+    // W8.1: a file already there can be updated, only after a confirmation
+    // and with exactly the previewed fingerprints.
+    let (file, result) = ("ab".repeat(32), "cd".repeat(32));
+    let plan = |closed: bool| {
+        answer(
+            3,
+            reply(
+                json!({"event": "retroarch_cht", "written": false, "file": "update",
+                "file_sha256": file, "result_sha256": result, "retroarch_closed": closed,
+                "included": [{"name": "Level time held"}], "text": "would add 1"}),
+            ),
+        )
+    };
+    page.act(Action::PrepareCht);
+    page.on_event(plan(false));
+    let view = page.cht.clone().unwrap();
+    assert!(view.warn && view.update.is_none());
+    page.act(Action::PrepareCht);
+    page.on_event(plan(true));
+    assert!(!page.cht.as_ref().unwrap().can_write);
+    assert_eq!(page.act(Action::UpdateCht), None);
+    assert_eq!(page.act(Action::AskUpdateCht), None);
+    assert!(page.cht.as_ref().unwrap().confirming);
+    page.act(Action::CancelUpdateCht);
+    assert_eq!(page.act(Action::UpdateCht), None);
+    page.act(Action::AskUpdateCht);
+    assert_eq!(
+        page.act(Action::UpdateCht),
+        Some(Effect::Send(Command::RetroArchCht(ChtStep::Update {
+            file: [0xab; 32],
+            result: [0xcd; 32],
+        })))
+    );
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": true, "file": "update",
+            "file_sha256": file, "result_sha256": result, "text": "Added 1 cheat"}),
+        ),
+    ));
+    let view = page.cht.clone().unwrap();
+    assert!(view.update.is_none() && !view.confirming && !view.warn);
+    // A plan with nothing to write cannot be written either.
+    page.act(Action::PrepareCht);
+    page.on_event(answer(
+        3,
+        reply(
+            json!({"event": "retroarch_cht", "written": false, "file": "absent",
+            "included": [], "text": "nothing"}),
+        ),
+    ));
+    assert!(!page.cht.as_ref().unwrap().can_write);
 }
