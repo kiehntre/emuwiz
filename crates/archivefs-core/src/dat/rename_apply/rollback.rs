@@ -347,14 +347,24 @@ fn disc_sets_to_keep_by(
     held
 }
 
-/// Entry indices in reverse order, with the files of each disc set kept
-/// together at the place of the set's last file.
-/// A file of a moved disc set could not go back after others of its set
-/// did: those are moved forward again (an `Applying` checkpoint before each
-/// move, never overwriting, catalogue row moved with the file), so the set
-/// stays whole at its new place. Success is claimed only for what really
-/// moved; anything that did not is reported, and the set's location report
-/// (`split_disc_set_reports`) then says where every file is.
+/// The group an Undo pass is working on: the library reserved for all of it,
+/// and the files already back whose library record the group's one commit
+/// keeps. Their entries stay `RollingBack` until then, so after a crash the
+/// normal recovery finishes them.
+#[derive(Default)]
+struct OpenGroup {
+    lead: Option<String>,
+    hold: Option<crate::database::organisation_paths::UndoHold>,
+    recorded: Vec<usize>,
+}
+
+/// Files of a group that cannot all go back are moved forward again (an
+/// `Applying` checkpoint before each move, never overwriting), so the group
+/// stays whole at its new place. The library has kept nothing of the group
+/// yet, so it needs no second change; only a file that could not be moved
+/// forward is recorded at its old place. Success is claimed only for what
+/// really moved; anything that did not is reported, and the set's location
+/// report (`split_disc_set_reports`) then says where every file is.
 #[allow(clippy::too_many_arguments)]
 fn roll_forward_set(
     transaction: &mut RenameTransaction,
@@ -363,17 +373,18 @@ fn roll_forward_set(
     trusted: Option<&TrustedRoots>,
     lead: &str,
     back: Vec<usize>,
-    uncommitted: Option<usize>,
+    group: OpenGroup,
     rolled_back: &mut Vec<std::path::PathBuf>,
     reported: &mut std::collections::BTreeSet<usize>,
     failed: &mut Vec<(std::path::PathBuf, String)>,
 ) -> Result<(), String> {
-    use crate::database::organisation_paths::{begin, is_busy};
     let trusted_roots = trusted.cloned().unwrap_or_else(TrustedRoots::none);
     let what = group_words(transaction);
     let mut moved_forward = 0usize;
     let mut not_forward = 0usize;
-    let mut unfinished = Vec::new();
+    let mut still_back = Vec::new();
+    // Lost only if SQLite already ended the transaction, which keeps nothing.
+    let _ = group.hold.as_ref().map(|hold| hold.forget());
     for member in back {
         if !matches!(
             transaction.entries[member].operation,
@@ -384,40 +395,11 @@ fn roll_forward_set(
             not_forward += 1;
             continue;
         }
-        // A library another program holds never leaves the set split: the
-        // file goes back to its set, and its entry stays in flight (exactly
-        // as after a crash) until the library can be told.
-        let catalogue = match begin(
-            &transaction.entries[member],
-            false,
-            uncommitted == Some(member),
-        ) {
-            Ok(catalogue) => Ok(catalogue),
-            Err(error) if is_busy(&error) => Err(error),
-            Err(error) => {
-                not_forward += 1;
-                reported.insert(member);
-                failed.push((
-                    transaction.entries[member].source_path.clone(),
-                    format!("could not be moved forward to keep its {what} whole: {error}"),
-                ));
-                continue;
-            }
-        };
         transaction.entries[member].state = EntryState::Applying;
         persist(journal_dir, transaction, fence)?;
         match super::executor::apply_mutation_in(&transaction.entries[member], &trusted_roots) {
             Ok(()) => {
-                let told = match catalogue {
-                    Ok(Some(catalogue)) => catalogue.commit(),
-                    Ok(None) => Ok(()),
-                    Err(busy) => Err(busy),
-                };
-                match told {
-                    Ok(()) => transaction.entries[member].state = EntryState::Applied,
-                    Err(error) if is_busy(&error) => unfinished.push(member),
-                    Err(error) => return Err(error),
-                }
+                transaction.entries[member].state = EntryState::Applied;
                 transaction.entries[member].rolled_back_at_unix = None;
                 let source = transaction.entries[member].source_path.clone();
                 rolled_back.retain(|path| *path != source);
@@ -429,26 +411,38 @@ fn roll_forward_set(
                     format!("could not be moved forward to keep its {what} whole: {reason}");
                 transaction.entries[member].state = state;
                 transaction.entries[member].failure_reason = Some(reason.clone());
+                // `Applying`: where it is is not known yet, and recovery
+                // settles either answer.
+                if state != EntryState::Applying && group.recorded.contains(&member) {
+                    transaction.entries[member].state = EntryState::RollingBack;
+                    still_back.push((member, state));
+                }
                 reported.insert(member);
                 failed.push((transaction.entries[member].source_path.clone(), reason));
             }
         }
         persist(journal_dir, transaction, fence)?;
     }
-    for member in unfinished {
-        let told = begin(&transaction.entries[member], false, true)
-            .and_then(|catalogue| catalogue.map_or(Ok(()), |catalogue| catalogue.commit()));
-        match told {
-            Ok(()) => transaction.entries[member].state = EntryState::Applied,
-            Err(error) => {
-                reported.insert(member);
-                failed.push((
-                    transaction.entries[member].source_path.clone(),
-                    format!(
-                        "the file is with its {what}, but the library could not be told: {error}. Undo again finishes this"
-                    ),
-                ));
+    if !still_back.is_empty() {
+        let told = group.hold.as_ref().map_or(Ok(()), |hold| {
+            for (member, _) in &still_back {
+                if let Some(catalogue) = hold.begin_undo(&transaction.entries[*member])? {
+                    catalogue.commit()?;
+                }
             }
+            hold.commit()
+        });
+        match told {
+            Ok(()) => {
+                for (member, state) in still_back {
+                    transaction.entries[member].state = state;
+                }
+            }
+            // Left in flight: the next Undo's recovery tells the library.
+            Err(error) => failed.push((
+                std::path::PathBuf::from(lead),
+                format!("the library could not be told where every file is: {error}"),
+            )),
         }
         persist(journal_dir, transaction, fence)?;
     }
@@ -470,6 +464,8 @@ fn roll_forward_set(
     Ok(())
 }
 
+/// Entry indices in reverse order, with the files of each disc set kept
+/// together at the place of the set's last file.
 fn grouped_reverse_order(groups: &[Option<String>]) -> Vec<usize> {
     let mut order = Vec::with_capacity(groups.len());
     let mut seen = std::collections::BTreeSet::new();
@@ -825,7 +821,53 @@ fn rollback_transaction_inner(
     // Sets where a file could not go back: the rest of the set is left
     // where it is for this pass.
     let mut stopped_sets = std::collections::BTreeSet::<String>::new();
-    for index in order {
+    let mut open = OpenGroup::default();
+    // `None` ends the pass: the last group is finished and nothing follows.
+    for index in order.into_iter().map(Some).chain([None]) {
+        // The group before this entry is complete: the library keeps it now.
+        if open.lead.is_some() && open.lead != index.and_then(|index| groups[index].clone()) {
+            let group = std::mem::take(&mut open);
+            let kept = match &group.hold {
+                Some(hold) if !group.recorded.is_empty() => hold.commit(),
+                _ => Ok(()),
+            };
+            match kept {
+                Ok(()) => {
+                    for &member in &group.recorded {
+                        mark_rolled_back(&mut transaction.entries[member]);
+                    }
+                    persist(journal_dir, transaction, &mut fence)?;
+                }
+                // Nothing was kept and nothing else wrote meanwhile, so the
+                // files go back to where the library has them.
+                Err(error)
+                    if only_sets.is_none()
+                        && crate::database::organisation_paths::is_busy(&error) =>
+                {
+                    let lead = group.lead.clone().unwrap_or_default();
+                    let back = reversed_in_set.remove(&lead).unwrap_or_default();
+                    reported.extend(&group.recorded);
+                    failed.push((std::path::PathBuf::from(&lead), error));
+                    roll_forward_set(
+                        transaction,
+                        journal_dir,
+                        &mut fence,
+                        trusted,
+                        &lead,
+                        back,
+                        group,
+                        &mut rolled_back,
+                        &mut reported,
+                        &mut failed,
+                    )?;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(index) = index else {
+            break;
+        };
         // Cancel is honoured between games: a disc set already started in
         // this pass (its files are handled one after another) is finished
         // first, so a cancel never leaves it split.
@@ -886,7 +928,7 @@ fn rollback_transaction_inner(
                             trusted,
                             &lead,
                             back,
-                            None,
+                            std::mem::take(&mut open),
                             &mut rolled_back,
                             &mut reported,
                             &mut failed,
@@ -899,41 +941,70 @@ fn rollback_transaction_inner(
 
         // A refusal here changed nothing: the entry is reported, a set already
         // started is put together again, and the other games continue.
-        let catalogue =
-            match crate::database::organisation_paths::begin_undo(&transaction.entries[index]) {
-                Ok(catalogue) => catalogue,
-                Err(reason) => {
-                    // Another program holds the library: every other entry
-                    // would wait for it too, so this pass ends here.
-                    let library_busy = crate::database::organisation_paths::is_busy(&reason);
-                    reported.insert(index);
-                    failed.push((transaction.entries[index].source_path.clone(), reason));
-                    if let Some(lead) = groups[index].clone() {
-                        stopped_sets.insert(lead.clone());
-                        if only_sets.is_none()
-                            && let Some(back) = reversed_in_set.remove(&lead)
-                        {
-                            roll_forward_set(
-                                transaction,
-                                journal_dir,
-                                &mut fence,
-                                trusted,
-                                &lead,
-                                back,
-                                None,
-                                &mut rolled_back,
-                                &mut reported,
-                                &mut failed,
-                            )?;
-                        }
+        // A group's library is reserved before its first file moves.
+        if groups[index].is_some() && open.lead.is_none() {
+            open.lead = groups[index].clone();
+        }
+        let begun = match &groups[index] {
+            None => crate::database::organisation_paths::begin_undo(&transaction.entries[index]),
+            Some(_) => {
+                let reserved = if open.hold.is_none() && open.recorded.is_empty() {
+                    let members =
+                        transaction
+                            .entries
+                            .iter()
+                            .zip(&groups)
+                            .filter(|(entry, group)| {
+                                **group == open.lead
+                                    && matches!(entry.operation, TransactionOperation::RenameMove)
+                            });
+                    crate::database::organisation_paths::UndoHold::take(
+                        members.map(|(entry, _)| entry),
+                    )
+                    .map(|hold| open.hold = hold)
+                } else {
+                    Ok(())
+                };
+                reserved.and_then(|()| match &open.hold {
+                    Some(hold) => hold.begin_undo(&transaction.entries[index]),
+                    None => Ok(None),
+                })
+            }
+        };
+        let catalogue = match begun {
+            Ok(catalogue) => catalogue,
+            Err(reason) => {
+                // Another program holds the library: every other entry
+                // would wait for it too, so this pass ends here.
+                let library_busy = crate::database::organisation_paths::is_busy(&reason);
+                reported.insert(index);
+                failed.push((transaction.entries[index].source_path.clone(), reason));
+                if let Some(lead) = groups[index].clone() {
+                    stopped_sets.insert(lead.clone());
+                    if only_sets.is_none()
+                        && let Some(back) = reversed_in_set.remove(&lead)
+                    {
+                        roll_forward_set(
+                            transaction,
+                            journal_dir,
+                            &mut fence,
+                            trusted,
+                            &lead,
+                            back,
+                            std::mem::take(&mut open),
+                            &mut rolled_back,
+                            &mut reported,
+                            &mut failed,
+                        )?;
                     }
-                    persist(journal_dir, transaction, &mut fence)?;
-                    if library_busy {
-                        break;
-                    }
-                    continue;
                 }
-            };
+                persist(journal_dir, transaction, &mut fence)?;
+                if library_busy {
+                    break;
+                }
+                continue;
+            }
+        };
         // Sealed with the `RollingBack` checkpoint below, before any change.
         {
             use crate::database::organisation_paths::leftover::EXCHANGE_KEY;
@@ -1009,19 +1080,19 @@ fn rollback_transaction_inner(
                         serde_json::Value::String(tombstone.to_string_lossy().into_owned()),
                     );
                 }
+                let followed = catalogue.is_some();
                 if let Some(Err(error)) = catalogue.map(|catalogue| catalogue.commit()) {
-                    // Nothing was recorded, so a file of a set goes back to
-                    // its set rather than leaving it split.
-                    let lead = groups[index].clone().filter(|_| {
-                        only_sets.is_none() && crate::database::organisation_paths::is_busy(&error)
-                    });
-                    let Some(lead) = lead else {
+                    // The library kept nothing of this group, so its files
+                    // return to it rather than leaving it split.
+                    let Some(lead) = groups[index].clone().filter(|_| only_sets.is_none()) else {
                         return Err(error);
                     };
+                    stopped_sets.insert(lead.clone());
                     reported.insert(index);
                     failed.push((transaction.entries[index].source_path.clone(), error));
                     let mut back = reversed_in_set.remove(&lead).unwrap_or_default();
                     back.push(index);
+                    open.recorded.push(index);
                     roll_forward_set(
                         transaction,
                         journal_dir,
@@ -1029,17 +1100,18 @@ fn rollback_transaction_inner(
                         trusted,
                         &lead,
                         back,
-                        Some(index),
+                        std::mem::take(&mut open),
                         &mut rolled_back,
                         &mut reported,
                         &mut failed,
                     )?;
                     break;
                 }
-                transaction.entries[index].state = EntryState::RolledBack;
-                transaction.entries[index].rolled_back_at_unix =
-                    Some(crate::dat::sources::now_unix());
-                transaction.entries[index].failure_reason = None;
+                if followed && groups[index].is_some() {
+                    open.recorded.push(index);
+                } else {
+                    mark_rolled_back(&mut transaction.entries[index]);
+                }
                 rolled_back.push(transaction.entries[index].source_path.clone());
                 if let Some(lead) = groups[index].clone() {
                     reversed_in_set.entry(lead).or_default().push(index);
@@ -1101,7 +1173,7 @@ fn rollback_transaction_inner(
                         trusted,
                         &lead,
                         back,
-                        None,
+                        std::mem::take(&mut open),
                         &mut rolled_back,
                         &mut reported,
                         &mut failed,
@@ -1117,6 +1189,18 @@ fn rollback_transaction_inner(
         }
         persist(journal_dir, transaction, &mut fence)?;
     }
+
+    // A pass over named sets that stopped part-way keeps what it did put back.
+    if let Some(hold) = &open.hold
+        && !open.recorded.is_empty()
+    {
+        hold.commit()?;
+        for &member in &open.recorded {
+            mark_rolled_back(&mut transaction.entries[member]);
+        }
+        persist(journal_dir, transaction, &mut fence)?;
+    }
+    drop(open);
 
     // A rollback is complete only when no entry is left Applied or in-flight
     // (`RollingBack`; unresolved recovery states already blocked the pass
@@ -1215,6 +1299,12 @@ fn rollback_transaction_inner(
         result,
         transaction: transaction.clone(),
     })
+}
+
+fn mark_rolled_back(entry: &mut super::model::TransactionEntry) {
+    entry.state = EntryState::RolledBack;
+    entry.rolled_back_at_unix = Some(crate::dat::sources::now_unix());
+    entry.failure_reason = None;
 }
 
 /// A cleanly refused, non-replacement entry: the pass continues around it and a

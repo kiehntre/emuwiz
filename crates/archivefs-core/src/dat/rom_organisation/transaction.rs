@@ -1110,7 +1110,21 @@ pub fn rollback_organisation_transaction(
 /// now, or `None`. Reads file metadata only; changes nothing. An operation an
 /// earlier Undo or Apply left part-way is never judged here: its own recovery
 /// must run.
+///
+/// A game renamed with its saves is not judged here: its Undo says itself what
+/// to do when playing has changed a save, which is nothing to put right.
 pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
+    if transaction.entries.iter().any(|entry| {
+        entry
+            .unknown
+            .contains_key(crate::database::organisation_paths::SAVE_KEY)
+    }) {
+        return None;
+    }
+    groups_not_ready_to_undo(transaction)
+}
+
+fn groups_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
     use crate::dat::rename_apply::model::EntryState;
     if transaction.entries.iter().any(|entry| {
         matches!(
@@ -1148,7 +1162,7 @@ fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Opti
     if on_disk.state != transaction.state || states(&on_disk) != states(transaction) {
         return None;
     }
-    if let Some(reason) = disc_sets_not_ready_to_undo(transaction) {
+    if let Some(reason) = groups_not_ready_to_undo(transaction) {
         return Some(reason);
     }
     if transaction

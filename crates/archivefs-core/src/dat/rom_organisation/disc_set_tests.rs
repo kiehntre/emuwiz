@@ -1826,41 +1826,212 @@ mod put_right_by_hand {
         assert!(set.sources.iter().all(|path| path.exists()));
     }
 
-    /// Another program takes the library after the first disc went back, so
-    /// the set has to come together again without it.
+    /// After the first disc went back no other program can take the library,
+    /// so the set goes back whole; one that tries is told it is busy.
     #[test]
-    fn a_library_locked_part_way_through_never_leaves_a_set_split() {
+    fn a_library_cannot_be_locked_part_way_through_a_set() {
         for companion_only in [false, true] {
-            let mut set = moved_set();
-            if companion_only {
-                companion_tags_only(&mut set);
+            for after in [1, 2] {
+                let mut set = moved_set();
+                if companion_only {
+                    companion_tags_only(&mut set);
+                }
+                let tried = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (try_at, path) = (tried.clone(), set.lib.db.path().to_path_buf());
+                crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
+                    move |count| {
+                        if count == after {
+                            let other = Connection::open(&path).unwrap();
+                            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                            let taken = other.execute_batch("BEGIN IMMEDIATE");
+                            *try_at.borrow_mut() = Some(taken.map_err(|e| e.to_string()));
+                        }
+                    },
+                )));
+                let result = undo(&mut set);
+                crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+                let refused = tried.borrow_mut().take().expect("the hook ran");
+                assert_eq!(refused, Err("database is locked".to_string()));
+                assert_eq!(result.unwrap(), RollbackResult::FullyRolledBack);
+                assert!(set.sources.iter().all(|path| path.exists()));
+                for path in &set.sources[1..] {
+                    set.lib.id(path);
+                }
             }
-            let held = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let (hold, path) = (held.clone(), set.lib.db.path().to_path_buf());
-            crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
-                move |count| {
-                    if count == 1 {
-                        let holder = Connection::open(&path).unwrap();
-                        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-                        *hold.borrow_mut() = Some(holder);
+        }
+    }
+
+    /// #591 review: another program goes for the library after a file went
+    /// back and holds it if it can; released, a scan runs, then Undo is tried
+    /// again. Whoever won, every game ends at its old place in its own entry.
+    #[test]
+    fn a_scan_after_the_library_was_taken_mid_set_never_blocks_undo() {
+        for companion_only in [false, true] {
+            for after in [1, 2] {
+                let mut set = moved_set();
+                if companion_only {
+                    companion_tags_only(&mut set);
+                }
+                let ids: Vec<i64> = set.tx.entries.iter().map(|e| row_at(&set, e)).collect();
+                let count_before = all_rows(&set).len();
+                let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (hold, path) = (held.clone(), set.lib.db.path().to_path_buf());
+                crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
+                    move |count| {
+                        if count == after {
+                            let other = Connection::open(&path).unwrap();
+                            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                            if other.execute_batch("BEGIN IMMEDIATE").is_ok() {
+                                *hold.borrow_mut() = Some(other);
+                            }
+                        }
+                    },
+                )));
+                let _ = undo(&mut set);
+                crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+                held.borrow_mut().take();
+                let moved_on = set.sources.iter().filter(|path| path.exists()).count();
+                assert!(moved_on == 0 || moved_on == set.sources.len(), "{moved_on}");
+                scan(&mut set.lib);
+                if moved_on == 0 {
+                    assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
+                }
+                for (entry, id) in set.tx.entries.iter().zip(ids) {
+                    assert!(entry.source_path.exists());
+                    if id != 0 {
+                        assert_eq!(set.lib.id(&entry.source_path), id);
                     }
-                },
+                }
+                scan(&mut set.lib);
+                assert_eq!(all_rows(&set).len(), count_before, "no second entry");
+            }
+        }
+    }
+
+    /// The library is busy from the start, the Undo is refused, and a scan
+    /// runs before it is tried again. Every game keeps its own library entry.
+    #[test]
+    fn a_scan_between_a_busy_undo_and_the_next_changes_nothing() {
+        for companion_only in [false, true] {
+            for reading in [false, true] {
+                let mut set = moved_set();
+                if companion_only {
+                    companion_tags_only(&mut set);
+                }
+                let ids: Vec<i64> = set.tx.entries.iter().map(|e| row_at(&set, e)).collect();
+                let rows = all_rows(&set);
+                let other = set.lib.sql();
+                if reading {
+                    other
+                        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))
+                        .unwrap();
+                    other.execute_batch("BEGIN").unwrap();
+                    all_rows_with(&other);
+                } else {
+                    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                }
+                let result = undo(&mut set);
+                assert!(
+                    !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+                    "{result:?}"
+                );
+                all_still_moved(&set);
+                other.execute_batch("ROLLBACK").unwrap();
+                assert_eq!(all_rows(&set), rows, "the library kept nothing");
+                scan(&mut set.lib);
+                assert_eq!(all_rows(&set), rows, "a scan finds nothing changed");
+                assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
+                for (entry, id) in set.tx.entries.iter().zip(ids) {
+                    assert!(entry.source_path.exists());
+                    if id != 0 {
+                        assert_eq!(set.lib.id(&entry.source_path), id);
+                    }
+                }
+                scan(&mut set.lib);
+                assert_eq!(all_rows(&set).len(), rows.len(), "no second entry");
+            }
+        }
+    }
+
+    /// EmuWiz stops dead part-way: the library has kept nothing of the set,
+    /// and the next Undo finishes it from the journal.
+    #[test]
+    fn a_set_interrupted_part_way_is_finished_by_the_next_undo() {
+        for after in [1, 2] {
+            let mut set = moved_set();
+            companion_tags_only(&mut set);
+            let rows = all_rows(&set);
+            crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
+                move |count| assert_ne!(count, after, "stopped dead"),
             )));
-            let result = undo(&mut set);
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(&mut set)));
             crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
-            assert!(held.borrow().is_some(), "the library was held mid-Undo");
-            assert!(
-                !matches!(result, Ok(RollbackResult::FullyRolledBack)),
-                "{result:?}"
-            );
-            all_still_moved(&set);
-            held.borrow_mut().take();
+            assert!(stopped.is_err());
+            assert_eq!(all_rows(&set), rows, "the library kept nothing");
             assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
             assert!(set.sources.iter().all(|path| path.exists()));
             for path in &set.sources[1..] {
                 set.lib.id(path);
             }
+            assert_eq!(all_rows(&set).len(), rows.len());
         }
+    }
+
+    /// 0 for a file the library does not list as a game.
+    fn row_at(set: &Set, entry: &crate::dat::rename_apply::model::TransactionEntry) -> i64 {
+        use std::os::unix::ffi::OsStrExt;
+        set.lib
+            .sql()
+            .query_row(
+                "SELECT id FROM archives WHERE absolute_path_cached=?1",
+                [entry.destination_path.as_os_str().as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    type Row = (i64, Vec<u8>, bool);
+
+    fn all_rows(set: &Set) -> Vec<Row> {
+        all_rows_with(&set.lib.sql())
+    }
+
+    fn all_rows_with(sql: &Connection) -> Vec<Row> {
+        sql.prepare("SELECT id,absolute_path_cached,last_verified_missing_at IS NOT NULL FROM archives ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// The last file cannot go back after others did: they come forward, and
+    /// the library, which kept nothing, agrees (also after a scan).
+    #[test]
+    fn a_set_stopped_part_way_agrees_with_the_library() {
+        let mut set = moved_set();
+        companion_tags_only(&mut set);
+        let rows = all_rows(&set);
+        // The playlist goes back last; its old place is taken meanwhile.
+        let (last, blocked) = (set.sources[0].clone(), set.sources[0].clone());
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(move |count| {
+            if count == 2 {
+                std::fs::write(&blocked, "something else").unwrap();
+            }
+        })));
+        let result = undo(&mut set);
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+        assert!(
+            !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+            "{result:?}"
+        );
+        std::fs::remove_file(&last).unwrap();
+        all_still_moved(&set);
+        assert_eq!(all_rows(&set), rows);
+        scan(&mut set.lib);
+        assert_eq!(all_rows(&set), rows);
+        assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
+        assert!(set.sources.iter().all(|path| path.exists()));
     }
 
     /// A long read stops the library recording a file that already moved.

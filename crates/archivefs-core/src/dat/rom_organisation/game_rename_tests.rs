@@ -664,6 +664,8 @@ fn a_save_played_after_the_rename_keeps_the_game_and_saves_together_on_undo() {
 
     let mut reopened =
         super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
+    // History still offers Undo, whose answer is the one that applies here.
+    assert_eq!(super::disc_sets_not_ready_to_undo(&reopened), None);
     let error = rollback_organisation_transaction(
         &mut reopened,
         &lib.journal(),

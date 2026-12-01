@@ -7,6 +7,7 @@ use crate::dat::rename_apply::model::{RenameTransaction, TransactionEntry, Trans
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
+use std::rc::Rc;
 
 #[path = "organisation_leftover.rs"]
 pub(crate) mod leftover;
@@ -895,7 +896,10 @@ pub(crate) fn bind(
 }
 
 pub(crate) struct CatalogueMove {
-    connection: Connection,
+    connection: Rc<Connection>,
+    /// Part of an [`UndoHold`]: `commit` records the move in the hold's
+    /// transaction, which alone decides whether it is kept.
+    held: bool,
     binding: Binding,
     reverse: bool,
     already: bool,
@@ -908,7 +912,9 @@ pub(crate) struct CatalogueMove {
 }
 impl Drop for CatalogueMove {
     fn drop(&mut self) {
-        let _ = self.connection.execute_batch("ROLLBACK");
+        if !self.held {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
     }
 }
 impl CatalogueMove {
@@ -918,7 +924,7 @@ impl CatalogueMove {
         reverse: bool,
         recovery: bool,
     ) -> std::result::Result<Self, String> {
-        Self::open_with(b, entry, reverse, recovery, true, None)
+        Self::open_with(b, entry, reverse, recovery, true, None, None)
     }
 
     /// The same checks as [`Self::open`], on a read-only connection in a
@@ -932,7 +938,7 @@ impl CatalogueMove {
         entry: &TransactionEntry,
         paths: &ArchivePaths,
     ) -> std::result::Result<Self, String> {
-        Self::open_with(b, entry, false, false, false, Some(paths))
+        Self::open_with(b, entry, false, false, false, Some(paths), None)
     }
 
     fn open_with(
@@ -942,6 +948,7 @@ impl CatalogueMove {
         recovery: bool,
         write: bool,
         paths: Option<&ArchivePaths>,
+        hold: Option<&UndoHold>,
     ) -> std::result::Result<Self, String> {
         if b.old.absolute != entry.source_path.as_os_str().as_bytes()
             || b.new.absolute != entry.destination_path.as_os_str().as_bytes()
@@ -951,13 +958,18 @@ impl CatalogueMove {
             return Err("catalogue binding does not match the sealed move".into());
         }
         b.verify_storage()?;
-        let c = if write {
-            open_durable_connection(&b.database)?
+        let c = if let Some(hold) = hold {
+            hold.connection_for(&b)?
         } else {
-            open_read_only_connection(&b.database)?
+            let c = if write {
+                open_durable_connection(&b.database)?
+            } else {
+                open_read_only_connection(&b.database)?
+            };
+            c.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })
+                .map_err(|e| e.to_string())?;
+            Rc::new(c)
         };
-        c.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })
-            .map_err(|e| e.to_string())?;
         b.verify_storage()?;
         for a in [&b.old, &b.new] {
             let path: Vec<u8> = c.query_row("SELECT path FROM source_folders WHERE id=?1 AND removed_from_config_at IS NULL AND NOT EXISTS(SELECT 1 FROM source_enablement e WHERE e.source_folder_id=source_folders.id AND e.enabled=0)",[a.folder],|r|r.get(0)).map_err(|e|e.to_string())?;
@@ -1074,6 +1086,7 @@ impl CatalogueMove {
         };
         Ok(Self {
             connection: c,
+            held: hold.is_some(),
             binding: b,
             reverse,
             already,
@@ -1096,6 +1109,27 @@ impl CatalogueMove {
             .unwrap()
     }
     pub(crate) fn commit(self) -> std::result::Result<(), String> {
+        if self.held {
+            let run = |sql: &str| {
+                self.connection
+                    .execute_batch(sql)
+                    .map_err(|e| e.to_string())
+            };
+            run("SAVEPOINT one_move")?;
+            let recorded = self.record();
+            if recorded.is_err() {
+                run("ROLLBACK TO one_move")?;
+            }
+            run("RELEASE one_move")?;
+            return recorded;
+        }
+        self.record()?;
+        self.connection
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("catalogue commit failed; recovery required: {e}"))?;
+        self.binding.verify_storage()
+    }
+    fn record(&self) -> std::result::Result<(), String> {
         // SQLite serializes database writers, not namespace replacements.
         self.binding.verify_storage()?;
         if !self.already {
@@ -1142,10 +1176,6 @@ impl CatalogueMove {
                 }
             }
         }
-        self.binding.verify_storage()?;
-        self.connection
-            .execute_batch("COMMIT")
-            .map_err(|e| format!("catalogue commit failed; recovery required: {e}"))?;
         self.binding.verify_storage()
     }
 }
@@ -1330,6 +1360,84 @@ pub(crate) fn begin_undo(
     CatalogueMove::open(binding, entry, true, false).map(Some)
 }
 
+/// The library, reserved for every file of one Undo group: taken before the
+/// group's first file moves and committed once, after its last. No other
+/// program can take the library part-way through, and until the commit the
+/// library still says what it said before the group started.
+pub(crate) struct UndoHold {
+    connection: Rc<Connection>,
+    database: PathBuf,
+}
+impl Drop for UndoHold {
+    fn drop(&mut self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+impl UndoHold {
+    /// `None` when the library follows none of `entries`.
+    pub(crate) fn take<'a>(
+        entries: impl Iterator<Item = &'a TransactionEntry>,
+    ) -> std::result::Result<Option<Self>, String> {
+        let mut hold: Option<Self> = None;
+        for entry in entries {
+            let Some(value) = entry.unknown.get(KEY) else {
+                continue;
+            };
+            let binding: Binding = serde_json::from_value(value.clone())
+                .map_err(|e| format!("invalid catalogue binding: {e}"))?;
+            if let Some(hold) = &hold {
+                hold.connection_for(&binding)?;
+                continue;
+            }
+            binding.verify_storage()?;
+            let connection = open_durable_connection(&binding.database)?;
+            connection
+                .execute_batch("BEGIN IMMEDIATE; SAVEPOINT undo_group")
+                .map_err(|e| e.to_string())?;
+            hold = Some(Self {
+                connection: Rc::new(connection),
+                database: binding.database,
+            });
+        }
+        Ok(hold)
+    }
+    fn connection_for(&self, binding: &Binding) -> std::result::Result<Rc<Connection>, String> {
+        if binding.database != self.database {
+            return Err("the files of one group are in different libraries".into());
+        }
+        // SQLite ends a transaction by itself after some failures.
+        if self.connection.is_autocommit() {
+            return Err("the library reservation was lost".into());
+        }
+        Ok(self.connection.clone())
+    }
+    /// [`begin_undo`] inside this reservation.
+    pub(crate) fn begin_undo(
+        &self,
+        entry: &TransactionEntry,
+    ) -> std::result::Result<Option<CatalogueMove>, String> {
+        let Some(value) = entry.unknown.get(KEY) else {
+            return Ok(None);
+        };
+        let binding = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid catalogue binding: {e}"))?;
+        CatalogueMove::open_with(binding, entry, true, false, true, None, Some(self)).map(Some)
+    }
+    /// Forgets every move recorded so far; the library stays reserved.
+    pub(crate) fn forget(&self) -> std::result::Result<(), String> {
+        self.connection
+            .execute_batch("ROLLBACK TO undo_group")
+            .map_err(|e| e.to_string())
+    }
+    /// Keeps every recorded move. After a refusal the library is still
+    /// reserved and nothing is kept.
+    pub(crate) fn commit(&self) -> std::result::Result<(), String> {
+        self.connection
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("catalogue commit failed; recovery required: {e}"))
+    }
+}
+
 /// Whether a refusal only says another program holds the library just now.
 pub(crate) fn is_busy(reason: &str) -> bool {
     reason.contains("database is locked")
@@ -1367,7 +1475,7 @@ pub(crate) fn undo_problems(
                     paths = Some((binding.database.clone(), ArchivePaths::read(&c)?));
                 }
                 let lookup = paths.as_ref().map(|(_, lookup)| lookup);
-                CatalogueMove::open_with(binding, entry, true, false, false, lookup).map(drop)
+                CatalogueMove::open_with(binding, entry, true, false, false, lookup, None).map(drop)
             });
         if let Err(problem) = checked {
             if is_busy(&problem) {
