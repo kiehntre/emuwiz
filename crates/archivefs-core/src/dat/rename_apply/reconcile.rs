@@ -136,6 +136,7 @@ pub(super) fn reconcile_owned(
     let mut issues = Vec::new();
     let mut changed = false;
     let original_state = transaction.state;
+    let mut found = transaction.clone();
     let mut published_bindings = Vec::new();
 
     for index in 0..transaction.entries.len() {
@@ -257,7 +258,23 @@ pub(super) fn reconcile_owned(
                 reverse,
                 true,
             )
-            .and_then(|guard| guard.map(|g| g.commit()).unwrap_or(Ok(())));
+            .and_then(|guard| {
+                let Some(guard) = guard else {
+                    return Ok(());
+                };
+                if let Some(exchange) = guard.unrecorded_exchange(&transaction.entries[index]) {
+                    // Journalled before the library changes, as an Undo does;
+                    // every entry is otherwise recorded as it was found.
+                    let key = crate::database::organisation_paths::leftover::EXCHANGE_KEY;
+                    for tx in [&mut found, &mut *transaction] {
+                        tx.entries[index]
+                            .unknown
+                            .insert(key.into(), exchange.clone());
+                    }
+                    write_journal(journal_dir, &mut found).map_err(|error| error.to_string())?;
+                }
+                guard.commit()
+            });
             if let Err(error) = completion {
                 issue.kind = RecoveryIssueKind::EvidenceUnavailable;
                 issue.detail = format!("catalogue completion requires recovery: {error}");

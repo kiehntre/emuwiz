@@ -10,10 +10,11 @@
 //!
 //! A shared memory card has no replace route here at all.
 
-use super::{EditError, MAX_SAVE_BYTES, OpenError, SaveDocument};
+use super::{EditError, MAX_SAVE_BYTES, OpenError, SaveDocument, release};
 use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_continuity::discover::{DiscoveryOptions, DiscoveryRoots, discover};
+use crate::save_continuity::model::AssociationStrength;
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
     SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveRestoreRefusal, SaveSnapshot,
@@ -35,6 +36,8 @@ pub enum CommitError {
     Open(OpenError),
     Edit(EditError),
     ExportOnly,
+    /// The person has not accepted that this release was not tried.
+    NotAccepted,
     NotARetroArchSave,
     ChangedOnDisk,
     /// The receipt belongs to another EmuWiz feature, or has no backup.
@@ -51,6 +54,9 @@ impl std::fmt::Display for CommitError {
             Self::Edit(error) => error.fmt(f),
             Self::ExportOnly => f.write_str(
                 "a memory card is shared with other games, so EmuWiz only exports an edited copy",
+            ),
+            Self::NotAccepted => f.write_str(
+                "this edit was not fully tested, and replacing the save was not accepted",
             ),
             Self::NotARetroArchSave => f.write_str(
                 "EmuWiz can only replace a .srm file in RetroArch's own save folder, because that \
@@ -132,6 +138,8 @@ pub struct FoundSave {
     pub profile: String,
     pub game: &'static str,
     pub platform: &'static str,
+    /// The one game file RetroArch's history gives this save.
+    pub played: Option<PathBuf>,
 }
 
 /// RetroArch saves the editor supports, found by the existing discovery.
@@ -158,7 +166,19 @@ pub fn find(roots: &DiscoveryRoots) -> Found {
             }
             if let Ok(opened) = read(&save.source_path) {
                 let info = opened.document.info();
+                let identity = &save.identity;
+                let played = (identity.strength == AssociationStrength::EmulatorConvention)
+                    .then(|| identity.evidence.first()?.value.as_deref())
+                    .flatten()
+                    // RetroArch names a file inside an archive `a.zip#b.rom`.
+                    .map(|content| {
+                        content
+                            .split_once(".zip#")
+                            .map_or(content.into(), |(zip, _)| format!("{zip}.zip"))
+                    })
+                    .map(PathBuf::from);
                 found.saves.push(FoundSave {
+                    played,
                     path: save.source_path,
                     profile: save.profile,
                     game: info.game,
@@ -194,6 +214,10 @@ pub fn read(path: &Path) -> Result<Opened, CommitError> {
 
 /// Bounded read of a regular file, never through a symbolic link.
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CommitError> {
+    read_at_most(path, MAX_SAVE_BYTES)
+}
+
+fn read_at_most(path: &Path, most: u64) -> Result<Vec<u8>, CommitError> {
     let fail = |why: String| CommitError::Io(format!("{}: {why}", path.display()));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -201,31 +225,65 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CommitError> {
         .open(path)
         .map_err(|error| fail(error.to_string()))?;
     let metadata = file.metadata().map_err(|error| fail(error.to_string()))?;
-    if !metadata.is_file() || metadata.len() > MAX_SAVE_BYTES {
+    if !metadata.is_file() || metadata.len() > most {
         return Err(fail("it is not a save file of a supported size".into()));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SAVE_BYTES + 1)
+    file.take(most + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| fail(error.to_string()))?;
-    if bytes.len() as u64 > MAX_SAVE_BYTES {
+    if bytes.len() as u64 > most {
         return Err(fail("it is larger than any supported save".into()));
     }
     Ok(bytes)
+}
+
+/// Opens a save and works out, as far as that can be done without asking,
+/// which release of the game wrote it.
+pub fn read_and_identify(
+    path: &Path,
+    found: &Found,
+    database: Option<&Path>,
+) -> Result<(Opened, Option<String>), CommitError> {
+    let mut opened = read(path)?;
+    let played = found.saves.iter().find(|save| save.path == path);
+    let played = played.and_then(|save| save.played.as_deref());
+    let automatic = release::automatic(&opened.document, path, played, database);
+    if automatic.identified.is_some() {
+        opened
+            .document
+            .identify(automatic.identified)
+            .map_err(CommitError::Edit)?;
+    }
+    Ok((opened, automatic.note))
+}
+
+/// Largest file [`export_unchanged`] copies.
+const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copies a save exactly as it is, whatever it holds, to `destination`,
+/// which must not exist.
+pub fn export_unchanged(path: &Path, destination: &Path) -> Result<(), CommitError> {
+    let bytes = read_at_most(path, MAX_COPY_BYTES)?;
+    write_new_file(destination, &bytes).map_err(CommitError::Export)?;
+    verify_copy(destination, &bytes)
+}
+
+fn verify_copy(destination: &Path, bytes: &[u8]) -> Result<(), CommitError> {
+    if read_at_most(destination, MAX_COPY_BYTES)? == bytes {
+        return Ok(());
+    }
+    let _ = fs::remove_file(destination);
+    Err(CommitError::Io(
+        "the copy did not read back as written, so it was removed".into(),
+    ))
 }
 
 /// Writes the edited save to `destination`, which must not exist.
 pub fn export(opened: &Opened, destination: &Path) -> Result<(), CommitError> {
     let bytes = opened.document.finished().map_err(CommitError::Edit)?;
     write_new_file(destination, bytes).map_err(CommitError::Export)?;
-    let written = read_bytes(destination)?;
-    if written != bytes {
-        let _ = fs::remove_file(destination);
-        return Err(CommitError::Io(
-            "the copy did not read back as written, so it was removed".into(),
-        ));
-    }
-    Ok(())
+    verify_copy(destination, bytes)
 }
 
 /// What will be replaced, for the person to confirm. Holds the staged bytes.
@@ -234,6 +292,8 @@ pub struct Prepared {
     snapshot: SaveSnapshot,
     pub preflight: SaveRestorePreflight,
     edited_sha256: String,
+    /// The release was not tried, and the person has not accepted that.
+    unaccepted: bool,
     /// Removed again when this is dropped; the backup is kept elsewhere.
     _staging: tempfile::TempDir,
 }
@@ -243,6 +303,16 @@ impl Prepared {
     pub fn matches(&self, opened: &Opened) -> bool {
         self.snapshot.manifest.original_save_path == opened.path
             && self.edited_sha256 == sha256_hex(opened.document.working())
+    }
+
+    /// Whether the person still has to accept that this was not fully tested.
+    pub fn needs_acceptance(&self) -> bool {
+        self.unaccepted
+    }
+
+    /// The person accepts replacing the save although it was not fully tested.
+    pub fn accept(&mut self) {
+        self.unaccepted = false;
     }
 
     /// Why it cannot be replaced right now, in plain words.
@@ -326,6 +396,7 @@ pub fn prepare(
         snapshot,
         preflight,
         edited_sha256: sha256_hex(bytes),
+        unaccepted: opened.document.untried(),
         _staging: staging,
     })
 }
@@ -344,6 +415,9 @@ pub fn apply(
     now_unix_seconds: u64,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Applied, CommitError> {
+    if prepared.unaccepted {
+        return Err(CommitError::NotAccepted);
+    }
     restore_single_file_guarded(
         &prepared.snapshot,
         &prepared.preflight,
