@@ -310,6 +310,94 @@ fn saved_progress(
     beside
 }
 
+/// Why moving files named like `path` into `destination_dir` would mix up
+/// saved progress: RetroArch finds it by the game's file name, so a save
+/// already there would become this game's, and a game of the same name there
+/// would share a save this game brings (`brings`).
+fn save_conflicts(
+    db: &Database,
+    path: &Path,
+    destination_dir: &Path,
+    brings: bool,
+) -> Result<Vec<String>, String> {
+    let name = path.file_name().ok_or("the source has no file name")?;
+    let here = destination_dir.join(name);
+    let mut why: Vec<String> = find_retroarch_saves(&here, &RetroArchSaveLocations::default())?
+        .into_iter()
+        .filter(|save| save.parent() == Some(destination_dir))
+        .map(|save| {
+            format!(
+                "{} is saved progress already at the destination that this game would use",
+                save.display()
+            )
+        })
+        .collect();
+    if brings {
+        let entries = std::fs::read_dir(destination_dir).map_err(|e| e.to_string())?;
+        for other in entries {
+            let other = other.map_err(|e| e.to_string())?.path();
+            if other.file_stem() == path.file_stem()
+                && db
+                    .find_archive_id_by_absolute_path(&other)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                why.push(format!(
+                    "{} at the destination has the same name, so it would share this game's saved progress",
+                    other.display()
+                ));
+            }
+        }
+    }
+    Ok(why)
+}
+
+/// Whether the saved progress a plan moves is still all of it, and still only
+/// this game's: the game may have been played since the preview.
+pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<(), String> {
+    // Unit tests never read this machine's RetroArch.
+    let locations = if cfg!(test) {
+        RetroArchSaveLocations::default()
+    } else {
+        RetroArchSaveLocations::discover()
+    };
+    let moving: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
+    let folder_of = |p: &Path| p.parent().map(Path::to_path_buf);
+    for m in plan.members() {
+        let (Some(folder), Some(destination)) =
+            (folder_of(m.source_path), folder_of(m.destination_path))
+        else {
+            return Err("a file of the plan has no folder".into());
+        };
+        let found = find_retroarch_saves(m.source_path, &locations)?;
+        let brings = found.iter().any(|save| moving.contains(&save.as_path()));
+        if brings && locations.retroarch_running {
+            return Err(
+                "RetroArch is running and may be writing this game's progress; close it first"
+                    .into(),
+            );
+        }
+        for save in &found {
+            let by_folder = folder.file_name() != destination.file_name()
+                && save
+                    .ancestors()
+                    .skip(1)
+                    .take(2)
+                    .any(|a| a.file_name() == folder.file_name());
+            if !moving.contains(&save.as_path()) && (save.starts_with(&folder) || by_folder) {
+                return Err(format!(
+                    "{} is saved progress made since planning; regenerate the plan",
+                    save.display()
+                ));
+            }
+        }
+        if let Some(why) = save_conflicts(db, m.source_path, &destination, brings)?.pop() {
+            return Err(format!("{why}; regenerate the plan"));
+        }
+    }
+    Ok(())
+}
+
 fn build(
     db: &Database,
     sources: &[PathBuf],
@@ -368,6 +456,15 @@ fn build(
         ));
     }
     let beside = saved_progress(db, source_parent, destination_dir, &picked, saves, preview);
+    for p in &picked {
+        let found = find_retroarch_saves(&p.path, &RetroArchSaveLocations::default())?;
+        let brings = found.iter().any(|save| beside.contains(save));
+        for why in save_conflicts(db, &p.path, destination_dir, brings)? {
+            if !preview.blockers.contains(&why) {
+                preview.blockers.push(why);
+            }
+        }
+    }
     for save in beside {
         if !std::fs::symlink_metadata(&save).is_ok_and(|m| m.is_file()) {
             preview

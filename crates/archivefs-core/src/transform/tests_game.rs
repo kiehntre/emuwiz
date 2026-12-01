@@ -1646,3 +1646,75 @@ fn real_ext4_errors_stop_moves_and_permanent_removals() {
         );
     }
 }
+
+// ---- saved progress at the destination, and since planning ---------------------
+
+/// A game of the same name at the destination, or a save already there, would
+/// share or take over progress: refused at planning and again at Apply.
+#[test]
+fn saved_progress_never_mixes_with_another_game_at_the_destination() {
+    let beside = |set: &mut Set, name: &str| -> PathBuf {
+        let other = set.fx.dest_dir.join(name);
+        std::fs::write(&other, pattern(4096, 8)).unwrap();
+        let root = set.fx.root_b.clone();
+        let folder = set
+            .fx
+            .db
+            .list_source_folders()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path == root)
+            .unwrap()
+            .id;
+        let archive = catalogued(&other, &root);
+        set.fx.db.upsert_archive(folder, &root, &archive).unwrap();
+        other
+    };
+    let refused = |set: &Set, text: &str| {
+        let p = set.preview(std::slice::from_ref(&set.cue));
+        assert!(p.plan.is_none());
+        assert!(
+            p.blockers.iter().any(|b| b.contains(text)),
+            "{:?}",
+            p.blockers
+        );
+    };
+    // Planned first, then the other game or save appears.
+    let mut set = Set::new(false);
+    let (plan, digest) = set.plan();
+    let other = beside(&mut set, "Quest.nes");
+    refused(&set, "has the same name");
+    assert!(apply(&set.fx.ctx(), &plan, &digest).unwrap() != TxnState::Complete);
+    set.assert_at_source("a game of the same name appeared");
+    assert!(exists(&other));
+    // A longer name that only starts the same way is another game's.
+    let mut set = Set::new(false);
+    beside(&mut set, "Quest 2.nes");
+    set.plan();
+    // A save that is already there, for a game that brings none.
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let stray = set.fx.dest_dir.join("Quest.srm");
+    std::fs::write(&stray, pattern(8192, 9)).unwrap();
+    refused(&set, "already at the destination");
+    assert_eq!(read(&stray), Some(pattern(8192, 9)));
+}
+
+/// A first save made between the preview and Apply is never left behind.
+#[test]
+fn progress_made_since_planning_stops_the_move() {
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    std::fs::write(&set.files[3], &set.content[3]).unwrap();
+    let state = apply(&set.fx.ctx(), &plan, &digest).unwrap();
+    assert!(matches!(state, TxnState::Compensated { .. }), "{state:?}");
+    set.assert_at_source("a save appeared after planning");
+    let (plan, digest) = set.plan();
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    set.assert_at_destination("planned again");
+}

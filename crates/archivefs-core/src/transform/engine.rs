@@ -1054,7 +1054,9 @@ impl Run<'_, '_, '_> {
                             .map_err(StepError::Refused)?,
                     );
                 }
+                let saves = super::plan::saved_progress_is_current(&db, p);
                 drop(db);
+                saves.map_err(StepError::Refused)?;
                 if !declared.is_empty() {
                     return refused(
                         "the DAT audit now records set dependencies for this file; it is not relocated by this slice",
