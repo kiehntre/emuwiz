@@ -87,6 +87,8 @@ pub(super) struct State {
     tab: Tab,
     /// Text being typed, by field id.
     typing: BTreeMap<String, String>,
+    /// Shows only values whose name has these words.
+    find: String,
     hex_offset: String,
     hex_value: String,
     message: Option<(Notice, String)>,
@@ -272,6 +274,7 @@ impl State {
                 self.prepared = None;
                 self.compared = None;
                 self.typing.clear();
+                self.find.clear();
                 self.undo = undo;
                 match result {
                     Ok(opened) => self.opened = Some(opened),
@@ -448,11 +451,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.colored_label(theme::warning(ui), format!("Not checked: {line}"));
         }
         ui.collapsing("Supported games", |ui| {
-            for format in save_editor::supported() {
-                ui.label(format!(
-                    "{} ({}). {}",
-                    format.game, format.platform, format.notes
-                ));
+            let mut games = save_editor::supported();
+            games.sort_by_key(|format| (format.platform, format.game));
+            let mut platform = "";
+            for format in games {
+                if platform != format.platform {
+                    platform = format.platform;
+                    ui.add_space(theme::SPACE_XS);
+                    ui.strong(platform);
+                }
+                ui.label(format!("{}. {}", format.game, format.notes));
             }
         });
     });
@@ -534,12 +542,19 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     };
     let fields = opened.document.fields();
     let mut edit: Option<(String, Value)> = None;
+    ui.horizontal(|ui| {
+        ui.label("Find a value");
+        ui.add(egui::TextEdit::singleline(&mut state.find).desired_width(200.0));
+    });
     let mut groups: Vec<(&str, Vec<&Field>)> = Vec::new();
-    for field in &fields {
+    for field in fields.iter().filter(|field| found(field, &state.find)) {
         match groups.last_mut() {
             Some((name, list)) if *name == field.group => list.push(field),
             _ => groups.push((&field.group, vec![field])),
         }
+    }
+    if groups.is_empty() {
+        ui.label("No value has that name.");
     }
     for (group, fields) in groups {
         ui.add_space(theme::SPACE_XS);
@@ -564,6 +579,13 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         let result = opened.document.set(&id, &value);
         state.edited(result);
     }
+}
+
+/// Every word of `find` is in the value's name or its group's.
+fn found(field: &Field, find: &str) -> bool {
+    let name = format!("{} {}", field.group, field.label).to_lowercase();
+    let find = find.to_lowercase();
+    find.split_whitespace().all(|word| name.contains(word))
 }
 
 /// The control for one value. Returns the new value once it is entered.

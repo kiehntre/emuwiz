@@ -257,3 +257,17 @@ fn a_worker_that_dies_while_writing_is_never_called_unchanged() {
         assert!(scene.state.opened.is_some());
     }
 }
+
+#[test]
+fn a_search_shows_only_the_values_it_names() {
+    let mut scene = scene();
+    opened(&mut scene);
+    scene.state.find = "LINK rup".into();
+    let text = visible(&mut scene);
+    assert!(
+        text.contains("Rupees") && !text.contains("Hookshot"),
+        "{text}"
+    );
+    scene.state.find = "no such value".into();
+    assert!(visible(&mut scene).contains("No value has that name."));
+}

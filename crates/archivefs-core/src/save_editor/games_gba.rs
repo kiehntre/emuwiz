@@ -1,0 +1,441 @@
+//! Game Boy Advance games. Each marker, checksum and second copy was checked
+//! against saves the games themselves wrote.
+//!
+//! Field tables ported from game-tools-collection (see
+//! `docs/THIRD_PARTY_NOTICES.md`).
+
+use super::definition::*;
+use super::{FormatInfo, u16le, u32le};
+
+// --- The Legend of Zelda: The Minish Cap ----------------------------------
+
+const MINISH_FILE: usize = 0x500;
+const MINISH_COPY: usize = 0x1000;
+
+fn minish_slots(view: &[u8]) -> Vec<Slot> {
+    // The number after the name is the release (5 is the US one).
+    if &view[..31] != b"AGBZELDA:THE MINISH CAP:ZELDA 5" {
+        return Vec::new();
+    }
+    (0..3)
+        .filter(|file| &view[0x34 + 0x10 * file..0x38 + 0x10 * file] == b"3ZCM")
+        .map(|file| Slot {
+            key: format!("file{}", file + 1),
+            name: format!("File {}", file + 1),
+            base: file * MINISH_FILE,
+            range: 0x80 + file * MINISH_FILE..0x80 + (file + 1) * MINISH_FILE,
+        })
+        .collect()
+}
+
+fn minish_sums(view: &[u8], slot: &Slot) -> Vec<Sum> {
+    let words = view[slot.range.clone()].chunks_exact(2);
+    let left = (2..=MINISH_FILE as u32).rev().step_by(2);
+    let sum = words.zip(left).fold(0xA778u32, |sum, (word, left)| {
+        sum.wrapping_add(u32::from(u16le(word, 0)) ^ left)
+    });
+    let sum = sum.wrapping_neg() << 16 | sum & 0xFFFF;
+    let at = 0x30 + 0x10 * (slot.base / MINISH_FILE);
+    vec![Sum::new("checksum", at, &sum.to_le_bytes())]
+}
+
+fn minish_copies(slot: &Slot) -> Vec<Copy> {
+    let header = 0x30 + 0x10 * (slot.base / MINISH_FILE);
+    [header..header + 0x10, slot.range.clone()]
+        .into_iter()
+        .map(|from| Copy {
+            to: from.start + MINISH_COPY,
+            from,
+        })
+        .collect()
+}
+
+fn minish_wallet(view: &[u8], base: usize) -> u64 {
+    [99, 300, 500, 999][usize::from(view[base + 0x128].min(3))]
+}
+fn minish_bombs(view: &[u8], base: usize) -> u64 {
+    [10, 30, 50, 99][usize::from(view[base + 0x12E].min(3))]
+}
+fn minish_arrows(view: &[u8], base: usize) -> u64 {
+    [30, 50, 70, 99][usize::from(view[base + 0x12F].min(3))]
+}
+
+fn fit(view: &mut [u8], at: usize, num: Num, most: u64) {
+    let value = num.get(view, at).min(most);
+    num.set(view, at, value);
+}
+
+pub(super) static MINISH_CAP: Definition = Definition {
+    info: FormatInfo {
+        id: "gba-minish-cap",
+        game: "The Legend of Zelda: The Minish Cap",
+        platform: "Game Boy Advance",
+        notes: "US release. Story and dungeon progress is not changed, so give only what fits \
+                where you are.",
+    },
+    store: Store::Swapped8(0x2000),
+    slots: minish_slots,
+    sums: minish_sums,
+    copies: minish_copies,
+    sane: |view, slot| {
+        let (max, now) = (view[slot.base + 0x12B], view[slot.base + 0x12A]);
+        max.is_multiple_of(8) && (8..=160).contains(&max) && now <= max
+    },
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: &[
+        group(
+            "Link",
+            &[
+                item(
+                    "hearts",
+                    "Heart containers",
+                    0x12B,
+                    bits(3, 5),
+                    Kind::Number(3, 20),
+                )
+                .then(|view, base| view[base + 0x12A] = view[base + 0x12A].min(view[base + 0x12B])),
+                item(
+                    "health",
+                    "Health now (8 per heart)",
+                    0x12A,
+                    U8,
+                    Kind::Limited(2, |view, base| view[base + 0x12B].into()),
+                ),
+                count("pieces", "Pieces of Heart", 0x129, U8, 3),
+                item(
+                    "rupees",
+                    "Rupees",
+                    0x140,
+                    U16,
+                    Kind::Limited(0, minish_wallet),
+                ),
+                count("shells", "Mysterious Shells", 0x142, U16, 999),
+            ],
+        ),
+        group(
+            "Upgrades and amounts",
+            &[
+                item(
+                    "wallet",
+                    "Wallet",
+                    0x128,
+                    U8,
+                    Kind::Choice(&[
+                        (0, "Holds 99"),
+                        (1, "Holds 300"),
+                        (2, "Holds 500"),
+                        (3, "Holds 999"),
+                    ]),
+                )
+                .then(|view, base| {
+                    let most = minish_wallet(view, base);
+                    fit(view, base + 0x140, U16, most);
+                }),
+                item(
+                    "bomb-bag",
+                    "Bomb bag",
+                    0x12E,
+                    U8,
+                    Kind::Choice(&[
+                        (0, "Holds 10"),
+                        (1, "Holds 30"),
+                        (2, "Holds 50"),
+                        (3, "Holds 99"),
+                    ]),
+                )
+                .then(|view, base| {
+                    let most = minish_bombs(view, base);
+                    fit(view, base + 0x12C, U8, most);
+                }),
+                item("bombs", "Bombs", 0x12C, U8, Kind::Limited(0, minish_bombs)),
+                item(
+                    "quiver",
+                    "Quiver",
+                    0x12F,
+                    U8,
+                    Kind::Choice(&[
+                        (0, "Holds 30"),
+                        (1, "Holds 50"),
+                        (2, "Holds 70"),
+                        (3, "Holds 99"),
+                    ]),
+                )
+                .then(|view, base| {
+                    let most = minish_arrows(view, base);
+                    fit(view, base + 0x12D, U8, most);
+                }),
+                item(
+                    "arrows",
+                    "Arrows",
+                    0x12D,
+                    U8,
+                    Kind::Limited(0, minish_arrows),
+                ),
+            ],
+        ),
+        group(
+            "Items",
+            &[
+                flag("smiths-sword", "Smith's Sword", 0x172, 2),
+                flag("white-sword", "White Sword", 0x172, 4),
+                flag("white-sword-2", "White Sword (two elements)", 0x172, 6),
+                flag("white-sword-3", "White Sword (three elements)", 0x173, 0),
+                flag("four-sword", "Four Sword", 0x173, 4),
+                flag("bombs-item", "Bombs", 0x173, 6),
+                flag("remote-bombs", "Remote Bombs", 0x174, 0),
+                flag("bow", "Bow", 0x174, 2),
+                flag("light-arrow", "Light Arrow", 0x174, 4),
+                flag("boomerang", "Boomerang", 0x174, 6),
+                flag("magical-boomerang", "Magical Boomerang", 0x175, 0),
+                flag("small-shield", "Small Shield", 0x175, 2),
+                flag("mirror-shield", "Mirror Shield", 0x175, 4),
+                flag("flame-lantern", "Flame Lantern", 0x175, 6),
+                flag("gust-jar", "Gust Jar", 0x176, 2),
+                flag("cane-of-pacci", "Cane of Pacci", 0x176, 4),
+                flag("mole-mitts", "Mole Mitts", 0x176, 6),
+                flag("rocs-cape", "Roc's Cape", 0x177, 0),
+                flag("pegasus-boots", "Pegasus Boots", 0x177, 2),
+                flag("ocarina", "Ocarina of Wind", 0x177, 6),
+                flag("grip-ring", "Grip Ring", 0x183, 0),
+                flag("power-bracelets", "Power Bracelets", 0x183, 2),
+                flag("flippers", "Flippers", 0x183, 4),
+            ],
+        ),
+        group(
+            "Skills",
+            &[
+                flag("spin", "Spin Attack", 0x184, 0),
+                flag("roll", "Roll Attack", 0x184, 2),
+                flag("dash", "Dash Attack", 0x184, 4),
+                flag("rock", "Rock Breaker", 0x184, 6),
+                flag("beam", "Sword Beam", 0x185, 0),
+                flag("great-spin", "Great Spin Attack", 0x185, 2),
+                flag("down", "Down Thrust", 0x185, 4),
+                flag("peril", "Peril Beam", 0x185, 6),
+            ],
+        ),
+    ],
+};
+
+// --- Advance Wars ---------------------------------------------------------
+
+const AW_SECTOR: usize = 0x1000;
+
+fn aw_marked(view: &[u8], at: usize) -> bool {
+    &view[at..at + 4] == b"wars" && u16le(view, at + 0x50) == 0x0518
+}
+
+/// The game writes each save to another sector; the highest count is current.
+fn aw_slots(view: &[u8]) -> Vec<Slot> {
+    let newest = (0..view.len() / AW_SECTOR)
+        .map(|sector| sector * AW_SECTOR)
+        .filter(|at| aw_marked(view, *at))
+        .max_by_key(|at| u32le(view, at + 8));
+    let slot = |at: usize| Slot {
+        key: "profile".into(),
+        name: "Profile".into(),
+        base: at,
+        range: at..at + AW_SECTOR,
+    };
+    newest.map(slot).into_iter().collect()
+}
+
+fn aw_refuse(view: &[u8]) -> Option<&'static str> {
+    let count = |at: &usize| u32le(view, at + 8);
+    let slots = aw_slots(view);
+    let newest = slots.first()?.base;
+    let same = (0..view.len() / AW_SECTOR)
+        .map(|sector| sector * AW_SECTOR)
+        .filter(|at| aw_marked(view, *at) && count(at) == count(&newest))
+        .count();
+    (same > 1).then_some("two saves have the same number, so the current one is not known")
+}
+
+fn aw_sum(sector: &[u8]) -> u16 {
+    let bytes = sector.iter().enumerate();
+    let sum = bytes
+        .filter(|(at, _)| !(6..8).contains(at))
+        .fold(0xFFu32, |sum, (_, byte)| sum + u32::from(*byte));
+    (!(sum as u16) << 8) | sum as u16 & 0xFF
+}
+
+pub(super) static ADVANCE_WARS: Definition = Definition {
+    info: FormatInfo {
+        id: "gba-advance-wars",
+        game: "Advance Wars",
+        platform: "Game Boy Advance",
+        notes: "Battle Maps coins and campaign points of the player's profile.",
+    },
+    store: Store::Plain(0x1_0000),
+    slots: aw_slots,
+    sums: |view, slot| {
+        let sum = aw_sum(&view[slot.range.clone()]);
+        vec![Sum::new("checksum", slot.base + 6, &sum.to_le_bytes())]
+    },
+    copies: no_copies,
+    sane: any_values,
+    refuse: aw_refuse,
+    marker_is_proof: true,
+    groups: &[group(
+        "Records",
+        &[
+            count("coins", "Coins", 0x382, U16, 999),
+            count("campaign", "Campaign points", 0x41E, U16, 999),
+            count("advance", "Advance Campaign points", 0x420, U16, 999),
+        ],
+    )],
+};
+
+// --- Golden Sun and Golden Sun: The Lost Age ------------------------------
+
+const CAMELOT: &[u8] = b"CAMELOT";
+const SUN_SECTOR: usize = 0x1000;
+
+fn sun_slot(file: usize, at: usize, len: usize) -> Slot {
+    Slot {
+        key: format!("file{}", file + 1),
+        name: format!("File {}", file + 1),
+        base: at,
+        range: at..at + len,
+    }
+}
+
+fn sun_good(view: &[u8], at: usize, len: usize) -> bool {
+    u16le(view, at + 8) == sun_sum(&view[at..at + len])
+}
+
+fn sun_sum(save: &[u8]) -> u16 {
+    save[0x10..]
+        .iter()
+        .fold(0, |sum: u16, byte| sum.wrapping_add((*byte).into()))
+}
+
+/// Sixteen sectors: 0 to 2 are the files, 3 to 5 their second parts.
+fn sun1_slots(view: &[u8]) -> Vec<Slot> {
+    (0..16)
+        .map(|sector| sector * SUN_SECTOR)
+        .filter(|at| &view[*at..at + 7] == CAMELOT && view[at + 7] < 3)
+        .filter(|at| sun_good(view, *at, SUN_SECTOR))
+        .map(|at| sun_slot(view[at + 7].into(), at, SUN_SECTOR))
+        .collect()
+}
+
+/// Five places of three sectors; a file is all three.
+fn sun2_slots(view: &[u8]) -> Vec<Slot> {
+    (0..5)
+        .map(|place| place * 3 * SUN_SECTOR)
+        .filter(|at| &view[*at..at + 7] == CAMELOT && view[at + 7] < 3)
+        .filter(|at| sun_good(view, *at, 3 * SUN_SECTOR))
+        .map(|at| sun_slot(view[at + 7].into(), at, 3 * SUN_SECTOR))
+        .collect()
+}
+
+fn sun_twice(slots: &[Slot]) -> Option<&'static str> {
+    let twice = (slots.iter().enumerate())
+        .any(|(index, slot)| slots[..index].iter().any(|other| other.key == slot.key));
+    twice.then_some("the same file is stored twice, so EmuWiz cannot tell which one is current")
+}
+
+/// Gold is shown on the file menu from a second place.
+const SUN_GOLD: Item = count("gold", "Coins", 0x260, U32, 999_999)
+    .then(|view, base| view.copy_within(base + 0x260..base + 0x264, base + 0x24));
+
+/// `at` is where the first character's record starts.
+macro_rules! sun_party {
+    ($at:expr, $names:expr) => {
+        Group {
+            title: "",
+            entries: $names,
+            stride: 0x14C,
+            present: |view, slot, who| view[slot.base + 0x50] >> who & 1 != 0,
+            items: &[
+                item("level", "Level", $at + 0xF, U8, Kind::Shown),
+                item("max-hp", "Most HP", $at + 0x34, U16, Kind::Number(1, 1999)).then(
+                    |view, base| {
+                        let most = U16.get(view, base + $at + 0x34);
+                        fit(view, base + $at + 0x38, U16, most);
+                    },
+                ),
+                item(
+                    "hp",
+                    "HP now",
+                    $at + 0x38,
+                    U16,
+                    Kind::Limited(0, |view, base| U16.get(view, base + $at + 0x34)),
+                ),
+                count("max-pp", "Most PP", $at + 0x36, U16, 1999).then(|view, base| {
+                    let most = U16.get(view, base + $at + 0x36);
+                    fit(view, base + $at + 0x3A, U16, most);
+                }),
+                item(
+                    "pp",
+                    "PP now",
+                    $at + 0x3A,
+                    U16,
+                    Kind::Limited(0, |view, base| U16.get(view, base + $at + 0x36)),
+                ),
+                item("base-hp", "Base HP", $at + 0x10, U16, Kind::Number(1, 1999)),
+                count("base-pp", "Base PP", $at + 0x12, U16, 1999),
+                count("attack", "Base attack", $at + 0x18, U16, 999),
+                count("defence", "Base defence", $at + 0x1A, U16, 999),
+                count("agility", "Base agility", $at + 0x1C, U16, 999),
+                count("luck", "Base luck", $at + 0x1E, U8, 99),
+            ],
+        }
+    };
+}
+
+const SUN_NOTES: &str = "Coins and each party member's health, psynergy and base values. Djinn, \
+                         items, classes and story progress are not changed.";
+
+pub(super) static GOLDEN_SUN: Definition = Definition {
+    info: FormatInfo {
+        id: "gba-golden-sun",
+        game: "Golden Sun",
+        platform: "Game Boy Advance",
+        notes: SUN_NOTES,
+    },
+    store: Store::Plain(0x1_0000),
+    slots: sun1_slots,
+    sums: |view, slot| {
+        let sum = sun_sum(&view[slot.range.clone()]);
+        vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
+    },
+    copies: no_copies,
+    sane: any_values,
+    refuse: |view| sun_twice(&sun1_slots(view)),
+    marker_is_proof: false,
+    groups: &[
+        group("Party", &[SUN_GOLD]),
+        sun_party!(0x510, &["Isaac", "Garet", "Ivan", "Mia"]),
+    ],
+};
+
+pub(super) static GOLDEN_SUN_2: Definition = Definition {
+    info: FormatInfo {
+        id: "gba-golden-sun-lost-age",
+        game: "Golden Sun: The Lost Age",
+        platform: "Game Boy Advance",
+        notes: SUN_NOTES,
+    },
+    store: Store::Plain(0x1_0000),
+    slots: sun2_slots,
+    sums: |view, slot| {
+        let sum = sun_sum(&view[slot.range.clone()]);
+        vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
+    },
+    copies: no_copies,
+    sane: any_values,
+    refuse: |view| sun_twice(&sun2_slots(view)),
+    marker_is_proof: false,
+    groups: &[
+        group("Party", &[SUN_GOLD]),
+        sun_party!(
+            0x530,
+            &[
+                "Isaac", "Garet", "Ivan", "Mia", "Felix", "Jenna", "Sheba", "Piers"
+            ]
+        ),
+    ],
+};

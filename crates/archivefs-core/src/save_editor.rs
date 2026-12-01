@@ -18,7 +18,11 @@
 
 pub mod commit;
 pub mod diff;
+mod definition;
 mod ff7_card;
+mod games_gba;
+mod games_n64;
+mod games_snes;
 mod pokemon_gen1;
 mod pokemon_gen3;
 mod sonic3k;
@@ -170,7 +174,7 @@ trait SaveFormat: Sync {
     }
 }
 
-static FORMATS: [&dyn SaveFormat; 7] = [
+static FORMATS: [&dyn SaveFormat; 18] = [
     &pokemon_gen1::Gen1,
     &pokemon_gen3::RUBY_SAPPHIRE,
     &pokemon_gen3::EMERALD,
@@ -178,6 +182,17 @@ static FORMATS: [&dyn SaveFormat; 7] = [
     &zelda_lttp::Lttp,
     &sonic3k::Sonic3K,
     &ff7_card::Ff7Card,
+    &games_n64::SUPER_MARIO_64,
+    &games_n64::MARIO_KART_64,
+    &games_n64::BANJO_KAZOOIE,
+    &games_n64::OCARINA_OF_TIME,
+    &games_n64::MAJORAS_MASK,
+    &games_snes::SUPER_METROID,
+    &games_snes::CHRONO_TRIGGER,
+    &games_gba::MINISH_CAP,
+    &games_gba::ADVANCE_WARS,
+    &games_gba::GOLDEN_SUN,
+    &games_gba::GOLDEN_SUN_2,
 ];
 
 /// Every format the editor supports, for display.

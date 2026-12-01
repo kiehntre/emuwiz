@@ -155,6 +155,138 @@ fn ff7() -> Vec<u8> {
     card
 }
 
+/// A definition's checksums put right and its second copies made.
+fn settle(def: &definition::Definition, mut save: Vec<u8>) -> Vec<u8> {
+    let original = save.clone();
+    def.repair(&original, &mut save);
+    save
+}
+
+fn n64(start: usize, game: &[u8], swapped: bool) -> Vec<u8> {
+    let mut save = vec![0xFF; 0x4_8800];
+    let mut game = game.to_vec();
+    if swapped {
+        game.chunks_exact_mut(4).for_each(<[u8]>::reverse);
+    }
+    put(&mut save, start, &game);
+    save
+}
+
+fn mario64() -> Vec<u8> {
+    let mut eeprom = vec![0u8; 0x200];
+    for file in 0..8 {
+        put(&mut eeprom, file * 0x38 + 0x34, &[0x44, 0x41, 0x00, 0x85]);
+    }
+    for copy in 0..2 {
+        put(&mut eeprom, copy * 0x38 + 8, &[0, 0, 0, 1, 3]);
+    }
+    put(&mut eeprom, 0x1DC, b"HI");
+    settle(&games_n64::SUPER_MARIO_64, n64(0, &eeprom, false))
+}
+
+fn kart64() -> Vec<u8> {
+    let mut eeprom = vec![0u8; 0x200];
+    for record in 0..16 {
+        let at = record * 0x18;
+        for index in 0..0x15 {
+            eeprom[at + index] = [0xC0, 0x27, 0x09][index % 3];
+        }
+        eeprom[at + 0x17] = 0x30;
+    }
+    put(&mut eeprom, 0x180, &[0, 0, 0, 0, 0, 0xFF, 0x19, 0x73]);
+    put(&mut eeprom, 0x1F8, &[0, 0, 0, 0, 0, 0xFF, 0x19, 0x73]);
+    n64(0, &eeprom, false)
+}
+
+/// The bytes a new game starts with, and the checksum the game wrote for it.
+fn banjo() -> Vec<u8> {
+    let mut eeprom = vec![0u8; 0x200];
+    put(&mut eeprom, 1, &[2]);
+    put(&mut eeprom, 0x74, &[0x34, 0x46, 0x03, 0xD2]);
+    put(&mut eeprom, 0x168, &[0x11, 1, 1]);
+    let save = n64(0, &eeprom, false);
+    settle(&games_n64::BANJO_KAZOOIE, save)
+}
+
+fn ocarina(swapped: bool) -> Vec<u8> {
+    let mut sram = vec![0u8; 0x8000];
+    put(&mut sram, 3, b"\x98\x09\x10\x21ZELDA");
+    for base in [0usize, 0x3CF0] {
+        put(&mut sram, base + 0x3C, b"ZELDAZ");
+        put(&mut sram, base + 0x4E, &[0, 0x30, 0, 0x30]);
+        put(&mut sram, base + 0x94, &[0xFF; 24]);
+    }
+    settle(&games_n64::OCARINA_OF_TIME, n64(0x2_0800, &sram, swapped))
+}
+
+fn majora() -> Vec<u8> {
+    let mut flash = vec![0u8; 0x2_0000];
+    for base in [0usize, 0x2000] {
+        put(&mut flash, base + 0x24, b"ZELDA3");
+        put(&mut flash, base + 0x34, &[0, 0x30, 0, 0x30]);
+        put(&mut flash, base + 0x70, &[0xFF; 48]);
+    }
+    settle(&games_n64::MAJORAS_MASK, n64(0x2_8800, &flash, true))
+}
+
+fn metroid() -> Vec<u8> {
+    let mut save = vec![0u8; 0x2000];
+    put(&mut save, 0x1FE0, b"madadameyohn");
+    put(&mut save, 0x30, &[99, 0, 99, 0]);
+    settle(&games_snes::SUPER_METROID, save)
+}
+
+fn chrono() -> Vec<u8> {
+    let mut save = vec![0u8; 0x2000];
+    put(&mut save, 0x1FF8, &[0x1B, 0xE4]);
+    for who in 0..7usize {
+        let at = 0x200 + who * 0x50;
+        save[at] = who as u8;
+        put(&mut save, at + 3, &[70, 0, 70, 0, 8, 0, 8, 0]);
+        save[at + 0x12] = 1;
+        save[at + 0x3F] = 70;
+    }
+    settle(&games_snes::CHRONO_TRIGGER, save)
+}
+
+fn minish() -> Vec<u8> {
+    let mut view = vec![0u8; 0x2000];
+    put(&mut view, 0, b"AGBZELDA:THE MINISH CAP:ZELDA 5");
+    for base in [0usize, 0x1000] {
+        put(&mut view, base + 0x34, b"3ZCM");
+        put(&mut view, base + 0x12A, &[24, 24]);
+    }
+    view.chunks_exact_mut(8).for_each(<[u8]>::reverse);
+    settle(&games_gba::MINISH_CAP, view)
+}
+
+fn advance_wars() -> Vec<u8> {
+    let mut save = vec![0xFF; 0x1_0000];
+    for (at, number) in [(0xE000usize, 4u8), (0xF000, 5)] {
+        save[at..at + 0x1000].fill(0);
+        put(&mut save, at, b"wars");
+        save[at + 8] = number;
+        put(&mut save, at + 0x50, &[0x18, 0x05]);
+    }
+    settle(&games_gba::ADVANCE_WARS, save)
+}
+
+fn golden_sun(at: usize, sectors: usize) -> Vec<u8> {
+    let mut save = vec![0xFF; 0x1_0000];
+    let len = sectors * 0x1000;
+    save[at..at + len].fill(0);
+    put(&mut save, at, b"CAMELOT");
+    save[at + 0x50] = 1;
+    let who = at + if sectors == 1 { 0x510 } else { 0x530 };
+    save[who + 0xF] = 1;
+    put(&mut save, who + 0x34, &[30, 0, 13, 0, 30, 0, 13, 0]);
+    let sum = save[at + 0x10..at + len]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add((*byte).into()));
+    put(&mut save, at + 8, &sum.to_le_bytes());
+    save
+}
+
 fn all() -> Vec<(&'static str, Vec<u8>, &'static str, u64)> {
     vec![
         ("pokemon-red-blue", red(), "money", 999_999),
@@ -164,6 +296,27 @@ fn all() -> Vec<(&'static str, Vec<u8>, &'static str, u64)> {
         ("zelda-lttp", zelda(true), "file.0.rupees", 777),
         ("sonic-3-knuckles", sonic(), "slot.0.lives", 42),
         ("ff7-ps1-card", ff7(), "block.1.gil", 1_000_000),
+        ("n64-super-mario-64", mario64(), "file1.0.coins", 123),
+        ("n64-banjo-kazooie", banjo(), "game1.tokens", 99),
+        ("n64-ocarina-of-time", ocarina(true), "file1.rupees", 99),
+        ("n64-ocarina-of-time", ocarina(false), "file1.hearts", 20),
+        ("n64-majoras-mask", majora(), "file1.bank", 5000),
+        ("snes-super-metroid", metroid(), "samus1.max-missiles", 230),
+        ("snes-chrono-trigger", chrono(), "file1.gold", 9_999_999),
+        ("gba-minish-cap", minish(), "file1.shells", 999),
+        ("gba-advance-wars", advance_wars(), "profile.coins", 999),
+        (
+            "gba-golden-sun",
+            golden_sun(0xD000, 1),
+            "file1.gold",
+            999_999,
+        ),
+        (
+            "gba-golden-sun-lost-age",
+            golden_sun(0xC000, 3),
+            "file1.gold",
+            999_999,
+        ),
     ]
 }
 
@@ -753,4 +906,194 @@ fn ff7_names_a_shared_record_by_the_character_stored_in_it() {
     assert!(!fields.iter().any(|f| f.group.contains("Vincent")));
     let item = fields.iter().find(|f| f.id == "block.1.it0").unwrap();
     assert_eq!(item.value, number(5));
+}
+
+#[test]
+fn mario_kart_cups_are_edited_and_mirrored() {
+    let mut document = SaveDocument::open(kart64()).unwrap();
+    assert_eq!(document.info().id, "n64-mario-kart-64");
+    document.set("gp.2.star", &number(3)).unwrap();
+    let saved = document.finished().unwrap();
+    assert_eq!(saved[0x182], 3 << 4);
+    assert_eq!(saved[0x180..0x188], saved[0x1F8..0x200]);
+    assert_eq!(saved[0x187], saved[0x186].wrapping_add(0x5A));
+    assert_eq!(document.changes()[0].after, "Gold");
+    // A wrong checksum is not this game's save at all.
+    let mut broken = kart64();
+    broken[0x186] ^= 1;
+    assert_eq!(
+        SaveDocument::open(broken).unwrap_err(),
+        OpenError::Unsupported
+    );
+}
+
+/// Sums the games themselves wrote into their first saves.
+#[test]
+fn checksums_match_what_the_games_wrote() {
+    let sums = |bytes: Vec<u8>| SaveDocument::open(bytes).unwrap().checksums();
+    assert_eq!(sums(kart64())[0].stored, 0x1973);
+    let mut unused = vec![0u8; 0x78];
+    unused[1] = 2;
+    let mut record = unused.clone();
+    record[0] = 0x11;
+    let slot = definition::Slot {
+        key: "game3".into(),
+        name: "Game 3".into(),
+        base: 0,
+        range: 0..0x78,
+    };
+    let sum = |save: &[u8]| {
+        (games_n64::BANJO_KAZOOIE.sums)(save, &slot)[0]
+            .expected
+            .clone()
+    };
+    assert_eq!(sum(&unused), [0x34, 0x46, 0x03, 0xD2]);
+    assert_ne!(sum(&record), sum(&unused));
+}
+
+#[test]
+fn n64_edits_stay_in_the_games_own_part_of_the_combined_save() {
+    for (bytes, field, start, end) in [
+        (mario64(), "file1.0.star1", 0, 0x38 * 2),
+        (
+            ocarina(true),
+            "file1.rupees",
+            0x2_0820,
+            0x2_0820 + 0x3CF0 + 0x1450,
+        ),
+        (majora(), "file1.bank", 0x2_8800, 0x2_8800 + 0x4000),
+    ] {
+        let mut document = SaveDocument::open(bytes.clone()).unwrap();
+        let value = match document
+            .fields()
+            .into_iter()
+            .find(|f| f.id == field)
+            .unwrap()
+            .kind
+        {
+            FieldKind::Toggle => Value::Toggle(true),
+            _ => number(42),
+        };
+        document.set(field, &value).unwrap();
+        let ranges = diff::ranges(&bytes, document.working());
+        assert!(!ranges.is_empty(), "{field}");
+        assert!(
+            ranges.iter().all(|r| start <= r.start && r.end <= end),
+            "{field} {ranges:?}"
+        );
+        assert_eq!(
+            document.set_byte(0x1_0000, 1).unwrap_err(),
+            EditError::OutsideEditableArea
+        );
+    }
+}
+
+#[test]
+fn a_second_copy_follows_only_when_it_matched() {
+    // File 1's copy differs: it is left exactly as it is.
+    let mut save = ocarina(true);
+    let copy = 0x2_0800 + 0x20 + 0x3CF0;
+    save[copy + 0x100] ^= 1;
+    let mut document = SaveDocument::open(save.clone()).unwrap();
+    document.set("file1.rupees", &number(5)).unwrap();
+    assert_eq!(
+        document.working()[copy..copy + 0x1450],
+        save[copy..copy + 0x1450]
+    );
+    // The main copy is wrong but the second is intact: the game's own job.
+    let mut save = ocarina(true);
+    save[0x2_0800 + 0x60] ^= 1;
+    let error = SaveDocument::open(save).unwrap_err().to_string();
+    assert!(error.contains("second copy is intact"), "{error}");
+}
+
+#[test]
+fn zelda_rules_hold_between_values() {
+    let mut document = SaveDocument::open(ocarina(true)).unwrap();
+    let get = |document: &SaveDocument, id: &str| {
+        let fields = document.fields();
+        fields.into_iter().find(|f| f.id == id).unwrap()
+    };
+    // No quiver: nothing to fill.
+    assert_eq!(get(&document, "file1.arrows").kind, FieldKind::ReadOnly);
+    document.set("file1.quiver", &number(3)).unwrap();
+    document.set("file1.arrows", &number(50)).unwrap();
+    document.set("file1.quiver", &number(1)).unwrap();
+    assert_eq!(get(&document, "file1.arrows").value, number(30));
+    document.set("file1.hearts", &number(20)).unwrap();
+    document.set("file1.defence", &Value::Toggle(true)).unwrap();
+    document.set("file1.health", &number(320)).unwrap();
+    document.set("file1.hearts", &number(5)).unwrap();
+    assert_eq!(get(&document, "file1.health").value, number(80));
+    document.set("file1.magic-level", &number(2)).unwrap();
+    document.set("file1.magic", &number(96)).unwrap();
+    document.set("file1.magic-level", &number(1)).unwrap();
+    assert_eq!(get(&document, "file1.magic").value, number(48));
+    assert!(document.set("file1.rupees", &number(100)).is_err());
+    document.finished().unwrap();
+}
+
+#[test]
+fn majora_owl_and_japanese_saves_are_named_and_refused() {
+    let mut owl = majora();
+    // Word-swapped, as RetroArch writes it.
+    for (index, byte) in b"ZELDA3".iter().enumerate() {
+        owl[0x2_8800 + ((0x8024 + index) ^ 3)] = *byte;
+    }
+    let error = SaveDocument::open(owl).unwrap_err().to_string();
+    assert!(error.contains("owl statue"), "{error}");
+    let mut japanese = majora();
+    let view = |at: usize| 0x2_8800 + (at ^ 3);
+    let sum = (0..0x138E)
+        .map(|at| u32::from(japanese[view(at)]))
+        .sum::<u32>() as u16;
+    japanese[view(0x138E)] = (sum >> 8) as u8;
+    japanese[view(0x138F)] = sum as u8;
+    let error = SaveDocument::open(japanese).unwrap_err().to_string();
+    assert!(error.contains("Japanese"), "{error}");
+}
+
+#[test]
+fn advance_wars_edits_only_the_newest_save() {
+    let save = advance_wars();
+    let mut document = SaveDocument::open(save.clone()).unwrap();
+    document.set("profile.coins", &number(321)).unwrap();
+    let ranges = diff::ranges(&save, document.working());
+    assert!(ranges.iter().all(|r| r.start >= 0xF000));
+    let mut twice = save;
+    twice[0xE008] = 5;
+    let error = SaveDocument::open(twice).unwrap_err().to_string();
+    assert!(error.contains("same number"), "{error}");
+}
+
+#[test]
+fn a_file_stored_twice_is_refused() {
+    let mut save = golden_sun(0xD000, 1);
+    save.copy_within(0xD000..0xE000, 0x3000);
+    let error = SaveDocument::open(save).unwrap_err().to_string();
+    assert!(error.contains("stored twice"), "{error}");
+}
+
+#[test]
+fn metroid_equipment_taken_away_is_switched_off() {
+    let mut save = metroid();
+    save[0x12] = 4; // morphing ball owned
+    save[0x10] = 4; // and on
+    let save = settle(&games_snes::SUPER_METROID, save);
+    let mut document = SaveDocument::open(save).unwrap();
+    document.set("samus1.morph", &Value::Toggle(false)).unwrap();
+    assert_eq!(document.working()[0x10], 0);
+    assert_eq!(
+        document.working()[0x00..2],
+        document.working()[0x1FF0..0x1FF2]
+    );
+}
+
+#[test]
+fn every_definition_id_is_unique_within_its_save() {
+    for (id, bytes, ..) in all() {
+        let fields = SaveDocument::open(bytes).unwrap().fields();
+        let unique: BTreeSet<_> = fields.iter().map(|f| &f.id).collect();
+        assert_eq!(unique.len(), fields.len(), "{id}");
+    }
 }
