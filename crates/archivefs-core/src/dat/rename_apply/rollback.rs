@@ -1164,20 +1164,42 @@ fn rollback_transaction_inner(
                 }
                 if only_sets.is_none()
                     && let Some(lead) = groups[index].clone()
-                    && let Some(back) = reversed_in_set.remove(&lead)
                 {
-                    roll_forward_set(
-                        transaction,
-                        journal_dir,
-                        &mut fence,
-                        trusted,
-                        &lead,
-                        back,
-                        std::mem::take(&mut open),
-                        &mut rolled_back,
-                        &mut reported,
-                        &mut failed,
-                    )?;
+                    let mut back = reversed_in_set.remove(&lead).unwrap_or_default();
+                    // This file may have gone back without that being
+                    // confirmed; if so it comes forward with the others (its
+                    // content is proved again before it moves).
+                    let unconfirmed = in_flight
+                        && matches!(
+                            transaction.entries[index].operation,
+                            TransactionOperation::RenameMove
+                        );
+                    if unconfirmed {
+                        back.push(index);
+                    }
+                    if !back.is_empty() {
+                        roll_forward_set(
+                            transaction,
+                            journal_dir,
+                            &mut fence,
+                            trusted,
+                            &lead,
+                            back,
+                            std::mem::take(&mut open),
+                            &mut rolled_back,
+                            &mut reported,
+                            &mut failed,
+                        )?;
+                    }
+                    // Still not known to be with its group: recovery decides.
+                    if unconfirmed
+                        && !matches!(
+                            transaction.entries[index].state,
+                            EntryState::Applied | EntryState::Applying
+                        )
+                    {
+                        transaction.entries[index].state = EntryState::RollingBack;
+                    }
                 }
                 // An in-flight or replacement failure stops the pass; any other
                 // refusal lets the independent remaining entries continue.

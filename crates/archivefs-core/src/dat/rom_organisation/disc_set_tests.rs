@@ -2010,6 +2010,52 @@ mod put_right_by_hand {
         }
     }
 
+    /// A file goes back but its folder cannot be confirmed on disk (once, or
+    /// for the rest of the Undo): the set stays whole and the library agrees.
+    #[test]
+    fn an_unconfirmed_file_never_splits_its_set() {
+        use crate::dat::rename_apply::dirsync::{DirSyncEvent, set_test_hook};
+        for companion_only in [false, true] {
+            for failing in 0..3 {
+                for lasting in [false, true] {
+                    let case = format!("{companion_only} {failing} {lasting}");
+                    let mut set = moved_set();
+                    if companion_only {
+                        companion_tags_only(&mut set);
+                    }
+                    let rows = all_rows(&set);
+                    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let (fire, old) = (fired.clone(), set.sources[failing].clone());
+                    set_test_hook(Some(Box::new(move |event| {
+                        let first = !fire.get() && old.exists();
+                        fire.set(fire.get() || first);
+                        if matches!(event, DirSyncEvent::Before(_))
+                            && (first || (lasting && fire.get()))
+                        {
+                            return Err(std::io::Error::other("injected"));
+                        }
+                        Ok(())
+                    })));
+                    let result = undo(&mut set);
+                    set_test_hook(None);
+                    assert!(fired.get(), "{case}: the failure was injected");
+                    assert!(
+                        !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+                        "{case}: {result:?}"
+                    );
+                    all_still_moved(&set);
+                    assert_eq!(all_rows(&set), rows, "{case}");
+                    assert_eq!(
+                        undo(&mut set).unwrap(),
+                        RollbackResult::FullyRolledBack,
+                        "{case}"
+                    );
+                    assert!(set.sources.iter().all(|path| path.exists()), "{case}");
+                }
+            }
+        }
+    }
+
     /// EmuWiz stops dead again, while recovery joins the files a scan listed:
     /// at each of its journal writes, with and without another scan.
     #[test]
