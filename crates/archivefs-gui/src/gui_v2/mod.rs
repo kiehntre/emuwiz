@@ -550,8 +550,9 @@ pub(super) struct App {
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
     simple: simple_shell::ShellState,
-    /// Native pages of former legacy-only tools.
-    tools: tool_pages::ToolPagesState,
+    /// Native pages of former legacy-only tools. Boxed: tests hold several
+    /// `App` values in one frame of a 2 MiB test thread.
+    tools: Box<tool_pages::ToolPagesState>,
 }
 
 impl App {
@@ -696,7 +697,7 @@ impl App {
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
-            tools: tool_pages::ToolPagesState::live(),
+            tools: Box::new(tool_pages::ToolPagesState::live()),
         };
         let environment_job = app.activity.queue(
             "Checking EmuWiz setup",
