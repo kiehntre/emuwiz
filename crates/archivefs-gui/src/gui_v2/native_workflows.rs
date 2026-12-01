@@ -1232,9 +1232,13 @@ impl NativeWorkflows {
         // A ready game's Play never opens the Launch page, so the remembered
         // choice can be taken back here too. Not while a game is starting.
         let launch_active = self.launch_active();
-        if ui
-            .add_enabled_ui(!launch_active, |ui| remembered_launch_choice_row(ui, path))
-            .inner
+        let remembered =
+            archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+                .is_some();
+        if remembered
+            && ui
+                .add_enabled_ui(!launch_active, |ui| remembered_launch_choice_row(ui, path))
+                .inner
         {
             self.apply_remembered_launch_choice(ui.ctx(), path, None);
         }
