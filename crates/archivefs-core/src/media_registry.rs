@@ -749,10 +749,12 @@ pub fn is_corroboration_candidate(extension: &str) -> bool {
 /// Whether a filesystem-watcher event on a file with `extension` (lowercase,
 /// no dot) is worth a rescan: either the extension is recognised outright,
 /// or it is a corroboration candidate whose eventual kind depends on
-/// evidence a rescan re-evaluates. This is the single source of truth the
+/// evidence a rescan re-evaluates, or a disc sheet. This is the single source of truth the
 /// watcher consults - it must never maintain its own extension list.
 pub fn is_watch_relevant_extension(extension: &str) -> bool {
-    is_recognized_extension(extension) || is_corroboration_candidate(extension)
+    is_recognized_extension(extension)
+        || is_corroboration_candidate(extension)
+        || matches!(extension, "cue" | "gdi")
 }
 
 #[cfg(test)]
@@ -814,6 +816,9 @@ mod tests {
     fn an_unrecognised_extension_is_neither_a_kind_nor_watch_relevant() {
         assert_eq!(kind_for_extension("nfo"), None);
         assert!(!is_watch_relevant_extension("nfo"));
+        for sheet in ["cue", "gdi"] {
+            assert!(is_watch_relevant_extension(sheet));
+        }
     }
 
     // --- Loose cartridge-ROM recognition (added for Library Organisation gap) ---
