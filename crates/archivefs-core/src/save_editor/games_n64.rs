@@ -6,7 +6,7 @@
 //! the sm64, oot, mm and mk64 decompilation projects (facts only).
 
 use super::definition::*;
-use super::release::{Code, tested, unsupported};
+use super::release::{Code, loaded, tested, unsupported};
 use super::{FormatInfo, u16be};
 
 // --- Super Mario 64 -------------------------------------------------------
@@ -174,19 +174,19 @@ pub(super) static SUPER_MARIO_64: Definition = Definition {
     ],
     releases: &[
         tested("usa", "USA", Code::Cart("NSME", 0), "Super Mario 64 (USA)"),
-        tested(
+        loaded(
             "europe",
             "Europe",
             Code::Cart("NSMP", 0),
             "Super Mario 64 (Europe) (En,Fr,De)",
         ),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("NSMJ", 0),
             "Super Mario 64 (Japan)",
         ),
-        tested(
+        loaded(
             "shindou",
             "Japan (Shindou Edition)",
             Code::Cart("NSMJ", 3),
@@ -263,25 +263,25 @@ pub(super) static MARIO_KART_64: Definition = Definition {
     }],
     releases: &[
         tested("usa", "USA", Code::Cart("NKTE", 0), "Mario Kart 64 (USA)"),
-        tested(
+        loaded(
             "europe",
             "Europe",
             Code::Cart("NKTP", 0),
             "Mario Kart 64 (Europe)",
         ),
-        tested(
+        loaded(
             "europe-1",
             "Europe (Rev 1)",
             Code::Cart("NKTP", 1),
             "Mario Kart 64 (Europe) (Rev 1)",
         ),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("NKTJ", 0),
             "Mario Kart 64 (Japan)",
         ),
-        tested(
+        loaded(
             "japan-1",
             "Japan (Rev 1)",
             Code::Cart("NKTJ", 1),
@@ -397,19 +397,19 @@ pub(super) static BANJO_KAZOOIE: Definition = Definition {
     )],
     releases: &[
         tested("usa", "USA", Code::Cart("NBKE", 0), "Banjo-Kazooie (USA)"),
-        tested(
+        loaded(
             "usa-1",
             "USA (Rev 1)",
             Code::Cart("NBKE", 1),
             "Banjo-Kazooie (USA) (Rev 1)",
         ),
-        tested(
+        loaded(
             "europe",
             "Europe",
             Code::Cart("NBKP", 0),
             "Banjo-Kazooie (Europe) (En,Fr,De)",
         ),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("NBKJ", 0),
@@ -877,14 +877,14 @@ pub(super) static OCARINA_OF_TIME: Definition = Definition {
         group("Quest", OOT_QUEST),
     ],
     releases: &[
-        tested(
+        loaded(
             "usa",
             "USA",
             Code::Cart("CZLE", 0),
             "Legend of Zelda, The - Ocarina of Time (USA)",
         )
         .when(oot_ntsc),
-        tested(
+        loaded(
             "usa-1",
             "USA (Rev 1)",
             Code::Cart("CZLE", 1),
@@ -905,28 +905,28 @@ pub(super) static OCARINA_OF_TIME: Definition = Definition {
             "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De)",
         )
         .when(oot_pal),
-        tested(
+        loaded(
             "europe-1",
             "Europe (Rev 1)",
             Code::Cart("NZLP", 1),
             "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De) (Rev 1)",
         )
         .when(oot_pal),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("CZLJ", 0),
             "Zelda no Densetsu - Toki no Ocarina (Japan)",
         )
         .when(oot_ntsc),
-        tested(
+        loaded(
             "japan-1",
             "Japan (Rev 1)",
             Code::Cart("CZLJ", 1),
             "Zelda no Densetsu - Toki no Ocarina (Japan) (Rev 1)",
         )
         .when(oot_ntsc),
-        tested(
+        loaded(
             "japan-2",
             "Japan (Rev 2)",
             Code::Cart("CZLJ", 2),
@@ -1417,13 +1417,13 @@ pub(super) static MAJORAS_MASK: Definition = Definition {
             Code::Cart("NZSE", 0),
             "Legend of Zelda, The - Majora's Mask (USA)",
         ),
-        tested(
+        loaded(
             "europe",
             "Europe",
             Code::Cart("NZSP", 0),
             "Legend of Zelda, The - Majora's Mask (Europe) (En,Fr,De,Es)",
         ),
-        tested(
+        loaded(
             "europe-1",
             "Europe (Rev 1)",
             Code::Cart("NZSP", 1),

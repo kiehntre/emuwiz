@@ -5,7 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
-use super::release::{Code, tested, untested};
+use super::release::{Code, loaded, tested, untested};
 use super::{FormatInfo, u16le, u32le};
 
 // --- The Legend of Zelda: The Minish Cap ----------------------------------
@@ -459,31 +459,31 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
             Code::Cart("AGSE", 0),
             "Golden Sun (USA, Europe)",
         ),
-        tested(
+        loaded(
             "france",
             "France",
             Code::Cart("AGSF", 0),
             "Golden Sun (France)",
         ),
-        tested(
+        loaded(
             "germany",
             "Germany",
             Code::Cart("AGSD", 0),
             "Golden Sun (Germany)",
         ),
-        tested(
+        loaded(
             "italy",
             "Italy",
             Code::Cart("AGSI", 0),
             "Golden Sun (Italy)",
         ),
-        tested(
+        loaded(
             "spain",
             "Spain",
             Code::Cart("AGSS", 0),
             "Golden Sun (Spain)",
         ),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("AGSJ", 0),
@@ -525,31 +525,31 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
             Code::Cart("AGFE", 0),
             "Golden Sun - The Lost Age (USA, Europe)",
         ),
-        tested(
+        loaded(
             "france",
             "France",
             Code::Cart("AGFF", 0),
             "Golden Sun - L'Age Perdu (France)",
         ),
-        tested(
+        loaded(
             "germany",
             "Germany",
             Code::Cart("AGFD", 0),
             "Golden Sun - Die Vergessene Epoche (Germany)",
         ),
-        tested(
+        loaded(
             "italy",
             "Italy",
             Code::Cart("AGFI", 0),
             "Golden Sun - L'Era Perduta (Italy)",
         ),
-        tested(
+        loaded(
             "spain",
             "Spain",
             Code::Cart("AGFS", 0),
             "Golden Sun - La Edad Perdida (Spain)",
         ),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Cart("AGFJ", 0),

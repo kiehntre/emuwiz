@@ -391,13 +391,13 @@ fn an_untried_release_is_replaced_only_after_a_tick() {
     document.identify(other).unwrap();
     let result = document.set("money", &Value::Number(5));
     scene.state.edited(result);
-    assert!(visible(&mut scene).contains("Can be edited, not tried"));
+    assert!(visible(&mut scene).contains("Can be edited, not fully tested"));
     let confirm = |scene: &mut Scene| {
         scene.state.preview(&scene.ctx.clone());
         wait(scene);
         assert!(scene.state.prepared.is_some(), "{:?}", scene.state.message);
         assert!(!scene.state.accepts_untried, "ticked anew each time");
-        assert!(visible(scene).contains("was not tried. Replace my save anyway"));
+        assert!(visible(scene).contains("was not fully tested. Replace my save anyway"));
     };
     confirm(&mut scene);
     scene.state.apply(&scene.ctx.clone());

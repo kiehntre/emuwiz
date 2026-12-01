@@ -5,7 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
-use super::release::{Code, tested, untested};
+use super::release::{Code, loaded, tested, untested};
 use super::{FormatInfo, u16le};
 
 // --- Super Metroid --------------------------------------------------------
@@ -184,7 +184,7 @@ pub(super) static SUPER_METROID: Definition = Definition {
             Code::Snes(0xF8DF),
             "Super Metroid (Japan, USA) (En,Ja)",
         ),
-        tested(
+        loaded(
             "europe",
             "Europe",
             Code::Snes(0x7BFB),
@@ -302,7 +302,7 @@ pub(super) static CHRONO_TRIGGER: Definition = Definition {
     ],
     releases: &[
         tested("usa", "USA", Code::Snes(0x788C), "Chrono Trigger (USA)"),
-        tested(
+        loaded(
             "japan",
             "Japan",
             Code::Snes(0xB3BC),

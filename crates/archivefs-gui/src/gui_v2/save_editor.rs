@@ -592,7 +592,7 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let mut rom = None;
     ui.horizontal_wrapped(|ui| {
         let (label, tone) = if standing.can_edit && opened.document.untried() {
-            ("Can be edited, not tried", StatusTone::Warning)
+            ("Can be edited, not fully tested", StatusTone::Warning)
         } else if standing.can_edit {
             ("Can be edited", StatusTone::Success)
         } else if standing.values_known {
@@ -1070,7 +1070,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
 }
 
 fn untried_consent(release: &str) -> String {
-    format!("{release} was not tried. Replace my save anyway")
+    format!("{release} was not fully tested. Replace my save anyway")
 }
 
 fn copy_name(path: &Path, what: &str) -> String {

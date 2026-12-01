@@ -7,7 +7,7 @@
 //! right; its mirror is updated only if it matched before, so a mirror the
 //! game has not written yet stays as it is.
 
-use super::release::{Code, Release, tested, unsupported};
+use super::release::{Code, Release, loaded, tested, unsupported};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
     set_bit, u16le,
@@ -32,25 +32,25 @@ static RELEASES: [Release; 6] = [
         Code::Snes(0xAF0D),
         "Legend of Zelda, The - A Link to the Past (USA)",
     ),
-    tested(
+    loaded(
         "europe",
         "Europe",
         Code::Snes(0x75B9),
         "Legend of Zelda, The - A Link to the Past (Europe)",
     ),
-    tested(
+    loaded(
         "germany",
         "Germany",
         Code::Snes(0x50B6),
         "Legend of Zelda, The - A Link to the Past (Germany)",
     ),
-    tested(
+    loaded(
         "france",
         "France",
         Code::Snes(0x65AE),
         "Legend of Zelda, The - A Link to the Past (France)",
     ),
-    tested(
+    loaded(
         "canada",
         "Canada (French)",
         Code::Snes(0xB8BC),

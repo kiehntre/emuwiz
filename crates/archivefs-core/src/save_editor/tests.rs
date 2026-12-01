@@ -690,7 +690,7 @@ fn an_untried_release_is_replaced_only_once_accepted() {
     fs::write(&scene.save, red()).unwrap();
     let found = commit::find(&scene.roots);
     let mut opened = commit::read(&scene.save).unwrap();
-    for (release, untried) in [("spain", false), ("other", true)] {
+    for (release, untried) in [("germany", false), ("loaded", true), ("other", true)] {
         let chosen = release::chosen(&opened.document, release);
         opened.document.identify(chosen).unwrap();
         assert_eq!(opened.document.untried(), untried);
@@ -1584,12 +1584,12 @@ fn the_older_formats_share_their_layout_between_releases_and_refuse_others() {
     let shared: [(Vec<u8>, &[&str], &[&str]); 6] = [
         (
             red(),
-            &["western", "germany", "spain"],
+            &["usa", "germany", "france", "loaded", "other"],
             &["japan", "yellow"],
         ),
-        (ruby(), &["western", "germany", "france"], &["japan"]),
-        (emerald(), &["western", "france", "italy"], &["japan"]),
-        (firered(), &["western", "germany", "spain"], &["japan"]),
+        (ruby(), &["usa", "germany", "loaded", "other"], &["japan"]),
+        (emerald(), &["usa", "france", "loaded"], &["japan"]),
+        (firered(), &["usa", "france", "loaded", "other"], &["japan"]),
         (
             zelda(true),
             &["usa", "europe", "germany", "france", "canada"],
@@ -1631,7 +1631,7 @@ fn the_older_formats_take_their_release_from_any_rom() {
         put(&mut rom, 0x14E, &sum.to_be_bytes());
         rom
     };
-    assert_eq!(named(red(), "a.gb", &gb(0x9D0A)), Ok("western"));
+    assert_eq!(named(red(), "a.gb", &gb(0x9D0A)), Ok("loaded"));
     assert_eq!(named(red(), "b.gb", &gb(0x2EBC)), Ok("other"));
     assert_eq!(named(red(), "c.gb", &gb(0xB866)), Ok("japan"));
     assert!(named(red(), "d.gb", &gb(0x1234)).is_err());
@@ -1658,4 +1658,80 @@ fn the_older_formats_take_their_release_from_any_rom() {
     assert!(named(sonic(), "i.md", &mega_drive(None)).is_err());
     let sonic2 = mega_drive(Some(b"GM 00001051-01"));
     assert!(named(sonic(), "j.md", &sonic2).is_err());
+}
+
+/// The names the German and French games were made to save, as they wrote them.
+#[test]
+fn names_typed_in_european_games_are_read_and_kept() {
+    let gen3_named = |mut save: Vec<u8>, name: &[u8], used: usize| {
+        for at in (0..28).map(|sector| sector * 0x1000) {
+            if u16le(&save, at + 0xFF4) == 0 {
+                save[at..at + 8].fill(0xFF);
+                put(&mut save, at, name);
+                let sum = save[at..at + used]
+                    .chunks_exact(4)
+                    .fold(0u32, |sum, word| sum.wrapping_add(u32le(word, 0)));
+                let sum = (sum >> 16).wrapping_add(sum) as u16;
+                put(&mut save, at + 0xFF6, &sum.to_le_bytes());
+            }
+        }
+        save
+    };
+    let gen1_named = |name: &[u8]| {
+        let mut save = red();
+        put(&mut save, 0x2598, name);
+        pokemon_gen1::Gen1.repair(&[], &mut save);
+        save
+    };
+    let german = [0xF4, 0xF5, 0xF6, 0xF3];
+    let french = [0xAB, 0xB5, 0xB2, 0xB4, 0xAE];
+    for (save, release, name) in [
+        (gen3_named(ruby(), &german, 0x890), "germany", "äöüÜ"),
+        (gen3_named(emerald(), &french, 0xF2C), "france", "!♂”’-"),
+        (gen3_named(firered(), &french, 0xF24), "france", "!♂”’-"),
+        (
+            gen1_named(&[0x80, 0xC3, 0xC4, 0xC5, 0x50]),
+            "germany",
+            "Aäöü",
+        ),
+        (
+            gen1_named(&[0xA0, 0xF1, 0x9E, 0xE1, 0x50]),
+            "france",
+            "a×[ᴾ",
+        ),
+    ] {
+        let mut document = SaveDocument::open(save.clone()).unwrap();
+        let chosen = release::chosen(&document, release);
+        document.identify(chosen).unwrap();
+        let shown = |document: &SaveDocument| {
+            let fields = document.fields();
+            let field = fields.into_iter().find(|field| field.id == "name").unwrap();
+            assert!(matches!(field.kind, FieldKind::Text { .. }));
+            field.value
+        };
+        assert_eq!(shown(&document), Value::Text(name.into()));
+        document.set("money", &number(4321)).unwrap();
+        assert_eq!(shown(&document), Value::Text(name.into()));
+        assert_eq!(document.changes().len(), 1);
+        // The same name typed again gives the same bytes.
+        document.discard_changes();
+        document.set("name", &Value::Text("AB".into())).unwrap();
+        document.set("name", &Value::Text(name.into())).unwrap();
+        assert_eq!(shown(&document), Value::Text(name.into()));
+    }
+    // Kana alone is not a western name, and the checksum is still checked.
+    for (name, fine) in [(&[0x01, 0x02][..], false), (&[0xBB, 0x1B], true)] {
+        let save = gen3_named(emerald(), name, 0xF2C);
+        assert_eq!(SaveDocument::open(save).is_ok(), fine);
+    }
+    let mut broken = gen1_named(&[0x80, 0xC3, 0x50]);
+    broken[0x2599] = 0xC4;
+    assert!(SaveDocument::open(broken).is_err());
+    // A letter that differs between languages is kept and not typed over.
+    let document = SaveDocument::open(gen1_named(&[0x80, 0xC8, 0x50])).unwrap();
+    let name = &document.fields()[0];
+    assert_eq!(
+        (name.id.as_str(), &name.kind),
+        ("name", &FieldKind::ReadOnly)
+    );
 }

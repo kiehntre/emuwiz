@@ -5,7 +5,7 @@
 //! party lists, the current box and the money must also be well formed.
 //! Yellow and Japanese saves are refused.
 
-use super::release::{Code, Release, same_layout, tested, unsupported};
+use super::release::{Code, Release, loaded, same_layout, tested, unsupported};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, bcd, number, put,
     put_bcd, set_bit, u16be,
@@ -33,17 +33,13 @@ const BADGE_NAMES: [&str; 8] = [
     "Boulder", "Cascade", "Thunder", "Rainbow", "Soul", "Marsh", "Volcano", "Earth",
 ];
 
-static RELEASES: [Release; 8] = [
+static RELEASES: [Release; 7] = [
     tested(
-        "western",
-        "Red or Blue, USA, Europe",
+        "usa",
+        "Red, USA, Europe",
         Code::GameBoy(0x91E6),
         "Pokemon - Red Version (USA, Europe) (SGB Enhanced)",
-    )
-    .also(&[(
-        Code::GameBoy(0x9D0A),
-        "Pokemon - Blue Version (USA, Europe) (SGB Enhanced)",
-    )]),
+    ),
     tested(
         "germany",
         "Red, Germany",
@@ -56,18 +52,22 @@ static RELEASES: [Release; 8] = [
         Code::GameBoy(0x7AFC),
         "Pokemon - Version Rouge (France) (SGB Enhanced)",
     ),
-    tested(
-        "italy",
-        "Red, Italy",
+    loaded(
+        "loaded",
+        "Red, Italy, Spain; Blue, USA, Europe",
         Code::GameBoy(0x89D2),
         "Pokemon - Versione Rossa (Italy) (SGB Enhanced)",
-    ),
-    tested(
-        "spain",
-        "Red, Spain",
-        Code::GameBoy(0x384A),
-        "Pokemon - Edicion Roja (Spain) (SGB Enhanced)",
-    ),
+    )
+    .also(&[
+        (
+            Code::GameBoy(0x384A),
+            "Pokemon - Edicion Roja (Spain) (SGB Enhanced)",
+        ),
+        (
+            Code::GameBoy(0x9D0A),
+            "Pokemon - Blue Version (USA, Europe) (SGB Enhanced)",
+        ),
+    ]),
     same_layout(
         "other",
         "Blue in other languages",
@@ -144,37 +144,66 @@ static RELEASES: [Release; 8] = [
 
 pub(super) struct Gen1;
 
+/// Signs and letters besides A to Z, by byte, that mean the same in every
+/// western game.
+const LETTERS: [(u8, char); 30] = [
+    (0x7F, ' '),
+    (0x9A, '('),
+    (0x9B, ')'),
+    (0x9C, ':'),
+    (0x9D, ';'),
+    (0x9E, '['),
+    (0x9F, ']'),
+    (0xBA, 'à'),
+    (0xBB, 'è'),
+    (0xBC, 'é'),
+    (0xBD, 'ù'),
+    (0xC0, 'Ä'),
+    (0xC1, 'Ö'),
+    (0xC2, 'Ü'),
+    (0xC3, 'ä'),
+    (0xC4, 'ö'),
+    (0xC5, 'ü'),
+    (0xE0, '’'),
+    (0xE1, 'ᴾ'),
+    (0xE2, 'ᴹ'),
+    (0xE3, '-'),
+    (0xE6, '?'),
+    (0xE7, '!'),
+    (0xE8, '.'),
+    (0xEF, '♂'),
+    (0xF1, '×'),
+    (0xF3, '/'),
+    (0xF4, ','),
+    (0xF5, '♀'),
+    // The naming screen's full stop, beside the text's.
+    (0xF2, '․'),
+];
+/// Letters that differ between the languages.
+const FOREIGN: char = '\u{FFFD}';
+
+fn letter(byte: u8) -> Option<char> {
+    Some(match byte {
+        0x80..=0x99 => char::from(b'A' + (byte - 0x80)),
+        0xA0..=0xB9 => char::from(b'a' + (byte - 0xA0)),
+        0xF6..=0xFF => char::from(b'0' + (byte - 0xF6)),
+        0xBE | 0xBF | 0xC6..=0xD7 => FOREIGN,
+        _ => LETTERS.iter().find(|(code, _)| *code == byte)?.1,
+    })
+}
+
 fn text(bytes: &[u8]) -> Option<String> {
-    let mut out = String::new();
-    for byte in bytes {
-        out.push(match byte {
-            0x50 => return Some(out),
-            0x7F => ' ',
-            0x80..=0x99 => char::from(b'A' + (byte - 0x80)),
-            0xA0..=0xB9 => char::from(b'a' + (byte - 0xA0)),
-            0xE3 => '-',
-            0xF6..=0xFF => char::from(b'0' + (byte - 0xF6)),
-            _ => return None,
-        });
-    }
-    None
+    let end = bytes.iter().position(|byte| *byte == 0x50)?;
+    bytes[..end].iter().map(|byte| letter(*byte)).collect()
 }
 
 fn encode(text: &str) -> Result<Vec<u8>, EditError> {
     let mut out = Vec::new();
     for c in text.chars() {
-        out.push(match c {
-            ' ' => 0x7F,
-            'A'..='Z' => 0x80 + (c as u8 - b'A'),
-            'a'..='z' => 0xA0 + (c as u8 - b'a'),
-            '-' => 0xE3,
-            '0'..='9' => 0xF6 + (c as u8 - b'0'),
-            _ => {
-                return Err(EditError::BadText(
-                    "use only letters, digits, spaces and hyphens".into(),
-                ));
-            }
-        });
+        let byte = (0..=0xFF).find(|byte| c != FOREIGN && letter(*byte) == Some(c));
+        out.push(byte.ok_or_else(|| {
+            EditError::BadText("use only letters, digits and signs these games have".into())
+        })?);
     }
     out.push(0x50);
     Ok(out)
@@ -252,7 +281,11 @@ impl SaveFormat for Gen1 {
                 "name",
                 trainer,
                 "Player name",
-                FieldKind::Text { max_chars: 7 },
+                if name(NAME).contains(FOREIGN) {
+                    FieldKind::ReadOnly
+                } else {
+                    FieldKind::Text { max_chars: 7 }
+                },
                 Value::Text(name(NAME)),
             ),
             Field::new(

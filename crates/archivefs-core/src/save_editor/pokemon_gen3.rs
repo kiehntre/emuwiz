@@ -7,7 +7,7 @@
 //! save) is left as it is. All 14 section checksums must match with the
 //! section sizes of exactly one game.
 
-use super::release::{Code as Rom, Release, same_layout, tested, unsupported, untested};
+use super::release::{Code as Rom, Release, loaded, same_layout, tested, unsupported, untested};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
     set_bit, u16le, u32le,
@@ -24,41 +24,30 @@ const NAME_BYTES: usize = 8;
 const MONEY_MAX: u32 = 999_999;
 const COINS_MAX: u16 = 9_999;
 
-static RUBY_SAPPHIRE_RELEASES: [Release; 7] = [
+static RUBY_SAPPHIRE_RELEASES: [Release; 5] = [
     tested(
-        "western",
-        "Ruby or Sapphire, USA, Europe (Rev 0)",
+        "usa",
+        "Ruby, USA, Europe (Rev 0)",
         Rom::Cart("AXVE", 0),
         "Pokemon - Ruby Version (USA, Europe)",
-    )
-    .also(&[(
-        Rom::Cart("AXPE", 0),
-        "Pokemon - Sapphire Version (USA, Europe)",
-    )]),
+    ),
     tested(
         "germany",
         "Ruby, Germany (Rev 0)",
         Rom::Cart("AXVD", 0),
         "Pokemon - Rubin-Edition (Germany)",
     ),
-    tested(
-        "france",
-        "Ruby, France (Rev 0)",
-        Rom::Cart("AXVF", 0),
-        "Pokemon - Version Rubis (France)",
-    ),
-    tested(
-        "italy",
-        "Ruby, Italy (Rev 0)",
-        Rom::Cart("AXVI", 0),
-        "Pokemon - Versione Rubino (Italy)",
-    ),
-    tested(
-        "spain",
-        "Ruby, Spain (Rev 0)",
-        Rom::Cart("AXVS", 0),
-        "Pokemon - Edicion Rubi (Spain)",
-    ),
+    loaded(
+        "loaded",
+        "Ruby, France, Italy, Spain; Sapphire, USA, Europe (Rev 0)",
+        Rom::Cart("AXPE", 0),
+        "Pokemon - Sapphire Version (USA, Europe)",
+    )
+    .also(&[
+        (Rom::Cart("AXVF", 0), "Pokemon - Version Rubis (France)"),
+        (Rom::Cart("AXVI", 0), "Pokemon - Versione Rubino (Italy)"),
+        (Rom::Cart("AXVS", 0), "Pokemon - Edicion Rubi (Spain)"),
+    ]),
     same_layout(
         "other",
         "Other US and European revisions, and Sapphire in other languages",
@@ -134,18 +123,12 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 7] = [
     ]),
 ];
 
-static EMERALD_RELEASES: [Release; 6] = [
+static EMERALD_RELEASES: [Release; 4] = [
     tested(
-        "western",
+        "usa",
         "USA, Europe",
         Rom::Cart("BPEE", 0),
         "Pokemon - Emerald Version (USA, Europe)",
-    ),
-    tested(
-        "germany",
-        "Germany",
-        Rom::Cart("BPED", 0),
-        "Pokemon - Smaragd-Edition (Germany)",
     ),
     tested(
         "france",
@@ -153,18 +136,16 @@ static EMERALD_RELEASES: [Release; 6] = [
         Rom::Cart("BPEF", 0),
         "Pokemon - Version Emeraude (France)",
     ),
-    tested(
-        "italy",
-        "Italy",
-        Rom::Cart("BPEI", 0),
-        "Pokemon - Versione Smeraldo (Italy)",
-    ),
-    tested(
-        "spain",
-        "Spain",
-        Rom::Cart("BPES", 0),
-        "Pokemon - Edicion Esmeralda (Spain)",
-    ),
+    loaded(
+        "loaded",
+        "Germany, Italy, Spain",
+        Rom::Cart("BPED", 0),
+        "Pokemon - Smaragd-Edition (Germany)",
+    )
+    .also(&[
+        (Rom::Cart("BPEI", 0), "Pokemon - Versione Smeraldo (Italy)"),
+        (Rom::Cart("BPES", 0), "Pokemon - Edicion Esmeralda (Spain)"),
+    ]),
     untested(
         "japan",
         "Japan",
@@ -173,22 +154,12 @@ static EMERALD_RELEASES: [Release; 6] = [
     ),
 ];
 
-static FIRERED_LEAFGREEN_RELEASES: [Release; 7] = [
+static FIRERED_LEAFGREEN_RELEASES: [Release; 5] = [
     tested(
-        "western",
-        "FireRed or LeafGreen, USA, Europe (Rev 0)",
+        "usa",
+        "FireRed, USA, Europe (Rev 0)",
         Rom::Cart("BPRE", 0),
         "Pokemon - FireRed Version (USA, Europe)",
-    )
-    .also(&[(
-        Rom::Cart("BPGE", 0),
-        "Pokemon - LeafGreen Version (USA, Europe)",
-    )]),
-    tested(
-        "germany",
-        "FireRed, Germany (Rev 0)",
-        Rom::Cart("BPRD", 0),
-        "Pokemon - Feuerrote Edition (Germany)",
     ),
     tested(
         "france",
@@ -196,18 +167,23 @@ static FIRERED_LEAFGREEN_RELEASES: [Release; 7] = [
         Rom::Cart("BPRF", 0),
         "Pokemon - Version Rouge Feu (France)",
     ),
-    tested(
-        "italy",
-        "FireRed, Italy (Rev 0)",
-        Rom::Cart("BPRI", 0),
-        "Pokemon - Versione Rosso Fuoco (Italy)",
-    ),
-    tested(
-        "spain",
-        "FireRed, Spain (Rev 0)",
-        Rom::Cart("BPRS", 0),
-        "Pokemon - Edicion Rojo Fuego (Spain)",
-    ),
+    loaded(
+        "loaded",
+        "FireRed, Germany, Italy, Spain; LeafGreen, USA, Europe (Rev 0)",
+        Rom::Cart("BPGE", 0),
+        "Pokemon - LeafGreen Version (USA, Europe)",
+    )
+    .also(&[
+        (
+            Rom::Cart("BPRD", 0),
+            "Pokemon - Feuerrote Edition (Germany)",
+        ),
+        (
+            Rom::Cart("BPRI", 0),
+            "Pokemon - Versione Rosso Fuoco (Italy)",
+        ),
+        (Rom::Cart("BPRS", 0), "Pokemon - Edicion Rojo Fuego (Spain)"),
+    ]),
     same_layout(
         "other",
         "USA, Europe Rev 1, and LeafGreen in other languages",
@@ -363,37 +339,108 @@ fn section_sum(bytes: &[u8]) -> u16 {
     (sum >> 16).wrapping_add(sum) as u16
 }
 
+/// Western letters other than A to Z, by byte. Below 0xA1 the Japanese games
+/// keep their kana there.
+const LETTERS: [(u8, char); 75] = [
+    (0x01, 'À'),
+    (0x02, 'Á'),
+    (0x03, 'Â'),
+    (0x04, 'Ç'),
+    (0x05, 'È'),
+    (0x06, 'É'),
+    (0x07, 'Ê'),
+    (0x08, 'Ë'),
+    (0x09, 'Ì'),
+    (0x0B, 'Î'),
+    (0x0C, 'Ï'),
+    (0x0D, 'Ò'),
+    (0x0E, 'Ó'),
+    (0x0F, 'Ô'),
+    (0x10, 'Œ'),
+    (0x11, 'Ù'),
+    (0x12, 'Ú'),
+    (0x13, 'Û'),
+    (0x14, 'Ñ'),
+    (0x15, 'ß'),
+    (0x16, 'à'),
+    (0x17, 'á'),
+    (0x19, 'ç'),
+    (0x1A, 'è'),
+    (0x1B, 'é'),
+    (0x1C, 'ê'),
+    (0x1D, 'ë'),
+    (0x1E, 'ì'),
+    (0x20, 'î'),
+    (0x21, 'ï'),
+    (0x22, 'ò'),
+    (0x23, 'ó'),
+    (0x24, 'ô'),
+    (0x25, 'œ'),
+    (0x26, 'ù'),
+    (0x27, 'ú'),
+    (0x28, 'û'),
+    (0x29, 'ñ'),
+    (0x2A, 'º'),
+    (0x2B, 'ª'),
+    (0x2D, '&'),
+    (0x2E, '+'),
+    (0x35, '='),
+    (0x36, ';'),
+    (0x51, '¿'),
+    (0x52, '¡'),
+    (0x5A, 'Í'),
+    (0x5B, '%'),
+    (0x5C, '('),
+    (0x5D, ')'),
+    (0x68, 'â'),
+    (0x6F, 'í'),
+    (0xAB, '!'),
+    (0xAC, '?'),
+    (0xAD, '.'),
+    (0xAE, '-'),
+    (0xAF, '·'),
+    (0xB0, '…'),
+    (0xB1, '“'),
+    (0xB2, '”'),
+    (0xB3, '‘'),
+    (0xB4, '’'),
+    (0xB5, '♂'),
+    (0xB6, '♀'),
+    (0xB7, '$'),
+    (0xB8, ','),
+    (0xB9, '×'),
+    (0xBA, '/'),
+    (0xF0, ':'),
+    (0xF1, 'Ä'),
+    (0xF2, 'Ö'),
+    (0xF3, 'Ü'),
+    (0xF4, 'ä'),
+    (0xF5, 'ö'),
+    (0xF6, 'ü'),
+];
+
+fn letter(byte: u8) -> Option<char> {
+    Some(match byte {
+        0x00 => ' ',
+        0xA1..=0xAA => char::from(b'0' + (byte - 0xA1)),
+        0xBB..=0xD4 => char::from(b'A' + (byte - 0xBB)),
+        0xD5..=0xEE => char::from(b'a' + (byte - 0xD5)),
+        _ => LETTERS.iter().find(|(code, _)| *code == byte)?.1,
+    })
+}
+
 fn text(bytes: &[u8]) -> Option<String> {
-    let mut out = String::new();
-    for byte in bytes {
-        out.push(match byte {
-            0xFF => return Some(out),
-            0x00 => ' ',
-            0xA1..=0xAA => char::from(b'0' + (byte - 0xA1)),
-            0xAE => '-',
-            0xBB..=0xD4 => char::from(b'A' + (byte - 0xBB)),
-            0xD5..=0xEE => char::from(b'a' + (byte - 0xD5)),
-            _ => return None,
-        });
-    }
-    None
+    let end = bytes.iter().position(|byte| *byte == 0xFF)?;
+    bytes[..end].iter().map(|byte| letter(*byte)).collect()
 }
 
 fn encode(text: &str) -> Result<Vec<u8>, EditError> {
     let mut out = Vec::new();
     for c in text.chars() {
-        out.push(match c {
-            ' ' => 0x00,
-            '0'..='9' => 0xA1 + (c as u8 - b'0'),
-            '-' => 0xAE,
-            'A'..='Z' => 0xBB + (c as u8 - b'A'),
-            'a'..='z' => 0xD5 + (c as u8 - b'a'),
-            _ => {
-                return Err(EditError::BadText(
-                    "use only letters, digits, spaces and hyphens".into(),
-                ));
-            }
-        });
+        let byte = (0..0xFF).find(|byte| letter(*byte) == Some(c));
+        out.push(byte.ok_or_else(|| {
+            EditError::BadText("use only letters, digits and signs these games have".into())
+        })?);
     }
     out.resize(NAME_BYTES, 0xFF);
     Ok(out)
@@ -496,13 +543,28 @@ impl Gen3 {
             // Ruby/Sapphire saves end here; the later games use the space.
             && (self.size0 == 0x890)
                 == save[slot[0] + 0x890..slot[0] + 0xF2C].iter().all(|b| *b == 0)
-            && text(&save[slot[0]..slot[0] + NAME_BYTES]).is_some_and(|name| !name.is_empty())
+            && self.name_ok(save, slot)
             && save[slot[0] + 0x10] < 60
             && save[slot[0] + 0x11] < 60
             && self.money(save, slot) <= MONEY_MAX
             && self.coins(save, slot) <= COINS_MAX
             && self.party_count(save, slot) <= 6
             && (0..self.party_count(save, slot)).all(|i| self.mon_ok(save, slot, i))
+    }
+
+    /// The player's name reads as western text. A name that could also be kana
+    /// needs a plain letter, or a first Pokémon that is not Japanese.
+    fn name_ok(&self, save: &[u8], slot: &Slot) -> bool {
+        let name = &save[slot[0]..slot[0] + NAME_BYTES];
+        let end = name.iter().position(|byte| *byte == 0xFF).unwrap_or(0);
+        let name = &name[..end];
+        let kana = name.iter().any(|byte| (0x01..=0xA0).contains(byte));
+        let plain = name.iter().any(|byte| (0xBB..=0xEE).contains(byte));
+        let language = (self.party_count(save, slot) > 0).then(|| save[self.mon(slot, 0) + 0x12]);
+        !name.is_empty()
+            && name.iter().all(|byte| letter(*byte).is_some())
+            && language != Some(1)
+            && (!kana || plain || language.is_some())
     }
 
     /// The Pokémon's own checksum over its encrypted data.

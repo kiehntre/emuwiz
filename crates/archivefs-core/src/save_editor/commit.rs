@@ -56,7 +56,7 @@ impl std::fmt::Display for CommitError {
                 "a memory card is shared with other games, so EmuWiz only exports an edited copy",
             ),
             Self::NotAccepted => f.write_str(
-                "editing was not tried with this release, and replacing its save was not accepted",
+                "editing was not fully tested with this release, and replacing its save was not accepted",
             ),
             Self::NotARetroArchSave => f.write_str(
                 "EmuWiz can only replace a .srm file in RetroArch's own save folder, because that \

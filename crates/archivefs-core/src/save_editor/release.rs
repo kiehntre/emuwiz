@@ -24,9 +24,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
-    /// This release loaded an edited save in a real emulator and showed the
-    /// new values.
+    /// A save this release wrote itself was edited, and the game showed the
+    /// new values in a real emulator.
     Verified,
+    /// It showed the edited values of a save another release wrote; none of
+    /// its own was tried.
+    Loaded,
     /// Not tried itself, but documented to keep the same save layout as a
     /// release that was.
     SameLayout,
@@ -40,7 +43,8 @@ impl Support {
     pub fn label(self) -> &'static str {
         match self {
             Self::Verified => "tested",
-            Self::SameLayout => "same save as a tested release",
+            Self::Loaded => "compatible, own saves not tested",
+            Self::SameLayout => "compatible, not tested",
             Self::Untested => "not tested",
             Self::Unsupported => "not supported",
         }
@@ -150,6 +154,15 @@ pub(super) const fn tested(
     catalogue: &'static str,
 ) -> Release {
     release(id, name, code, catalogue, Support::Verified)
+}
+
+pub(super) const fn loaded(
+    id: &'static str,
+    name: &'static str,
+    code: Code,
+    catalogue: &'static str,
+) -> Release {
+    release(id, name, code, catalogue, Support::Loaded)
 }
 
 pub(super) const fn same_layout(
@@ -288,7 +301,16 @@ pub(super) fn standing(
             can_edit: true,
             values_known: true,
             text: format!(
-                "{}: editing was tested with this release in a real emulator.",
+                "{}: editing was tested with a save this release wrote, in a real emulator.",
+                release.name
+            ),
+        },
+        Support::Loaded => Standing {
+            can_edit: true,
+            values_known: true,
+            text: format!(
+                "{}: it showed the edited values of another release's save, but no save of its \
+                 own was tested. Save an edited copy and try it in the game first.",
                 release.name
             ),
         },
