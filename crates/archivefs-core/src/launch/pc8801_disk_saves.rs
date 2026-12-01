@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use super::game_working_copy::create_whole as create;
 use crate::emulator_environment::HostReadOnlyFilesystem;
 use crate::emulator_environment::retroarch::{
-    DiscoveryEnvironment, ProfileRef, discover_retroarch_environment, resolve_configured_value,
+    DiscoveryEnvironment, ProfileRef, config_key_occurrences, discover_retroarch_environment,
+    resolve_configured_value,
 };
 
 const OPTION: &str = "q88_save_to_disk_image";
@@ -49,15 +50,13 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// The last value `key` is given, unquoted.
+/// The value RetroArch uses for `key`: the first of repeated ones.
 fn value(text: &str, key: &str) -> Option<String> {
-    text.strip_prefix('\u{feff}')
-        .unwrap_or(text)
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .filter(|(name, _)| name.trim() == key)
-        .map(|(_, raw)| raw.trim().trim_matches('"').to_string())
-        .next_back()
+    config_key_occurrences(text, &[key])
+        .occurrences
+        .into_iter()
+        .next()
+        .map(|(_, _, value)| value)
 }
 
 /// Turns on disk writes for the set `started` (its playlist) belongs to.
@@ -294,6 +293,27 @@ mod tests {
         assert!(refusal.contains("is not advised"), "{refusal}");
         assert_eq!(profile.text("config/QUASI88/Ys (Disk A).opt").unwrap(), NO);
         assert!(profile.text(&format!("config/QUASI88/{SET}.opt")).is_none());
+    }
+
+    #[test]
+    fn the_first_of_repeated_options_counts_as_in_retroarch() {
+        let on = "q88_save_to_disk_image = \"enabled\"\n";
+        let off_first = format!("{NO}{on}");
+        let on_first = format!("{on}{NO}");
+        for name in [
+            format!("config/QUASI88/{SET}.opt"),
+            "config/QUASI88/Ys (Disk A).opt".to_string(),
+        ] {
+            let profile = Profile::new("", &[(&name, &off_first)]);
+            assert!(profile.enable(&started()).is_err(), "{name}");
+            let profile = Profile::new("", &[(&name, &on_first)]);
+            profile.enable(&started()).unwrap();
+        }
+        let profile = Profile::new(
+            "game_specific_options = \"false\"\ngame_specific_options = \"true\"\n",
+            &[],
+        );
+        assert!(profile.enable(&started()).is_err());
     }
 
     #[test]
