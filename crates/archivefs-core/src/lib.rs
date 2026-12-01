@@ -149,6 +149,7 @@ pub mod rom_representation_diagnostics;
 pub mod save_continuity;
 /// Game-specific save editing on copies, committed through `save_snapshots`.
 pub mod save_editor;
+pub mod save_library;
 pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
@@ -251,6 +252,8 @@ pub use archive_member_resolver::{
 };
 
 pub mod archive_mount_stage;
+/// Floppy sets of home-computer games inside archives.
+pub mod floppy_set_stage;
 pub mod game_identity;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;

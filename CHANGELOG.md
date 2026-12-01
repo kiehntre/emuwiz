@@ -15,8 +15,28 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
+  RetroArch cheat file. Current limits:
+  - Original Game Boy games using the Gambatte core. No Game Boy Color or mGBA editing support yet.
+  - Single-byte writes at 0xC000-0xCFFF only, so some games' lives or health cannot be found or changed.
+  - RetroArch export contains verified freeze cheats only, disabled by default.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
+- Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
+  the library game each belongs to and how that is known, and verified backup and export. Originals
+  are only read.
+- Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
+  in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
+  last and the archive or original floppy image is never written.
+  - Not covered, and still started from the original file, which the emulator may be able to write:
+    loose X68000 hard-disk images (`.hdf`) and loose C64 cartridges (`.crt`). A loose MSX cartridge
+    also plays in place, and its battery save is kept beside it.
+  - A loose floppy image renamed after it was played starts a new private copy. The earlier one, with
+    its saves, is kept but not found by itself.
+  - PC-8801 disk writes are turned on for that copy alone, through one RetroArch options file made
+    for it (`config/QUASI88/<copy>.opt`). RetroArch needs a complete file there, so it starts as a
+    copy of your PC-8801 options and is independent afterwards: later changes to your general options
+    do not reach it. EmuWiz never changes a file that is already there.
 - A zipped cue/bin Saturn disc can be prepared as a verified copy from its own page and played from
   it, including discs too large to play straight from the ZIP.
 - Looking at a ZIP no longer reads all of it. On storage that cannot vouch for a file (remote or

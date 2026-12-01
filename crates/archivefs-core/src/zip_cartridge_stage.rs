@@ -15,7 +15,10 @@ use crate::game_identity::{
     IdentityPlatform, StableFileMetadata, open_read_only_regular, still_same_file,
 };
 use crate::safe_read::TrustedRoots;
-use crate::zip_cartridge_select::{is_loose_cartridge_platform, select_zip_cartridge_member};
+use crate::zip_cartridge_select::{
+    ZipCartridgeMember, is_loose_cartridge_platform, select_single_member_of_formats,
+    select_zip_cartridge_member, validated_file_entries, within_member_limits,
+};
 
 /// How long [`zip_cartridge_member_fits`] reuses an answer for an unchanged
 /// file. Only an offer: staging decides again from the file itself.
@@ -34,25 +37,104 @@ pub(crate) fn staging_platform(platform_id: &str) -> IdentityPlatform {
     IdentityPlatform::from_catalogue(Some(platform_id))
 }
 
+/// The cartridge files a home computer's ZIP is staged for. Cartridges only:
+/// these systems write saves into disk and tape images, which a copy removed
+/// at exit would lose. `None` for every other system.
+pub fn computer_cartridge_formats(platform_id: &str) -> Option<&'static [&'static str]> {
+    match platform_id {
+        "MSX" => Some(&["rom", "mx1"]),
+        "MSX2" => Some(&["rom", "mx2"]),
+        COMMODORE_64 => Some(&["crt"]),
+        _ => None,
+    }
+}
+
+const COMMODORE_64: &str = "Commodore 64";
+
+/// Prefix of the private folder a ZIP member is extracted to for one launch.
+pub const STAGE_PREFIX: &str = "emuwiz-zip-rom-";
+
+/// Whether `path` is directly inside such a folder.
+pub(crate) fn is_staged_copy(path: &Path) -> bool {
+    path.parent().is_some_and(|folder| {
+        folder.parent() == Some(std::env::temp_dir().as_path())
+            && folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(STAGE_PREFIX))
+    })
+}
+
+/// Whether `path` is an archive a home computer's game is taken out of.
+pub fn is_computer_archive(path: &Path, platform_id: &str) -> bool {
+    crate::floppy_set_stage::is_request(path, platform_id)
+        || (computer_cartridge_formats(platform_id).is_some()
+            && is_zipped_cartridge_request(path, platform_id))
+}
+
+/// The disks of a home computer's zipped floppy game, in drive order.
+fn select_floppies(
+    archive: &mut ZipArchive<std::fs::File>,
+    platform_id: &str,
+) -> Result<Vec<ZipCartridgeMember>, String> {
+    let entries = validated_file_entries(archive, &mut 0).map_err(|(_, message)| message)?;
+    let names: Vec<(&str, u64)> = entries
+        .iter()
+        .map(|e| (std::str::from_utf8(&e.name).unwrap_or_default(), e.declared))
+        .collect();
+    crate::floppy_set_stage::select(&names, platform_id)?
+        .into_iter()
+        .map(|(at, format)| {
+            let entry = &entries[at];
+            within_member_limits(entry.declared, entry.compressed)
+                .map_err(|(_, message)| message)?;
+            Ok(ZipCartridgeMember {
+                index: entry.index,
+                name: entry.name.clone(),
+                declared: entry.declared,
+                format,
+            })
+        })
+        .collect()
+}
+
+/// The member `platform_id`'s staging would extract.
+fn select_member(
+    archive: &mut ZipArchive<std::fs::File>,
+    platform_id: &str,
+) -> Result<ZipCartridgeMember, String> {
+    match computer_cartridge_formats(platform_id) {
+        Some(formats) => select_single_member_of_formats(archive, formats, &mut 0),
+        None => select_zip_cartridge_member(archive, staging_platform(platform_id), &mut 0),
+    }
+    .map_err(|(_, message)| message)
+}
+
 /// Whether a launch request is for a zipped cartridge, i.e. staging applies:
-/// a `.zip` on a loose-cartridge platform, or an Amiga `.zip` (a floppy game
+/// a `.zip` on a loose-cartridge platform or a home computer with zipped
+/// cartridges ([`computer_cartridge_formats`]), or an Amiga `.zip` (a floppy game
 /// whose IPF disks are staged as one set, `zip_floppy_set`). Arcade, disc
 /// and other platforms' ZIPs are native content and never match.
 pub fn is_zipped_cartridge_request(content: &Path, platform_id: &str) -> bool {
     let platform = staging_platform(platform_id);
+    if crate::floppy_set_stage::is_request(content, platform_id) {
+        return true;
+    }
     content
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
-        && (is_loose_cartridge_platform(platform) || platform == IdentityPlatform::Amiga)
+        && (is_loose_cartridge_platform(platform)
+            || platform == IdentityPlatform::Amiga
+            || computer_cartridge_formats(platform_id).is_some())
 }
 
 /// Whether `zip` holds exactly one ROM member that `platform_id`'s zipped
 /// cartridge staging would accept: `None` when staging does not apply to that
 /// system (not a `.zip`, or not a loose-cartridge platform), otherwise
 /// whether [`select_zip_cartridge_member`] selects a member (also `None` for
-/// an odd ZIP on remote storage, which is not read whole to find out). Reads
-/// only the
+/// an odd ZIP on remote storage, which is not read whole to find out, or a
+/// 7z whose directory is packed). Reads only the
 /// central directory; nothing is decompressed or written.
 pub fn zip_cartridge_member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     if !is_zipped_cartridge_request(zip, platform_id) {
@@ -97,6 +179,10 @@ pub fn zip_cartridge_may_fit(zip: &Path, platform_id: &str) -> bool {
 
 fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     let platform = staging_platform(platform_id);
+    if crate::floppy_set_stage::is_request(zip, platform_id) && crate::floppy_set_stage::is_7z(zip)
+    {
+        return crate::floppy_set_stage::sevenz_fits(zip, platform_id);
+    }
     let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
         return Some(false);
     };
@@ -109,7 +195,10 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
             crate::zip_floppy_set::select_amiga_ipf_disk_set(&mut archive, &mut 0).is_ok(),
         );
     }
-    Some(select_zip_cartridge_member(&mut archive, platform, &mut 0).is_ok())
+    if crate::floppy_set_stage::is_request(zip, platform_id) {
+        return Some(select_floppies(&mut archive, platform_id).is_ok());
+    }
+    Some(select_member(&mut archive, platform_id).is_ok())
 }
 
 /// A zipped cartridge ROM (or a zipped Amiga game's disk set) extracted for
@@ -192,7 +281,21 @@ fn staged_file_name(member_name: &[u8]) -> Option<String> {
             c.is_alphanumeric()
                 || matches!(
                     c,
-                    ' ' | '.' | '_' | '-' | '(' | ')' | '[' | ']' | ',' | '\'' | '&' | '!' | '+'
+                    ' ' | '.'
+                        | '_'
+                        | '-'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | '\''
+                        | '&'
+                        | '!'
+                        | '+'
+                        | '~'
                 )
         });
     safe.then_some(name)
@@ -237,30 +340,34 @@ pub fn stage_zip_cartridge_for_launch_checked(
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|error| refuse(format!("could not re-read the ZIP: {error}")))?;
+    if crate::floppy_set_stage::is_request(zip, platform_hint)
+        && crate::floppy_set_stage::is_7z(zip)
+    {
+        return stage_7z_floppies(zip, platform_hint, &before).map_err(refuse);
+    }
     let mut archive = crate::zip_open::open_zip_for_use(file)
         .map_err(|error| refuse(format!("invalid ZIP: {error}")))?;
-    let mut seen = 0;
     let members = if platform == IdentityPlatform::Amiga {
-        crate::zip_floppy_set::select_amiga_ipf_disk_set(&mut archive, &mut seen)
+        crate::zip_floppy_set::select_amiga_ipf_disk_set(&mut archive, &mut 0)
             .map_err(|(_, message)| refuse(message))?
+    } else if crate::floppy_set_stage::is_request(zip, platform_hint) {
+        select_floppies(&mut archive, platform_hint).map_err(refuse)?
     } else {
-        vec![
-            select_zip_cartridge_member(&mut archive, platform, &mut seen)
-                .map_err(|(_, message)| refuse(message))?,
-        ]
+        vec![select_member(&mut archive, platform_hint).map_err(refuse)?]
     };
-    let dir = tempfile::Builder::new()
-        .prefix("emuwiz-zip-rom-")
-        .tempdir()
-        .map_err(|error| refuse(format!("could not create the private directory: {error}")))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| refuse(format!("could not secure the private directory: {error}")))?;
-    }
+    let dir = private_folder().map_err(refuse)?;
     let mut staged = Vec::with_capacity(members.len());
     for member in &members {
         staged.push(extract_member(&mut archive, member, dir.path()).map_err(refuse)?);
+    }
+    // The name alone does not make a C64 cartridge: a raw ROM dump or another
+    // machine's cartridge is refused before any emulator sees it.
+    if platform_hint == COMMODORE_64
+        && crate::launch::unverified_media::vice_crt_machine(&staged[0]) != Some(COMMODORE_64)
+    {
+        return Err(refuse(
+            "the cartridge inside is not a Commodore 64 cartridge image".into(),
+        ));
     }
     let playlist = if staged.len() > 1 {
         Some(write_disk_playlist(dir.path(), &staged).map_err(refuse)?)
@@ -272,6 +379,83 @@ pub fn stage_zip_cartridge_for_launch_checked(
             "ZIP changed while the ROM was being extracted".into(),
         ));
     }
+    if crate::floppy_set_stage::is_request(zip, platform_hint) {
+        crate::launch::game_working_copy::note_source(dir.path(), zip, platform_hint)
+            .map_err(refuse)?;
+    }
+    let path = staged.swap_remove(0);
+    Ok(StagedCartridge {
+        _backing: Backing::Copy(dir),
+        path,
+        playlist,
+    })
+}
+
+#[cfg(unix)]
+fn private_folder() -> Result<tempfile::TempDir, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .tempdir()
+        .map_err(|error| format!("could not create the private directory: {error}"))?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("could not secure the private directory: {error}"))?;
+    Ok(dir)
+}
+
+/// The disks of a 7z floppy game, staged exactly as a ZIP's are.
+#[cfg(unix)]
+fn stage_7z_floppies(
+    path: &Path,
+    platform_id: &str,
+    before: &StableFileMetadata,
+) -> Result<StagedCartridge, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let length = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if length.len() > crate::zip_floppy_set::MAX_FLOPPY_SET_BYTES {
+        return Err("the archive is larger than one floppy game may be".into());
+    }
+    // Mounted only while its disks are copied out.
+    let mount = crate::archive_mount_stage::mount_briefly(path, before)?;
+    let set = crate::floppy_set_stage::select_mounted(mount.root(), platform_id)?;
+    let dir = private_folder()?;
+    let mut staged = Vec::new();
+    for (member, size) in set {
+        let name = member
+            .file_name()
+            .and_then(|name| staged_file_name(name.as_encoded_bytes()))
+            .ok_or("a disk's file name is not safe to extract")?;
+        let target = dir.path().join(name);
+        let from = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(mount.root().join(&member))
+            .map_err(|error| format!("a disk could not be read: {error}"))?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target)
+            .map_err(|error| format!("could not create the staged disk: {error}"))?;
+        let copied = std::io::copy(&mut from.take(size.saturating_add(1)), &mut out)
+            .map_err(|error| format!("a disk could not be copied: {error}"))?;
+        if copied != size {
+            return Err("a disk is not the size the archive lists".into());
+        }
+        staged.push(target);
+    }
+    drop(mount);
+    if !still_same_file(path, &TrustedRoots::none(), before) {
+        return Err("the archive changed while it was being read".into());
+    }
+    let playlist = if staged.len() > 1 {
+        Some(write_disk_playlist(dir.path(), &staged)?)
+    } else {
+        None
+    };
+    crate::launch::game_working_copy::note_source(dir.path(), path, platform_id)?;
     let path = staged.swap_remove(0);
     Ok(StagedCartridge {
         _backing: Backing::Copy(dir),

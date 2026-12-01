@@ -711,7 +711,7 @@ pub struct CheatStore {
 /// The writer lock; released when dropped (and by the kernel on exit).
 struct Lock(#[allow(dead_code)] File);
 
-fn real_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn real_dir(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_dir() => Ok(()),
         Ok(_) => Err(format!("{} is not a real folder", path.display())),
@@ -1017,6 +1017,14 @@ impl CheatStore {
                     report.refused.push((
                         c.name.clone(),
                         format!("made for {}, which cannot be changed here", c.profile),
+                    ));
+                    continue;
+                }
+                let width = if c.ty == "u16le" { 2 } else { 1 };
+                if width > crate::cheat_finder::write::profile_max_width(&c.profile) {
+                    report.refused.push((
+                        c.name.clone(),
+                        "this machine changes single bytes only".into(),
                     ));
                     continue;
                 }

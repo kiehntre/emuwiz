@@ -2525,7 +2525,22 @@ fn only_allowlisted_core_options_with_fixed_values_are_accepted() {
         CoreOption::from_pair("fuse_machine", "Spectrum 128K"),
         Ok(CoreOption::FuseMachine(FuseMachine::Spectrum128K))
     );
+    // W7: gambatte pinned to the original Game Boy; its other modes refused.
+    assert_eq!(
+        CoreOption::from_pair("gambatte_gb_hwmode", "GB"),
+        Ok(CoreOption::GambatteHwmode(
+            super::session::GambatteHwmode::GameBoy
+        ))
+    );
+    assert_eq!(
+        core_options_text(&[CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap()]).unwrap(),
+        "gambatte_gb_hwmode = \"GB\"\n"
+    );
     for (name, value) in [
+        ("gambatte_gb_hwmode", "Auto"),
+        ("gambatte_gb_hwmode", "GBA"),
+        ("gambatte_gb_hwmode", "GBC"),
+        ("gambatte_gb_hwmode", "gb"),
         // Values the core has, but that are not on the list.
         ("fuse_machine", "Spectrum 128Ke"),
         ("fuse_machine", "Spectrum 48K (NTSC)"),
@@ -2598,6 +2613,34 @@ fn core_options_are_written_to_scratch_once_each() {
             .join("core-options/retroarch-core-options.cfg")
             .exists()
     );
+}
+
+/// Only a Game Boy Color game loses the original Game Boy pin; it is never
+/// written.
+#[test]
+fn the_game_boy_pin_is_for_games_that_are_not_color_games() {
+    let pin = CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap();
+    let mut rom = vec![0u8; 0x8000];
+    rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
+    for (flag, pinned) in [(0x00, true), (0x45, true), (0x80, false), (0xc0, false)] {
+        rom[0x143] = flag;
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("s");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.content = root.path().join("game.gb");
+        std::fs::write(&launch.content, &rom).unwrap();
+        launch.core_options = vec![pin];
+        super::session::prepare(&launch).unwrap();
+        let options = scratch.join("core-options/retroarch-core-options.cfg");
+        assert_eq!(options.exists(), pinned, "{flag:#x}");
+        if pinned {
+            assert_eq!(
+                std::fs::read_to_string(&options).unwrap(),
+                "gambatte_gb_hwmode = \"GB\"\n"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3756,7 +3799,7 @@ fn live_fuse_48k_write_once() {
         let why = refused.unwrap_err();
         assert!(
             why.contains("not the machine the profile was measured on")
-                || why.contains("memory size is not the profile's"),
+                || why.contains("memory size is not the expected one"),
             "{why}"
         );
         assert!(!session.write_lock().is_open());

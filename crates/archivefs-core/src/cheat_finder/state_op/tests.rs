@@ -21,6 +21,15 @@ fn identity() -> SessionIdentity {
     }
 }
 
+fn fact(may_differ: bool) -> MachineFact {
+    MachineFact {
+        address: 0x5cb4,
+        bytes: vec![0xff, 0xff],
+        may_differ,
+        what: "memory size",
+    }
+}
+
 fn canary() -> Canary {
     Canary {
         address: 0,
@@ -59,12 +68,12 @@ fn load_replies(status_after_load: &str, values: [&str; 3]) -> String {
 
 fn load(output: &str) -> (Result<(), StateFailure>, String) {
     let (mut l, stdin, _out) = link(output);
-    let (id, c) = (identity(), canary());
+    let (id, c, f) = (identity(), canary(), fact(false));
     let b = Bound {
         profile_id: TEST_PROFILE,
         identity: &id,
         canary: &c,
-        machine_from_content: false,
+        fact: &f,
     };
     let r = load_state(&mut l, &b, &set(), Duration::from_millis(500));
     (r, sent(l, stdin))
@@ -133,12 +142,12 @@ fn a_save_is_confirmed_by_a_new_settled_file_at_the_exact_slot_path() {
         d.path().join("states").join("Jet Set Willy [cr].state")
     );
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let (id, c) = (identity(), canary());
+    let (id, c, f) = (identity(), canary(), fact(false));
     let b = Bound {
         profile_id: TEST_PROFILE,
         identity: &id,
         canary: &c,
-        machine_from_content: false,
+        fact: &f,
     };
     // RetroArch writes the file a little after SAVE_STATE.
     let p2 = path.clone();
@@ -278,12 +287,12 @@ fn restore(set: &[(u32, u8)], memory: &[u8]) -> (Result<(), StateFailure>, Strin
     }
     out.push_str(PAUSED);
     let (mut l, stdin, _out) = link(&out);
-    let (id, c) = (identity(), canary());
+    let (id, c, f) = (identity(), canary(), fact(false));
     let b = Bound {
         profile_id: TEST_PROFILE,
         identity: &id,
         canary: &c,
-        machine_from_content: false,
+        fact: &f,
     };
     let r = load_state(&mut l, &b, set, Duration::from_millis(500));
     (r, sent(l, stdin))

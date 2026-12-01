@@ -864,6 +864,9 @@ fn a_limited_or_stopped_run_still_counts_every_saved_result_once() {
 
 const KILL_DIR: &str = "EMUWIZ_TEST_REAUDIT_KILL_DIR";
 const KILL_SET: usize = 3;
+/// How many sets one child saves before it only waits to be killed, so that no
+/// child can finish the whole library however late the kill comes.
+const KILL_SETS_PER_CHILD: usize = 2;
 
 /// The child half: only does anything when the parent set [`KILL_DIR`].
 #[test]
@@ -880,8 +883,20 @@ fn kill_child_runs_the_recheck() {
     };
     let plan = plan_reaudit(&f.db, &f.configured()).unwrap();
     std::fs::write(dir.join("child-started"), b"").unwrap();
+    let saved = std::cell::Cell::new(0);
     let report = f
-        .reaudit_with(&plan, KILL_SET, &AtomicBool::new(false), &|_| {})
+        .reaudit_with(&plan, KILL_SET, &AtomicBool::new(false), &|p| {
+            if !matches!(p, ReauditProgress::SetSaved { .. }) {
+                return;
+            }
+            saved.set(saved.get() + 1);
+            if saved.get() == KILL_SETS_PER_CHILD {
+                std::fs::write(dir.join("child-waiting"), b"").unwrap();
+                // Bounded, in case the parent is gone.
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                panic!("the parent never killed this child");
+            }
+        })
         .unwrap();
     assert!(report.stopped.is_none(), "{report:?}");
     std::fs::write(dir.join("child-finished"), b"").unwrap();
@@ -890,6 +905,7 @@ fn kill_child_runs_the_recheck() {
 fn spawn_kill_child(dir: &Path) -> std::process::Child {
     let _ = std::fs::remove_file(dir.join("child-started"));
     let _ = std::fs::remove_file(dir.join("child-finished"));
+    let _ = std::fs::remove_file(dir.join("child-waiting"));
     std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1023,8 +1039,12 @@ fn killing_the_process_at_any_moment_leaves_only_whole_sets_and_a_resumable_libr
     std::fs::remove_file(&copy).unwrap();
     let _ = std::fs::remove_file(dir.join("calibration.sqlite3.recheck.lock"));
 
+    // About two sets' worth of work, so that kills land in hashing, in commits
+    // and between sets. Only a first guess: it is halved whenever a child got
+    // as far as waiting (the timed run above was slow, say on a busy machine).
+    let mut window = full_run.as_micros() as u64 * 2 * KILL_SET as u64 / GAMES as u64;
     let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let (mut kills, mut journals, mut progressed) = (0, 0, 0);
+    let (mut kills, mut waited, mut journals, mut progressed) = (0, 0, 0, 0);
     let mut last = 0;
     for _ in 0..80 {
         if last == GAMES {
@@ -1037,15 +1057,21 @@ fn killing_the_process_at_any_moment_leaves_only_whole_sets_and_a_resumable_libr
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        // Anywhere within about two sets' worth of work, so that kills
-        // land in hashing, in commits and between sets, and most children
-        // are killed before they finish.
-        let window = full_run.as_micros() as u64 * 2 * KILL_SET as u64 / GAMES as u64;
         std::thread::sleep(std::time::Duration::from_micros(seed % window.max(1)));
-        let finished = dir.join("child-finished").exists();
+        let ended = child.try_wait().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        if !finished {
+        // Read after its death, so nothing can change any more.
+        let finished = dir.join("child-finished").exists();
+        assert!(
+            ended.is_none() || finished,
+            "a child ended by itself without finishing: {ended:?}"
+        );
+        if dir.join("child-waiting").exists() {
+            waited += 1;
+            window /= 2;
+        } else if !finished {
+            // Killed while it was working.
             kills += 1;
         }
         if recover_like_the_documented_procedure(&f) {
@@ -1059,7 +1085,7 @@ fn killing_the_process_at_any_moment_leaves_only_whole_sets_and_a_resumable_libr
         last = current;
     }
     eprintln!(
-        "kill test: {kills} kills, {journals} left a rollback journal, {progressed} runs saved sets, {last}/{GAMES} current before the final run"
+        "kill test: {kills} kills while working, {waited} while waiting, {journals} left a rollback journal, {progressed} runs saved sets, {last}/{GAMES} current before the final run"
     );
     assert!(kills >= 5, "the test never interrupted a run ({kills})");
     // The lock died with the process; an ordinary run finishes the rest.

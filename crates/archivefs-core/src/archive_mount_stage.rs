@@ -251,7 +251,7 @@ pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
 }
 
 /// Whether Ratarmount can be run; asked while drawing, so briefly remembered.
-fn ratarmount_installed() -> bool {
+pub(crate) fn ratarmount_installed() -> bool {
     static ANSWER: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
     let answer = ANSWER.get_or_init(Default::default);
     let mut answer = answer
@@ -316,6 +316,12 @@ pub(crate) struct PrivateMount {
 fn leftovers() -> &'static Mutex<HashSet<PathBuf>> {
     static LEFTOVERS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     LEFTOVERS.get_or_init(Default::default)
+}
+
+impl PrivateMount {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 impl Drop for PrivateMount {
@@ -406,6 +412,50 @@ pub fn stage_archive_mount_for_launch(
     )
 }
 
+/// Mounts `archive` read-only for as long as the result is kept, for a file
+/// to be copied out of it. It must still be the file `before` describes.
+pub(crate) fn mount_briefly(
+    archive: &Path,
+    before: &StableFileMetadata,
+) -> Result<PrivateMount, String> {
+    mount_with(
+        archive,
+        before,
+        &RatarmountBackend::new(ratarmount_program()),
+        &mount_base(),
+    )
+}
+
+fn mount_with(
+    archive: &Path,
+    before: &StableFileMetadata,
+    backend: &RatarmountBackend,
+    base: &Path,
+) -> Result<PrivateMount, String> {
+    sweep_unused_mounts(base);
+    let root = tempfile::Builder::new()
+        .prefix(&format!("{MOUNT_PREFIX}{}-", std::process::id()))
+        .tempdir_in(base)
+        .map_err(|e| format!("no private folder could be made: {e}"))?
+        .keep();
+    // The mount table lists real paths.
+    let root = root.canonicalize().unwrap_or(root);
+    let mount = PrivateMount { root };
+    backend
+        .mount_for_play(archive, &mount.root)
+        .and_then(|()| backend.verify_mounted(&mount.root))
+        .map_err(|e| format!("the archive could not be mounted: {e}"))?;
+    // The file checked is the file mounted.
+    let unchanged = open_read_only_regular(archive, &TrustedRoots::none())
+        .ok()
+        .and_then(|file| StableFileMetadata::from_file(&file).ok())
+        .is_some_and(|after| after == *before);
+    if !unchanged {
+        return Err("the archive changed while it was mounted".into());
+    }
+    Ok(mount)
+}
+
 fn stage_with(
     archive: &Path,
     platform_id: &str,
@@ -423,28 +473,8 @@ fn stage_with(
         return Err(StageZipError::NotAccepted);
     }
     let (member, size) = mounted_member(archive, platform_id).map_err(refuse)?;
-    sweep_unused_mounts(base);
-    let root = tempfile::Builder::new()
-        .prefix(&format!("{MOUNT_PREFIX}{}-", std::process::id()))
-        .tempdir_in(base)
-        .map_err(|e| refuse(format!("no private folder could be made: {e}")))?
-        .keep();
-    // The mount table lists real paths.
-    let root = root.canonicalize().unwrap_or(root);
-    let mount = PrivateMount { root };
-    backend
-        .mount_for_play(archive, &mount.root)
-        .and_then(|()| backend.verify_mounted(&mount.root))
-        .map_err(|e| refuse(format!("the archive could not be mounted: {e}")))?;
-    // The file checked is the file mounted, and the game is a plain file
-    // inside the mount (no link can lead out of it).
-    let unchanged = open_read_only_regular(archive, &TrustedRoots::none())
-        .ok()
-        .and_then(|file| StableFileMetadata::from_file(&file).ok())
-        .is_some_and(|after| after == before);
-    if !unchanged {
-        return Err(refuse("the archive changed while it was mounted".into()));
-    }
+    let mount = mount_with(archive, &before, backend, base).map_err(refuse)?;
+    // The game is a plain file inside the mount (no link can lead out of it).
     let path = mount.root.join(&member);
     let inside = path.canonicalize().is_ok_and(|real| real == path)
         && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size);

@@ -174,6 +174,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
+        retroarch_cheat_history: Default::default(),
         recently_played: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
@@ -8444,7 +8445,7 @@ fn dup_games(directory: &Path, count: usize) -> Vec<Game> {
         .collect()
 }
 
-fn drain(
+pub(super) fn drain(
     backend: &super::backend::Backend,
     id: u64,
 ) -> (Vec<activity::JobProgress>, Result<(), String>) {
@@ -11314,6 +11315,37 @@ mod library_files_check {
 mod manual_viewer_app_tests;
 
 // ------------------------------------------------------ History & Undo page
+
+/// W8.1: the existing History page lists the Cheat Finder's RetroArch files.
+#[test]
+fn the_history_page_lists_retroarch_cheat_files_with_undo() {
+    use super::history_retroarch_cheats::{Source, tests as cht};
+    let dir = tempfile::tempdir().unwrap();
+    cht::export(
+        dir.path(),
+        "run-1",
+        5,
+        &[cht::cheat("Level time held", 0xcfe1)],
+    );
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.retroarch_cheat_history.test_source = Some(Source {
+        data_dir: dir.path().join("data"),
+        target_root: Ok(dir.path().join("cheats")),
+        idle: |_| Ok(()),
+    });
+    app.router.current = Route::Section(Section::History);
+    for _ in 0..200 {
+        frame(&context, &mut app, [1280.0, 900.0]);
+        if !app.retroarch_cheat_history.is_loading() && !app.retroarch_cheat_history.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    for expected in ["RetroArch cheat files", "Undo available", "Undo…"] {
+        scroll_to_text(&context, &mut app, [1280.0, 900.0], expected);
+    }
+}
 
 mod history_duckstation_page {
     //! The CURRENT History page shows a DuckStation batch as one operation

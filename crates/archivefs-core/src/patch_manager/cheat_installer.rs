@@ -184,6 +184,15 @@ pub struct CheatInstallOptions {
     pub run_id: String,
     pub started_at_unix_seconds: u64,
     pub catalogue_source: String,
+    /// EXCALIBUR W8: when `Some`, every entry is written into this one
+    /// folder beneath `destination_root` instead of its canonical platform
+    /// folder: RetroArch's per-core game-specific folder
+    /// (`<cheat_database_path>/<core library name>/`, e.g. `Gambatte`,
+    /// measured to be auto-loaded). It must be one plain path component;
+    /// anything else fails the entry closed (`destination_folder_unsafe`).
+    /// Every other check (destination safety, never-replace, journal,
+    /// backup, rollback) is unchanged. `None` everywhere else.
+    pub destination_folder: Option<String>,
 }
 
 pub struct CheatInstallRunOutcome {
@@ -598,6 +607,18 @@ fn install_one_entry(
             "platform hint does not resolve to a known canonical platform",
         );
     };
+    let canonical_platform: &str = match options.destination_folder.as_deref() {
+        None => canonical_platform,
+        Some(folder) if is_plain_folder_name(folder) => folder,
+        Some(_) => {
+            return reject(
+                result,
+                CheatInstallOutcome::FailedUnsafePath,
+                "destination_folder_unsafe",
+                "the destination folder is not one plain folder name",
+            );
+        }
+    };
     // Night Watch D7-02: the written name is derived by the same helper
     // the preview used, so the two can never disagree; a name the helper
     // refuses (control characters, separators) is never written.
@@ -771,6 +792,17 @@ struct WriteAnchor {
     root: PathBuf,
     platform: String,
     file_name: String,
+}
+
+/// W8: one plain path component (no separator, no control character, not
+/// `.` or `..`, not empty, no surrounding spaces).
+fn is_plain_folder_name(folder: &str) -> bool {
+    !folder.is_empty()
+        && folder.trim() == folder
+        && folder != "."
+        && folder != ".."
+        && !folder.contains(['/', '\\'])
+        && !folder.chars().any(char::is_control)
 }
 
 /// Opens the platform directory for writing, creating it when `create` is
