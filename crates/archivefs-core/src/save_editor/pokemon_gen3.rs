@@ -558,18 +558,21 @@ impl Gen3 {
     }
 
     /// The player's name reads as western text. A name that could also be kana
-    /// needs a plain letter, or a first Pokémon that is not Japanese.
+    /// needs a plain letter, or a first Pokémon hatched in a western game.
     fn name_ok(&self, save: &[u8], slot: &Slot) -> bool {
         let name = &save[slot[0]..slot[0] + NAME_BYTES];
         let end = name.iter().position(|byte| *byte == 0xFF).unwrap_or(0);
         let name = &name[..end];
         let kana = name.iter().any(|byte| (0x01..=0xA0).contains(byte));
         let plain = name.iter().any(|byte| (0xBB..=0xEE).contains(byte));
-        let language = (self.party_count(save, slot) > 0).then(|| save[self.mon(slot, 0) + 0x12]);
+        let western = (0..self.party_count(save, slot)).take(1).any(|index| {
+            let at = self.mon(slot, index);
+            // Eggs are marked Japanese everywhere, and not decided by here.
+            save[at + 0x13] & 4 == 0 && matches!(save[at + 0x12], 2..=5 | 7)
+        });
         !name.is_empty()
             && name.iter().all(|byte| letter(*byte).is_some())
-            && language != Some(1)
-            && (!kana || plain || language.is_some())
+            && (!kana || plain || western)
     }
 
     /// The Pokémon's own checksum over its encrypted data.

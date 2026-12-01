@@ -56,7 +56,7 @@ impl std::fmt::Display for CommitError {
                 "a memory card is shared with other games, so EmuWiz only exports an edited copy",
             ),
             Self::NotAccepted => f.write_str(
-                "editing was not fully tested with this release, and replacing its save was not accepted",
+                "this edit was not fully tested, and replacing the save was not accepted",
             ),
             Self::NotARetroArchSave => f.write_str(
                 "EmuWiz can only replace a .srm file in RetroArch's own save folder, because that \
@@ -305,12 +305,12 @@ impl Prepared {
             && self.edited_sha256 == sha256_hex(opened.document.working())
     }
 
-    /// Whether the person still has to accept that this release was not tried.
+    /// Whether the person still has to accept that this was not fully tested.
     pub fn needs_acceptance(&self) -> bool {
         self.unaccepted
     }
 
-    /// The person accepts replacing the save of a release that was not tried.
+    /// The person accepts replacing the save although it was not fully tested.
     pub fn accept(&mut self) {
         self.unaccepted = false;
     }

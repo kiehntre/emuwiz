@@ -310,7 +310,11 @@ pub struct Change {
 }
 
 fn seen(format: &dyn SaveFormat, id: &str) -> bool {
-    !format.unseen().iter().any(|pattern| {
+    seen_in(format.unseen(), id)
+}
+
+fn seen_in(unseen: &[&str], id: &str) -> bool {
+    !unseen.iter().any(|pattern| {
         let (mut want, mut have) = (pattern.split('.'), id.split('.'));
         loop {
             match (want.next(), have.next()) {
@@ -332,6 +336,8 @@ pub struct SaveDocument {
     format: &'static dyn SaveFormat,
     original: Vec<u8>,
     working: Vec<u8>,
+    /// Bytes were typed in directly, which no field's evidence covers.
+    raw: bool,
     /// Opened with wrong checksums; edits wait until they are repaired.
     needs_repair: Option<String>,
     /// The release of the game that wrote it.
@@ -388,6 +394,7 @@ impl SaveDocument {
         Ok(Self {
             format,
             working: bytes.clone(),
+            raw: false,
             original: bytes,
             needs_repair,
             identified,
@@ -512,6 +519,7 @@ impl SaveDocument {
 
     pub fn discard_changes(&mut self) {
         self.working.clone_from(&self.original);
+        self.raw = false;
         if let Probe::Damaged { reason, .. } = self.format.probe(&self.original) {
             self.needs_repair = Some(reason);
         }
@@ -591,7 +599,9 @@ impl SaveDocument {
         let mut next = self.working.clone();
         *next.get_mut(offset).ok_or(EditError::OutsideEditableArea)? = value;
         self.format.repair(&self.original, &mut next);
-        self.accept(next)
+        self.accept(next)?;
+        self.raw = true;
+        Ok(())
     }
 
     fn accept(&mut self, next: Vec<u8>) -> Result<(), EditError> {
@@ -655,13 +665,13 @@ impl SaveDocument {
         if !self.is_changed() {
             return Vec::new();
         }
-        // A damaged original has no values to compare with.
-        let mut changes = match self.format.probe(&self.original) {
-            Probe::Valid => field_changes(
-                self.format,
-                &self.format.fields(&self.original),
-                &self.fields(),
-            ),
+        // A damaged original is compared as it reads once repaired.
+        let mut base = self.original.clone();
+        if !matches!(self.format.probe(&base), Probe::Valid) {
+            self.format.repair(&self.original, &mut base);
+        }
+        let mut changes = match self.format.probe(&base) {
+            Probe::Valid => field_changes(self.format, &self.format.fields(&base), &self.fields()),
             _ => Vec::new(),
         };
         let after = self.format.checksums(&self.working);
@@ -685,7 +695,7 @@ impl SaveDocument {
             label: "Bytes that differ from the original".into(),
             before: "0".into(),
             after: bytes.to_string(),
-            seen: true,
+            seen: !self.raw,
         });
         changes
     }
@@ -696,7 +706,10 @@ pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<C
     if left.info().id != right.info().id {
         return None;
     }
-    Some(field_changes(left.format, &left.fields(), &right.fields()))
+    let mut changes = field_changes(left.format, &left.fields(), &right.fields());
+    // Nothing is edited here.
+    changes.iter_mut().for_each(|change| change.seen = true);
+    Some(changes)
 }
 
 /// Every value that differs, including those only one side has and those

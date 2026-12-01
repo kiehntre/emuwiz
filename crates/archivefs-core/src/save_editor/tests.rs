@@ -1728,13 +1728,15 @@ fn names_typed_in_european_games_are_read_and_kept() {
             "a×[ᴾ",
         ),
     ] {
+        // German letters in the oldest games are kept as they are.
+        let editable = name != "Aäöü";
         let mut document = SaveDocument::open(save.clone()).unwrap();
         let chosen = release::chosen(&document, release);
         document.identify(chosen).unwrap();
         let shown = |document: &SaveDocument| {
             let fields = document.fields();
             let field = fields.into_iter().find(|field| field.id == "name").unwrap();
-            assert!(matches!(field.kind, FieldKind::Text { .. }));
+            assert_eq!(matches!(field.kind, FieldKind::Text { .. }), editable);
             field.value
         };
         assert_eq!(shown(&document), Value::Text(name.into()));
@@ -1746,10 +1748,12 @@ fn names_typed_in_european_games_are_read_and_kept() {
             .filter(|change| !["Checksums", "File"].contains(&change.group.as_str()));
         assert_eq!(values.count(), 1);
         // The same name typed again gives the same bytes.
-        document.discard_changes();
-        document.set("name", &Value::Text("AB".into())).unwrap();
-        document.set("name", &Value::Text(name.into())).unwrap();
-        assert_eq!(shown(&document), Value::Text(name.into()));
+        if editable {
+            document.discard_changes();
+            document.set("name", &Value::Text("AB".into())).unwrap();
+            document.set("name", &Value::Text(name.into())).unwrap();
+            assert_eq!(shown(&document), Value::Text(name.into()));
+        }
     }
     // Kana alone is not a western name, and the checksum is still checked.
     for (name, fine) in [(&[0x01, 0x02][..], false), (&[0xBB, 0x1B], true)] {
@@ -1772,11 +1776,18 @@ fn names_typed_in_european_games_are_read_and_kept() {
 /// with one of them changed takes the extra acceptance.
 #[test]
 fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
-    for format in FORMATS {
-        for pattern in format.unseen() {
+    // Every marked id exists (bags and parties are empty in these saves).
+    for (id, bytes, ..) in all() {
+        let document = open(bytes).unwrap();
+        let fields = document.fields();
+        for pattern in document.format.unseen() {
+            let one = |id: &str| !seen_in(&[*pattern], id);
             assert!(
-                !pattern.starts_with('*') || pattern.contains('.'),
-                "{pattern}"
+                pattern.starts_with("bag.")
+                    || pattern.starts_with("party.")
+                    || pattern.starts_with("block.")
+                    || fields.iter().any(|field| one(&field.id)),
+                "{id}: {pattern}"
             );
         }
     }
@@ -1797,4 +1808,92 @@ fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
     assert!(!document.untried());
     document.set("coins", &number(5)).unwrap();
     assert!(document.untried() && !document.release_untried());
+}
+
+/// A repair first, or bytes typed in directly, do not hide an untested edit.
+#[test]
+fn untested_edits_are_never_hidden() {
+    let (_, bytes, ..) = all()
+        .into_iter()
+        .find(|(id, ..)| *id == "n64-majoras-mask")
+        .unwrap();
+    for damage in [false, true] {
+        let scene = scene();
+        let mut save = bytes.clone();
+        if damage {
+            // One wrong checksum in both copies: a repair is offered.
+            let good = open(bytes.clone()).unwrap().checksums()[0].stored;
+            let words = (good as u16).to_be_bytes();
+            let at: Vec<_> = (0..save.len() - 1)
+                .filter(|at| save[*at..at + 2] == words)
+                .collect();
+            assert!(!at.is_empty());
+            for at in at {
+                save[at] ^= 0x40;
+            }
+        }
+        fs::write(&scene.save, &save).unwrap();
+        let mut opened = commit::read(&scene.save).unwrap();
+        let usa = release::chosen(&opened.document, "usa");
+        opened.document.identify(usa).unwrap();
+        if damage {
+            assert!(opened.document.needs_repair().is_some());
+            opened.document.repair_checksums().unwrap();
+        }
+        assert!(!opened.document.untried());
+        opened.document.set("file1.bank", &number(7)).unwrap();
+        let closed = Says(EmulatorQuiescence::Closed);
+        let found = commit::find(&scene.roots);
+        let prepared = commit::prepare(&opened, &found, &scene.dirs, &closed).unwrap();
+        assert!(prepared.needs_acceptance());
+    }
+    let mut document = SaveDocument::open(red()).unwrap();
+    let usa = release::chosen(&document, "usa");
+    document.identify(usa).unwrap();
+    document.set_byte(0x2600, 1).unwrap();
+    assert!(document.untried() && !document.release_untried());
+    document.discard_changes();
+    assert!(!document.untried());
+}
+
+/// Eggs and Pokémon from Japan do not make a western save Japanese; they only
+/// stop settling a name that could be kana.
+#[test]
+fn the_first_pokemon_settles_only_an_unclear_name() {
+    let with = |name: &[u8], language: u8, flags: u8| {
+        let mut save = emerald();
+        for at in (0..28).map(|sector| sector * 0x1000) {
+            let used = match u16le(&save, at + 0xFF4) {
+                0 => {
+                    put(&mut save, at, name);
+                    0xF2C
+                }
+                1 => {
+                    save[at + 0x234] = 1;
+                    let mon = at + 0x238;
+                    save[mon + 0x12] = language;
+                    save[mon + 0x13] = flags;
+                    save[mon + 0x54] = 5;
+                    put(&mut save, mon + 0x56, &[9, 0, 9, 0]);
+                    0xF80
+                }
+                _ => continue,
+            };
+            let sum = save[at..at + used]
+                .chunks_exact(4)
+                .fold(0u32, |sum, word| sum.wrapping_add(u32le(word, 0)));
+            let sum = (sum >> 16).wrapping_add(sum) as u16;
+            put(&mut save, at + 0xFF6, &sum.to_le_bytes());
+        }
+        SaveDocument::open(save).is_ok()
+    };
+    let (plain, unclear) = ([0xBB, 0xBC, 0xFF], [0x1B, 0x16, 0xFF]);
+    for (language, flags, settles) in [(2, 2, true), (5, 2, true), (1, 2, false), (1, 6, false)] {
+        assert!(with(&plain, language, flags), "{language} {flags}");
+        assert_eq!(
+            with(&unclear, language, flags),
+            settles,
+            "{language} {flags}"
+        );
+    }
 }

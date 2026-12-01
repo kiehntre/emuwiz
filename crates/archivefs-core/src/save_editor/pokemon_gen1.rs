@@ -144,9 +144,9 @@ static RELEASES: [Release; 7] = [
 
 pub(super) struct Gen1;
 
-/// Signs and letters besides A to Z, by byte, that mean the same in every
-/// western game.
-const LETTERS: [(u8, char); 30] = [
+/// Signs and letters besides A to Z, by byte. 0xC0 to 0xC5 are the German
+/// letters, read but not typed: other games may not have them.
+const LETTERS: [(u8, char); 26] = [
     (0x7F, ' '),
     (0x9A, '('),
     (0x9B, ')'),
@@ -154,10 +154,6 @@ const LETTERS: [(u8, char); 30] = [
     (0x9D, ';'),
     (0x9E, '['),
     (0x9F, ']'),
-    (0xBA, 'à'),
-    (0xBB, 'è'),
-    (0xBC, 'é'),
-    (0xBD, 'ù'),
     (0xC0, 'Ä'),
     (0xC1, 'Ö'),
     (0xC2, 'Ü'),
@@ -187,7 +183,7 @@ fn letter(byte: u8) -> Option<char> {
         0x80..=0x99 => char::from(b'A' + (byte - 0x80)),
         0xA0..=0xB9 => char::from(b'a' + (byte - 0xA0)),
         0xF6..=0xFF => char::from(b'0' + (byte - 0xF6)),
-        0xBE | 0xBF | 0xC6..=0xD7 => FOREIGN,
+        0xBA..=0xBF | 0xC6..=0xD7 => FOREIGN,
         _ => LETTERS.iter().find(|(code, _)| *code == byte)?.1,
     })
 }
@@ -200,7 +196,9 @@ fn text(bytes: &[u8]) -> Option<String> {
 fn encode(text: &str) -> Result<Vec<u8>, EditError> {
     let mut out = Vec::new();
     for c in text.chars() {
-        let byte = (0..=0xFF).find(|byte| c != FOREIGN && letter(*byte) == Some(c));
+        let byte = (0..=0xFF)
+            .filter(|byte| !(0xBA..=0xD7).contains(byte))
+            .find(|byte| letter(*byte) == Some(c));
         out.push(byte.ok_or_else(|| {
             EditError::BadText("use only letters, digits and signs these games have".into())
         })?);
@@ -285,7 +283,11 @@ impl SaveFormat for Gen1 {
                 "name",
                 trainer,
                 "Player name",
-                if name(NAME).contains(FOREIGN) {
+                if save[NAME..NAME + 8]
+                    .iter()
+                    .take_while(|byte| **byte != 0x50)
+                    .any(|byte| (0xBA..=0xD7).contains(byte))
+                {
                     FieldKind::ReadOnly
                 } else {
                     FieldKind::Text { max_chars: 7 }

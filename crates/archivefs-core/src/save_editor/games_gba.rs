@@ -395,26 +395,38 @@ macro_rules! sun_party {
             present: |view, slot, who| view[slot.base + 0x50] >> who & 1 != 0,
             items: &[
                 item("level", "Level", $at + 0xF, U8, Kind::Shown),
-                item("max-hp", "Most HP", $at + 0x34, U16, Kind::Number(1, 1999)).then(
-                    |view, base| {
-                        let most = U16.get(view, base + $at + 0x34);
-                        fit(view, base + $at + 0x38, U16, most);
-                    },
-                ),
+                item(
+                    "max-hp",
+                    "Most HP (until worked out again)",
+                    $at + 0x34,
+                    U16,
+                    Kind::Number(1, 1999),
+                )
+                .then(|view, base| {
+                    let most = U16.get(view, base + $at + 0x34);
+                    fit(view, base + $at + 0x38, U16, most);
+                }),
                 item(
                     "hp",
-                    "HP now",
+                    "HP now (until worked out again)",
                     $at + 0x38,
                     U16,
                     Kind::Limited(0, |view, base| U16.get(view, base + $at + 0x34)),
                 ),
-                count("max-pp", "Most PP", $at + 0x36, U16, 1999).then(|view, base| {
+                count(
+                    "max-pp",
+                    "Most PP (until worked out again)",
+                    $at + 0x36,
+                    U16,
+                    1999,
+                )
+                .then(|view, base| {
                     let most = U16.get(view, base + $at + 0x36);
                     fit(view, base + $at + 0x3A, U16, most);
                 }),
                 item(
                     "pp",
-                    "PP now",
+                    "PP now (until worked out again)",
                     $at + 0x3A,
                     U16,
                     Kind::Limited(0, |view, base| U16.get(view, base + $at + 0x36)),
@@ -430,11 +442,13 @@ macro_rules! sun_party {
     };
 }
 
-const SUN_NOTES: &str = "Coins and each party member's health, psynergy and base values. Djinn, \
-                         items, classes and story progress are not changed.";
+const SUN_NOTES: &str = "Coins and each party member's health, psynergy and base values. The game \
+                         works out health, psynergy, attack, defence, agility and luck from the \
+                         base values, and shows the result once equipment, Djinn or level change. \
+                         Djinn, items, classes and story progress are not changed.";
 
 pub(super) static GOLDEN_SUN: Definition = Definition {
-    unseen: &["*.*.base-hp", "*.*.base-pp", "*.*.luck"],
+    unseen: &[],
     info: FormatInfo {
         id: "gba-golden-sun",
         game: "Golden Sun",
@@ -496,7 +510,7 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
 };
 
 pub(super) static GOLDEN_SUN_2: Definition = Definition {
-    unseen: &["*.*.base-hp", "*.*.base-pp", "*.*.luck"],
+    unseen: &[],
     info: FormatInfo {
         id: "gba-golden-sun-lost-age",
         game: "Golden Sun: The Lost Age",
