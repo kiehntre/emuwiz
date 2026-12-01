@@ -307,7 +307,7 @@ fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
     );
 }
 
-/// W7: only a whole header for the original Game Boy (Color flag 0x00) with
+/// W7: only a whole header for the original Game Boy (Color flag clear) with
 /// the Nintendo logo is a game whose values may change.
 #[test]
 fn only_original_game_boy_games_with_the_logo_and_a_whole_header_qualify() {
