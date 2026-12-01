@@ -54,6 +54,7 @@ pub(super) enum EquivalentScan {
 pub(super) struct EquivalentState {
     pub optical: Option<OpticalEquivalentScanReport>,
     pub n64: Option<N64EquivalentScanReport>,
+    pub zips: super::zip_loose_duplicates::State,
     pub job: Option<u64>,
     pub selected: Option<(EquivalentKind, usize)>,
     pub confirm: bool,
@@ -447,7 +448,7 @@ impl App {
     pub(super) fn equivalent_duplicates_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.heading("Same game, different format");
-            ui.label("Finds the same game stored two ways, such as a CUE/BIN set and a CHD, or N64 files with different byte order. EmuWiz only offers a group when the contents are proven to match; nothing is deleted, and History offers Undo when its record proves it is safe.");
+            ui.label("Finds the same game stored two ways, such as a CUE/BIN set and a CHD, N64 files with different byte order, or a ZIP and a loose file (report only). EmuWiz only offers a group when the contents are proven to match; nothing is deleted, and History offers Undo when its record proves it is safe.");
             ui.horizontal_wrapped(|ui| {
                 let idle = self.equiv.job.is_none();
                 for kind in [EquivalentKind::Optical, EquivalentKind::N64] {
@@ -458,6 +459,7 @@ impl App {
                         self.start_equivalent_scan(kind);
                     }
                 }
+                self.zip_loose_button(ui);
                 if !idle {
                     ui.spinner();
                     ui.label("Checking… you can keep browsing.");
@@ -521,6 +523,7 @@ impl App {
             if let Some((examined, views, excluded)) = n64 {
                 self.equivalent_results(ui, EquivalentKind::N64, examined, &views, &excluded);
             }
+            self.zip_loose_section(ui);
         });
         self.equivalent_confirm_window(ui);
     }

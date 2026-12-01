@@ -166,6 +166,12 @@ pub(crate) fn guard_with_index(
             }
         }
     }
+    // A place a missing library entry holds stops only the game going there.
+    let missing_places = if mode_links_files(plan.mode) {
+        HashMap::new()
+    } else {
+        crate::database::organisation_paths::leftover::missing_places(database)
+    };
     let mut blocked = 0;
     for entry in &mut plan.entries {
         if entry.status != OrganisationStatus::Suggested
@@ -192,6 +198,7 @@ pub(crate) fn guard_with_index(
                 &mut saves,
             ),
         };
+        let refusal = refusal.or_else(|| missing_places.get(&entry.destination_path).cloned());
         if let Some(reason) = refusal {
             entry.status = OrganisationStatus::Blocked;
             entry.reason = Some(reason);

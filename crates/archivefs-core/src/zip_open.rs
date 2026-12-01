@@ -476,6 +476,8 @@ pub(crate) mod tests {
         use crate::zip_cartridge_stage::{
             stage_zip_cartridge_for_launch, zip_cartridge_may_fit, zip_cartridge_member_fits,
         };
+        // Other tests count the staged folders.
+        let _serial = crate::launch::execution::tests::staging_serial();
         let mut damaged = cartridge(0, 0);
         damaged[60] ^= 0xFF;
         let mut cut = cartridge(0, 0);

@@ -1026,6 +1026,9 @@ pub fn rollback_organisation_transaction(
         &transaction.transaction_id,
     );
     refuse_to_separate_a_game_from_its_saves(transaction)?;
+    if let Some(reason) = undo_refused_now(transaction, journal_dir) {
+        return Err(reason);
+    }
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);
     // Undo puts a prepared copy's link (and remembered launch choice) back
@@ -1101,6 +1104,87 @@ pub fn rollback_organisation_transaction(
         directories_remaining,
         tombstones,
     })
+}
+
+/// Why an Undo of disc sets has nothing it could put back as the files stand
+/// now, or `None`. Reads file metadata only; changes nothing. An operation an
+/// earlier Undo or Apply left part-way is never judged here: its own recovery
+/// must run.
+pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    if transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            EntryState::Applying | EntryState::RollingBack | EntryState::RollbackFailed
+        )
+    }) {
+        return None;
+    }
+    let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
+    let reason = held.values().next()?;
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .all(|entry| {
+            crate::database::organisation_paths::disc_set_of(entry)
+                .is_some_and(|lead| held.contains_key(&lead))
+        })
+        .then(|| format!("Undo cannot start yet: {reason}."))
+}
+
+/// [`disc_sets_not_ready_to_undo`], and the library's side of it: an Undo the
+/// library would refuse (for a disc set, for any one of its files) stops here,
+/// before the journal is marked as being undone or any file moves.
+///
+/// Judged only while the journal still says what `transaction` does: another
+/// Undo may have finished while this one waited, and then the engine, which
+/// takes the journal's word, decides.
+fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Option<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::database::organisation_paths::{disc_set_of, undo_problems};
+    let path = crate::dat::rename_apply::journal_path(journal_dir, &transaction.transaction_id)?;
+    let on_disk = crate::dat::rename_apply::read_journal(&path).ok()?;
+    let states = |tx: &RenameTransaction| tx.entries.iter().map(|e| e.state).collect::<Vec<_>>();
+    if on_disk.state != transaction.state || states(&on_disk) != states(transaction) {
+        return None;
+    }
+    if let Some(reason) = disc_sets_not_ready_to_undo(transaction) {
+        return Some(reason);
+    }
+    if transaction
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+    {
+        return None;
+    }
+    let problems = undo_problems(transaction);
+    if problems.is_empty() {
+        return None;
+    }
+    let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
+    // Refused only when nothing at all could go back; otherwise the engine
+    // keeps just the sets it cannot move and undoes the rest.
+    let mut first = None;
+    for (index, entry) in transaction.entries.iter().enumerate() {
+        match entry.state {
+            EntryState::RollbackFailed => return None,
+            EntryState::Applied => {}
+            _ => continue,
+        }
+        if let Some(problem) = problems.get(&index) {
+            first.get_or_insert(problem);
+        } else if !disc_set_of(entry).is_some_and(|lead| {
+            held.contains_key(&lead)
+                || problems
+                    .keys()
+                    .any(|other| disc_set_of(&transaction.entries[*other]).as_ref() == Some(&lead))
+        }) {
+            return None;
+        }
+    }
+    first.map(|problem| format!("Undo was not started, so no file was moved: {problem}"))
 }
 
 /// Disc sets an Apply left part-way: some files moved, others did not.
