@@ -41,6 +41,24 @@ fn cue(platform: &'static str, name: &'static str, tracks: &[(&str, usize)]) -> 
     }
 }
 
+/// A Redump-style Dreamcast disc: one file per track, areas in comments.
+pub(crate) fn gd_rom_cue() -> Disc {
+    let mut disc = cue(
+        "Dreamcast",
+        "Tide (USA).cue",
+        &[("MODE1/2352", 2352), ("AUDIO", 2352), ("MODE1/2352", 2352)],
+    );
+    let text = String::from_utf8(disc.files[0].1.clone()).unwrap();
+    let third = text.find("FILE \"Tide (USA) (Track 3)").unwrap();
+    disc.files[0].1 = format!(
+        "REM SINGLE-DENSITY AREA\n{}REM HIGH-DENSITY AREA\n{}",
+        &text[..third],
+        &text[third..]
+    )
+    .into_bytes();
+    disc
+}
+
 /// (folder a person would use, one representative disc)
 pub(crate) fn discs() -> Vec<(&'static str, Disc)> {
     let gdi =
@@ -75,6 +93,7 @@ pub(crate) fn discs() -> Vec<(&'static str, Disc)> {
                 ],
             ),
         ),
+        ("dreamcast", gd_rom_cue()),
         (
             "dreamcast",
             Disc {
@@ -155,7 +174,13 @@ impl Library {
         fs::write(
             &dat,
             format!(
-                r#"<?xml version="1.0"?><datafile><header><name>Discs</name><version>1</version><author>redump.org</author></header><game name="Right Disc">{roms}</game></datafile>"#
+                r#"<?xml version="1.0"?><datafile><header><name>{}</name><version>1</version><author>redump.org</author></header><game name="Right Disc">{roms}</game></datafile>"#,
+                match disc.platform {
+                    "Saturn" => "Sega - Saturn",
+                    "Sega CD" => "Sega - Mega CD &amp; Sega CD",
+                    "PC Engine CD" => "NEC - PC Engine CD &amp; TurboGrafx CD",
+                    _ => "Sega - Dreamcast",
+                }
             ),
         )
         .unwrap();
@@ -217,8 +242,15 @@ fn a_discs_identity_needs_every_file_and_follows_every_file() {
     for (folder, disc) in discs() {
         let mut lib = library(folder, &disc);
         lib.audit(&disc);
-        assert!(lib.verified(), "{folder}");
         let id = lib.rows()[0].id;
+        assert!(
+            lib.verified(),
+            "{folder}: {:?}",
+            lib.database
+                .library_dat_identity_for_item(id, SOURCE)
+                .unwrap()
+                .map(|saved| saved.verification_state)
+        );
         let saved = lib
             .database
             .library_dat_identity_for_item(id, SOURCE)
@@ -242,6 +274,11 @@ fn launch_content_is_the_sheet_only_while_the_disc_is_whole() {
         let sheet = lib.folder.join(disc.sheet);
         let of = || launch_content_ref_for_unmounted(ArchiveKind::DirectGameImage, &sheet).unwrap();
         let content = of();
+        if disc.platform == "Dreamcast" && disc.sheet.ends_with(".cue") {
+            assert_eq!(content.resolved_path, None);
+            assert!(content.provenance.contains("not played yet"));
+            continue;
+        }
         assert_eq!(content.resolved_path.as_ref(), Some(&sheet), "{folder}");
         assert_eq!(content.container, Some(LaunchContainerKind::PlainFile));
         fs::remove_file(lib.folder.join(&disc.files.last().unwrap().0)).unwrap();
@@ -294,6 +331,88 @@ fn an_incomplete_ambiguous_or_foreign_sheet_is_reported_and_not_listed() {
     // The same sheet where no folder names a listed system.
     let (_, saturn) = discs().remove(0);
     assert!(library("3do", &saturn).rows().is_empty());
+}
+
+/// A Dreamcast CUE needs the area markers and the GD-ROM order, a copy kept as
+/// GDI too is one game, and the same sheet elsewhere is not a Dreamcast disc.
+#[test]
+fn a_dreamcast_cue_is_listed_only_as_a_whole_gd_rom() {
+    let listed = |change: &dyn Fn(&mut Disc), folder: &str| {
+        let mut disc = gd_rom_cue();
+        change(&mut disc);
+        let lib = library(folder, &disc);
+        let sheet = lib.folder.join(disc.sheet);
+        lib.rows().iter().any(|r| r.absolute_path == sheet)
+    };
+    let edit = |from: &'static str, to: &'static str| {
+        move |disc: &mut Disc| {
+            let text = String::from_utf8(disc.files[0].1.clone()).unwrap();
+            assert!(text.contains(from));
+            disc.files[0].1 = text.replacen(from, to, 1).into_bytes();
+        }
+    };
+    assert!(listed(&|_| {}, "dreamcast"));
+    assert!(!listed(&edit("REM SINGLE-DENSITY AREA\n", ""), "dreamcast"));
+    assert!(!listed(&edit("REM HIGH-DENSITY AREA\n", ""), "dreamcast"));
+    assert!(!listed(
+        &edit("REM HIGH-DENSITY AREA", "REM SINGLE-DENSITY AREA"),
+        "dreamcast"
+    ));
+    assert!(!listed(
+        &edit("TRACK 02 AUDIO", "TRACK 02 MODE1/2352"),
+        "dreamcast"
+    ));
+    assert!(!listed(
+        &edit("TRACK 03 MODE1/2352", "TRACK 03 AUDIO"),
+        "dreamcast"
+    ));
+    assert!(!listed(
+        &edit(
+            "TRACK 03 MODE1/2352\n    INDEX 01 00:00:00",
+            "TRACK 03 MODE1/2352\n    INDEX 01 00:00:02"
+        ),
+        "dreamcast"
+    ));
+    assert!(!listed(
+        &edit(
+            "REM HIGH-DENSITY AREA",
+            "REM SESSION 02\nREM HIGH-DENSITY AREA"
+        ),
+        "dreamcast"
+    ));
+    assert!(!listed(&|d| d.files[3].1.clear(), "dreamcast"));
+    // Another system's folder decides by its own rules (a Saturn disc may
+    // hold data then audio then data), and none calls it a Dreamcast game.
+    let saturn = library("saturn", &gd_rom_cue());
+    assert!(
+        saturn
+            .rows()
+            .iter()
+            .all(|r| r.platform.as_deref() == Some("Saturn"))
+    );
+    // Kept as GDI and CUE over the same files: the GDI is the one entry.
+    let disc = gd_rom_cue();
+    let mut lib = library("dreamcast", &disc);
+    let gdi = lib.folder.join("Tide (USA).gdi");
+    let mut text = String::from("3\n");
+    for (n, (lba, kind)) in [(0, 4), (600, 0), (45000, 4)].iter().enumerate() {
+        text.push_str(&format!(
+            "{} {lba} {kind} 2352 \"Tide (USA) (Track {}).bin\" 0\n",
+            n + 1,
+            n + 1
+        ));
+    }
+    fs::write(&gdi, text).unwrap();
+    let summary = lib.rescan();
+    assert!(lib.rows().iter().any(|r| r.absolute_path == gdi));
+    assert!(
+        summary
+            .skipped_files
+            .iter()
+            .any(|s| s.path.extension().is_some_and(|e| e == "cue")),
+        "{:?}",
+        summary.skipped_files
+    );
 }
 
 /// An ISO already in the library keeps its entry (and everything recorded on
@@ -371,6 +490,7 @@ fn disc_discovery_report() {
         Lists::new(),
         Lists::new(),
     );
+    let mut other = Lists::new();
     let (mut skipped, mut covered) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     for source in db.list_source_folders().unwrap() {
@@ -432,16 +552,26 @@ fn disc_discovery_report() {
                     continue;
                 }
                 let Some(platform) = crate::disc_sheet_platform(&path, &root, &extension) else {
+                    if ["cue", "gdi"].contains(&extension.as_str()) {
+                        let system =
+                            crate::detect_platform_from_folder_alias_with_match(&path, &root)
+                                .map_or("(no system folder)", |(platform, _)| platform);
+                        other
+                            .entry(format!("{system} .{extension}"))
+                            .or_default()
+                            .push(text);
+                    }
                     continue;
                 };
+                let kind = format!("{platform} .{extension}");
                 match inspect_disc_sheet(&path, platform) {
                     Err(why) => refused
-                        .entry(platform.into())
+                        .entry(kind.clone())
                         .or_default()
                         .push(format!("{text}: {why}")),
                     Ok(files) => {
                         if by_path.contains_key(path.as_path()) {
-                            already.entry(platform.into()).or_default().push(text);
+                            already.entry(kind.clone()).or_default().push(text);
                             continue;
                         }
                         let mut same: Vec<String> = files
@@ -454,11 +584,11 @@ fn disc_discovery_report() {
                         }
                         if !same.is_empty() {
                             twins
-                                .entry(platform.into())
+                                .entry(kind.clone())
                                 .or_default()
                                 .push(format!("{text} ~ {}", same.join(" | ")));
                         }
-                        added.entry(platform.into()).or_default().push(text);
+                        added.entry(kind.clone()).or_default().push(text);
                     }
                 }
             }
@@ -467,6 +597,7 @@ fn disc_discovery_report() {
     let report = serde_json::json!({
         "covered": covered, "not_covered": skipped, "added": added, "already_listed": already,
         "incomplete_or_ambiguous": refused, "possible_duplicates": twins, "track_isos": tracks,
+        "sheets_of_systems_not_listed": other,
     });
     fs::write(&out, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
 }

@@ -245,6 +245,9 @@ fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {
                 extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
             });
         if is_cue {
+            if let Some(reason) = crate::ingestion::disc_sheet::launch_withheld(disc) {
+                return Err(format!("{}: {reason}", disc.display()));
+            }
             crate::ingestion::disc_sheet::inspect_listed_sheet(disc)
                 .map_err(|error| format!("{} is incomplete or unsafe ({error})", disc.display()))?;
         }

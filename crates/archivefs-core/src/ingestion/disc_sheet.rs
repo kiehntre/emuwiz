@@ -17,6 +17,7 @@ fn cue_layout(platform: &str) -> Option<DiscLayout> {
         "PSX" => Some(DiscLayout::PlayStation),
         "Saturn" | "Sega CD" => Some(DiscLayout::DataFirst),
         "PC Engine CD" => Some(DiscLayout::AnyData),
+        "Dreamcast" => Some(DiscLayout::GdRom),
         _ => None,
     }
 }
@@ -53,7 +54,79 @@ pub(crate) fn inspect_disc_sheet(
     }
     // A folder that names no listed system keeps the strictest rule.
     let layout = cue_layout(platform).unwrap_or(DiscLayout::PlayStation);
-    inspect_cue_layout(path, layout).map(|disc| disc.companions)
+    let files = inspect_cue_layout(path, layout)?.companions;
+    if layout == DiscLayout::GdRom {
+        gd_rom_areas(path)?;
+        // The same tracks kept as GDI and CUE are one game; the GDI, which
+        // states where every track lies, is the entry.
+        if let Some(gdi) = gdi_naming(path, &files) {
+            return Err(Ps1CueRefusal::SharedCompanion(gdi));
+        }
+    }
+    Ok(files)
+}
+
+/// Why a sheet that may be listed must not be handed to an emulator yet.
+/// Flycast's readiness check proves a GDI's tracks, not a CUE's, so a
+/// Dreamcast CUE is listed and checked but not offered for Play.
+pub(crate) fn launch_withheld(path: &Path) -> Option<&'static str> {
+    (!is_gdi(path) && platform_above(path) == Some("Dreamcast")).then_some(
+        "Dreamcast CUE discs can be listed and checked but not played yet: Flycast's track check \
+         covers GDI only",
+    )
+}
+
+/// A GD-ROM's two areas, which a CUE states only in comments: tracks 1 and 2
+/// in the single-density area, every later track in the high-density area.
+/// Without them the sheet could be a CD-R copy, which is laid out differently.
+fn gd_rom_areas(path: &Path) -> Result<(), Ps1CueRefusal> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| Ps1CueRefusal::Malformed(error.to_string()))?;
+    let mut tracks = [0u32; 2];
+    let mut marks = [0u32; 2];
+    let mut high = false;
+    let mut misplaced = false;
+    for line in text.lines().map(str::trim) {
+        match line {
+            "REM SINGLE-DENSITY AREA" => {
+                marks[0] += 1;
+                misplaced |= high || tracks != [0, 0];
+            }
+            "REM HIGH-DENSITY AREA" => {
+                marks[1] += 1;
+                high = true;
+            }
+            _ if line.starts_with("REM SESSION") => misplaced = true,
+            _ if line
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("TRACK ")) =>
+            {
+                tracks[usize::from(high)] += 1;
+            }
+            _ => {}
+        }
+    }
+    if marks != [1, 1] || misplaced || tracks[0] != 2 || tracks[1] == 0 {
+        return Err(Ps1CueRefusal::UnsupportedLayout(
+            "it does not mark a Dreamcast GD-ROM's single- and high-density areas, so it may be \
+             another kind of disc"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// An accepted GDI beside `cue` that names any of `files`.
+fn gdi_naming(cue: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    std::fs::read_dir(cue.parent()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|sheet| {
+            is_gdi(sheet)
+                && inspect_gdi(sheet)
+                    .is_ok_and(|named| named.iter().any(|file| files.contains(file)))
+        })
 }
 
 /// Whether `path` is a track of a sheet beside it that `platform` lists as a

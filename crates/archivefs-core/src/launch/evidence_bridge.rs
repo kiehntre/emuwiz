@@ -647,6 +647,16 @@ pub fn launch_content_ref_for_unmounted(
                 .is_some_and(|extension| {
                     extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
                 });
+        if is_cue && let Some(reason) = crate::ingestion::disc_sheet::launch_withheld(archive_path)
+        {
+            return Some(LaunchContentRef {
+                kind: Some(LaunchContentKind::OpticalDisc),
+                container: None,
+                resolved_path: None,
+                requires_mount: false,
+                provenance: format!("{CUE_BIN_REFUSED_PREFIX}{reason}"),
+            });
+        }
         let cue_bin = is_cue && cue_bin_release_ok(archive_path);
         if is_cue && !cue_bin {
             // Say what the inspection found (which track is missing, shared or

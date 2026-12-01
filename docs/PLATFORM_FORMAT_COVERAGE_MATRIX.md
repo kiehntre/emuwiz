@@ -18,7 +18,7 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 | Registered platforms | 89 |
 | PLATFORM × EXTENSION rows | 447 |
 | Strong claims | 108 |
-| Strong claims the plain scan does not store | 5 |
+| Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
 | Platforms claiming no extension | 1 |
 | Registered extensions no platform claims | 7 |

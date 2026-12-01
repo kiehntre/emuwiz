@@ -175,6 +175,11 @@ pub(crate) enum DiscLayout {
     /// Any order, with at least one data track (a PC Engine CD starts with
     /// an audio warning track).
     AnyData,
+    /// A Dreamcast GD-ROM: raw sectors, one file per track, a data and an
+    /// audio track in the single-density area, data first in the
+    /// high-density area. Which tracks lie in which area is the caller's to
+    /// check (`disc_sheet`), since a CUE says it only in comments.
+    GdRom,
 }
 
 /// Inspects one loose PlayStation sheet. Reads only the sheet, its siblings' sheets and
@@ -254,6 +259,31 @@ pub(crate) fn inspect_cue_layout(
             )));
         }
         let first = track.number == layout.tracks[0].number;
+        if layout_rule == DiscLayout::GdRom {
+            let raw = matches!(
+                track.mode,
+                CueTrackMode::Audio | CueTrackMode::Data(CueDataTrackMode::Mode1_2352)
+            );
+            let in_place = match track.number {
+                1 | 3 => track.mode != CueTrackMode::Audio,
+                2 => track.mode == CueTrackMode::Audio,
+                _ => true,
+            };
+            // Track 3 starts exactly at the high-density area.
+            let starts = track.number != 3 || (index_01 == 0 && track.index_00.is_none());
+            if !raw
+                || !in_place
+                || !starts
+                || !track.extra_indexes.is_empty()
+                || track.file_ordinal as usize != index
+            {
+                return Err(Ps1CueRefusal::UnsupportedLayout(format!(
+                    "track {} is not where a Dreamcast GD-ROM keeps that kind of track",
+                    track.number
+                )));
+            }
+            continue;
+        }
         if !play_station {
             if layout_rule == DiscLayout::DataFirst && first && track.mode == CueTrackMode::Audio {
                 return Err(Ps1CueRefusal::UnsupportedLayout(
