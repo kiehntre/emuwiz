@@ -1998,7 +1998,11 @@ mod put_right_by_hand {
                             assert_eq!(set.lib.id(&entry.source_path), id, "{case}");
                         }
                     }
-                    assert_eq!(saved_rows(&set).remove("game_collection_items"), saved, "{case}: the favourite stays with the game");
+                    assert_eq!(
+                        saved_rows(&set).remove("game_collection_items"),
+                        saved,
+                        "{case}: the favourite stays with the game"
+                    );
                 }
             }
         }
