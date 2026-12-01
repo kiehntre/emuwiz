@@ -194,6 +194,54 @@ pub(super) fn find(
     }
 }
 
+/// An Undo was interrupted after its file went back and a scan ran before
+/// recovery: the game's own entry `game` is missing at `from`, and the scan
+/// listed the same file as a new entry at `to`. Inside the caller's
+/// transaction the two become what they would be without that scan (the game
+/// present, the new entry the leftover), so the usual exchange completes the
+/// Undo. Every rule of [`find`] applies to the new entry; `None` when this is
+/// not what happened.
+pub(super) fn scanned_since(
+    c: &Connection,
+    entry: &TransactionEntry,
+    game: i64,
+    from: &Association,
+    to: &Association,
+) -> std::result::Result<Option<Exchange>, String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    let gone: Option<String> = c
+        .query_row(
+            "SELECT last_verified_missing_at FROM archives WHERE id=?1 AND source_folder_id=?2 AND relative_path=?3 AND absolute_path_cached=?4 AND last_verified_missing_at IS NOT NULL",
+            params![game, from.folder, from.relative, from.absolute],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(e)?;
+    let Some(gone) = gone else {
+        return Ok(None);
+    };
+    let [id] = row_ids(c, "archives", "absolute_path_cached", &to.absolute)?[..] else {
+        return Ok(None);
+    };
+    let listed = c
+        .execute(
+            "UPDATE archives SET last_verified_missing_at=?1 WHERE id=?2 AND last_verified_missing_at IS NULL",
+            params![gone, id],
+        )
+        .map_err(e)?;
+    if listed != 1 {
+        return Ok(None);
+    }
+    c.execute(
+        "UPDATE archives SET last_verified_missing_at=NULL WHERE id=?1",
+        [game],
+    )
+    .map_err(e)?;
+    find(c, id, entry, to, game).map(Some).map_err(|why| {
+        format!("an Undo was interrupted and a scan then listed its file as another entry, which cannot be joined to the game: {why}")
+    })
+}
+
 /// The first table holding anything about `id` that a scan did not write.
 /// Read from the database's own schema, so a table added later counts too.
 fn saved_data(c: &Connection, id: i64) -> std::result::Result<Option<String>, String> {

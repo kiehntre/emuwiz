@@ -1953,28 +1953,76 @@ mod put_right_by_hand {
         }
     }
 
+    /// Undo dies after `after` files went back.
+    fn stopped_dead(set: &mut Set, after: usize) {
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(move |count| {
+            assert_ne!(count, after, "stopped dead")
+        })));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(set)));
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+        assert!(stopped.is_err());
+    }
+
     /// EmuWiz stops dead part-way: the library has kept nothing of the set,
-    /// and the next Undo finishes it from the journal.
+    /// and the next Undo finishes it from the journal, also when a scan has
+    /// meanwhile listed the files where they are. Each game keeps its entry.
     #[test]
     fn a_set_interrupted_part_way_is_finished_by_the_next_undo() {
-        for after in [1, 2] {
-            let mut set = moved_set();
-            companion_tags_only(&mut set);
-            let rows = all_rows(&set);
-            crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
-                move |count| assert_ne!(count, after, "stopped dead"),
-            )));
-            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo(&mut set)));
-            crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
-            assert!(stopped.is_err());
-            assert_eq!(all_rows(&set), rows, "the library kept nothing");
-            assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
-            assert!(set.sources.iter().all(|path| path.exists()));
-            for path in &set.sources[1..] {
-                set.lib.id(path);
+        for companion_only in [false, true] {
+            for after in [1, 2, 3] {
+                for scanned in [false, true] {
+                    let case = format!("{companion_only} {after} {scanned}");
+                    let mut set = moved_set();
+                    if companion_only {
+                        companion_tags_only(&mut set);
+                    }
+                    let ids: Vec<i64> = set.tx.entries.iter().map(|e| row_at(&set, e)).collect();
+                    let kept = ids.iter().copied().find(|id| *id != 0).unwrap();
+                    favourite(&set, kept);
+                    let saved = saved_rows(&set).remove("game_collection_items");
+                    let rows = all_rows(&set);
+                    stopped_dead(&mut set, after);
+                    assert_eq!(all_rows(&set), rows, "{case}: the library kept nothing");
+                    if scanned {
+                        scan(&mut set.lib);
+                    }
+                    assert_eq!(
+                        undo(&mut set).unwrap(),
+                        RollbackResult::FullyRolledBack,
+                        "{case}"
+                    );
+                    scan(&mut set.lib);
+                    for (entry, id) in set.tx.entries.iter().zip(ids) {
+                        assert!(entry.source_path.exists(), "{case}");
+                        if id != 0 {
+                            assert_eq!(set.lib.id(&entry.source_path), id, "{case}");
+                        }
+                    }
+                    assert_eq!(saved_rows(&set).remove("game_collection_items"), saved, "{case}: the favourite stays with the game");
+                }
             }
-            assert_eq!(all_rows(&set).len(), rows.len());
         }
+    }
+
+    /// The entry that scan made is never joined to the game once something is
+    /// saved for it: Undo says so, and changes neither entry.
+    #[test]
+    fn a_scanned_entry_with_saved_data_is_not_taken_over() {
+        let mut set = moved_set();
+        let known: Vec<i64> = all_rows(&set).iter().map(|row| row.0).collect();
+        stopped_dead(&mut set, 3);
+        scan(&mut set.lib);
+        for row in all_rows(&set) {
+            if !known.contains(&row.0) {
+                favourite(&set, row.0);
+            }
+        }
+        let rows = all_rows(&set);
+        assert!(rows.len() > known.len(), "the scan made new entries");
+        let refused = format!("{:?}", undo(&mut set));
+        assert!(refused.contains("cannot be joined"), "{refused}");
+        assert_eq!(all_rows(&set), rows);
+        assert!(set.sources.iter().all(|path| path.exists()));
     }
 
     /// 0 for a file the library does not list as a game.

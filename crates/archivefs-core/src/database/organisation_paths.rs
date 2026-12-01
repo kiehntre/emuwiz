@@ -900,6 +900,8 @@ pub(crate) struct CatalogueMove {
     /// Part of an [`UndoHold`]: `commit` records the move in the hold's
     /// transaction, which alone decides whether it is kept.
     held: bool,
+    /// Recovery found that a scan already listed the file where it now is.
+    scanned: bool,
     binding: Binding,
     reverse: bool,
     already: bool,
@@ -984,6 +986,16 @@ impl CatalogueMove {
                 return Err("catalogue source folder changed or is unavailable".into());
             }
         }
+        let (from, to) = if reverse {
+            (&b.new, &b.old)
+        } else {
+            (&b.old, &b.new)
+        };
+        let scanned = if reverse && recovery {
+            leftover::scanned_since(&c, entry, b.archive, from, to)?
+        } else {
+            None
+        };
         let current: (i64,Vec<u8>,Vec<u8>) = c.query_row("SELECT source_folder_id,relative_path,absolute_path_cached FROM archives WHERE id=?1 AND last_verified_missing_at IS NULL",[b.archive],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|e.to_string())?.ok_or_else(|| leftover::not_present(entry, reverse, recovery))?;
         let observed: (Option<i64>, Option<i64>) = c
             .query_row(
@@ -1008,11 +1020,6 @@ impl CatalogueMove {
         if contradictory {
             return Err("audit path belongs to another or unassociated catalogue game".into());
         }
-        let (from, to) = if reverse {
-            (&b.new, &b.old)
-        } else {
-            (&b.old, &b.new)
-        };
         let matches = |a: &Association| {
             current.0 == a.folder && current.1 == a.relative && current.2 == a.absolute
         };
@@ -1030,6 +1037,7 @@ impl CatalogueMove {
         // Anything else at the free path is still a collision.
         let occupants = archive_ids(&c, paths, &free.absolute)?;
         let leftover = match occupants.as_slice() {
+            _ if scanned.is_some() => scanned.clone(),
             [id] if reverse && !recovery => Some(leftover::find(&c, *id, entry, free, b.archive)?),
             [id] if leftover::recorded(entry).is_some() => {
                 let known = leftover::is_recorded(&c, *id, entry, free)?;
@@ -1066,7 +1074,11 @@ impl CatalogueMove {
                 return Err(format!("catalogue {t} path associations changed"));
             }
         }
-        if fingerprint(&c, at)? != b.fingerprint || (leftover.is_none() && fingerprint(&c, free)?) {
+        // A scan that found the game gone from `at` may have dropped its
+        // fingerprint there; the next scan writes it again.
+        if (scanned.is_none() && fingerprint(&c, at)? != b.fingerprint)
+            || (leftover.is_none() && fingerprint(&c, free)?)
+        {
             return Err("catalogue fingerprint path collision or stale association".into());
         }
         if already {
@@ -1087,6 +1099,7 @@ impl CatalogueMove {
         Ok(Self {
             connection: c,
             held: hold.is_some(),
+            scanned: scanned.is_some(),
             binding: b,
             reverse,
             already,
@@ -1118,10 +1131,12 @@ impl CatalogueMove {
             run("SAVEPOINT one_move")?;
             let recorded = self.record();
             if recorded.is_err() {
-                run("ROLLBACK TO one_move")?;
+                // The cause is what is reported, even if SQLite has already
+                // ended the transaction, which keeps nothing.
+                let _ = run("ROLLBACK TO one_move; RELEASE one_move");
+                return recorded;
             }
-            run("RELEASE one_move")?;
-            return recorded;
+            return run("RELEASE one_move");
         }
         self.record()?;
         self.connection
@@ -1341,7 +1356,8 @@ pub(crate) fn begin(
         .map_err(|e| format!("invalid catalogue binding: {e}"))?;
     let opened = CatalogueMove::open(binding, entry, reverse, recovery)?;
     // Only a caller that journals the exchange may start one ([`begin_undo`]).
-    if opened.leftover.is_some() && leftover::recorded(entry).is_none() {
+    // Recovery completes one whose file has already moved.
+    if opened.leftover.is_some() && !opened.scanned && leftover::recorded(entry).is_none() {
         return Err("catalogue absolute path collision".into());
     }
     Ok(Some(opened))
