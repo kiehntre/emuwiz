@@ -1323,9 +1323,11 @@ pub fn prepare(
 }
 
 /// The core options for this content, the session's own copy. A Game Boy
-/// Color game keeps the core's own choice of hardware (it is only searched,
-/// never changed: [`content_is_original_game_boy`]); everything else keeps
-/// every option, also when the header cannot be read.
+/// Color game keeps the core's own choice of hardware, as without this
+/// profile's pin. It is never changed ([`content_is_original_game_boy`]), and
+/// the profile's memory map refuses it today (measured: gambatte reports
+/// 0x0000-0x11fff). Everything else keeps every option, also when the header
+/// cannot be read.
 fn options_for_content(options: &[CoreOption], content: &Path) -> Vec<CoreOption> {
     let mut header = [0u8; 0x150];
     let color = fs::File::open(content)

@@ -2561,8 +2561,8 @@ fn core_options_are_written_to_scratch_once_each() {
     );
 }
 
-/// Only a Game Boy Color game loses the original Game Boy pin, so it still
-/// runs (and can be searched); it is never written.
+/// Only a Game Boy Color game loses the original Game Boy pin; it is never
+/// written.
 #[test]
 fn the_game_boy_pin_is_for_games_that_are_not_color_games() {
     let pin = CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap();
