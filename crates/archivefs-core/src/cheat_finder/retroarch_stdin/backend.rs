@@ -379,8 +379,8 @@ impl RetroArchStdinBackend {
     }
 
     /// The engine's unknown-value scan over single steps: bytes that went up
-    /// by exactly one on every step and did not change while paused with no
-    /// step. The lowest such address is returned.
+    /// by exactly one on every step, from 255 to 0 included, and did not
+    /// change while paused with no step. The lowest such address is returned.
     fn search_witness(
         &mut self,
         search: WitnessSearch,
@@ -414,38 +414,44 @@ impl RetroArchStdinBackend {
         };
         let spec = ScanSpec::new(ValueType::U8);
         let mut previous = snap(self)?;
-        let mut set = initial_scan(&previous, &spec, &InitialScan::Unknown, &limits, &cancel)
-            .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?;
+        let mut sets = vec![
+            initial_scan(&previous, &spec, &InitialScan::Unknown, &limits, &cancel)
+                .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?,
+        ];
+        // The engine compares without wrap-around, so a byte going from 255
+        // to 0 is its own drop of exactly 255. One set per step it happened at.
+        let ticked = Narrow::IncreasedBy(Value::U8(1));
+        let wrapped = Narrow::DecreasedBy(Value::U8(255));
         for _ in 0..search.steps {
             self.frame_advance()?;
             let current = snap(self)?;
-            set = narrow(
-                &set,
-                &previous,
-                &current,
-                &Narrow::IncreasedBy(Value::U8(1)),
-                &limits,
-                &cancel,
-            )
-            .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?;
+            let mut next = Vec::with_capacity(sets.len() + 1);
+            for how in [&ticked, &wrapped] {
+                for set in &sets {
+                    let set = narrow(set, &previous, &current, how, &limits, &cancel)
+                        .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?;
+                    if !set.is_empty() {
+                        next.push(set);
+                    }
+                }
+            }
+            sets = next;
             previous = current;
-            if set.is_empty() {
+            if sets.is_empty() {
                 return Ok(None);
             }
         }
         // Paused, no step: a real frame counter cannot move.
         let still = snap(self)?;
-        set = narrow(
-            &set,
-            &previous,
-            &still,
-            &Narrow::Unchanged,
-            &limits,
-            &cancel,
-        )
-        .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?;
-        Ok(set.iter().next().map(|c| FrameWitness {
-            address: c.address,
+        let mut lowest: Option<u64> = None;
+        for set in &sets {
+            let set = narrow(set, &previous, &still, &Narrow::Unchanged, &limits, &cancel)
+                .map_err(|e| BackendError::Protocol(format!("witness search: {e}")))?;
+            let first = set.iter().next().map(|c| c.address);
+            lowest = lowest.into_iter().chain(first).min();
+        }
+        Ok(lowest.map(|address| FrameWitness {
+            address,
             width: 1,
             order: ByteOrder::Little,
         }))

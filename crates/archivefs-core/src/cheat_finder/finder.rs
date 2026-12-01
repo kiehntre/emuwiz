@@ -2265,6 +2265,12 @@ mod tests {
         assert!(refusal(mgba, Mode::Probe).is_none());
         let r = refusal(mgba, Mode::Find).unwrap();
         assert!(r.contains("not working with the finder yet"), "{r}");
+        // Gambatte is named for original Game Boy games only.
+        assert!(
+            r.contains("For an original Game Boy game, the gambatte core"),
+            "{r}"
+        );
+        assert!(r.contains("Game Boy Color games are not supported"), "{r}");
     }
 
     #[test]
