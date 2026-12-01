@@ -5084,9 +5084,11 @@ fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
             .is_some_and(|archive| {
                 archive.len() > 0
                     && archive.file_names().all(|name| {
-                        Path::new(name)
-                            .extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("rom"))
+                        name.is_ok_and(|name| {
+                            Path::new(name.as_ref())
+                                .extension()
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("rom"))
+                        })
                     })
             })
 }
