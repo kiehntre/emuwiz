@@ -9,9 +9,17 @@ use std::io::Cursor;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\npicture";
 
 #[derive(Default)]
-struct Site(HashMap<String, Vec<u8>>);
+struct Site(HashMap<String, Vec<u8>>, HashMap<String, String>);
 impl ModDownloadBackend for Site {
     fn get(&self, url: &str) -> Result<ModDownloadResponse, ModDownloadFailure> {
+        if let Some(to) = self.1.get(url) {
+            return Ok(ModDownloadResponse {
+                status: 302,
+                content_length: None,
+                location: Some(to.clone()),
+                body: Box::new(Cursor::new(Vec::new())),
+            });
+        }
         let body = self.0.get(url).cloned();
         Ok(ModDownloadResponse {
             status: if body.is_some() { 200 } else { 404 },
@@ -224,6 +232,51 @@ fn a_folder_taken_out_of_sources_stays_out() {
             .contains("turned off")
     );
     assert!(path.is_file(), "nothing moved");
+}
+
+/// Every file below a folder, and whether any holds the text.
+fn holds(dir: &Path, needle: &str) -> bool {
+    fs::read_dir(dir).unwrap().flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            holds(&path, needle)
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        }
+    })
+}
+
+#[test]
+fn a_temporary_signed_address_is_never_kept_or_shown() {
+    let mut w = world(synthetic_media::nes_ines());
+    let root = fs::canonicalize(w._dir.path()).unwrap();
+    let source = w.approved.url().to_string();
+    let rom = w.site.0.remove(&source).unwrap();
+    let signed = "https://files.example.test/a.nes?sig=NOT-A-REAL-SIGNATURE&jwt=NOT-A-REAL-ONE#x";
+    w.site.1.insert(source.clone(), signed.into());
+
+    // A failure says nothing of it either.
+    let error = w.import().unwrap_err();
+    assert!(
+        !error.contains("NOT-A-REAL") && !error.contains("sig="),
+        "{error}"
+    );
+
+    w.site.0.insert(signed.into(), rom);
+    let done = w.import().unwrap();
+    assert_eq!(done.receipt.source_url, source);
+    assert_eq!(done.receipt.served_by, "files.example.test");
+    assert!(!format!("{done:?}").contains("NOT-A-REAL"));
+    assert!(
+        holds(&root, "files.example.test"),
+        "the search reads the receipt"
+    );
+    for secret in ["NOT-A-REAL", "sig=", "jwt="] {
+        assert!(!holds(&root, secret), "{secret}");
+    }
 }
 
 #[test]

@@ -129,6 +129,8 @@ fn only_a_published_file_of_a_free_checked_game_is_allowed() {
         "https://github.com/someone/annalog/releases/download/v1/a.nes",
         "https://github.com.evil.example/mdsteele/annalog/releases/download/v1/a.nes",
         "http://github.com/mdsteele/annalog/releases/download/v1/a.nes",
+        "https://github.com/mdsteele/annalog/releases/download/v1/a.nes?x=1",
+        "https://github.com/mdsteele/annalog/releases/download/v1/a.nes#x",
     ] {
         let mut a = artifact();
         a.acquisition.link_url = Some(elsewhere.into());

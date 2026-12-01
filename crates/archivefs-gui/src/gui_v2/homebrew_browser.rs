@@ -73,6 +73,8 @@ pub(super) struct State {
     installed_keys: BTreeSet<String>,
     /// Waiting for the person to confirm.
     confirm: Option<(String, Change)>,
+    /// The question has been scrolled into view.
+    confirm_shown: bool,
     job: Option<Job>,
     result: Option<(bool, String)>,
     library_changed: bool,
@@ -833,6 +835,7 @@ fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_
         confirm(ui, state, app);
         return;
     }
+    state.confirm_shown = false;
     let busy = app(ui, Ask::Busy).or(state
         .job
         .is_some()
@@ -960,14 +963,19 @@ fn confirm(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
                 "Take out"
             }
         };
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new(action)).clicked() {
+        let buttons = ui.horizontal(|ui| {
+            let yes = egui::Button::new(action).fill(theme::primary_action_fill(ui));
+            if ui.add_enabled(!busy, yes).clicked() {
                 answer = Some(true);
             }
             if ui.button("Cancel").clicked() {
                 answer = Some(false);
             }
         });
+        // Shown once, so the page can still be scrolled.
+        if !std::mem::replace(&mut state.confirm_shown, true) {
+            buttons.response.scroll_to_me(Some(egui::Align::Max));
+        }
     });
     match answer {
         Some(true) => {
@@ -1197,43 +1205,71 @@ mod tests {
         text
     }
 
-    #[test]
-    fn rows_are_stacked_beside_the_details() {
-        let mut state = hub_state();
+    /// Where each text is painted, after the page has settled.
+    fn painted(state: &mut State, height: f32) -> HashMap<String, egui::Pos2> {
+        fn collect(shape: &egui::Shape, out: &mut HashMap<String, egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.entry(t.galley.text().into()).or_insert(t.pos);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
         let context = egui::Context::default();
         crate::gui_v2::readable_style(&context);
         let mut at = HashMap::new();
-        for _ in 0..2 {
+        for frame in 0..60 {
             let output = context.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1280.0, 900.0),
+                        egui::vec2(1280.0, height),
                     )),
+                    time: Some(f64::from(frame) / 30.0),
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         state.hub_started = true;
                         state.open(ui.ctx());
-                        show(ui, &mut state, &mut |_, _| None);
+                        show(ui, state, &mut |_, _| None);
                     });
                 },
             );
-            fn collect(shape: &egui::Shape, out: &mut HashMap<String, egui::Pos2>) {
-                match shape {
-                    egui::Shape::Text(t) => {
-                        out.entry(t.galley.text().into()).or_insert(t.pos);
-                    }
-                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
-                    _ => {}
-                }
-            }
             at.clear();
             for shape in &output.shapes {
                 collect(&shape.shape, &mut at);
             }
         }
+        at
+    }
+
+    #[test]
+    fn the_confirmation_buttons_are_scrolled_into_view() {
+        let mut state = hub_state();
+        state.selected = Some("homebrew-hub/annalog".into());
+        let entry = state
+            .entries
+            .iter()
+            .find(|e| e.title == "Free Game")
+            .unwrap()
+            .clone();
+        let approved = approved(&entry);
+        let change = Change::Add {
+            entry: Box::new(entry.clone()),
+            approved,
+        };
+        state.confirm = Some((entry.key, change));
+        let at = painted(&mut state, 620.0);
+        let y = at["Download and add"].y;
+        assert!(y > 0.0 && y + 20.0 < 620.0, "{y}");
+    }
+
+    #[test]
+    fn rows_are_stacked_beside_the_details() {
+        let mut state = hub_state();
+        let at = painted(&mut state, 900.0);
         let rows: Vec<egui::Pos2> = ["Free Game", "Nova the Squirrel", "Sold Game"]
             .iter()
             .map(|title| at[*title])

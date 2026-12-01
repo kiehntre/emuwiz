@@ -259,11 +259,14 @@ pub fn decide(
             .artifacts
             .iter()
             .any(|a| a.provider_asset_id == artifact.provider_asset_id);
-    let theirs = url
-        .to_ascii_lowercase()
-        .strip_prefix("https://github.com/")
-        .and_then(|rest| rest.strip_prefix(&source.repository.to_ascii_lowercase()))
-        .is_some_and(|rest| rest.starts_with("/releases/download/"));
+    // The stable public address only: nothing signed, and no sign-in.
+    let plain = crate::mod_download_transport::without_secrets(&url) == url;
+    let theirs = plain
+        && url
+            .to_ascii_lowercase()
+            .strip_prefix("https://github.com/")
+            .and_then(|rest| rest.strip_prefix(&source.repository.to_ascii_lowercase()))
+            .is_some_and(|rest| rest.starts_with("/releases/download/"));
     if !published || !theirs {
         return no("This is not a file from a published release. See the developer's page.");
     }

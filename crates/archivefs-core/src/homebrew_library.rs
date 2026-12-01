@@ -26,7 +26,7 @@ use crate::homebrew_acquire::{
     ApprovedDownload, MAX_ROM_BYTES, download, picture_extension, saved_picture,
 };
 use crate::homebrew_artifact::HomebrewProjectId;
-use crate::mod_download_transport::ModDownloadBackend;
+use crate::mod_download_transport::{ModDownloadBackend, without_secrets};
 
 const SCAN_TRIGGER: &str = "homebrew-import";
 /// One import or removal at a time: they share the receipts and gamelists.
@@ -123,7 +123,9 @@ pub struct Receipt {
     pub sha256: String,
     pub size_bytes: u64,
     pub source_url: String,
-    pub final_url: String,
+    /// The site that sent the file. Its address is not kept: it may be a
+    /// temporary one that grants access.
+    pub served_by: String,
     pub page: String,
     pub licence: String,
     pub licence_basis: String,
@@ -197,9 +199,14 @@ pub fn import(
         path: path.clone(),
         sha256: downloaded.sha256.clone(),
         size_bytes: downloaded.size_bytes,
-        source_url: approved.url().into(),
-        final_url: downloaded.provenance.final_url.clone(),
-        page: approved.page().into(),
+        source_url: without_secrets(approved.url()),
+        served_by: downloaded
+            .provenance
+            .payload_hosts
+            .last()
+            .cloned()
+            .unwrap_or_default(),
+        page: without_secrets(approved.page()),
         licence: approved.licence().into(),
         licence_basis: approved.basis().into(),
         evidence: approved.evidence().into(),

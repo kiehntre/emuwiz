@@ -71,7 +71,7 @@ pub const TRUSTED_SOURCES: &[TrustedSource] = &[
         repository_id: 544957441,
         licence: Some("GPL-3.0"),
         evidence: "https://notimplementedlife.itch.io/glaciadungeon",
-        evidence_says: "The developer's page offers the game free and links this repository",
+        evidence_says: "The developer's page has Download buttons for the game, free, and links this repository",
         checked_on: CHECKED,
     },
 ];
