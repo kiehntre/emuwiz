@@ -1200,6 +1200,31 @@ fn a_missing_modified_or_ambiguous_game_keeps_its_originals() {
     kept(&fx, &plan, &[], "cannot be ruled out");
 }
 
+/// A disc's damaged track is not replaced by another disc's identical one,
+/// even when a playlist names both discs.
+#[test]
+fn another_discs_identical_track_never_stands_in() {
+    if !needs_cross() {
+        return;
+    }
+    let (set, plan) = Set::applied(true);
+    let there = &set.fx.dest_dir;
+    let twin = there.join("Other (Track 2).bin");
+    std::fs::write(&twin, &set.content[2]).unwrap();
+    std::fs::write(
+        there.join("Other.cue"),
+        "FILE \"Other (Track 2).bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    std::fs::write(there.join("Both.m3u"), "Quest.cue\nOther.cue\n").unwrap();
+    std::fs::write(set.moved(2), pattern(2352 * 4, 77)).unwrap();
+    let err = plan_release(&set.fx.ctx(), &plan.txn_id).unwrap_err();
+    assert!(err.contains("no file with the content"), "{err}");
+    std::fs::write(set.moved(2), &set.content[2]).unwrap();
+    let release = plan_release(&set.fx.ctx(), &plan.txn_id).unwrap();
+    assert!(release.members().all(|m| *m.destination_path != twin));
+}
+
 /// The kept file (or the original) changing after it was proved, up to the
 /// moment before the unlink, stops the removal.
 #[test]

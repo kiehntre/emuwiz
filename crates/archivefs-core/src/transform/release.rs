@@ -324,8 +324,8 @@ fn game_root(plan: &Plan) -> Result<RootBinding, String> {
     root.ok_or_else(|| "the move has no file".into())
 }
 
-/// Every file the game consists of where it is now: what the sheets (and
-/// single files) with a library row name there.
+/// Every file the moved files' own sheets say the game consists of, where it
+/// is now. See [`files_of`].
 fn current_set(plan: &Plan) -> Result<Vec<PathBuf>, String> {
     let leads: Vec<PathBuf> = plan
         .members()
@@ -335,27 +335,42 @@ fn current_set(plan: &Plan) -> Result<Vec<PathBuf>, String> {
     files_of(&leads)
 }
 
+/// `leads` and everything they name, and the playlist or sheet that names
+/// them, itself only. What such an owner names besides is another game's
+/// file (another disc's identical track must never stand in for this one's).
 fn files_of(leads: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    fn add(path: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("{} cannot be read ({e})", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a plain file", path.display()));
+        }
+        if out.iter().any(|p| p == path) {
+            return Ok(());
+        }
+        out.push(path.to_path_buf());
+        if depth > 0 && crate::game_package::is_descriptor(path) {
+            for named in crate::game_package::descriptor_references(path)? {
+                add(&named, depth - 1, out)?;
+            }
+        }
+        Ok(())
+    }
     let mut resolver = crate::game_package::PackageResolver::new();
     let mut out = Vec::new();
     for lead in leads {
-        // A disc the library lists may belong to a playlist or sheet, which
-        // is then what the game consists of.
-        let mut lead = lead.clone();
+        add(lead, 2, &mut out)?;
+    }
+    for lead in leads {
+        let mut owned = lead.clone();
         for _ in 0..4 {
-            match resolver.owner_of(&lead)? {
-                Some(owner) => lead = owner,
-                None => break,
+            let Some(owner) = resolver.owner_of(&owned)? else {
+                break;
+            };
+            if !out.contains(&owner) {
+                out.push(owner.clone());
             }
-        }
-        let package = resolver.package_of(&lead)?;
-        if matches!(package.shape, crate::game_package::PackageShape::GameFolder) {
-            return Err("a game that is a whole folder is not supported here".into());
-        }
-        for path in package.paths() {
-            if !out.contains(&path) {
-                out.push(path);
-            }
+            owned = owner;
         }
     }
     Ok(out)
