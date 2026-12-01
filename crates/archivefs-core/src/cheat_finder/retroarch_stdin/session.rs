@@ -62,9 +62,10 @@ use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
 use crate::cheat_finder::write::{
-    ActiveEntry, Canary, Order, Refusal, SessionIdentity, SessionState, Span, Value, WriteKind,
-    WriteLock, WriteRequest, content_fixes_48k, may_hold, profile_canary, profile_ram_fact,
-    profile_system,
+    ActiveEntry, Canary, MachineFact, Order, Refusal, SessionIdentity, SessionState, Span, Value,
+    WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_game_boy_color,
+    content_is_original_game_boy, may_hold, profile_canary, profile_content_header,
+    profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
 
@@ -177,23 +178,48 @@ impl FuseMachine {
     }
 }
 
-/// A core option the finder may set. This is the whole allowlist: one
-/// option name, each with a fixed list of values. There is no free text.
+/// W7: gambatte's emulated hardware, pinned to the original Game Boy.
+/// The installed core offers `Auto|GB|GBA` (read from
+/// `gambatte_libretro.so`); only `GB` is allowed. Measured 2026-11-28: a
+/// scratch copy of an original Game Boy game with its header Color flag set
+/// ran Color hardware under `Auto` (blank screen: its palette writes had no
+/// effect) and original hardware under `GB` (drawn as on a Game Boy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GambatteHwmode {
+    GameBoy,
+}
+
+impl GambatteHwmode {
+    pub const ALL: [Self; 1] = [Self::GameBoy];
+
+    /// The core's own value text.
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::GameBoy => "GB",
+        }
+    }
+}
+
+/// A core option the finder may set. This is the whole allowlist: each
+/// option name with a fixed list of values. There is no free text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreOption {
     FuseMachine(FuseMachine),
+    GambatteHwmode(GambatteHwmode),
 }
 
 impl CoreOption {
     pub const fn name(self) -> &'static str {
         match self {
             Self::FuseMachine(_) => "fuse_machine",
+            Self::GambatteHwmode(_) => "gambatte_gb_hwmode",
         }
     }
 
     pub const fn value(self) -> &'static str {
         match self {
             Self::FuseMachine(m) => m.value(),
+            Self::GambatteHwmode(m) => m.value(),
         }
     }
 
@@ -212,8 +238,19 @@ impl CoreOption {
                         FuseMachine::ALL.map(FuseMachine::value).join(", ")
                     )
                 }),
+            "gambatte_gb_hwmode" => GambatteHwmode::ALL
+                .into_iter()
+                .find(|m| m.value() == value)
+                .map(Self::GambatteHwmode)
+                .ok_or_else(|| {
+                    format!(
+                        "core option gambatte_gb_hwmode cannot be {value:?}; allowed: {}",
+                        GambatteHwmode::ALL.map(GambatteHwmode::value).join(", ")
+                    )
+                }),
             _ => Err(format!(
-                "core option {name:?} is not one the finder may set (allowed: fuse_machine)"
+                "core option {name:?} is not one the finder may set (allowed: fuse_machine, \
+                 gambatte_gb_hwmode)"
             )),
         }
     }
@@ -1285,6 +1322,25 @@ pub fn prepare(
     prepare_seeded(launch, read_seed_once(launch.seed_config.as_deref()))
 }
 
+/// The core options for this content, the session's own copy. A Game Boy
+/// Color game keeps the core's own choice of hardware, as without this
+/// profile's pin. It is never changed ([`content_is_original_game_boy`]), and
+/// the profile's memory map refuses it today (measured: gambatte reports
+/// 0x0000-0x11fff). Everything else keeps every option, also when the header
+/// cannot be read.
+fn options_for_content(options: &[CoreOption], content: &Path) -> Vec<CoreOption> {
+    let mut header = [0u8; 0x150];
+    let color = fs::File::open(content)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+        && content_is_game_boy_color(&header);
+    options
+        .iter()
+        .copied()
+        .filter(|o| !(color && matches!(o, CoreOption::GambatteHwmode(_))))
+        .collect()
+}
+
 /// [`prepare`] with the real config already read once.
 fn prepare_seeded(
     launch: &FinderLaunch,
@@ -1361,7 +1417,8 @@ fn prepare_seeded(
     };
     let config = launch.scratch.join("config/retroarch.cfg");
     fs::write(&config, text).map_err(|e| FinderStartError::Config(e.to_string()))?;
-    let options = core_options_text(&launch.core_options).map_err(FinderStartError::Config)?;
+    let options = core_options_text(&options_for_content(&launch.core_options, &content))
+        .map_err(FinderStartError::Config)?;
     if !options.is_empty() {
         let path = launch.scratch.join(CORE_OPTIONS_FILE);
         fs::OpenOptions::new()
@@ -1424,8 +1481,11 @@ struct WriteBinding {
     identity: SessionIdentity,
     canary: Canary,
     profile_id: String,
-    /// The content copy fixed a 48K machine ([`content_fixes_48k`]).
-    machine_from_content: bool,
+    /// The machine fact checked before every write: Spectrum 48K the RAM
+    /// fact (may differ later only when the content copy fixed a 48K
+    /// machine, [`content_fixes_48k`]); Game Boy the session copy's
+    /// cartridge header (W7; must always match).
+    fact: MachineFact,
 }
 
 impl FinderSession {
@@ -1540,16 +1600,12 @@ impl FinderSession {
             return Err("this session's writes are already bound".into());
         }
         match self.read_binding(finder_session, profile_id) {
-            Ok((identity, canary)) => {
-                let machine_from_content = self
-                    .content_copy
-                    .as_deref()
-                    .is_some_and(|p| fs::read(p).is_ok_and(|bytes| content_fixes_48k(p, &bytes)));
+            Ok((identity, canary, fact)) => {
                 self.write_bound = Some(WriteBinding {
                     identity,
                     canary,
                     profile_id: profile_id.to_string(),
-                    machine_from_content,
+                    fact,
                 });
                 Ok(())
             }
@@ -1564,7 +1620,7 @@ impl FinderSession {
         &mut self,
         finder_session: &str,
         profile_id: &str,
-    ) -> Result<(SessionIdentity, Canary), String> {
+    ) -> Result<(SessionIdentity, Canary, MachineFact), String> {
         use super::protocol::{MemoryReply, Request};
         let Some((span, expected)) = profile_canary(profile_id) else {
             return Err("writing is not available for this machine and core".into());
@@ -1602,27 +1658,62 @@ impl FinderSession {
             }
         };
         // Not the ROM alone (owner 2026-11-27): a RAM fact the machine set.
-        let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
-            return Err("writing is not available for this machine and core".into());
+        // W7 Game Boy (owner 2026-11-28): the cartridge header of the
+        // session's own game copy, which must be for the original Game Boy
+        // only; in addition to (never instead of) the GET_STATUS identity
+        // and the logo.
+        let copy = self.content_copy.as_deref().map(|p| (p, fs::read(p)));
+        let fact = if let Some(span) = profile_content_header(profile_id) {
+            let Some((_, Ok(bytes))) = copy else {
+                return Err(
+                    "the session's game copy could not be read, so nothing is written".into(),
+                );
+            };
+            if !content_is_original_game_boy(&bytes) {
+                return Err(
+                    "this is not a game for the original Game Boy (Game Boy Color games are \
+                     not changed here yet), so nothing is written"
+                        .into(),
+                );
+            }
+            MachineFact {
+                address: span.start,
+                bytes: bytes[span.start as usize..span.end as usize].to_vec(),
+                may_differ: false,
+                what: "game header",
+            }
+        } else {
+            let Some((fact_at, fact)) = profile_ram_fact(profile_id) else {
+                return Err("writing is not available for this machine and core".into());
+            };
+            MachineFact {
+                address: fact_at,
+                bytes: fact.to_vec(),
+                may_differ: copy.is_some_and(|(p, r)| r.is_ok_and(|b| content_fixes_48k(p, &b))),
+                what: "memory size",
+            }
         };
+        let (fact_at, fact_bytes) = (fact.address, fact.bytes.clone());
+        let link = self.backend.link_mut();
         link.send(&[Request::ReadCoreMemory {
             address: fact_at,
-            len: fact.len() as u32,
+            len: fact_bytes.len() as u32,
         }])
         .map_err(|e| e.to_string())?;
         match link
             .expect_memory(super::link::BATCH_TIMEOUT, fact_at)
             .map_err(|e| e.to_string())?
         {
-            MemoryReply::Bytes { bytes, .. } if bytes == fact => {}
+            MemoryReply::Bytes { bytes, .. } if bytes == fact_bytes => {}
             MemoryReply::Bytes { bytes, .. } => {
                 return Err(format!(
-                    "this machine's memory size is not the profile's ({fact_at:#x} holds \
-                     {bytes:02x?}), so nothing is written"
+                    "this machine's {} is not the expected one ({fact_at:#x} holds \
+                     {bytes:02x?}), so nothing is written",
+                    fact.what
                 ));
             }
             MemoryReply::Refused { message, .. } => {
-                return Err(format!("the memory size could not be read: {message}"));
+                return Err(format!("the {} could not be read: {message}", fact.what));
             }
         }
         Ok((
@@ -1636,6 +1727,7 @@ impl FinderSession {
                 address: span.start,
                 bytes,
             },
+            fact,
         ))
     }
 
@@ -1718,7 +1810,7 @@ impl FinderSession {
             profile_id: &bound.profile_id,
             identity: &bound.identity,
             canary: &bound.canary,
-            machine_from_content: bound.machine_from_content,
+            fact: &bound.fact,
         };
         let out = state_op::save_state(self.backend.link_mut(), &b, &path, timeout);
         if let Err(StateFailure::Serious { reason, .. }) = &out {
@@ -1756,7 +1848,7 @@ impl FinderSession {
             profile_id: &bound.profile_id,
             identity: &bound.identity,
             canary: &bound.canary,
-            machine_from_content: bound.machine_from_content,
+            fact: &bound.fact,
         };
         let out = state_op::load_state(self.backend.link_mut(), &b, set, timeout);
         if let Err(StateFailure::Serious { reason, .. }) = &out {
@@ -1880,7 +1972,7 @@ impl FinderSession {
             request,
             bound.identity.clone(),
             bound.canary.clone(),
-            bound.machine_from_content,
+            &bound.fact,
             timeout,
         )
     }
@@ -1888,7 +1980,7 @@ impl FinderSession {
     /// Whether the bound content fixed the machine (see
     /// [`content_fixes_48k`]); `None` before binding.
     pub fn write_machine_from_content(&self) -> Option<bool> {
-        self.write_bound.as_ref().map(|b| b.machine_from_content)
+        self.write_bound.as_ref().map(|b| b.fact.may_differ)
     }
 
     /// The session's write lock: open until a failure, never reopened.

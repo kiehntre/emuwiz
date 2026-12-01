@@ -579,6 +579,142 @@ fn a_longer_name_that_starts_the_same_is_another_game_and_is_left_alone() {
     }
 }
 
+/// #575 review: a library that cannot follow the game's Undo, or that another
+/// program holds, never leaves the saves at the other name.
+#[test]
+fn a_library_refusal_keeps_the_game_and_saves_together_on_undo() {
+    for locked in [false, true] {
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let folder = lib.root.join("nes");
+        std::fs::write(folder.join("Zelda.srm"), b"save").unwrap();
+        std::fs::write(folder.join("Zelda.state"), b"state").unwrap();
+        let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+        let missing = |at: Option<&str>| {
+            sql.execute(
+                "UPDATE archives SET last_verified_missing_at=?1 WHERE id=?2",
+                rusqlite::params![at, lib.id],
+            )
+            .unwrap();
+        };
+        if locked {
+            sql.execute_batch("BEGIN IMMEDIATE").unwrap();
+        } else {
+            missing(Some("2026-01-01T00:00:00Z"));
+        }
+        let undo = || {
+            // As History lists it now: an earlier Undo may have changed it.
+            let path = crate::dat::rename_apply::journal_path(
+                &lib.journal(),
+                &outcome.transaction.transaction_id,
+            )
+            .unwrap();
+            let listed = crate::dat::rename_apply::read_journal(&path).unwrap();
+            let mut reopened =
+                super::open_history_transaction_for_undo(&lib.journal(), &listed).unwrap();
+            rollback_organisation_transaction(
+                &mut reopened,
+                &lib.journal(),
+                &no_cancel(),
+                &preview.source_root,
+            )
+            .map(|undo| undo.rollback.result)
+        };
+        let names = ["nes", "srm", "state"];
+        let result = undo();
+        assert!(
+            !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+            "{result:?}"
+        );
+        for name in names {
+            assert!(
+                folder.join(format!("Zelda (USA).{name}")).exists(),
+                "locked={locked} {name}: {result:?}"
+            );
+            assert!(!folder.join(format!("Zelda.{name}")).exists());
+        }
+        if locked {
+            sql.execute_batch("ROLLBACK").unwrap();
+        } else {
+            missing(None);
+        }
+        assert_eq!(undo().unwrap(), RollbackResult::FullyRolledBack);
+        for name in names {
+            assert!(folder.join(format!("Zelda.{name}")).exists());
+        }
+    }
+}
+
+/// #591 thread: a file goes back but its folder cannot be confirmed on disk
+/// (once, or for the rest of the Undo), whichever of the files it is.
+#[test]
+fn an_unconfirmed_file_never_parts_the_game_from_its_saves_on_undo() {
+    use crate::dat::rename_apply::dirsync::{DirSyncEvent, set_test_hook};
+    let names = ["nes", "srm", "state"];
+    for failing in names {
+        for lasting in [false, true] {
+            let case = format!("{failing} lasting={lasting}");
+            let lib = Lib::new("Zelda.nes", Some("nes"));
+            let folder = lib.root.join("nes");
+            std::fs::write(folder.join("Zelda.srm"), b"save").unwrap();
+            std::fs::write(folder.join("Zelda.state"), b"state").unwrap();
+            let preview =
+                preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &none()).unwrap();
+            let outcome =
+                apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+                    .unwrap();
+            let undo = || {
+                let path = crate::dat::rename_apply::journal_path(
+                    &lib.journal(),
+                    &outcome.transaction.transaction_id,
+                )
+                .unwrap();
+                let listed = crate::dat::rename_apply::read_journal(&path).unwrap();
+                let mut reopened =
+                    super::open_history_transaction_for_undo(&lib.journal(), &listed).unwrap();
+                rollback_organisation_transaction(
+                    &mut reopened,
+                    &lib.journal(),
+                    &no_cancel(),
+                    &preview.source_root,
+                )
+                .map(|undo| undo.rollback.result)
+            };
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (fire, old) = (fired.clone(), folder.join(format!("Zelda.{failing}")));
+            set_test_hook(Some(Box::new(move |event| {
+                let first = !fire.get() && old.exists();
+                fire.set(fire.get() || first);
+                if matches!(event, DirSyncEvent::Before(_)) && (first || (lasting && fire.get())) {
+                    return Err(std::io::Error::other("injected"));
+                }
+                Ok(())
+            })));
+            let result = undo();
+            set_test_hook(None);
+            assert!(fired.get(), "{case}: the failure was injected");
+            assert!(
+                !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+                "{case}: {result:?}"
+            );
+            for name in names {
+                assert!(
+                    folder.join(format!("Zelda (USA).{name}")).exists(),
+                    "{case} {name}: {result:?}"
+                );
+                assert!(!folder.join(format!("Zelda.{name}")).exists(), "{case}");
+            }
+            assert_eq!(undo().unwrap(), RollbackResult::FullyRolledBack, "{case}");
+            for name in names {
+                assert!(folder.join(format!("Zelda.{name}")).exists(), "{case}");
+            }
+            assert_eq!(lib.id_at(&lib.game), Some(lib.id), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_save_played_after_the_rename_keeps_the_game_and_saves_together_on_undo() {
     let lib = Lib::new("Zelda.nes", Some("nes"));
@@ -596,6 +732,8 @@ fn a_save_played_after_the_rename_keeps_the_game_and_saves_together_on_undo() {
 
     let mut reopened =
         super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
+    // History still offers Undo, whose answer is the one that applies here.
+    assert_eq!(super::disc_sets_not_ready_to_undo(&reopened), None);
     let error = rollback_organisation_transaction(
         &mut reopened,
         &lib.journal(),

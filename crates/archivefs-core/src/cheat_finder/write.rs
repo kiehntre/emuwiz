@@ -190,8 +190,10 @@ impl Span {
 
 /// Writable RAM for a profile (R4), an EmuWiz allowlist, not RetroArch's
 /// CONST flag. Empty: the profile cannot write. Phase 2 W1 enables the
-/// Spectrum 48K (Fuse) RAM; the Game Boy WRAM bank 0 list is defined for W7
-/// but writing stays off for it ([`profile_may_write`]) until measured.
+/// Spectrum 48K (Fuse) RAM. W7 (owner 2026-11-28) enables the Game Boy
+/// (gambatte) fixed WRAM bank 0, 0xC000-0xCFFF, only: 0xD000-0xDFFF, cartridge
+/// RAM, echo RAM and high RAM stay refused (measured W7: 0xA000 with no
+/// cartridge RAM, 0xE000, 0xFE00 and 0xFF80 are not readable at all).
 ///
 /// A write must lie inside ONE region. Fuse 48K: measured in W1c (ledger
 /// W1C-MEASUREMENTS-20261127.md) as one memory descriptor per 16 KiB page
@@ -234,12 +236,27 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
 pub(crate) const TEST_PROFILE: &str = "test-only-writable";
 
 /// Write is measured [M] and enabled for this profile (R2.2). Only the
-/// Spectrum 48K on Fuse in W1; Game Boy on gambatte follows in W7.
+/// Spectrum 48K on Fuse in W1; Game Boy (original, not Color) on gambatte
+/// in W7 (owner 2026-11-28, measured: see [`profile_content_header`]).
 /// W4 (§7): scratch savestates are offered per core only after a measured
 /// round trip with the verification bytes serialized by the core. Measured
-/// for Fuse 48K (RetroArch 1.21.0, 2026-11-27); nothing else yet.
+/// for Fuse 48K (RetroArch 1.21.0, 2026-11-27); nothing else yet: Game Boy
+/// scratch states stay off (owner 2026-11-28).
 pub fn profile_may_savestate(profile_id: &str) -> bool {
-    profile_may_write(profile_id)
+    #[cfg(test)]
+    if profile_id == TEST_PROFILE {
+        return true;
+    }
+    profile_id == "spectrum-48k-fuse"
+}
+
+/// The widest value a profile may write, in bytes. Game Boy: single bytes
+/// only (owner 2026-11-28; its byte order is not measured).
+pub fn profile_max_width(profile_id: &str) -> u32 {
+    match profile_id {
+        "game-boy-gambatte" => 1,
+        _ => 2,
+    }
 }
 
 pub fn profile_may_write(profile_id: &str) -> bool {
@@ -247,7 +264,7 @@ pub fn profile_may_write(profile_id: &str) -> bool {
     if profile_id == TEST_PROFILE {
         return true;
     }
-    profile_id == "spectrum-48k-fuse"
+    matches!(profile_id, "spectrum-48k-fuse" | "game-boy-gambatte")
 }
 
 /// Read-only bytes whose values prove the memory mapping (R0). Recorded at
@@ -337,10 +354,64 @@ pub fn content_fixes_48k(name: &std::path::Path, bytes: &[u8]) -> bool {
     }
 }
 
+/// W7 (owner 2026-11-28): the cartridge header span whose live bytes must
+/// equal the session's own game copy, at binding and before every write.
+/// It supplements, never replaces, the game identity (GET_STATUS system,
+/// name and CRC) and the logo check. Game Boy: 0x0134-0x014F (title,
+/// Color flag, cartridge type, sizes, header checksum).
+pub fn profile_content_header(profile_id: &str) -> Option<Span> {
+    match profile_id {
+        "game-boy-gambatte" => Some(Span {
+            start: 0x0134,
+            end: 0x0150,
+        }),
+        _ => None,
+    }
+}
+
+/// W7: a Game Boy game for the original Game Boy only, with a whole header
+/// and the Nintendo logo. The Color flag is the top bit of 0x143 (0x80 and
+/// 0xC0 are Color games); below it the byte is 0x00 or the last character of
+/// a 16-character title, which is an original Game Boy game. Colour games are refused for writes: the finder pins
+/// gambatte to Game Boy hardware ([`crate::cheat_finder::retroarch_stdin::session::GambatteHwmode`]),
+/// and the measured contrast (a copy with the flag set ran Color hardware
+/// under Auto, original hardware under the pin) proves the pin, but only
+/// original Game Boy games are enabled.
+pub fn content_is_original_game_boy(bytes: &[u8]) -> bool {
+    bytes.len() >= 0x150
+        && bytes[0x104..0x134] == crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO
+        && bytes[0x143] & 0x80 == 0
+}
+
+/// A whole Game Boy header with the logo and the Color flag (top bit of
+/// 0x143) set. Never true for a file that is not a Game Boy cartridge.
+pub fn content_is_game_boy_color(bytes: &[u8]) -> bool {
+    bytes.len() >= 0x150
+        && bytes[0x104..0x134] == crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO
+        && bytes[0x143] & 0x80 != 0
+}
+
+/// The machine fact checked before every write, kept in the session's
+/// binding (never supplied by a caller): Spectrum 48K the RAM fact
+/// ([`profile_ram_fact`]), which may differ later only when the content
+/// fixed the machine ([`content_fixes_48k`]); Game Boy the cartridge header
+/// of the session's own copy ([`profile_content_header`]), which must
+/// always match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineFact {
+    pub address: u32,
+    pub bytes: Vec<u8>,
+    /// The value may differ once bound (kept as evidence only).
+    pub may_differ: bool,
+    /// For people: what this fact checks.
+    pub what: &'static str,
+}
+
 /// The system name RetroArch's GET_STATUS must report for the profile.
 pub fn profile_system(profile_id: &str) -> Option<&'static str> {
     match profile_id {
         "spectrum-48k-fuse" => Some("zx_spectrum"),
+        "game-boy-gambatte" => Some("game_boy"),
         #[cfg(test)]
         TEST_PROFILE => Some("zx_spectrum"),
         _ => None,
@@ -359,6 +430,16 @@ pub fn profile_canary(profile_id: &str) -> Option<(Span, &'static [u8])> {
                 end: 0x3878,
             },
             &FUSE_48K_CANARY,
+        )),
+        // W7: the whole Nintendo logo in the cartridge header, read live at
+        // binding and in every batch (measured 2026-11-28 on gambatte,
+        // three hardware modes: identical to the game file).
+        "game-boy-gambatte" => Some((
+            Span {
+                start: 0x0104,
+                end: 0x0134,
+            },
+            &crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO,
         )),
         _ => None,
     }
@@ -625,6 +706,9 @@ impl WriteGate<'_> {
         }
         if !profile_may_write(self.profile_id) {
             return refuse("writing is not available for this machine and core yet");
+        }
+        if req.value.width() > profile_max_width(self.profile_id) {
+            return refuse("this machine changes single bytes only");
         }
         if let Value::U16 { order, .. } = req.value
             && self.byte_order != Some(order)

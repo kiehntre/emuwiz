@@ -141,6 +141,7 @@ fn options(
         run_id: run_id.to_string(),
         started_at_unix_seconds: 1_700_000_000,
         catalogue_source: "Fixture Catalogue".to_string(),
+        destination_folder: None,
     }
 }
 
