@@ -666,6 +666,7 @@ mod tests {
         assert_eq!(without_addresses("host not found"), "host not found");
 
         let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("stage")).unwrap();
         let signed = "https://mods.example.test/b.zip?sig=NOT-A-REAL-ONE#z";
         let reply = |status, location: Option<&str>| {
             Ok(ModDownloadResponse {
