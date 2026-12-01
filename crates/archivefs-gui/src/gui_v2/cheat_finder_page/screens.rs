@@ -7,13 +7,14 @@ use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head};
 use super::{
-    Action, Answer, Availability, CANDIDATES_AT, FinderPage, GAME_FOCUS_HINT, GameState,
-    LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder, SETUP_STEPS, Scratch, Screen,
-    UNDO_NOTE, thousands,
+    Action, Answer, Availability, CANDIDATES_AT, FREEZE_NOTE, FinderPage, GAME_FOCUS_HINT,
+    GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder, SETUP_STEPS,
+    STATE_NOTE, Scratch, Screen, UNDO_NOTE, WORKSHOP_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
 use crate::gui_v2::routes::Route;
+use archivefs_core::cheat_finder::script::Seen;
 
 /// The app-wide "Cheat Finder is running" line (see [`App::finder_banner`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +118,8 @@ impl App {
             return;
         }
         // Only a start needs the launch paths; read them fresh then.
-        let paths = matches!(action, Action::Start).then(|| self.finder_launch(ctx, game_id));
+        let paths = matches!(action, Action::Start | Action::PlayWithCheats)
+            .then(|| self.finder_launch(ctx, game_id));
         let repaint = ctx.clone();
         self.mods.finder_act(
             action,
@@ -190,6 +192,13 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             stop_link(ui, page, &mut click);
         }
         Screen::Setup => setup(ui, page, &mut click),
+        Screen::Play => {
+            ui.strong("Play with your saved cheats");
+            game_controls(ui, page, &mut click);
+            ui.label(PLAY_NOTE);
+            ui.weak(GAME_FOCUS_HINT);
+            stop_link(ui, page, &mut click);
+        }
         Screen::Playing => {
             ui.strong("Keep playing");
             game_controls(ui, page, &mut click);
@@ -227,7 +236,10 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             stop_link(ui, page, &mut click);
         }
         Screen::Result => {
-            ui.label(page.game_line());
+            if !page.workshop_open() {
+                // With the panel open, its Pause/Resume row shows this line.
+                ui.label(page.game_line());
+            }
             if page.undone {
                 ui.label(UNDO_NOTE);
             } else if let Some(line) = &page.result_line {
@@ -235,6 +247,10 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             }
             if page.places == Some(0) {
                 ui.label(NONE_LEFT);
+            }
+            if page.workshop_open() {
+                // Pause and resume here, to look at a change.
+                game_controls(ui, page, &mut click);
             }
             ui.weak(GAME_FOCUS_HINT);
             if !page.waiting && primary(ui, "Keep playing") {
@@ -286,9 +302,20 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
     }
     rounds(ui, page, &mut click);
     candidates(ui, page, &mut click);
+    if page.screen == Screen::Play {
+        workshop(ui, page, &mut click);
+        if page.running() && !page.waiting && primary(ui, "Finish and close the game") {
+            click(Action::Close);
+        }
+    }
     advanced(ui, page);
     action
 }
+
+/// W6: said before and during play with saved cheats.
+const PLAY_NOTE: &str = "Tick the cheats to use, pause the game, then press Apply cheats now. \
+    Nothing is applied by itself, and freezes need your consent each session. Progress is kept \
+    only in the temporary copy and is discarded when the game closes.";
 
 fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     match &page.availability {
@@ -311,11 +338,19 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             }
             ui.label(
                 "A separate game window will open. It uses a temporary copy: your real saves \
-                 and settings are not used or changed. Nothing is changed in the game; this \
-                 only looks.",
+                 and settings are not used or changed. Searching only reads memory; a value \
+                 changes only when you choose Set value (Spectrum 48K).",
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                "Or play with your saved cheats for this game (same separate window and \
+                 temporary copy; progress is discarded when the game closes).",
+            );
+            if !page.waiting && ui.button("Play with saved cheats").clicked() {
+                click(Action::PlayWithCheats);
             }
         }
         Availability::ProbeOnly { profile } => {
@@ -487,6 +522,7 @@ fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Actio
     }
     ui.label("Games often store pictures as \"what you see + 1\" or \"minus 1\".");
     ui.label(LIKELY_MATCH);
+    workshop(ui, page, click);
     if page.running() && !page.waiting && primary(ui, "Finish and close the game") {
         click(Action::Close);
     }
@@ -503,4 +539,457 @@ fn advanced(ui: &mut egui::Ui, page: &FinderPage) {
         .show(ui, |ui| {
             ui.monospace(details);
         });
+}
+
+/// W2: Set value, Read again, Restore original, undo, "Did the game
+/// change?", save and saved cheats. Drawn only when the finder said this
+/// session can change values (Spectrum 48K); every button is one finder
+/// command, and every line shown is the finder's own reply.
+/// W4 (§7, §11): one scratch state for this session. Save and Restore need
+/// the game paused; Restore asks first. After a restore that was not
+/// confirmed, only Restore (once more) and Stop are offered.
+fn scratch_state(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    idle: bool,
+    paused: bool,
+    click: &mut impl FnMut(Action),
+) {
+    ui.separator();
+    ui.strong("Scratch state");
+    ui.weak(STATE_NOTE);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                idle && paused && !page.writing_stopped,
+                egui::Button::new("Save scratch state"),
+            )
+            .clicked()
+        {
+            click(Action::SaveState);
+        }
+        let may_restore = page.state_saved.is_some()
+            && !page.waiting
+            && (page.restore_retry || (idle && paused && !page.writing_stopped));
+        if ui
+            .add_enabled(may_restore, egui::Button::new("Restore scratch state…"))
+            .clicked()
+        {
+            click(Action::RestoreState);
+        }
+    });
+    if page.confirm_restore {
+        ui.label(
+            "Go back to the saved state? Everything since the save is undone in the game, and \
+             values changed before it are not put back.",
+        );
+        // Owner 2026-11-28: the W4 limitation is stated before the restore.
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "For now, one restore per session: after it you cannot change values, save or \
+             restore again in this session (searching still works). Start the game again to \
+             change values.",
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!page.waiting, egui::Button::new("Restore"))
+                .clicked()
+            {
+                click(Action::ConfirmRestore);
+            }
+            if ui.button("Cancel").clicked() {
+                click(Action::CancelRestore);
+            }
+        });
+    }
+    if page.restore_retry {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "The game's state is not known. Stop, or try Restore scratch state once more.",
+        );
+    }
+}
+
+fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    match &page.writing {
+        Some(Err(why)) if page.running() => {
+            ui.weak(format!(
+                "Changing values is not available in this session: {why}"
+            ));
+            return;
+        }
+        _ if !page.workshop_open() => return,
+        _ => {}
+    }
+    ui.separator();
+    if page.play {
+        ui.strong("Your saved cheats");
+    } else {
+        ui.strong("Change a value");
+        ui.label(WORKSHOP_NOTE);
+    }
+    if let Some((line, warn)) = &page.workshop_line {
+        if *warn {
+            ui.colored_label(ui.visuals().warn_fg_color, line);
+        } else {
+            ui.label(line);
+        }
+    }
+    if page.writing_stopped {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Changing values is off for the rest of this session.",
+        );
+    }
+    let idle = !page.waiting && !page.writing_stopped;
+    let paused = page.game_state == GameState::Paused;
+    if !page.play {
+        ui.horizontal(|ui| {
+            ui.label("New value:");
+            let mut v = page.set_value.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut v).desired_width(80.0))
+                .changed()
+            {
+                click(Action::SetValueText(v));
+            }
+            if !paused {
+                ui.weak("(pause the game to change a value)");
+            }
+        });
+        for c in &page.candidates {
+            ui.horizontal(|ui| {
+                ui.monospace(&c.address);
+                if ui
+                    .add_enabled(idle && paused, egui::Button::new("Set value"))
+                    .clicked()
+                {
+                    click(Action::SetAt(c.address.clone()));
+                }
+                if ui
+                    .add_enabled(!page.waiting, egui::Button::new("Read again"))
+                    .clicked()
+                {
+                    click(Action::ReadAt(c.address.clone()));
+                }
+                let held = page
+                    .changed
+                    .iter()
+                    .any(|r| r.address == c.address && r.held);
+                if !held
+                    && ui
+                        .add_enabled(idle, egui::Button::new("Freeze at this value"))
+                        .clicked()
+                {
+                    click(Action::FreezeAt(c.address.clone()));
+                }
+            });
+        }
+        ui.weak(FREEZE_NOTE);
+    }
+    if !page.changed.is_empty() {
+        ui.label("Changed in this session:");
+        for row in &page.changed {
+            ui.horizontal(|ui| {
+                ui.monospace(format!(
+                    "{}: original {}, {} {}",
+                    row.address,
+                    row.original,
+                    if row.held { "frozen at" } else { "now" },
+                    row.set.map_or("?".into(), |n| n.to_string())
+                ));
+                if row.held {
+                    if ui
+                        .add_enabled(!page.waiting, egui::Button::new("Unfreeze"))
+                        .clicked()
+                    {
+                        click(Action::UnfreezeAt(row.address.clone()));
+                    }
+                } else if ui
+                    .add_enabled(idle && paused, egui::Button::new("Restore original"))
+                    .clicked()
+                {
+                    click(Action::RestoreAt(row.address.clone()));
+                }
+            });
+        }
+        if ui
+            .add_enabled(
+                idle && paused && page.undo_ready,
+                egui::Button::new("Undo my last change"),
+            )
+            .clicked()
+        {
+            click(Action::UndoWrite);
+        }
+    }
+    if let Some(address) = &page.last_set {
+        let answers = if page.last_freeze {
+            ui.label(format!(
+                "Did the value stay fixed when the game tried to change it? (Play until the \
+                 game would change {address}, for example lose a life, then answer.)"
+            ));
+            [
+                ("Yes, it stayed fixed", Seen::Yes),
+                ("No, it changed", Seen::No),
+                ("Not sure", Seen::Unsure),
+            ]
+        } else {
+            ui.label(format!(
+                "Did the game change after setting {address}? (Resume the game to look.)"
+            ));
+            [
+                ("Yes, it changed", Seen::Yes),
+                ("Nothing changed", Seen::No),
+                ("Not sure", Seen::Unsure),
+            ]
+        };
+        ui.horizontal(|ui| {
+            for (text, seen) in answers {
+                let chosen = page.seen == Some(seen);
+                if ui
+                    .add_enabled(!page.waiting, egui::SelectableLabel::new(chosen, text))
+                    .clicked()
+                {
+                    click(Action::Seen(seen));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            let mut n = page.cheat_name.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut n).desired_width(200.0))
+                .changed()
+            {
+                click(Action::SetCheatName(n));
+            }
+            if ui
+                .add_enabled(
+                    !page.waiting && page.seen == Some(Seen::Yes),
+                    egui::Button::new("Save as a cheat"),
+                )
+                .clicked()
+            {
+                click(Action::SaveCheat);
+            }
+        });
+        if page.seen != Some(Seen::Yes) {
+            ui.weak(if page.last_freeze {
+                "Save is offered only after \"Yes, it stayed fixed\", once the game has tried \
+                 to change the value."
+            } else {
+                "Save is offered only after \"Yes, it changed\"."
+            });
+        }
+    }
+    if !page.play {
+        scratch_state(ui, page, idle, paused, click);
+    }
+    if ui
+        .add_enabled(
+            !page.waiting,
+            egui::Button::new("Show saved cheats for this game"),
+        )
+        .clicked()
+    {
+        click(Action::ShowSaved);
+    }
+    if let Some(saved) = &page.saved {
+        if saved.is_empty() {
+            ui.weak("No cheats are saved for this game.");
+        }
+        let free = !page.waiting;
+        for row in saved {
+            ui.horizontal(|ui| {
+                if page.play && row.playable {
+                    let mut on = row.picked;
+                    if ui
+                        .add_enabled(free, egui::Checkbox::without_text(&mut on))
+                        .changed()
+                    {
+                        click(Action::PickSaved(row.id, on));
+                    }
+                }
+                let words = if row.stage_words.is_empty() {
+                    if row.seen_to_work {
+                        "seen to change the game"
+                    } else {
+                        "memory effect only"
+                    }
+                } else {
+                    row.stage_words.as_str()
+                };
+                if row.imported {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{}. {} ({}; {words})", row.n, row.name, row.label),
+                    );
+                } else {
+                    ui.label(format!("{}. {} ({}; {words})", row.n, row.name, row.label));
+                }
+                let apply = if row.imported { "Try it" } else { "Apply now" };
+                if ui
+                    .add_enabled(idle && paused && row.offered, egui::Button::new(apply))
+                    .clicked()
+                {
+                    click(Action::ApplySaved(row.id));
+                }
+                if ui.add_enabled(free, egui::Button::new("Rename…")).clicked() {
+                    click(Action::RenameSaved(row.id));
+                }
+                if ui.add_enabled(free, egui::Button::new("Export")).clicked() {
+                    click(Action::ExportSaved(Some(row.id)));
+                }
+                if ui.add_enabled(free, egui::Button::new("Delete…")).clicked() {
+                    click(Action::DeleteSaved(row.id));
+                }
+            });
+            if !row.offered {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "    {}",
+                            archivefs_core::cheat_finder::cheat_store::NOT_OFFERED
+                        ),
+                    );
+                    if row.reverify
+                        && ui
+                            .add_enabled(
+                                idle && paused,
+                                egui::Button::new(if row.imported {
+                                    "Verify on this version"
+                                } else {
+                                    "Re-verify on this version"
+                                }),
+                            )
+                            .clicked()
+                    {
+                        click(Action::ReverifySaved(row.id));
+                    }
+                });
+            }
+            if let Some(c) = &row.carried {
+                ui.weak(format!("    The file said (not checked here): {c}"));
+            }
+            if page.renaming.as_ref().is_some_and(|(id, _)| *id == row.id) {
+                ui.horizontal(|ui| {
+                    ui.label("New name:");
+                    let mut t = page
+                        .renaming
+                        .as_ref()
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_default();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut t).desired_width(200.0))
+                        .changed()
+                    {
+                        click(Action::SetRenameText(t));
+                    }
+                    if ui.add_enabled(free, egui::Button::new("Rename")).clicked() {
+                        click(Action::ConfirmRename);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        click(Action::CancelRename);
+                    }
+                });
+                ui.weak("Only the name changes: what it does and how it was proved stay.");
+            }
+            if page.deleting == Some(row.id) {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Delete \"{}\" from this game's saved cheats?", row.name),
+                    );
+                    if ui.add_enabled(free, egui::Button::new("Delete")).clicked() {
+                        click(Action::ConfirmDelete);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        click(Action::CancelDelete);
+                    }
+                });
+            }
+        }
+        if page.play {
+            let any_picked = saved.iter().any(|r| r.picked);
+            if saved.iter().any(|r| r.playable && r.freeze) {
+                let mut consent = page.freeze_consent;
+                if ui
+                    .add_enabled(
+                        free && !page.freeze_consent,
+                        egui::Checkbox::new(
+                            &mut consent,
+                            "Allow freezes this session (best effort: the game can still change \
+                             the value between writes)",
+                        ),
+                    )
+                    .changed()
+                    && consent
+                {
+                    click(Action::AllowFreezes);
+                }
+            }
+            if ui
+                .add_enabled(
+                    idle && paused && any_picked,
+                    egui::Button::new("Apply cheats now"),
+                )
+                .clicked()
+            {
+                click(Action::ApplyPicked);
+            }
+            if !paused {
+                ui.weak("Pause the game to apply cheats.");
+            }
+        }
+        if !saved.is_empty() {
+            ui.weak(
+                "Saved cheats are never applied by themselves. An imported cheat is only a \
+                 candidate: Try it, then answer; only a yes verifies it.",
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("File:");
+            let mut f = page.file_text.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut f).desired_width(320.0))
+                .changed()
+            {
+                click(Action::SetFileText(f));
+            }
+            if ui.add_enabled(free, egui::Button::new("Choose…")).clicked() {
+                let mut dialog = rfd::FileDialog::new().add_filter("EmuWiz cheats", &["json"]);
+                if let Some(dir) = export_folder() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(p) = dialog.save_file() {
+                    click(Action::SetFileText(p.display().to_string()));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(free && !saved.is_empty(), egui::Button::new("Export all"))
+                .clicked()
+            {
+                click(Action::ExportSaved(None));
+            }
+            if ui.add_enabled(free, egui::Button::new("Import")).clicked() {
+                click(Action::ImportFile);
+            }
+        });
+        ui.weak(
+            "Export writes a new file (an existing one is never replaced), never inside a game \
+             library folder; a file name alone goes to EmuWiz's cheat export folder. Imported \
+             cheats start as \"imported, not verified here\" and are never applied by \
+             themselves.",
+        );
+    }
+}
+
+/// W5: the dedicated export folder, for the file dialog's starting place.
+fn export_folder() -> Option<std::path::PathBuf> {
+    let root = archivefs_core::cheat_finder::cheat_store::CheatStore::default_root().ok()?;
+    archivefs_core::cheat_finder::cheat_store::default_export_dir(&root).ok()
 }
