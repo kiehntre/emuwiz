@@ -84,9 +84,7 @@ impl App {
                 super::host_diagnostics::show(ui, &mut self.tools.host_diagnostics)
             }
             ToolPage::NetplayPreview => super::netplay_preview::show(ui, &mut self.tools.netplay),
-            ToolPage::HomebrewBrowser => {
-                super::homebrew_browser::show(ui, &mut self.tools.homebrew_browser)
-            }
+            ToolPage::HomebrewBrowser => self.homebrew_page(ui),
             ToolPage::AlternativeProviders => super::alternative_provider_preview::show(
                 ui,
                 &mut self.tools.alternative_provider_preview,

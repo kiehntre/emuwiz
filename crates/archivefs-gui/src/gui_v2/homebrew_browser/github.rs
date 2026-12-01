@@ -1,28 +1,38 @@
 //! Explicit, user-triggered GitHub Releases lookup for a repository the user
 //! names (or that a catalogue entry's own source link names). Metadata only:
 //! the existing provider performs bounded GETs to api.github.com and never
-//! fetches an asset. Nothing here downloads, installs or runs anything.
+//! fetches an asset.
 
-use super::view::{self, Entry};
+use super::view::{self, Entry, FileOffer};
 use archivefs_core::homebrew_github::{
     GithubEnumerationOutcome, GithubProviderError, GithubReleasePolicy, GithubReleasesProvider,
     GithubRepositoryRef, GithubTransport, UreqGithubTransport,
 };
 use std::sync::mpsc::{self, Receiver};
 
+pub(super) struct Found {
+    pub entry: Entry,
+    /// For a lookup made from a catalogue entry: that entry's developer files.
+    pub developer: Option<(String, Vec<FileOffer>)>,
+}
+
 pub(super) struct Pending {
     pub repository: String,
-    pub receiver: Receiver<Result<Entry, String>>,
+    pub receiver: Receiver<Result<Found, String>>,
 }
 
 /// Starts one lookup on a worker thread. The caller decides when; this is
 /// never invoked from a render path without a click.
-pub(super) fn start(repository: String, context: &eframe::egui::Context) -> Pending {
+pub(super) fn start(
+    repository: String,
+    from: Option<Entry>,
+    context: &eframe::egui::Context,
+) -> Pending {
     let (tx, rx) = mpsc::channel();
     let context = context.clone();
     let name = repository.clone();
     crate::gui_v2::backend::spawn_worker(move || {
-        let _ = tx.send(lookup(UreqGithubTransport::new(), &name));
+        let _ = tx.send(lookup(UreqGithubTransport::new(), &name, from.as_ref()));
         context.request_repaint();
     });
     Pending {
@@ -31,7 +41,11 @@ pub(super) fn start(repository: String, context: &eframe::egui::Context) -> Pend
     }
 }
 
-pub(super) fn lookup<T: GithubTransport>(transport: T, repository: &str) -> Result<Entry, String> {
+pub(super) fn lookup<T: GithubTransport>(
+    transport: T,
+    repository: &str,
+    from: Option<&Entry>,
+) -> Result<Found, String> {
     let reference = GithubRepositoryRef::parse(repository.trim()).map_err(|e| e.to_string())?;
     let provider =
         GithubReleasesProvider::with_transport(transport, GithubReleasePolicy::default());
@@ -48,7 +62,13 @@ pub(super) fn lookup<T: GithubTransport>(transport: T, repository: &str) -> Resu
                     .provenance
                     .push("The repository has no published releases with assets.".into());
             }
-            Ok(entry)
+            let developer = from.map(|from| {
+                (
+                    from.key.clone(),
+                    view::developer_offers(from, &found.repository, &found.listings),
+                )
+            });
+            Ok(Found { entry, developer })
         }
         Ok(GithubEnumerationOutcome::NotModified) => {
             Err("GitHub reported no change; nothing new to show.".into())
@@ -135,7 +155,11 @@ mod tests {
     #[test]
     fn lookup_shows_version_platform_licence_and_only_requests_metadata() {
         let (transport, urls) = fake(None);
-        let entry = lookup(transport, "owner/demo").unwrap();
+        let entry = lookup(transport, "owner/demo", None).unwrap().entry;
+        assert!(
+            !entry.can_download(),
+            "a typed repository is not permission"
+        );
         assert_eq!(entry.title, "owner/demo");
         assert_eq!(entry.releases[0].label, "v1.2");
         assert!(entry.releases[0].builds[0].starts_with("demo.gba"));
@@ -156,29 +180,66 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_records_the_repository_gets_the_developers_files() {
+        let entry = |repository: &str| {
+            let hub = archivefs_core::homebrew_hub::HubCatalogue::from_response(
+                &json!({"results": 1, "entries": [{"slug": "g", "title": "G", "platform": "GBA",
+                    "typetag": "game", "basepath": "database-gba", "repository": repository,
+                    "files": [{"filename": "g.gba"}], "screenshots": []}]}),
+                1,
+            )
+            .unwrap();
+            view::from_hub(hub.entries().next().unwrap())
+        };
+        let files = |repository: &str| {
+            let from = entry(repository);
+            let (key, files) = lookup(fake(None).0, "owner/demo", Some(&from))
+                .unwrap()
+                .developer
+                .unwrap();
+            assert_eq!(key, from.key);
+            files
+        };
+        let allowed = |files: &[FileOffer]| {
+            files.iter().any(|f| {
+                matches!(
+                    f.decision,
+                    archivefs_core::homebrew_acquire::Decision::Allowed(_)
+                )
+            })
+        };
+        let theirs = files("https://github.com/Owner/Demo");
+        assert!(allowed(&theirs));
+        assert_eq!(theirs[0].release.as_deref(), Some("v1.2"));
+        assert!(!allowed(&files("https://github.com/other/demo")));
+    }
+
+    #[test]
     fn invalid_repository_is_rejected_before_any_request() {
         let (transport, urls) = fake(None);
-        assert!(lookup(transport, "not a repo").is_err());
+        assert!(lookup(transport, "not a repo", None).is_err());
         assert!(urls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn network_and_rate_limit_failures_are_reported_plainly() {
         let (transport, _) = fake(Some(|| GithubProviderError::Transport("offline".into())));
-        let error = lookup(transport, "owner/demo").unwrap_err();
+        let error = lookup(transport, "owner/demo", None).err().unwrap();
         assert!(error.contains("could not be reached") && error.contains("offline"));
         let (transport, _) = fake(Some(|| GithubProviderError::RateLimited {
             reset_unix: Some(7),
         }));
         assert!(
-            lookup(transport, "owner/demo")
-                .unwrap_err()
+            lookup(transport, "owner/demo", None)
+                .err()
+                .unwrap()
                 .contains("rate limit")
         );
         let (transport, _) = fake(Some(|| GithubProviderError::NotFound));
         assert!(
-            lookup(transport, "owner/demo")
-                .unwrap_err()
+            lookup(transport, "owner/demo", None)
+                .err()
+                .unwrap()
                 .contains("not found")
         );
     }

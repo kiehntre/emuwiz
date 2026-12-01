@@ -1,0 +1,259 @@
+use super::*;
+use crate::homebrew_acquire::{Decision, HomebrewKind, Offer, decide};
+use crate::homebrew_hub::HubCatalogue;
+use crate::mod_download_transport::{ModDownloadFailure, ModDownloadResponse};
+use crate::synthetic_media;
+use std::collections::HashMap;
+use std::io::Cursor;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\npicture";
+
+#[derive(Default)]
+struct Site(HashMap<String, Vec<u8>>);
+impl ModDownloadBackend for Site {
+    fn get(&self, url: &str) -> Result<ModDownloadResponse, ModDownloadFailure> {
+        let body = self.0.get(url).cloned();
+        Ok(ModDownloadResponse {
+            status: if body.is_some() { 200 } else { 404 },
+            content_length: body.as_ref().map(|b| b.len() as u64),
+            location: None,
+            body: Box::new(Cursor::new(body.unwrap_or_default())),
+        })
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    paths: HomebrewPaths,
+    target: LibraryTarget,
+    site: Site,
+    project: HomebrewProjectId,
+    approved: ApprovedDownload,
+    details: ImportDetails,
+}
+
+/// A hub with one NES game, and an empty EmuWiz profile.
+fn world(rom: Vec<u8>) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (data, config) = (root.join("data"), root.join("config"));
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(root.join("mnt")).unwrap();
+    let target = LibraryTarget {
+        config: config.join("config.toml"),
+        database: data.join("library.sqlite3"),
+    };
+    fs::write(
+        &target.config,
+        format!(
+            "source_folders = []\nmount_root = {:?}\nratarmount_bin = \"ratarmount\"\n",
+            root.join("mnt")
+        ),
+    )
+    .unwrap();
+    let hub = HubCatalogue::from_response(
+        &serde_json::json!({"results": 1, "entries": [{
+            "slug": "croom", "title": "Concentration: Room / <b>", "developer": "Damian & Co",
+            "platform": "NES", "typetag": "game", "gameLicense": "GPL-3.0-or-later",
+            "basepath": "database-nes", "date": "2010-03-04", "description": "Find <pairs>.",
+            "files": [{"filename": "croom.nes", "default": true}], "screenshots": ["t.png"]}]}),
+        1,
+    )
+    .unwrap();
+    let entry = hub.entries().next().unwrap().clone();
+    let artifact = &entry.listing.artifacts[0];
+    let Decision::Allowed(approved) = decide(Offer::Hub, HomebrewKind::Free, artifact) else {
+        panic!("not allowed")
+    };
+    let mut site = Site::default();
+    site.0.insert(approved.url().into(), rom);
+    site.0
+        .insert(entry.details.picture_urls[0].clone(), PNG.to_vec());
+    World {
+        paths: HomebrewPaths::under(&data),
+        target,
+        site,
+        project: entry.project.id.clone(),
+        approved,
+        details: ImportDetails {
+            title: entry.project.title.clone(),
+            developer: entry.details.developers.first().cloned(),
+            description: entry.details.description.clone(),
+            released: entry.details.released.clone(),
+            picture_urls: entry.details.picture_urls.clone(),
+        },
+        _dir: dir,
+    }
+}
+
+impl World {
+    fn import(&self) -> Result<Imported, String> {
+        import(
+            &self.paths,
+            &self.target,
+            &self.project,
+            &self.approved,
+            &self.details,
+            &self.site,
+            7,
+        )
+    }
+    fn library(&self) -> Vec<(PathBuf, Option<String>, bool)> {
+        crate::Database::open_read_only(&self.target.database)
+            .unwrap()
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.absolute_path, a.platform, a.last_seen_present))
+            .collect()
+    }
+}
+
+#[test]
+fn a_game_is_downloaded_checked_added_to_the_library_and_taken_out_again() {
+    let w = world(synthetic_media::nes_ines());
+    let done = w.import().unwrap();
+    assert_eq!(done.note, None);
+    let path = done.receipt.path.clone();
+    assert_eq!(path.file_name().unwrap(), "Concentration Room b.nes");
+    assert_eq!(fs::read(&path).unwrap(), synthetic_media::nes_ines());
+    let rows = w.library();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&rows[0].0, rows[0].1.as_deref()), (&path, Some("NES")));
+    assert_eq!(installed(&w.paths).unwrap(), [done.receipt.clone()]);
+    assert_eq!(done.receipt.licence, "GPL-3.0-or-later");
+
+    // The artwork index finds the description and picture by exact path.
+    let provider =
+        crate::emulator_environment::es_de_metadata::discover_provider_snapshot_with_rom_root(
+            &done.media,
+            1,
+            Some(&done.games),
+        );
+    let found = provider.lookup_path("NES", &path).expect("gamelist entry");
+    assert_eq!(found.entry.description.as_deref(), Some("Find <pairs>."));
+    assert_eq!(found.entry.developer.as_deref(), Some("Damian & Co"));
+    assert!(found.media.cover.unwrap().readable);
+    assert!(found.media.screenshot.unwrap().readable);
+
+    // Doing it again changes nothing.
+    assert_eq!(w.import().unwrap().receipt.path, path);
+    assert_eq!(w.library().len(), 1);
+    assert_eq!(installed(&w.paths).unwrap().len(), 1);
+
+    let removed = remove(&w.paths, &w.target, &path).unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(removed.removed_to.unwrap()).unwrap(),
+        synthetic_media::nes_ines(),
+        "the file is kept"
+    );
+    assert!(installed(&w.paths).unwrap().is_empty());
+    assert!(
+        w.library().iter().all(|row| !row.2),
+        "no longer listed as present"
+    );
+    assert!(remove(&w.paths, &w.target, &path).is_err());
+    // And back.
+    assert_eq!(w.import().unwrap().receipt.path, path);
+    assert_eq!(installed(&w.paths).unwrap().len(), 1);
+}
+
+#[test]
+fn a_file_that_is_not_the_listed_game_is_refused_and_nothing_is_added() {
+    for rom in [
+        b"<html>not found</html>".repeat(2000),
+        synthetic_media::gba(),
+    ] {
+        let w = world(rom);
+        assert!(w.import().unwrap_err().contains("not kept"));
+        assert!(!w.paths.games().exists());
+        assert!(!w.target.database.exists());
+        assert!(installed(&w.paths).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_existing_file_is_never_replaced() {
+    let w = world(synthetic_media::nes_ines());
+    let folder = w.paths.games().join("nes");
+    fs::create_dir_all(&folder).unwrap();
+    let taken = folder.join("Concentration Room b.nes");
+    fs::write(&taken, b"mine").unwrap();
+    let path = w.import().unwrap().receipt.path;
+    assert_ne!(path, taken);
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    assert!(
+        remove(&w.paths, &w.target, &taken).is_err(),
+        "not EmuWiz's file"
+    );
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+}
+
+#[test]
+fn a_changed_game_is_left_alone() {
+    let w = world(synthetic_media::nes_ines());
+    let path = w.import().unwrap().receipt.path;
+    fs::write(&path, b"patched").unwrap();
+    assert!(remove(&w.paths, &w.target, &path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"patched");
+}
+
+#[test]
+fn a_missing_picture_does_not_stop_the_game() {
+    let mut w = world(synthetic_media::nes_ines());
+    w.site.0.retain(|url, _| !url.ends_with(".png"));
+    assert!(w.import().unwrap().receipt.path.is_file());
+}
+
+#[test]
+fn a_failed_download_changes_nothing() {
+    let mut w = world(synthetic_media::nes_ines());
+    w.site.0.clear();
+    assert!(w.import().is_err());
+    assert!(!w.target.database.exists() && !w.paths.games().exists());
+}
+
+#[test]
+fn headers_decide_the_system_and_colour() {
+    assert_eq!(
+        inspect_rom(&synthetic_media::nes_ines()).unwrap().system,
+        "nes"
+    );
+    assert_eq!(
+        inspect_rom(&synthetic_media::gameboy(0x00))
+            .unwrap()
+            .extension,
+        "gb"
+    );
+    assert_eq!(
+        inspect_rom(&synthetic_media::gameboy(0x80))
+            .unwrap()
+            .extension,
+        "gbc"
+    );
+    assert_eq!(
+        inspect_rom(&synthetic_media::gameboy(0xC0))
+            .unwrap()
+            .extension,
+        "gbc"
+    );
+    assert!(inspect_rom(b"NES\x1a").is_none());
+    assert!(inspect_rom(&[0; 0x8000]).is_none());
+}
+
+#[test]
+fn titles_become_plain_file_names() {
+    for (title, stem) in [
+        ("../../etc/passwd", "etc passwd"),
+        (".hidden", "hidden"),
+        ("-rf", "rf"),
+        ("A\0B\n/C", "A B C"),
+        ("///", "Homebrew"),
+        ("Pokémon-like!", "Pokémon-like!"),
+    ] {
+        assert_eq!(file_stem(title), stem);
+    }
+    assert!(file_stem(&"é".repeat(400)).len() <= 82);
+}

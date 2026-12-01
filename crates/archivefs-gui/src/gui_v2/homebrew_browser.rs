@@ -1,43 +1,86 @@
-//! Homebrew: browse a built-in offline catalogue (and optionally another local
-//! catalogue file) and look up GitHub Releases for a known repository on
-//! explicit request. Discovery only: nothing is downloaded, installed or run.
+//! Homebrew: find games in EmuWiz's built-in list, the Homebrew Hub catalogue
+//! or a catalogue file; download the ones their developer or an authorised
+//! publisher offers free; add them to the library and play them. Everything
+//! else links to its official page. The network is used only after a click.
 use archivefs_core::{
-    homebrew_artifact::ProjectDiscoveryProvider, homebrew_catalogue::LocalCatalogueProvider,
+    homebrew_acquire::{CatalogueOrigin, Decision, HomebrewKind},
+    homebrew_artifact::ProjectDiscoveryProvider,
+    homebrew_catalogue::LocalCatalogueProvider,
+    homebrew_hub::{HubCatalogue, UreqHubTransport},
+    homebrew_library::{HomebrewPaths, Receipt, installed},
 };
 use eframe::egui;
 use std::{
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
 mod github;
+mod library;
 mod view;
 
-use view::Entry;
+use crate::ui::{
+    components::{self as widgets, StatusTone},
+    theme,
+};
+use library::{Change, Job, Pictures};
+use view::{Availability, Entry, FileOffer, Filter};
 
-const BUILTIN_SOURCE: &str = "Built-in starter catalogue (offline)";
-const LIMIT: &str = "Titles, platforms, rights and links are recorded claims with a stated basis, not verified game identity or permission to acquire or redistribute. Nothing here is downloaded, installed or run.";
-const NETWORK_NOTE: &str = "Looking up GitHub releases contacts api.github.com only when you press the button (a few small metadata requests). It reads release metadata only and downloads no files.";
+const BUILTIN_SOURCE: &str = "Built into EmuWiz";
+const ABOUT: &str = "Free games made by independent developers. EmuWiz downloads a game only where its developer, or a publisher they authorised, offers it free. For anything else it opens the official page.";
+const CLAIMS: &str = "Titles, platforms, licences and links are the catalogue's claims, not verified game identity. A download is checked to be a real game for its system before it is added.";
+const NETWORK_NOTE: &str =
+    "Contacts api.github.com only when you press the button, and reads release details only.";
+const HUB_NOTE: &str = "Contacts hh3.gbdev.io once and saves the list for offline browsing.";
+const PICTURES_NOTE: &str =
+    "Fetches the pictures of the games on screen from hh3.gbdev.io and keeps them.";
+const ROW_HEIGHT: f32 = 62.0;
+const TWO_COLUMNS: f32 = 860.0;
 
-type LocalResult = Result<Vec<Entry>, String>;
+type Loading<T> = Option<Receiver<Result<T, String>>>;
+type HubLoad = (Vec<Entry>, u64, usize);
 
 #[derive(Default)]
 pub(super) struct State {
     builtin: Option<Result<Vec<Entry>, String>>,
+    hub: Vec<Entry>,
+    /// When the Hub list was fetched, and entries it holds that are not shown.
+    hub_info: Option<(u64, usize)>,
+    hub_loading: Loading<Option<HubLoad>>,
+    hub_error: Option<String>,
+    hub_started: bool,
     path: Option<PathBuf>,
     local: Vec<Entry>,
-    loading: Option<Receiver<LocalResult>>,
+    loading: Loading<Vec<Entry>>,
     github: Vec<Entry>,
     github_pending: Option<github::Pending>,
     github_input: String,
     github_error: Option<String>,
-    query: String,
-    platform: Option<String>,
+    /// Developers' files found for a catalogue entry, by its key.
+    releases: HashMap<String, Vec<FileOffer>>,
     feedback: Option<String>,
+    entries: Vec<Entry>,
+    platforms: Vec<String>,
+    shown: Option<(Filter, Vec<usize>)>,
+    filter: Filter,
+    selected: Option<String>,
+    installed: Vec<Receipt>,
+    installed_keys: BTreeSet<String>,
+    /// Waiting for the person to confirm.
+    confirm: Option<Change>,
+    job: Option<Job>,
+    result: Option<(bool, String)>,
+    library_changed: bool,
+    pictures: Pictures,
 }
 
 fn builtin_entries() -> Result<Vec<Entry>, String> {
-    entries_of(&LocalCatalogueProvider::bundled_starter(), BUILTIN_SOURCE)
+    entries_of(
+        &LocalCatalogueProvider::bundled_starter(),
+        BUILTIN_SOURCE,
+        CatalogueOrigin::BuiltIn,
+    )
 }
 
 fn entries_of(
@@ -46,6 +89,7 @@ fn entries_of(
         archivefs_core::homebrew_catalogue::LocalCatalogueError,
     >,
     source: &str,
+    origin: CatalogueOrigin,
 ) -> Result<Vec<Entry>, String> {
     let provider = provider.as_ref().map_err(|e| e.to_string())?;
     let projects = provider.discover_projects("").map_err(|e| e.to_string())?;
@@ -54,54 +98,113 @@ fn entries_of(
         .map(|p| {
             provider
                 .record(&p.id)
-                .map(|record| view::from_catalogue(record, source))
+                .map(|record| view::from_catalogue(record, source, origin))
                 .map_err(|e| e.to_string())
         })
         .collect()
+}
+
+/// A finished worker's answer, or `None` while it is still running.
+fn finished<T>(slot: &mut Loading<T>, stopped: &str) -> Option<Result<T, String>> {
+    let result = match slot.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(stopped.into()),
+    };
+    *slot = None;
+    Some(result)
 }
 
 impl State {
     fn load_local(&mut self, path: PathBuf, context: &egui::Context) {
         // Dropping the old receiver prevents a late result replacing this selection.
         self.local.clear();
+        self.rebuild();
         self.feedback = None;
         self.path = Some(path.clone());
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
         let context = context.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let source = format!("Local catalogue file {}", path.display());
-            let result = entries_of(&LocalCatalogueProvider::from_path(&path), &source);
+            let source = format!("Catalogue file {}", path.display());
+            let result = entries_of(
+                &LocalCatalogueProvider::from_path(&path),
+                &source,
+                CatalogueOrigin::OpenedFile,
+            );
             let _ = tx.send(result);
             context.request_repaint();
         });
     }
 
-    fn start_github(&mut self, repository: String, context: &egui::Context) {
+    /// The saved Hub list, or a fresh one when the person asked for it.
+    fn load_hub(&mut self, fetch: bool, context: &egui::Context) {
+        if self.hub_loading.is_some() {
+            return;
+        }
+        self.hub_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.hub_loading = Some(rx);
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = HomebrewPaths::default_location().and_then(|paths| {
+                let saved = paths.hub_catalogue();
+                let hub = if fetch {
+                    HubCatalogue::refresh(&UreqHubTransport::new(), &saved, library::now_unix())
+                        .map(Some)
+                } else {
+                    HubCatalogue::load_saved(&saved)
+                };
+                hub.map(|hub| {
+                    hub.map(|hub| {
+                        (
+                            hub.entries().map(view::from_hub).collect(),
+                            hub.fetched_at_unix,
+                            hub.not_shown,
+                        )
+                    })
+                })
+                .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+    }
+
+    fn start_github(&mut self, repository: String, from: Option<Entry>, context: &egui::Context) {
         if self.github_pending.is_some() {
             self.github_error =
                 Some("A GitHub lookup is already running; wait or stop it first.".into());
             return;
         }
         self.github_error = None;
-        self.github_pending = Some(github::start(repository, context));
+        self.github_pending = Some(github::start(repository, from, context));
     }
 
-    fn poll(&mut self) {
-        if let Some(rx) = &self.loading {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(
-                    "Catalogue reader stopped. Choose the file again.".into(),
-                )),
-            };
-            if let Some(result) = result {
-                self.loading = None;
-                match result {
-                    Ok(entries) => self.local = entries,
-                    Err(error) => self.feedback = Some(view::clean(&error)),
+    /// Runs on every frame, whatever page is open.
+    pub(super) fn poll(&mut self, context: &egui::Context) {
+        if let Some(result) = finished(
+            &mut self.loading,
+            "Catalogue reader stopped. Choose the file again.",
+        ) {
+            match result {
+                Ok(entries) => {
+                    self.local = entries;
+                    self.rebuild();
                 }
+                Err(error) => self.feedback = Some(view::clean(&error)),
+            }
+        }
+        if let Some(result) = finished(&mut self.hub_loading, "The catalogue reader stopped.") {
+            match result {
+                Ok(Some((entries, fetched, not_shown))) => {
+                    self.hub = entries;
+                    self.hub_info = Some((fetched, not_shown));
+                    self.rebuild();
+                }
+                Ok(None) => {}
+                // A list already on screen stays.
+                Err(error) => self.hub_error = Some(view::clean(&error)),
             }
         }
         if let Some(pending) = &self.github_pending {
@@ -118,184 +221,754 @@ impl State {
                 self.apply_github(&name, result);
             }
         }
+        if let Some(job) = &self.job {
+            let result = match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("It stopped before finishing. Try again.".into()))
+                }
+            };
+            if let Some(result) = result {
+                let title = job.change.title().to_string();
+                self.job = None;
+                // Even a failure may have added the file: show what is true now.
+                self.library_changed = true;
+                self.reload_installed();
+                self.result = Some(match result {
+                    Ok(text) => (true, text),
+                    Err(error) => (false, view::clean_long(&format!("{title}: {error}"))),
+                });
+            }
+        }
     }
 
-    fn apply_github(&mut self, repository: &str, result: Result<Entry, String>) {
+    fn apply_github(&mut self, repository: &str, result: Result<github::Found, String>) {
         match result {
-            Ok(entry) => {
-                self.github.retain(|e| e.key != entry.key);
-                self.github.insert(0, entry);
+            Ok(found) => {
                 self.github_error = None;
+                match found.developer {
+                    Some((key, files)) => {
+                        self.releases.insert(key, files);
+                    }
+                    None => {
+                        self.selected = Some(found.entry.key.clone());
+                        self.github.retain(|e| e.key != found.entry.key);
+                        self.github.insert(0, found.entry);
+                        self.rebuild();
+                    }
+                }
             }
             Err(error) => self.github_error = Some(view::clean(&format!("{repository}: {error}"))),
         }
     }
 
-    fn all(&self) -> Vec<Entry> {
+    fn rebuild(&mut self) {
         let mut all = Vec::new();
         if let Some(Ok(builtin)) = &self.builtin {
             all.extend(builtin.iter().cloned());
         }
+        all.extend(self.hub.iter().cloned());
         all.extend(self.local.iter().cloned());
         all.extend(self.github.iter().cloned());
-        all
+        all.sort_by_cached_key(|e| e.title.to_lowercase());
+        let platforms: BTreeSet<String> = all.iter().flat_map(|e| e.platforms.clone()).collect();
+        self.platforms = platforms.into_iter().collect();
+        self.entries = all;
+        self.match_installed();
+    }
+
+    fn reload_installed(&mut self) {
+        match HomebrewPaths::default_location().and_then(|paths| installed(&paths)) {
+            Ok(receipts) => self.installed = receipts,
+            Err(error) => self.result = Some((false, error)),
+        }
+        self.match_installed();
+    }
+
+    fn match_installed(&mut self) {
+        self.installed_keys = self
+            .entries
+            .iter()
+            .filter(|e| self.receipt(e).is_some())
+            .map(|e| e.key.clone())
+            .collect();
+        self.shown = None;
+    }
+
+    fn receipt(&self, entry: &Entry) -> Option<&Receipt> {
+        let (origin, project) = entry.project.as_ref()?;
+        // A file may call itself anything, including another catalogue's game.
+        if *origin == CatalogueOrigin::OpenedFile {
+            return None;
+        }
+        self.installed.iter().rfind(|r| r.project == project.id)
+    }
+
+    /// A download or removal is running: no other library writer may start.
+    pub(super) fn changing_library(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub(super) fn take_library_changed(&mut self) -> bool {
+        std::mem::take(&mut self.library_changed)
+    }
+
+    fn open(&mut self, context: &egui::Context) {
+        if self.builtin.is_none() {
+            self.builtin = Some(builtin_entries());
+            self.reload_installed();
+            self.rebuild();
+        }
+        if !self.hub_started {
+            self.hub_started = true;
+            self.load_hub(false, context);
+        }
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
-    state.poll();
-    if state.builtin.is_none() {
-        state.builtin = Some(builtin_entries());
+impl super::App {
+    pub(super) fn homebrew_page(&mut self, ui: &mut egui::Ui) {
+        // The page's own state is taken out so Play can use the whole app.
+        let mut state = std::mem::take(&mut self.tools.homebrew_browser);
+        state.poll(ui.ctx());
+        state.open(ui.ctx());
+        state.pictures.poll(ui.ctx());
+        let busy = self.homebrew_busy();
+        show(ui, &mut state, &mut |ui, what| match what {
+            Ask::Busy => busy,
+            Ask::Play(receipt) => {
+                self.homebrew_play(ui, receipt);
+                None
+            }
+        });
+        self.tools.homebrew_browser = state;
     }
+
+    /// Why a game cannot be added or taken out right now.
+    fn homebrew_busy(&self) -> Option<&'static str> {
+        if self.load_job.is_some() {
+            Some("Your library is being read. Try again when it has finished.")
+        } else if self.database_recovery.working() || self.tools.database.upgrading() {
+            Some("The library database is being worked on. Try again when it has finished.")
+        } else if self.native_catalogue_writer_busy() {
+            Some("A Sources action is still running. Try again when it has finished.")
+        } else {
+            None
+        }
+    }
+
+    /// The Library's own Play controls for a downloaded game.
+    fn homebrew_play(&mut self, ui: &mut egui::Ui, receipt: &Receipt) {
+        let library = self.library.clone();
+        match library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path == receipt.path)
+        {
+            Some(game) => {
+                let width = ui.available_width().min(460.0);
+                Self::play_row(self, ui, game, width, true);
+            }
+            None if self.load_job.is_some() => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading your library…");
+                });
+            }
+            None => {
+                ui.label("The file was downloaded but is not in the game list yet.");
+                if ui.button("Read the library again").clicked() {
+                    self.load(false);
+                }
+            }
+        }
+    }
+}
+
+/// What the page asks of the app around it.
+enum Ask<'a> {
+    Busy,
+    Play(&'a Receipt),
+}
+
+type App<'a> = dyn FnMut(&mut egui::Ui, Ask<'_>) -> Option<&'static str> + 'a;
+
+fn show(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
     ui.heading("Homebrew");
-    ui.label(LIMIT);
+    ui.label(egui::RichText::new(ABOUT).color(theme::muted(ui)));
     if let Some(Err(error)) = &state.builtin {
         ui.colored_label(
-            ui.visuals().error_fg_color,
+            theme::danger(ui),
             format!("Built-in catalogue unavailable: {error}"),
         );
     }
-
-    ui.separator();
-    ui.strong("Other sources");
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                state.loading.is_none(),
-                egui::Button::new("Open a catalogue file…"),
-            )
-            .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Catalogue", &["json"])
-                .pick_file()
-        {
-            state.load_local(path, ui.ctx());
-        }
-        if ui
-            .add_enabled(
-                state.loading.is_none() && state.path.is_some(),
-                egui::Button::new("Reload file"),
-            )
-            .clicked()
-        {
-            state.load_local(state.path.clone().unwrap(), ui.ctx());
-        }
-        if state.loading.is_some() {
-            ui.spinner();
-        }
-    });
-    if let Some(error) = &state.feedback {
-        ui.colored_label(ui.visuals().error_fg_color, error);
-    }
-    ui.horizontal(|ui| {
-        ui.label("GitHub repository (owner/name)");
-        ui.text_edit_singleline(&mut state.github_input);
-        let ready = state.github_pending.is_none() && !state.github_input.trim().is_empty();
-        if ui
-            .add_enabled(ready, egui::Button::new("Look up releases"))
-            .clicked()
-        {
-            let repository = state.github_input.trim().to_string();
-            state.start_github(repository, ui.ctx());
-        }
-        if state.github_pending.is_some() {
-            ui.spinner();
-            if ui.button("Stop waiting").clicked() {
-                // Dropping the receiver discards the late result; the request
-                // already in flight finishes in the background within its timeout.
-                state.github_pending = None;
-            }
-        }
-    });
-    ui.small(NETWORK_NOTE);
-    if let Some(error) = &state.github_error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
-    }
-
-    ui.separator();
-    let all = state.all();
-    let mut platforms: Vec<String> = all.iter().flat_map(|e| e.platforms.clone()).collect();
-    platforms.sort();
-    platforms.dedup();
-    ui.horizontal(|ui| {
-        ui.label("Search");
-        crate::gui_v2::shortcuts::register_search(&ui.text_edit_singleline(&mut state.query));
-        egui::ComboBox::from_label("Platform claim")
-            .selected_text(state.platform.as_deref().unwrap_or("Any"))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.platform, None, "Any");
-                for platform in &platforms {
-                    ui.selectable_value(&mut state.platform, Some(platform.clone()), platform);
-                }
-            });
-    });
-    let shown = view::filter(&all, &state.query, state.platform.as_deref());
-    ui.label(format!("{} of {} titles", shown.len().min(200), all.len()));
-    let mut lookup_request = None;
-    egui::ScrollArea::vertical()
-        .id_salt("homebrew_entries")
-        .show(ui, |ui| {
-            for entry in shown.iter().take(200) {
-                ui.push_id(&entry.key, |ui| {
-                    ui.collapsing(&entry.title, |ui| {
-                        show_entry(ui, entry, &mut lookup_request)
-                    });
-                });
+    hub_row(ui, state);
+    if let Some((ok, text)) = state.result.clone() {
+        ui.horizontal_wrapped(|ui| {
+            let colour = if ok {
+                theme::success(ui)
+            } else {
+                theme::danger(ui)
+            };
+            ui.colored_label(colour, text);
+            if ui.small_button("Dismiss").clicked() {
+                state.result = None;
             }
         });
-    if let Some(repository) = lookup_request {
-        if state.github_pending.is_none() {
-            state.github_input = repository.clone();
+    }
+    if let Some(job) = &state.job {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(match &job.change {
+                Change::Add { entry, .. } => format!("Downloading and adding {}…", entry.title),
+                Change::TakeOut(receipt) => format!("Taking {} out…", receipt.title),
+            });
+        });
+    }
+    filters(ui, state);
+
+    if state.shown.as_ref().map(|(filter, _)| filter) != Some(&state.filter) {
+        let found = view::filter(&state.entries, &state.filter, &state.installed_keys);
+        state.shown = Some((state.filter.clone(), found));
+    }
+    let found = state
+        .shown
+        .as_ref()
+        .map(|(_, found)| found.clone())
+        .unwrap_or_default();
+    ui.label(format!("{} of {} titles", found.len(), state.entries.len()));
+    // A choice the filters hide is no longer on the page.
+    let visible = |key: &str| found.iter().any(|&i| state.entries[i].key == key);
+    if !state.selected.as_deref().is_some_and(visible) {
+        state.selected = found.first().map(|&i| state.entries[i].key.clone());
+    }
+    let height = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 60.0).max(340.0);
+    let width = ui.available_width();
+    if width >= TWO_COLUMNS {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(egui::vec2(width * 0.42, height), |ui| {
+                list(ui, state, &found, height);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("homebrew_details")
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| selected(ui, state, app));
+            });
+        });
+    } else {
+        list(ui, state, &found, (height * 0.5).max(200.0));
+        ui.separator();
+        selected(ui, state, app);
+    }
+    ui.add_space(theme::SPACE_SM);
+    other_sources(ui, state);
+}
+
+fn hub_row(ui: &mut egui::Ui, state: &mut State) {
+    ui.horizontal_wrapped(|ui| {
+        match state.hub_info {
+            Some((fetched, not_shown)) => {
+                let days = library::now_unix().saturating_sub(fetched) / 86_400;
+                let age = match days {
+                    0 => "today".to_string(),
+                    1 => "yesterday".to_string(),
+                    n => format!("{n} days ago"),
+                };
+                ui.label(format!(
+                    "Homebrew Hub: {} titles, fetched {age}.",
+                    state.hub.len()
+                ));
+                if not_shown > 0 {
+                    ui.label(format!("{not_shown} more could not be read."));
+                }
+            }
+            None if state.hub_loading.is_none() => {
+                ui.label("Get the Homebrew Hub list: over 1,600 Game Boy, Game Boy Color, Game Boy Advance and NES titles.");
+            }
+            None => {}
         }
-        state.start_github(repository, ui.ctx());
+        let label = if state.hub_info.is_some() {
+            "Refresh list"
+        } else {
+            "Get the list"
+        };
+        if ui
+            .add_enabled(state.hub_loading.is_none(), egui::Button::new(label))
+            .on_hover_text(HUB_NOTE)
+            .clicked()
+        {
+            state.load_hub(true, ui.ctx());
+        }
+        if state.hub_loading.is_some() {
+            ui.spinner();
+        }
+        ui.checkbox(&mut state.pictures.enabled, "Show pictures")
+            .on_hover_text(PICTURES_NOTE);
+    });
+    if let Some(error) = &state.hub_error {
+        ui.colored_label(theme::warning(ui), error);
     }
 }
 
-fn show_entry(ui: &mut egui::Ui, entry: &Entry, lookup_request: &mut Option<String>) {
+fn filters(ui: &mut egui::Ui, state: &mut State) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Search");
+        crate::gui_v2::shortcuts::register_search(
+            &ui.add(
+                egui::TextEdit::singleline(&mut state.filter.query)
+                    .hint_text("Title, developer or tag")
+                    .desired_width(220.0),
+            ),
+        );
+        egui::ComboBox::from_id_salt("homebrew_platform")
+            .selected_text(state.filter.platform.as_deref().unwrap_or("Any platform"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.filter.platform, None, "Any platform");
+                for platform in &state.platforms {
+                    ui.selectable_value(
+                        &mut state.filter.platform,
+                        Some(platform.clone()),
+                        platform,
+                    );
+                }
+            });
+        egui::ComboBox::from_id_salt("homebrew_kind")
+            .selected_text(state.filter.kind.map_or("Any kind", HomebrewKind::label))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.filter.kind, None, "Any kind");
+                for kind in HomebrewKind::ALL {
+                    ui.selectable_value(&mut state.filter.kind, Some(kind), kind.label());
+                }
+            });
+        egui::ComboBox::from_id_salt("homebrew_availability")
+            .width(190.0)
+            .selected_text(state.filter.availability.label())
+            .show_ui(ui, |ui| {
+                for choice in Availability::ALL {
+                    ui.selectable_value(&mut state.filter.availability, choice, choice.label());
+                }
+            });
+    });
+}
+
+fn list(ui: &mut egui::Ui, state: &mut State, found: &[usize], height: f32) {
+    if found.is_empty() {
+        ui.label("Nothing matches. Clear the search or change the filters.");
+        return;
+    }
+    let spacing = ui.spacing().item_spacing.y;
+    egui::ScrollArea::vertical()
+        .id_salt("homebrew_entries")
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_HEIGHT - spacing, found.len(), |ui, rows| {
+            for &index in &found[rows] {
+                let entry = &state.entries[index];
+                let picture = entry
+                    .picture_urls
+                    .first()
+                    .and_then(|url| state.pictures.get(url, ui.ctx()));
+                let chosen = state.selected.as_deref() == Some(entry.key.as_str());
+                let here = if state.installed_keys.contains(&entry.key) {
+                    "Downloaded"
+                } else if entry.can_download() {
+                    "Download here"
+                } else {
+                    "Official page"
+                };
+                if row(ui, entry, here, picture, chosen).clicked() {
+                    state.selected = Some(entry.key.clone());
+                    state.confirm = None;
+                }
+            }
+        });
+}
+
+fn row(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    here: &str,
+    picture: Option<&egui::TextureHandle>,
+    chosen: bool,
+) -> egui::Response {
+    let size = egui::vec2(
+        ui.available_width(),
+        ROW_HEIGHT - ui.spacing().item_spacing.y,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let developer = entry.developers.first().map_or("", String::as_str);
+    let mut facts: Vec<&str> = entry.platforms.iter().take(2).map(String::as_str).collect();
+    facts.push(entry.kind.label());
+    facts.push(here);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            chosen,
+            format!("{}, {}", entry.title, facts.join(", ")),
+        )
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let visuals = ui.style().interact_selectable(&response, chosen);
+    if chosen || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6.0, visuals.bg_fill);
+    }
+    let thumb = egui::Rect::from_min_size(
+        rect.min + egui::vec2(5.0, 5.0),
+        egui::Vec2::splat(rect.height() - 10.0),
+    );
+    ui.painter().rect_filled(thumb, 4.0, theme::deep_fill(ui));
+    if let Some(texture) = picture {
+        paint(ui, texture, thumb);
+    }
+    let left = thumb.right() + 10.0;
+    let wide = rect.right() - left - 6.0;
+    let line = |y: f32, text: &str, size: f32, colour: egui::Color32| {
+        let font = egui::FontId::proportional(size);
+        let text = crate::gui_v2::title_fit::fit(ui, text, &font, wide);
+        ui.painter().text(
+            egui::pos2(left, rect.top() + y),
+            egui::Align2::LEFT_TOP,
+            text,
+            font,
+            colour,
+        );
+    };
+    let muted = if chosen {
+        visuals.text_color()
+    } else {
+        theme::muted(ui)
+    };
+    line(4.0, &entry.title, 15.0, visuals.text_color());
+    line(22.0, developer, 12.5, muted);
+    line(38.0, &facts.join(" · "), 12.5, muted);
+    response
+}
+
+/// The whole picture, centred, without stretching.
+fn paint(ui: &egui::Ui, texture: &egui::TextureHandle, area: egui::Rect) {
+    let size = texture.size_vec2();
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    let rect = egui::Rect::from_center_size(area.center(), size * scale);
+    ui.painter().image(
+        texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+}
+
+fn selected(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
+    let Some(entry) = state
+        .selected
+        .as_ref()
+        .and_then(|key| state.entries.iter().find(|e| &e.key == key))
+        .cloned()
+    else {
+        ui.label("Choose a game to see its details.");
+        return;
+    };
+    ui.push_id(&entry.key, |ui| details(ui, state, &entry, app));
+}
+
+fn details(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_>) {
+    ui.horizontal_top(|ui| {
+        let picture = entry
+            .picture_urls
+            .first()
+            .and_then(|url| state.pictures.get(url, ui.ctx()));
+        if let Some(texture) = picture {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(180.0, 150.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6.0, theme::deep_fill(ui));
+            paint(ui, texture, rect);
+        }
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(theme::section_title(&entry.title)).wrap());
+            if !entry.developers.is_empty() {
+                ui.add(egui::Label::new(format!("By {}", entry.developers.join(", "))).wrap());
+            }
+            if let Some(released) = &entry.released {
+                ui.label(format!("Released {released}"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                let tone = match entry.kind {
+                    HomebrewKind::Free => StatusTone::Success,
+                    HomebrewKind::Commercial => StatusTone::Warning,
+                    _ => StatusTone::Info,
+                };
+                widgets::status_badge(ui, entry.kind.label(), tone);
+                for platform in &entry.platforms {
+                    widgets::info_chip(ui, platform);
+                }
+            });
+            for note in &entry.notes {
+                ui.colored_label(theme::warning(ui), *note);
+            }
+        });
+    });
+    ui.add_space(theme::SPACE_SM);
+    actions(ui, state, entry, app);
+    ui.add_space(theme::SPACE_SM);
     if let Some(summary) = &entry.summary {
-        ui.label(summary);
+        ui.add(egui::Label::new(summary).wrap());
+    } else {
+        ui.label(egui::RichText::new("No description is recorded.").color(theme::muted(ui)));
     }
-    ui.label(format!("Source: {}", entry.source));
-    ui.label(format!("Page: {}", entry.source_page_url));
-    ui.label(format!(
-        "Platforms (claimed): {}",
-        if entry.platforms.is_empty() {
-            "none recorded".to_string()
+    if !entry.tags.is_empty() {
+        let tags: Vec<&str> = entry.tags.iter().take(10).map(String::as_str).collect();
+        widgets::info_chip_row(ui, &tags);
+    }
+    for url in entry.picture_urls.iter().skip(1).take(4) {
+        if let Some(texture) = state.pictures.get(url, ui.ctx()) {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(240.0, 180.0), egui::Sense::hover());
+            paint(ui, texture, rect);
+        }
+    }
+    widgets::technical_details(ui, "homebrew_technical", |ui| {
+        ui.label(CLAIMS);
+        ui.label(format!("Source: {}", entry.source));
+        ui.label(format!("Listing: {}", entry.source_page_url));
+        ui.strong("Versions and files");
+        if entry.releases.is_empty() {
+            ui.label("None recorded.");
+        }
+        for release in &entry.releases {
+            ui.label(&release.label);
+            for build in &release.builds {
+                ui.small(build);
+            }
+        }
+        ui.strong("Licence");
+        for line in &entry.licence {
+            ui.label(line);
+        }
+        ui.strong("Platform");
+        for line in &entry.compatibility {
+            ui.label(line);
+        }
+        ui.strong("Provenance");
+        for line in &entry.provenance {
+            ui.small(line);
+        }
+        if let Some(receipt) = state.receipt(entry) {
+            ui.strong("Your download");
+            ui.small(format!("File: {}", receipt.path.display()));
+            ui.small(format!("From: {}", receipt.source_url));
+            ui.small(format!("Offered: {}", receipt.licence_basis));
+            ui.small(format!(
+                "{} bytes, SHA-256 {}",
+                receipt.size_bytes, receipt.sha256
+            ));
+        }
+    });
+}
+
+fn actions(ui: &mut egui::Ui, state: &mut State, entry: &Entry, app: &mut App<'_>) {
+    let receipt = state.receipt(entry).cloned();
+    if let Some(receipt) = &receipt {
+        ui.colored_label(theme::success(ui), "In your library folder.");
+        app(ui, Ask::Play(receipt));
+    }
+    if state.confirm.is_some() {
+        confirm(ui, state, app);
+        return;
+    }
+    let busy = app(ui, Ask::Busy).or(state
+        .job
+        .is_some()
+        .then_some("Another game is in progress."));
+    let mut offers: Vec<FileOffer> = entry.offers.clone();
+    let checked = state.releases.get(&entry.key);
+    offers.splice(0..0, checked.into_iter().flatten().take(24).cloned());
+    let mut offered = false;
+    for offer in &offers {
+        let Decision::Allowed(approved) = &offer.decision else {
+            continue;
+        };
+        let label = match &offer.release {
+            Some(release) => format!("Download {} ({release})", offer.filename),
+            None => format!("Download {}", offer.filename),
+        };
+        let button = if offered || receipt.is_some() {
+            egui::Button::new(label)
         } else {
-            entry.platforms.join(", ")
+            egui::Button::new(label).fill(theme::primary_action_fill(ui))
+        };
+        offered = true;
+        let mut response = ui.add_enabled(busy.is_none(), button);
+        if let Some(reason) = busy {
+            response = response.on_disabled_hover_text(reason);
         }
-    ));
-    ui.strong("Versions and builds");
-    if entry.releases.is_empty() {
-        ui.label("No builds recorded.");
+        if response.clicked() {
+            state.confirm = Some(Change::Add {
+                entry: Box::new(entry.clone()),
+                approved: Box::new(approved.clone()),
+            });
+        }
+        ui.small(approved.basis());
     }
-    for release in &entry.releases {
-        ui.label(format!("• {}", release.label));
-        for build in &release.builds {
-            ui.small(format!("    {build}"));
+    if !offered && receipt.is_none() {
+        ui.add(egui::Label::new(entry.refusal()).wrap());
+        if checked.is_some() {
+            let why = offers.iter().find_map(|offer| match &offer.decision {
+                Decision::OfficialPage(reason) => Some(reason.as_str()),
+                Decision::Allowed(_) => None,
+            });
+            ui.small(match why {
+                Some(reason) => format!("The developer's releases: {reason}"),
+                None => "The developer's releases hold no game file EmuWiz can add.".into(),
+            });
         }
     }
-    ui.strong("Licence and rights");
-    for line in &entry.licence {
-        ui.label(line);
-    }
-    ui.strong("Compatibility notes");
-    for line in &entry.compatibility {
-        ui.label(line);
-    }
-    ui.strong("Provenance");
-    for line in &entry.provenance {
-        ui.small(line);
-    }
-    ui.small(view::LAUNCH_NOTE);
+    ui.horizontal_wrapped(|ui| {
+        ui.hyperlink_to("Open the official page", entry.page());
+        if entry.page() != entry.source_page_url {
+            ui.hyperlink_to("Open the catalogue page", &entry.source_page_url);
+        }
+    });
     if let Some(repository) = &entry.github_repository
+        && entry.kind.may_be_downloaded()
+        && entry.project.is_some()
+    {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    state.github_pending.is_none(),
+                    egui::Button::new("Check the developer's releases"),
+                )
+                .on_hover_text(format!("{repository}. {NETWORK_NOTE}"))
+                .clicked()
+            {
+                state.start_github(repository.clone(), Some(entry.clone()), ui.ctx());
+            }
+            if state.github_pending.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(error) = &state.github_error {
+            ui.colored_label(theme::warning(ui), error);
+        }
+    }
+    if let Some(receipt) = receipt
         && ui
-            .button(format!("Check GitHub releases for {repository}"))
-            .on_hover_text(NETWORK_NOTE)
+            .add_enabled(busy.is_none(), egui::Button::new("Take out of library…"))
             .clicked()
     {
-        *lookup_request = Some(repository.clone());
+        state.confirm = Some(Change::TakeOut(Box::new(receipt)));
     }
+}
+
+fn confirm(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
+    let Some(change) = state.confirm.clone() else {
+        return;
+    };
+    let busy = app(ui, Ask::Busy).is_some() || state.job.is_some();
+    let mut answer = None;
+    widgets::card(ui, |ui| {
+        let action = match &change {
+            Change::Add { entry, approved } => {
+                ui.strong(format!("Download {}?", entry.title));
+                let size = approved
+                    .size()
+                    .map_or("size not stated".into(), |b| format!("{b} bytes"));
+                ui.add(egui::Label::new(format!("{} ({size})", approved.filename())).wrap());
+                ui.add(egui::Label::new(format!("From {}", approved.url())).wrap());
+                ui.add(egui::Label::new(format!("{}.", approved.basis())).wrap());
+                ui.label("EmuWiz checks the file, saves it in its own Homebrew folder and adds it to your library. Nothing is replaced.");
+                "Download and add"
+            }
+            Change::TakeOut(receipt) => {
+                ui.strong(format!("Take {} out of your library?", receipt.title));
+                ui.label("Its file is moved to EmuWiz's removed homebrew folder and kept. Saves are not touched.");
+                "Take out"
+            }
+        };
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new(action)).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    match answer {
+        Some(true) => {
+            state.confirm = None;
+            state.result = None;
+            state.job = Some(library::start(change, ui.ctx()));
+        }
+        Some(false) => state.confirm = None,
+        None => {}
+    }
+}
+
+fn other_sources(ui: &mut egui::Ui, state: &mut State) {
+    egui::CollapsingHeader::new("Other sources")
+        .id_salt("homebrew_other_sources")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        state.loading.is_none(),
+                        egui::Button::new("Open a catalogue file…"),
+                    )
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Catalogue", &["json"])
+                        .pick_file()
+                {
+                    state.load_local(path, ui.ctx());
+                }
+                if ui
+                    .add_enabled(
+                        state.loading.is_none() && state.path.is_some(),
+                        egui::Button::new("Reload file"),
+                    )
+                    .clicked()
+                    && let Some(path) = state.path.clone()
+                {
+                    state.load_local(path, ui.ctx());
+                }
+                if state.loading.is_some() {
+                    ui.spinner();
+                }
+            });
+            if let Some(error) = &state.feedback {
+                ui.colored_label(theme::danger(ui), error);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("GitHub repository (owner/name)");
+                ui.text_edit_singleline(&mut state.github_input);
+                let ready = state.github_pending.is_none() && !state.github_input.trim().is_empty();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Look up releases"))
+                    .clicked()
+                {
+                    let repository = state.github_input.trim().to_string();
+                    state.start_github(repository, None, ui.ctx());
+                }
+                if state.github_pending.is_some() {
+                    ui.spinner();
+                    if ui.button("Stop waiting").clicked() {
+                        // Dropping the receiver discards the late result; the request
+                        // already in flight finishes in the background within its timeout.
+                        state.github_pending = None;
+                    }
+                }
+            });
+            ui.small(NETWORK_NOTE);
+            if let Some(error) = &state.github_error {
+                ui.colored_label(theme::danger(ui), error);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -305,15 +978,22 @@ mod tests {
     fn render(state: &mut State) {
         let context = egui::Context::default();
         let _ = context.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, state));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // The page as a person sees it, with no list saved yet.
+                state.hub_started = true;
+                state.poll(ui.ctx());
+                state.open(ui.ctx());
+                show(ui, state, &mut |_, _| None)
+            });
         });
     }
 
     #[test]
     fn builtin_catalogue_is_browsable_offline_with_no_file_or_network() {
+        archivefs_core::test_environment::isolate_test_data();
         let mut state = State::default();
         render(&mut state);
-        let entries = state.all();
+        let entries = &state.entries;
         assert!(!entries.is_empty());
         assert!(entries.iter().all(|e| e.source == BUILTIN_SOURCE));
         assert!(state.github_pending.is_none() && state.loading.is_none());
@@ -330,7 +1010,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        state.start_github("c/d".into(), &egui::Context::default());
+        state.start_github("c/d".into(), None, &egui::Context::default());
         assert_eq!(state.github_pending.as_ref().unwrap().repository, "a/b");
         assert!(
             state
@@ -339,6 +1019,146 @@ mod tests {
                 .unwrap()
                 .contains("already running")
         );
+    }
+
+    fn hub_state() -> State {
+        archivefs_core::test_environment::isolate_test_data();
+        let hub = HubCatalogue::from_response(
+            &serde_json::json!({"results": 2, "entries": [
+                {"slug": "free", "title": "Free Game", "developer": "Ada", "platform": "NES",
+                 "typetag": "game", "license": "MIT", "basepath": "database-nes",
+                 "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
+                {"slug": "sold", "title": "Sold Game", "platform": "GBA", "typetag": "game",
+                 "commercial": true, "website": "https://shop.example/", "basepath": "database-gba",
+                 "files": [{"filename": "s.gba", "default": true}], "screenshots": []}]}),
+            1,
+        )
+        .unwrap();
+        State {
+            hub: hub.entries().map(view::from_hub).collect(),
+            hub_info: Some((1, 0)),
+            ..Default::default()
+        }
+    }
+
+    fn texts(state: &mut State, select: &str) -> String {
+        state.selected = Some(select.into());
+        let context = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        state.hub_started = true;
+                        state.open(ui.ctx());
+                        show(ui, state, &mut |_, _| None);
+                    });
+                },
+            );
+            text.clear();
+            fn collect(shape: &egui::Shape, out: &mut String) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push_str(t.galley.text());
+                        out.push('\n');
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut text);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_free_game_offers_a_download_that_waits_for_confirmation() {
+        let mut state = hub_state();
+        let text = texts(&mut state, "homebrew-hub/free");
+        for expected in [
+            "Free Game",
+            "By Ada",
+            "NES",
+            "Download f.nes",
+            "Open the official page",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let entry = state
+            .entries
+            .iter()
+            .find(|e| e.title == "Free Game")
+            .unwrap()
+            .clone();
+        let Decision::Allowed(approved) = entry.offers[0].decision.clone() else {
+            panic!()
+        };
+        state.confirm = Some(Change::Add {
+            entry: Box::new(entry),
+            approved: Box::new(approved),
+        });
+        let text = texts(&mut state, "homebrew-hub/free");
+        assert!(text.contains("Download and add") && text.contains("https://hh3.gbdev.io/"));
+        assert!(state.job.is_none(), "nothing starts until it is confirmed");
+    }
+
+    #[test]
+    fn a_sold_game_links_to_its_page_and_offers_no_download() {
+        let mut state = hub_state();
+        let text = texts(&mut state, "homebrew-hub/sold");
+        assert!(text.contains("sold by its developer") && text.contains("Open the official page"));
+        assert!(!text.contains("Download s.gba"));
+        assert!(!text.contains("Check the developer's releases"));
+    }
+
+    #[test]
+    fn a_failed_change_is_shown_and_the_library_is_read_again() {
+        let mut state = hub_state();
+        state.open(&egui::Context::default());
+        state.hub_started = true;
+        let entry = state
+            .entries
+            .iter()
+            .find(|e| e.title == "Free Game")
+            .unwrap()
+            .clone();
+        let Decision::Allowed(approved) = entry.offers[0].decision.clone() else {
+            panic!()
+        };
+        let (tx, receiver) = mpsc::channel();
+        state.job = Some(Job {
+            change: Change::Add {
+                entry: Box::new(entry),
+                approved: Box::new(approved),
+            },
+            receiver,
+        });
+        assert!(state.changing_library());
+        tx.send(Err("offline".into())).unwrap();
+        state.poll(&egui::Context::default());
+        assert!(!state.changing_library() && state.take_library_changed());
+        assert!(!state.take_library_changed(), "read once");
+        assert!(!state.result.as_ref().unwrap().0);
+        assert!(texts(&mut state, "homebrew-hub/free").contains("offline"));
+    }
+
+    #[test]
+    fn pictures_are_not_fetched_until_asked_for() {
+        let mut state = hub_state();
+        texts(&mut state, "homebrew-hub/free");
+        let url = "https://hh3.gbdev.io/static/database-nes/entries/free/a.png";
+        assert!(!state.pictures.enabled);
+        assert!(state.pictures.get(url, &egui::Context::default()).is_none());
+        assert!(!state.pictures.started(url));
     }
 
     #[test]
@@ -361,8 +1181,20 @@ mod tests {
             e.title = title.into();
             e
         };
-        state.apply_github("o/r", Ok(entry("first")));
-        state.apply_github("o/r", Ok(entry("second")));
+        state.apply_github(
+            "o/r",
+            Ok(github::Found {
+                entry: entry("first"),
+                developer: None,
+            }),
+        );
+        state.apply_github(
+            "o/r",
+            Ok(github::Found {
+                entry: entry("second"),
+                developer: None,
+            }),
+        );
         assert_eq!(state.github.len(), 1);
         assert_eq!(state.github[0].title, "second");
         state.apply_github("o/r", Err("GitHub could not be reached: offline".into()));
@@ -395,7 +1227,12 @@ mod tests {
         let path = dir.path().join("catalogue.json");
         let bytes = br#"{"schema_version":1,"provider":"local","records":[{"project":{"id":{"provider":"local","provider_id":"puzzle"},"title":"Moon Garden","summary":"A puzzle","source_page_url":"https://example.org/project"},"listings":[],"observations":[{"source_url":"https://example.org/project","observed_on":"2026-10-11","note":"Unverified fixture"}]}]}"#;
         std::fs::write(&path, bytes).unwrap();
-        let entries = entries_of(&LocalCatalogueProvider::from_path(&path), "Local").unwrap();
+        let entries = entries_of(
+            &LocalCatalogueProvider::from_path(&path),
+            "Local",
+            CatalogueOrigin::OpenedFile,
+        )
+        .unwrap();
         assert_eq!(entries[0].title, "Moon Garden");
         assert_eq!(
             entries[0].compatibility,
@@ -410,6 +1247,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.json");
         std::fs::write(&path, b"{not json").unwrap();
-        assert!(entries_of(&LocalCatalogueProvider::from_path(&path), "Local").is_err());
+        assert!(
+            entries_of(
+                &LocalCatalogueProvider::from_path(&path),
+                "Local",
+                CatalogueOrigin::OpenedFile
+            )
+            .is_err()
+        );
     }
 }

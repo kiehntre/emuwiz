@@ -75,6 +75,22 @@ fn save(folders: &[Folder]) -> Result<(), String> {
     fs::rename(temp, path).map_err(|e| format!("Could not save artwork folders: {e}"))
 }
 
+/// Adds one of EmuWiz's own artwork folders, once. A folder the person turned
+/// off stays off.
+pub(super) fn register(path: &Path, rom_root: &Path) -> Result<(), String> {
+    let mut folders = configured();
+    if folders.iter().any(|folder| folder.path == path) {
+        return Ok(());
+    }
+    folders.push(Folder {
+        path: path.to_path_buf(),
+        layout: Layout::EsDe,
+        enabled: true,
+        rom_root: Some(rom_root.to_path_buf()),
+    });
+    save(&folders)
+}
+
 fn real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
         && fs::canonicalize(path).is_ok_and(|canonical| canonical == path)

@@ -891,7 +891,7 @@ impl ToolPage {
                 "Preview one library source at a new folder without relocating anything."
             }
             Self::HomebrewBrowser => {
-                "Browse homebrew titles offline, or look up a GitHub repository's releases on request. Nothing is downloaded."
+                "Find homebrew games, download the ones their developers offer free, and play them."
             }
             Self::NetplayPreview => {
                 "Compare two manually supplied peer observations without connecting."
