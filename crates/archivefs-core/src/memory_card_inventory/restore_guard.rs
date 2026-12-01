@@ -43,6 +43,7 @@
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 mod card_lease;
+pub(crate) mod create;
 mod discovery;
 mod exchange;
 mod ownership;
@@ -180,6 +181,9 @@ pub struct Ps2RestoreJournal {
     pub file_count: usize,
     pub detail: Option<String>,
     pub history: Vec<(Ps2RestorePhase, u64)>,
+    /// There was no card: the change put one there (see `create`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 fn journal_bytes(journal: &Ps2RestoreJournal) -> Result<Vec<u8>, Ps2PsuRestoreError> {
@@ -332,7 +336,7 @@ fn no_hook(_: Ps2RestoreStep) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-pub(super) const SIMULATED_CRASH: &str = "simulated crash";
+pub(crate) const SIMULATED_CRASH: &str = "simulated crash";
 
 /// Internal control flow: an error, or (tests only) a process death that must
 /// leave the disk exactly as it is.
@@ -603,8 +607,11 @@ pub(crate) trait CardChange {
     fn card_path(&self) -> &Path;
     /// The card as it was reviewed.
     fn card_sha256(&self) -> &str;
-    /// The size it has before and after.
     fn card_size(&self) -> u64;
+    /// The size it has afterwards: the same, unless it was cut short.
+    fn new_size(&self) -> u64 {
+        self.card_size()
+    }
     /// The file the new content comes from; re-read before publication.
     fn source_path(&self) -> &Path;
     fn source_sha256(&self) -> &str;
@@ -664,14 +671,6 @@ pub fn apply_ps2_psu_restore_guarded(
 }
 
 /// Any reviewed card change, with the same guarantees.
-pub(crate) fn apply_card_change(
-    change: &dyn CardChange,
-    quiescence: &dyn QuiescenceProvider,
-    options: &Ps2RestoreGuardOptions,
-) -> Result<Ps2GuardedRestore, Ps2PsuRestoreError> {
-    apply_with_hook(change, quiescence, options, &no_hook)
-}
-
 pub(crate) fn apply_with_hook(
     plan: &dyn CardChange,
     quiescence: &dyn QuiescenceProvider,
@@ -739,6 +738,7 @@ pub(crate) fn apply_with_hook(
         file_count: plan.file_count(),
         detail: None,
         history: vec![(Ps2RestorePhase::Intent, options.unix_seconds)],
+        created: false,
     };
     // Durable intent, before the first mutation.
     persist_journal(&journal_path, &journal)?;
@@ -837,7 +837,7 @@ fn execute(
         file.sync_all().map_err(restore_error)?;
     }
     let inspected = inspect_memory_card(&staged_path).map_err(Ps2PsuRestoreError::Io)?;
-    if inspected.card_size_bytes != plan.card_size()
+    if inspected.card_size_bytes != plan.new_size()
         || inspected.health != MemoryCardHealth::Healthy
         || !plan.accepts(&inspected, &staged_path)
     {
@@ -887,7 +887,7 @@ fn execute(
             Ps2PsuRestoreError::RecoveryRequired("Missing publication identity".into())
         })?
         || sha256_hex(&live) != staged_sha256
-        || after.card_size_bytes != plan.card_size()
+        || after.card_size_bytes != plan.new_size()
         || after.health != MemoryCardHealth::Healthy
         || !plan.accepts(&after, plan.card_path())
     {
@@ -1066,6 +1066,9 @@ pub(crate) fn undo_with_hook(
                 "undo is only available for a published restore (journal is {phase:?})"
             )),
         });
+    }
+    if journal.created {
+        return create::undo(journal_path, journal, quiescence, unix_seconds, hook);
     }
     let (Some(post_sha), Some(post_identity), Some(backup_sha)) = (
         journal.post_sha256.clone(),
@@ -1461,6 +1464,9 @@ pub fn recover_ps2_psu_restore(
     if let Some(detail) = recovery_evidence::problem(&journal) {
         // Keep the exact in-flight receipt for restart visibility and safe retry.
         return Ok(Ps2RecoveryOutcome::NeedsAttention(detail));
+    }
+    if journal.created {
+        return create::recover(journal_path, journal, unix_seconds);
     }
     let live_sha = match read_source_card(&journal.card_path) {
         Ok(bytes) => Some(sha256_hex(&bytes)),
