@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::member_path::check_member_name;
@@ -248,6 +249,66 @@ fn observe(map: &StorageMap, listed: &ListedFile) -> Result<(FileStorage, FileFi
     Ok((storage, print))
 }
 
+/// Longer than a step of the clock that Linux stamps changes with (at most
+/// 10 ms), with room to spare.
+const STAMP_STEP: Duration = Duration::from_millis(100);
+/// The same for a filesystem that keeps whole seconds (ext3, HFS+) or two (FAT).
+const WHOLE_SECOND_STEP: Duration = Duration::from_millis(2_100);
+
+/// How long a file last changed at `changed` must be left alone before a later
+/// change is certain to get a later change time. `None` when the time cannot
+/// tell: none is kept, or it lies in the future (the clock was set back).
+fn time_left(changed: Duration, now: Duration) -> Option<Duration> {
+    if changed.is_zero() {
+        return None;
+    }
+    // A finer stamp is practically never a whole second.
+    let step = match changed.subsec_nanos() {
+        0 => WHOLE_SECOND_STEP,
+        _ => STAMP_STEP,
+    };
+    let left = changed.checked_add(step)?.saturating_sub(now);
+    (left <= step * 2).then_some(left)
+}
+
+/// Waits until a later change of the observed file must get a later change time.
+/// A file changed within the same step of the clock as its last change keeps its
+/// whole stamp, inode number included, so such a change could not be seen.
+/// Waits for nothing unless the file was changed a moment ago. A filesystem
+/// that takes its change time from the settable modified time (FAT) can still
+/// hide a change whose modified time was put back.
+fn wait_for_a_stamp_that_tells(print: &FileFingerprint, cancel: &AtomicBool) -> Result<(), Stop> {
+    let changed = print.object.and_then(|object| {
+        Some(Duration::new(
+            u64::try_from(object.changed_seconds).ok()?,
+            u32::try_from(object.changed_nanoseconds).ok()?,
+        ))
+    });
+    let started = Instant::now();
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+        let left = changed.zip(now).and_then(|(at, now)| time_left(at, now));
+        match left {
+            Some(left) if left.is_zero() => return Ok(()),
+            // The clock can be set back while this waits.
+            Some(_) if started.elapsed() <= WHOLE_SECOND_STEP * 3 => {}
+            _ => {
+                return Err(Stop(
+                    UnresolvedKind::Changed,
+                    format!(
+                        "'{}' has a change time that cannot show a later change",
+                        print.path.display()
+                    ),
+                ));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop(UnresolvedKind::Cancelled, "cancelled".to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Compares one pair. Opens nothing until both files are the listed regular
 /// files on local storage, and trusts no result if either is different after.
 pub fn compare_archive_with_loose(
@@ -328,6 +389,9 @@ fn read_both(
             UnresolvedKind::Storage,
             "both names are the same file on disk".to_string(),
         ));
+    }
+    for print in [&archive_print, &loose_print] {
+        wait_for_a_stamp_that_tells(print, cancel)?;
     }
     *storage = Some((archive_storage, loose_storage));
 
@@ -704,6 +768,77 @@ mod tests {
                 file.set_modified(old).unwrap();
             });
             assert_eq!(unresolved(&result), UnresolvedKind::Changed);
+        }
+    }
+
+    #[test]
+    fn a_file_changed_a_moment_ago_is_not_read_until_a_later_change_would_show() {
+        let fixture = fixture(&[("Game (USA).md", ROM)], ROM);
+        let mut seen = 0;
+        run_with(&fixture, ArchiveLimits::default(), |stage| {
+            if stage != Stage::Observed {
+                return;
+            }
+            seen += 1;
+            for listed in [&fixture.pair.archive, &fixture.pair.loose] {
+                let metadata = std::fs::metadata(&listed.path).unwrap();
+                let changed = UNIX_EPOCH
+                    + Duration::new(metadata.ctime() as u64, metadata.ctime_nsec() as u32);
+                assert!(changed + STAMP_STEP <= SystemTime::now());
+            }
+        });
+        assert_eq!(seen, 1);
+
+        // A swap at the first moment anything is read changes the stamp.
+        for _ in 0..10 {
+            let fixture = self::fixture(&[("Game (USA).md", ROM)], ROM);
+            let before = FileFingerprint::observe(&fixture.pair.loose.path).unwrap();
+            let path = fixture.pair.loose.path.clone();
+            let result = run_with(&fixture, ArchiveLimits::default(), |stage| {
+                if stage == Stage::Observed {
+                    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    // In place: only the change time can tell.
+                    std::fs::write(&path, vec![b'x'; ROM.len()]).unwrap();
+                    let file = std::fs::File::options().write(true).open(&path).unwrap();
+                    file.set_modified(old).unwrap();
+                    assert_ne!(FileFingerprint::observe(&path).unwrap(), before);
+                }
+            });
+            assert_eq!(unresolved(&result), UnresolvedKind::Changed);
+        }
+    }
+
+    #[test]
+    fn a_change_time_must_be_old_enough_to_show_a_later_change() {
+        let ms = Duration::from_millis;
+        let fine = ms(1_000_250);
+        assert_eq!(time_left(fine, fine), Some(STAMP_STEP));
+        assert_eq!(time_left(fine, fine + ms(60)), Some(ms(40)));
+        assert_eq!(time_left(fine, fine + STAMP_STEP), Some(Duration::ZERO));
+        // Whole seconds: the change may have been up to two seconds later.
+        let whole = ms(1_000_000);
+        assert_eq!(time_left(whole, whole + ms(990)), Some(ms(1_110)));
+        assert_eq!(
+            time_left(whole, whole + WHOLE_SECOND_STEP),
+            Some(Duration::ZERO)
+        );
+        // In the future, or not kept at all.
+        assert_eq!(time_left(fine + ms(3_600_000), fine), None);
+        assert_eq!(time_left(whole + ms(3_600_000), whole), None);
+        assert_eq!(time_left(Duration::ZERO, fine), None);
+    }
+
+    #[test]
+    fn an_unknown_or_future_change_time_is_refused() {
+        let fixture = fixture(&[("Game (USA).md", ROM)], ROM);
+        let observed = FileFingerprint::observe(&fixture.pair.loose.path).unwrap();
+        let mut future = observed.clone();
+        future.object.as_mut().unwrap().changed_seconds += 3600;
+        let mut unknown = observed;
+        unknown.object = None;
+        for print in [future, unknown] {
+            let refused = wait_for_a_stamp_that_tells(&print, &AtomicBool::new(false));
+            assert!(matches!(refused, Err(Stop(UnresolvedKind::Changed, _))));
         }
     }
 
