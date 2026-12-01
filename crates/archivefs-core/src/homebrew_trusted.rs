@@ -61,8 +61,8 @@ pub const TRUSTED_SOURCES: &[TrustedSource] = &[
         repository: "NovaSquirrel/NovaTheSquirrel",
         repository_id: 50272915,
         licence: Some("GPL-3.0"),
-        evidence: "https://novasquirrel.com/games",
-        evidence_says: "The developer's site offers the game (name your own price) and links this repository",
+        evidence: "https://novasquirrel.itch.io/nova-the-squirrel",
+        evidence_says: "The developer's page offers the NES ROM for download (name your own price, from nothing) and links this repository",
         checked_on: CHECKED,
     },
     TrustedSource {
