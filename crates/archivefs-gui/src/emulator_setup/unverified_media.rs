@@ -259,6 +259,12 @@ fn resolve_for(
     if archivefs_core::archive_mount_stage::mounted_member_fits(path, platform) == Some(false) {
         return Outcome::NotApplicable;
     }
+    // A zipped BBC disc is read off the drawing thread first.
+    if super::archive_member::is_bbc_zip(path, platform)
+        && !super::archive_member::is_bbc_disc(path, platform)
+    {
+        return Outcome::NotApplicable;
+    }
     // The format must be one this system lists; otherwise nothing is offered.
     let Some(identity) =
         archivefs_core::launch::unverified_media::platform_media_identity(path, platform)
@@ -316,6 +322,7 @@ pub(crate) fn trial_systems(
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
                 || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
                 || archivefs_core::zip_cartridge_stage::is_computer_archive(path, id)
+                || crate::emulator_setup::archive_member::is_bbc_disc(path, id)
         })
         .filter(|id| has_route(id))
         // A format the system's route explicitly does not start (Amiga IPF

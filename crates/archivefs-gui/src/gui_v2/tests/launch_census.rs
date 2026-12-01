@@ -67,6 +67,7 @@ fn paint(app: &mut App, context: &eframe::egui::Context) -> Vec<String> {
 fn input_name(input: &LaunchReadinessInput) -> String {
     match input {
         LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
+        LaunchReadinessInput::Bbc(_) => "Bbc".into(),
         LaunchReadinessInput::EvidenceNotLoaded => "EvidenceNotLoaded".into(),
         LaunchReadinessInput::RetroArchNotScanned => "RetroArchNotScanned".into(),
         LaunchReadinessInput::IdentityUnknown(reason) => format!("IdentityUnknown({reason:?})"),

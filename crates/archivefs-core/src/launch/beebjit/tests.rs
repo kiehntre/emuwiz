@@ -1,0 +1,210 @@
+use super::*;
+
+/// A trimmed single-sided 80-track disc: `!BOOT` plus one BASIC program.
+pub(crate) fn disc(files: &[(&str, char, u16)], option: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; SECTOR * (2 + files.len())];
+    bytes[..8].copy_from_slice(b"TESTDISC");
+    bytes[0x105] = (files.len() * 8) as u8;
+    bytes[0x106] = option << 4 | 3;
+    bytes[0x107] = 0x20;
+    for (index, (name, directory, execution)) in files.iter().enumerate() {
+        let at = 8 + index * 8;
+        bytes[at..at + 7].fill(b' ');
+        bytes[at..at + name.len()].copy_from_slice(name.as_bytes());
+        bytes[at + 7] = *directory as u8 | 0x80;
+        let info = SECTOR + at;
+        bytes[info + 2..info + 4].copy_from_slice(&execution.to_le_bytes());
+        bytes[info + 4] = 10;
+        bytes[info + 7] = (2 + index) as u8;
+    }
+    bytes
+}
+
+fn zip(members: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".zip").tempfile().unwrap();
+    let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
+    for (name, bytes) in members {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    file
+}
+
+fn standard() -> Vec<u8> {
+    disc(&[("!BOOT", '$', 0xffff), ("GAME", '$', 0x8023)], 3)
+}
+
+#[test]
+fn a_trimmed_disc_in_a_zip_starts_itself() {
+    let file = zip(&[("Chuckie Egg.ssd", &standard()), ("readme.txt", b"hi")]);
+    let disc = read_disc(file.path()).unwrap();
+    assert_eq!(disc.kind, DiscKind::Ssd);
+    assert_eq!(disc.title, "TESTDISC");
+    assert!(disc.starts_itself());
+    assert!(disc.manual_commands().is_empty());
+}
+
+#[test]
+fn a_disc_without_boot_file_says_what_to_type() {
+    let bytes = disc(
+        &[
+            ("HOBBIT", '$', 0x8023),
+            ("CODE", '$', 0x1900),
+            ("L", 'D', 0x801f),
+        ],
+        3,
+    );
+    let file = zip(&[("h.SSD", &bytes)]);
+    let disc = read_disc(file.path()).unwrap();
+    assert!(!disc.starts_itself());
+    assert_eq!(
+        disc.manual_commands(),
+        ["CHAIN\"HOBBIT\"", "*RUN CODE", "CHAIN\"D.L\""]
+    );
+}
+
+#[test]
+fn a_boot_file_with_the_option_off_does_not_start_itself() {
+    let file = zip(&[("h.ssd", &disc(&[("!BOOT", '$', 0)], 0))]);
+    assert!(!read_disc(file.path()).unwrap().starts_itself());
+}
+
+#[test]
+fn several_discs_none_and_bad_structure_are_refused() {
+    let good = standard();
+    let two = zip(&[("a.ssd", &good), ("b.ssd", &good)]);
+    assert!(read_disc(two.path()).unwrap_err().contains("more than one"));
+    let none = zip(&[("a.uef", b"UEF File!")]);
+    assert!(read_disc(none.path()).unwrap_err().contains("no BBC Micro"));
+
+    let mut cut = good.clone();
+    cut.truncate(SECTOR * 3);
+    let mut sectors = good.clone();
+    sectors[0x107] = 0x21;
+    let mut name = good.clone();
+    name[8] = 3;
+    let mut count = good.clone();
+    count[0x105] = 9;
+    let mut early = good.clone();
+    early[SECTOR + 8 + 7] = 1;
+    let empty = disc(&[], 3);
+    for bytes in [
+        cut,
+        sectors,
+        name,
+        count,
+        early,
+        empty,
+        vec![0; 100],
+        vec![0xff; 4096],
+    ] {
+        let file = zip(&[("a.ssd", &bytes)]);
+        assert!(read_disc(file.path()).is_err());
+    }
+}
+
+#[test]
+fn an_oversized_member_is_refused() {
+    let mut bytes = standard();
+    bytes.resize(MAX_DISC_BYTES as usize + 1, 0);
+    let file = zip(&[("a.dsd", &bytes)]);
+    assert!(read_disc(file.path()).unwrap_err().contains("larger"));
+}
+
+fn program(directory: &Path) {
+    std::fs::create_dir_all(directory).unwrap();
+    let path = directory.join(EXECUTABLE);
+    std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn roms(directory: &Path) {
+    std::fs::create_dir_all(directory.join("roms")).unwrap();
+    for rom in REQUIRED_ROMS {
+        std::fs::write(directory.join(rom), b"rom").unwrap();
+    }
+}
+
+#[test]
+fn discovery_needs_the_program_and_its_roms() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, opt) = (dir.path().join("bin"), dir.path().join("opt"));
+    let find = || discover_in(std::slice::from_ref(&bin), std::slice::from_ref(&opt));
+    assert_eq!(find(), Err(InstallationError::NotInstalled));
+    program(&bin);
+    assert!(matches!(
+        find(),
+        Err(InstallationError::RomsNotFound { .. })
+    ));
+    roms(&opt);
+    assert_eq!(find().unwrap().working_directory, opt);
+    std::fs::remove_file(opt.join(REQUIRED_ROMS[2])).unwrap();
+    assert!(find().is_err());
+    // Beside the program wins over another ROM folder.
+    roms(&opt);
+    roms(&bin);
+    assert_eq!(
+        find().unwrap().working_directory,
+        std::fs::canonicalize(&bin).unwrap()
+    );
+}
+
+#[test]
+fn a_program_linked_into_path_uses_the_roms_beside_the_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, real) = (dir.path().join("bin"), dir.path().join("real"));
+    std::fs::create_dir(&bin).unwrap();
+    program(&real);
+    roms(&real);
+    std::os::unix::fs::symlink(real.join(EXECUTABLE), bin.join(EXECUTABLE)).unwrap();
+    assert_eq!(
+        discover_in(&[bin], &[]).unwrap().working_directory,
+        std::fs::canonicalize(real).unwrap()
+    );
+}
+
+#[test]
+fn the_command_never_makes_the_disc_writable() {
+    let installation = Installation {
+        executable: "/x/beebjit".into(),
+        working_directory: "/x".into(),
+    };
+    let plain = command_with(&installation, Path::new("/s/d.ssd"), Path::new("/none"));
+    assert_eq!(plain.executable, Path::new("/x/beebjit"));
+    assert_eq!(
+        plain.arguments,
+        ["-0", "/s/d.ssd", "-autoboot", "-swram", "4"].map(OsString::from)
+    );
+    assert_eq!(plain.working_directory.as_deref(), Some(Path::new("/x")));
+    let fixed = command_with(&installation, Path::new("/s/d.ssd"), Path::new("/bin/sh"));
+    assert_eq!(fixed.executable, Path::new("/bin/sh"));
+    assert_eq!(
+        fixed.arguments[..2],
+        ["-R", "/x/beebjit"].map(OsString::from)
+    );
+    assert_eq!(fixed.arguments[2..], plain.arguments[..]);
+}
+
+#[test]
+fn the_private_copy_is_read_only_and_old_ones_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = zip(&[("a.ssd", &standard())]);
+    let before = std::fs::read(source.path()).unwrap();
+    let disc = read_disc(source.path()).unwrap();
+    let copy = private_copy(dir.path(), &disc).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), disc.bytes);
+    assert_eq!(
+        std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(std::fs::read(source.path()).unwrap(), before);
+    let other = dir.path().join("keep.ssd");
+    std::fs::write(&other, b"not ours").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    prune(dir.path(), Duration::from_millis(1));
+    assert!(!copy.exists());
+    assert!(other.exists());
+}

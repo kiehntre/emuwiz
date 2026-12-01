@@ -846,12 +846,13 @@ impl NativeWorkflows {
                 _ => None,
             };
             let has_route = |system: &str| {
-                environment.is_some_and(|environment| {
-                    archivefs_core::launch::planning::retroarch_core_installed_for(
-                        system,
-                        environment,
-                    )
-                })
+                crate::emulator_setup::beebjit::has_route(path, system)
+                    || environment.is_some_and(|environment| {
+                        archivefs_core::launch::planning::retroarch_core_installed_for(
+                            system,
+                            environment,
+                        )
+                    })
             };
             // A disc started from its verified prepared copy is offered for
             // the one system it was prepared for, never for every system
@@ -1015,6 +1016,7 @@ impl NativeWorkflows {
                             || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
                                 path, system,
                             )
+                            || crate::emulator_setup::archive_member::is_bbc_disc(path, system)
                             || crate::emulator_setup::prepared_media::for_game(path, Some(system))
                                 .is_some()
                     })
@@ -4490,6 +4492,7 @@ impl NativeWorkflows {
                 "IdentityConflicting".into()
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
+            launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }
     }

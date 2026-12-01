@@ -1,0 +1,535 @@
+//! BBC Micro launch through beebjit.
+//!
+//! Contract, read from beebjit's source (`main.c`, `disc.c`, `config.c`) and
+//! checked against an installed build:
+//!
+//! * It reads no configuration file and writes none, so nothing a person set
+//!   up elsewhere can be inherited or changed.
+//! * ROMs are opened relative to the working directory (`roms/os12.rom`, ...),
+//!   so it must be started inside a folder that has them. EmuWiz never
+//!   supplies or copies a ROM.
+//! * A disc is opened read-only unless `-mutable` is given. EmuWiz never
+//!   passes `-writeable` or `-mutable`, and hands it a private read-only copy,
+//!   so the game file is neither opened by beebjit nor written. The disc is
+//!   write-protected inside the game: saving to disc reports an error instead
+//!   of appearing to work.
+//! * The disc format is chosen by the file extension.
+//!
+//! The machine is a Model B with one 16K sideways RAM bank (`-swram 4`). Every
+//! disc of a 298-disc collection that starts on a plain Model B also starts on
+//! it, and the six that stop with "sideways RAM required" start too. A Master
+//! (`-master`) is not used: it breaks games written for the Model B.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use super::process_spawn::{PreparedProcessCommand, WatchedProcess, spawn_watched_process};
+use crate::safe_read::{TrustedRoots, open_bounded_read};
+
+pub const ADAPTER_ID: &str = "beebjit";
+pub const PLATFORM_ID: &str = "BBC Micro";
+const EXECUTABLE: &str = "beebjit";
+
+/// The ROMs a Model B with the default disc controller needs.
+pub const REQUIRED_ROMS: [&str; 3] = ["roms/os12.rom", "roms/basic.rom", "roms/DFS-0.9.rom"];
+
+const SECTOR: usize = 256;
+/// Two 80-track sides.
+pub const MAX_DISC_BYTES: u64 = 2 * 800 * SECTOR as u64;
+/// A ZIP around one disc image; far above any real one.
+const MAX_ZIP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ZIP_MEMBERS: usize = 64;
+const SESSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscKind {
+    Ssd,
+    Dsd,
+}
+
+impl DiscKind {
+    fn from_name(name: &str) -> Option<Self> {
+        let extension = Path::new(name).extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("ssd") {
+            Some(Self::Ssd)
+        } else if extension.eq_ignore_ascii_case("dsd") {
+            Some(Self::Dsd)
+        } else {
+            None
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Ssd => "ssd",
+            Self::Dsd => "dsd",
+        }
+    }
+}
+
+/// One catalogue entry, with the address BASIC or the OS would start it at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscFile {
+    pub directory: char,
+    pub name: String,
+    pub execution: u32,
+}
+
+impl DiscFile {
+    /// What a person types to start this file: a BASIC program is entered
+    /// inside the language ROM, anything else runs as machine code.
+    pub fn start_command(&self) -> String {
+        let name = if self.directory == '$' {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.directory, self.name)
+        };
+        if matches!(self.execution & 0xffff, 0x8000..=0xbfff) {
+            format!("CHAIN\"{name}\"")
+        } else {
+            format!("*RUN {name}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disc {
+    pub kind: DiscKind,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub title: String,
+    /// The catalogue's `*OPT 4` value.
+    pub boot_option: u8,
+    pub files: Vec<DiscFile>,
+}
+
+impl Disc {
+    /// Whether Shift+Break starts this disc by itself.
+    pub fn starts_itself(&self) -> bool {
+        self.boot_option != 0
+            && self
+                .files
+                .iter()
+                .any(|f| f.directory == '$' && f.name.eq_ignore_ascii_case("!BOOT"))
+    }
+
+    /// What to type when the disc does not start itself.
+    pub fn manual_commands(&self) -> Vec<String> {
+        if self.starts_itself() {
+            return Vec::new();
+        }
+        self.files.iter().map(DiscFile::start_command).collect()
+    }
+}
+
+/// Strict Acorn DFS catalogue check that, unlike [`crate::disk_format`]'s
+/// full-size one, accepts images trimmed after their last used sector (the
+/// usual form of a distributed `.ssd`).
+fn parse_catalogue(bytes: &[u8], kind: DiscKind) -> Result<(String, u8, Vec<DiscFile>), String> {
+    let invalid = |why: &str| format!("this is not a valid Acorn DFS disc: {why}");
+    if bytes.len() < 2 * SECTOR {
+        return Err(invalid("the catalogue is missing"));
+    }
+    let count = usize::from(bytes[0x105]);
+    if !count.is_multiple_of(8) || count > 31 * 8 {
+        return Err(invalid("the file count is impossible"));
+    }
+    let option = bytes[0x106];
+    let sectors = usize::from(option & 3) << 8 | usize::from(bytes[0x107]);
+    if !matches!(sectors, 400 | 800) {
+        return Err(invalid("it declares neither 40 nor 80 tracks"));
+    }
+    let sides = if kind == DiscKind::Dsd { 2 } else { 1 };
+    if bytes.len() > sides * sectors.max(800) * SECTOR {
+        return Err(invalid("it is larger than the disc it describes"));
+    }
+    let printable = |b: u8| (0x20..0x7f).contains(&(b & 0x7f));
+    let mut files = Vec::with_capacity(count / 8);
+    for entry in (0..count).step_by(8) {
+        let name = &bytes[8 + entry..8 + entry + 7];
+        let directory = bytes[8 + entry + 7] & 0x7f;
+        let info = &bytes[SECTOR + 8 + entry..SECTOR + 8 + entry + 8];
+        if !name.iter().copied().all(printable) || !printable(directory) {
+            return Err(invalid("a file name is unreadable"));
+        }
+        let high = usize::from(info[6]);
+        let start = (high & 3) << 8 | usize::from(info[7]);
+        let length = (high >> 4 & 3) << 16 | usize::from(info[5]) << 8 | usize::from(info[4]);
+        let end = start + length.div_ceil(SECTOR);
+        if start < 2 || end > sectors {
+            return Err(invalid("a file lies outside the disc"));
+        }
+        // A single side is stored in order, so its data must really be there.
+        // (Some trimmed images lose only the last sector's padding.)
+        if kind == DiscKind::Ssd && start * SECTOR + length > bytes.len() {
+            return Err(invalid("the image is cut short"));
+        }
+        files.push(DiscFile {
+            directory: char::from(directory),
+            name: name
+                .iter()
+                .map(|b| char::from(b & 0x7f))
+                .collect::<String>()
+                .trim_end()
+                .to_string(),
+            execution: u32::from(info[2])
+                | u32::from(info[3]) << 8
+                | u32::from(high as u8 >> 6) << 16,
+        });
+    }
+    if files.is_empty() {
+        return Err(invalid("it contains no files"));
+    }
+    let title: String = bytes[..8]
+        .iter()
+        .chain(&bytes[0x100..0x104])
+        .map(|b| b & 0x7f)
+        .take_while(|b| *b != 0)
+        .filter(|b| printable(*b))
+        .map(char::from)
+        .collect();
+    Ok((title.trim().to_string(), option >> 4 & 3, files))
+}
+
+fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the disc could not be read: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("the disc image is larger than any BBC Micro disc".into());
+    }
+    Ok(bytes)
+}
+
+/// Whether `path` is a ZIP holding exactly one valid DFS disc, asked as
+/// BBC Micro. It says nothing about which machine the disc is for: the
+/// Electron shares the structure. The answer is cached by the file's stamp.
+pub fn is_zipped_disc(path: &Path, platform_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = (u64, u64, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, bool)>>> = OnceLock::new();
+    if platform_id != PLATFORM_ID
+        || !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return false;
+    }
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let stamp = (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(map) = cache.lock()
+        && let Some((seen, answer)) = map.get(path)
+        && *seen == stamp
+    {
+        return *answer;
+    }
+    let answer = read_disc(path).is_ok();
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (stamp, answer));
+    }
+    answer
+}
+
+/// Whether the file name is one this route reads: a disc image, or a ZIP that
+/// may hold one.
+pub fn is_candidate_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            DiscKind::from_name(name).is_some()
+                || Path::new(name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        })
+}
+
+/// Reads and validates the one disc at `path`, which may be a ZIP holding
+/// exactly one disc image. Never writes.
+pub fn read_disc(path: &Path) -> Result<Disc, String> {
+    let file: File = open_bounded_read(path, &TrustedRoots::none())
+        .map_err(|e| e.detail())?
+        .into_file();
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("the file name is not readable text")?;
+    let (kind, bytes) = match DiscKind::from_name(name) {
+        Some(kind) => (kind, read_bounded(file, MAX_DISC_BYTES)?),
+        None => {
+            if length > MAX_ZIP_BYTES {
+                return Err("the ZIP is larger than any BBC Micro disc".into());
+            }
+            read_zip_member(file)?
+        }
+    };
+    let (title, boot_option, files) = parse_catalogue(&bytes, kind)?;
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Disc {
+        kind,
+        bytes,
+        sha256,
+        title,
+        boot_option,
+        files,
+    })
+}
+
+fn read_zip_member(file: File) -> Result<(DiscKind, Vec<u8>), String> {
+    let mut archive =
+        crate::zip_open::open_zip_for_use(file).map_err(|e| format!("invalid ZIP: {e}"))?;
+    if archive.len() > MAX_ZIP_MEMBERS {
+        return Err("the ZIP holds too many files".into());
+    }
+    let mut found = None;
+    for index in 0..archive.len() {
+        let member = archive
+            .by_index(index)
+            .map_err(|e| format!("invalid ZIP: {e}"))?;
+        let name = crate::zip_member_name::owned(member.name()).map_err(|e| e.to_string())?;
+        if let Some(kind) = DiscKind::from_name(&name) {
+            if found.is_some() {
+                return Err(
+                    "this ZIP holds more than one disc; EmuWiz cannot tell which one starts the game"
+                        .into(),
+                );
+            }
+            found = Some((index, kind));
+        }
+    }
+    let (index, kind) = found.ok_or("this ZIP holds no BBC Micro disc image (.ssd or .dsd)")?;
+    let member = archive
+        .by_index(index)
+        .map_err(|e| format!("invalid ZIP: {e}"))?;
+    Ok((kind, read_bounded(member, MAX_DISC_BYTES)?))
+}
+
+/// beebjit and the folder it must be started in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    pub executable: PathBuf,
+    /// Holds `roms/`.
+    pub working_directory: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallationError {
+    NotInstalled,
+    /// beebjit is here, but no folder with the machine's ROMs is.
+    RomsNotFound {
+        executable: PathBuf,
+    },
+}
+
+impl InstallationError {
+    pub fn explanation(&self) -> String {
+        match self {
+            Self::NotInstalled => {
+                "beebjit is not installed. Install beebjit (a BBC Micro emulator) so that the `beebjit` command is available, then re-check.".into()
+            }
+            Self::RomsNotFound { executable } => format!(
+                "beebjit was found at {}, but not the folder with its machine ROMs ({}). Put beebjit's `roms` folder beside the program, or in /opt/beebjit, then re-check.",
+                executable.display(),
+                REQUIRED_ROMS.join(", ")
+            ),
+        }
+    }
+}
+
+fn has_roms(directory: &Path) -> bool {
+    REQUIRED_ROMS
+        .iter()
+        .all(|rom| std::fs::metadata(directory.join(rom)).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Finds beebjit in `search` (in order) and then a ROM folder: beside the
+/// program (links followed), else one of `rom_roots`.
+pub fn discover_in(
+    search: &[PathBuf],
+    rom_roots: &[PathBuf],
+) -> Result<Installation, InstallationError> {
+    let mut found = None;
+    for directory in search.iter().filter(|d| d.is_absolute()) {
+        let executable = directory.join(EXECUTABLE);
+        if !is_executable(&executable) {
+            continue;
+        }
+        let beside = std::fs::canonicalize(&executable)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        if let Some(working_directory) = beside
+            .into_iter()
+            .chain(rom_roots.iter().cloned())
+            .find(|d| d.is_absolute() && has_roms(d))
+        {
+            return Ok(Installation {
+                executable,
+                working_directory,
+            });
+        }
+        found.get_or_insert(executable);
+    }
+    Err(match found {
+        Some(executable) => InstallationError::RomsNotFound { executable },
+        None => InstallationError::NotInstalled,
+    })
+}
+
+pub fn discover() -> Result<Installation, InstallationError> {
+    let mut search: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let mut rom_roots: Vec<PathBuf> = [
+        "/opt/beebjit",
+        "/usr/local/share/beebjit",
+        "/usr/share/beebjit",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        rom_roots.insert(0, home.join("Applications/beebjit"));
+        rom_roots.insert(1, home.join(".local/share/beebjit"));
+    }
+    search.extend(rom_roots.iter().cloned());
+    discover_in(&search, &rom_roots)
+}
+
+/// beebjit places its code at fixed addresses and, about once in two hundred
+/// starts here, the kernel's address randomisation had already used one and it
+/// gave up ("mmap in wrong location"). `setarch -R` is util-linux's switch for
+/// exactly this, and becomes beebjit without an extra process.
+const SETARCH: &str = "/usr/bin/setarch";
+
+/// The command line for `disc`, the private copy beebjit will open.
+pub fn command(installation: &Installation, disc: &Path) -> PreparedProcessCommand {
+    command_with(installation, disc, Path::new(SETARCH))
+}
+
+fn command_with(
+    installation: &Installation,
+    disc: &Path,
+    setarch: &Path,
+) -> PreparedProcessCommand {
+    let mut arguments: Vec<OsString> = Vec::new();
+    let executable = if is_executable(setarch) {
+        arguments.push("-R".into());
+        arguments.push(installation.executable.clone().into());
+        setarch.to_path_buf()
+    } else {
+        installation.executable.clone()
+    };
+    arguments.extend([
+        "-0".into(),
+        disc.as_os_str().to_os_string(),
+        "-autoboot".into(),
+        "-swram".into(),
+        "4".into(),
+    ]);
+    PreparedProcessCommand {
+        executable,
+        arguments,
+        working_directory: Some(installation.working_directory.clone()),
+    }
+}
+
+fn private_dir(path: &Path) -> Result<(), String> {
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Removes this module's own copies once they are old. beebjit reads the whole
+/// disc at start, so a running game does not need its file.
+fn prune(root: &Path, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with("bbc-") && (n.ends_with(".ssd") || n.ends_with(".dsd")));
+        let old = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|e| e > age)
+        });
+        if ours && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes the validated bytes to a new read-only file under `root`.
+fn private_copy(root: &Path, disc: &Disc) -> Result<PathBuf, String> {
+    private_dir(root)?;
+    prune(root, SESSION_AGE);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = root.join(format!(
+        "bbc-{}-{}-{unique}.{}",
+        &disc.sha256[..16],
+        std::process::id(),
+        disc.kind.extension()
+    ));
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("cannot create the private disc copy: {e}"))?;
+    out.write_all(&disc.bytes)
+        .map_err(|e| format!("cannot write the private disc copy: {e}"))?;
+    Ok(path)
+}
+
+/// Re-reads everything that was checked when Play was offered, then starts the
+/// game. `expected_sha256` binds the disc to the one that was checked.
+pub fn launch(content: &Path, expected_sha256: &str) -> Result<WatchedProcess, String> {
+    let installation = discover().map_err(|e| e.explanation())?;
+    let disc = read_disc(content)?;
+    if disc.sha256 != expected_sha256 {
+        return Err("the disc changed after it was checked; nothing was started".into());
+    }
+    let root = crate::app_dirs::data_dir()
+        .map_err(|e| e.to_string())?
+        .join("bbc-sessions");
+    let copy = private_copy(&root, &disc)?;
+    spawn_watched_process(&command(&installation, &copy))
+        .map_err(|e| format!("beebjit could not start: {e}"))
+}
+
+#[cfg(test)]
+mod tests;
