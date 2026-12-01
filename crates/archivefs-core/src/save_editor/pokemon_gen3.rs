@@ -247,6 +247,8 @@ pub(super) struct Gen3 {
     /// Bag pockets in block 1: name, offset, slots. Key items are left alone.
     pockets: &'static [(&'static str, usize, usize)],
     pocket_max: u64,
+    /// Fields whose edits were not seen in the game.
+    unseen: &'static [&'static str],
     /// What section 0 holds at 0xAC: the cheap discriminator.
     code: Code,
 }
@@ -278,6 +280,7 @@ pub(super) static RUBY_SAPPHIRE: Gen3 = Gen3 {
         ("Berries", 0x740, 46),
     ],
     pocket_max: 99,
+    unseen: &["coins", "bag.1.*", "bag.2.*", "bag.3.*", "party.*.hp"],
     code: Code::Zero,
 };
 
@@ -302,6 +305,7 @@ pub(super) static EMERALD: Gen3 = Gen3 {
         ("Berries", 0x790, 46),
     ],
     pocket_max: 99,
+    unseen: &["coins"],
     code: Code::Key,
 };
 
@@ -326,6 +330,7 @@ pub(super) static FIRERED_LEAFGREEN: Gen3 = Gen3 {
         ("Berries", 0x54C, 43),
     ],
     pocket_max: 999,
+    unseen: &["coins", "bag.1.*", "bag.2.*", "bag.3.*", "party.*.hp"],
     code: Code::One,
 };
 
@@ -583,6 +588,10 @@ impl Gen3 {
 }
 
 impl SaveFormat for Gen3 {
+    fn unseen(&self) -> &'static [&'static str] {
+        self.unseen
+    }
+
     fn releases(&self) -> &'static [Release] {
         self.releases
     }

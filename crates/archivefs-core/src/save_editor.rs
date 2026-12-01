@@ -182,6 +182,11 @@ trait SaveFormat: Sync {
     fn names(&self, _save: &[u8]) -> Option<&'static Release> {
         None
     }
+    /// Fields whose edited values were not seen in the game yet, by id. A `*`
+    /// stands for the rest of one part of an id.
+    fn unseen(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// A container shared with other games: exported as a copy, never replaced.
     fn shared_container(&self) -> bool {
         false
@@ -300,6 +305,25 @@ pub struct Change {
     pub label: String,
     pub before: String,
     pub after: String,
+    /// Edits of this kind were seen in the game itself.
+    pub seen: bool,
+}
+
+fn seen(format: &dyn SaveFormat, id: &str) -> bool {
+    !format.unseen().iter().any(|pattern| {
+        let (mut want, mut have) = (pattern.split('.'), id.split('.'));
+        loop {
+            match (want.next(), have.next()) {
+                (None, None) => return true,
+                (Some(want), Some(have))
+                    if want == have
+                        || want
+                            .strip_suffix('*')
+                            .is_some_and(|it| have.starts_with(it)) => {}
+                _ => return false,
+            }
+        }
+    })
 }
 
 /// An opened save: the original bytes, and the edited copy.
@@ -428,11 +452,21 @@ impl SaveDocument {
         })
     }
 
-    /// The release was not tried itself: a copy is safer than replacing.
+    /// The release, or the kind of value changed, was not fully tested: a
+    /// copy is safer than replacing.
     pub fn untried(&self) -> bool {
+        self.release_untried() || self.changes().iter().any(|change| !change.seen)
+    }
+
+    pub fn release_untried(&self) -> bool {
         self.identified
             .as_ref()
             .is_none_or(|known| known.release.support != release::Support::Verified)
+    }
+
+    /// Whether an edit of this field was seen in the game itself.
+    pub fn seen(&self, id: &str) -> bool {
+        seen(self.format, id)
     }
 
     fn editable(&self) -> Result<(), EditError> {
@@ -623,7 +657,11 @@ impl SaveDocument {
         }
         // A damaged original has no values to compare with.
         let mut changes = match self.format.probe(&self.original) {
-            Probe::Valid => field_changes(&self.format.fields(&self.original), &self.fields()),
+            Probe::Valid => field_changes(
+                self.format,
+                &self.format.fields(&self.original),
+                &self.fields(),
+            ),
             _ => Vec::new(),
         };
         let after = self.format.checksums(&self.working);
@@ -634,6 +672,7 @@ impl SaveDocument {
                     label: new.name.clone(),
                     before: format!("{:X}", old.stored),
                     after: format!("{:X}", new.stored),
+                    seen: true,
                 });
             }
         }
@@ -646,6 +685,7 @@ impl SaveDocument {
             label: "Bytes that differ from the original".into(),
             before: "0".into(),
             after: bytes.to_string(),
+            seen: true,
         });
         changes
     }
@@ -656,16 +696,16 @@ pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<C
     if left.info().id != right.info().id {
         return None;
     }
-    Some(field_changes(&left.fields(), &right.fields()))
+    Some(field_changes(left.format, &left.fields(), &right.fields()))
 }
 
 /// Every value that differs, including those only one side has and those
 /// whose meaning changed (another item in the same bag slot).
-fn field_changes(a: &[Field], b: &[Field]) -> Vec<Change> {
-    let mut seen = BTreeSet::new();
+fn field_changes(format: &dyn SaveFormat, a: &[Field], b: &[Field]) -> Vec<Change> {
+    let mut met = BTreeSet::new();
     let mut changes = Vec::new();
     for field in a.iter().chain(b) {
-        if !seen.insert(&field.id) {
+        if !met.insert(&field.id) {
             continue;
         }
         let old = a.iter().find(|other| other.id == field.id);
@@ -687,6 +727,7 @@ fn field_changes(a: &[Field], b: &[Field]) -> Vec<Change> {
             label: field.label.clone(),
             before: show(old),
             after: show(new),
+            seen: seen(format, &field.id),
         });
     }
     changes

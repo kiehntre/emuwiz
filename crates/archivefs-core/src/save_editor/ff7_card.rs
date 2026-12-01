@@ -150,6 +150,19 @@ fn layout_ok(save: &[u8]) -> bool {
 }
 
 impl SaveFormat for Ff7Card {
+    fn unseen(&self) -> &'static [&'static str] {
+        // Gil, the first stat and current HP were.
+        &[
+            "block.*.vi*",
+            "block.*.ma*",
+            "block.*.sp*",
+            "block.*.de*",
+            "block.*.lu*",
+            "block.*.mp*",
+            "block.*.it*",
+        ]
+    }
+
     fn releases(&self) -> &'static [Release] {
         &RELEASES
     }

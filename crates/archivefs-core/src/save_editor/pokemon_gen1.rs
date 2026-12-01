@@ -237,6 +237,10 @@ fn structure(save: &[u8]) -> bool {
 }
 
 impl SaveFormat for Gen1 {
+    fn unseen(&self) -> &'static [&'static str] {
+        &["coins"]
+    }
+
     fn releases(&self) -> &'static [Release] {
         &RELEASES
     }

@@ -591,7 +591,7 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let mut choice = None;
     let mut rom = None;
     ui.horizontal_wrapped(|ui| {
-        let (label, tone) = if standing.can_edit && opened.document.untried() {
+        let (label, tone) = if standing.can_edit && opened.document.release_untried() {
             ("Can be edited, not fully tested", StatusTone::Warning)
         } else if standing.can_edit {
             ("Can be edited", StatusTone::Success)
@@ -758,9 +758,16 @@ fn values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                     ui.label(&field.label);
                     let typing = &mut state.typing;
                     ui.add_enabled_ui(idle, |ui| {
-                        if let Some(value) = field_editor(ui, field, typing) {
-                            edit = Some((field.id.clone(), value));
-                        }
+                        ui.horizontal(|ui| {
+                            if let Some(value) = field_editor(ui, field, typing) {
+                                edit = Some((field.id.clone(), value));
+                            }
+                            let editable = !matches!(field.kind, FieldKind::ReadOnly);
+                            if editable && !opened.document.seen(&field.id) {
+                                ui.label(egui::RichText::new(UNSEEN).small().weak())
+                                    .on_hover_text(UNSEEN_WHY);
+                            }
+                        });
                     });
                     ui.end_row();
                 }
@@ -965,7 +972,13 @@ fn change_table(ui: &mut egui::Ui, changes: &[Change], before: &str, after: &str
                 ui.label(&change.group);
                 ui.label(&change.label);
                 ui.label(&change.before);
-                ui.label(egui::RichText::new(&change.after).strong());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&change.after).strong());
+                    if !change.seen {
+                        ui.label(egui::RichText::new(UNSEEN).small().weak())
+                            .on_hover_text(UNSEEN_WHY);
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -993,7 +1006,9 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     let path = opened.path.clone();
     let untried = opened.document.untried();
     let release = opened.document.identified();
-    let release = release.map_or_else(String::new, |known| known.release.name.to_string());
+    let release = release
+        .filter(|_| opened.document.release_untried())
+        .map(|known| known.release.name);
     let refusals = state.prepared.as_ref().map(|prepared| prepared.refusals());
     match refusals {
         Some(refusals) if refusals.is_empty() => {
@@ -1009,7 +1024,10 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
             );
             let (mut confirm, mut cancel) = (false, false);
             if untried {
-                ui.checkbox(&mut state.accepts_untried, untried_consent(&release));
+                ui.checkbox(
+                    &mut state.accepts_untried,
+                    untried_consent(release, &changes),
+                );
             }
             let accepted = !untried || state.accepts_untried;
             ui.horizontal(|ui| {
@@ -1069,8 +1087,22 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     });
 }
 
-fn untried_consent(release: &str) -> String {
-    format!("{release} was not fully tested. Replace my save anyway")
+const UNSEEN: &str = "edit not tested in the game";
+const UNSEEN_WHY: &str = "The value is stored where this game is documented to keep it, but an \
+                          edited one was not seen in the game itself. Try an edited copy first.";
+
+fn untried_consent(release: Option<&str>, changes: &[Change]) -> String {
+    let mut untested: Vec<&str> = release.into_iter().collect();
+    for change in changes.iter().filter(|change| !change.seen) {
+        if !untested.contains(&change.label.as_str()) {
+            untested.push(&change.label);
+        }
+    }
+    let verb = if untested.len() == 1 { "was" } else { "were" };
+    format!(
+        "{} {verb} not fully tested. Replace my save anyway",
+        untested.join(", ")
+    )
 }
 
 fn copy_name(path: &Path, what: &str) -> String {

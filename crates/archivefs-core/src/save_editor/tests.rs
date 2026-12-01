@@ -1134,6 +1134,18 @@ fn metroid_equipment_taken_away_is_switched_off() {
 }
 
 #[test]
+fn metroid_tools_without_a_menu_switch_are_switched_on() {
+    let mut document = open(metroid()).unwrap();
+    for (id, bit) in [("samus1.grapple", 0x40), ("samus1.xray", 0x80)] {
+        document.set(id, &Value::Toggle(true)).unwrap();
+        assert_eq!(document.working()[0x11], bit);
+        assert_eq!(document.working()[0x13], bit);
+        document.set(id, &Value::Toggle(false)).unwrap();
+        assert_eq!(document.working()[0x11..0x14], [0, 0, 0]);
+    }
+}
+
+#[test]
 fn every_definition_id_is_unique_within_its_save() {
     for (id, bytes, ..) in all() {
         let fields = open(bytes).unwrap().fields();
@@ -1712,7 +1724,11 @@ fn names_typed_in_european_games_are_read_and_kept() {
         assert_eq!(shown(&document), Value::Text(name.into()));
         document.set("money", &number(4321)).unwrap();
         assert_eq!(shown(&document), Value::Text(name.into()));
-        assert_eq!(document.changes().len(), 1);
+        let changes = document.changes();
+        let values = changes
+            .iter()
+            .filter(|change| !["Checksums", "File"].contains(&change.group.as_str()));
+        assert_eq!(values.count(), 1);
         // The same name typed again gives the same bytes.
         document.discard_changes();
         document.set("name", &Value::Text("AB".into())).unwrap();
@@ -1734,4 +1750,35 @@ fn names_typed_in_european_games_are_read_and_kept() {
         (name.id.as_str(), &name.kind),
         ("name", &FieldKind::ReadOnly)
     );
+}
+
+/// The values no game showed after an edit are marked, and replacing a save
+/// with one of them changed takes the extra acceptance.
+#[test]
+fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
+    for format in FORMATS {
+        for pattern in format.unseen() {
+            assert!(
+                !pattern.starts_with('*') || pattern.contains('.'),
+                "{pattern}"
+            );
+        }
+    }
+    for (id, bytes, ..) in all() {
+        let document = open(bytes).unwrap();
+        let seen = |f: &&Field| document.seen(&f.id) && f.kind != FieldKind::ReadOnly;
+        assert!(document.fields().iter().any(|f| seen(&f)), "{id}");
+    }
+    let (party, ball) = ("party.0.hp", "bag.1.0");
+    let seen = |save: Vec<u8>, id: &str| SaveDocument::open(save).unwrap().seen(id);
+    assert!(seen(firered(), "money") && seen(firered(), "bag.0.3"));
+    assert!(!seen(firered(), ball) && !seen(firered(), party));
+    assert!(seen(emerald(), ball) && seen(emerald(), party));
+    let mut document = SaveDocument::open(red()).unwrap();
+    let chosen = release::chosen(&document, "germany");
+    document.identify(chosen).unwrap();
+    document.set("money", &number(5)).unwrap();
+    assert!(!document.untried());
+    document.set("coins", &number(5)).unwrap();
+    assert!(document.untried() && !document.release_untried());
 }

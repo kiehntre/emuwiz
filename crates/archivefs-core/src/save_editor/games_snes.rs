@@ -60,6 +60,11 @@ fn metroid_unequip(view: &mut [u8], base: usize) {
     }
 }
 
+/// These two have no switch in the game's menu: having one is using it.
+fn metroid_tools(view: &mut [u8], base: usize) {
+    view[base + 1] = view[base + 1] & 0x3F | view[base + 3] & 0xC0;
+}
+
 const fn suit(id: &'static str, label: &'static str, at: usize, bit: u32) -> Item {
     flag(id, label, at, bit).then(metroid_unequip)
 }
@@ -75,6 +80,7 @@ const fn limited(
 
 /// Offsets here are relative to the file, 0x10 less than in the source.
 pub(super) static SUPER_METROID: Definition = Definition {
+    unseen: &[],
     info: FormatInfo {
         id: "snes-super-metroid",
         game: "Super Metroid",
@@ -169,8 +175,8 @@ pub(super) static SUPER_METROID: Definition = Definition {
                 suit("bomb", "Bombs", 3, 4),
                 suit("spring", "Spring Ball", 2, 1),
                 suit("screw", "Screw Attack", 2, 3),
-                suit("grapple", "Grappling Beam", 3, 6),
-                suit("xray", "X-Ray Scope", 3, 7),
+                flag("grapple", "Grappling Beam", 3, 6).then(metroid_tools),
+                flag("xray", "X-Ray Scope", 3, 7).then(metroid_tools),
                 suit("hijump", "Hi-Jump Boots", 3, 0),
                 suit("space", "Space Jump", 3, 1),
                 suit("speed", "Speed Booster", 3, 5),
@@ -231,6 +237,7 @@ fn chrono_sane(view: &[u8], slot: &Slot) -> bool {
 }
 
 pub(super) static CHRONO_TRIGGER: Definition = Definition {
+    unseen: &["*.silver"],
     info: FormatInfo {
         id: "snes-chrono-trigger",
         game: "Chrono Trigger",

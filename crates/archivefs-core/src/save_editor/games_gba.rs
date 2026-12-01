@@ -68,6 +68,7 @@ fn fit(view: &mut [u8], at: usize, num: Num, most: u64) {
 }
 
 pub(super) static MINISH_CAP: Definition = Definition {
+    unseen: &["*.shells"],
     info: FormatInfo {
         id: "gba-minish-cap",
         game: "The Legend of Zelda: The Minish Cap",
@@ -286,6 +287,7 @@ fn aw_sum(sector: &[u8]) -> u16 {
 }
 
 pub(super) static ADVANCE_WARS: Definition = Definition {
+    unseen: &[],
     info: FormatInfo {
         id: "gba-advance-wars",
         game: "Advance Wars",
@@ -432,6 +434,7 @@ const SUN_NOTES: &str = "Coins and each party member's health, psynergy and base
                          items, classes and story progress are not changed.";
 
 pub(super) static GOLDEN_SUN: Definition = Definition {
+    unseen: &["*.*.base-hp", "*.*.base-pp", "*.*.luck"],
     info: FormatInfo {
         id: "gba-golden-sun",
         game: "Golden Sun",
@@ -493,6 +496,7 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
 };
 
 pub(super) static GOLDEN_SUN_2: Definition = Definition {
+    unseen: &["*.*.base-hp", "*.*.base-pp", "*.*.luck"],
     info: FormatInfo {
         id: "gba-golden-sun-lost-age",
         game: "Golden Sun: The Lost Age",

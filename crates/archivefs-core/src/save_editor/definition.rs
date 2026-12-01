@@ -344,6 +344,8 @@ pub(super) struct Definition {
     pub marker_is_proof: bool,
     pub groups: &'static [Group],
     pub releases: &'static [Release],
+    /// Fields whose edits were not seen in the game.
+    pub unseen: &'static [&'static str],
 }
 
 pub(super) fn no_copies(_: &Slot) -> Vec<Copy> {
@@ -619,6 +621,10 @@ impl SaveFormat for Definition {
             }
         }
         joined
+    }
+
+    fn unseen(&self) -> &'static [&'static str] {
+        self.unseen
     }
 
     fn releases(&self) -> &'static [Release] {

@@ -139,6 +139,16 @@ const SM64_COURSES: &[&str] = &[
 ];
 
 pub(super) static SUPER_MARIO_64: Definition = Definition {
+    unseen: &[
+        "*.wing-cap-switch",
+        "*.metal-cap-switch",
+        "*.vanish-cap-switch",
+        "*.moat-drained",
+        "*.basement-key",
+        "*.gallery-key",
+        "*.key-door-to-basement-open",
+        "*.key-door-to-gallery-open",
+    ],
     info: FormatInfo {
         id: "n64-super-mario-64",
         game: "Super Mario 64",
@@ -231,6 +241,7 @@ fn mk64_slots(view: &[u8]) -> Vec<Slot> {
 const CUP: Options = &[(0, "None"), (1, "Bronze"), (2, "Silver"), (3, "Gold")];
 
 pub(super) static MARIO_KART_64: Definition = Definition {
+    unseen: &[],
     info: FormatInfo {
         id: "n64-mario-kart-64",
         game: "Mario Kart 64",
@@ -350,6 +361,7 @@ fn held(view: &[u8], at: usize, bit: u32, each: u64) -> u64 {
 }
 
 pub(super) static BANJO_KAZOOIE: Definition = Definition {
+    unseen: &[],
     info: FormatInfo {
         id: "n64-banjo-kazooie",
         game: "Banjo-Kazooie",
@@ -661,6 +673,7 @@ const OOT_QUEST: &[Item] = &[
 const OOT_UPGRADES: usize = 0xC0;
 
 pub(super) static OCARINA_OF_TIME: Definition = Definition {
+    unseen: &["*.deaths"],
     info: FormatInfo {
         id: "n64-ocarina-of-time",
         game: "The Legend of Zelda: Ocarina of Time",
@@ -1260,6 +1273,21 @@ const MM_BOTTLE: Options = &[
 const MM_UPGRADES: usize = 0xB8;
 
 pub(super) static MAJORAS_MASK: Definition = Definition {
+    unseen: &[
+        "*.bank",
+        "*.wallet",
+        "*.lullaby-intro",
+        "*.great-bay-coast",
+        "*.zora-cape",
+        "*.snowhead",
+        "*.mountain-village",
+        "*.clock-town",
+        "*.milk-road",
+        "*.woodfall",
+        "*.southern-swamp",
+        "*.ikana-canyon",
+        "*.stone-tower",
+    ],
     info: FormatInfo {
         id: "n64-majoras-mask",
         game: "The Legend of Zelda: Majora's Mask",
