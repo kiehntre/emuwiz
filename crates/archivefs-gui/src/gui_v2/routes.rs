@@ -915,7 +915,7 @@ impl ToolPage {
                 "Identify every game by its content, then move games in the wrong system folder (or with no known system) after one preview and approval. Undo puts them back."
             }
             Self::Relocation => {
-                "Preview moving one game file to another library folder or drive, and see every recorded move with its true recovery state. Moving is disabled in this build."
+                "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
             }
             Self::SaveManager => {
                 "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it. Originals are only read."

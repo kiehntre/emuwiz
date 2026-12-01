@@ -15,6 +15,17 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- A game can be moved to another library folder, on the same drive or another one (All tools > Move a
+  game between library folders).
+  - A CUE, GDI or M3U moves with its whole set, several discs can move together, and progress RetroArch
+    keeps beside the game goes with it. The game stays the same library entry; saved checks go with it
+    when the moved file is proved byte-identical.
+  - A move to another drive verifies every byte before the library is changed and keeps the original.
+    Interrupted moves are finished or reversed when you choose Recover, and completed moves can be undone.
+  - "Free up space" shows the kept originals with their sizes and permanently removes the ones you
+    choose, after checking the moved game and the library again. Undo of those moves then ends.
+  - Drives must be ext4 with no filesystem error on record.
+- The installer and the upgrade preflight stop while a game move is unfinished.
 - The Save Editor knows eleven more games: Super Mario 64, Mario Kart 64, Banjo-Kazooie, Ocarina of
   Time and Majora's Mask (Nintendo 64), Super Metroid and Chrono Trigger (SNES), The Minish Cap,
   Advance Wars, Golden Sun and Golden Sun: The Lost Age (Game Boy Advance). A search box finds a
