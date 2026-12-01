@@ -12,7 +12,7 @@ use eframe::egui;
 
 mod diagnosis;
 mod flatpak_graphics;
-mod known_unplayable;
+pub(crate) mod known_unplayable;
 pub(crate) mod route_truth;
 mod vita3k_package;
 pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding};

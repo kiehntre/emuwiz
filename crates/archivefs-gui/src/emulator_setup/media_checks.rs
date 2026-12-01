@@ -10,6 +10,7 @@
 //! modification time and system, so one that arrives late never answers for
 //! another game. Play and the launch itself read the file again.
 
+use crate::gui_v2::launch_readiness_summary::known_unplayable::{self, KnownUnplayable};
 use archivefs_core::launch::planning::ResolvedIdentity;
 use archivefs_core::launch::unverified_media::{
     MediaSystemEvidence, media_system_evidence_cached, platform_media_identity,
@@ -64,13 +65,17 @@ enum Question {
     Mounted,
     /// [`archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits`].
     Cartridge,
+    /// [`known_unplayable::inspect`]; the platform is not part of it.
+    Unplayable,
+    /// The file's size, date and kind; asked by path alone.
+    Facts,
 }
 
 impl Question {
     /// An answer that can change while the file does not (Ratarmount may be
     /// installed): the held one is shown while it is read again.
     fn refreshes(self) -> bool {
-        matches!(self, Self::Mounted | Self::Cartridge)
+        matches!(self, Self::Mounted | Self::Cartridge | Self::Facts)
     }
 }
 
@@ -79,6 +84,30 @@ enum Answer {
     System(MediaSystemEvidence),
     Identity(Option<ResolvedIdentity>),
     Fits(Option<bool>),
+    Unplayable(Option<KnownUnplayable>),
+    Facts(Option<Facts>),
+}
+
+/// What the file system says about a path, links not followed. A read of it
+/// waits for the disk like any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Facts {
+    len: u64,
+    modified: Option<SystemTime>,
+    pub(crate) is_file: bool,
+    pub(crate) is_dir: bool,
+}
+
+impl Facts {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            is_file: metadata.is_file(),
+            is_dir: metadata.is_dir(),
+        })
+    }
 }
 
 type Stamp = (PathBuf, u64, Option<SystemTime>);
@@ -122,24 +151,30 @@ pub(crate) fn poll(context: &egui::Context) {
 
 /// What the file says about its system.
 pub(crate) fn system(path: &Path, platform: &str) -> Checked<MediaSystemEvidence> {
-    let Some(stamp) = stamp(path) else {
-        return Checked::Known(MediaSystemEvidence::Silent);
-    };
-    lookup(stamp, platform, Question::System).map(|answer| match answer {
-        Answer::System(evidence) => Checked::Known(evidence),
-        _ => Checked::Failed(FAILED_REASON),
-    })
+    about(
+        path,
+        platform,
+        Question::System,
+        MediaSystemEvidence::Silent,
+        |answer| match answer {
+            Answer::System(evidence) => Some(evidence),
+            _ => None,
+        },
+    )
 }
 
 /// The file's launch-only identity.
 pub(crate) fn identity(path: &Path, platform: &str) -> Checked<Option<ResolvedIdentity>> {
-    let Some(stamp) = stamp(path) else {
-        return Checked::Known(None);
-    };
-    lookup(stamp, platform, Question::Identity).map(|answer| match answer {
-        Answer::Identity(identity) => Checked::Known(identity),
-        _ => Checked::Failed(FAILED_REASON),
-    })
+    about(
+        path,
+        platform,
+        Question::Identity,
+        None,
+        |answer| match answer {
+            Answer::Identity(identity) => Some(identity),
+            _ => None,
+        },
+    )
 }
 
 /// Whether Play could mount this archive for `platform`; `None` when that
@@ -166,14 +201,31 @@ pub(crate) fn cartridge_may_fit(path: &Path, platform: &str) -> Checked<bool> {
     cartridge(path, platform).map(|fits| Checked::Known(applies && fits != Some(false)))
 }
 
+/// What the file's own cheap evidence says no check can make playable.
+pub(crate) fn unplayable(path: &Path) -> Checked<Option<KnownUnplayable>> {
+    about(
+        path,
+        "",
+        Question::Unplayable,
+        None,
+        |answer| match answer {
+            Answer::Unplayable(kind) => Some(kind),
+            _ => None,
+        },
+    )
+}
+
 fn fits(path: &Path, platform: &str, question: Question) -> Checked<Option<bool>> {
-    let Some(stamp) = stamp(path) else {
-        return Checked::Known(Some(false));
-    };
-    lookup(stamp, platform, question).map(|answer| match answer {
-        Answer::Fits(fits) => Checked::Known(fits),
-        _ => Checked::Failed(FAILED_REASON),
-    })
+    about(
+        path,
+        platform,
+        question,
+        Some(false),
+        |answer| match answer {
+            Answer::Fits(fits) => Some(fits),
+            _ => None,
+        },
+    )
 }
 
 /// The person asked for `path` to be checked again.
@@ -181,9 +233,30 @@ pub(crate) fn retry(path: &Path) {
     ANSWERS.with_borrow_mut(|answers| answers.retry(path));
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    Some((path.to_path_buf(), metadata.len(), metadata.modified().ok()))
+/// The file system's answer for `path`, `None` when it has no such file.
+pub(crate) fn facts(path: &Path) -> Checked<Option<Facts>> {
+    lookup((path.to_path_buf(), 0, None), "", Question::Facts).map(|answer| match answer {
+        Answer::Facts(facts) => Checked::Known(facts),
+        _ => Checked::Failed(FAILED_REASON),
+    })
+}
+
+/// Asks `question` about the file as it is now; `missing` answers for no file.
+fn about<T>(
+    path: &Path,
+    platform: &str,
+    question: Question,
+    missing: T,
+    wanted: impl FnOnce(Answer) -> Option<T>,
+) -> Checked<T> {
+    facts(path).map(|facts| {
+        let Some(facts) = facts else {
+            return Checked::Known(missing);
+        };
+        let stamp = (path.to_path_buf(), facts.len, facts.modified);
+        lookup(stamp, platform, question)
+            .map(|answer| wanted(answer).map_or(Checked::Failed(FAILED_REASON), Checked::Known))
+    })
 }
 
 fn lookup(stamp: Stamp, platform: &str, question: Question) -> Checked<Answer> {
@@ -204,6 +277,8 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
         Question::Cartridge => Answer::Fits(zip_cartridge_stage::zip_cartridge_member_fits(
             path, platform,
         )),
+        Question::Unplayable => Answer::Unplayable(known_unplayable::inspect(path)),
+        Question::Facts => Answer::Facts(Facts::read(path)),
     }
 }
 
@@ -407,6 +482,96 @@ mod tests {
             Checked::Known(_)
         ));
         assert!(background.wanted.is_empty());
+    }
+
+    /// Runs `with` on a thread that draws, with no answers yet.
+    fn while_drawing(with: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(|| {
+            ANSWERS.with_borrow_mut(|answers| answers.context = Some(egui::Context::default()));
+            with();
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn until_known<T: std::fmt::Debug>(ask: impl Fn() -> Checked<T>) -> T {
+        for _ in 0..500 {
+            if let Checked::Known(answer) = ask() {
+                return answer;
+            }
+            ANSWERS.with_borrow_mut(|answers| {
+                answers.collect();
+                answers.start(Instant::now(), read);
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no answer arrived");
+    }
+
+    /// Status reads wait for the disk too: before the first worker answers,
+    /// not even the file's size is known, and nothing else has been asked.
+    #[test]
+    fn a_drawing_thread_learns_the_files_size_and_kind_from_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.nes");
+        std::fs::write(&path, b"NES\x1a").unwrap();
+        while_drawing(move || {
+            assert_eq!(system(&path, "NES"), Checked::Checking);
+            assert_eq!(identity(&path, "NES"), Checked::Checking);
+            assert!(!crate::emulator_setup::catalogued_content_shape_ok(
+                archivefs_core::ArchiveKind::ArcadeSetDirectory,
+                &path
+            ));
+            ANSWERS.with_borrow(|answers| {
+                assert!(answers.known.is_empty());
+                assert_eq!(answers.wanted.len(), 1);
+                assert_eq!(answers.wanted[0].2, Question::Facts);
+            });
+            assert!(until_known(|| facts(&path)).is_some_and(|facts| facts.is_file));
+            assert!(until_known(|| facts(path.parent().unwrap())).is_some_and(|f| f.is_dir));
+            let gone = path.with_extension("gone");
+            assert_eq!(until_known(|| facts(&gone)), None);
+            assert_eq!(
+                system(&gone, "NES"),
+                Checked::Known(MediaSystemEvidence::Silent)
+            );
+        });
+    }
+
+    /// A replaced file is a new question: the old answer is never its answer.
+    #[test]
+    fn a_replaced_file_is_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pkg");
+        std::fs::write(&path, [0x7f, b'P', b'K', b'G', 0x80, 0, 0, 1]).unwrap();
+        while_drawing(move || {
+            assert_eq!(
+                until_known(|| unplayable(&path)),
+                Some(KnownUnplayable::Ps3Package)
+            );
+            std::fs::write(&path, b"not a package at all").unwrap();
+            // As when the held facts are due to be read again.
+            ANSWERS.with_borrow_mut(|answers| {
+                for (key, (_, read_at)) in &mut answers.known {
+                    if key.2 == Question::Facts {
+                        *read_at = Instant::now().checked_sub(REFRESH * 2).unwrap();
+                    }
+                }
+            });
+            let mut answer = unplayable(&path);
+            for _ in 0..500 {
+                ANSWERS.with_borrow_mut(|answers| {
+                    answers.collect();
+                    answers.start(Instant::now(), read);
+                });
+                answer = unplayable(&path);
+                if answer == Checked::Known(None) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(answer, Checked::Known(None));
+        });
     }
 
     #[test]

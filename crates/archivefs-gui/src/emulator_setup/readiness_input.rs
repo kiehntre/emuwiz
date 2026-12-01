@@ -93,6 +93,15 @@ impl ReadinessSources<'_> {
         };
 
         let focused = self.focused;
+        // Everything below may ask what kind of file this is. While drawing
+        // that comes from a background worker, and no plan exists before it.
+        if let Some(path) = focused {
+            match media_checks::facts(path) {
+                Checked::Known(_) => {}
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            }
+        }
         let selected_game_identity_report = focused.and_then(|focused| match &self.evidence {
             selected_evidence_page::SelectedEvidenceState::Ready { report, .. }
                 if report.path == focused =>
@@ -536,7 +545,7 @@ impl ReadinessSources<'_> {
         if let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
             &identity_status
             && let Some(path) = focused
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && matches!(media_checks::facts(path), Checked::Known(Some(facts)) if facts.is_file)
             && let Some(recorded) =
                 archivefs_core::canonical_platform_for_alias(&resolved.platform_id)
         {
@@ -2142,7 +2151,9 @@ fn apply_mame_set_content(
     focused: Option<&Path>,
 ) {
     content.resolved_path = focused.map(Path::to_path_buf);
-    if focused.is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())) {
+    if focused.is_some_and(
+        |path| matches!(media_checks::facts(path), Checked::Known(Some(facts)) if facts.is_dir),
+    ) {
         content.kind = Some(archivefs_core::launch::LaunchContentKind::ExtractedArcadeSet);
     }
     content.container = Some(archivefs_core::launch::LaunchContainerKind::PlainFile);
