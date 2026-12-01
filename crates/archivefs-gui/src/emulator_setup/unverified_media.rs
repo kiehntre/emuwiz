@@ -1063,6 +1063,32 @@ mod tests {
         );
     }
 
+    /// The choice itself is bound to path, size and time only. A replacement
+    /// that keeps all three and names another system is still refused.
+    #[test]
+    fn a_same_size_same_time_replacement_naming_another_system_is_refused() {
+        use archivefs_core::launch::remembered_launch_system::RememberedLaunchSystem;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "Game (USA).bin", &[0u8; 16 + 16 * 1024]);
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let remembered = RememberedLaunchSystem::for_current_file(&path, "SNES").unwrap();
+        ines(&dir, "Game (USA).bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(remembered.matches_unchanged(&path), "the known limit");
+        assert_eq!(
+            resolve(&path, "SNES", FOLDER, None, None, Some("SNES")),
+            Outcome::Contradicted {
+                recorded: "SNES",
+                content: "NES"
+            }
+        );
+    }
+
     fn crt(dir: &tempfile::TempDir, name: &str, signature: &[u8; 16]) -> std::path::PathBuf {
         let mut bytes = signature.to_vec();
         bytes.extend_from_slice(&[0, 0, 0, 0x40, 1, 0, 0, 0, 0, 1]);

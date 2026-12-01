@@ -232,4 +232,12 @@ fn a_same_size_same_time_edit_keeps_a_remembered_choice_but_not_a_checked_launch
     assert_ne!(read_disc(file.path()).unwrap().sha256, checked);
     let refused = launch_disc(file.path(), &checked).err().unwrap();
     assert!(refused.contains("changed after it was checked"));
+
+    // Something that is not a BBC disc cannot inherit the choice: there is
+    // nothing to start.
+    std::fs::write(file.path(), vec![0xff; bytes.len()]).unwrap();
+    file.as_file().set_modified(time).unwrap();
+    assert!(remembered.matches_unchanged(file.path()));
+    assert!(read_disc(file.path()).is_err());
+    assert!(launch_disc(file.path(), &checked).is_err());
 }
