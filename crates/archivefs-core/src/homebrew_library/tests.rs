@@ -105,7 +105,13 @@ impl World {
             .load_archives()
             .unwrap()
             .into_iter()
-            .map(|a| (a.absolute_path, a.platform, a.last_seen_present))
+            .map(|a| {
+                (
+                    a.absolute_path,
+                    a.platform,
+                    a.last_verified_missing_at.is_none(),
+                )
+            })
             .collect()
     }
 }

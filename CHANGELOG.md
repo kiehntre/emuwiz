@@ -15,6 +15,12 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
+  descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
+  Game Boy Advance games, check them, add them to the library and play them.
+  - Downloads only the developer's own published GitHub release, or a Homebrew Hub copy whose recorded
+    licence allows it. Commercial, modified, restricted and uncertain games link to their official page.
+  - The network is used only when asked. A game taken out of the library is kept, not deleted.
 - Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
   RetroArch cheat file. Current limits:
   - Original Game Boy games using the Gambatte core. No Game Boy Color or mGBA editing support yet.
