@@ -6,7 +6,7 @@
 //! the sm64, oot, mm and mk64 decompilation projects (facts only).
 
 use super::definition::*;
-use super::release::{Code, tested, unsupported, untested};
+use super::release::{Code, tested, unsupported};
 use super::{FormatInfo, u16be};
 
 // --- Super Mario 64 -------------------------------------------------------

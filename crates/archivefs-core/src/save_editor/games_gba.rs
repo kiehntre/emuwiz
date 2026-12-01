@@ -5,7 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
-use super::release::{Code, tested, unsupported, untested};
+use super::release::{Code, tested, untested};
 use super::{FormatInfo, u16le, u32le};
 
 // --- The Legend of Zelda: The Minish Cap ----------------------------------
