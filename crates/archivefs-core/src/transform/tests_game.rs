@@ -1687,6 +1687,17 @@ fn saved_progress_never_mixes_with_another_game_at_the_destination() {
     assert!(apply(&set.fx.ctx(), &plan, &digest).unwrap() != TxnState::Complete);
     set.assert_at_source("a game of the same name appeared");
     assert!(exists(&other));
+    // Also while a scan still has that game as missing.
+    let mut set = Set::new(false);
+    beside(&mut set, "Quest.nes");
+    set.fx
+        .sql()
+        .execute(
+            "UPDATE archives SET last_verified_missing_at='t' WHERE id<>?1",
+            [set.id],
+        )
+        .unwrap();
+    refused(&set, "would share this game's saved progress");
     // A longer name that only starts the same way is another game's.
     let mut set = Set::new(false);
     beside(&mut set, "Quest 2.nes");

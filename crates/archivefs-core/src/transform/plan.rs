@@ -347,11 +347,22 @@ fn other_owner(
     if saves.is_empty() {
         return Ok(None);
     }
-    let stem = path
-        .file_stem()
-        .ok_or("the source has no file name")?
-        .to_string_lossy()
-        .into_owned();
+    let stem = path.file_stem().ok_or("the source has no file name")?;
+    // The same name: any library entry whose file is here, whether or not a
+    // scan has seen it since it came back.
+    for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let other = entry.map_err(|e| e.to_string())?.path();
+        if other.file_stem() == Some(stem)
+            && !moving.contains(&other.as_path())
+            && db
+                .find_archive_id_by_absolute_path(&other)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Ok(Some((other, saves[0].clone())));
+        }
+    }
+    let stem = stem.to_string_lossy().into_owned();
     let others: Vec<_> = other_library_stems(db, path, &stem)?
         .into_iter()
         .filter(|(other, _)| other.parent() == Some(folder) && !moving.contains(&other.as_path()))
