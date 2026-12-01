@@ -3682,6 +3682,9 @@ pub(crate) enum RetroArchRequestRefusal {
     /// The RetroArch program this launch was checked with has gone or
     /// changed since; a recheck is due.
     ProgramChanged(PathBuf),
+    /// RetroArch's settings were found but no program to start, as after it
+    /// was uninstalled. Preflight always refuses this launch.
+    ProgramMissing,
     NotRetroArch,
     NotReady,
     MultiDisc,
@@ -3696,7 +3699,10 @@ impl RetroArchRequestRefusal {
     pub(crate) fn installation_problem(&self) -> bool {
         matches!(
             self,
-            Self::Installation(_) | Self::ProgramChanged(_) | Self::FlatpakProfile
+            Self::Installation(_)
+                | Self::ProgramChanged(_)
+                | Self::ProgramMissing
+                | Self::FlatpakProfile
         )
     }
 
@@ -3707,6 +3713,7 @@ impl RetroArchRequestRefusal {
                 "The RetroArch program {} has changed or is no longer available since this game was checked. EmuWiz is checking RetroArch again; nothing was started.",
                 path.display()
             ),
+            Self::ProgramMissing => "EmuWiz found RetroArch's settings but no RetroArch program to start. Install RetroArch, then choose Check installations again in Emulator Setup.".into(),
             Self::NotRetroArch => "This game launches with another emulator, not RetroArch.".into(),
             Self::NotReady => "This game's launch check has not found a ready RetroArch launch.".into(),
             Self::MultiDisc => {
@@ -3798,6 +3805,7 @@ fn retroarch_launch_request_unexplained(
             .exact_appimage_executable(*profile),
         ProfileKind::Flatpak => return Err(R::FlatpakProfile),
     };
+    let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
         selected_content_path: content_path.clone(),
         expected_platform_id: platform_id.clone(),
@@ -3870,8 +3878,11 @@ fn retroarch_launch_request_unexplained(
                         .map_err(|_| R::ProgramChanged(path))?,
                     )
                 }
-                // Retain the normal preflight's actionable missing/ambiguous
-                // refusal; it never chooses the first PATH executable.
+                // Nothing to start: Play is withheld, never offered as Ready
+                // for a press that preflight would refuse.
+                [] if no_verified_appimage => return Err(R::ProgramMissing),
+                // Retain the normal preflight's actionable ambiguous refusal;
+                // it never chooses the first PATH executable.
                 _ => None,
             }
         } else {

@@ -2163,6 +2163,7 @@ mod tests {
             selection(P::NotDiscovered),
             R::Installation(SelectionIssue::Unreadable("not a regular file".into())),
             R::ProgramChanged("/usr/games/retroarch".into()),
+            R::ProgramMissing,
         ] {
             let mut summary = ready();
             assert_eq!(summary.status, ReadinessPresentationState::Ready);
