@@ -255,6 +255,7 @@ pub mod archive_mount_stage;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
 pub mod game_identity;
+pub mod ipf_info;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
@@ -4902,6 +4903,21 @@ impl Archive {
                             identity.inspection_problems.push(problem);
                         }
                         Err(_) => {}
+                    }
+                }
+                // A floppy image shared by several computers that names exactly
+                // one of them.
+                if kind == ArchiveKind::DirectGameImage && metadata.is_some() {
+                    match ipf_info::read_ipf_platforms(path) {
+                        Ok(Some(named)) => {
+                            if let [Some(platform)] = named[..] {
+                                identity.platform = Some(platform.into());
+                                identity.platform_provenance =
+                                    Some(PlatformProvenance::HeaderIdentity);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
                 }
                 if path

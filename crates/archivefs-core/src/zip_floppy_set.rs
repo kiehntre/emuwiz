@@ -22,6 +22,7 @@
 //! disk stays reachable through RetroArch's disk control either way.
 
 use std::fs::File;
+use std::io::Read;
 
 use zip::ZipArchive;
 
@@ -247,9 +248,78 @@ pub fn select_amiga_ipf_disk_set(
         .collect())
 }
 
+/// Whether every disk of the one game in the ZIP at `path` says it is an
+/// Amiga disk. Decompresses the start of each disk, so never call it while
+/// drawing, and never on storage that cannot show a replaced file.
+pub(crate) fn ipf_set_shows_amiga(path: &std::path::Path) -> bool {
+    use crate::game_identity::{StableFileMetadata, open_read_only_regular};
+    use crate::safe_read::TrustedRoots;
+    if crate::identity_source::hashing::storage_is_weak(path) {
+        return false;
+    }
+    let observe = || {
+        open_read_only_regular(path, &TrustedRoots::none())
+            .ok()
+            .and_then(|file| StableFileMetadata::from_file(&file).ok())
+    };
+    let before = observe();
+    let shows = (|| {
+        let file = open_read_only_regular(path, &TrustedRoots::none()).ok()?;
+        let mut archive = crate::zip_open::open_zip(file).ok()?;
+        let disks = select_amiga_ipf_disk_set(&mut archive, &mut 0).ok()?;
+        for disk in &disks {
+            let mut start = Vec::with_capacity(crate::ipf_info::IPF_HEADER_BYTES);
+            archive
+                .by_index(disk.index)
+                .ok()?
+                .take(crate::ipf_info::IPF_HEADER_BYTES as u64)
+                .read_to_end(&mut start)
+                .ok()?;
+            if !crate::ipf_info::ipf_platforms(&start)?.contains(&Some("Amiga")) {
+                return None;
+            }
+        }
+        Some(())
+    })();
+    shows.is_some() && before.is_some() && observe() == before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zipped_set_shows_amiga_only_when_every_disk_does() {
+        use crate::ipf_info::tests::ipf_naming;
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game (Europe).zip");
+        let mut shows = |disks: &[(&str, Vec<u8>)]| {
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            for (name, bytes) in disks {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+            ipf_set_shows_amiga(&path)
+        };
+        let (one, two) = ("Game (Disk 1).ipf", "Game (Disk 2).ipf");
+        assert!(shows(&[(one, ipf_naming(&[1]))]));
+        assert!(shows(&[
+            (one, ipf_naming(&[1])),
+            (two, ipf_naming(&[2, 1]))
+        ]));
+        assert!(!shows(&[(one, ipf_naming(&[1])), (two, ipf_naming(&[2]))]));
+        assert!(!shows(&[
+            (one, ipf_naming(&[1])),
+            (two, b"not ipf".to_vec())
+        ]));
+        assert!(!shows(&[
+            (one, ipf_naming(&[1])),
+            ("Readme.txt", b"x".to_vec())
+        ]));
+    }
 
     fn ordered(names: &[&str]) -> Option<Vec<String>> {
         boot_order(names).map(|o| o.into_iter().map(|i| names[i].to_string()).collect())
