@@ -1110,7 +1110,21 @@ pub fn rollback_organisation_transaction(
 /// now, or `None`. Reads file metadata only; changes nothing. An operation an
 /// earlier Undo or Apply left part-way is never judged here: its own recovery
 /// must run.
+///
+/// A game renamed with its saves is not judged here: its Undo says itself what
+/// to do when playing has changed a save, which is nothing to put right.
 pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
+    if transaction.entries.iter().any(|entry| {
+        entry
+            .unknown
+            .contains_key(crate::database::organisation_paths::SAVE_KEY)
+    }) {
+        return None;
+    }
+    groups_not_ready_to_undo(transaction)
+}
+
+fn groups_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
     use crate::dat::rename_apply::model::EntryState;
     if transaction.entries.iter().any(|entry| {
         matches!(
@@ -1122,14 +1136,13 @@ pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<St
     }
     let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
     let reason = held.values().next()?;
+    let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
     transaction
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
-        .all(|entry| {
-            crate::database::organisation_paths::disc_set_of(entry)
-                .is_some_and(|lead| held.contains_key(&lead))
-        })
+        .zip(groups)
+        .filter(|(entry, _)| entry.state == EntryState::Applied)
+        .all(|(_, group)| group.is_some_and(|lead| held.contains_key(&lead)))
         .then(|| format!("Undo cannot start yet: {reason}."))
 }
 
@@ -1142,14 +1155,14 @@ pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<St
 /// takes the journal's word, decides.
 fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Option<String> {
     use crate::dat::rename_apply::model::EntryState;
-    use crate::database::organisation_paths::{disc_set_of, undo_problems};
+    use crate::database::organisation_paths::undo_problems;
     let path = crate::dat::rename_apply::journal_path(journal_dir, &transaction.transaction_id)?;
     let on_disk = crate::dat::rename_apply::read_journal(&path).ok()?;
     let states = |tx: &RenameTransaction| tx.entries.iter().map(|e| e.state).collect::<Vec<_>>();
     if on_disk.state != transaction.state || states(&on_disk) != states(transaction) {
         return None;
     }
-    if let Some(reason) = disc_sets_not_ready_to_undo(transaction) {
+    if let Some(reason) = groups_not_ready_to_undo(transaction) {
         return Some(reason);
     }
     if transaction
@@ -1164,6 +1177,7 @@ fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Opti
         return None;
     }
     let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
+    let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
     // Refused only when nothing at all could go back; otherwise the engine
     // keeps just the sets it cannot move and undoes the rest.
     let mut first = None;
@@ -1175,11 +1189,11 @@ fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Opti
         }
         if let Some(problem) = problems.get(&index) {
             first.get_or_insert(problem);
-        } else if !disc_set_of(entry).is_some_and(|lead| {
-            held.contains_key(&lead)
+        } else if !groups[index].as_ref().is_some_and(|lead| {
+            held.contains_key(lead)
                 || problems
                     .keys()
-                    .any(|other| disc_set_of(&transaction.entries[*other]).as_ref() == Some(&lead))
+                    .any(|other| groups[*other].as_ref() == Some(lead))
         }) {
             return None;
         }
