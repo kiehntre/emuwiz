@@ -37,6 +37,7 @@ pub(super) struct ToolPagesState {
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
     pub memory_cards: super::memory_cards::State,
+    pub save_manager: Box<super::save_manager::State>,
     pub save_editor: super::save_editor::State,
     pub game_recovery: super::game_recovery::State,
 }
@@ -62,6 +63,7 @@ impl ToolPagesState {
             #[cfg(target_os = "linux")]
             relocation: Default::default(),
             memory_cards: Default::default(),
+            save_manager: Default::default(),
             save_editor: Default::default(),
             game_recovery: Default::default(),
             host_diagnostics: Default::default(),
@@ -166,6 +168,19 @@ impl App {
             }
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
+            ToolPage::SaveManager => {
+                use super::save_manager::{Request, show};
+                let state = &mut self.tools.save_manager;
+                state.follow(&self.library);
+                match show(ui, state) {
+                    Some(Request::OpenGame(id)) => self.go(super::routes::Route::Game(id)),
+                    Some(Request::OpenCard(path)) => {
+                        self.tools.memory_cards.open(ui.ctx(), path);
+                        self.go(super::routes::Route::Tool(ToolPage::MemoryCards));
+                    }
+                    None => {}
+                }
+            }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
