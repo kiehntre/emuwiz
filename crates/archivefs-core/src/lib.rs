@@ -7979,7 +7979,7 @@ fn folder_platform_alias(segment: &str) -> Option<&'static str> {
 /// The disc system the folder holding `path` (or the source root) names, when
 /// that system lists loose sheets of this extension - the same folder
 /// evidence platform detection uses.
-fn disc_sheet_platform(path: &Path, source_root: &Path, extension: &str) -> Option<&'static str> {
+pub(crate) fn disc_sheet_platform(path: &Path, source_root: &Path, extension: &str) -> Option<&'static str> {
     let lists = |platform: &&'static str| ingestion::disc_sheet::lists_sheet(platform, extension);
     detect_platform_from_folder_alias_with_match(path, source_root)
         .map(|(platform, _)| platform)

@@ -324,3 +324,149 @@ fn an_iso_is_hidden_only_for_a_whole_listed_disc() {
             .any(|r| r.absolute_path == lib.folder.join("Wave (USA).gdi"))
     );
 }
+
+/// What a scan by this build would list or change for disc sheets, against a
+/// copy of a library database. Read-only: it opens the copy read-only, walks
+/// local library folders without following links or entering other mounts,
+/// and reads sheets only. `EMUWIZ_DISC_REPORT_DB=<copy>`
+/// `EMUWIZ_DISC_REPORT_OUT=<json>`, run with `--ignored`.
+#[test]
+#[ignore = "needs a copy of a library database"]
+fn disc_discovery_report() {
+    use crate::ingestion::disc_sheet::{inspect_disc_sheet, is_listed_discs_track};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::os::unix::fs::MetadataExt;
+    let copy = PathBuf::from(std::env::var_os("EMUWIZ_DISC_REPORT_DB").unwrap());
+    let out = PathBuf::from(std::env::var_os("EMUWIZ_DISC_REPORT_OUT").unwrap());
+    let db = Database::open_read_only(&copy).unwrap();
+    let rows = db.load_archives().unwrap();
+    let by_path: HashMap<&Path, &PersistedArchive> = rows
+        .iter()
+        .map(|r| (r.absolute_path.as_path(), r))
+        .collect();
+    // A title without its region and disc tags, for "may be the same game".
+    let title = |p: &Path| {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+        let end = stem.find(['(', '[']).unwrap_or(stem.len());
+        stem[..end]
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut titles: HashMap<(String, String), Vec<&Path>> = HashMap::new();
+    for r in &rows {
+        if let Some(platform) = &r.platform {
+            titles
+                .entry((platform.clone(), title(&r.absolute_path)))
+                .or_default()
+                .push(&r.absolute_path);
+        }
+    }
+    type Lists = BTreeMap<String, Vec<String>>;
+    let (mut added, mut already, mut refused, mut twins, mut tracks) = (
+        Lists::new(),
+        Lists::new(),
+        Lists::new(),
+        Lists::new(),
+        Lists::new(),
+    );
+    let (mut skipped, mut covered) = (Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    for source in db.list_source_folders().unwrap() {
+        let root = source.path.clone();
+        let local = crate::transform::fscompat::inspect(&root)
+            .is_ok_and(|facts| ["ext4", "xfs", "btrfs"].contains(&facts.fstype.as_str()));
+        if !local {
+            skipped.push(format!("{}: not on a local drive", root.display()));
+            continue;
+        }
+        let device = fs::metadata(&root).unwrap().dev();
+        covered.push(root.display().to_string());
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                skipped.push(format!("{}: unreadable", folder.display()));
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if meta.dev() == device {
+                        folders.push(path);
+                    } else {
+                        skipped.push(format!("{}: another mount", path.display()));
+                    }
+                    continue;
+                }
+                let Some(extension) = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                else {
+                    continue;
+                };
+                if !meta.is_file() || !seen.insert(path.clone()) {
+                    continue;
+                }
+                let text = path.display().to_string();
+                if extension == "iso" {
+                    for sheet in ["cue", "gdi"] {
+                        if let Some(platform) = crate::disc_sheet_platform(&path, &root, sheet)
+                            && is_listed_discs_track(&path, platform)
+                        {
+                            let known = if by_path.contains_key(path.as_path()) {
+                                "in the library, kept"
+                            } else {
+                                "not listed"
+                            };
+                            tracks
+                                .entry(platform.into())
+                                .or_default()
+                                .push(format!("{text} ({known})"));
+                        }
+                    }
+                    continue;
+                }
+                let Some(platform) = crate::disc_sheet_platform(&path, &root, &extension) else {
+                    continue;
+                };
+                match inspect_disc_sheet(&path, platform) {
+                    Err(why) => refused
+                        .entry(platform.into())
+                        .or_default()
+                        .push(format!("{text}: {why}")),
+                    Ok(files) => {
+                        if by_path.contains_key(path.as_path()) {
+                            already.entry(platform.into()).or_default().push(text);
+                            continue;
+                        }
+                        let mut same: Vec<String> = files
+                            .iter()
+                            .filter(|f| by_path.contains_key(f.as_path()))
+                            .map(|f| format!("its track {} is an entry", f.display()))
+                            .collect();
+                        if let Some(others) = titles.get(&(platform.to_string(), title(&path))) {
+                            same.extend(others.iter().map(|p| p.display().to_string()));
+                        }
+                        if !same.is_empty() {
+                            twins
+                                .entry(platform.into())
+                                .or_default()
+                                .push(format!("{text} ~ {}", same.join(" | ")));
+                        }
+                        added.entry(platform.into()).or_default().push(text);
+                    }
+                }
+            }
+        }
+    }
+    let report = serde_json::json!({
+        "covered": covered, "not_covered": skipped, "added": added, "already_listed": already,
+        "incomplete_or_ambiguous": refused, "possible_duplicates": twins, "track_isos": tracks,
+    });
+    fs::write(&out, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+}
