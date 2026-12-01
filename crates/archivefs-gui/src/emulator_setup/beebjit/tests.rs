@@ -230,7 +230,7 @@ fn the_panel_can_start_a_one_time_try_and_says_what_is_not_known() {
             }),
         )
     };
-    let has_launch = |text: &str| text.lines().any(|line| line == "Launch");
+    let has_launch = |text: &str| text.lines().any(|line| line == "Launch beebjit");
     let good = file(&disc(true));
     let shown = text(snapshot_of(good.path(), installed(), SystemBasis::Trial));
     assert!(has_launch(&shown), "{shown}");
