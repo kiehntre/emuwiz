@@ -57,6 +57,37 @@ class OrganiseGateTests(UpgradePreservationTests):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), NEW_CLI)
 
+    def test_an_unfinished_game_move_blocks_and_a_finished_one_does_not(self):
+        self.installed_old()
+        self.release(NEW_CLI, NEW_GUI)
+        root = self.data / "emuwiz" / "transform-journals-v1"
+        (root / "locks").mkdir(parents=True)
+        (root / ("a" * 32)).mkdir()  # never started
+        log = root / ("b" * 32) / "log.jsonl"
+        log.parent.mkdir()
+        begun = json.dumps({"version": 1, "event": {"kind": "begun"}}) + "\n"
+        done = json.dumps({"version": 1, "event": {"kind": "outcome", "outcome": {"outcome": "complete"}}}) + "\n"
+        for text, why in (
+            ("", "unfinished"),
+            (begun, "unfinished"),
+            (begun + '{"torn', "unfinished"),
+            ("{ not json\n" + done, "cannot be read"),
+            (done.replace('"version": 1', '"version": 2'), "cannot be read"),
+        ):
+            with self.subTest(text=text):
+                log.write_text(text)
+                result = self.run_install()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"{log.parent} ", result.stderr)
+                self.assertIn(why, result.stderr)
+                self.assertIn("Nothing was installed", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assert_old_install_intact()
+        log.write_text(begun + done)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), NEW_CLI)
+
     def test_uninstall_is_refused_too(self):
         self.installed_old()
         self.record("Planned")
