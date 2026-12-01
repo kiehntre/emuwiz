@@ -102,6 +102,8 @@ enum Choice {
 impl App {
     pub(super) fn library_load_failed(&mut self, error: &str) {
         self.library_failure = Some(LibraryLoadFailure::from_error(error));
+        // Files may have moved since the library that still shows was loaded.
+        self.forget_zip_loose_results();
     }
 
     pub(super) fn retry_library_load(&mut self) {
