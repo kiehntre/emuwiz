@@ -15,6 +15,11 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- A library scan now lists loose disc games of Sega Saturn, Sega CD and PC Engine CD (CUE sheets) and
+  Dreamcast (GDI), not only PlayStation. The sheet is the game and its tracks are never separate
+  games. A sheet with a missing, shared or unsafe track is reported and not listed. Checking against
+  a catalogue covers the sheet and every track together. A track ISO that is already in the library
+  keeps its entry.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
 - Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801

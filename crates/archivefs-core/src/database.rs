@@ -102,6 +102,9 @@ mod amiga_adf_identity_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/disc_sheet_tests.rs"]
+mod disc_sheet_tests;
 mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
@@ -696,7 +699,8 @@ pub(crate) fn changed_disc_identities_in(
     let mut statement = connection
         .prepare(
             "SELECT archive_id, dat_source_id, facts_json FROM library_dat_identities \
-             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%'",
+             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%' \
+             OR facts_json LIKE '%.gdi\"%'",
         )
         .map_err(|error| db_error("failed to prepare disc identity query", error))?;
     let rows = statement

@@ -4982,14 +4982,16 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
             "hdf" | "hdfx" => amiga_disk::inspect_amiga_image(path)
                 .is_ok()
                 .then_some(ArchiveKind::DirectGameImage),
-            // A loose CUE sheet is one PlayStation disc entry - its referenced
-            // files stay companions - only where folder evidence already says
-            // PlayStation and the sheet and every file it needs pass the
-            // strict inspector. Other platforms' sheets are unchanged: still
-            // not catalogued.
-            "cue" => (is_playstation_location(path, source_root)
-                && ingestion::ps1_cue_disc::inspect_ps1_cue_disc(path).is_ok())
-            .then_some(ArchiveKind::DirectGameImage),
+            // A loose CUE or GDI sheet is one disc entry - its referenced
+            // files stay companions - only where folder evidence already
+            // names a listed disc system and the sheet and every file it
+            // needs pass that system's strict inspector. Other platforms'
+            // sheets are still not catalogued.
+            "cue" | "gdi" => disc_sheet_platform(path, source_root, &extension)
+                .is_some_and(|platform| {
+                    ingestion::disc_sheet::inspect_disc_sheet(path, platform).is_ok()
+                })
+                .then_some(ArchiveKind::DirectGameImage),
             _ => ingestion::discovery::inspect_spectrum_media(path, source_root).and_then(|item| {
                 let kind = if item.content == Some(ingestion::ContentKind::GameplayRecording) {
                     ArchiveKind::PreservationRecording
@@ -5005,6 +5007,15 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // `famibox/0.prg`). A folder naming a system that has no `.prg` media is a
     // positive refusal, exactly like the `.gen` rule below.
     if extension == "prg" && folder_refuses_commodore_program(path, source_root) {
+        return None;
+    }
+    // A disc's own track (a GDI's `track03.iso`, say) is never a second game.
+    if extension == "iso"
+        && ["cue", "gdi"]
+            .iter()
+            .filter_map(|sheet| disc_sheet_platform(path, source_root, sheet))
+            .any(|platform| ingestion::disc_sheet::is_listed_discs_track(path, platform))
+    {
         return None;
     }
     if let Some(kind) = archive_kind(path) {
@@ -6900,8 +6911,9 @@ impl<'a> ArchiveScanner<'a> {
                     // or a cartridge header corroborates them, so one that was
                     // skipped was skipped for an ambiguous platform - not
                     // because the extension is unsupported.
-                    let refused_playstation_sheet = extension.as_deref() == Some("cue")
-                        && is_playstation_location(&path, source_root);
+                    let refused_sheet = extension
+                        .as_deref()
+                        .is_some_and(|e| disc_sheet_platform(&path, source_root, e).is_some());
                     // The structural inspector's own refusal decides a Spectrum
                     // file's reason, so an unsupported variant or a
                     // size-only lookalike is never reported as corrupt.
@@ -6941,7 +6953,7 @@ impl<'a> ArchiveScanner<'a> {
                         // compatibility; per-item reasons remain distinct.
                         discovery.skipped_unsupported_extension += 1;
                         SkipReason::UnsupportedVariant
-                    } else if refused_playstation_sheet
+                    } else if refused_sheet
                         || extension
                             .as_deref()
                             .is_some_and(media_registry::requires_spectrum_structure)
@@ -7964,16 +7976,23 @@ fn folder_platform_alias(segment: &str) -> Option<&'static str> {
 /// components from the archive's nearest containing folder upward to and
 /// including `source_root` - the nearest matching folder wins. Nothing outside
 /// `source_root` participates, and the archive's own filename is excluded.
-/// Whether the folder holding `path`, or the configured source root itself,
-/// names PlayStation - the same folder evidence platform detection uses.
-fn is_playstation_location(path: &Path, source_root: &Path) -> bool {
+/// The disc system the folder holding `path` (or the source root) names, when
+/// that system lists loose sheets of this extension - the same folder
+/// evidence platform detection uses.
+fn disc_sheet_platform(path: &Path, source_root: &Path, extension: &str) -> Option<&'static str> {
+    let lists = |platform: &&'static str| ingestion::disc_sheet::lists_sheet(platform, extension);
     detect_platform_from_folder_alias_with_match(path, source_root)
-        .is_some_and(|(platform, _)| platform == "PSX")
-        || source_root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(folder_platform_alias)
-            == Some("PSX")
+        .map(|(platform, _)| platform)
+        .filter(lists)
+        .or_else(|| {
+            // Historical rule: a PlayStation root overrides other folders.
+            source_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(folder_platform_alias)
+                .filter(|platform| *platform == "PSX")
+                .filter(lists)
+        })
 }
 
 fn detect_platform_from_folder_alias_with_match(

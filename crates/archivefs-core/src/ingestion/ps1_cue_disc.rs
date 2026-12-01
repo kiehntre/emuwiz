@@ -1,4 +1,7 @@
-//! One loose PlayStation CUE/BIN disc as one library entry.
+//! One loose CUE/BIN disc as one library entry.
+//!
+//! This is the PlayStation inspector; [`super::disc_sheet`] applies it to the
+//! other disc systems with their own track layout ([`DiscLayout`]).
 //!
 //! The `.cue` is the entry; the files it references are its companions and
 //! never become entries of their own. A sheet is accepted only when the
@@ -78,6 +81,22 @@ fn is_cue(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
 }
 
+pub(crate) fn is_gdi(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gdi"))
+}
+
+/// Whether a sheet beside `path` (accepted or not) names it.
+pub(crate) fn named_by_a_sheet(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    [false, true]
+        .into_iter()
+        .any(|gdi| folder_index(parent, gdi).is_ok_and(|index| index.contains_key(name)))
+}
+
 fn refusal(error: CueError) -> Ps1CueRefusal {
     match error {
         CueError::MissingDataFile(path) => Ps1CueRefusal::MissingCompanion(path),
@@ -146,9 +165,29 @@ fn companions(cue: &Path) -> Result<Vec<PathBuf>, Ps1CueRefusal> {
     Ok(files)
 }
 
-/// Inspects one loose sheet. Reads only the sheet, its siblings' sheets and
+/// Where a system's discs keep their data tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscLayout {
+    /// Track 1 is the only data track, raw sectors; the rest is audio.
+    PlayStation,
+    /// Track 1 is data; later tracks are audio or data.
+    DataFirst,
+    /// Any order, with at least one data track (a PC Engine CD starts with
+    /// an audio warning track).
+    AnyData,
+}
+
+/// Inspects one loose PlayStation sheet. Reads only the sheet, its siblings' sheets and
 /// file metadata; never a track's contents.
 pub fn inspect_ps1_cue_disc(cue: &Path) -> Result<Ps1CueDisc, Ps1CueRefusal> {
+    inspect_cue_layout(cue, DiscLayout::PlayStation)
+}
+
+pub(crate) fn inspect_cue_layout(
+    cue: &Path,
+    layout_rule: DiscLayout,
+) -> Result<Ps1CueDisc, Ps1CueRefusal> {
+    let play_station = layout_rule == DiscLayout::PlayStation;
     match std::fs::symlink_metadata(cue) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
         _ => {
@@ -169,13 +208,23 @@ pub fn inspect_ps1_cue_disc(cue: &Path) -> Result<Ps1CueDisc, Ps1CueRefusal> {
         let length = std::fs::symlink_metadata(&track.path)
             .map_err(|_| Ps1CueRefusal::MissingCompanion(track.path.clone()))?
             .len();
-        let frames = length / super::cue_bin::CUE_FRAME_BYTES;
+        let frame_bytes = super::cue_bin::frame_bytes(&track.mode);
+        // One file holds one sector size, or positions in it mean nothing.
+        if layout.tracks.iter().any(|other| {
+            other.file_ordinal == track.file_ordinal
+                && super::cue_bin::frame_bytes(&other.mode) != frame_bytes
+        }) {
+            return Err(Ps1CueRefusal::UnsupportedLayout(
+                "one file mixes sector sizes".into(),
+            ));
+        }
+        let frames = length / frame_bytes;
         let index_01 = track
             .index_01
             .expect("the strict layout requires INDEX 01")
             .frames;
         let start = track.index_00.map_or(index_01, |index| index.frames);
-        if !length.is_multiple_of(super::cue_bin::CUE_FRAME_BYTES)
+        if !length.is_multiple_of(frame_bytes)
             || index_01 >= frames
             || previous.is_some_and(|(ordinal, end)| ordinal == track.file_ordinal && start <= end)
         {
@@ -205,6 +254,14 @@ pub fn inspect_ps1_cue_disc(cue: &Path) -> Result<Ps1CueDisc, Ps1CueRefusal> {
             )));
         }
         let first = track.number == layout.tracks[0].number;
+        if !play_station {
+            if layout_rule == DiscLayout::DataFirst && first && track.mode == CueTrackMode::Audio {
+                return Err(Ps1CueRefusal::UnsupportedLayout(
+                    "track 1 is audio, but this system's discs start with data".into(),
+                ));
+            }
+            continue;
+        }
         match (&track.mode, first) {
             (CueTrackMode::Data(CueDataTrackMode::Mode2_2352), true)
             | (CueTrackMode::Data(CueDataTrackMode::Mode1_2352), true)
@@ -223,7 +280,17 @@ pub fn inspect_ps1_cue_disc(cue: &Path) -> Result<Ps1CueDisc, Ps1CueRefusal> {
         }
     }
     // The data track's sector size, extent and INDEX 00 / PREGAP placement.
-    resolve_data_track(cue).map_err(refusal)?;
+    if play_station {
+        resolve_data_track(cue).map_err(refusal)?;
+    } else if layout
+        .tracks
+        .iter()
+        .all(|track| track.mode == CueTrackMode::Audio)
+    {
+        return Err(Ps1CueRefusal::UnsupportedLayout(
+            "the disc has no data track".into(),
+        ));
+    }
     reject_shared_companions(cue, &companions)?;
     Ok(Ps1CueDisc {
         cue: cue.to_path_buf(),
@@ -263,7 +330,7 @@ struct CachedFolderIndex {
 }
 
 thread_local! {
-    static FOLDER_INDEXES: std::cell::RefCell<std::collections::HashMap<PathBuf, CachedFolderIndex>> =
+    static FOLDER_INDEXES: std::cell::RefCell<std::collections::HashMap<(PathBuf, bool), CachedFolderIndex>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -275,14 +342,16 @@ fn folder_stamp(metadata: &std::fs::Metadata) -> FolderStamp {
     )
 }
 
-fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal> {
+/// What the folder's CUE sheets (or, with `gdi`, its GDI descriptors) name.
+fn folder_index(parent: &Path, gdi: bool) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal> {
+    let cache_key = (parent.to_path_buf(), gdi);
     let unreadable = |error: std::io::Error| Ps1CueRefusal::Malformed(error.to_string());
     let folder_metadata = std::fs::metadata(parent).map_err(unreadable)?;
     let stamp = folder_stamp(&folder_metadata);
     let recent = FOLDER_INDEXES.with(|indexes| {
         indexes
             .borrow()
-            .get(parent)
+            .get(&cache_key)
             .filter(|cached| {
                 cached.stamp == stamp && cached.confirmed_at.elapsed() < FOLDER_INDEX_REUSE
             })
@@ -295,7 +364,8 @@ fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal
     let mut sheets = Vec::new();
     for entry in std::fs::read_dir(parent).map_err(unreadable)?.flatten() {
         let path = entry.path();
-        if !is_cue(&path) {
+        let sheet = if gdi { is_gdi(&path) } else { is_cue(&path) };
+        if !sheet {
             continue;
         }
         if sheets.len() >= MAX_FOLDER_SHEETS {
@@ -311,7 +381,7 @@ fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal
     let cached = FOLDER_INDEXES.with(|indexes| {
         let mut indexes = indexes.borrow_mut();
         let cached = indexes
-            .get_mut(parent)
+            .get_mut(&cache_key)
             .filter(|cached| cached.signature == signature)?;
         cached.stamp = stamp;
         cached.confirmed_at = std::time::Instant::now();
@@ -322,11 +392,17 @@ fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal
     }
     let mut index = FolderIndex::new();
     for (name, ..) in &signature.1 {
-        let Ok(sheet) = resolve_cue(&parent.join(name)) else {
-            continue;
+        let sheet = parent.join(name);
+        let references = if gdi {
+            super::gdi::resolve_gdi_all_tracks_lenient(&sheet)
+                .map(|all| all.into_iter().flatten().collect())
+                .unwrap_or_default()
+        } else {
+            resolve_cue(&sheet)
+                .map(|sheet| sheet.referenced_paths)
+                .unwrap_or_default()
         };
-        let names: BTreeSet<std::ffi::OsString> = sheet
-            .referenced_paths
+        let names: BTreeSet<std::ffi::OsString> = references
             .iter()
             .filter_map(|path| path.file_name().map(ToOwned::to_owned))
             .collect();
@@ -341,7 +417,7 @@ fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal
             indexes.clear();
         }
         indexes.insert(
-            parent.to_path_buf(),
+            cache_key,
             CachedFolderIndex {
                 stamp,
                 confirmed_at: std::time::Instant::now(),
@@ -355,11 +431,11 @@ fn folder_index(parent: &Path) -> Result<std::rc::Rc<FolderIndex>, Ps1CueRefusal
 
 /// Refuses a sheet when any of its files is also named by another sheet in the
 /// same folder (companions always sit beside their sheet, see `companions`).
-fn reject_shared_companions(cue: &Path, mine: &[PathBuf]) -> Result<(), Ps1CueRefusal> {
+pub(crate) fn reject_shared_companions(cue: &Path, mine: &[PathBuf]) -> Result<(), Ps1CueRefusal> {
     let Some(parent) = cue.parent() else {
         return Ok(());
     };
-    let index = folder_index(parent)?;
+    let index = folder_index(parent, is_gdi(cue))?;
     for companion in mine {
         let named_by = companion
             .file_name()

@@ -561,17 +561,17 @@ fn cue_bin_release_ok(cue: &Path) -> bool {
     if reused {
         return true;
     }
-    let Ok(disc) = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue) else {
+    let Ok(companions) = crate::ingestion::disc_sheet::inspect_listed_sheet(cue) else {
         ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
         return false;
     };
     let mut files = vec![cue.to_path_buf()];
-    files.extend(disc.companions);
+    files.extend(companions);
     // Remembered only when the files were the same objects just before and
     // just after a confirming inspection, so a change racing the first
     // inspection is never stored as current.
     let key = key_of(&files);
-    let confirmed = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue).is_ok();
+    let confirmed = crate::ingestion::disc_sheet::inspect_listed_sheet(cue).is_ok();
     if !confirmed || key_of(&files) != key {
         ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
         return confirmed;
@@ -644,14 +644,15 @@ pub fn launch_content_ref_for_unmounted(
             && archive_path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+                });
         let cue_bin = is_cue && cue_bin_release_ok(archive_path);
         if is_cue && !cue_bin {
             // Say what the inspection found (which track is missing, shared or
             // unsafe), never a guess; fall back to the general wording when
             // the disc passes on a second look (a change racing the check).
-            let provenance = match crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(archive_path)
-            {
+            let provenance = match crate::ingestion::disc_sheet::inspect_listed_sheet(archive_path) {
                 Err(refusal) => format!(
                     "{CUE_BIN_REFUSED_PREFIX}{refusal}. Recheck its sheet and companion tracks"
                 ),
@@ -671,11 +672,16 @@ pub fn launch_content_ref_for_unmounted(
             } else {
                 kind
             },
-            container: Some(if cue_bin {
-                LaunchContainerKind::CueBin
-            } else {
-                LaunchContainerKind::PlainFile
-            }),
+            // The compound PlayStation marker is for DuckStation's reviewed
+            // route only. Other systems' emulators take the sheet's own path;
+            // it is offered only while every file it names is in place.
+            container: Some(
+                if cue_bin && crate::ingestion::disc_sheet::play_station_rules(archive_path) {
+                    LaunchContainerKind::CueBin
+                } else {
+                    LaunchContainerKind::PlainFile
+                },
+            ),
             resolved_path: Some(archive_path.to_path_buf()),
             requires_mount: false,
             provenance: "loose/direct content: the archive record's own path is the runnable \

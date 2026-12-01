@@ -29,7 +29,6 @@ Strong claims the Library scanner knowingly does not persist. Each needs a reaso
 
 | Extension | Platform | Reason |
 |---|---|---|
-| `.gdi` | Dreamcast | a GD-ROM is a sheet plus track files; the explicit Discovery import validates every track as a companion (`ingestion::gdi`), the plain scan has no structural gate yet |
 | `.ecm` | PSX | ECM is a generic error-correction-stripped wrapper around any CD image, not a PlayStation format; it needs a wrapper inspector before any platform claim |
 | `.wad` | Wii | collides with DOOM-engine IWAD/PWAD files; needs the Wii WAD header check before a loose file is stored as a Wii title |
 | `.n-gage` | NGage | non-standard extension with no documented container; no inspector exists |
@@ -393,7 +392,7 @@ None.
 | Sega 32X | `.md` | weak | stored (needs corroboration) | ROM cartridge | - | ambiguous | - | - | MegaDrive, Sega Pico | standalone (strongly known) | real-validated |
 | Sega 32X | `.smd` | weak | stored (extension) | ROM cartridge | - | MegaDrive (probable) | MegaDrive | MegaDrive | - | standalone (strongly known) | real-validated |
 | Sega 32X | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, PlayStation Vita, SNES, ScummVM, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | standalone (strongly known) | real-validated |
-| Sega Dreamcast | `.gdi` | strong | NOT STORED (deferred) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
+| Sega Dreamcast | `.gdi` | strong | stored (structural gate) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.cdi` | strong | stored (extension) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.iso` | weak (shared) | stored (extension) | Disc image | content | ambiguous | - | - | 3DO, Amiga, AmigaCD32, Commodore CDTV, FM Towns, GameCube, Macintosh, Neo Geo CD, PC, PC Engine CD, PC-FX, PS2, PS3, PSP, PSX, Philips CD-i, Saturn, Sega CD, Wii, WiiU, Xbox, Xbox360 | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.cue` | weak (shared) | stored (structural gate) | - | - | ambiguous | - | - | 3DO, AmigaCD32, Commodore CDTV, FM Towns, Neo Geo CD, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, Saturn, Sega CD | standalone (exact) | synthetic-validated |
