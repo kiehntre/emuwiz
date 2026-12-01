@@ -229,6 +229,20 @@ pub fn select_zip_cartridge_member(
     {
         return Err((IdentityStatus::Invalid, problem));
     }
+    within_member_limits(declared, compressed)?;
+    Ok(ZipCartridgeMember {
+        index,
+        name: member_name,
+        declared,
+        format,
+    })
+}
+
+/// The size and decompression-ratio bounds every selected member is held to.
+pub(crate) fn within_member_limits(
+    declared: u64,
+    compressed: u64,
+) -> Result<(), (IdentityStatus, String)> {
     if declared > MAX_LOOSE_ROM_BYTES {
         return Err((
             IdentityStatus::ResourceLimitReached,
@@ -243,10 +257,56 @@ pub fn select_zip_cartridge_member(
             ("ROM member decompression ratio exceeds the safety limit").to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Selects the single member named with one of `formats` (lower-case
+/// extensions) under the same archive-wide refusals and bounds as
+/// [`select_zip_cartridge_member`]. For launch only: a system whose cartridge
+/// files have no identity check of their own (MSX, Commodore 64).
+pub(crate) fn select_single_member_of_formats(
+    archive: &mut ZipArchive<File>,
+    formats: &[&'static str],
+    members_seen: &mut usize,
+) -> Result<ZipCartridgeMember, (IdentityStatus, String)> {
+    let mut selected = None;
+    for entry in validated_file_entries(archive, members_seen)? {
+        let name = std::str::from_utf8(&entry.name).unwrap_or_default();
+        let Some(extension) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(format) = formats
+            .iter()
+            .copied()
+            .find(|format| format.eq_ignore_ascii_case(extension))
+        else {
+            continue;
+        };
+        if selected.is_some() {
+            return Err((
+                IdentityStatus::Ambiguous,
+                "ZIP contains more than one cartridge; none was selected implicitly".to_string(),
+            ));
+        }
+        selected = Some((entry, format));
+    }
+    let Some((entry, format)) = selected else {
+        return Err((
+            IdentityStatus::Missing,
+            "ZIP contains no cartridge supported for this platform".to_string(),
+        ));
+    };
+    if entry.declared == 0 {
+        return Err((
+            IdentityStatus::Invalid,
+            "ZIP cartridge member is empty".to_string(),
+        ));
+    }
+    within_member_limits(entry.declared, entry.compressed)?;
     Ok(ZipCartridgeMember {
-        index,
-        name: member_name,
-        declared,
+        index: entry.index,
+        name: entry.name,
+        declared: entry.declared,
         format,
     })
 }
