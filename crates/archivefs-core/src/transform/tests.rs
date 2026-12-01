@@ -56,7 +56,7 @@ fn template_catalogue() -> &'static Path {
 /// tmpfs is never used: it is not a supported filesystem.
 fn second_filesystem() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
+    let found = DIR.get_or_init(|| {
         let candidate = match std::env::var_os("EMUWIZ_OUROBOROS_SECOND_FS") {
             Some(dir) => PathBuf::from(dir),
             None => std::env::current_exe()
@@ -78,8 +78,14 @@ fn second_filesystem() -> Option<&'static Path> {
             super::fscompat::supported(&facts, policy).ok()?;
         }
         Some(candidate)
-    })
-    .as_deref()
+    });
+    // Named but unusable must not pass as "nothing to test".
+    assert!(
+        found.is_some() || std::env::var_os("EMUWIZ_OUROBOROS_SECOND_FS").is_none(),
+        "EMUWIZ_OUROBOROS_SECOND_FS is not a supported ext4 filesystem separate from the \
+         temporary directory's"
+    );
+    found.as_deref()
 }
 
 fn cross_available() -> bool {
