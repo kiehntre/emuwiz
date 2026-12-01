@@ -888,8 +888,8 @@ fn a_forged_or_edited_release_plan_is_refused() {
     let (set, plan) = Set::applied(true);
     let good = plan_release(&set.fx.ctx(), &plan.txn_id).unwrap();
     let victim = set.fx.source.clone();
-    type Edit = Box<dyn Fn(&mut Plan)>;
-    let edits: Vec<(&str, Edit)> = vec![
+    type Edit<'a> = Box<dyn Fn(&mut Plan) + 'a>;
+    let edits: Vec<(&str, Edit<'_>)> = vec![
         (
             "another file",
             Box::new(|p: &mut Plan| {
