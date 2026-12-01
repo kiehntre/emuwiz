@@ -977,6 +977,7 @@ mod tests {
 
     fn render(state: &mut State) {
         let context = egui::Context::default();
+        crate::gui_v2::readable_style(&context);
         let _ = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 // The page as a person sees it, with no list saved yet.
@@ -1044,6 +1045,7 @@ mod tests {
     fn texts(state: &mut State, select: &str) -> String {
         state.selected = Some(select.into());
         let context = egui::Context::default();
+        crate::gui_v2::readable_style(&context);
         let mut text = String::new();
         for _ in 0..2 {
             let output = context.run(

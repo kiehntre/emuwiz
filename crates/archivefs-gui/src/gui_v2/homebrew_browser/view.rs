@@ -594,7 +594,7 @@ mod tests {
             &serde_json::json!({"results": 3, "entries": [
                 {"slug": "free", "title": "Free", "developer": "Ada", "platform": "NES", "typetag": "game",
                  "license": "MIT", "basepath": "database-nes", "description": "One\nTwo",
-                 "tags": ["Puzzle"], "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
+                 "tags": ["Zebra"], "files": [{"filename": "f.nes", "default": true}], "screenshots": ["a.png"]},
                 {"slug": "sold", "title": "Sold", "platform": "GBA", "typetag": "game", "commercial": true,
                  "license": "MIT", "basepath": "database-gba", "website": "https://shop.example/",
                  "files": [{"filename": "s.gba", "default": true}], "screenshots": []},
@@ -627,7 +627,7 @@ mod tests {
         };
         assert_eq!(titles(&entries, by("tobu"), &[]), ["Tobu Tobu Girl"]);
         assert_eq!(titles(&entries, by("ADA"), &[]), ["Free"], "developer");
-        assert_eq!(titles(&entries, by("puzz"), &[]), ["Free"], "tag");
+        assert_eq!(titles(&entries, by("zebr"), &[]), ["Free"], "tag");
         let mut f = by("");
         f.platform = Some("No Such Platform".into());
         assert!(titles(&entries, f, &[]).is_empty());
