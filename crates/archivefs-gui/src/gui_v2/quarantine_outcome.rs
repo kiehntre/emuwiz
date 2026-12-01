@@ -170,6 +170,7 @@ impl super::App {
         self.problem_summary_job = None;
         self.problem_selected = None;
         self.duplicate_review.view = None;
+        self.forget_zip_loose_results();
     }
 
     fn job_was_cancelled(&self, id: u64) -> bool {
