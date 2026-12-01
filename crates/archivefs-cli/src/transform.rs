@@ -28,8 +28,9 @@ usage: emuwiz-cli transform <command> --journal <dir> [options]
           Runs exactly that plan (a move, or one from undo-plan or release-plan).
   status  [--txn <id>] [--json]
           Read-only state of one or every transaction.
-  recover --txn <id>
-          Finishes or reverses one interrupted move.
+  recover --txn <id> [--digest <sha256>]
+          Finishes or reverses one interrupted operation. --digest (from
+          'release-plan') is required for a permanent removal.
   undo-plan --txn <id> [--plan-out <file>]
           Read-only: plans an Undo or explains why it is not available.
   retained [--json]
@@ -285,8 +286,23 @@ fn status(ctx: &Context<'_>, mut args: Vec<String>) -> Result<(), Box<dyn std::e
 
 fn recover(ctx: &Context<'_>, mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let id = take(&mut args, "--txn")?.ok_or("--txn <id> is required")?;
+    let digest = take(&mut args, "--digest")?;
     finish(&args)?;
-    let approval = LibraryApproval::to_recover(&ctx.journal_root, &id)?;
+    let approval = match (&digest, transform::status(ctx, &id).1) {
+        (None, Some(plan)) if matches!(plan.kind, PlanKind::Release { .. }) => {
+            println!("finishing {id} permanently deletes kept originals:");
+            for e in &plan.effects {
+                println!("  effect: {e}");
+            }
+            return Err(format!(
+                "repeat with --digest {} to approve exactly that",
+                transform::plan_digest(&plan)
+            )
+            .into());
+        }
+        (Some(digest), _) => LibraryApproval::of_plan(digest),
+        (None, _) => LibraryApproval::to_recover(&ctx.journal_root, &id)?,
+    };
     let ctx = Context::new(&ctx.journal_root).with_approval(approval);
     let state = transform::recover(&ctx, &id).map_err(|e| e.to_string())?;
     report(&id, &state);

@@ -80,14 +80,16 @@ struct Listing {
 enum Message {
     Preview(Box<Result<Preview, String>>),
     Rows(Result<Listing, String>),
-    Plans(Result<Vec<Plan>, String>),
+    Plans(Vec<Result<Plan, String>>),
     Ran(Vec<(String, bool)>),
 }
 
 /// What waits for the person's confirmation.
 enum Confirm {
-    Plans(Vec<Plan>),
-    Recover(String),
+    /// What to run, and what could not be planned.
+    Plans(Vec<Plan>, Vec<String>),
+    /// The interrupted operation's own plan, as shown.
+    Recover(Option<Box<Plan>>),
 }
 
 #[derive(Default)]
@@ -103,6 +105,7 @@ pub(super) struct State {
     doing: Option<&'static str>,
     stop: Arc<AtomicBool>,
     can_stop: bool,
+    removing: bool,
     rx: Option<mpsc::Receiver<Message>>,
     library_changed: bool,
     /// Tests only: another journal folder.
@@ -130,8 +133,20 @@ impl State {
                         }
                         self.listing = Some(r);
                     }
-                    Message::Plans(Ok(plans)) => self.confirm = Some(Confirm::Plans(plans)),
-                    Message::Plans(Err(e)) => self.outcome = vec![(e, false)],
+                    Message::Plans(results) => {
+                        let (mut plans, mut refused) = (Vec::new(), Vec::new());
+                        for r in results {
+                            match r {
+                                Ok(plan) => plans.push(plan),
+                                Err(why) => refused.push(why),
+                            }
+                        }
+                        if plans.is_empty() {
+                            self.outcome = refused.into_iter().map(|why| (why, false)).collect();
+                        } else {
+                            self.confirm = Some(Confirm::Plans(plans, refused));
+                        }
+                    }
                     Message::Ran(results) => {
                         self.outcome = results;
                         self.preview = None;
@@ -196,6 +211,9 @@ impl State {
         self.outcome.clear();
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
+        self.removing = plans
+            .iter()
+            .any(|p| matches!(p.kind, PlanKind::Release { .. }));
         let doing = match plans.first().map(|p| &p.kind) {
             Some(PlanKind::Undo { .. }) => "Undoing the move",
             Some(PlanKind::Release { .. }) => "Verifying and removing kept originals",
@@ -237,16 +255,17 @@ impl State {
         self.can_stop = true;
     }
 
-    fn recover(&mut self, ctx: &egui::Context, id: String) {
+    fn recover(&mut self, ctx: &egui::Context, plan: Plan) {
         let root = self.journals();
         self.outcome.clear();
         self.spawn(ctx, "Recovering", move || {
             let run = || -> Result<(TxnState, Option<Plan>), String> {
                 let root = root?;
-                let approval = LibraryApproval::to_recover(&root, &id)?;
+                let approval = LibraryApproval::of_plan(&transform::plan_digest(&plan));
                 let context = Context::new(&root).with_approval(approval);
-                let state = transform::recover(&context, &id).map_err(|e| e.to_string())?;
-                Ok((state, transform::status(&context, &id).1))
+                let id = &plan.txn_id;
+                let state = transform::recover(&context, id).map_err(|e| e.to_string())?;
+                Ok((state, transform::status(&context, id).1))
             };
             Message::Ran(vec![match run() {
                 Ok((state, Some(plan))) => describe(&plan, Ok(state)),
@@ -371,7 +390,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(format!("{doing}…"));
-            if state.can_stop && ui.button("Stop and put everything back").clicked() {
+            let label = if state.removing {
+                "Stop (what was already deleted stays deleted)"
+            } else {
+                "Stop and put everything back"
+            };
+            if state.can_stop && ui.button(label).clicked() {
                 state.stop.store(true, Ordering::SeqCst);
             }
         });
@@ -473,7 +497,10 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
         .num_columns(3)
         .show(ui, |ui| {
             ui.label("Game files (one per line)");
-            ui.add(egui::TextEdit::multiline(&mut state.source).desired_rows(2));
+            ui.add_enabled(
+                state.doing.is_none(),
+                egui::TextEdit::multiline(&mut state.source).desired_rows(2),
+            );
             if ui
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
                 .clicked()
@@ -489,7 +516,10 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
             }
             ui.end_row();
             ui.label("Move to folder");
-            ui.text_edit_singleline(&mut state.destination);
+            ui.add_enabled(
+                state.doing.is_none(),
+                egui::TextEdit::singleline(&mut state.destination),
+            );
             if ui
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
                 .clicked()
@@ -525,24 +555,41 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
             .clicked()
             && let Some(plan) = plan
         {
-            state.confirm = Some(Confirm::Plans(vec![plan]));
+            state.confirm = Some(Confirm::Plans(vec![plan], Vec::new()));
         }
     });
+}
+
+/// What one plan does, with where its files are.
+fn show_plan(ui: &mut egui::Ui, plan: &Plan) {
+    ui.strong(title(plan));
+    if !matches!(plan.kind, PlanKind::Release { .. }) {
+        for m in plan.members() {
+            ui.small(format!(
+                "{} to {}",
+                m.source_path.display(),
+                m.destination_path.display()
+            ));
+        }
+    }
+    for e in &plan.effects {
+        ui.small(format!("• {e}"));
+    }
 }
 
 fn confirm_card(ui: &mut egui::Ui, state: &mut State) {
     let mut go = false;
     let mut cancel = false;
     ui.group(|ui| match state.confirm.as_ref() {
-        Some(Confirm::Plans(plans)) => {
+        Some(Confirm::Plans(plans, refused)) => {
+            for why in refused {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Not included: {why}"));
+            }
             let removal = plans
                 .iter()
                 .any(|p| matches!(p.kind, PlanKind::Release { .. }));
             for plan in plans {
-                ui.strong(title(plan));
-                for e in &plan.effects {
-                    ui.small(format!("• {e}"));
-                }
+                show_plan(ui, plan);
             }
             if removal {
                 ui.colored_label(ui.visuals().error_fg_color, REMOVAL_WARNING);
@@ -557,16 +604,33 @@ fn confirm_card(ui: &mut egui::Ui, state: &mut State) {
                 go = ui.button(label).clicked();
             });
         }
-        Some(Confirm::Recover(id)) => {
+        Some(Confirm::Recover(plan)) => {
+            let removal = plan
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, PlanKind::Release { .. }));
             ui.strong("Finish or reverse this interrupted operation?");
             ui.label(
                 "Everything is checked again first. If it cannot be finished safely it is put \
                      back; if it cannot be put back safely, it stops and nothing else is changed.",
             );
-            ui.small(id);
+            if let Some(plan) = plan {
+                show_plan(ui, plan);
+            }
+            if removal {
+                ui.colored_label(ui.visuals().error_fg_color, REMOVAL_WARNING);
+            }
             ui.horizontal(|ui| {
                 cancel = ui.button("Cancel").clicked();
-                go = ui.button("Recover").clicked();
+                go = ui
+                    .add_enabled(
+                        plan.is_some(),
+                        egui::Button::new(if removal {
+                            "Finish permanently deleting these originals"
+                        } else {
+                            "Recover"
+                        }),
+                    )
+                    .clicked();
             });
         }
         None => {}
@@ -575,9 +639,9 @@ fn confirm_card(ui: &mut egui::Ui, state: &mut State) {
         state.confirm = None;
     } else if go {
         match state.confirm.take() {
-            Some(Confirm::Plans(plans)) => state.run_plans(ui.ctx(), plans),
-            Some(Confirm::Recover(id)) => state.recover(ui.ctx(), id),
-            None => {}
+            Some(Confirm::Plans(plans, _)) => state.run_plans(ui.ctx(), plans),
+            Some(Confirm::Recover(Some(plan))) => state.recover(ui.ctx(), *plan),
+            Some(Confirm::Recover(None)) | None => {}
         }
     }
 }
@@ -637,10 +701,9 @@ fn retained_section(ui: &mut egui::Ui, state: &mut State, retained: &[Retained])
                 let root = state.journals();
                 state.outcome.clear();
                 state.spawn(ui.ctx(), "Checking every file before removal", move || {
-                    Message::Plans(root.and_then(|root| {
+                    Message::Plans(vec![root.and_then(|root| {
                         transform::plan_release_at(&Context::new(root), &id, &files)
-                            .map(|p| vec![p])
-                    }))
+                    })])
                 });
             }
             for (path, bytes) in &r.files {
@@ -682,10 +745,13 @@ fn plan_in_background(
     let root = state.journals();
     state.outcome.clear();
     state.spawn(ui.ctx(), doing, move || {
-        Message::Plans(root.and_then(|root| {
-            let ctx = Context::new(root);
-            ids.iter().map(|id| planner(&ctx, id)).collect()
-        }))
+        Message::Plans(match root {
+            Ok(root) => {
+                let ctx = Context::new(root);
+                ids.iter().map(|id| planner(&ctx, id)).collect()
+            }
+            Err(e) => vec![Err(e)],
+        })
     });
 }
 
@@ -783,7 +849,7 @@ fn row_card(ui: &mut egui::Ui, state: &mut State, row: &Row) {
                 .add_enabled(!state.busy(), egui::Button::new("Recover…"))
                 .clicked()
         {
-            state.confirm = Some(Confirm::Recover(row.id.clone()));
+            state.confirm = Some(Confirm::Recover(row.plan.clone().map(Box::new)));
         }
         if let Some(by) = &row.undone_by {
             ui.small(format!("Undone by {by}"));
@@ -874,7 +940,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State {
             journals: Some(dir.path().join("transform-journals-v1")),
-            confirm: Some(Confirm::Recover("0".repeat(32))),
+            confirm: Some(Confirm::Recover(None)),
             ..State::default()
         };
         for _ in 0..3 {

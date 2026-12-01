@@ -673,6 +673,11 @@ and moving a real game remain the owner's decisions.
 - Saves inside sub-folders of the game's folder block a move. Patch
   provenance, per-game emulator settings, RetroArch and ES-DE playlists and
   RomM are not modelled. The preview says so; they are not rewritten.
+- A removal that was interrupted part-way, whose game is then moved before
+  it is recovered, stays blocked: its remaining originals are kept.
+- When a same-drive move of several library entries is rolled back part-way
+  through its commit, an entry's saved check can be left naming the new
+  place. It is not believed there (the file is gone) and a check renews it.
 - Originals kept for a game that was moved outside EmuWiz can be removed
   only after a scan and after the person points at the game.
 - All of a game's files must be in one library root for a release.

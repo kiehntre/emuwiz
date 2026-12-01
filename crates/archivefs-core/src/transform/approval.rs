@@ -24,7 +24,7 @@ use std::path::Path;
 
 use super::engine::{self, Context};
 use super::journal;
-use super::model::Plan;
+use super::model::{Plan, PlanKind};
 
 /// Approval to execute exactly one plan. See the module documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +41,17 @@ impl LibraryApproval {
     }
 
     /// The person asked for this interrupted transaction to be finished or
-    /// reversed: covers the plan recorded in its journal.
+    /// reversed: covers the plan recorded in its journal. Never a permanent
+    /// removal: finishing one deletes, so the person approves its exact plan
+    /// as shown to them ([`Self::of_plan`]).
     pub fn to_recover(journal_root: &Path, txn_id: &str) -> Result<Self, String> {
         let loaded = engine::load(&Context::new(journal_root), txn_id)?;
+        if matches!(loaded.plan.kind, PlanKind::Release { .. }) {
+            return Err(
+                "finishing this permanently deletes kept originals, so its exact plan has to be approved"
+                    .into(),
+            );
+        }
         Ok(Self {
             plan_digest: journal::hex(&loaded.journal.plan_digest),
         })

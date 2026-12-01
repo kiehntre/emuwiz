@@ -168,6 +168,16 @@ impl std::fmt::Display for EngineError {
     }
 }
 
+/// The last question before an unlink: both files are exactly what the proof
+/// read (a long read, a sync and a wait lie between).
+fn unchanged(proved: [[i64; 7]; 2], path: &Path, keeper: &Path) -> Result<(), StepError> {
+    let now = [fsops::stamp(path)?, fsops::stamp(keeper)?];
+    if now == proved {
+        return Ok(());
+    }
+    refused("a file changed after it was verified, so nothing more is removed")
+}
+
 enum StepError {
     Crash(io::Error),
     /// No change that compensation cannot find by probing.
@@ -526,8 +536,10 @@ pub fn apply(
         .map_err(|e| EngineError::Refused(e.to_string()))?;
     let writer = JournalWriter::create(&ctx.journal_root, &plan.txn_id, &bytes, ctx.fault.clone())
         .map_err(crash_or)?;
-    let _txn_lock =
-        lock::lock_transaction(writer.dir()).map_err(|e| EngineError::Refused(e.to_string()))?;
+    // Journalled from here on, so not a plain refusal: the transaction stays
+    // listed until it is recovered.
+    let _txn_lock = lock::lock_transaction(writer.dir())
+        .map_err(|e| EngineError::Interrupted(e.to_string()))?;
     let mut run = Run {
         plan,
         ctx,
@@ -1561,9 +1573,12 @@ impl Run<'_, '_, '_> {
             // The library row is asked again before every removal: a move or
             // rescan elsewhere must stop the rest.
             super::release::library_names_game(self.plan).map_err(StepError::Refused)?;
+            let proved = [fsops::stamp(path)?, fsops::stamp(keeper)?];
             super::release::duplicate_is_proved(&m).map_err(StepError::Refused)?;
             self.settle(i, path, keeper)?;
             self.point(i, "before_unlink")?;
+            super::release::library_names_game(self.plan).map_err(StepError::Refused)?;
+            unchanged(proved, path, keeper)?;
             dir.unlink(name)?;
             self.point(i, "after_unlink").map_err(after_irreversible)?;
             dir.sync().map_err(after_irreversible)?;
@@ -1576,6 +1591,7 @@ impl Run<'_, '_, '_> {
             });
         }
         let published = self.expected(Expect::Published, member)?;
+        let proved = [fsops::stamp(path)?, fsops::stamp(keeper)?];
         let current = capture_identity(&dir.entry(name))?;
         if !identity_matches(&published, &current)
             || !content_identity_matches(m.source_identity, &current)
@@ -1591,6 +1607,7 @@ impl Run<'_, '_, '_> {
         }
         self.settle(i, path, keeper)?;
         self.point(i, "before_unlink")?;
+        unchanged(proved, path, keeper)?;
         dir.unlink(name)?;
         self.point(i, "after_unlink").map_err(after_irreversible)?;
         dir.sync().map_err(after_irreversible)?;

@@ -134,8 +134,9 @@ pub(crate) fn still_releasable(
         let Some(plan) = plan else {
             // A crash while a transaction folder was being made, before it
             // could have started, leaves one without a log.
-            if std::fs::symlink_metadata(ctx.journal_root.join(&id).join(journal::LOG_FILE))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            if journal::valid_txn_id(&id)
+                && std::fs::symlink_metadata(ctx.journal_root.join(&id).join(journal::LOG_FILE))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
                 continue;
             }
@@ -263,6 +264,9 @@ pub(crate) fn library_names_game(plan: &Plan) -> Result<(), String> {
             ));
         }
     }
+    if game_root(plan)?.path != plan.destination_root.path {
+        return Err("the game is not in the library folder the plan names".into());
+    }
     let wanted = current_set(plan)?;
     for (i, m) in plan.members().enumerate() {
         let media = i == 0 || plan.companions[i - 1].role == CompanionRole::Media;
@@ -274,6 +278,50 @@ pub(crate) fn library_names_game(plan: &Plan) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The one games library folder holding every file of the game where it is
+/// now; each must be at its own real place, outside EmuWiz's private folders.
+fn game_root(plan: &Plan) -> Result<RootBinding, String> {
+    let db = crate::Database::open_read_only(&plan.catalogue).map_err(|e| e.to_string())?;
+    let mut root: Option<RootBinding> = None;
+    for (i, m) in plan.members().enumerate() {
+        if i > 0 && plan.companions[i - 1].role == CompanionRole::Save {
+            continue;
+        }
+        let real = std::fs::canonicalize(m.destination_path).map_err(|e| {
+            format!(
+                "{} cannot be read ({e}); the originals are kept",
+                m.destination_path.display()
+            )
+        })?;
+        let private = m
+            .destination_path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with(".emuwiz-"));
+        if real != *m.destination_path || private {
+            return Err(format!(
+                "{} is not the game's own place; the originals are kept",
+                m.destination_path.display()
+            ));
+        }
+        let (source_folder_id, path, binding, role) =
+            organisation_paths::catalogue_root(&db, m.destination_path)?;
+        if role != "games" {
+            return Err("the game is no longer in a game library folder".into());
+        }
+        if root.as_ref().is_some_and(|r| r.path != path) {
+            return Err(
+                "the game's files are in different library folders; the originals are kept".into(),
+            );
+        }
+        root = Some(RootBinding {
+            path,
+            binding,
+            source_folder_id,
+        });
+    }
+    root.ok_or_else(|| "the move has no file".into())
 }
 
 /// Every file the game consists of where it is now: what the sheets (and
@@ -291,7 +339,16 @@ fn files_of(leads: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut resolver = crate::game_package::PackageResolver::new();
     let mut out = Vec::new();
     for lead in leads {
-        let package = resolver.package_of(lead)?;
+        // A disc the library lists may belong to a playlist or sheet, which
+        // is then what the game consists of.
+        let mut lead = lead.clone();
+        for _ in 0..4 {
+            match resolver.owner_of(&lead)? {
+                Some(owner) => lead = owner,
+                None => break,
+            }
+        }
+        let package = resolver.package_of(&lead)?;
         if matches!(package.shape, crate::game_package::PackageShape::GameFolder) {
             return Err("a game that is a whole folder is not supported here".into());
         }
@@ -548,48 +605,7 @@ pub fn plan_release_at(ctx: &Context<'_>, txn_id: &str, at: &[PathBuf]) -> Resul
         reconnected: !at.is_empty(),
     };
     locate(&mut plan, at)?;
-    {
-        let db = crate::Database::open_read_only(&plan.catalogue).map_err(|e| e.to_string())?;
-        let mut root = None;
-        for (i, m) in plan.members().enumerate() {
-            if i > 0 && plan.companions[i - 1].role == CompanionRole::Save {
-                continue;
-            }
-            let real = std::fs::canonicalize(m.destination_path).map_err(|e| {
-                format!(
-                    "{} cannot be read ({e}); the originals are kept",
-                    m.destination_path.display()
-                )
-            })?;
-            let private = m
-                .destination_path
-                .components()
-                .any(|c| c.as_os_str().to_string_lossy().starts_with(".emuwiz-"));
-            if real != *m.destination_path || private {
-                return Err(format!(
-                    "{} is not the game's own place; the originals are kept",
-                    m.destination_path.display()
-                ));
-            }
-            let (id, path, binding, role) =
-                organisation_paths::catalogue_root(&db, m.destination_path)?;
-            if role != "games" {
-                return Err("the game is no longer in a game library folder".into());
-            }
-            let found = RootBinding {
-                path,
-                binding,
-                source_folder_id: id,
-            };
-            if root.get_or_insert_with(|| found.clone()).path != found.path {
-                return Err(
-                    "the game's files are in different library folders; the originals are kept"
-                        .into(),
-                );
-            }
-        }
-        plan.destination_root = root.ok_or("the move has no file")?;
-    }
+    plan.destination_root = game_root(&plan)?;
     still_releasable(ctx, txn_id, Some(&plan))?;
     plan.created_at_unix = super::plan::now_unix();
     plan.effects = vec![

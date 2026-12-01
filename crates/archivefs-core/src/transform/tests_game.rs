@@ -1200,6 +1200,86 @@ fn a_missing_modified_or_ambiguous_game_keeps_its_originals() {
     kept(&fx, &plan, &[], "cannot be ruled out");
 }
 
+/// The kept file (or the original) changing after it was proved, up to the
+/// moment before the unlink, stops the removal.
+#[test]
+fn a_file_changed_between_its_proof_and_the_removal_keeps_the_original() {
+    if !needs_cross() {
+        return;
+    }
+    for at in ["before_settle", "before_unlink"] {
+        for delete in [true, false] {
+            let (fx, plan) = moved_single();
+            let kept = plan.retired_path.clone().unwrap();
+            let release = plan_release(&fx.ctx(), &plan.txn_id).unwrap();
+            let mut ctx = fx.ctx();
+            let game = plan.destination_path.clone();
+            ctx.fault = Some(FaultPlan::tracing().with_hook(
+                Point::Step { step: 1, at },
+                move || {
+                    if delete {
+                        std::fs::remove_file(&game).unwrap();
+                    } else {
+                        std::fs::write(&game, pattern(SMALL, 99)).unwrap();
+                    }
+                },
+            ));
+            let state = apply(&ctx, &release, &plan_digest(&release)).unwrap();
+            assert!(!state.is_success(), "{at} {delete}: {state:?}");
+            assert_eq!(read(&kept).as_ref(), Some(&fx.content), "{at} {delete}");
+        }
+    }
+}
+
+/// Originals of a playlist set, whose discs (not the playlist) are the
+/// library's entries, can be released too; and a damaged journal folder
+/// entry refuses.
+#[test]
+fn a_playlist_sets_originals_are_released() {
+    if !needs_cross() {
+        return;
+    }
+    let set = Set::new(true);
+    let list = set.cue.with_file_name("Quest.m3u");
+    std::fs::write(&list, "Quest.cue\n").unwrap();
+    let p = set.preview(std::slice::from_ref(&list));
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    let ctx = set.fx.ctx();
+    assert_eq!(apply(&ctx, &plan, &digest).unwrap(), TxnState::Complete);
+    let foreign = ctx.journal_root.join("not-a-transaction");
+    std::fs::create_dir(&foreign).unwrap();
+    assert!(
+        plan_release(&ctx, &plan.txn_id)
+            .unwrap_err()
+            .contains("cannot be read")
+    );
+    std::fs::remove_dir(&foreign).unwrap();
+    let release = plan_release(&ctx, &plan.txn_id).unwrap();
+    // Finishing a removal always needs its exact plan approved.
+    let mut crash = set.fx.ctx();
+    crash.fault = Some(FaultPlan::at(
+        Point::Step {
+            step: 1,
+            at: "before_unlink",
+        },
+        Action::Crash,
+    ));
+    assert!(apply(&crash, &release, &plan_digest(&release)).is_err());
+    assert!(LibraryApproval::to_recover(&ctx.journal_root, &release.txn_id).is_err());
+    recover(&ctx, &release.txn_id).unwrap();
+    let release = match plan_release(&ctx, &plan.txn_id) {
+        Ok(again) => again,
+        Err(_) => return assert!(retained(&ctx).is_empty()),
+    };
+    assert_eq!(
+        apply(&ctx, &release, &plan_digest(&release)).unwrap(),
+        TxnState::Complete
+    );
+    assert!(retained(&ctx).is_empty());
+    assert!(exists(&set.fx.dest_dir.join("Quest.m3u")));
+}
+
 // ---- drive health before a permanent removal -----------------------------------
 
 fn production_move(fx: &Fx) -> Plan {

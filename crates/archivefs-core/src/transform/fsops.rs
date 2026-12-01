@@ -233,6 +233,21 @@ pub(crate) fn device_sha256(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+/// What `path` itself is at this moment, to notice any change to it later.
+pub(crate) fn stamp(path: &Path) -> io::Result<[i64; 7]> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok([
+        m.dev().cast_signed(),
+        m.ino().cast_signed(),
+        m.len().cast_signed(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ])
+}
+
 /// Writes out everything pending on the filesystem holding `dir` and reports
 /// a write error the kernel knows of.
 pub(crate) fn sync_drive(dir: &Path) -> io::Result<()> {
