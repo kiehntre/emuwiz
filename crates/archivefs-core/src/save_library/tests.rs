@@ -1324,6 +1324,72 @@ fn a_file_known_to_be_another_game_is_not_offered_or_kept_as_a_link() {
 }
 
 #[test]
+fn a_check_and_a_verified_code_that_disagree_confirm_nothing() {
+    let copies = Copies::new();
+    let mut verified = copies.game(1, "psx");
+    for (known, checked, expected) in [
+        ("SLUS-00404", "SLUS-00404", Some(Strength::DiscVerified)),
+        ("SLUS-00404", "SLUS-99999", None),
+        ("SLUS-99999", "SLUS-00404", None),
+    ] {
+        verified.verified_codes = vec![known.into()];
+        let mut links = Links::default();
+        links.remember(&associate::tests::checked(
+            &verified.path,
+            checked,
+            &copies.mounts(),
+        ));
+        let found = copies.copies(std::slice::from_ref(&verified), &links);
+        assert_eq!(
+            found.first().map(|copy| copy.1),
+            expected,
+            "{known} {checked}"
+        );
+    }
+}
+
+#[test]
+fn a_backup_that_is_only_a_link_to_the_original_is_not_intact() {
+    use std::os::unix::fs::symlink;
+    let world = world();
+    let guard = Guard::default();
+    let backups = world.path("data/backups");
+    let state = world.path("emulators/pcsx2/moved/states/SLUS-20915 (AA31B5BF).01.p2s");
+    let card = world.path("emulators/pcsx2/memcards/Folder.ps2");
+    for source in [state, card] {
+        let backup = back_up(&source, &Describe::default(), &backups, &[], &guard).unwrap();
+        assert!(check_backup(&backup, &guard).unwrap().intact);
+        let name = safe_name(&source.file_name().unwrap().to_string_lossy());
+        let content = backup.location.join("content");
+        let away = backup.location.join("away");
+        // Its own files, where nothing else is a link.
+        fs::rename(&content, &away).unwrap();
+        symlink(&away, &content).unwrap();
+        assert!(!check_backup(&backup, &guard).unwrap().intact);
+        fs::remove_file(&content).unwrap();
+        // The original under the name the copy had.
+        let elsewhere = world.path("data").join(format!("as {name}"));
+        fs::create_dir(&elsewhere).unwrap();
+        fs::rename(away.join(&name), elsewhere.join(&name)).unwrap();
+        symlink(&elsewhere, &content).unwrap();
+        assert!(!check_backup(&backup, &guard).unwrap().intact);
+        // And the copy itself.
+        fs::remove_file(&content).unwrap();
+        fs::create_dir(&content).unwrap();
+        symlink(&source, content.join(&name)).unwrap();
+        assert!(!check_backup(&backup, &guard).unwrap().intact);
+        // The whole backup.
+        fs::remove_file(content.join(&name)).unwrap();
+        fs::rename(elsewhere.join(&name), content.join(&name)).unwrap();
+        assert!(check_backup(&backup, &guard).unwrap().intact);
+        let moved = world.path("data").join(format!("moved {name}"));
+        fs::rename(&backup.location, &moved).unwrap();
+        symlink(&moved, &backup.location).unwrap();
+        assert!(!check_backup(&backup, &guard).unwrap().intact);
+    }
+}
+
+#[test]
 fn checking_a_backup_leaves_an_original_on_other_storage_alone() {
     let world = world();
     let root = real(&world);

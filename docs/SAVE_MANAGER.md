@@ -29,7 +29,8 @@ Strongest first. The page always says which one applies.
 | Possible match by name | a name only; never counts as a match |
 
 A game whose disc code is known to be a different one is never offered, also not by "Find the
-game…", and a link to it no longer counts. Saves without a disc code are never tied to a game. Links and disc checks are kept in
+game…", and a link to it no longer counts. Where a disc check and a verified code disagree about a file,
+neither counts as a match. Saves without a disc code are never tied to a game. Links and disc checks are kept in
 `<data>/save-manager/links.json`; a damaged file, or one that is not as it was read, is reported
 and left alone.
 

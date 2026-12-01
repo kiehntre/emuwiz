@@ -512,9 +512,14 @@ pub fn check_backup(backup: &SaveBackup, guard: &Guard) -> Result<BackupCheck, C
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let copy = backup.location.join(CONTENT).join(safe_name(&name));
+    let content = backup.location.join(CONTENT);
+    let copy = content.join(safe_name(&name));
+    // Reached through a link, what is read may be the original itself.
+    let own = [&backup.location, &content]
+        .iter()
+        .all(|folder| fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()));
     Ok(BackupCheck {
-        intact: same_content(&copy, backup),
+        intact: own && same_content(&copy, backup),
         original: if let Err(why) = compared(&backup.source, guard) {
             Original::NotRead(why)
         } else if fs::symlink_metadata(&backup.source).is_err() {

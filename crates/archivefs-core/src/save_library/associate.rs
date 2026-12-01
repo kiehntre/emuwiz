@@ -552,13 +552,21 @@ pub fn associate(
             add(at, Strength::RecordedByEmulator);
         }
     }
+    // One file cannot be two games: where the check and the verified code
+    // disagree, neither confirms anything.
+    let agreed = |at: &usize| {
+        let checked = index.checked.get(at).map(String::as_str);
+        may_belong(&key.1, &index.games[*at], checked)
+    };
     for (at, code) in &index.checked {
-        if *code == key.1 && index.games[*at].platform == game.platform {
+        if *code == key.1 && index.games[*at].platform == game.platform && agreed(at) {
             add(*at, Strength::DiscChecked);
         }
     }
     for at in index.by_code.get(&key).into_iter().flatten() {
-        add(*at, Strength::DiscVerified);
+        if agreed(at) {
+            add(*at, Strength::DiscVerified);
+        }
     }
     let mut copies: Vec<GameCopy> = found
         .into_iter()
