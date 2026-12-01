@@ -55,6 +55,233 @@ pub enum Command {
     Undo,
     Help,
     Quit,
+    // ---- Phase 2 W2: the workshop (Fuse 48K only; every write passes the
+    // session binding, the identity pre-check and the read-back). ----
+    /// `set <address> <value> [u8|u16]`: one set-once write, paused.
+    SetValue {
+        address: u32,
+        value: u16,
+        wide: bool,
+    },
+    /// `read <address> [u8|u16]`: read the value again (reads only).
+    ReadAt {
+        address: u32,
+        wide: bool,
+    },
+    /// `restore <address>`: write back the value recorded before this
+    /// session's first change there.
+    RestoreOriginal {
+        address: u32,
+    },
+    /// `undo-write`: write back the value before the last change.
+    UndoWrite,
+    /// `writes`: what this session changed.
+    Writes,
+    /// `seen <address> yes|no|unsure`: did the game change?
+    Seen {
+        address: u32,
+        seen: Seen,
+    },
+    /// `save <address> <name>`: keep the last value set there, only after
+    /// `seen <address> yes`.
+    Save {
+        address: u32,
+        name: Name,
+    },
+    // ---- Phase 2 W3: holding a value (best effort, while the game runs). ----
+    /// `freeze <address> <value> [u8|u16]`: hold a place at a value.
+    Freeze {
+        address: u32,
+        value: u16,
+        wide: bool,
+    },
+    /// `unfreeze <address>|all`: stop holding (`None`: every place).
+    Unfreeze {
+        address: Option<u32>,
+    },
+    // ---- Phase 2 W4: one scratch savestate (§7). ----
+    /// `save-state`: save the game's state in this session's scratch slot.
+    SaveState,
+    /// `restore-state` (or `load-state`): go back to it, confirmed.
+    RestoreState,
+    /// `saved`: the cheats kept for this game (never applied by themselves).
+    Saved,
+    /// `apply <n>`: set saved cheat n once, now, through the same checks.
+    Apply(Which),
+    // ---- Phase 2 W5: managing saved cheats. ----
+    /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
+    Rename {
+        which: Which,
+        name: Name,
+    },
+    /// `delete <n>`: delete saved cheat n (journaled).
+    Delete(Which),
+    /// `export <n>|all <file>`: write saved cheats to a new file.
+    Export {
+        which: Option<Which>,
+        path: PathArg,
+    },
+    /// `import <file>`: add a file's cheats as "imported, not verified here".
+    Import(PathArg),
+    // ---- Phase 2 W6: play with saved cheats (this session only). ----
+    /// `pick <n>` / `unpick <n>`: choose verified cheat n for this session.
+    Pick {
+        which: Which,
+        on: bool,
+    },
+    /// `allow-freezes`: consent, for this session, to holding the chosen
+    /// freeze cheats (best effort).
+    AllowFreezes,
+    /// `apply-picked`: apply the chosen cheats now (game paused).
+    ApplyPicked,
+    /// `reverify <n>`: try verified cheat n on this (other) emulator
+    /// version; only a yes records it, for that cheat only.
+    Reverify(Which),
+}
+
+impl Command {
+    /// For a `start`: the width a workshop change uses with this search
+    /// (`u16` for a u16 search, else `u8`); `None` for other commands.
+    pub fn search_width(&self) -> Option<&'static str> {
+        match self {
+            Self::Start {
+                ty: ValueType::U16, ..
+            } => Some("u16"),
+            Self::Start { .. } => Some("u8"),
+            _ => None,
+        }
+    }
+}
+
+/// The person's answer to "Did the game change?" (design §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Yes,
+    No,
+    Unsure,
+}
+
+/// The stable id of a saved cheat (32 hex digits), kept by value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheatId([u8; 32]);
+
+impl CheatId {
+    pub fn parse(text: &str) -> Option<Self> {
+        let b: [u8; 32] = text.as_bytes().try_into().ok()?;
+        b.iter().all(u8::is_ascii_hexdigit).then_some(Self(b))
+    }
+
+    pub fn as_str(&self) -> &str {
+        // ASCII only, by `parse`.
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+/// Which saved cheat a command means: a number as `saved` last showed it in
+/// this session, or (`id:<id>`) the cheat itself. Another window may change
+/// the list in between, so neither ever means "whatever is there now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    N(usize),
+    Id(CheatId),
+}
+
+impl Which {
+    fn parse(word: &str) -> Option<Self> {
+        match word.strip_prefix("id:") {
+            Some(id) => CheatId::parse(id).map(Self::Id),
+            None => word.parse().ok().filter(|n| *n >= 1).map(Self::N),
+        }
+    }
+}
+
+/// A cheat name kept by value, so a [`Command`] stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Name {
+    len: u8,
+    bytes: [u8; crate::cheat_finder::cheat_store::MAX_NAME_BYTES],
+}
+
+/// W5: a file path given to export or import (kept inline so commands
+/// stay `Copy`): up to [`MAX_PATH_BYTES`] bytes, no control characters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PathArg {
+    len: u16,
+    bytes: [u8; MAX_PATH_BYTES],
+}
+
+pub const MAX_PATH_BYTES: usize = 1024;
+
+impl PathArg {
+    pub fn new(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("give a file".into());
+        }
+        if text.len() > MAX_PATH_BYTES {
+            return Err(format!("a file path is at most {MAX_PATH_BYTES} bytes"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("a file path cannot hold control characters".into());
+        }
+        let mut bytes = [0u8; MAX_PATH_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u16,
+            bytes,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn as_path(&self) -> &std::path::Path {
+        std::path::Path::new(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for PathArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PathArg({:?})", self.as_str())
+    }
+}
+
+impl Name {
+    pub fn new(text: &str) -> Result<Self, String> {
+        crate::cheat_finder::cheat_store::check_name(text)?;
+        let mut bytes = [0u8; crate::cheat_finder::cheat_store::MAX_NAME_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u8,
+            bytes,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Built only from a `&str` of this length.
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFF.
+pub fn parse_address(word: &str) -> Result<u32, String> {
+    let digits = word
+        .strip_prefix("0x")
+        .or_else(|| word.strip_prefix("0X"))
+        .or_else(|| word.strip_prefix('$'))
+        .unwrap_or(word);
+    match u32::from_str_radix(digits, 16) {
+        Ok(a) if a <= 0xffff => Ok(a),
+        Ok(_) => Err(format!("{word} is beyond 0xFFFF")),
+        Err(_) => Err(format!("\"{word}\" is not a hexadecimal address")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +307,9 @@ impl fmt::Display for ParseError {
             ),
             Self::ReadOnly(word) => write!(
                 f,
-                "\"{word}\" would change the game. The finder only reads memory; it never \
-                 writes, freezes, or saves or loads a state."
+                "\"{word}\" is not something the finder does: it never pokes, resets, or loads a \
+                 file. To change one value, pause the game and use set; to hold one, use freeze; \
+                 save-state keeps a scratch state."
             ),
             Self::Usage {
                 command,
@@ -111,6 +339,36 @@ Commands (the game is paused whenever memory is read):
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
+Changing a value (Spectrum 48K, game paused; checked before and after):
+  set <address> <n> [u8|u16]   set a place to n once (address in hex)
+  read <address> [u8|u16]      read a place again
+  restore <address>            put back the value it had before this session
+  undo-write                   put back the value before your last change
+  writes                       what this session changed
+  seen <address> yes|no|unsure did the game change? (after freeze: did the value stay
+                               fixed when the game tried to change it?)
+  save <address> <name>        after seen yes: keep the value set there as a cheat
+  saved                        the cheats kept for this game
+  apply <n>                    use kept cheat n now (never by itself); for an imported
+                               cheat this is the try: answer seen, only yes verifies it
+  rename <n> <name>            rename kept cheat n (what it does and how it was proved stay)
+  delete <n>                   delete kept cheat n
+  export <n>|all <file>        write kept cheats to a new file (never replaces one)
+  import <file>                add a file's cheats as imported, not verified here
+Playing with kept cheats (this session only; nothing is applied by itself):
+  pick <n> | unpick <n>        choose verified cheat n for this session, or not
+  allow-freezes                allow the chosen freeze cheats to be held (best effort)
+  apply-picked                 apply the chosen cheats now (game paused)
+  reverify <n>                 try cheat n on this emulator version; answer seen, only yes
+                               records it for this version, for that cheat only
+Holding a value (Spectrum 48K; best effort, while the game runs):
+  freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
+  unfreeze <address>|all       stop holding (the value stays as it is)
+A scratch state (Spectrum 48K, game paused; this session only):
+  save-state                   keep the game's state now (one; a new save replaces it)
+                               (at most 144 changed bytes; with more nothing is saved:
+                               restore some originals first)
+  restore-state                go back to it, checked; changes since are undone
   help                      show this
   quit                      close the finder
 Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
@@ -118,19 +376,7 @@ Types: u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (u = never negative).";
 const START_USAGE: &str = "start <type> unknown | start <type> exact <n>";
 
 /// Words people might try that would change the game.
-const WRITE_WORDS: [&str; 11] = [
-    "write",
-    "poke",
-    "set",
-    "freeze",
-    "lock",
-    "load",
-    "save",
-    "load-state",
-    "save-state",
-    "restore",
-    "reset",
-];
+const WRITE_WORDS: [&str; 5] = ["write", "poke", "lock", "load", "reset"];
 
 /// Parses one line. `Ok(None)` for a blank or comment-only line. `ty` is
 /// the current search's type, needed to read a number for `exact`,
@@ -244,9 +490,196 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
                 });
             }
         }),
+        "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
+        | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state"
+        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" => {
+            return parse_workshop(word.as_str(), rest, ty).map(Some);
+        }
+        "rename" | "delete" | "export" | "import" => {
+            return parse_library(word.as_str(), line).map(Some);
+        }
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
+}
+
+fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Command, ParseError> {
+    let (command, usage): (&'static str, &'static str) = match word {
+        "set" => ("set", "set <address> <n> [u8|u16]"),
+        "read" => ("read", "read <address> [u8|u16]"),
+        "restore" => ("restore", "restore <address>"),
+        "undo-write" => ("undo-write", "undo-write"),
+        "writes" => ("writes", "writes"),
+        "seen" => ("seen", "seen <address> yes|no|unsure"),
+        "save" => ("save", "save <address> <name>"),
+        "saved" => ("saved", "saved"),
+        "freeze" => ("freeze", "freeze <address> <n> [u8|u16]"),
+        "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
+        "save-state" => ("save-state", "save-state"),
+        "restore-state" | "load-state" => ("restore-state", "restore-state"),
+        "pick" => ("pick", "pick <n>"),
+        "unpick" => ("unpick", "unpick <n>"),
+        "allow-freezes" => ("allow-freezes", "allow-freezes"),
+        "apply-picked" => ("apply-picked", "apply-picked"),
+        "reverify" => ("reverify", "reverify <n>"),
+        _ => ("apply", "apply <n>"),
+    };
+    let nth = |n: &str| match Which::parse(n) {
+        Some(w) => Ok(w),
+        None => Err(usage_err_of(
+            command,
+            usage,
+            "n is the number shown by saved",
+        )),
+    };
+    let usage_err = |problem: String| ParseError::Usage {
+        command,
+        usage,
+        problem,
+    };
+    let address = |w: &str| parse_address(w).map_err(usage_err);
+    // The width: given, else the search's type (u16 for a u16 search).
+    let wide = |given: Option<&&str>| -> Result<bool, ParseError> {
+        match given.map(|w| w.to_ascii_lowercase()) {
+            Some(w) if w == "u8" => Ok(false),
+            Some(w) if w == "u16" => Ok(true),
+            Some(w) => Err(usage_err(format!("{w}: only u8 or u16 can be changed"))),
+            None => Ok(matches!(ty, Some(ValueType::U16))),
+        }
+    };
+    Ok(match (word, rest) {
+        (w @ ("set" | "freeze"), [a, n, more @ ..]) if more.len() <= 1 => {
+            let wide = wide(more.first())?;
+            let max = if wide { 0xffff } else { 0xff };
+            let value = match n.parse::<u32>() {
+                Ok(v) if v <= max => v as u16,
+                _ => {
+                    return Err(usage_err(format!(
+                        "n must be a whole number from 0 to {max}"
+                    )));
+                }
+            };
+            let address = address(a)?;
+            if w == "set" {
+                Command::SetValue {
+                    address,
+                    value,
+                    wide,
+                }
+            } else {
+                Command::Freeze {
+                    address,
+                    value,
+                    wide,
+                }
+            }
+        }
+        ("unfreeze", [a]) if a.eq_ignore_ascii_case("all") => Command::Unfreeze { address: None },
+        ("unfreeze", [a]) => Command::Unfreeze {
+            address: Some(address(a)?),
+        },
+        ("read", [a, more @ ..]) if more.len() <= 1 => Command::ReadAt {
+            address: address(a)?,
+            wide: wide(more.first())?,
+        },
+        ("restore", [a]) => Command::RestoreOriginal {
+            address: address(a)?,
+        },
+        ("undo-write", []) => Command::UndoWrite,
+        ("save-state", []) => Command::SaveState,
+        ("restore-state" | "load-state", []) => Command::RestoreState,
+        ("writes", []) => Command::Writes,
+        ("saved", []) => Command::Saved,
+        ("seen", [a, s]) => Command::Seen {
+            address: address(a)?,
+            seen: match s.to_ascii_lowercase().as_str() {
+                "yes" => Seen::Yes,
+                "no" => Seen::No,
+                "unsure" | "not-sure" => Seen::Unsure,
+                _ => return Err(usage_err("say yes, no or unsure".into())),
+            },
+        },
+        ("save", [a, name @ ..]) if !name.is_empty() => Command::Save {
+            address: address(a)?,
+            name: Name::new(&name.join(" ")).map_err(usage_err)?,
+        },
+        ("apply", [n]) => Command::Apply(nth(n)?),
+        ("pick", [n]) => Command::Pick {
+            which: nth(n)?,
+            on: true,
+        },
+        ("unpick", [n]) => Command::Pick {
+            which: nth(n)?,
+            on: false,
+        },
+        ("allow-freezes", []) => Command::AllowFreezes,
+        ("apply-picked", []) => Command::ApplyPicked,
+        ("reverify", [n]) => Command::Reverify(nth(n)?),
+        _ => return Err(usage_err("see the usage".into())),
+    })
+}
+
+fn usage_err_of(command: &'static str, usage: &'static str, problem: &str) -> ParseError {
+    ParseError::Usage {
+        command,
+        usage,
+        problem: problem.into(),
+    }
+}
+
+/// W5: the saved-cheat commands. A file path is the rest of the raw line,
+/// so spaces in it survive.
+fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
+    let (command, usage): (&'static str, &'static str) = match word {
+        "rename" => ("rename", "rename <n> <name>"),
+        "delete" => ("delete", "delete <n>"),
+        "export" => ("export", "export <n>|all <file>"),
+        _ => ("import", "import <file>"),
+    };
+    let usage_err = |problem: String| ParseError::Usage {
+        command,
+        usage,
+        problem,
+    };
+    // The raw text after the command word (and after one more word).
+    let after = |text: &str| -> (String, String) {
+        let t = text.trim_start();
+        match t.find(char::is_whitespace) {
+            Some(i) => (t[..i].to_string(), t[i..].trim().to_string()),
+            None => (t.to_string(), String::new()),
+        }
+    };
+    let (_, rest) = after(line);
+    let number =
+        |w: &str| Which::parse(w).ok_or_else(|| usage_err("n is the number shown by saved".into()));
+    Ok(match word {
+        "rename" => {
+            let (n, name) = after(&rest);
+            Command::Rename {
+                which: number(&n)?,
+                name: Name::new(&name).map_err(usage_err)?,
+            }
+        }
+        "delete" => {
+            let (n, more) = after(&rest);
+            if !more.is_empty() {
+                return Err(usage_err("give just the number".into()));
+            }
+            Command::Delete(number(&n)?)
+        }
+        "export" => {
+            let (n, file) = after(&rest);
+            Command::Export {
+                which: if n.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(number(&n)?)
+                },
+                path: PathArg::new(&file).map_err(usage_err)?,
+            }
+        }
+        _ => Command::Import(PathArg::new(&rest).map_err(usage_err)?),
+    })
 }
 
 fn parse_start(rest: &[&str]) -> Result<Command, ParseError> {
@@ -406,6 +839,193 @@ mod tests {
     }
 
     #[test]
+    fn saved_cheat_commands_parse_with_paths_kept_whole() {
+        match one("rename 2 Infinite lives", None) {
+            Command::Rename { which, name } => {
+                assert_eq!(which, Which::N(2));
+                assert_eq!(name.as_str(), "Infinite lives");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(one("delete 3", None), Command::Delete(Which::N(3)));
+        let id = CheatId::parse(&"0a".repeat(16)).unwrap();
+        let named = format!("delete id:{}", id.as_str());
+        assert_eq!(one(&named, None), Command::Delete(Which::Id(id)));
+        for bad in ["delete id:", "delete id:0a", "delete id:zz", "delete 0"] {
+            assert!(parse_line(bad, None).is_err(), "{bad}");
+        }
+        match one("export all /tmp/my cheats/jsw.json", None) {
+            Command::Export { which, path } => {
+                assert_eq!(which, None);
+                assert_eq!(path.as_str(), "/tmp/my cheats/jsw.json");
+            }
+            other => panic!("{other:?}"),
+        }
+        match one("export 1 out.json", None) {
+            Command::Export { which, path } => {
+                assert_eq!(which, Some(Which::N(1)));
+                assert_eq!(path.as_str(), "out.json");
+            }
+            other => panic!("{other:?}"),
+        }
+        match one("import  /tmp/a b.json ", None) {
+            Command::Import(path) => assert_eq!(path.as_str(), "/tmp/a b.json"),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "rename 0 x",
+            "rename 1",
+            "delete",
+            "delete 1 2",
+            "export all",
+            "import",
+            "export x f",
+        ] {
+            assert!(parse_line(bad, None).is_err(), "{bad}");
+        }
+        assert!(HELP.contains("import <file>") && HELP.contains("rename <n> <name>"));
+    }
+
+    #[test]
+    fn workshop_commands_parse_with_the_searchs_width() {
+        assert_eq!(
+            one("set 85cc 2", Some(ValueType::U8)),
+            Command::SetValue {
+                address: 0x85cc,
+                value: 2,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("set 0x8000 513", Some(ValueType::U16)),
+            Command::SetValue {
+                address: 0x8000,
+                value: 513,
+                wide: true
+            }
+        );
+        assert_eq!(
+            one("set $5c78 7 u16", None),
+            Command::SetValue {
+                address: 0x5c78,
+                value: 7,
+                wide: true
+            }
+        );
+        assert_eq!(
+            one("read 85cc", None),
+            Command::ReadAt {
+                address: 0x85cc,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("restore 85CC", None),
+            Command::RestoreOriginal { address: 0x85cc }
+        );
+        assert_eq!(one("undo-write", None), Command::UndoWrite);
+        assert_eq!(one("writes", None), Command::Writes);
+        assert_eq!(one("saved", None), Command::Saved);
+        assert_eq!(one("apply 2", None), Command::Apply(Which::N(2)));
+        assert_eq!(
+            one("pick 2", None),
+            Command::Pick {
+                which: Which::N(2),
+                on: true
+            }
+        );
+        assert_eq!(
+            one("unpick 3", None),
+            Command::Pick {
+                which: Which::N(3),
+                on: false
+            }
+        );
+        assert_eq!(one("allow-freezes", None), Command::AllowFreezes);
+        assert_eq!(one("apply-picked", None), Command::ApplyPicked);
+        assert_eq!(one("reverify 1", None), Command::Reverify(Which::N(1)));
+        assert!(parse_line("pick 0", None).is_err() && parse_line("reverify", None).is_err());
+        assert!(HELP.contains("apply-picked") && HELP.contains("reverify <n>"));
+        assert_eq!(
+            one("seen 85cc Yes", None),
+            Command::Seen {
+                address: 0x85cc,
+                seen: Seen::Yes
+            }
+        );
+        match one("save 85cc Lives  stay at 2", None) {
+            Command::Save { address, name } => {
+                assert_eq!(address, 0x85cc);
+                assert_eq!(name.as_str(), "Lives stay at 2");
+            }
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "set 85cc 256",
+            "set 85cc 70000 u16",
+            "set 10000 1",
+            "set zz 1",
+            "set 85cc 1 i32",
+            "set 85cc",
+            "restore",
+            "seen 85cc maybe",
+            "save 85cc",
+            "apply 0",
+            "undo-write now",
+        ] {
+            assert!(
+                matches!(
+                    parse_line(bad, Some(ValueType::U8)),
+                    Err(ParseError::Usage { .. })
+                ),
+                "{bad}"
+            );
+        }
+        let long = format!("save 85cc {}", "x".repeat(49));
+        assert!(parse_line(&long, None).is_err());
+    }
+
+    #[test]
+    fn freeze_and_unfreeze_are_parsed() {
+        assert_eq!(
+            one("freeze 85cc 7", Some(ValueType::U8)),
+            Command::Freeze {
+                address: 0x85cc,
+                value: 7,
+                wide: false
+            }
+        );
+        assert_eq!(
+            one("freeze 0x8000 513 u16", None),
+            Command::Freeze {
+                address: 0x8000,
+                value: 513,
+                wide: true
+            }
+        );
+        assert!(parse_line("freeze 85cc 300 u8", None).is_err());
+        assert!(parse_line("freeze 85cc", None).is_err());
+        assert_eq!(
+            one("unfreeze 85cc", None),
+            Command::Unfreeze {
+                address: Some(0x85cc)
+            }
+        );
+        assert_eq!(
+            one("unfreeze ALL", None),
+            Command::Unfreeze { address: None }
+        );
+        assert!(HELP.contains("freeze <address> <n>"));
+        assert_eq!(one("save-state", None), Command::SaveState);
+        assert_eq!(one("restore-state", None), Command::RestoreState);
+        assert_eq!(one("load-state", None), Command::RestoreState);
+        assert!(parse_line("save-state 3", None).is_err());
+        assert!(HELP.contains("save-state") && HELP.contains("restore-state"));
+        let most = crate::cheat_finder::state_op::MAX_EDITED_BYTES;
+        assert!(HELP.contains(&format!("at most {most} changed bytes")));
+    }
+
+    #[test]
     fn words_that_would_change_the_game_are_refused() {
         for word in WRITE_WORDS {
             let line = format!("{word} 0x5c78 3");
@@ -415,7 +1035,10 @@ mod tests {
             }
         }
         let text = parse_line("POKE 1 2", None).unwrap_err().to_string();
-        assert!(text.contains("only reads memory"), "{text}");
+        assert!(
+            text.contains("never pokes") && text.contains("use set") && text.contains("freeze"),
+            "{text}"
+        );
     }
 
     #[test]
