@@ -15,8 +15,35 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- The Save Editor knows eleven more games: Super Mario 64, Mario Kart 64, Banjo-Kazooie, Ocarina of
+  Time and Majora's Mask (Nintendo 64), Super Metroid and Chrono Trigger (SNES), The Minish Cap,
+  Advance Wars, Golden Sun and Golden Sun: The Lost Age (Game Boy Advance). A search box finds a
+  value by name, and the supported games are listed by system.
+  Advance Wars is shown but not edited yet.
+- The Save Editor changes a save only when it knows which release of the game wrote it.
+  - It takes the release from your library, from a ROM you pick, or from your own choice. File names
+    and library checks are not needed. A memory card names its own games.
+  - European, US and Japanese releases that keep the same save are edited alike. A release
+    whose own saves were not tested, but which is known to keep the same save, is marked so: an
+    edited copy is the first choice, and replacing the save takes an extra tick. Any other release
+    is shown or refused, with the reason.
+  - A value whose edit was not seen in the game itself, or only in part, is labelled, and replacing
+    a save with it changed takes the same tick.
+  - Pokémon saves whose player name has accented letters or signs are recognised.
+  - This also covers the games it already knew. If one of their saves is not recognised by itself,
+    choose its release once.
+  - "Back up unchanged" copies any save exactly as it is.
+- Cheat Finder: Game Boy cheats can be found, changed, frozen, saved and reused, and exported to a
+  RetroArch cheat file. Current limits:
+  - Original Game Boy games using the Gambatte core. Game Boy Color games are not supported for
+    searching or editing, and there is no mGBA editing support yet.
+  - Single-byte writes at 0xC000-0xCFFF only, so some games' lives or health cannot be found or changed.
+  - RetroArch export contains verified freeze cheats only, disabled by default.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
+- Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
+  the library game each belongs to and how that is known, and verified backup and export. Originals
+  are only read.
 - Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
   in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
   last and the archive or original floppy image is never written.

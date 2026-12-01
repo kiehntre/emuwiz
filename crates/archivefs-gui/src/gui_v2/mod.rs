@@ -51,6 +51,7 @@ mod hasheous_check;
 mod hdf_contents;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_retroarch_cheats;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;
@@ -125,6 +126,7 @@ mod routes;
 mod saturn_manifest;
 mod save_compatibility;
 mod save_continuity_page;
+mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;
@@ -227,6 +229,15 @@ pub fn run() -> eframe::Result<()> {
             } else {
                 1
             },
+        );
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == archivefs_core::save_library::disc_check::HELPER_ARGUMENT)
+    {
+        let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(
+            archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
         );
     }
     crate::init_logging();
@@ -500,6 +511,8 @@ pub(super) struct App {
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     duckstation_history: history_duckstation::State,
+    /// Boxed: `App` values are large and some tests hold several on one stack.
+    retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     canonical_organisation_generation: u64,
@@ -550,8 +563,9 @@ pub(super) struct App {
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
     simple: simple_shell::ShellState,
-    /// Native pages of former legacy-only tools.
-    tools: tool_pages::ToolPagesState,
+    /// Native pages of former legacy-only tools. Boxed: tests hold several
+    /// `App` values in one frame of a 2 MiB test thread.
+    tools: Box<tool_pages::ToolPagesState>,
 }
 
 impl App {
@@ -654,6 +668,7 @@ impl App {
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
+            retroarch_cheat_history: Default::default(),
             recently_played: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
@@ -696,7 +711,7 @@ impl App {
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
-            tools: tool_pages::ToolPagesState::live(),
+            tools: Box::new(tool_pages::ToolPagesState::live()),
         };
         let environment_job = app.activity.queue(
             "Checking EmuWiz setup",

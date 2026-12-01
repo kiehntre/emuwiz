@@ -406,11 +406,9 @@ pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), 
     })?;
     let intent = super::seal::begin(dir, &path, transaction).map_err(ArchiveFsError::Config)?;
     #[cfg(test)]
-    super::seal::hooks::AFTER_INTENT.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
+    if let Some(hook) = super::seal::hooks::AFTER_INTENT.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     crate::atomic_write_text(&path, &format!("{body}\n"))?;
     #[cfg(test)]
     if let Some(hook) = super::seal::hooks::BEFORE_COMMIT.with(|hook| hook.borrow_mut().take()) {

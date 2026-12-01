@@ -5,14 +5,20 @@
 use super::*;
 
 /// The bound library entry is not listed as present, in plain words.
-pub(super) fn not_present(entry: &TransactionEntry, reverse: bool) -> String {
+pub(super) fn not_present(entry: &TransactionEntry, reverse: bool, recovery: bool) -> String {
     let (path, what) = if reverse {
         (&entry.destination_path, "Undo")
     } else {
         (&entry.source_path, "this")
     };
+    // An interrupted move may already have moved its file.
+    let end = if recovery {
+        "an earlier move was interrupted, so the file may already have moved"
+    } else {
+        "nothing was changed"
+    };
     format!(
-        "the library does not list {} as present. If the file is there now, scan its game folder, then try {what} again; nothing was changed",
+        "the library does not list {} as present. If the file is there now, scan its game folder, then try {what} again; {end}",
         path.display()
     )
 }
@@ -32,6 +38,8 @@ pub(super) fn recorded(entry: &TransactionEntry) -> Option<Exchange> {
 }
 
 /// Whether `id` at `at` is exactly the entry this Undo recorded, still missing.
+/// Once the two have exchanged places (`done`), an entry a scan had listed is
+/// not missing until the next scan.
 /// Decided once, before anything moved; what was saved for it since does not
 /// stop recovery from finishing what the journal says.
 pub(super) fn is_recorded(
@@ -39,14 +47,15 @@ pub(super) fn is_recorded(
     id: i64,
     entry: &TransactionEntry,
     at: &Association,
+    done: bool,
 ) -> std::result::Result<Option<Exchange>, String> {
     let Some(known) = recorded(entry).filter(|known| known.archive == id) else {
         return Ok(None);
     };
     let same: bool = c
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM archives WHERE id=?1 AND created_at=?2 AND source_folder_id=?3 AND relative_path=?4 AND last_verified_missing_at IS NOT NULL)",
-            params![id, known.created_at, at.folder, at.relative],
+            "SELECT EXISTS(SELECT 1 FROM archives WHERE id=?1 AND created_at=?2 AND source_folder_id=?3 AND relative_path=?4 AND (?5 OR last_verified_missing_at IS NOT NULL))",
+            params![id, known.created_at, at.folder, at.relative, done],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -113,6 +122,18 @@ pub(super) fn find(
     at: &Association,
     game: i64,
 ) -> std::result::Result<Exchange, String> {
+    judge(c, id, entry, at, game, false)
+}
+
+/// [`find`], for an entry that must be listed as present or must be missing.
+fn judge(
+    c: &Connection,
+    id: i64,
+    entry: &TransactionEntry,
+    at: &Association,
+    game: i64,
+    present: bool,
+) -> std::result::Result<Exchange, String> {
     let path = Path::new(OsStr::from_bytes(&at.absolute)).display();
     let e = |e: rusqlite::Error| e.to_string();
     struct Row {
@@ -151,7 +172,7 @@ pub(super) fn find(
     if row.folder != at.folder || row.relative != at.relative {
         return Err("catalogue absolute path collision".into());
     }
-    if !row.missing {
+    if present == row.missing {
         return Err(format!(
             "the library also lists a game at {path}, where Undo would put this file back. If nothing is there now, scan that game folder, then Undo again"
         ));
@@ -186,6 +207,48 @@ pub(super) fn find(
             "the library still holds a missing entry (id {id}) for {path}, where Undo would put this file back, and {why}. EmuWiz leaves that entry as it is, so this Undo cannot run"
         )),
     }
+}
+
+/// An Undo was interrupted after its file went back and a scan ran before
+/// recovery: the game's own entry `game` is missing at `from`, and the scan
+/// listed the same file as a new entry at `to`. Inside the caller's
+/// transaction the game is listed again, so the exchange can give it the place
+/// its file is at. Only a scan may say that an entry is missing, so the new
+/// entry keeps what that scan wrote, and the next scan finds nothing at the
+/// place it takes. Every other rule of [`find`] applies to it; `None` when
+/// this is not what happened.
+pub(super) fn scanned_since(
+    c: &Connection,
+    entry: &TransactionEntry,
+    game: i64,
+    from: &Association,
+    to: &Association,
+) -> std::result::Result<Option<Exchange>, String> {
+    let [id] = row_ids(c, "archives", "absolute_path_cached", &to.absolute)?[..] else {
+        return Ok(None);
+    };
+    let listed: bool = c
+        .query_row(
+            "SELECT last_verified_missing_at IS NULL FROM archives WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if id == game || !listed {
+        return Ok(None);
+    }
+    let found = c
+        .execute(
+            "UPDATE archives SET last_verified_missing_at=NULL WHERE id=?1 AND source_folder_id=?2 AND relative_path=?3 AND absolute_path_cached=?4 AND last_verified_missing_at IS NOT NULL",
+            params![game, from.folder, from.relative, from.absolute],
+        )
+        .map_err(|e| e.to_string())?;
+    if found != 1 {
+        return Ok(None);
+    }
+    judge(c, id, entry, to, game, true).map(Some).map_err(|why| {
+        format!("an Undo was interrupted and a scan then listed its file as another entry, which cannot be joined to the game: {why}")
+    })
 }
 
 /// The first table holding anything about `id` that a scan did not write.
@@ -238,16 +301,18 @@ pub(super) fn step_aside(
     c: &Connection,
     exchange: &Exchange,
     at: &Association,
+    present: bool,
 ) -> std::result::Result<(), String> {
     moved(
         c,
-        "UPDATE archives SET relative_path=?1 WHERE id=?2 AND source_folder_id=?3 AND relative_path=?4 AND created_at=?5 AND last_verified_missing_at IS NOT NULL",
+        "UPDATE archives SET relative_path=?1 WHERE id=?2 AND source_folder_id=?3 AND relative_path=?4 AND created_at=?5 AND (last_verified_missing_at IS NULL)=?6",
         params![
             parked(exchange.archive),
             exchange.archive,
             at.folder,
             at.relative,
-            exchange.created_at
+            exchange.created_at,
+            present
         ],
     )?;
     c.execute(
@@ -258,7 +323,7 @@ pub(super) fn step_aside(
     Ok(())
 }
 
-/// Puts it, still missing and otherwise untouched, where the game was.
+/// Puts it, otherwise untouched, where the game was.
 pub(super) fn take_place(
     c: &Connection,
     exchange: &Exchange,

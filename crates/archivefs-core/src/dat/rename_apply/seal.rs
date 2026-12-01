@@ -732,6 +732,22 @@ pub fn inventory(journal_dir: &Path) -> Vec<InventoryItem> {
     items
 }
 
+/// Test-only: panics before the `nth` journal write from now on this thread.
+#[cfg(test)]
+pub(crate) fn stop_dead_at_journal_write(nth: usize) {
+    hooks::AFTER_INTENT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            assert_ne!(nth, 1, "stopped dead");
+            stop_dead_at_journal_write(nth - 1);
+        }));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn no_stop_at_journal_write() {
+    hooks::AFTER_INTENT.with(|hook| *hook.borrow_mut() = None);
+}
+
 #[cfg(test)]
 pub(super) mod hooks {
     use std::cell::RefCell;

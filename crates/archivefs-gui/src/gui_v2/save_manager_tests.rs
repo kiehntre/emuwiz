@@ -1,0 +1,1171 @@
+//! Synthetic saves in temporary folders only.
+
+use super::*;
+use archivefs_core::save_library::EmulatorProfile;
+use archivefs_core::save_library::storage::Mounts;
+use std::ffi::OsString;
+use std::fs;
+use std::time::Duration;
+
+/// A DuckStation state with a 2×2 screenshot.
+fn state_file(title: &str, serial: &str, game: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend(0x4343_5544u32.to_le_bytes());
+    bytes.extend(94u32.to_le_bytes());
+    for (text, size) in [(title, 128), (serial, 32)] {
+        let mut field = text.as_bytes().to_vec();
+        field.resize(size, 0);
+        bytes.extend(&field);
+    }
+    let length = game.len() as u32;
+    for word in [length, 224, 0, 0, 2, 2, 16, 224 + length, 0, 0, 0, 0, 0, 0] {
+        bytes.extend(u32::to_le_bytes(word));
+    }
+    bytes.extend(game.as_bytes());
+    bytes.extend([120; 16]);
+    bytes
+}
+
+struct Scene {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    ctx: egui::Context,
+    state: State,
+}
+
+fn scene() -> Scene {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let duck = root.join("duck");
+    fs::create_dir_all(duck.join("savestates")).unwrap();
+    fs::create_dir_all(duck.join("memcards")).unwrap();
+    fs::write(
+        duck.join("savestates/SLES-03784_2.sav"),
+        state_file("Star Racer", "SLES-03784", "/games/Star.chd"),
+    )
+    .unwrap();
+    fs::write(
+        duck.join("memcards/game.mcd"),
+        super::super::memory_cards::tests::ps1_card(b"BASLUS-00067SAVE"),
+    )
+    .unwrap();
+    let mut state = State::for_test(
+        SearchRoots {
+            profiles: vec![EmulatorProfile {
+                emulator: StateEmulator::DuckStation,
+                root: duck,
+            }],
+            ..SearchRoots::default()
+        },
+        Folders {
+            card_backups: root.join("data/card-backups"),
+            backups: root.join("data/backups"),
+            exports: root.join("data/exports"),
+            links: root.join("data/links.json"),
+        },
+    );
+    let mut checker = DiscChecker::new(
+        std::env::current_exe().unwrap(),
+        [
+            "--exact",
+            "gui_v2::save_manager::tests::disc_check_entry",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(OsString::from)
+        .to_vec(),
+    );
+    checker
+        .environment
+        .push(("EMUWIZ_DISC_CHECK_CHILD".into(), "1".into()));
+    state.checker = Some(checker);
+    Scene {
+        _dir: dir,
+        root,
+        ctx: egui::Context::default(),
+        state,
+    }
+}
+
+/// Not a test normally; the disc reader when a test starts it.
+#[test]
+fn disc_check_entry() {
+    if std::env::var_os("EMUWIZ_DISC_CHECK_CHILD").is_some() {
+        let mut arguments: Vec<OsString> = std::env::args_os().collect();
+        let own = arguments.split_off(arguments.len() - 3);
+        archivefs_core::save_library::disc_check::run_helper(&own).unwrap();
+    }
+}
+
+fn wait(state: &mut State, ctx: &egui::Context) {
+    let end = Instant::now() + Duration::from_secs(20);
+    let working = |state: &State| {
+        state.job.is_some()
+            || !state.disc_jobs.is_empty()
+            || state.shots_job.is_some()
+            || state.matching()
+            || state.links_unsaved
+            || state.links_job.is_some()
+    };
+    while working(state) {
+        state.poll(ctx);
+        assert!(Instant::now() < end, "the worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn originals(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for folder in ["duck/savestates", "duck/memcards"] {
+        for entry in fs::read_dir(root.join(folder)).unwrap().flatten() {
+            out.push((entry.path(), fs::read(entry.path()).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn draw(scene: &mut Scene, width: f32) -> String {
+    let mut texts = String::new();
+    let state = &mut scene.state;
+    let output = scene.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 2400.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(ui, state);
+            });
+        },
+    );
+    fn text(shape: &egui::epaint::Shape, output: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                output.push_str(text.galley.text());
+                output.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text(shape, output)),
+            _ => {}
+        }
+    }
+    for clipped in output.shapes {
+        text(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+/// A floating area is only measured, not painted, on its first frame: shows
+/// it once, so that the next frame has it.
+fn measure_notice(scene: &mut Scene) {
+    scene.state.message = Some((true, "measured".into()));
+    draw(scene, 1300.0);
+    assert!(draw(scene, 1300.0).contains("measured"));
+    scene.state.message = None;
+}
+
+fn select(scene: &mut Scene, code: &str) -> GameSaves {
+    let game = scene
+        .state
+        .games
+        .iter()
+        .find(|game| game.product_code.as_deref() == Some(code))
+        .unwrap()
+        .clone();
+    scene.state.selected = Some(game.key());
+    game
+}
+
+fn psx(id: i64, title: &str, path: &str) -> LibraryGame {
+    LibraryGame {
+        id,
+        title: title.into(),
+        path: path.into(),
+        platform: CardPlatform::PlayStation,
+        verified_codes: Vec::new(),
+    }
+}
+
+#[test]
+fn page_shows_saves_by_game_and_backs_up_and_exports_without_changing_them() {
+    let mut scene = scene();
+    let before = originals(&scene.root);
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.games.len(), 2);
+
+    // Before the app has its library, no save is called unmatched.
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Your library is not loaded") && !text.contains("Not matched to"));
+    scene.state.library_known = true;
+
+    let star = select(&mut scene, "SLES-03784");
+    draw(&mut scene, 1300.0);
+    wait(&mut scene.state, &ctx);
+    for width in [1300.0, 700.0] {
+        let text = draw(&mut scene, width);
+        for expected in [
+            "Star Racer (Europe)",
+            "SLES-03784",
+            "Emulator recorded this game file",
+            "Open game",
+            "Check the disc",
+            "Back up everything here (1)",
+            "Save states (1)",
+            "Slot 2",
+            "Made with Star.chd",
+            "Export a copy",
+        ] {
+            assert!(
+                text.contains(expected),
+                "no {expected:?} at {width}:\n{text}"
+            );
+        }
+    }
+    assert!(matches!(
+        scene.state.textures.values().next(),
+        Some(Some(_))
+    ));
+
+    scene.state.act(&ctx, Act::BackUp(star.entries.clone()));
+    wait(&mut scene.state, &ctx);
+    assert!(
+        matches!(&scene.state.message, Some((true, text)) if text.contains("1 verified backup")),
+        "{:?}",
+        scene.state.message
+    );
+    assert_eq!(
+        scene.state.backups[0].title.as_deref(),
+        Some("Star Racer (Europe)")
+    );
+    let backup = scene.state.backups[0].clone();
+    scene.state.check_backup(&ctx, &backup);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.checks[&backup.location].contains("intact"));
+
+    let card = select(&mut scene, "SLUS-00067");
+    let text = draw(&mut scene, 1300.0);
+    for expected in ["Not matched to a library game", "Export .mcs", "Test Save"] {
+        assert!(text.contains(expected), "no {expected:?}:\n{text}");
+    }
+    scene.state.act(&ctx, Act::BackUp(card.entries.clone()));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.card_backups.len(), 1);
+    for (act, count) in [
+        (Act::ExportOne(card.entries[0]), 1),
+        (Act::ExportOne(star.entries[0]), 2),
+        (
+            Act::ExportWhole(scene.root.join("duck/memcards/game.mcd")),
+            3,
+        ),
+    ] {
+        scene.state.act(&ctx, act);
+        wait(&mut scene.state, &ctx);
+        assert!(
+            matches!(&scene.state.message, Some((true, _))),
+            "{:?}",
+            scene.state.message
+        );
+        assert_eq!(
+            fs::read_dir(scene.root.join("data/exports"))
+                .unwrap()
+                .count(),
+            count
+        );
+    }
+    scene.state.tab = Tab::Backups;
+    assert!(draw(&mut scene, 1300.0).contains("Backups (2)"));
+    scene.state.tab = Tab::Cards;
+    assert!(draw(&mut scene, 1300.0).contains("game.mcd"));
+    assert_eq!(originals(&scene.root), before);
+
+    // Exporting into an emulator's own folder is refused, and says why.
+    scene.state.folders.as_mut().unwrap().exports = scene.root.join("duck/savestates");
+    scene.state.act(&ctx, Act::ExportOne(star.entries[0]));
+    wait(&mut scene.state, &ctx);
+    assert!(
+        matches!(&scene.state.message, Some((false, text)) if text.contains("keeps its saves")),
+        "{:?}",
+        scene.state.message
+    );
+    assert_eq!(originals(&scene.root), before);
+}
+
+#[test]
+fn a_link_is_remembered_and_a_damaged_list_is_never_replaced() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let file = scene.root.join("mine.chd");
+    fs::write(&file, b"x").unwrap();
+    let games = vec![psx(9, "Some Game", &file.to_string_lossy())];
+    scene.state.set_library(games);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let game = select(&mut scene, "SLUS-00067");
+    let at = |state: &State| {
+        state
+            .games
+            .iter()
+            .position(|candidate| candidate.key() == game.key())
+            .unwrap()
+    };
+    scene.state.link(&game, &file);
+    wait(&mut scene.state, &ctx);
+    let position = at(&scene.state);
+    assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
+    assert_eq!(scene.state.title(position), "Some Game");
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let position = at(&scene.state);
+    assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
+    // A file with no disc code in it confirms nothing.
+    let candidate = scene.state.library_games[0].clone();
+    scene
+        .state
+        .check_disc(&ctx, &candidate, game.product_code.clone());
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.disc_notes[&9].contains("could not be read"));
+    assert_eq!(scene.state.strength(position), Strength::ChosenByYou);
+    scene.state.unlink(&game);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.strength(position), Strength::NotInLibrary);
+
+    let links = scene.root.join("data/links.json");
+    fs::write(&links, b"damaged").unwrap();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.link(&game, &file);
+    assert!(matches!(&scene.state.message, Some((false, _))));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&links).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_card_alone_offers_to_find_check_or_link_its_game() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let retroarch = scene.root.join("retroarch");
+    fs::create_dir_all(retroarch.join("playlists")).unwrap();
+    let file = scene.root.join("renamed.chd");
+    fs::write(&file, b"x").unwrap();
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene
+        .state
+        .set_library(vec![psx(3, "Some Game (USA)", &file.to_string_lossy())]);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let game = select(&mut scene, "SLUS-00067");
+    assert!(draw(&mut scene, 1300.0).contains("Find the game…"));
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "some".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Check the disc") && text.contains("Link"));
+    assert!(text.contains("renamed.chd"));
+    scene.state.linking = None;
+
+    fs::write(
+        retroarch.join("playlists/Sony - PlayStation.lpl"),
+        serde_json::json!({"items": [{"path": file, "crc32": "SLUS-00067|serial"}]}).to_string(),
+    )
+    .unwrap();
+    scene.state.roots.as_mut().unwrap().retroarch_configs = vec![retroarch];
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let text = draw(&mut scene, 1300.0);
+    for expected in [
+        "Suggested, not confirmed",
+        "Check the disc",
+        "Find the game…",
+    ] {
+        assert!(text.contains(expected), "no {expected:?}:\n{text}");
+    }
+    let at = scene
+        .state
+        .games
+        .iter()
+        .position(|candidate| candidate.key() == game.key())
+        .unwrap();
+    assert!(!scene.state.strength(at).is_link());
+}
+
+#[test]
+fn each_copy_shows_its_storage_and_a_check_names_the_exact_file() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    for folder in ["local", "mounted"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("Star.chd"), b"x").unwrap();
+    }
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            root.join("mounted").display()
+        )
+        .as_bytes(),
+    ));
+    let local = psx(
+        1,
+        "Star Racer",
+        &root.join("local/Star.chd").to_string_lossy(),
+    );
+    let mounted = psx(
+        2,
+        "Star Racer",
+        &root.join("mounted/Star.chd").to_string_lossy(),
+    );
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene
+        .state
+        .set_library(vec![mounted.clone(), local.clone()]);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(&mut scene, "SLES-03784");
+    let text = draw(&mut scene, 1300.0);
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?}:\n{text}"))
+    };
+    assert!(at("local/Star.chd") < at("mounted/Star.chd"));
+    at("Ratarmount / remote-backed");
+    at("Check the disc (reads remote storage)");
+    assert!(!text.contains("No local copy"));
+
+    // The storage is checked again: here the real table disagrees.
+    scene
+        .state
+        .check_disc(&ctx, &mounted, Some("SLES-03784".into()));
+    assert!(scene.state.job.is_none());
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.disc_notes[&2].contains("mounted/Star.chd (Ratarmount"));
+    assert!(scene.state.disc_notes[&2].contains("look again"));
+    assert!(!scene.state.disc_notes.contains_key(&1));
+
+    scene.state.set_library(vec![mounted]);
+    wait(&mut scene.state, &ctx);
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("No local copy was found"), "{text}");
+}
+
+/// One frame: every text painted, where, and what of it can be seen; and how
+/// soon the page asks for the next frame.
+fn frame(
+    scene: &mut Scene,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+) -> (Vec<(String, egui::Rect, egui::Rect)>, Duration) {
+    fn texts(
+        shape: &egui::epaint::Shape,
+        clip: egui::Rect,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                out.push((
+                    text.galley.text().to_owned(),
+                    shape.visual_bounding_rect(),
+                    clip,
+                ));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                shapes.iter().for_each(|shape| texts(shape, clip, out));
+            }
+            _ => {}
+        }
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let state = &mut scene.state;
+    let output = scene.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, state));
+        },
+    );
+    let mut painted = Vec::new();
+    for clipped in &output.shapes {
+        let clip = clipped.clip_rect.intersect(screen);
+        texts(&clipped.shape, clip, &mut painted);
+    }
+    let next = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    (painted, next)
+}
+
+/// The notice is placed by its size on the frame before, so it may be cut off
+/// on the frame it grows on. On the next it must be whole, and usable.
+#[test]
+fn cancel_check_is_whole_and_usable_on_the_next_frame_whatever_the_length_of_the_path() {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut cut_off_at_first = 0;
+    for size in [
+        egui::vec2(1300.0, 2400.0),
+        egui::vec2(1300.0, 700.0),
+        egui::vec2(640.0, 480.0),
+    ] {
+        for length in (1..=60).step_by(4).chain([80, 200]) {
+            for shown_before in [false, true] {
+                let case = format!("{size:?}, {length} characters, shown before: {shown_before}");
+                let mut scene = scene();
+                scene.state.started = true;
+                scene.state.library_known = true;
+                frame(&mut scene, size, vec![]);
+                if shown_before {
+                    scene.state.message = Some((true, "measured".into()));
+                    frame(&mut scene, size, vec![]);
+                    frame(&mut scene, size, vec![]);
+                    scene.state.message = None;
+                }
+                // A check that does not end by itself while it is drawn.
+                let (_sender, receiver) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                scene.state.disc_jobs.push(DiscJob {
+                    id: 2,
+                    path: PathBuf::from(format!("/{}/mounted/Star.chd", "a".repeat(length))),
+                    storage: Storage::Remote,
+                    wanted: None,
+                    started: Instant::now(),
+                    cancel: Arc::clone(&cancel),
+                    receiver,
+                });
+                let seen = |painted: &[(String, egui::Rect, egui::Rect)], needle: &str| {
+                    painted
+                        .iter()
+                        .find(|(text, rect, clip)| {
+                            text.contains(needle) && clip.contains_rect(*rect)
+                        })
+                        .map(|(_, rect, _)| rect.center())
+                };
+                let (painted, next) = frame(&mut scene, size, vec![]);
+                if seen(&painted, "Cancel check").is_none() {
+                    cut_off_at_first += 1;
+                }
+                assert!(
+                    next < Duration::from_millis(100),
+                    "{case}: next in {next:?}"
+                );
+
+                let (painted, _) = frame(&mut scene, size, vec![]);
+                assert!(
+                    seen(
+                        &painted,
+                        "mounted/Star.chd (Ratarmount / remote-backed)\u{2026} "
+                    )
+                    .is_some(),
+                    "{case}: {painted:?}"
+                );
+                let at = seen(&painted, "Cancel check")
+                    .unwrap_or_else(|| panic!("{case}: no whole button: {painted:?}"));
+
+                let press = vec![egui::Event::PointerMoved(at), button(at, true)];
+                frame(&mut scene, size, press);
+                assert!(!cancel.load(Ordering::Relaxed), "{case}");
+                frame(&mut scene, size, vec![button(at, false)]);
+                assert!(
+                    cancel.load(Ordering::Relaxed),
+                    "{case}: the button does nothing"
+                );
+                frame(&mut scene, size, vec![]);
+                let (painted, _) = frame(&mut scene, size, vec![]);
+                assert!(
+                    seen(&painted, "Stopping the check of").is_some(),
+                    "{case}: {painted:?}"
+                );
+            }
+        }
+    }
+    // Otherwise this would prove nothing about growing.
+    assert!(cut_off_at_first > 0);
+}
+
+/// A reader that never answers for a file called `hung`; else a real one.
+fn hang(scene: &mut Scene, time_limit: Duration) {
+    let checker = scene.state.checker.as_mut().unwrap();
+    let mut line: Vec<OsString> = vec![
+        "-c".into(),
+        "case \"$*\" in *hung*) exec sleep 600;; esac; exec \"$0\" \"$@\"".into(),
+        checker.program.clone().into(),
+    ];
+    line.append(&mut checker.leading);
+    checker.leading = line;
+    checker.program = "/bin/sh".into();
+    checker.time_limit = time_limit;
+}
+
+/// Games 1 and 2 local, 11 to 13 on a mount that hangs.
+fn games_on_both(scene: &mut Scene) -> Vec<LibraryGame> {
+    let root = fs::canonicalize(&scene.root).unwrap();
+    for folder in ["local", "mounted"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - fuse FuseMount rw\n",
+            root.join("mounted").display()
+        )
+        .as_bytes(),
+    ));
+    let mut games = Vec::new();
+    for id in [1, 2] {
+        let file = root.join(format!("local/{id}.chd"));
+        fs::write(&file, b"x").unwrap();
+        games.push(psx(id, "Star Racer", &file.to_string_lossy()));
+    }
+    for id in [11, 12, 13] {
+        let file = root.join(format!("mounted/hung {id}.chd"));
+        games.push(psx(id, "Star Racer", &file.to_string_lossy()));
+    }
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene.state.set_library(games.clone());
+    let ctx = scene.ctx.clone();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(scene, "SLES-03784");
+    games
+}
+
+#[test]
+fn local_checks_go_on_while_remote_ones_hang_and_cancelling_frees_the_slots() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    hang(&mut scene, Duration::from_secs(300));
+    for game in &games[2..] {
+        scene.state.check_disc(&ctx, game, None);
+    }
+    // The third waits for a slot; the same file is never checked twice.
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    scene.state.check_disc(&ctx, &games[2], None);
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    assert!(scene.state.check_blocked(13, Storage::Remote).is_some());
+    assert!(scene.state.check_blocked(13, Storage::Unknown).is_some());
+
+    // Both local games are checked to the end meanwhile.
+    for game in &games[..2] {
+        assert_eq!(scene.state.check_blocked(game.id, Storage::Local), None);
+        scene.state.check_disc(&ctx, game, None);
+    }
+    let end = Instant::now() + Duration::from_secs(30);
+    while !(scene.state.disc_notes.contains_key(&1) && scene.state.disc_notes.contains_key(&2)) {
+        scene.state.poll(&ctx);
+        assert!(Instant::now() < end, "the local checks did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scene.state.disc_notes[&1].contains("(Local)"));
+    assert_eq!(scene.state.disc_jobs.len(), OTHER_CHECKS);
+    assert!(scene.state.job.is_none());
+
+    // Cancelling one frees its slot and says so; the other goes on.
+    measure_notice(&mut scene);
+    scene.state.disc_jobs[0]
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(draw(&mut scene, 1300.0).contains("Stopping the check of"));
+    while scene.state.disc_jobs.len() == OTHER_CHECKS {
+        scene.state.poll(&ctx);
+        assert!(Instant::now() < end, "the check was not cancelled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scene.state.disc_notes[&11].contains("cancelled"));
+    assert_eq!(scene.state.disc_jobs[0].id, 12);
+    assert_eq!(scene.state.check_blocked(13, Storage::Remote), None);
+    for job in &scene.state.disc_jobs {
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.checker.as_ref().unwrap().stuck(), 0);
+    assert!(games.iter().all(|game| {
+        !scene.state.associations.iter().any(|found| {
+            found
+                .copies
+                .iter()
+                .any(|copy| copy.id == game.id && copy.strength == Strength::DiscChecked)
+        })
+    }));
+}
+
+#[test]
+fn a_remote_check_without_an_answer_times_out_and_can_be_tried_again() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    hang(&mut scene, Duration::from_millis(300));
+    for _ in 0..2 {
+        scene.state.check_disc(&ctx, &games[2], None);
+        assert_eq!(scene.state.disc_jobs.len(), 1);
+        wait(&mut scene.state, &ctx);
+        assert!(scene.state.disc_notes[&11].contains("did not answer"));
+        assert!(scene.state.disc_notes[&11].contains("Nothing was confirmed"));
+    }
+    assert_eq!(scene.state.checker.as_ref().unwrap().stuck(), 0);
+}
+
+#[test]
+fn saves_moved_to_remote_storage_are_not_copied_and_skipped_folders_are_shown() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+            root.join("duck/memcards").display()
+        )
+        .as_bytes(),
+    ));
+    for act in [
+        Act::BackUpCard(card.clone()),
+        Act::ExportWhole(card),
+        Act::BackUp(vec![0, 1]),
+    ] {
+        scene.state.message = None;
+        scene.state.act(&ctx, act);
+        wait(&mut scene.state, &ctx);
+        let (ok, text) = scene.state.message.clone().unwrap();
+        assert!(!ok && text.contains("remote-backed storage"), "{text}");
+    }
+    assert!(!scene.root.join("data/exports").exists());
+
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.library.cards.is_empty());
+    let text = draw(&mut scene, 1300.0);
+    for expected in [
+        "1 save location(s) skipped",
+        "DuckStation memory cards",
+        "duck/memcards",
+        "Ratarmount / remote-backed",
+    ] {
+        assert!(text.contains(expected), "no {expected:?}:\n{text}");
+    }
+}
+
+#[test]
+fn search_and_filters_narrow_the_list_and_nothing_found_is_plain() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.visible().len(), 2);
+    scene.state.search = "racer (eu".into();
+    assert_eq!(scene.state.visible().len(), 1);
+    scene.state.search = "slus-00067".into();
+    assert_eq!(scene.state.visible().len(), 1);
+    scene.state.search.clear();
+    scene.state.link = LinkFilter::Linked;
+    assert_eq!(scene.state.visible().len(), 1);
+    scene.state.platform = PlatformFilter::Ps2;
+    assert!(scene.state.visible().is_empty());
+    assert!(draw(&mut scene, 1300.0).contains("No saves match"));
+
+    scene.state.roots = Some(SearchRoots::default());
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(draw(&mut scene, 1300.0).contains("No saves yet"));
+}
+
+/// Storage that does not answer, until the result is dropped.
+fn held<'a>(hold: &'a Arc<std::sync::Mutex<()>>) -> std::sync::MutexGuard<'a, ()> {
+    hold.lock().unwrap()
+}
+
+/// As if the work under way had gone on for long.
+fn long_ago<T>(job: &mut Option<Worker<T>>) {
+    job.as_mut().unwrap().started -= SLOW;
+}
+
+#[test]
+fn the_page_never_waits_for_storage_while_matching_linking_or_drawing() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    // None of these come back before the storage does, if they wait for it.
+    let mut fewer = games.clone();
+    fewer.truncate(2);
+    scene.state.set_library(fewer);
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "star".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Matching these saves"), "{text}");
+    assert!(!text.contains("Not matched to"));
+    scene.state.check_disc(&ctx, &games[0], None);
+    assert!(scene.state.disc_jobs.is_empty());
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    draw(&mut scene, 1300.0);
+    assert!(scene.state.matching() && scene.state.links_job.is_some());
+    assert!(!scene.root.join("data/links.json").exists());
+
+    // Given up on for the newer turn after a while, a bounded number of times.
+    for _ in 0..5 {
+        if scene.state.match_job.is_some() {
+            long_ago(&mut scene.state.match_job);
+        }
+        scene.state.match_again();
+        draw(&mut scene, 1300.0);
+    }
+    assert_eq!(scene.state.given_up.len(), MAX_GIVEN_UP);
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("does not answer"), "{text}");
+    scene.state.act(&ctx, Act::BackUp(game.entries.clone()));
+    assert!(matches!(&scene.state.message, Some((false, text)) if text == NOT_ANSWERING));
+    assert!(scene.state.job.is_none());
+
+    // It answers: everything is caught up with, and the last turn counts.
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert!(
+        scene
+            .state
+            .given_up
+            .iter()
+            .all(|alive| alive.strong_count() == 0)
+    );
+    let at = scene
+        .state
+        .games
+        .iter()
+        .position(|candidate| candidate.key() == game.key())
+        .unwrap();
+    assert_eq!(scene.state.strength(at), Strength::ChosenByYou);
+    assert!(scene.root.join("data/links.json").exists());
+    scene.state.act(&ctx, Act::BackUp(game.entries));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.card_backups.len(), 1);
+}
+
+#[test]
+fn a_look_that_does_not_come_back_can_be_given_up() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    assert!(!draw(&mut scene, 1300.0).contains("Stop waiting"));
+    assert!(scene.state.job.is_some());
+    long_ago(&mut scene.state.job);
+    assert!(draw(&mut scene, 1300.0).contains("Stop waiting"));
+    scene.state.stop_waiting();
+    assert!(scene.state.job.is_none() && scene.state.busy.is_none());
+    draw(&mut scene, 1300.0);
+    drop(answers);
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.games.len(), 2);
+}
+
+#[test]
+fn a_link_made_while_the_list_is_read_is_not_lost() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.refresh(&ctx);
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.links.chosen(&game), Some(&*file));
+    let saved = Links::load(&scene.root.join("data/links.json")).unwrap();
+    assert_eq!(saved.chosen(&game), Some(&*file));
+}
+
+#[test]
+fn a_card_is_opened_only_while_it_is_on_local_storage() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    scene.state.open_card(&ctx, card.clone());
+    wait(&mut scene.state, &ctx);
+    assert_eq!(
+        scene.state.request.take(),
+        Some(Request::OpenCard(card.clone()))
+    );
+    let root = fs::canonicalize(&scene.root).unwrap();
+    scene.state.guard.fixed = Some(Mounts::parse(
+        format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+            root.join("duck/memcards").display()
+        )
+        .as_bytes(),
+    ));
+    scene.state.open_card(&ctx, card);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.request.is_none());
+    assert!(
+        matches!(&scene.state.message, Some((false, text)) if text.contains("was not read")),
+        "{:?}",
+        scene.state.message
+    );
+}
+
+#[test]
+fn backups_are_listed_and_compared_on_local_storage_only() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    for code in ["SLUS-00067", "SLES-03784"] {
+        let game = select(&mut scene, code);
+        scene.state.act(&ctx, Act::BackUp(game.entries));
+        wait(&mut scene.state, &ctx);
+    }
+    let (card, state) = (
+        scene.state.card_backups[0].clone(),
+        scene.state.backups[0].clone(),
+    );
+    let root = fs::canonicalize(&scene.root).unwrap();
+    let away = |folder: &str| {
+        Some(Mounts::parse(
+            format!(
+                "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs host:/x rw\n",
+                root.join(folder).display()
+            )
+            .as_bytes(),
+        ))
+    };
+    scene.state.guard.fixed = away("duck");
+    scene.state.check_card_backup(&ctx, &card);
+    wait(&mut scene.state, &ctx);
+    scene.state.check_backup(&ctx, &state);
+    wait(&mut scene.state, &ctx);
+    for at in [card.record_file(), state.location] {
+        assert!(scene.state.checks[&at].contains("not compared"));
+    }
+    scene.state.guard.fixed = away("data");
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.card_backups.is_empty() && scene.state.backups.is_empty());
+    assert!(draw(&mut scene, 1300.0).contains("EmuWiz backups"));
+    // Nor is the list of links replaced by an empty one.
+    assert!(scene.state.links_problem.is_some());
+    scene.state.guard.fixed = None;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_none());
+    assert_eq!(scene.state.backups.len(), 1);
+}
+
+#[test]
+fn another_game_or_a_cue_sheet_is_not_offered_for_a_check_or_a_link() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let root = fs::canonicalize(&scene.root).unwrap();
+    let mut games = Vec::new();
+    for (id, name) in [(1, "right.chd"), (2, "verified.chd"), (3, "sheet.cue")] {
+        let path = root.join(name);
+        fs::write(&path, b"x").unwrap();
+        games.push(psx(id, "Some Game", &path.to_string_lossy()));
+    }
+    games[1].verified_codes = vec!["SLUS-99999".into()];
+    scene.state.started = true;
+    scene.state.library_known = true;
+    scene.state.set_library(games.clone());
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let game = select(&mut scene, "SLUS-00067");
+    scene.state.linking = Some(game.key());
+    scene.state.link_search = "some".into();
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("right.chd") && text.contains("sheet.cue"));
+    assert!(!text.contains("verified.chd"), "{text}");
+    scene.state.link(&game, &games[1].path);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.links.chosen(&game), None);
+    assert!(matches!(&scene.state.message, Some((false, text)) if text.contains("another game")));
+
+    let why = scene.state.check_blocked(3, Storage::Local).unwrap();
+    assert!(why.contains(".cue"));
+    scene
+        .state
+        .check_disc(&ctx, &games[2], game.product_code.clone());
+    assert!(scene.state.disc_jobs.is_empty());
+    assert_eq!(scene.state.check_blocked(1, Storage::Local), None);
+}
+
+#[test]
+fn only_the_newest_screenshots_of_the_shown_game_are_held() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    for number in 10..10 + MAX_SHOTS + 20 {
+        fs::write(
+            scene
+                .root
+                .join(format!("duck/savestates/SLES-03784_{number}.sav")),
+            state_file("Star Racer", "SLES-03784", "/games/Star.chd"),
+        )
+        .unwrap();
+    }
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    select(&mut scene, "SLES-03784");
+    let text = draw(&mut scene, 1300.0);
+    assert!(text.contains("Screenshots are shown for the newest"));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.textures.len(), MAX_SHOTS);
+    assert!(scene.state.textures.values().all(Option::is_some));
+    select(&mut scene, "SLUS-00067");
+    draw(&mut scene, 1300.0);
+    assert!(scene.state.textures.is_empty());
+
+    // Going from game to game starts no more than a few readers.
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    for _ in 0..4 {
+        for code in ["SLES-03784", "SLUS-00067"] {
+            select(&mut scene, code);
+            draw(&mut scene, 1300.0);
+        }
+    }
+    assert_eq!(scene.state.old_shots.len(), MAX_GIVEN_UP);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+}
+
+#[test]
+fn a_mended_list_is_taken_up_even_if_a_link_was_made_meanwhile() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let game = select(&mut scene, "SLUS-00067");
+    let other = select(&mut scene, "SLES-03784");
+    let file = games[0].path.clone();
+    scene.state.link(&game, &file);
+    wait(&mut scene.state, &ctx);
+    let links = scene.root.join("data/links.json");
+    let whole = fs::read(&links).unwrap();
+    fs::write(&links, b"damaged").unwrap();
+    // As a page that never saw the list.
+    scene.state.links = Links::default();
+    scene.state.links_on_disk = Links::default();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_some());
+
+    fs::write(&links, &whole).unwrap();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.refresh(&ctx);
+    scene.state.link(&other, &file);
+    drop(answers);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.links_problem.is_none());
+    scene.state.link(&other, &file);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(Links::load(&links).unwrap().chosen(&game), Some(&*file));
+    assert_eq!(scene.state.links.chosen(&game), Some(&*file));
+}
+
+#[test]
+fn a_list_that_changed_or_got_damaged_while_a_link_waits_is_kept() {
+    for now in [
+        &b"damaged"[..],
+        br#"{"format_version":1,"chosen":{"x":"/theirs"},"checked":{}}"#,
+    ] {
+        let mut scene = scene();
+        let ctx = scene.ctx.clone();
+        let games = games_on_both(&mut scene);
+        let game = select(&mut scene, "SLUS-00067");
+        let links = scene.root.join("data/links.json");
+        let hold = Arc::clone(&scene.state.hold);
+        let answers = held(&hold);
+        scene.state.link(&game, &games[0].path);
+        scene.state.poll(&ctx);
+        assert!(scene.state.links_job.is_some());
+        fs::create_dir_all(links.parent().unwrap()).unwrap();
+        fs::write(&links, now).unwrap();
+        drop(answers);
+        wait(&mut scene.state, &ctx);
+        assert_eq!(fs::read(&links).unwrap(), now);
+        assert!(scene.state.links_problem.is_some());
+        assert!(
+            matches!(&scene.state.message, Some((false, text)) if text.contains("not remembered"))
+        );
+    }
+}
+
+#[test]
+fn a_link_made_while_another_is_written_is_saved_without_the_page() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let games = games_on_both(&mut scene);
+    let first = select(&mut scene, "SLUS-00067");
+    let second = select(&mut scene, "SLES-03784");
+    let file = games[0].path.clone();
+    let hold = Arc::clone(&scene.state.hold);
+    let answers = held(&hold);
+    scene.state.link(&first, &file);
+    scene.state.poll(&ctx);
+    scene.state.link(&second, &file);
+    scene.state.poll(&ctx);
+    if let Some(job) = &mut scene.state.links_job {
+        job.worker.started -= SLOW;
+    }
+    assert!(draw(&mut scene, 1300.0).contains("not saved yet"));
+    drop(answers);
+    // The page is never looked at again.
+    scene.state.links_job = None;
+    let saved = Links::load(&scene.root.join("data/links.json")).unwrap();
+    assert_eq!(saved.chosen(&first), Some(&*file));
+    assert_eq!(saved.chosen(&second), Some(&*file));
+}
+
+#[test]
+fn choosing_a_folder_is_not_storage_that_does_not_answer() {
+    let mut job: Worker<()> = Worker::start(&egui::Context::default(), || ());
+    job.started -= SLOW;
+    assert!(job.slow());
+    job.unhurried = true;
+    assert!(!job.slow());
+}
+
+#[test]
+fn a_card_found_after_the_person_left_the_page_is_not_opened() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    let card = scene.state.library.cards[0].path.clone();
+    scene.state.open_card(&ctx, card);
+    scene.state.shown = Instant::now().checked_sub(Duration::from_secs(5));
+    while scene.state.job.is_some() {
+        if scene.state.job.as_ref().unwrap().alive.strong_count() == 0 {
+            scene.state.poll(&ctx);
+        }
+    }
+    assert!(scene.state.request.is_none());
+}

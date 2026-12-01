@@ -687,6 +687,60 @@ fn witness_search_takes_the_lowest_address() {
     }
 }
 
+fn found_witness(at_pause: Vec<(u32, u8)>, second_counter: Option<u32>) -> Option<u64> {
+    let faults = MockFaults {
+        frozen_frames: true,
+        game_counter: Some(0x9123),
+        second_counter,
+        at_pause,
+        ..MockFaults::default()
+    };
+    let (b, _h) = connect_searching(MockRetroArch::spectrum().with_faults(faults), None).unwrap();
+    match b.witness() {
+        WitnessState::Trusted {
+            witness,
+            source: WitnessSource::FoundByScan,
+        } => Some(witness.address),
+        _ => None,
+    }
+}
+
+/// A one-byte counter goes from 255 to 0 somewhere in the search for some of
+/// its starting values; every one of the 256 is found.
+#[test]
+fn witness_search_finds_a_counter_from_every_starting_value() {
+    let missed: Vec<u8> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8u8)
+            .map(|worker| {
+                scope.spawn(move || {
+                    (0..=255u8)
+                        .filter(|value| value % 8 == worker)
+                        .filter(|value| found_witness(vec![(0x9123, *value)], None) != Some(0x9123))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(missed, Vec::<u8>::new());
+}
+
+/// The counter that wraps during the search is the lower one, or the higher.
+#[test]
+fn witness_search_takes_the_lowest_address_when_a_counter_wraps() {
+    for (low, high) in [(254, 10), (10, 254)] {
+        let at_pause = vec![(0x8000, low), (0x9123, high)];
+        assert_eq!(
+            found_witness(at_pause, Some(0x8000)),
+            Some(0x8000),
+            "low {low}, high {high}"
+        );
+    }
+}
+
 #[test]
 fn a_found_witness_that_disagrees_is_only_unverified() {
     // Setup takes 3 (profile trial) + 4 (search) + 3 (trust) = 10 steps.
@@ -2471,7 +2525,22 @@ fn only_allowlisted_core_options_with_fixed_values_are_accepted() {
         CoreOption::from_pair("fuse_machine", "Spectrum 128K"),
         Ok(CoreOption::FuseMachine(FuseMachine::Spectrum128K))
     );
+    // W7: gambatte pinned to the original Game Boy; its other modes refused.
+    assert_eq!(
+        CoreOption::from_pair("gambatte_gb_hwmode", "GB"),
+        Ok(CoreOption::GambatteHwmode(
+            super::session::GambatteHwmode::GameBoy
+        ))
+    );
+    assert_eq!(
+        core_options_text(&[CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap()]).unwrap(),
+        "gambatte_gb_hwmode = \"GB\"\n"
+    );
     for (name, value) in [
+        ("gambatte_gb_hwmode", "Auto"),
+        ("gambatte_gb_hwmode", "GBA"),
+        ("gambatte_gb_hwmode", "GBC"),
+        ("gambatte_gb_hwmode", "gb"),
         // Values the core has, but that are not on the list.
         ("fuse_machine", "Spectrum 128Ke"),
         ("fuse_machine", "Spectrum 48K (NTSC)"),
@@ -2544,6 +2613,34 @@ fn core_options_are_written_to_scratch_once_each() {
             .join("core-options/retroarch-core-options.cfg")
             .exists()
     );
+}
+
+/// Only a Game Boy Color game loses the original Game Boy pin; it is never
+/// written.
+#[test]
+fn the_game_boy_pin_is_for_games_that_are_not_color_games() {
+    let pin = CoreOption::from_pair("gambatte_gb_hwmode", "GB").unwrap();
+    let mut rom = vec![0u8; 0x8000];
+    rom[0x104..0x134].copy_from_slice(&crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO);
+    for (flag, pinned) in [(0x00, true), (0x45, true), (0x80, false), (0xc0, false)] {
+        rom[0x143] = flag;
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("s");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.content = root.path().join("game.gb");
+        std::fs::write(&launch.content, &rom).unwrap();
+        launch.core_options = vec![pin];
+        super::session::prepare(&launch).unwrap();
+        let options = scratch.join("core-options/retroarch-core-options.cfg");
+        assert_eq!(options.exists(), pinned, "{flag:#x}");
+        if pinned {
+            assert_eq!(
+                std::fs::read_to_string(&options).unwrap(),
+                "gambatte_gb_hwmode = \"GB\"\n"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3702,7 +3799,7 @@ fn live_fuse_48k_write_once() {
         let why = refused.unwrap_err();
         assert!(
             why.contains("not the machine the profile was measured on")
-                || why.contains("memory size is not the profile's"),
+                || why.contains("memory size is not the expected one"),
             "{why}"
         );
         assert!(!session.write_lock().is_open());
