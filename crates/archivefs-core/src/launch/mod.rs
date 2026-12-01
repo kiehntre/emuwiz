@@ -119,6 +119,7 @@ pub mod fsuae_adf_local;
 pub mod fsuae_command;
 pub mod fsuae_execution;
 pub mod fuse_command;
+pub mod game_working_copy;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
@@ -128,6 +129,7 @@ pub mod mame_command;
 pub mod mame_execution;
 pub mod media_handoff;
 pub mod multidisc_launch;
+pub mod pc8801_disk_saves;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
