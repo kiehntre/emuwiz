@@ -13,8 +13,11 @@
 //! made after every launch check, created once, never overwritten, never
 //! pruned, and reused so saves survive. The archive is never written.
 //!
-//! Not covered: a loose cartridge (a C64 `.crt` among them) and a loose X68000
-//! hard-disk image (`.hdf`) are started from the original, unprotected.
+//! A loose C64 cartridge and a loose X68000 hard-disk image (`.hdf`; the
+//! Library does not list those yet) are kept the same way. The loose C64 or
+//! C128 disks of one game share one folder. Not covered: a loose MSX cartridge
+//! is started from the original, which may already have its battery save
+//! beside it. Tapes are not written to.
 //!
 //! A floppy game saves into its disks, so its whole set is kept the same way,
 //! whether it came out of an archive or is a loose disk:
@@ -27,7 +30,7 @@
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -35,18 +38,60 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::amiga_hdf_working_copy::{
-    ensure_private_dir, redirect_arguments, small_working_copy_for,
+    ensure_private_dir, redirect_arguments, small_working_copy_as, small_working_copy_for,
 };
+use super::save_disk::{self, ADDED};
+use super::{computer_play, loose_disk_set};
 use crate::emulator_environment::retroarch::ProfileRef;
 use crate::floppy_set_stage;
 
 /// Folder name under the EmuWiz data directory.
 pub const WORKING_COPY_DIR: &str = "game-working";
 
+fn has_extension(content: &Path, wanted: &str) -> bool {
+    content
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+}
+
+const COMMODORE_64: &str = "Commodore 64";
+
+/// Loose disk images the system's emulator writes a game's saves into, each
+/// kept by itself. VICE writes to all of these. Its tape formats are not here:
+/// VICE left a `.t64` and a `.tap` untouched even by a program saving to them,
+/// for its RetroArch core has no RECORD button.
+fn loose_disk_formats(platform_id: &str) -> &'static [&'static str] {
+    match platform_id {
+        COMMODORE_64 => &["d64", "g64", "d71", "d81", "d81ns"],
+        "Commodore 128" => &["d64", "g64", "d71", "d81"],
+        _ => &[],
+    }
+}
+
+pub(super) fn is_loose_disk(platform_id: &str, content: &Path) -> bool {
+    loose_disk_formats(platform_id)
+        .iter()
+        .any(|format| has_extension(content, format))
+}
+
+/// A loose file the emulator writes into that is kept by itself: VICE saves
+/// an EasyFlash cartridge into its `.crt` and a game's saves into its disks,
+/// PX68k writes to the hard-disk image.
+fn is_loose_single_file(platform_id: &str, content: &Path) -> bool {
+    is_loose_disk(platform_id, content)
+        || (platform_id == COMMODORE_64 && has_extension(content, "crt"))
+        || (platform_id == floppy_set_stage::X68000 && has_extension(content, "hdf"))
+}
+
 /// Whether this launch runs from a persistent copy: a cartridge taken out of
-/// an archive (a loose one may already have saves beside it), and every
-/// floppy, loose ones too, since the emulator writes into the disk itself.
+/// an archive (a loose MSX one may already have saves beside it), every floppy
+/// and hard disk, and a loose C64 cartridge or disk, since the emulator writes
+/// into the file itself.
 pub fn applies(platform_id: &str, content: &Path) -> bool {
+    if is_loose_single_file(platform_id, content) {
+        return true;
+    }
     let staged = crate::zip_cartridge_stage::is_staged_copy(content);
     if let Some(formats) = floppy_set_stage::formats(platform_id) {
         return staged
@@ -76,14 +121,589 @@ pub(crate) fn redirect_for_launch(
         return Ok(());
     }
     let root = root()?;
-    if floppy_set_stage::formats(platform_id).is_some() {
-        let started = redirect_set_into(&root, platform_id, content, arguments)?;
+    if floppy_set_stage::formats(platform_id).is_some()
+        && !is_loose_single_file(platform_id, content)
+    {
+        let started = redirect_set_as(&root, platform_id, content, arguments, &names_in_history)?;
         if platform_id == floppy_set_stage::PC_8801 {
             super::pc8801_disk_saves::keep_writes_to(&started, profile)?;
         }
         return Ok(());
     }
+    if is_loose_single_file(platform_id, content) {
+        return if is_loose_disk(platform_id, content) {
+            let started = redirect_loose_disks(&root, content, arguments, &names_in_history)?;
+            let store = computer_play::Store::of(&root, content, &digest_of(content)?)?;
+            let play = store.play()?;
+            // Nothing to set up or take back is nothing to fail at.
+            if play == computer_play::Play::default() {
+                return Ok(());
+            }
+            let settings = super::copy_settings::Settings::of(profile)?;
+            computer_play::prepare(&settings, arguments, &started, &store, &play)
+        } else {
+            redirect_loose_into(&root, content, arguments, &names_in_history)
+        };
+    }
     redirect_into(&root, content, arguments)
+}
+
+/// The names EmuWiz's own Rename History proves a file had, newest first.
+pub(crate) type History<'a> = &'a dyn Fn(&Path) -> Result<Vec<PathBuf>, String>;
+
+pub fn names_in_history(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let journal = crate::dat::rename_apply::journal::default_rename_transaction_dir()
+        .map_err(|e| e.to_string())?;
+    names_in(&journal, path)
+}
+
+/// Its earlier paths, then the paths it had until a rename was undone.
+fn names_in(journal: &Path, path: &Path) -> Result<Vec<PathBuf>, String> {
+    use crate::dat::rename_apply::model::EntryState;
+    let mut names =
+        crate::dat::rom_organisation::game_rename::earlier_paths_from_history(journal, path)?;
+    let (transactions, _) = crate::dat::rename_apply::journal::list_journals(journal);
+    names.extend(
+        transactions
+            .iter()
+            .filter(|t| crate::dat::rom_organisation::is_organisation_transaction(t))
+            .flat_map(|t| &t.entries)
+            .filter(|e| e.state == EntryState::RolledBack && e.source_path == path)
+            .map(|e| e.destination_path.clone()),
+    );
+    Ok(names)
+}
+
+/// The name a loose file's copy goes by: its own, or one it had before EmuWiz
+/// renamed it when only that one has a copy. A copy is for the same bytes
+/// whatever it is called (`kept` looks for that), so no other game's is taken.
+/// A rename made elsewhere is not known, and starts a copy of its own.
+fn name_of_copy(
+    content: &Path,
+    kept: &dyn Fn(&str) -> bool,
+    kept_by_any_name: &dyn Fn() -> bool,
+    history: History,
+) -> Result<String, String> {
+    let current = content
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("the game has no name")?;
+    if kept(current) {
+        return Ok(current.to_string());
+    }
+    match history(content) {
+        Ok(paths) => Ok(paths
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str())
+            .find(|name| kept(name))
+            .unwrap_or(current)
+            .to_string()),
+        Err(why) if kept_by_any_name() => Err(format!(
+            "this game may have been renamed since it was last played and already has a private \
+             copy with saves, but EmuWiz cannot tell ({why}). Nothing was changed"
+        )),
+        Err(_) => Ok(current.to_string()),
+    }
+}
+
+/// [`redirect_into`] for a game that is not from an archive, found again after
+/// EmuWiz renamed it. The emulator is always given the game's present name,
+/// which its save states go by.
+pub(crate) fn redirect_loose_into(
+    root: &Path,
+    content: &Path,
+    arguments: &mut [OsString],
+    history: History,
+) -> Result<(), String> {
+    let started = keep_loose(root, content, history)?;
+    redirect_arguments(arguments, content, &started)
+}
+
+/// Keeps every disk of the game `content` is a disk of. Several are started
+/// from a private playlist, which RetroArch swaps disks by.
+pub(crate) fn redirect_loose_disks(
+    root: &Path,
+    content: &Path,
+    arguments: &mut [OsString],
+    history: History,
+) -> Result<PathBuf, String> {
+    let kept = keep_loose_disks(root, content, history)?;
+    let started = match kept.as_slice() {
+        [only] => only.clone(),
+        several => disk_list(root, content, several, "m3u", "")?,
+    };
+    redirect_arguments(arguments, content, &started)?;
+    Ok(started)
+}
+
+/// What the game `content` is played with. Makes no copy.
+pub(crate) fn play_of(root: &Path, content: &Path) -> Result<computer_play::Play, String> {
+    computer_play::Store::of(root, content, &digest_of(content)?)?.play()
+}
+
+/// Keeps what the player chose for the game `content`. Makes no copy either.
+pub(crate) fn choose_play(
+    root: &Path,
+    content: &Path,
+    choice: computer_play::Choice,
+) -> Result<(), String> {
+    computer_play::Store::of(root, content, &digest_of(content)?)?.choose(choice)
+}
+
+/// A loose disk and where its copy may already be.
+struct LooseDisk {
+    source: PathBuf,
+    digest: String,
+    /// What the copy may be called: its name now, then earlier ones.
+    names: Vec<String>,
+    /// The kept folders that hold it, and under which name.
+    held: Vec<(PathBuf, String)>,
+}
+
+impl LooseDisk {
+    fn look(root: &Path, source: &Path, history: History) -> Result<Self, String> {
+        let digest = digest_of(source)?;
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("the disk has no name")?;
+        let mut names = vec![name.to_string()];
+        let unknown = match history(source) {
+            Ok(paths) => {
+                let earlier = paths.iter().filter_map(|p| p.file_name()?.to_str());
+                names.extend(earlier.map(str::to_string));
+                None
+            }
+            Err(why) => Some(why),
+        };
+        let mut held = Vec::new();
+        let mut folders: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        folders.sort();
+        for folder in folders {
+            // Only a folder made here: a set out of an archive is that
+            // archive's own.
+            if !is_game_folder(&folder) {
+                continue;
+            }
+            let inside = folder.join(&digest[..24]);
+            let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+            if let Some(name) = names.iter().find(|name| is_file(&inside.join(name))) {
+                held.push((folder, name.clone()));
+            } else if let Some(why) = &unknown
+                && std::fs::read_dir(&inside)
+                    .is_ok_and(|list| list.flatten().any(|e| is_file(&e.path())))
+            {
+                return Err(format!(
+                    "this disk may have been renamed since it was last played and already has \
+                     a private copy with saves, but EmuWiz cannot tell ({why}). Nothing was \
+                     changed"
+                ));
+            }
+        }
+        Ok(Self {
+            source: source.to_path_buf(),
+            digest,
+            names,
+            held,
+        })
+    }
+}
+
+/// Written in a game's folder of loose disks when it is made.
+const LOOSE_DISKS: &str = "emuwiz-loose-disks.json";
+
+fn is_game_folder(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(folder.join(LOOSE_DISKS)).is_ok_and(|m| m.is_file())
+}
+
+/// Keeps all disks of one game in one folder, the game's, so that they are
+/// backed up and restored together: `<key>/<digest prefix>/<disk>`. The folder
+/// is found again by any disk it holds, so one added, left out or renamed
+/// later changes nothing for the others. Returns what the emulator is given
+/// for each disk, `content`'s first.
+///
+/// The disks the player added to it come after its own.
+fn keep_loose_disks(root: &Path, content: &Path, history: History) -> Result<Vec<PathBuf>, String> {
+    let (mut kept, folders) = keep_own_disks(root, content, history)?;
+    for folder in &folders {
+        kept.extend(added_disks(folder)?);
+    }
+    Ok(kept)
+}
+
+/// The disks in a game's folder that the player added, by name.
+fn added_disks(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let list = |dir: &Path| -> Result<Vec<std::fs::DirEntry>, String> {
+        std::fs::read_dir(dir)
+            .and_then(Iterator::collect)
+            .map_err(|e| format!("cannot look for save disks: {e}"))
+    };
+    let mut added = Vec::new();
+    for entry in list(folder)? {
+        let is_added = entry.file_name().to_string_lossy().starts_with(ADDED);
+        if is_added && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            for disk in list(&entry.path())? {
+                if disk.file_type().is_ok_and(|kind| kind.is_file())
+                    && !disk.file_name().to_string_lossy().starts_with('.')
+                {
+                    added.push(disk.path());
+                }
+            }
+        }
+    }
+    added.sort_by_key(|path| path.file_name().map(std::ffi::OsStr::to_owned));
+    Ok(added)
+}
+
+/// Adds an empty formatted disk called `name` to the private disks of the game
+/// `content` is a disk of, for it to save onto. Nothing that is there is
+/// changed. Returns the disk.
+pub(crate) fn add_save_disk(
+    root: &Path,
+    platform_id: &str,
+    content: &Path,
+    name: &str,
+    history: History,
+) -> Result<PathBuf, String> {
+    let format = save_disk::format_for(platform_id, content)
+        .ok_or("EmuWiz does not know a blank disk this game's emulator takes")?;
+    let name = save_disk::checked_name(name)?;
+    let (_, folders) = keep_own_disks(root, content, history)?;
+    let file = format!("{name}.{format}");
+    for folder in &folders {
+        let taken = disks_in(folder);
+        if taken.iter().any(|disk| disk.eq_ignore_ascii_case(&file)) {
+            return Err(format!("this game already has a disk called {file}"));
+        }
+    }
+    let home = folders.first().ok_or("the game has no disk")?;
+    // Not its contents' digest: nothing it is made from can be looked up again.
+    let key = hex(&Sha256::digest(file.to_ascii_lowercase()));
+    let folder = home.join(format!("{ADDED}{}", &key[..24]));
+    ensure_private_dir(&folder)?;
+    // A drive tells by its ID that another disk has been put in.
+    let mut random = [0u8; 2];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut random))
+        .map_err(|e| e.to_string())?;
+    let id = random.map(|b| b'A' + b % 26);
+    let disk = folder.join(file);
+    create_whole(&disk, &save_disk::blank_d64(name, id))?;
+    Ok(disk)
+}
+
+/// Whether `folder` is kept for another version of the game, which is still
+/// there: one that shares a disk with this one, but not all of them.
+fn is_of_another_version(folder: &Path, content: &Path, disks: &[LooseDisk]) -> bool {
+    let others = |disk: &LooseDisk| {
+        let own = folder.join(&disk.digest[..24]);
+        let holds = |inside: &Path| {
+            std::fs::symlink_metadata(inside.join(&disk.names[0])).is_ok_and(|m| m.is_file())
+        };
+        !own.exists()
+            && std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| holds(&entry.path()))
+    };
+    let played = played_from(folder);
+    disks.iter().any(others)
+        && played.iter().all(|path| path.parent() != content.parent())
+        && played.iter().any(|path| path.is_file())
+}
+
+/// [`keep_loose_disks`] without what was added, and the folders they are in,
+/// `content`'s first.
+fn keep_own_disks(
+    root: &Path,
+    content: &Path,
+    history: History,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut disks = Vec::new();
+    for disk in loose_disk_set::disks_of(content)? {
+        disks.push(LooseDisk::look(root, &disk, history)?);
+    }
+    let of_another: Vec<PathBuf> = disks
+        .iter()
+        .flat_map(|d| &d.held)
+        .map(|(folder, _)| folder)
+        .filter(|folder| is_of_another_version(folder, content, &disks))
+        .cloned()
+        .collect();
+    for disk in &mut disks {
+        disk.held.retain(|(held, _)| !of_another.contains(held));
+    }
+    let holds = |folder: &Path| {
+        disks
+            .iter()
+            .filter(|d| d.held.iter().any(|(held, _)| held == folder))
+            .count()
+    };
+    // The folder that holds the disk started, or most of the others.
+    let home = disks
+        .iter()
+        .find(|d| !d.held.is_empty())
+        .and_then(|d| d.held.iter().max_by_key(|(folder, _)| holds(folder)))
+        .map(|(folder, _)| folder.clone());
+    let home = match home {
+        Some(home) => home,
+        None => {
+            let id = set_digest(
+                disks
+                    .iter()
+                    .take(1)
+                    .map(|d| (d.names[0].as_str(), d.digest.as_str())),
+            );
+            let named =
+                |id: &str| root.join(&hex(&Sha256::digest(format!("loose disks {id}")))[..24]);
+            let own = named(&id);
+            if of_another.contains(&own) {
+                let all = disks
+                    .iter()
+                    .map(|d| (d.names[0].as_str(), d.digest.as_str()));
+                named(&format!("all of {}", set_digest(all)))
+            } else {
+                own
+            }
+        }
+    };
+    ensure_private_dir(root)?;
+    let mut kept = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for disk in &disks {
+        // A disk played by itself before it was known to be this game's keeps
+        // the progress it has, where it is.
+        let held = disk
+            .held
+            .iter()
+            .find(|(folder, _)| *folder == home)
+            .or(disk.held.first());
+        let (folder, name) = match held {
+            Some((folder, name)) => (folder.clone(), name.clone()),
+            None => (home.clone(), disk.names[0].clone()),
+        };
+        refuse_unsettled(&folder)?;
+        ensure_private_dir(&folder)?;
+        let marker = folder.join(LOOSE_DISKS);
+        if !marker.exists() {
+            create_whole(&marker, b"{\"format_version\":1}")?;
+        }
+        let copy = small_working_copy_as(&disk.source, std::ffi::OsStr::new(&name), &folder)?;
+        if copy.parent() != Some(folder.join(&disk.digest[..24]).as_path()) {
+            return Err("a disk changed while it was being read".into());
+        }
+        note_played(&folder, content)?;
+        note_played(&folder, &disk.source)?;
+        let current = disk.source.file_name().ok_or("the disk has no name")?;
+        kept.push(if copy.file_name() == Some(current) {
+            copy
+        } else {
+            named_link(root, &copy, current)?
+        });
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    Ok((kept, folders))
+}
+
+/// The disks a kept folder (or a backup of one) holds, by name.
+pub fn disks_in(folder: &Path) -> Vec<String> {
+    if let Ok(text) = std::fs::read(folder.join(SET_RECEIPT))
+        && let Ok(receipt) = serde_json::from_slice::<SetReceipt>(&text)
+    {
+        return receipt.disks.into_iter().map(|disk| disk.name).collect();
+    }
+    let mut disks: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .flat_map(|entry| {
+            std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    disks.sort();
+    disks
+}
+
+/// Writes the private list of a game's kept disks an emulator swaps them by.
+fn disk_list(
+    root: &Path,
+    content: &Path,
+    kept: &[PathBuf],
+    format: &str,
+    heading: &str,
+) -> Result<PathBuf, String> {
+    let mut list = heading.to_string();
+    for disk in kept {
+        let disk = disk.to_str().ok_or("a disk name is not valid text")?;
+        if disk.contains(['\n', '\r']) {
+            return Err("a disk name cannot be put in a disk list".into());
+        }
+        list.push_str(disk);
+        list.push('\n');
+    }
+    let first = kept.first().ok_or("the game has no disk")?;
+    let names = root.join("by-name");
+    ensure_private_dir(&names)?;
+    let key = hex(&Sha256::digest(first.as_os_str().as_encoded_bytes()));
+    let folder = names.join(&key[..24]);
+    ensure_private_dir(&folder)?;
+    let name = content.with_extension(format);
+    let path = folder.join(name.file_name().ok_or("the disk has no name")?);
+    replace(&path, list.as_bytes()).map_err(|e| format!("cannot write the disk list: {e}"))?;
+    Ok(path)
+}
+
+fn digest_of(path: &Path) -> Result<String, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open the game: {e}"))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex(&hash.finalize())),
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("cannot read the game: {e}")),
+        }
+    }
+}
+
+/// Keeps the loose file `content`. Returns what the emulator is given for it.
+fn keep_loose(root: &Path, content: &Path, history: History) -> Result<PathBuf, String> {
+    let folder = root.join(&digest_of(content)?[..24]);
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let name = name_of_copy(
+        content,
+        &|name| is_file(&folder.join(name)),
+        &|| {
+            std::fs::read_dir(&folder).is_ok_and(|list| {
+                list.flatten()
+                    .any(|e| is_file(&e.path()) && !is_note(&e.path()))
+            })
+        },
+        history,
+    )?;
+    refuse_unsettled(&folder)?;
+    let copy = small_working_copy_as(content, std::ffi::OsStr::new(&name), root)?;
+    if copy.parent() != Some(folder.as_path()) {
+        return Err("the game changed while it was being read".into());
+    }
+    note_played(&folder, content)?;
+    let current = content.file_name().ok_or("the game has no name")?;
+    if copy.file_name() == Some(current) {
+        Ok(copy)
+    } else {
+        named_link(root, &copy, current)
+    }
+}
+
+/// `copy` under another name: a private link, outside the folder backups copy.
+fn named_link(root: &Path, copy: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let names = root.join("by-name");
+    ensure_private_dir(&names)?;
+    let key = copy.strip_prefix(root).map_err(|e| e.to_string())?;
+    let key = hex(&Sha256::digest(key.as_os_str().as_encoded_bytes()));
+    let folder = names.join(&key[..24]);
+    ensure_private_dir(&folder)?;
+    let target = copy.to_path_buf();
+    let link = folder.join(name);
+    match std::os::unix::fs::symlink(&target, &link) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::read_link(&link).is_ok_and(|now| now == target) => {}
+        result => result.map_err(|e| format!("cannot name the private copy: {e}"))?,
+    }
+    Ok(link)
+}
+
+/// `emuwiz-played-from-<path digest>.json` in a kept folder: one file it was
+/// played from, so its game can be found.
+const PLAYED_FROM: &str = "emuwiz-played-from-";
+
+pub(crate) fn is_note(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(PLAYED_FROM) && n.ends_with(".json"))
+}
+
+fn note_played(folder: &Path, source: &Path) -> Result<(), String> {
+    let digest = hex(&Sha256::digest(source.as_os_str().as_encoded_bytes()));
+    let note = folder.join(format!("{PLAYED_FROM}{}.json", &digest[..16]));
+    if note.exists() {
+        return Ok(());
+    }
+    // A name that is not valid text cannot be written down; Play is not refused for it.
+    let Ok(text) = serde_json::to_vec(source) else {
+        return Ok(());
+    };
+    match create_whole(&note, &text) {
+        Err(e) if !note.exists() => Err(format!(
+            "cannot record which game the private copy is for: {e}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The files the kept folder `folder` (or a backup of one) was played from.
+pub fn played_from(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_note(path))
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+        })
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect()
+}
+
+/// A copy a restore is still changing, or left half changed, is not played.
+fn refuse_unsettled(folder: &Path) -> Result<(), String> {
+    if crate::save_snapshots::kept_copies::restore_unsettled(folder) {
+        return Err(
+            "a restore of this game's private copy has not finished. Open the game's Saves page \
+             to finish or undo it"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn set_digest<'a>(disks: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut whole = Sha256::new();
+    for (name, digest) in disks {
+        whole.update(name.as_bytes());
+        whole.update([0]);
+        whole.update(digest.as_bytes());
+    }
+    hex(&whole.finalize())
+}
+
+/// The first disk of the set kept in `folder`, as it came.
+fn first_disk(folder: &Path) -> Option<SetDisk> {
+    let receipt: SetReceipt =
+        serde_json::from_slice(&std::fs::read(folder.join(SET_RECEIPT)).ok()?).ok()?;
+    receipt.disks.into_iter().next()
 }
 
 /// Name of the receipt in a set's folder.
@@ -165,7 +785,7 @@ fn whole(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
 }
 
 /// Replaces `path` whole, so a crash never leaves half a file.
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file = whole(path, bytes)?;
     file.persist(path).map_err(|e| e.to_string())?;
     Ok(())
@@ -182,12 +802,24 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Keeps the staged set `content` belongs to and points the command at it.
+/// [`redirect_set_as`] without a Rename History.
+#[cfg(test)]
 fn redirect_set_into(
     root: &Path,
     platform_id: &str,
     content: &Path,
     arguments: &mut [OsString],
+) -> Result<PathBuf, String> {
+    redirect_set_as(root, platform_id, content, arguments, &|_| Ok(Vec::new()))
+}
+
+/// Keeps the staged set `content` belongs to and points the command at it.
+fn redirect_set_as(
+    root: &Path,
+    platform_id: &str,
+    content: &Path,
+    arguments: &mut [OsString],
+    history: History,
 ) -> Result<PathBuf, String> {
     let folder = content.parent().ok_or("the disk has no folder")?;
     let staged_set = crate::zip_cartridge_stage::is_staged_copy(content);
@@ -232,17 +864,37 @@ fn redirect_set_into(
         Err(e) => return Err(format!("cannot read the disk list: {e}")),
     };
     let mut staged: Vec<(String, PathBuf, String, bool)> = Vec::new();
-    let mut whole = Sha256::new();
     for name in names {
         let path = folder.join(&name);
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {name}: {e}"))?;
         let digest = hex(&Sha256::digest(&bytes));
-        whole.update(name.as_bytes());
-        whole.update([0]);
-        whole.update(digest.as_bytes());
         staged.push((name, path, digest, false));
     }
-    let set_sha256 = hex(&whole.finalize());
+    if !staged_set {
+        let (_, _, digest, _) = &staged[0];
+        let name = name_of_copy(
+            content,
+            &|name| {
+                let id = set_digest([(name, digest.as_str())].into_iter());
+                first_disk(&root.join(&id[..24]))
+                    .is_some_and(|disk| disk.name == name && disk.pristine_sha256 == *digest)
+            },
+            &|| {
+                std::fs::read_dir(root).is_ok_and(|list| {
+                    list.flatten().any(|set| {
+                        first_disk(&set.path()).is_some_and(|d| d.pristine_sha256 == *digest)
+                    })
+                })
+            },
+            history,
+        )?;
+        staged[0].0 = name;
+    }
+    let set_sha256 = set_digest(
+        staged
+            .iter()
+            .map(|(name, _, digest, _)| (name.as_str(), digest.as_str())),
+    );
     // PX68k remembers what was in each drive and puts it back, so a game with
     // one disk would find the last game's disk in the second drive and could
     // save onto it. It gets a blank disk of its own there instead.
@@ -260,12 +912,18 @@ fn redirect_set_into(
     }
     ensure_private_dir(root)?;
     let set = root.join(&set_sha256[..24]);
+    refuse_unsettled(&set)?;
     ensure_private_dir(&set)?;
+    note_played(&set, &note.source_path)?;
     let mut disks = Vec::new();
     let mut list = String::new();
     for (at, (name, path, digest, blank)) in staged.into_iter().enumerate() {
         // A folder per disk: two equal disks must stay two disks.
-        let kept = small_working_copy_for(&path, &set.join(format!("{:02}", at + 1)))?;
+        let kept = small_working_copy_as(
+            &path,
+            std::ffi::OsStr::new(&name),
+            &set.join(format!("{:02}", at + 1)),
+        )?;
         let relative = kept
             .strip_prefix(&set)
             .map_err(|e| e.to_string())?
@@ -311,8 +969,55 @@ fn redirect_set_into(
 }
 
 fn redirect_into(root: &Path, content: &Path, arguments: &mut [OsString]) -> Result<(), String> {
+    // Before anything is put in it.
+    refuse_unsettled(&root.join(&digest_of(content)?[..24]))?;
     let copy = small_working_copy_for(content, root)?;
+    let folder = copy.parent().ok_or("the copy has no folder")?;
+    refuse_unsettled(folder)?;
+    let note = content.with_file_name(SOURCE_NOTE);
+    if let Ok(text) = std::fs::read(&note)
+        && let Ok(note) = serde_json::from_slice::<SourceNote>(&text)
+    {
+        note_played(folder, &note.source_path)?;
+    }
     redirect_arguments(arguments, content, &copy)
+}
+
+/// The same for a cartridge or disk started in VICE itself, which writes into
+/// the file. A tape or program it starts is not written to.
+///
+/// VICE gets a flip list of the game's kept disks, so its own "next disk" key
+/// stays with them. A disk picked by hand in its file window is not kept.
+pub(crate) fn redirect_vice(arguments: &mut Vec<OsString>) -> Result<(), String> {
+    redirect_vice_into(&root()?, arguments, &names_in_history)
+}
+
+fn redirect_vice_into(
+    root: &Path,
+    arguments: &mut Vec<OsString>,
+    history: History,
+) -> Result<(), String> {
+    use super::vice_command::{VICE_ATTACH_CRT, VICE_AUTOSTART};
+    let named = |option: &str| arguments.iter().position(|a| a.as_os_str() == option);
+    let at = match (named(VICE_ATTACH_CRT), named(VICE_AUTOSTART)) {
+        (Some(at), _) | (None, Some(at)) => at,
+        (None, None) => return Ok(()),
+    };
+    let content = PathBuf::from(arguments.get(at + 1).ok_or("no game is named")?);
+    if !is_loose_single_file(COMMODORE_64, &content) {
+        return Ok(());
+    }
+    if !is_loose_disk(COMMODORE_64, &content) {
+        return redirect_loose_into(root, &content, arguments, history);
+    }
+    let kept = keep_loose_disks(root, &content, history)?;
+    redirect_arguments(arguments, &content, &kept[0])?;
+    if kept.len() > 1 {
+        let heading = "# Vice fliplist file\n\nUNIT 8\n";
+        let list = disk_list(root, &content, &kept, "vfl", heading)?;
+        arguments.splice(at..at, ["-flipname".into(), list.into_os_string()]);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -566,6 +1271,306 @@ mod tests {
         let disk = library.join("Solo.d88");
         let mut other = vec![OsString::from("/library/Other.m3u")];
         assert!(redirect_set_into(&root, "NEC PC-8801", &disk, &mut other).is_err());
+    }
+
+    #[test]
+    fn a_loose_cartridge_or_hard_disk_is_never_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        for (system, name) in [("Commodore 64", "Solo.CRT"), ("Sharp X68000", "Solo.hdf")] {
+            let game = dir.path().join(name);
+            fs::write(&game, name).unwrap();
+            assert!(applies(system, &game));
+            assert!(!applies("MSX", &game));
+            let play = || {
+                let mut arguments = vec![game.clone().into_os_string()];
+                redirect_loose_into(&root, &game, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+                PathBuf::from(&arguments[0])
+            };
+            let copy = play();
+            assert!(copy.starts_with(&root) && copy.ends_with(name));
+            fs::write(&copy, "saved").unwrap();
+            assert_eq!(play(), copy);
+            assert_eq!(fs::read_to_string(&copy).unwrap(), "saved");
+            assert_eq!(fs::read_to_string(&game).unwrap(), name);
+            // A link is not followed to whatever it names.
+            let link = dir.path().join(format!("Link {name}"));
+            std::os::unix::fs::symlink(&game, &link).unwrap();
+            let mut arguments = vec![link.clone().into_os_string()];
+            assert!(redirect_loose_into(&root, &link, &mut arguments, &|_| Ok(vec![])).is_err());
+        }
+    }
+
+    #[test]
+    fn every_disk_of_a_c64_game_is_kept_and_swapped_from_a_private_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let disk = |n: u8| dir.path().join(format!("Game (Disk {n}).d64"));
+        for n in [1, 2] {
+            fs::write(disk(n), format!("pristine {n}")).unwrap();
+        }
+        let play = |n: u8| {
+            assert!(applies("Commodore 64", &disk(n)));
+            let mut arguments = vec![disk(n).into_os_string()];
+            redirect_loose_disks(&root, &disk(n), &mut arguments, &|_| Ok(Vec::new())).unwrap();
+            PathBuf::from(&arguments[0])
+        };
+        let playlist = play(1);
+        assert!(playlist.starts_with(&root) && playlist.ends_with("Game (Disk 1).m3u"));
+        let first = listed(&playlist);
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|copy| copy.starts_with(&root)));
+        fs::write(&first[1], "saved on disk 2").unwrap();
+        // Started from the other disk: the same copies, that one first.
+        let second = listed(&play(2));
+        assert_eq!(second, [first[1].clone(), first[0].clone()]);
+        // A disk added later changes nothing for the others.
+        fs::write(disk(3), "pristine 3").unwrap();
+        let third = listed(&play(1));
+        assert_eq!(third[..2], first[..]);
+        assert_eq!(third.len(), 3);
+        assert_eq!(fs::read_to_string(&first[1]).unwrap(), "saved on disk 2");
+        for n in [1, 2] {
+            assert_eq!(
+                fs::read_to_string(disk(n)).unwrap(),
+                format!("pristine {n}")
+            );
+        }
+        // Every copy is found from the disk the game is played by.
+        let folder = first[0].parent().unwrap().parent().unwrap();
+        for copy in &third {
+            assert_eq!(copy.parent().unwrap().parent().unwrap(), folder);
+        }
+        for n in [1, 2, 3] {
+            assert!(played_from(folder).contains(&disk(n)));
+        }
+        assert_eq!(disks_in(folder).len(), 3);
+        // A blank disk the player adds comes last, whichever disk is started,
+        // and is there again with what was saved on it.
+        let add = |name: &str| {
+            let none = &|_: &Path| Ok(Vec::new());
+            add_save_disk(&root, "Commodore 64", &disk(2), name, none)
+        };
+        let save = add("My saves").unwrap();
+        assert!(save.starts_with(folder) && save.ends_with("My saves.d64"));
+        assert_eq!(fs::metadata(&save).unwrap().len(), 174_848);
+        fs::write(&save, "saved").unwrap();
+        for n in [1, 2] {
+            let with = listed(&play(n));
+            assert_eq!(with.len(), 4);
+            assert_eq!(with[3], save);
+        }
+        // One that is there is never replaced, and no game's disk is.
+        assert!(add("my SAVES").is_err());
+        assert!(add("../elsewhere").is_err());
+        assert_eq!(fs::read_to_string(&save).unwrap(), "saved");
+        assert_eq!(disks_in(folder).len(), 4);
+        fs::rename(save.parent().unwrap(), dir.path().join("set aside")).unwrap();
+        // Found again from a disk added later, with the first two gone.
+        for n in [1, 2] {
+            fs::rename(disk(n), dir.path().join(format!("away{n}"))).unwrap();
+        }
+        assert_eq!(play(3), third[2]);
+        for n in [1, 2] {
+            fs::rename(dir.path().join(format!("away{n}")), disk(n)).unwrap();
+        }
+        // VICE itself: the same copies, swapped by its own flip list.
+        let mut arguments: Vec<OsString> = vec!["-autostart".into(), disk(1).into()];
+        redirect_vice_into(&root, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+        assert_eq!(arguments[0], "-flipname");
+        assert_eq!(arguments[2], "-autostart");
+        assert_eq!(arguments[3], first[0]);
+        let flips = fs::read_to_string(&arguments[1]).unwrap();
+        assert!(flips.starts_with("# Vice fliplist file\n\nUNIT 8\n"));
+        let flips: Vec<PathBuf> = flips.lines().skip(3).map(PathBuf::from).collect();
+        assert_eq!(flips, third);
+        // One disk alone starts as itself.
+        let solo = dir.path().join("Solo.D81");
+        fs::write(&solo, "solo").unwrap();
+        let mut arguments = vec![solo.clone().into_os_string()];
+        redirect_loose_disks(&root, &solo, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+        assert!(Path::new(&arguments[0]).ends_with("Solo.D81"));
+        for tape in ["T.t64", "T.tap", "T.prg"] {
+            assert!(!applies("Commodore 64", &dir.path().join(tape)));
+        }
+        assert!(applies("Commodore 128", &disk(1)));
+        assert!(!applies("Commodore Plus-4", &disk(1)));
+    }
+
+    /// A library game, renamed and renamed back by EmuWiz itself.
+    struct Renamed {
+        dir: tempfile::TempDir,
+        db: crate::Database,
+        library: PathBuf,
+    }
+
+    impl Renamed {
+        fn new(name: &str, system: &str) -> (Self, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let library = dir.path().join("games");
+            fs::create_dir_all(library.join("set")).unwrap();
+            let game = library.join("set").join(name);
+            fs::write(&game, b"pristine").unwrap();
+            let mut db =
+                crate::Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
+            db.register_source_folders(std::slice::from_ref(&library))
+                .unwrap();
+            let folder = db.list_source_folders().unwrap()[0].id;
+            let archive = crate::Archive::from_path_in_root(&game, &library).unwrap();
+            let id = db
+                .upsert_archive(folder, &library, &archive)
+                .unwrap()
+                .archive_id;
+            db.set_manual_platform(id, system).unwrap();
+            (Self { dir, db, library }, game)
+        }
+
+        fn journal(&self) -> PathBuf {
+            self.dir.path().join("journal")
+        }
+
+        fn rename(&self, game: &Path, name: &str) -> PathBuf {
+            use crate::dat::rom_organisation::game_rename::*;
+            let none = RetroArchSaveLocations::default();
+            let preview = preview_game_rename(&self.db, game, name, 1, &none).unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            apply_game_rename(&preview, &self.db, &self.journal(), &cancel, &none).unwrap();
+            preview.destination
+        }
+
+        fn undo(&self, renamed: &Path) {
+            let (all, _) = crate::dat::rename_apply::journal::list_journals(&self.journal());
+            let last = all
+                .iter()
+                .find(|t| t.entries.iter().any(|e| e.destination_path == renamed))
+                .unwrap();
+            let mut open = crate::dat::rom_organisation::open_history_transaction_for_undo(
+                &self.journal(),
+                last,
+            )
+            .unwrap();
+            crate::dat::rom_organisation::rollback_organisation_transaction(
+                &mut open,
+                &self.journal(),
+                &std::sync::atomic::AtomicBool::new(false),
+                &self.library,
+            )
+            .unwrap();
+        }
+
+        /// What the emulator is given, and the file its saves go into.
+        fn play(&self, system: &str, game: &Path) -> (PathBuf, PathBuf) {
+            let root = self.dir.path().join("game-working");
+            let history = |path: &Path| names_in(&self.journal(), path);
+            let mut arguments = vec![game.to_path_buf().into_os_string()];
+            if is_loose_single_file(system, game) {
+                redirect_loose_into(&root, game, &mut arguments, &history).unwrap();
+                let started = PathBuf::from(&arguments[0]);
+                let file = started.canonicalize().unwrap();
+                (started, file)
+            } else {
+                let started =
+                    redirect_set_as(&root, system, game, &mut arguments, &history).unwrap();
+                let file = listed(&started).remove(0);
+                (started, file)
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_emuwiz_renames_keeps_its_saves() {
+        for (system, name) in [
+            ("NEC PC-8801", "Old.d88"),
+            ("Sharp X68000", "Old.xdf"),
+            ("Commodore 64", "Old.crt"),
+        ] {
+            let (library, game) = Renamed::new(name, system);
+            let (_, kept) = library.play(system, &game);
+            fs::write(&kept, b"progress").unwrap();
+            let newer = library.rename(&game, "Newer");
+            let newest = library.rename(&newer, "Newest");
+            let (started, found) = library.play(system, &newest);
+            assert_eq!(found, kept, "{name}");
+            assert_eq!(fs::read(&found).unwrap(), b"progress");
+            // Save states go by the present name.
+            assert_eq!(started.file_stem().unwrap(), "Newest");
+            assert_eq!(library.play(system, &newest).0, started);
+            // Progress made under the new name is there after the renames are undone.
+            fs::write(&found, b"more progress").unwrap();
+            library.undo(&newest);
+            library.undo(&newer);
+            assert!(game.exists());
+            let (started, found) = library.play(system, &game);
+            assert_eq!(
+                (started.file_stem().unwrap(), found),
+                ("Old".as_ref(), kept)
+            );
+            assert_eq!(fs::read(&game).unwrap(), b"pristine");
+        }
+    }
+
+    #[test]
+    fn a_game_first_played_under_a_name_later_undone_keeps_its_saves() {
+        let (library, game) = Renamed::new("Old.d88", "NEC PC-8801");
+        let newer = library.rename(&game, "Newer");
+        let (_, kept) = library.play("NEC PC-8801", &newer);
+        fs::write(&kept, b"progress").unwrap();
+        library.undo(&newer);
+        assert_eq!(library.play("NEC PC-8801", &game).1, kept);
+    }
+
+    #[test]
+    fn nothing_but_the_same_bytes_renamed_by_emuwiz_is_reconnected() {
+        for (system, name, other) in [
+            ("NEC PC-8801", "Old.d88", "Other.d88"),
+            ("Commodore 64", "Old.crt", "Other.crt"),
+        ] {
+            let (library, game) = Renamed::new(name, system);
+            let (_, kept) = library.play(system, &game);
+            fs::write(&kept, b"progress").unwrap();
+            // The same bytes under a name EmuWiz did not give them.
+            let twin = game.with_file_name(other);
+            fs::copy(&game, &twin).unwrap();
+            let (_, own) = library.play(system, &twin);
+            assert_ne!(own, kept);
+            assert_eq!(fs::read(&own).unwrap(), b"pristine");
+            // Other bytes under the name EmuWiz gave.
+            let newer = library.rename(&game, "Newer");
+            fs::write(&newer, b"another game").unwrap();
+            let (_, own) = library.play(system, &newer);
+            assert_ne!(own, kept);
+            assert_eq!(fs::read(&own).unwrap(), b"another game");
+            assert_eq!(fs::read(&kept).unwrap(), b"progress");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_history_refuses_only_what_may_have_been_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let unreadable = |_: &Path| Err("unreadable".to_string());
+        for (system, name, renamed) in [
+            ("NEC PC-8801", "Old.d88", "New.d88"),
+            ("Commodore 64", "Old.crt", "New.crt"),
+        ] {
+            let play = |game: &Path| {
+                let mut arguments = vec![game.to_path_buf().into_os_string()];
+                if is_loose_single_file(system, game) {
+                    redirect_loose_into(&root, game, &mut arguments, &unreadable)
+                } else {
+                    redirect_set_as(&root, system, game, &mut arguments, &unreadable).map(|_| ())
+                }
+            };
+            let game = dir.path().join(name);
+            fs::write(&game, name).unwrap();
+            // A first play, and the next one, do not need the history.
+            play(&game).unwrap();
+            play(&game).unwrap();
+            let moved = dir.path().join(renamed);
+            fs::rename(&game, &moved).unwrap();
+            let refusal = play(&moved).unwrap_err();
+            assert!(refusal.contains("Nothing was changed"), "{refusal}");
+        }
     }
 
     #[test]

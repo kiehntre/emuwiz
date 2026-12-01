@@ -379,7 +379,9 @@ pub fn stage_zip_cartridge_for_launch_checked(
             "ZIP changed while the ROM was being extracted".into(),
         ));
     }
-    if crate::floppy_set_stage::is_request(zip, platform_hint) {
+    if crate::floppy_set_stage::is_request(zip, platform_hint)
+        || computer_cartridge_formats(platform_hint).is_some()
+    {
         crate::launch::game_working_copy::note_source(dir.path(), zip, platform_hint)
             .map_err(refuse)?;
     }

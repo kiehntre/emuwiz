@@ -809,17 +809,24 @@ pub fn recover_directory_restore(
     now: u64,
 ) -> Result<TreeRestoreJournal, TreeRestoreError> {
     let j = journal_gate(path, provider)?;
+    let mut _held = None;
     if !matches!(
         j.status,
         TreeRestoreStatus::Published | TreeRestoreStatus::RolledBack | TreeRestoreStatus::Undone
     ) {
-        match kind_of(&j.lock_path).map_err(|e| io_err(&j.lock_path, e))? {
-            None => acquire_lock(&j.lock_path, &j.transaction_id)?,
-            Some(Kind::File)
-                if read_bounded_regular(&j.lock_path, 1024).ok().as_deref()
-                    == Some(j.transaction_id.as_bytes()) => {}
-            _ => return Err(refused(TreeRestoreRefusal::TransactionInProgress)),
-        }
+        _held = Some(
+            match kind_of(&j.lock_path).map_err(|e| io_err(&j.lock_path, e))? {
+                None => acquire_lock(&j.lock_path, &j.transaction_id)?,
+                Some(Kind::File)
+                    if read_bounded_regular(&j.lock_path, 1024).ok().as_deref()
+                        == Some(j.transaction_id.as_bytes()) =>
+                {
+                    hold_lock(&j.lock_path)
+                        .ok_or_else(|| refused(TreeRestoreRefusal::TransactionInProgress))?
+                }
+                _ => return Err(refused(TreeRestoreRefusal::TransactionInProgress)),
+            },
+        );
     }
     let gate = |phase| {
         if phase == Phase::BeforeRecovery {
