@@ -36,6 +36,7 @@
 pub mod adapter;
 pub mod archive_loose_duplicate;
 mod archive_loose_layout;
+pub mod archive_loose_scan;
 pub mod duplicate;
 pub(crate) mod duplicate_dependencies;
 pub mod duplicate_scan;
@@ -44,6 +45,7 @@ pub mod exact_duplicate;
 pub mod execute;
 mod identity;
 pub mod library;
+pub mod loose_checksums;
 pub mod n64_equivalent;
 pub mod optical_conversion;
 pub mod optical_equivalent;
