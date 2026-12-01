@@ -292,11 +292,11 @@ jobs:
           set -o pipefail
           dir="$RUNNER_TEMP/ouroboros-ext4"
           fixture="$PWD/scripts/qa/ouroboros-ext4-fixture.sh"
-          sudo -E "$fixture" setup "$dir"
+          sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT "$fixture" setup "$dir"
           EMUWIZ_OUROBOROS_SECOND_FS="$dir/b" \
             cargo test -p archivefs-core --lib -- transform::
           EMUWIZ_OUROBOROS_ERROR_FS="$dir/a:$dir/b" \
-          EMUWIZ_OUROBOROS_ERROR_CTL="sudo -E $fixture $dir" \
+          EMUWIZ_OUROBOROS_ERROR_CTL="sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT $fixture $dir" \
             cargo test -p archivefs-core --lib -- --nocapture \
               real_ext4_errors_stop_moves_and_permanent_removals | tee "$RUNNER_TEMP/ouroboros.log"
           grep -q '1 passed' "$RUNNER_TEMP/ouroboros.log"

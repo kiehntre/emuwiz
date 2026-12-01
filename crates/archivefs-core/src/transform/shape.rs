@@ -75,6 +75,9 @@ fn commits(members: &[Moving], reverse: bool) -> impl Iterator<Item = Step> + '_
         .map(move |(member, _)| Step::CommitCatalogue { reverse, member })
 }
 
+/// Every step, the point of no return, and where each original is kept.
+type Steps = (Vec<Step>, usize, Vec<Option<PathBuf>>);
+
 /// (steps, point of no return, retained originals by member) of a
 /// relocation. Every copy is verified and published before the first
 /// catalogue commit, and every commit happens before the first original is
@@ -85,7 +88,7 @@ pub(crate) fn forward(
     sroot: &Path,
     droot: &Path,
     txn_id: &str,
-) -> Result<(Vec<Step>, usize, Vec<Option<PathBuf>>), String> {
+) -> Result<Steps, String> {
     let (source_parent, destination_dir) = folders(members)?;
     let mut steps = vec![Step::CheckPreconditions];
     Ok(match strategy {

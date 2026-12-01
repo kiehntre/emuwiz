@@ -660,8 +660,8 @@ pub(crate) fn catalogue_entry(plan: &Plan, member: usize) -> Result<TransactionE
     let mut value = serde_json::json!({
         "source_path": p.source_path,
         "destination_path": p.destination_path,
-        "original_basename": name(&p.source_path),
-        "proposed_basename": name(&p.destination_path),
+        "original_basename": name(p.source_path),
+        "proposed_basename": name(p.destination_path),
         "identity": p.source_identity,
         "operation": { "kind": "rename_move" },
     });

@@ -362,8 +362,10 @@ fn a_member_or_one_disc_alone_is_refused_and_every_disc_together_moves() {
 #[test]
 fn progress_that_would_be_lost_blocks_the_move() {
     let set = Set::new(false);
-    let mut saves = RetroArchSaveLocations::default();
-    saves.retroarch_running = true;
+    let mut saves = RetroArchSaveLocations {
+        retroarch_running: true,
+        ..Default::default()
+    };
     let preview = |saves: &RetroArchSaveLocations| {
         plan::plan_relocation_scratch_of(
             &set.fx.db,
@@ -886,7 +888,8 @@ fn a_forged_or_edited_release_plan_is_refused() {
     let (set, plan) = Set::applied(true);
     let good = plan_release(&set.fx.ctx(), &plan.txn_id).unwrap();
     let victim = set.fx.source.clone();
-    let edits: Vec<(&str, Box<dyn Fn(&mut Plan)>)> = vec![
+    type Edit = Box<dyn Fn(&mut Plan)>;
+    let edits: Vec<(&str, Edit)> = vec![
         (
             "another file",
             Box::new(|p: &mut Plan| {

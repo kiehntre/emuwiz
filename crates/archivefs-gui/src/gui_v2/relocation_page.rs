@@ -730,7 +730,7 @@ fn retained_section(ui: &mut egui::Ui, state: &mut State, retained: &[Retained])
             state,
             "Checking every file before removal",
             ids,
-            |c, id| transform::plan_release(c, id),
+            transform::plan_release,
         );
     }
 }
@@ -870,7 +870,7 @@ fn row_card(ui: &mut egui::Ui, state: &mut State, row: &Row) {
                         state,
                         "Checking that the move can be undone",
                         vec![row.id.clone()],
-                        |c, id| transform::plan_undo(c, id),
+                        transform::plan_undo,
                     );
                 }
             }
