@@ -7,6 +7,7 @@
 //! The block is stored twice, each copy with an integrity word and a checksum.
 //! Both copies must be valid and equal; both are written.
 
+use super::release::{Code, Release, tested};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, u16be,
 };
@@ -22,6 +23,26 @@ const CHARACTERS: &[(u64, &str)] = &[
     (1, "Sonic"),
     (2, "Tails"),
     (3, "Knuckles"),
+];
+
+static RELEASES: [Release; 1] = [
+    // The three differ only in the region letters of the locked-on game.
+    tested(
+        "all",
+        "USA, Europe, Japan",
+        Code::LockOn("GM MK-1563 -00", "GM MK-1079 -00"),
+        "Sonic & Knuckles + Sonic The Hedgehog 3 (USA) (Lock-on Combination)",
+    )
+    .also(&[
+        (
+            Code::LockOn("GM MK-1563 -00", "GM MK-1079 -00"),
+            "Sonic & Knuckles + Sonic The Hedgehog 3 (Europe) (Lock-on Combination)",
+        ),
+        (
+            Code::LockOn("GM MK-1563 -00", "GM MK-1079 -00"),
+            "Sonic & Knuckles + Sonic The Hedgehog 3 (Japan) (En) (Lock-on Combination)",
+        ),
+    ]),
 ];
 
 pub(super) struct Sonic3K;
@@ -60,6 +81,10 @@ fn used(block: &[u8; BLOCK], slot: usize) -> bool {
 }
 
 impl SaveFormat for Sonic3K {
+    fn releases(&self) -> &'static [Release] {
+        &RELEASES
+    }
+
     fn info(&self) -> FormatInfo {
         FormatInfo {
             id: "sonic-3-knuckles",

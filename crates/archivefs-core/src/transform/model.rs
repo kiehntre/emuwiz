@@ -14,7 +14,7 @@ use crate::catalogue_health::SourceRootBinding;
 use crate::dat::rename_apply::model::ObjectIdentity;
 
 pub const PLAN_FORMAT: &str = "emuwiz-transform-plan";
-pub const PLAN_VERSION: u32 = 1;
+pub const PLAN_VERSION: u32 = 2;
 pub const ENGINE: &str = "ouroboros-1";
 
 /// (device, inode) of a directory or file.
@@ -55,6 +55,51 @@ pub enum Strategy {
     CopyVerifyRetire,
 }
 
+/// What a companion is, for what the person is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionRole {
+    /// A track, disc or other file of the same game.
+    Media,
+    /// Saved progress RetroArch keeps beside the game file.
+    Save,
+}
+
+/// Another file of the same game, which moves with the plan's lead file in
+/// the same transaction: all of them move or none does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Companion {
+    pub source_path: PathBuf,
+    pub destination_path: PathBuf,
+    pub source_identity: ObjectIdentity,
+    pub role: CompanionRole,
+    /// Absent for a file the library has no row for (a track of a sheet, a
+    /// save): it moves with no catalogue path to change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_binding: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_path: Option<PathBuf>,
+    /// For Undo plans, as on [`Plan`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_identity: Option<ObjectIdentity>,
+}
+
+/// One file of a plan (the lead is member 0).
+#[derive(Clone, Copy)]
+pub struct Member<'a> {
+    pub source_path: &'a PathBuf,
+    pub destination_path: &'a PathBuf,
+    pub source_identity: &'a ObjectIdentity,
+    pub catalogue_binding: Option<&'a serde_json::Value>,
+    pub retired_path: Option<&'a PathBuf>,
+    pub published_identity: Option<&'a ObjectIdentity>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_lead(member: &usize) -> bool {
+    *member == 0
+}
+
 /// One durable step. Each step is idempotent: it is decided by probing the
 /// world, so a repeated recovery never invents a second change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +110,18 @@ pub enum Step {
     /// Creates the private (0700) staging directory beside the destination.
     CreatePrivateDir { dir: PathBuf, root: PathBuf },
     /// Copies the pinned source into `staged` and syncs file and directory.
-    CopyToStaging { staged: PathBuf },
+    CopyToStaging {
+        staged: PathBuf,
+        #[serde(default, skip_serializing_if = "is_lead")]
+        member: usize,
+    },
     /// Re-reads the staged copy end to end and compares it with the plan's
     /// SHA-256 and size.
-    VerifyStaged { staged: PathBuf },
+    VerifyStaged {
+        staged: PathBuf,
+        #[serde(default, skip_serializing_if = "is_lead")]
+        member: usize,
+    },
     /// No-clobber rename of a file the plan owns, with directory sync.
     /// `expect` says whose identity the moved object must have; `roots` are
     /// the only roots the two parents may be resolved beneath.
@@ -77,17 +130,25 @@ pub enum Step {
         to: PathBuf,
         roots: Vec<PathBuf>,
         expect: Expect,
+        #[serde(default, skip_serializing_if = "is_lead")]
+        member: usize,
     },
     /// Compare-and-swap of the catalogue row's location columns through the
     /// shared organisation catalogue move (`reverse` for Undo). The source
     /// is re-hashed immediately before the swap.
-    CommitCatalogue { reverse: bool },
+    CommitCatalogue {
+        reverse: bool,
+        #[serde(default, skip_serializing_if = "is_lead")]
+        member: usize,
+    },
     /// Unlinks a duplicate inside a private directory, only while a verified
     /// copy of the same content is in place at `keeper`.
     DiscardDuplicate {
         path: PathBuf,
         keeper: PathBuf,
         root: PathBuf,
+        #[serde(default, skip_serializing_if = "is_lead")]
+        member: usize,
     },
     /// Removes a private directory this plan created, only while empty.
     RemovePrivateDir { dir: PathBuf, root: PathBuf },
@@ -133,6 +194,19 @@ pub enum PlanKind {
         of_txn: String,
         of_plan_digest: String,
         of_complete_sum: String,
+    },
+    /// Permanently removes the originals a Complete move kept. A member
+    /// with no published identity keeps its original.
+    ///
+    /// The destination fields of a release name where each file is *now*,
+    /// which is where that move put it unless EmuWiz moved or renamed it
+    /// since. `reconnected` means the person pointed at the game because its
+    /// library entry no longer leads to it.
+    Release {
+        of_txn: String,
+        of_plan_digest: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reconnected: bool,
     },
 }
 
@@ -184,6 +258,35 @@ pub struct Plan {
     /// For Undo plans: the retired original's location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_path: Option<PathBuf>,
+    /// The game's other files, which move with the lead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<Companion>,
+}
+
+impl Plan {
+    /// Every file of the plan, the lead first.
+    pub fn members(&self) -> impl Iterator<Item = Member<'_>> {
+        std::iter::once(Member {
+            source_path: &self.source_path,
+            destination_path: &self.destination_path,
+            source_identity: &self.source_identity,
+            catalogue_binding: Some(&self.catalogue_binding),
+            retired_path: self.retired_path.as_ref(),
+            published_identity: self.published_identity.as_ref(),
+        })
+        .chain(self.companions.iter().map(|c| Member {
+            source_path: &c.source_path,
+            destination_path: &c.destination_path,
+            source_identity: &c.source_identity,
+            catalogue_binding: c.catalogue_binding.as_ref(),
+            retired_path: c.retired_path.as_ref(),
+            published_identity: c.published_identity.as_ref(),
+        }))
+    }
+
+    pub fn member(&self, index: usize) -> Option<Member<'_>> {
+        self.members().nth(index)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +317,14 @@ pub enum StepEvidence {
     },
     Verified {
         summary: String,
+    },
+    /// Space each member's kept original takes, measured before a release.
+    Reclaimable {
+        bytes: Vec<u64>,
+    },
+    /// Space the removal of one kept original freed.
+    Freed {
+        bytes: u64,
     },
     /// Compensation kept an object instead of removing it (it could not be
     /// proven to be a disposable duplicate). Never user content removed.

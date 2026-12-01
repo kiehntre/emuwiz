@@ -354,4 +354,35 @@ folder_records_case list-database 2 '{"dirs": ["Y"], "rows": {"1": "Y/a"}, "reco
   {"id": "folder-move-100-1-0", "state": "Undone", "src": "X", "dst": "Y", "rows": [[1, "X/a", "Y/a"]]},
   {"id": "folder-move-200-1-0", "state": "Committed", "src": "X", "dst": "Y", "rows": [[1, "X/a", "Y/a"]], "database": ["x"]}]}'
 
+# A recorded path that cannot exist (NUL) is absent, never a tool error.
+folder_records_case nul-path 1 '{"dirs": ["Y"], "rows": {"1": "Y/a"}, "records": [
+  {"id": "folder-move-100-1-0", "state": "Committed", "src": "X", "dst": "Y\u0000", "rows": [[1, "X/a", "Y/a"]]}]}'
+
+# Games moved between library folders: an unfinished or unreadable move
+# blocks; a finished one, or one that never started, does not.
+transform_case() {
+    local name="$1" expected="$2" log="$3"
+    local base="$ROOT/tj-$name"
+    local txn="$base/data/transform-journals-v1/0123456789abcdef0123456789abcdef"
+    mkdir -p "$base/config" "$txn" "$base/data/transform-journals-v1/locks"
+    make_db "$base/data/library.sqlite3" "$CURRENT"
+    [[ "$log" == none ]] || printf '%b' "$log" >"$txn/log.jsonl"
+    run_case "tj-$name" "$expected" --config-root "$base/config" --data-root "$base/data" \
+        --legacy-config-root "$base/legacy-config" --legacy-data-root "$base/legacy-data"
+}
+TJ_BEGUN='{"version":1,"event":{"kind":"begun"}}\n'
+TJ_DONE='{"version":1,"event":{"kind":"outcome","outcome":{"outcome":"complete"}}}\n'
+TJ_BACK='{"version":1,"event":{"kind":"outcome","outcome":{"outcome":"compensated","residue":[]}}}\n'
+transform_case never-started 1 none
+transform_case complete 0 "$TJ_BEGUN$TJ_DONE"
+transform_case put-back 0 "$TJ_BEGUN$TJ_BACK"
+transform_case undone-torn 0 "$TJ_BEGUN$TJ_DONE"'{"version":1,"ev'
+transform_case empty 2 ''
+transform_case interrupted 2 "$TJ_BEGUN"
+transform_case interrupted-torn 2 "$TJ_BEGUN"'{"version":1,"ev'
+transform_case blocked 2 "$TJ_BEGUN"'{"version":1,"event":{"kind":"blocked"}}\n'
+transform_case damaged 2 '{"version":1,"ev\n'"$TJ_DONE"
+transform_case newer 2 '{"version":2,"event":{"kind":"outcome","outcome":{"outcome":"complete"}}}\n'
+grep -q "Recover" "$ROOT/tj-interrupted.out" || { echo "self-test failed: no recovery hint for an unfinished game move" >&2; exit 1; }
+
 echo "UPGRADE PREFLIGHT SELF-TEST: PASS"
