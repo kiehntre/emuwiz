@@ -2909,6 +2909,13 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.tools.relocation.poll();
+            if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
+                reload_library = true;
+            }
+        }
         if reload_library {
             self.load(false);
         }

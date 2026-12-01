@@ -1,19 +1,18 @@
 # Project Ouroboros: transactional library transformation and recovery
 
-Status: first slice. It covers verified relocation of one loose game file
-between two enabled `games` library roots, on the same filesystem or across
-filesystems. The code is in `crates/archivefs-core/src/transform/`; the CLI is
-`emuwiz-cli transform`.
+Status: relocation of one game between two enabled `games` library roots, on
+the same filesystem or across filesystems, with recovery, Undo and the
+permanent removal of kept originals. A game is a loose file, or a whole CUE,
+GDI or M3U set (several discs picked together included), with the progress
+RetroArch keeps beside it. The code is in
+`crates/archivefs-core/src/transform/`; the CLI is `emuwiz-cli transform` and
+Blue's page is All tools > Move a game between library folders.
 
-**Production apply does not exist in this build.** Apply, recovery and Undo
-need a test-only `ScratchAuthority` (section 2.1), which release and ordinary
-builds cannot construct, and they run only on supported ext4 filesystems
-(section 4.4). Nothing in a game folder, a setting or an environment variable
-grants execution. Real libraries would also need `errors=remount-ro` on both
-drives.
-Planning and preview work on any catalogue. Production cross-drive relocation
-and retirement of production originals need separate owner approval after an
-independent Tier-A review.
+A real library's plan runs only under a person's approval of that exact plan
+(section 2.1), only on supported, healthy ext4 filesystems (section 4.4).
+Planning, preview, status and the list of kept originals are read-only. The
+test suite uses a test-only authority that can never run a real library's
+plan.
 
 ## 1. What already existed and is reused (gap analysis)
 
@@ -155,7 +154,24 @@ releases it. **No release (deletion) operation exists in this build.**
 ### 2.1 Execution authority
 
 Every mutating entry point (`apply`, `recover`, `recover_all`,
-`apply_undo`) requires a `ScratchAuthority` in its `Context`.
+`apply_undo`) requires exactly one of these in its `Context`:
+
+- a **`LibraryApproval`** for `Production` plans, attached with
+  `Context::with_approval`. It holds the SHA-256 digest of one plan, which
+  the person saw in the preview (for recovery: of the plan in the interrupted
+  transaction's own journal). It covers that plan and no other, is checked at
+  apply, at recovery and before every step together with every gate below,
+  and requires the journal folder to be beside the plan's catalogue, so a
+  scratch profile can never move another profile's games. It never runs a
+  test-policy plan;
+- the **`ScratchAuthority`**, for the test policies only, described next. It
+  never runs a Production plan.
+
+A context holding both, or neither, is refused. Nothing in a game folder, a
+setting or an environment variable grants execution, and nothing executes or
+recovers without being asked.
+
+About the test authority:
 
 - **Compile-time, not a feature:** the authority type is crate-private,
   and every way to construct it is `#[cfg(test)]`. rustc sets `cfg(test)`
@@ -164,10 +180,10 @@ Every mutating entry point (`apply`, `recover`, `recover_all`,
   (debug, release, any features including `--all-features`), and neither
   can their test binaries, core's integration tests or its doctests.
   `Context::with_authority` and the context's authority field are
-  crate-private as well. Outside the crate `Context::new` is the only
-  constructor and carries no authority. `apply`, `apply_undo`, `recover`
-  and `recover_all` therefore refuse with `PRODUCTION_UNAVAILABLE` as their
-  first action, before reading the plan or the journal. A separate test-only
+  crate-private as well. Outside the crate `Context::new` carries neither
+  an authority nor an approval, and `apply`, `apply_undo`, `recover` and
+  `recover_all` refuse with `NOT_APPROVED` as their first action, before
+  reading the plan or the journal. A separate test-only
   crate was rejected: core would have to export a public constructor for
   it, which the CLI could then call too. The benchmark is an ignored unit
   test for the same reason (`transform::bench`), not an example behind a
@@ -246,19 +262,69 @@ Every mutating entry point (`apply`, `recover`, `recover_all`,
   both roots and confirms the refusal).
 - **Test filesystem policies (owner decision 2026-11-14, "Approve bounded
   test exception"):** an ordinary scratch authority selects `TestScratch`.
-  This accepts ext4 `errors=continue` (common on development drives) and nothing else
-  that production refuses. A strict scratch authority selects `TestStrict`,
-  which is exactly the production policy, `errors=remount-ro` included, for
-  disposable strict fixtures (section 4.3). Every other filesystem, mount,
+  This accepts ext4 `errors=continue` whatever its error count, and nothing
+  else that production refuses. A strict scratch authority selects
+  `TestStrict`, which accepts `errors=remount-ro` only, for disposable
+  strict fixtures (section 4.3). Every other filesystem, mount,
   journalling, barrier and flush check is identical under all three
   policies, and the engine's step sequence and fsyncs do not depend on the
   policy. A plan's policy is bound into its digest. An authority executes
   only plans of its own policy, and no authority executes a Production
   plan, so test mode is never a route to moving a real game.
 
-A future production move needs its own authorisation model, an independent
-Tier-A review and separate deployment approval. Nothing here is a switch for
-it.
+### 2.2 Whole games
+
+The plan's top-level fields describe the lead file; `companions` lists the
+others. Every file moves between the same two folders, unrenamed. Between
+drives the order is: copy and verify every file, publish every file, commit
+every library row, then retire every original, so the library never names a
+missing file. On one drive every file is renamed, then every row committed.
+The planner adds a sheet's files by itself (`game_package`), blocks on a
+member picked without its set, on files whose names say they are the same
+game's other discs (the person includes them), and on RetroArch progress that
+would be left behind or is ambiguous.
+
+### 2.3 Saved checks
+
+The row keeps its id, so everything keyed on it stays. A DAT check moves with
+the row in the same database transaction only when the preview bound it, the
+stored check still records the file being left, unchanged, and the file the
+row will name has just been read in full and is byte-identical
+(`organisation_paths_relocated.rs`). A whole-disc check needs that for every
+file of the set. Nothing is upgraded; any other check stays where it was and
+must be re-checked.
+
+### 2.4 Removing kept originals ("Free up space")
+
+A release is a third plan kind on the same engine, journal, locks and
+approval. It is refused unless the move is Complete and neither undone nor
+released; every game file at its current place, read again, holds exactly the
+moved content; every bound row names that place and no row names a kept
+original; no rename, Organise move or folder move that could involve these
+files is unfinished or unreadable; the kept originals are the recorded objects and nothing else is in
+their folder; no unfinished or unreadable transaction could need them; and
+the drives pass section 4.4. Each original and its copy are proved again
+immediately before that one is removed.
+
+The current place is where the move put the game or wherever EmuWiz moved or
+renamed it since: the bound row keeps its id through all of those, so the row
+says where the game is and the content decides whether that is true. Tracks,
+which have no row, are found by content among the files the game's own sheets
+name there; progress under the game's new name. When the row leads nowhere
+(the game was moved outside EmuWiz) the person can point at it: the same
+proofs apply, exactly one file may match, and the library must know it. A row
+that leads to a file is never overridden. The plan's destination fields hold
+the place, so the digest the person approves binds it, and it is asked again
+before every removal.
+
+Removal cannot be reversed, so its point of no return is the first removal,
+and a removal that was started and whose file is not plainly there counts as
+passed even if the crash came before it was recorded: a release then only
+goes forward, or is Blocked with the rest kept, and never reports that it put
+anything back. From the moment a release starts, Undo of that move is
+refused. Progress that changed after the move is not a duplicate, so its
+earlier copy is kept. The space freed is what the removed files occupied,
+measured before removal (nothing for a file with another name).
 
 ## 3. Invariants
 
@@ -418,13 +484,48 @@ original. It never assumes a filesystem from a path.
 
 | Filesystem / configuration | Planning and preview | Apply |
 |---|---|---|
-| ext4, rw, journal in use, `barrier`, `data=ordered` or `data=journal`, **`errors=remount-ro`** | yes | no executor in production builds (section 2.1); under test, the strict fixtures (`TestStrict`) |
-| same, but `errors=continue` | yes, with the blocker explained | **refused** under the production and strict policies; accepted only under the test-only scratch authority (`TestScratch`), which says so in every preview |
+| ext4, rw, journal in use, `barrier`, `data=ordered` or `data=journal`, **`errors=remount-ro`** | yes | allowed with approval (section 2.1) |
+| same, but `errors=continue` | yes | allowed with approval when the driver's `errors_count` can be read and is 0, and stays 0 (below); `TestStrict` refuses it |
+| ext4 whose `errors_count` is not 0 | yes, blocked | refused until the drive is checked and repaired |
 | `errors=panic`, error behaviour unknown, ext4 options unreadable, `data=writeback`, `nobarrier`, `norecovery`/`noload`, read-only | yes, blocked | refused |
 | ext2, ext3, tmpfs, FUSE (ratarmount, mergerfs, rclone, altmount), NTFS, exFAT, vfat, NFS/CIFS, overlayfs | yes, blocked | refused |
 | a game or folder on a mount nested inside its library root (for example a FUSE archive mount inside a games folder) | yes, blocked | refused |
 | ext4 with no journal (no jbd2 entry in `/proc/fs/jbd2`) | yes, blocked | refused |
 | the **catalogue's drive** or the **transaction journal's drive** failing any row above | yes, blocked | refused: retirement depends on that commit and those records being durable |
+
+**`errors=continue` (decided 2026-12-01).** Requiring `errors=remount-ro` was
+stricter than the rest of EmuWiz (Organise moves games on these drives) and
+than this protocol needs: a move deletes no original, every copy is verified
+and synced before the library names it, and every step re-checks the world.
+What remount-ro adds is that ext4 stops writing once it finds damage. In its
+place the engine reads ext4's own persistent error counter
+(`/sys/fs/ext4/<dev>/errors_count`) with the mount facts: it must be 0, it is
+bound into the plan's digest, and any change stops the next step (compensated
+before the point of no return, Blocked after it). This is detection, not
+prevention, and not equivalent to remount-ro: an error ext4 reports between
+two checks is caught at the next one. Power-loss durability is not
+established by it.
+
+The counter and the wait below are supplementary. What a permanent removal
+rests on is durable writes (file and folder syncs), the whole content of the
+file that stays read back from the drive, filesystem identity and library
+references, refusal on any detected error, and the recoverable journal. A
+wait long enough for every load is not claimed. Before each removal: the file that
+stays is synced and read back past the page cache (`O_DIRECT`) and must hash
+to the moved content; both drives are `syncfs`ed; the engine waits half a
+second (ext4 counts an error from a worker, a moment after it happens); and
+the drive facts are compared again. A filesystem that cannot do any of this
+refuses, and the originals stay.
+
+Validation: `scripts/qa/ouroboros-ext4-fixture.sh` makes two disposable ext4
+filesystems (only on a throwaway CI machine; never on a person's computer)
+and the test `real_ext4_errors_stop_moves_and_permanent_removals` raises real
+ext4 errors on one (`trigger_fs_error`), measures how soon the counter shows
+them, and makes the device fail, through planning, a move, a removal and
+recovery. Unavailable and rising counters are covered by injected facts on
+every machine. Not shown: a counter that is slower than the wait under heavy
+load, errors a driver never reports, and a real power cut or a drive that
+ignores cache flushes.
 
 A change of filesystem type or options during an operation, a change of
 scratch-root identity, or a mount that disappears stops the step. Before the point
@@ -486,6 +587,8 @@ facts are bound into the plan and re-checked before every step, under the
 same policy as the library roots. So is the transaction journal's drive.
 
 ### 4.5 Preparing a drive (for the administrator; EmuWiz never does this)
+
+Optional: `errors=remount-ro` is no longer required (section 4.4).
 
 EmuWiz never remounts a drive, edits `/etc/fstab`, runs `tune2fs` or `fsck`,
 or changes host configuration. To assess a drive:
@@ -555,52 +658,30 @@ Results (2026-11-14, on the commit that added this section, toolchain
 The compile_fail doctests (6) and the external-caller integration test (3)
 passed in the same run.
 
-### 4.7 Production enablement prerequisites (owner directive 2026-11-14)
+### 4.7 Production enablement
 
-Production relocation stays blocked unless the source, destination,
-catalogue and journal filesystems all meet the strict policy. Nothing below
-is done automatically: EmuWiz does not change mount settings, does not move
-the database and does not enable execution. Any enablement plan must cover:
-
-1. **Choose between two routes.**
-   - *Route A:* change the existing ext4 filesystems to `errors=remount-ro`:
-     the root filesystem (which holds the catalogue and the journal) and
-     each library drive.
-   - *Route B:* keep `/` as it is, and move the catalogue and the journal
-     root to a dedicated ext4 volume that meets the policy.
-2. **Root read-only impact.** With Route A, an ext4 error on `/` remounts
-   the whole OS drive read-only. Other services, logs, package
-   updates and EmuWiz itself would then stop writing until repair and
-   reboot. Route B confines that behaviour to the volume EmuWiz needs.
-3. **Verify the real mounts first.** Record the mount identity and the
-   effective options (`/proc/self/mountinfo`, `/proc/fs/ext4/*/options`,
-   `/proc/fs/jbd2`) for every drive involved. Resolve any stacked
-   mount of a library drive before relying on it.
-4. **Durability stays as it is.** Keep SQLite in rollback-journal or WAL
-   mode with `synchronous=EXTRA` on every move connection. Keep the
-   explicit file and directory fsync ordering (D1 to D5), and keep recovery
-   (journal, compensation, Blocked) unchanged. Re-run the strict-fixture
-   tests and the model checker against the final configuration.
-5. **Backup, rollback and recovery.**
-   - Before: a verified catalogue backup (SQLite online backup, integrity
-     check, checksum), and a filesystem `clean` state with an empty error
-     log.
-   - Afterwards, with a documented rollback: the previous mount options or
-     the previous catalogue location, and the steps to restore them.
-   - A rehearsal of recovering an interrupted move after a remount
-     read-only.
-6. **A separate authorisation model, an independent Tier-A review and
-   separate owner approval** for the production executor itself (section
-   2.1). The strict policy is necessary, not sufficient.
+The owner directed completion for real use on 2026-12-01, with no change to
+filesystem or mount settings. The earlier prerequisites (Route A or B) are
+superseded by section 4.4. Merged code is not installed code; installing it
+and moving a real game remain the owner's decisions.
 
 ## 5. Limitations (explicit)
 
-- One loose file per transaction. CUE, GDI and M3U sets, game folders,
-  archive members, arcade sets with DAT-declared dependencies, and BIOS,
-  save and memory-card roots are blocked.
-- Saves, patch provenance, per-game emulator settings, RetroArch and ES-DE
-  playlists and RomM are not modelled. The preview says so; they are not
-  rewritten.
+- One game per transaction, one folder to one folder. Game folders, archive
+  members, arcade sets with DAT-declared dependencies, and BIOS, save and
+  memory-card roots are blocked.
+- Saves inside sub-folders of the game's folder block a move. Patch
+  provenance, per-game emulator settings, RetroArch and ES-DE playlists and
+  RomM are not modelled. The preview says so; they are not rewritten.
+- A removal that was interrupted part-way, whose game is then moved before
+  it is recovered, stays blocked: its remaining originals are kept.
+- When a same-drive move of several library entries is rolled back part-way
+  through its commit, an entry's saved check can be left naming the new
+  place. It is not believed there (the file is gone) and a check renews it.
+- Originals kept for a game that was moved outside EmuWiz can be removed
+  only after a scan and after the person points at the game.
+- All of a game's files must be in one library root for a release.
+- A release reads each file three times (plan, precondition, removal).
 - Verification re-reads after `POSIX_FADV_DONTNEED`, which narrows but cannot
   guarantee device-level read-back.
 - Probing re-hashes whole files, so each large file is read several times.
@@ -608,12 +689,7 @@ the database and does not enable execution. Any enablement plan must cover:
 - Undo eligibility and status scan every journal (O(transactions)).
 - A transaction killed before `plan.json` was durably written leaves a
   directory that reads as Corrupt (nothing was changed).
-- No production executor: in this build the engine executes only under the
-  test-only scratch authority (section 2.1).
-- Only ext4 (section 4.4). This host's drives, including `/` where the
-  catalogue lives, use `errors=continue`. A production move would therefore
-  be refused even after approval, until the prerequisites in section 4.7 are
-  met.
+- Only ext4 (section 4.4).
 - The filesystem and mount checks are path-based and run before each step.
   A change made between a check and the following system call is caught at
   the next step, not prevented. Directory walks use `O_NOFOLLOW` per
@@ -627,13 +703,13 @@ the database and does not enable execution. Any enablement plan must cover:
   Blocked, although the files are already in their final state. It needs
   an operator's review.
 - Under `errors=continue`, an fsync that follows an earlier, unnoticed I/O
-  error can report success for data that was lost ("fsyncgate"). This is
-  one reason production requires `errors=remount-ro`. Test results under
-  `TestScratch` are not power-loss evidence.
+  error can report success for data that was lost ("fsyncgate"). The error
+  counter covers errors ext4 reports, not every lost write; a permanent
+  removal therefore also reads the kept file back from the drive. Test results
+  under `TestScratch` are not power-loss evidence.
 - Injected test crashes are recognised by a marker in the error text. A
   real I/O error carrying that exact text would be treated as a crash
   (stop and recover later), not as a refusal.
-- The Blue preview page re-hashes the file on each refresh.
-- DiscardDuplicate (Undo's removal of the verified duplicate copy) is not
-  in the model checker. Its ordering was reviewed by reading, and it is
+- DiscardDuplicate (the removal of a verified duplicate, by Undo or by a
+  release) is not in the model checker. Its ordering was reviewed by reading, and it is
   covered by the fault-injection tests.

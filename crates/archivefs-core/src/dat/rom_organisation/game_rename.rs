@@ -1094,7 +1094,7 @@ fn is_extension_chain(rest: &str) -> bool {
 
 /// The stems of the other library files whose names start with `<stem>.`:
 /// the only games whose RetroArch saves could share this game's names.
-fn other_library_stems(
+pub(crate) fn other_library_stems(
     database: &crate::Database,
     source: &Path,
     stem: &str,
@@ -1114,7 +1114,7 @@ fn other_library_stems(
 /// The other library game that could also own the save named `save_name`:
 /// one with exactly this stem, or a longer one (`Gradius Vol.2` beside
 /// `Gradius Vol`) whose own save names include it.
-fn claimed_by_another_game<'a>(
+pub(crate) fn claimed_by_another_game<'a>(
     others: &'a [(PathBuf, String)],
     stem: &str,
     save_name: &str,
