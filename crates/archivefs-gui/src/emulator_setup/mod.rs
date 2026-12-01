@@ -27,6 +27,7 @@ pub(crate) mod azahar_homebrew;
 pub(crate) mod beebjit;
 pub(crate) mod cemu;
 mod controller;
+pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;

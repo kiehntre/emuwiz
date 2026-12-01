@@ -23,6 +23,7 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
         .observe_launches(app.launch_retroarch.is_active() || app.launch_dolphin.is_active());
     crate::emulator_setup::zx_snapshot::poll(context);
     crate::emulator_setup::archive_member::poll(context);
+    crate::emulator_setup::dosbox_folder::poll(context);
     #[cfg(target_os = "linux")]
     app.emulator_readiness
         .shadps4
