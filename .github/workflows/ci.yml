@@ -293,6 +293,9 @@ jobs:
           dir="$RUNNER_TEMP/ouroboros-ext4"
           fixture="$PWD/scripts/qa/ouroboros-ext4-fixture.sh"
           sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT "$fixture" setup "$dir"
+          # The runner's own drive has no write barriers confirmed, so the
+          # engine (correctly) refuses it.
+          export TMPDIR="$dir/a"
           EMUWIZ_OUROBOROS_SECOND_FS="$dir/b" \
             cargo test -p archivefs-core --lib -- transform::
           EMUWIZ_OUROBOROS_ERROR_FS="$dir/a:$dir/b" \

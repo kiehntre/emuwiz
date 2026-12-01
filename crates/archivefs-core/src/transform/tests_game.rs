@@ -362,7 +362,7 @@ fn a_member_or_one_disc_alone_is_refused_and_every_disc_together_moves() {
 #[test]
 fn progress_that_would_be_lost_blocks_the_move() {
     let set = Set::new(false);
-    let mut saves = RetroArchSaveLocations {
+    let saves = RetroArchSaveLocations {
         retroarch_running: true,
         ..Default::default()
     };
