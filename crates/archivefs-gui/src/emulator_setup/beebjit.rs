@@ -63,6 +63,18 @@ impl Snapshot {
         self.basis == Some(SystemBasis::Verified)
     }
 
+    /// What is, and is not, known about the machine and the game.
+    pub(crate) fn identity_warning(&self) -> Option<String> {
+        let basis = self.basis?;
+        let caution = self
+            .path
+            .as_deref()
+            .filter(|_| basis == SystemBasis::Trial)
+            .and_then(|path| folder_hint_caution(path, beebjit::PLATFORM_ID))
+            .unwrap_or_default();
+        Some(warning_text_with_header(beebjit::PLATFORM_ID, basis, false) + &caution)
+    }
+
     /// Still reading: neither ready nor refused.
     pub(crate) fn is_checking(&self) -> bool {
         self.problem.as_deref() == Some(CHECKING)
@@ -124,16 +136,10 @@ impl Snapshot {
         let ready = self.launch_request().is_some();
         for candidate in &mut plan.candidates {
             if ready {
-                if let Some(basis) = self.basis {
-                    let caution = self
-                        .path
-                        .as_deref()
-                        .filter(|_| basis == SystemBasis::Trial)
-                        .and_then(|path| folder_hint_caution(path, beebjit::PLATFORM_ID))
-                        .unwrap_or_default();
+                if let Some(warning) = self.identity_warning() {
                     candidate.warnings.push(launch::LaunchWarning::new(
                         launch::LaunchWarningKind::IdentityUnverified,
-                        warning_text_with_header(beebjit::PLATFORM_ID, basis, false) + &caution,
+                        warning,
                     ));
                 }
                 if let Some(how) = self.manual_start() {
@@ -188,6 +194,11 @@ impl Snapshot {
         crate::ui::components::card(ui, |ui| {
             ui.strong("BBC Micro / beebjit");
             ui.label(self.reason());
+            if self.launch_request().is_some()
+                && let Some(warning) = self.identity_warning()
+            {
+                ui.label(warning);
+            }
             for detail in self.details() {
                 ui.label(detail);
             }

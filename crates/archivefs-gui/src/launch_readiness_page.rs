@@ -4051,7 +4051,16 @@ pub(crate) fn show_launch_readiness_panel(
 
     match input {
         LaunchReadinessInput::AtariSt(snapshot) => snapshot.show(ui),
-        LaunchReadinessInput::Bbc(snapshot) => snapshot.show(ui),
+        LaunchReadinessInput::Bbc(snapshot) => {
+            snapshot.show(ui);
+            if let Some(request) = snapshot.launch_request() {
+                show_standalone_launch_action(
+                    ui,
+                    standalone_launch_state,
+                    StandaloneLaunchRequest::Beebjit(request),
+                );
+            }
+        }
         LaunchReadinessInput::DosBoxReview => dosbox::show(
             ui,
             &CanonicalIdentityStatus::Unknown,

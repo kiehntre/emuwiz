@@ -205,3 +205,38 @@ fn a_zipped_disc_follows_the_shared_confirmation_rules() {
     let other = zip_of("Other.zip", "a.txt", b"text");
     assert!(trial_systems(&other, bbc, &only_bbc).is_empty());
 }
+
+/// A one-time try is used up from this panel, so the panel must be able to
+/// start the game and must say what is not known about it.
+#[test]
+fn the_panel_can_start_a_one_time_try_and_says_what_is_not_known() {
+    use crate::launch_readiness_page::{StandaloneLaunchState, show_launch_readiness_panel};
+    use crate::transaction_outcome::test_support::rendered_text;
+    let text = |snapshot: Snapshot| {
+        rendered_text(
+            &egui::Context::default().run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_launch_readiness_panel(
+                        ui,
+                        &LaunchReadinessInput::Bbc(snapshot.clone()),
+                        &mut Default::default(),
+                        &mut Default::default(),
+                        &mut Default::default(),
+                        &mut StandaloneLaunchState::default(),
+                        &mut Default::default(),
+                        &Default::default(),
+                    );
+                });
+            }),
+        )
+    };
+    let has_launch = |text: &str| text.lines().any(|line| line == "Launch");
+    let good = file(&disc(true));
+    let shown = text(snapshot_of(good.path(), installed(), SystemBasis::Trial));
+    assert!(has_launch(&shown), "{shown}");
+    assert!(shown.contains("one-time try"), "{shown}");
+
+    let bad = file(b"not a disc");
+    let shown = text(snapshot_of(bad.path(), installed(), SystemBasis::Trial));
+    assert!(!has_launch(&shown), "{shown}");
+}
