@@ -60,7 +60,8 @@ pub(super) enum Played {
     Game(i64),
     /// Its path is the path of more than one Library entry.
     Ambiguous,
-    /// An EmuWiz temporary copy extracted from a ZIP for one launch.
+    /// An EmuWiz copy of a game taken out of an archive, made for one launch
+    /// or kept (`launch::game_working_copy`).
     TemporaryCopy,
     /// An EmuWiz private Amiga hard-disk working copy.
     AmigaWorkingCopy,
@@ -250,6 +251,12 @@ impl Context {
                 .parent()
                 .is_some_and(|base| base == self.temp_dir || Some(base) == real_temp.as_deref())
         }) {
+            return Some(Played::TemporaryCopy);
+        }
+        // A home computer's game, kept so its saves last.
+        if archivefs_core::launch::game_working_copy::root()
+            .is_ok_and(|root| path.starts_with(root))
+        {
             return Some(Played::TemporaryCopy);
         }
         let in_root = self.amiga_roots.iter().any(|root| path.starts_with(root));

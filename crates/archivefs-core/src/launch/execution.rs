@@ -1279,6 +1279,17 @@ pub(crate) fn spawn_retroarch_guarded(
             "The Amiga hard-disk game could not be prepared: {detail}"
         )))
     })?;
+    super::game_working_copy::redirect_for_launch(
+        &command.selection.platform_id,
+        &command.selection.content_path,
+        &command.selection.profile,
+        &mut prepared.arguments,
+    )
+    .map_err(|detail| {
+        LaunchSpawnError::Spawn(std::io::Error::other(format!(
+            "The private copy that keeps this game's saves could not be prepared: {detail}"
+        )))
+    })?;
     if let Some(selected) = &command.saturn_core_selection {
         selected
             .revalidate_files()
@@ -1930,4 +1941,4 @@ pub fn prepare_retroarch_launch_with_playlist(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
