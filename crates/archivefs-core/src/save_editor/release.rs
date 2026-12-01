@@ -357,7 +357,8 @@ pub fn read_rom(path: &Path, asked: bool) -> Result<RomId, String> {
         let mut roms: Vec<(usize, String)> = Vec::new();
         for index in 0..archive.len() {
             let member = archive.by_index_raw(index).map_err(zip)?;
-            let name = crate::zip_member_name::owned(member.name()).map_err(zip)?;
+            let name = crate::zip_member_name::owned(member.name())
+                .map_err(|error| format!("{}: {error}", path.display()))?;
             let kind = ending(Path::new(&name));
             if ROM_ENDINGS.contains(&kind.as_str()) {
                 roms.push((index, kind));
