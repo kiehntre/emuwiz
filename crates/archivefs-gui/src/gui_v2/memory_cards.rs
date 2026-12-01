@@ -680,4 +680,4 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
 
 #[cfg(test)]
 #[path = "memory_cards_tests.rs"]
-mod tests;
+pub(super) mod tests;
