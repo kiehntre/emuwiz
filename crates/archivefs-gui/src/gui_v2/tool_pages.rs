@@ -37,7 +37,7 @@ pub(super) struct ToolPagesState {
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
     pub memory_cards: super::memory_cards::State,
-    pub save_manager: super::save_manager::State,
+    pub save_manager: Box<super::save_manager::State>,
     pub save_editor: super::save_editor::State,
     pub game_recovery: super::game_recovery::State,
 }
