@@ -1462,6 +1462,15 @@ impl Run<'_, '_, '_> {
                 finding: "the catalogue already names the target".into(),
             });
         }
+        // A first save made while an interrupted copy waited for Recover
+        // would be left behind.
+        if !compensating
+            && towards_destination
+            && matches!(p.kind, PlanKind::Relocate)
+            && p.strategy == Strategy::CopyVerifyRetire
+        {
+            super::plan::no_new_saved_progress(p).map_err(StepError::Refused)?;
+        }
         // Re-prove the content the row is about to name, and that the
         // original is unmodified (I6), immediately before the swap.
         let source = capture_identity(m.source_path);

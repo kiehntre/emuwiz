@@ -1683,7 +1683,7 @@ fn saved_progress_never_mixes_with_another_game_at_the_destination() {
     let mut set = Set::new(false);
     let (plan, digest) = set.plan();
     let other = beside(&mut set, "Quest.nes");
-    refused(&set, "has the same name");
+    refused(&set, "would share this game's saved progress");
     assert!(apply(&set.fx.ctx(), &plan, &digest).unwrap() != TxnState::Complete);
     set.assert_at_source("a game of the same name appeared");
     assert!(exists(&other));
@@ -1691,6 +1691,77 @@ fn saved_progress_never_mixes_with_another_game_at_the_destination() {
     let mut set = Set::new(false);
     beside(&mut set, "Quest 2.nes");
     set.plan();
+    // One whose own save names include the one brought, and at the source one
+    // whose save would be taken for this game's.
+    let mut set = Set::new(false);
+    let numbered = set.files[3].with_file_name("Quest.2.srm");
+    std::fs::write(&numbered, pattern(8192, 4)).unwrap();
+    beside(&mut set, "Quest.2.nes");
+    refused(&set, "would share this game's saved progress");
+    let set = Set::new(false);
+    let numbered = set.files[3].with_file_name("Quest.2.srm");
+    let other = set.fx.source.with_file_name("Quest.2.nes");
+    std::fs::write(&numbered, pattern(8192, 4)).unwrap();
+    std::fs::write(&other, pattern(4096, 5)).unwrap();
+    let mut set = set;
+    let root = set.fx.root_a.clone();
+    let folder = set
+        .fx
+        .db
+        .list_source_folders()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path == root)
+        .unwrap()
+        .id;
+    let archive = catalogued(&other, &root);
+    set.fx.db.upsert_archive(folder, &root, &archive).unwrap();
+    refused(&set, "another game in this folder may own");
+    // A save RetroArch keeps in a folder below the destination, by core.
+    let set = Set::new(false);
+    let core = set.fx.dest_dir.join("Nestopia");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(core.join("Quest.srm"), pattern(8192, 9)).unwrap();
+    refused(&set, "already at the destination");
+    // One it keeps elsewhere, by the destination folder's name.
+    let set = Set::new(false);
+    let saves = set.fx.root_a.parent().unwrap().join("saves");
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves.clone()],
+        ..Default::default()
+    };
+    let to = set.fx.root_b.join("famicom");
+    for dir in [&to, &saves.join("famicom")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let preview = || {
+        plan::plan_relocation_scratch_of(
+            &set.fx.db,
+            std::slice::from_ref(&set.cue),
+            &to,
+            Some(&set.fx.auth),
+            &locations,
+        )
+    };
+    let planned = preview();
+    assert!(planned.blockers.is_empty(), "{:?}", planned.blockers);
+    std::fs::write(saves.join("famicom/Quest.srm"), pattern(8192, 9)).unwrap();
+    let p = preview();
+    assert!(
+        p.blockers.iter().any(|b| b.contains("choose a")),
+        "{:?}",
+        p.blockers
+    );
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = locations.clone());
+    let state = apply(
+        &set.fx.ctx(),
+        &planned.plan.unwrap(),
+        &planned.digest.unwrap(),
+    )
+    .unwrap();
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    assert!(matches!(state, TxnState::Compensated { .. }), "{state:?}");
+    set.assert_at_source("a save by the destination folder's name");
     // A save that is already there, for a game that brings none.
     let set = Set::new(false);
     std::fs::remove_file(&set.files[3]).unwrap();
@@ -1717,4 +1788,34 @@ fn progress_made_since_planning_stops_the_move() {
         TxnState::Complete
     );
     set.assert_at_destination("planned again");
+}
+
+/// A first save made while an interrupted copy waits for Recover is not left
+/// behind: the move is put back, with the save beside its game.
+#[test]
+fn progress_made_before_recovery_puts_the_move_back() {
+    if !needs_cross() {
+        return;
+    }
+    let set = Set::new(true);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    let copy = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::CopyToStaging { .. }))
+        .unwrap();
+    let f = FaultPlan::at(
+        Point::Step {
+            step: copy,
+            at: "begin",
+        },
+        Action::Crash,
+    );
+    assert!(apply(&set.fx.ctx_f(&f), &plan, &digest).is_err());
+    std::fs::write(&set.files[3], &set.content[3]).unwrap();
+    let state = recover(&set.fx.ctx(), &plan.txn_id).unwrap();
+    assert!(matches!(state, TxnState::Compensated { .. }), "{state:?}");
+    set.assert_at_source("a save made before recovery");
 }

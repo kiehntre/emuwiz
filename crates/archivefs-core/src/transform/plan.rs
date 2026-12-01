@@ -20,7 +20,9 @@ use super::shape::{self, Moving};
 use crate::Database;
 use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::rename_apply::model::RenameTransaction;
-use crate::dat::rom_organisation::game_rename::{RetroArchSaveLocations, find_retroarch_saves};
+use crate::dat::rom_organisation::game_rename::{
+    RetroArchSaveLocations, claimed_by_another_game, find_retroarch_saves, other_library_stems,
+};
 use crate::database::organisation_paths;
 
 pub(crate) fn now_unix() -> u64 {
@@ -232,7 +234,6 @@ fn saved_progress(
 ) -> Vec<PathBuf> {
     let mut beside: Vec<PathBuf> = Vec::new();
     let mut elsewhere: Vec<PathBuf> = Vec::new();
-    let renamed_folder = folder.file_name() != destination_dir.file_name();
     for p in picked {
         let found = match find_retroarch_saves(&p.path, locations) {
             Ok(found) => found,
@@ -249,22 +250,17 @@ fn saved_progress(
                 continue;
             }
             if save.parent() == Some(folder) {
-                // Another game here with this name could own the save.
-                let stem = p.path.file_stem();
-                let shared = std::fs::read_dir(folder).is_ok_and(|entries| {
-                    entries.flatten().map(|e| e.path()).any(|other| {
-                        other.file_stem() == stem
-                            && !picked.iter().any(|q| q.path == other)
-                            && db
-                                .find_archive_id_by_absolute_path(&other)
-                                .is_ok_and(|id| id.is_some())
-                    })
-                });
-                if shared {
-                    preview.blockers.push(format!(
-                        "{} is saved progress that another game in this folder may own",
-                        save.display()
-                    ));
+                // Another game here could own the save.
+                let moving: Vec<&Path> = picked.iter().map(|q| q.path.as_path()).collect();
+                let owner = other_owner(db, &p.path, folder, &moving, std::slice::from_ref(&save));
+                match owner {
+                    Ok(None) => {}
+                    Ok(Some((other, _))) => preview.blockers.push(format!(
+                        "{} is saved progress that another game in this folder may own ({})",
+                        save.display(),
+                        other.display()
+                    )),
+                    Err(why) => preview.blockers.push(why),
                 }
                 beside.push(save);
                 continue;
@@ -276,15 +272,10 @@ fn saved_progress(
                 ));
                 continue;
             }
-            let by_folder = save
-                .ancestors()
-                .skip(1)
-                .take(2)
-                .any(|a| a.file_name() == folder.file_name());
-            if renamed_folder && by_folder {
+            if kept_by_folder_name(&save, folder, destination_dir) {
                 preview.blockers.push(format!(
-                    "RetroArch keeps this game's progress in a folder named after the game's folder ({}); choose a \
-                     destination folder with the same name ({}) so it is still found",
+                    "RetroArch keeps progress by this name in a folder named after a game's folder ({}); choose a \
+                     destination folder with the same name as now ({}) so this game keeps its own",
                     save.display(),
                     folder
                         .file_name()
@@ -312,19 +303,20 @@ fn saved_progress(
 
 /// Why moving files named like `path` into `destination_dir` would mix up
 /// saved progress: RetroArch finds it by the game's file name, so a save
-/// already there would become this game's, and a game of the same name there
-/// would share a save this game brings (`brings`).
+/// already there would become this game's, and a game there whose save names
+/// include one this game brings would share it.
 fn save_conflicts(
     db: &Database,
     path: &Path,
     destination_dir: &Path,
-    brings: bool,
+    moving: &[&Path],
+    brings: &[PathBuf],
 ) -> Result<Vec<String>, String> {
     let name = path.file_name().ok_or("the source has no file name")?;
     let here = destination_dir.join(name);
     let mut why: Vec<String> = find_retroarch_saves(&here, &RetroArchSaveLocations::default())?
         .into_iter()
-        .filter(|save| save.parent() == Some(destination_dir))
+        .filter(|save| !moving.contains(&save.as_path()))
         .map(|save| {
             format!(
                 "{} is saved progress already at the destination that this game would use",
@@ -332,66 +324,135 @@ fn save_conflicts(
             )
         })
         .collect();
-    if brings {
-        let entries = std::fs::read_dir(destination_dir).map_err(|e| e.to_string())?;
-        for other in entries {
-            let other = other.map_err(|e| e.to_string())?.path();
-            if other.file_stem() == path.file_stem()
-                && db
-                    .find_archive_id_by_absolute_path(&other)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-            {
-                why.push(format!(
-                    "{} at the destination has the same name, so it would share this game's saved progress",
-                    other.display()
-                ));
-            }
-        }
+    if let Some((other, save)) = other_owner(db, path, destination_dir, moving, brings)? {
+        why.push(format!(
+            "{} at the destination would share this game's saved progress ({})",
+            other.display(),
+            save.display()
+        ));
     }
     Ok(why)
 }
 
-/// Whether the saved progress a plan moves is still all of it, and still only
-/// this game's: the game may have been played since the preview.
-pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<(), String> {
+/// A game of the library in `folder`, other than those moving, that RetroArch
+/// could also load one of `saves` for: the same name, or a longer one
+/// (`Gradius Vol.2` beside `Gradius Vol`).
+fn other_owner(
+    db: &Database,
+    path: &Path,
+    folder: &Path,
+    moving: &[&Path],
+    saves: &[PathBuf],
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if saves.is_empty() {
+        return Ok(None);
+    }
+    let stem = path
+        .file_stem()
+        .ok_or("the source has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let others: Vec<_> = other_library_stems(db, path, &stem)?
+        .into_iter()
+        .filter(|(other, _)| other.parent() == Some(folder) && !moving.contains(&other.as_path()))
+        .collect();
+    Ok(saves.iter().find_map(|save| {
+        let name = save.file_name()?.to_string_lossy();
+        claimed_by_another_game(&others, &stem, &name)
+            .map(|other| (other.to_path_buf(), save.clone()))
+    }))
+}
+
+/// Whether RetroArch keeps `save` in a folder named after the game's folder,
+/// before or after the move, when that name changes.
+fn kept_by_folder_name(save: &Path, folder: &Path, destination_dir: &Path) -> bool {
+    let (old, new) = (folder.file_name(), destination_dir.file_name());
+    old != new
+        && save
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|a| a.file_name() == old || a.file_name() == new)
+}
+
+fn save_locations() -> RetroArchSaveLocations {
     // Unit tests never read this machine's RetroArch.
-    let locations = if cfg!(test) {
-        RetroArchSaveLocations::default()
-    } else {
-        RetroArchSaveLocations::discover()
-    };
-    let moving: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
-    let folder_of = |p: &Path| p.parent().map(Path::to_path_buf);
+    #[cfg(test)]
+    return TEST_SAVE_LOCATIONS.with(|l| l.borrow().clone());
+    #[cfg(not(test))]
+    RetroArchSaveLocations::discover()
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static TEST_SAVE_LOCATIONS: std::cell::RefCell<RetroArchSaveLocations> =
+    std::cell::RefCell::new(RetroArchSaveLocations::default()));
+
+/// Whether every save of the game that the move must bring is one the plan
+/// moves: the game may have been played since the preview, or between an
+/// interruption and Recover.
+pub(crate) fn no_new_saved_progress(plan: &Plan) -> Result<(), String> {
+    new_saved_progress(plan, &save_locations()).map(|_| ())
+}
+
+/// As [`no_new_saved_progress`]; each member's saves that move.
+fn new_saved_progress(
+    plan: &Plan,
+    locations: &RetroArchSaveLocations,
+) -> Result<Vec<Vec<PathBuf>>, String> {
+    let known: Vec<&Path> = plan
+        .members()
+        .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
+        .collect();
+    let mut brought = Vec::new();
     for m in plan.members() {
         let (Some(folder), Some(destination)) =
-            (folder_of(m.source_path), folder_of(m.destination_path))
+            (m.source_path.parent(), m.destination_path.parent())
         else {
             return Err("a file of the plan has no folder".into());
         };
-        let found = find_retroarch_saves(m.source_path, &locations)?;
-        let brings = found.iter().any(|save| moving.contains(&save.as_path()));
-        if brings && locations.retroarch_running {
+        let (moves, rest): (Vec<_>, Vec<_>) = find_retroarch_saves(m.source_path, locations)?
+            .into_iter()
+            .partition(|save| known.contains(&save.as_path()));
+        if let Some(save) = rest
+            .iter()
+            .find(|save| save.starts_with(folder) || kept_by_folder_name(save, folder, destination))
+        {
+            return Err(format!(
+                "{} is saved progress made since planning; regenerate the plan",
+                save.display()
+            ));
+        }
+        brought.push(moves);
+    }
+    Ok(brought)
+}
+
+/// Whether the saved progress a plan moves is still all of it, and still only
+/// this game's.
+pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<(), String> {
+    let locations = save_locations();
+    let moving: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
+    let brought = new_saved_progress(plan, &locations)?;
+    for (m, brings) in plan.members().zip(&brought) {
+        if !brings.is_empty() && locations.retroarch_running {
             return Err(
                 "RetroArch is running and may be writing this game's progress; close it first"
                     .into(),
             );
         }
-        for save in &found {
-            let by_folder = folder.file_name() != destination.file_name()
-                && save
-                    .ancestors()
-                    .skip(1)
-                    .take(2)
-                    .any(|a| a.file_name() == folder.file_name());
-            if !moving.contains(&save.as_path()) && (save.starts_with(&folder) || by_folder) {
-                return Err(format!(
-                    "{} is saved progress made since planning; regenerate the plan",
-                    save.display()
-                ));
-            }
+        let (Some(folder), Some(destination)) =
+            (m.source_path.parent(), m.destination_path.parent())
+        else {
+            return Err("a file of the plan has no folder".into());
+        };
+        if let Some((other, save)) = other_owner(db, m.source_path, folder, &moving, brings)? {
+            return Err(format!(
+                "{} may be saved progress of {}; regenerate the plan",
+                save.display(),
+                other.display()
+            ));
         }
-        if let Some(why) = save_conflicts(db, m.source_path, &destination, brings)?.pop() {
+        if let Some(why) = save_conflicts(db, m.source_path, destination, &moving, brings)?.pop() {
             return Err(format!("{why}; regenerate the plan"));
         }
     }
@@ -456,12 +517,19 @@ fn build(
         ));
     }
     let beside = saved_progress(db, source_parent, destination_dir, &picked, saves, preview);
-    for p in &picked {
-        let found = find_retroarch_saves(&p.path, &RetroArchSaveLocations::default())?;
-        let brings = found.iter().any(|save| beside.contains(save));
-        for why in save_conflicts(db, &p.path, destination_dir, brings)? {
-            if !preview.blockers.contains(&why) {
-                preview.blockers.push(why);
+    {
+        let moving: Vec<&Path> = picked
+            .iter()
+            .map(|p| p.path.as_path())
+            .chain(beside.iter().map(PathBuf::as_path))
+            .collect();
+        for p in &picked {
+            let mut brings = find_retroarch_saves(&p.path, &RetroArchSaveLocations::default())?;
+            brings.retain(|save| beside.contains(save));
+            for why in save_conflicts(db, &p.path, destination_dir, &moving, &brings)? {
+                if !preview.blockers.contains(&why) {
+                    preview.blockers.push(why);
+                }
             }
         }
     }
