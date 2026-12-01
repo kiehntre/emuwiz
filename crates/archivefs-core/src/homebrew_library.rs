@@ -541,7 +541,13 @@ fn hex(bytes: &[u8]) -> String {
 fn sha256(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer).map_err(|e| e.to_string())? {
+            0 => break,
+            n => hasher.update(&buffer[..n]),
+        }
+    }
     Ok(hex(&hasher.finalize()))
 }
 
