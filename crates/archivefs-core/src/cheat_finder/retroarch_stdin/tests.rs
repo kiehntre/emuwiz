@@ -2674,9 +2674,8 @@ fn only_real_files_are_copied_in() {
 /// Runs only when `EMUWIZ_FINDER_LIVE_SPEC` names a spec file (key=value
 /// lines: program, arg (repeatable), core, content, scratch, seed,
 /// firmware (repeatable), display, xdg_runtime_dir, path). Prints a report.
-#[test]
-#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
-fn live_fuse_session() {
+/// The launch a live spec file describes (see [`live_fuse_session`]).
+fn live_launch() -> super::session::FinderLaunch {
     let spec_path = std::env::var_os("EMUWIZ_FINDER_LIVE_SPEC").expect("EMUWIZ_FINDER_LIVE_SPEC");
     let spec = std::fs::read_to_string(spec_path).unwrap();
     let get = |k: &str| {
@@ -2697,7 +2696,7 @@ fn live_fuse_session() {
         .filter_map(|l| l.strip_prefix("firmware="))
         .map(PathBuf::from)
         .collect();
-    let launch = super::session::FinderLaunch {
+    super::session::FinderLaunch {
         program: PathBuf::from(get("program").unwrap()),
         program_args: args,
         core: PathBuf::from(get("core").unwrap()),
@@ -2716,8 +2715,22 @@ fn live_fuse_session() {
         quit_wait: super::QUIT_WAIT,
         term_wait: super::TERM_WAIT,
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
-        core_options: vec![CoreOption::FuseMachine(FuseMachine::Spectrum48K)],
-    };
+        // `machine=128k` in the spec: the 128K core option (a tape lets the
+        // option choose the machine; a snapshot chooses its own).
+        core_options: vec![CoreOption::FuseMachine(
+            if spec.lines().any(|l| l == "machine=128k") {
+                FuseMachine::Spectrum128K
+            } else {
+                FuseMachine::Spectrum48K
+            },
+        )],
+    }
+}
+
+#[test]
+#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
+fn live_fuse_session() {
+    let launch = live_launch();
     eprintln!(
         "LIVE env names: {:?}",
         launch
@@ -3204,4 +3217,664 @@ mod controller_profiles {
             );
         }
     }
+}
+
+// ---------------- R0 lock-down and core identity (W1b) ----------------
+
+mod r0 {
+    use std::path::Path;
+
+    use super::super::session::{CoreIdentity, UNBOUND_HOTKEYS, generated_config};
+    use crate::cheat_finder::write::CoreCheck;
+
+    /// Owner O4 / rev 3 R0: the menu, save slots and emulator actions are
+    /// locked down in every session's generated config (write sessions
+    /// included), with every bind form of each hotkey.
+    #[test]
+    fn every_r0_lock_down_key_is_in_the_session_config() {
+        let generated = generated_config(Path::new("/s"), Path::new("/s/system")).unwrap();
+        let has = |line: &str| generated.lines().filter(|l| *l == line).count() == 1;
+        for hotkey in [
+            "menu_toggle",
+            "state_slot_increase",
+            "state_slot_decrease",
+            "save_state",
+            "load_state",
+            "reset",
+            "cheat_toggle",
+            "cheat_index_plus",
+            "cheat_index_minus",
+            "disk_eject_toggle",
+            "disk_next",
+            "disk_prev",
+            "desktop_menu_toggle",
+            "pause_toggle",
+            "frame_advance",
+            "rewind",
+            "exit_emulator",
+            "close_content",
+            "play_replay",
+            "record_replay",
+            "halt_replay",
+        ] {
+            assert!(UNBOUND_HOTKEYS.contains(&hotkey), "{hotkey}");
+            for suffix in ["", "_btn", "_axis", "_mbtn"] {
+                let line = format!("input_{hotkey}{suffix} = \"nul\"");
+                assert!(has(&line), "{line}");
+            }
+        }
+        for line in [
+            "savestate_auto_index = \"false\"",
+            "savestate_auto_save = \"false\"",
+            "savestate_auto_load = \"false\"",
+            "input_menu_toggle_gamepad_combo = \"0\"",
+            "input_quit_gamepad_combo = \"0\"",
+            "input_overlay_enable = \"false\"",
+            "ui_companion_enable = \"false\"",
+            "ui_companion_start_on_boot = \"false\"",
+            "kiosk_mode_enable = \"true\"",
+            "menu_mouse_enable = \"false\"",
+            "menu_pointer_enable = \"false\"",
+            "quick_menu_show_undo_save_load_state = \"false\"",
+            "quick_menu_show_savestate_submenu = \"false\"",
+            "quick_menu_show_replay = \"false\"",
+            "quick_menu_show_save_load_state = \"false\"",
+            "quick_menu_show_cheats = \"false\"",
+            "apply_cheats_after_load = \"false\"",
+            "rewind_enable = \"false\"",
+            "run_ahead_enabled = \"false\"",
+        ] {
+            assert!(has(line), "{line}");
+        }
+    }
+
+    fn files() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let core = t.path().join("core.so");
+        let options = t.path().join("options.cfg");
+        std::fs::write(&core, b"core bytes").unwrap();
+        std::fs::write(&options, b"a = \"1\"\n").unwrap();
+        (t, core, options)
+    }
+
+    #[test]
+    fn the_core_identity_holds_until_a_file_changes() {
+        let (_t, core, options) = files();
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        assert!(id.core_unchanged() && id.core_hash_unchanged() && id.options_unchanged());
+        assert!(id.options_sha256().is_some());
+        std::fs::write(&options, b"a = \"2\"\n").unwrap();
+        assert!(!id.options_unchanged());
+        assert!(id.core_unchanged());
+    }
+
+    #[test]
+    fn a_replaced_or_rewritten_core_is_seen() {
+        let (t, core, options) = files();
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        // Replaced by rename (another inode), same bytes.
+        let other = t.path().join("other.so");
+        std::fs::write(&other, b"core bytes").unwrap();
+        std::fs::rename(&other, &core).unwrap();
+        assert!(!id.core_unchanged());
+        // Rewritten in place (same inode, new change time).
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&core, b"core bytes").unwrap();
+        assert!(!id.core_unchanged() && !id.core_hash_unchanged());
+        // Removed.
+        let id = CoreIdentity::record(&core, &options).unwrap();
+        std::fs::remove_file(&core).unwrap();
+        assert!(!id.core_unchanged());
+    }
+
+    #[test]
+    fn options_that_were_absent_must_stay_absent_and_a_linked_core_is_refused() {
+        let (t, core, _) = files();
+        let none = t.path().join("none.cfg");
+        let id = CoreIdentity::record(&core, &none).unwrap();
+        assert_eq!(id.options_sha256(), None);
+        assert!(id.options_unchanged());
+        std::fs::write(&none, b"x").unwrap();
+        assert!(!id.options_unchanged());
+        let link = t.path().join("link.so");
+        std::os::unix::fs::symlink(&core, &link).unwrap();
+        assert!(CoreIdentity::record(&link, &none).is_err());
+    }
+}
+
+// ---------------- write batch over the link (W1b) ----------------
+
+mod batch_link {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    use super::super::link::{BoundedPipe, Link};
+    use super::super::protocol::{MemoryReply, Status};
+    use crate::cheat_finder::write::{
+        Batch, Canary, SessionIdentity, Value, WriteKind, WriteReply, WriteRequest,
+    };
+    use archivefs_memscan::BackendError;
+
+    const SESSION: &str = "session-0123456789abcdef";
+
+    fn batch() -> Batch {
+        let request = WriteRequest {
+            session: SESSION.into(),
+            address: 0x5c78,
+            value: Value::U8(3),
+            kind: WriteKind::SetOnce,
+        };
+        let identity = SessionIdentity {
+            session: SESSION.into(),
+            system: "zx_spectrum".into(),
+            basename: "meteor".into(),
+            crc32: 0x5f82_7fbc,
+        };
+        let canary = Canary {
+            address: 0,
+            bytes: vec![0xf3, 0xaf, 0x11, 0xff],
+        };
+        Batch::for_test(request, "spectrum-48k-fuse", identity, canary).unwrap()
+    }
+
+    const PAUSED: &str = "GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc\n";
+    const CANARY: &str = "READ_CORE_MEMORY 0 F3 AF 11 FF\n";
+
+    /// A link whose stdout already holds `output`; returns RetroArch's stdin
+    /// end so the test can read exactly what was sent.
+    fn link(output: &str) -> (Link, std::io::PipeReader, std::io::PipeWriter) {
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(output.as_bytes()).unwrap();
+        let pipe = BoundedPipe::new(stdin_w, super::super::link::BATCH_TIMEOUT);
+        (Link::new_bounded(pipe, out_r), stdin_r, out_w)
+    }
+
+    fn good(after_status: &str) -> String {
+        format!(
+            "{PAUSED}{after_status}{CANARY}READ_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 5c78 1\nREAD_CORE_MEMORY 5c78 03\n{PAUSED}"
+        )
+    }
+
+    fn sent(stdin: &mut std::io::PipeReader, len: usize) -> String {
+        let mut buf = vec![0; len];
+        stdin.read_exact(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    /// Counts write calls, to pin "one pipe write".
+    struct Counting(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_batch_is_sent_whole_and_its_six_replies_pass_verify() {
+        let b = batch();
+        let text = b.text().to_string();
+        let (mut l, mut stdin, _out) = link(&good("core noise line\n"));
+        let x = l.exchange_batch(b, Duration::from_secs(2));
+        assert_eq!(sent(&mut stdin, text.len()), text);
+        let r = x.replies.unwrap();
+        assert_eq!(x.raw.len(), 6, "noise is not a reply: {:?}", x.raw);
+        assert_eq!(
+            r.write,
+            WriteReply::Written {
+                address: 0x5c78,
+                count: 1
+            }
+        );
+        assert!(matches!(r.status_before, Status::Content(_)));
+        let ok = x.sent.verify(&r).unwrap();
+        assert_eq!(ok.before, vec![7]);
+        assert!(l.broken().is_none());
+    }
+
+    #[test]
+    fn the_batch_is_one_write_call() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(Counting(calls.clone()), out_r).assume_bounded_for_test();
+        let b = batch();
+        let len = b.text().len();
+        assert!(l.exchange_batch(b, Duration::from_secs(2)).replies.is_ok());
+        assert_eq!(*calls.lock().unwrap(), vec![len]);
+    }
+
+    #[test]
+    fn a_missing_reply_times_out_and_breaks_the_link() {
+        let b = batch();
+        let len = b.text().len();
+        let (mut l, mut stdin, _out) = link(&format!("{PAUSED}{CANARY}"));
+        let x = l.exchange_batch(b, Duration::from_millis(200));
+        assert!(matches!(x.replies, Err(BackendError::Timeout)));
+        assert_eq!(x.raw.len(), 2);
+        assert!(l.broken().is_some());
+        sent(&mut stdin, len);
+        // Nothing more is sent on a broken link.
+        let again = l.exchange_batch(batch(), Duration::from_millis(50));
+        assert!(again.replies.is_err() && again.raw.is_empty());
+        drop(l);
+        let mut rest = Vec::new();
+        stdin.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "sent after the link broke: {rest:?}");
+    }
+
+    #[test]
+    fn stdout_closing_mid_batch_breaks_the_link() {
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(PAUSED.as_bytes()).unwrap();
+        drop(out_w);
+        let mut l = Link::new_bounded(BoundedPipe::new(stdin_w, Duration::from_secs(2)), out_r);
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::NotRunning)));
+        assert_eq!(x.raw.len(), 1);
+        assert!(l.broken().is_some());
+        drop(stdin_r);
+    }
+
+    #[test]
+    fn a_failing_writer_breaks_the_link_and_nothing_is_read() {
+        struct Failing;
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(Failing, out_r).assume_bounded_for_test();
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::Transport(_))));
+        assert!(x.raw.is_empty());
+        assert!(l.broken().is_some());
+    }
+
+    #[test]
+    fn a_reply_out_of_order_or_malformed_breaks_the_link() {
+        for output in [
+            // A read reply where the write reply belongs.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nREAD_CORE_MEMORY 5c78 03\n"),
+            // A write reply with leading zeros is not RetroArch's format.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 05c78 1\n"),
+            // A read reply where the first status belongs.
+            format!("{CANARY}{PAUSED}"),
+            // A status where the last read belongs.
+            format!("{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\nWRITE_CORE_MEMORY 5c78 1\n{PAUSED}"),
+        ] {
+            let (mut l, _stdin, _out) = link(&output);
+            let x = l.exchange_batch(batch(), Duration::from_secs(2));
+            assert!(x.replies.is_err(), "{output}");
+            assert!(l.broken().is_some());
+            assert!(!x.raw.is_empty(), "the bad line is kept: {output}");
+        }
+    }
+
+    #[test]
+    fn a_batch_reply_for_another_address_or_length_breaks_the_link() {
+        // Review S1: parsed but not this batch's, so the link is out of step.
+        for (pre, write, back) in [
+            (
+                "READ_CORE_MEMORY 5c79 07",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07 00",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07",
+                "WRITE_CORE_MEMORY 5c79 1",
+                "READ_CORE_MEMORY 5c78 03",
+            ),
+            (
+                "READ_CORE_MEMORY 5c78 07",
+                "WRITE_CORE_MEMORY 5c78 1",
+                "READ_CORE_MEMORY 5c77 03",
+            ),
+        ] {
+            let (mut l, _stdin, _out) =
+                link(&format!("{PAUSED}{CANARY}{pre}\n{write}\n{back}\n{PAUSED}"));
+            let x = l.exchange_batch(batch(), Duration::from_secs(2));
+            assert!(x.replies.is_err(), "{pre} / {write} / {back}");
+            assert!(l.broken().is_some());
+        }
+        let (mut l, _stdin, _out) = link(&format!("{PAUSED}READ_CORE_MEMORY 1 F3 AF 11 FF\n"));
+        assert!(
+            l.exchange_batch(batch(), Duration::from_secs(2))
+                .replies
+                .is_err()
+        );
+        assert!(l.broken().is_some());
+    }
+
+    #[test]
+    fn version_lines_inside_a_batch_are_kept_as_evidence_and_skipped() {
+        let (mut l, _stdin, _out) = link(&good("1.21.0\n"));
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(x.replies.is_ok());
+        assert_eq!(x.raw.len(), 7);
+        assert_eq!(x.raw[1], "(version line) 1.21.0");
+    }
+
+    #[test]
+    fn a_full_pipe_times_out_the_write_and_breaks_the_link() {
+        // Review S2: nobody reads RetroArch's stdin; the bounded pipe gives
+        // up after its wait instead of blocking the finder.
+        let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let mut filler = BoundedPipe::new(stdin_w.try_clone().unwrap(), Duration::from_millis(1));
+        let chunk = [b'x'; 4096];
+        while filler.write(&chunk).is_ok() {}
+        let (out_r, _out_w) = std::io::pipe().unwrap();
+        let bounded = BoundedPipe::new(stdin_w, Duration::from_millis(150));
+        let mut l = Link::new_bounded(bounded, out_r);
+        let started = std::time::Instant::now();
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(matches!(x.replies, Err(BackendError::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(l.broken().is_some());
+        assert!(x.raw.is_empty());
+        drop(stdin_r);
+    }
+
+    #[test]
+    fn an_unbounded_link_refuses_a_batch_and_sends_nothing() {
+        // FOLLOWUPS 83a: a plain writer is not known to be non-blocking.
+        let (mut stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        out_w.write_all(good("").as_bytes()).unwrap();
+        let mut l = Link::new(stdin_w, out_r);
+        assert!(!l.writes_bounded());
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        assert!(x.replies.is_err() && x.raw.is_empty());
+        // A read session on it is unaffected: the link is not broken.
+        assert!(l.broken().is_none());
+        drop(l);
+        let mut rest = Vec::new();
+        stdin_r.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "sent: {rest:?}");
+    }
+
+    #[test]
+    fn a_bounded_pipe_writes_whole_once_there_is_room() {
+        let (mut stdin_r, stdin_w) = std::io::pipe().unwrap();
+        let mut p = BoundedPipe::new(stdin_w, Duration::from_secs(2));
+        p.write_all(b"GET_STATUS\n").unwrap();
+        p.flush().unwrap();
+        let mut buf = [0u8; 11];
+        stdin_r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"GET_STATUS\n");
+    }
+
+    #[test]
+    fn a_refused_write_is_a_reply_that_verify_rejects() {
+        let (mut l, _stdin, _out) = link(&format!(
+            "{PAUSED}{CANARY}READ_CORE_MEMORY 5c78 07\n\
+             WRITE_CORE_MEMORY 5c78 -1 descriptor data is readonly\n\
+             READ_CORE_MEMORY 5c78 07\n{PAUSED}"
+        ));
+        let x = l.exchange_batch(batch(), Duration::from_secs(2));
+        let r = x.replies.unwrap();
+        assert!(matches!(r.write, WriteReply::Refused { .. }));
+        assert!(matches!(r.read_back, MemoryReply::Bytes { .. }));
+        assert!(x.sent.verify(&r).is_err());
+    }
+
+    #[test]
+    fn a_stray_write_reply_in_a_read_session_is_never_taken_as_another_reply() {
+        // Before W1b a WRITE_CORE_MEMORY line was noise; now it is a reply,
+        // so one arriving where a read reply is expected is out of order.
+        let (mut l, _stdin, _out) = link("WRITE_CORE_MEMORY 5c78 1\n");
+        assert!(l.expect_memory(Duration::from_secs(1), 0x5c78).is_err());
+        assert!(l.broken().is_some());
+    }
+}
+
+// ---------------- W1c: one live write through the real session ----------------
+
+/// W1c (owner 2026-11-27): the whole write path, end to end, on a real
+/// Fuse 48K session in the sandbox: the measured canary binds, a set-once
+/// 16-bit write and its restore go through `FinderSession::write_once`,
+/// refusals send nothing, a failed batch closes the write lock and keeps
+/// evidence, and the options file is unchanged until RetroArch stops.
+/// Spec as for [`live_fuse_session`], plus `evidence_dir=` (absolute).
+#[test]
+#[ignore = "needs RetroArch and a sandbox; see EMUWIZ_FINDER_LIVE_SPEC"]
+fn live_fuse_48k_write_once() {
+    use crate::cheat_finder::kept_log::keep_evidence;
+    use crate::cheat_finder::write::{
+        CoreCheck, Order, SessionState, Value, WriteKind, WriteRequest,
+    };
+    use crate::cheat_finder::write_op::WriteOutcome;
+    const PROFILE: &str = "spectrum-48k-fuse";
+    const ID: &str = "session-0000000000w1c001";
+    let req0 = |address: u32| WriteRequest {
+        session: ID.into(),
+        address,
+        value: Value::U8(1),
+        kind: WriteKind::SetOnce,
+    };
+    let spec =
+        std::fs::read_to_string(std::env::var_os("EMUWIZ_FINDER_LIVE_SPEC").unwrap()).unwrap();
+    let evidence_dir = PathBuf::from(
+        spec.lines()
+            .find_map(|l| l.strip_prefix("evidence_dir="))
+            .expect("evidence_dir="),
+    );
+    let mut session = super::session::FinderSession::start(live_launch()).expect("start");
+    eprintln!("LIVE pid {}", session.pid());
+    let core = session.core_identity().expect("core recorded");
+    assert!(core.core_unchanged() && core.core_hash_unchanged() && core.options_unchanged());
+    eprintln!("LIVE core sha256 {:02x?}", &core.core_sha256()[..8]);
+    session.backend().pause().unwrap();
+    // Before binding, nothing can be written.
+    let early = session.write_once(
+        &req0(0x8000),
+        SessionState::Active,
+        Some(Order::Little),
+        &[],
+        true,
+        Duration::from_secs(2),
+    );
+    assert!(
+        matches!(&early, WriteOutcome::Refused(r) if r.0.contains("not been bound")),
+        "{early:?}"
+    );
+    // `expect=refused`: a machine that is not a 48K Spectrum (e.g. 128K).
+    if spec.lines().any(|l| l == "expect=refused") {
+        let refused = session.write_binding(ID, PROFILE);
+        eprintln!("LIVE binding (expected refused): {refused:?}");
+        let why = refused.unwrap_err();
+        assert!(
+            why.contains("not the machine the profile was measured on")
+                || why.contains("memory size is not the profile's"),
+            "{why}"
+        );
+        assert!(!session.write_lock().is_open());
+        session.backend().resume().unwrap();
+        eprintln!("LIVE stop: {:?}", session.stop());
+        return;
+    }
+    session.write_binding(ID, PROFILE).expect("binding");
+    let identity = session.write_identity().unwrap().clone();
+    eprintln!("LIVE binding {identity:?}");
+    assert_ne!(identity.crc32, 0);
+    assert!(session.write_binding(ID, PROFILE).is_err(), "binds once");
+    let read2 =
+        |s: &mut super::session::FinderSession, a: u64| s.backend().read(a, 2).unwrap().bytes;
+    let req = |address: u32, value: Value, kind: WriteKind| WriteRequest {
+        session: ID.into(),
+        address,
+        value,
+        kind,
+    };
+    let u16le = |v: u16| Value::U16 {
+        value: v,
+        order: Order::Little,
+    };
+    let wait = Duration::from_secs(2);
+    let write = |s: &mut super::session::FinderSession, r: &WriteRequest, paused: bool| {
+        s.write_once(
+            r,
+            SessionState::Active,
+            Some(Order::Little),
+            &[],
+            paused,
+            wait,
+        )
+    };
+    // A caller's freeze tick is refused (B3: the pre-check must not be
+    // skipped by the request's own label), and nothing is written.
+    let before_tick = read2(&mut session, 0x8000);
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(0x4242), WriteKind::FreezeTick),
+        true,
+    );
+    assert!(
+        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("own freeze tick")),
+        "{out:?}"
+    );
+    assert!(session.write_lock().is_open());
+    assert_eq!(read2(&mut session, 0x8000), before_tick);
+    // 1. Set once, paused.
+    let original = read2(&mut session, 0x8000);
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(0x1234), WriteKind::SetOnce),
+        true,
+    );
+    eprintln!("LIVE set-once: {out:?}");
+    let WriteOutcome::Written(ok) = out else {
+        panic!("set-once not written")
+    };
+    assert_eq!(ok.before, original);
+    assert_eq!(read2(&mut session, 0x8000), vec![0x34, 0x12]);
+    // 2. Restore the original value.
+    let back = u16::from_le_bytes([original[0], original[1]]);
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(back), WriteKind::Restore),
+        true,
+    );
+    eprintln!("LIVE restore: {out:?}");
+    assert!(matches!(out, WriteOutcome::Written(_)));
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 3. Refusals (nothing is sent: write_op unit tests check the link;
+    //    here memory is checked): ROM, a page edge, not confirmed paused.
+    let rom0 = read2(&mut session, 0x0000);
+    for (r, paused, why) in [
+        (req(0x0000, Value::U8(0), WriteKind::SetOnce), true, "ROM"),
+        (req(0x7fff, u16le(1), WriteKind::SetOnce), true, "page edge"),
+        (
+            req(0x8000, u16le(1), WriteKind::SetOnce),
+            false,
+            "not paused",
+        ),
+    ] {
+        let out = write(&mut session, &r, paused);
+        eprintln!("LIVE refused ({why}): {out:?}");
+        assert!(matches!(out, WriteOutcome::Refused(_)), "{why}");
+    }
+    assert!(session.write_lock().is_open());
+    assert_eq!(read2(&mut session, 0x0000), rom0);
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 4. One frame step, then writing still works. (FRAMES is not checked:
+    //    Jet Set Willy does not run the ROM's frame interrupt, measured.)
+    let f0 = read2(&mut session, 0x5c78);
+    session.backend().frame_advance().unwrap();
+    let f1 = read2(&mut session, 0x5c78);
+    eprintln!("LIVE FRAMES {f0:02x?} -> {f1:02x?} (not checked)");
+    // 5. The bound CRC is corrupted (test hook), so this is "another
+    //    game": the read-only identity check before the write fails, NOTHING
+    //    is written (a real change, 0x5555, is asked for), the session's
+    //    lock closes for good, the check's replies are kept, and nothing
+    //    more is written. (A failure after the write, the batch's own
+    //    checks, is covered by the write_op unit tests.)
+    session.corrupt_bound_crc_for_test();
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(0x5555), WriteKind::SetOnce),
+        true,
+    );
+    let WriteOutcome::NotVerified { reason, replies } = out else {
+        panic!("not refused by the check: {out:?}")
+    };
+    eprintln!("LIVE identity check failed: {reason}; replies {replies:?}");
+    assert!(reason.contains("not the bound one"), "{reason}");
+    assert!(!session.write_lock().is_open());
+    assert_eq!(read2(&mut session, 0x8000), original, "nothing was written");
+    let text = format!(
+        "identity check failed before a write: {reason}\nreplies:\n  {}\n",
+        replies.join("\n  ")
+    );
+    let kept = keep_evidence(&evidence_dir, ID, &text).expect("evidence kept");
+    eprintln!("LIVE evidence kept: {}", kept.display());
+    let out = write(
+        &mut session,
+        &req(0x8000, u16le(1), WriteKind::SetOnce),
+        true,
+    );
+    eprintln!("LIVE after failure: {out:?}");
+    assert!(
+        matches!(&out, WriteOutcome::Refused(r) if r.0.contains("off for this session")),
+        "{out:?}"
+    );
+    assert_eq!(read2(&mut session, 0x8000), original);
+    // 6. The options file is unchanged until RetroArch stops.
+    assert!(session.core_identity().unwrap().options_unchanged());
+    session.backend().resume().unwrap();
+    let stop = session.stop();
+    eprintln!("LIVE stop: {stop:?}");
+}
+
+#[test]
+fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
+    use super::protocol::parse_load_then_status;
+    let paused = || match parse_status("GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc") {
+        Parsed::Reply(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        parse_load_then_status(
+            "LOAD_STATE_SLOT 0GET_STATUS PAUSED zx_spectrum,meteor,crc32=5f827fbc"
+        ),
+        Parsed::Reply((0, Some(paused())))
+    );
+    assert_eq!(
+        parse_load_then_status("LOAD_STATE_SLOT 12"),
+        Parsed::Reply((12, None))
+    );
+    for bad in [
+        "LOAD_STATE_SLOT ",
+        "LOAD_STATE_SLOT 00",
+        "LOAD_STATE_SLOT 0junk",
+        "LOAD_STATE_SLOT x",
+    ] {
+        assert!(
+            matches!(parse_load_then_status(bad), Parsed::Malformed(_)),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        parse_load_then_status("GET_STATUS PAUSED a,b,crc32=0"),
+        Parsed::NotThisReply
+    );
+    assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
+    assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
 }

@@ -256,6 +256,13 @@ fn identity_of(status: &ContentStatus) -> ContentIdentity {
 impl RetroArchStdinBackend {
     /// Waits for RetroArch to answer, discovers memory, and measures pause
     /// (and, with a [`FrameCheck`], frame stepping). Leaves the game paused.
+    /// The command link, for [`crate::cheat_finder::write_op::write_once`]
+    /// only. A write changes memory behind this backend's search state; the
+    /// search that follows must be told (Phase 2 W2+).
+    pub(crate) fn link_mut(&mut self) -> &mut Link {
+        &mut self.link
+    }
+
     pub fn connect(mut link: Link, options: StdinOptions) -> Result<Self, BackendError> {
         if options.request_cap == 0 || options.discovery.step == 0 {
             return Err(BackendError::Refused(
@@ -481,6 +488,12 @@ impl RetroArchStdinBackend {
 
     fn timeout(&self) -> Duration {
         self.options.reply_timeout
+    }
+
+    /// The content status (paused, system, basename, CRC), for the write
+    /// binding ([`super::session::FinderSession::write_binding`]).
+    pub(crate) fn content_status(&mut self) -> Result<ContentStatus, BackendError> {
+        self.status()
     }
 
     fn status(&mut self) -> Result<ContentStatus, BackendError> {

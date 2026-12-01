@@ -315,6 +315,7 @@ pub(crate) fn trial_systems(
         .filter(|id| {
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
                 || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
+                || archivefs_core::zip_cartridge_stage::is_computer_archive(path, id)
         })
         .filter(|id| has_route(id))
         // A format the system's route explicitly does not start (Amiga IPF
@@ -357,7 +358,12 @@ pub(crate) fn trial_systems(
         .iter()
         .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
         .collect();
-    let only_fitting = zipped.contains(&Some(true));
+    // A home computer's cartridge (`.rom`, `.crt`) shares its extension with
+    // other systems, so it fits without ruling any of them out.
+    let only_fitting = systems.iter().zip(&zipped).any(|((id, _), fits)| {
+        *fits == Some(true)
+            && archivefs_core::zip_cartridge_stage::computer_cartridge_formats(id).is_none()
+    });
     let mut zipped = zipped.into_iter();
     // A zipped cue/bin disc also looks like one cartridge `.bin`: that never
     // displaces the recorded system or one that would mount the disc.
@@ -417,6 +423,7 @@ pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'stat
             .iter()
             .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
         && archive_member_fits(path, system) != Some(true)
+        && !archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(path, system)
         && crate::emulator_setup::prepared_media::for_game(path, Some(system)).is_none())
     .then_some(ARCHIVE_PLAY_NOTE)
 }
@@ -1202,6 +1209,25 @@ mod tests {
         for never in ["Atari2600", "Arcade", "AtariST", "NES"] {
             assert!(!offered.contains(&never), "{never} offered: {offered:?}");
         }
+    }
+
+    /// A 7z whose directory is packed, as 7-Zip writes it: EmuWiz cannot see
+    /// what is inside before Play.
+    #[test]
+    fn an_archive_that_cannot_be_looked_into_rules_no_system_out() {
+        const PC_8801: &str = "NEC PC-8801";
+        let packed: [u8; 41] = [
+            55, 122, 188, 175, 39, 28, 0, 2, 0, 152, 56, 117, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0,
+            0, 0, 0, 0, 22, 59, 168, 46, 23, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Anything.7z");
+        std::fs::write(&path, packed).unwrap();
+        let others = trial_systems(&path, None, &|id| id != PC_8801);
+        assert!(!others.is_empty());
+        let mut offered = trial_systems(&path, None, &|_| true);
+        offered.retain(|id| *id != PC_8801);
+        assert_eq!(offered, others);
     }
 
     /// A Mega Drive-format ROM of `len` bytes with `system` at 0x100.

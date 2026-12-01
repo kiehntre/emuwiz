@@ -193,8 +193,41 @@ pub fn rollback_disc_sets(
 /// a moved file of the set changed since it was moved, or its old place is
 /// taken. Putting the rest back would split the set, so none of it moves.
 /// Linked sets are not held: their Undo only removes links.
-fn disc_sets_to_keep(
+pub(crate) fn disc_sets_to_keep(
     transaction: &RenameTransaction,
+) -> std::collections::BTreeMap<String, String> {
+    disc_sets_to_keep_by(transaction, |entry| {
+        capture_identity(&entry.destination_path)
+            .is_ok_and(|current| identity_matches(&entry.identity, &current))
+    })
+}
+
+/// As [`disc_sets_to_keep`], from file metadata only: no content is read, so
+/// it is quick enough to decide what a page offers. The Undo itself still
+/// compares contents.
+pub(crate) fn disc_sets_to_keep_by_metadata(
+    transaction: &RenameTransaction,
+) -> std::collections::BTreeMap<String, String> {
+    disc_sets_to_keep_by(transaction, |entry| {
+        std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+            let known = &entry.identity;
+            #[cfg(unix)]
+            let same = {
+                use std::os::unix::fs::MetadataExt;
+                now.ino() == known.ino
+                    && now.dev() == known.dev
+                    && now.mtime() == known.modified_unix
+            };
+            #[cfg(not(unix))]
+            let same = true;
+            same && now.is_file() && now.len() == known.size_bytes
+        })
+    })
+}
+
+fn disc_sets_to_keep_by(
+    transaction: &RenameTransaction,
+    unchanged: impl Fn(&super::model::TransactionEntry) -> bool,
 ) -> std::collections::BTreeMap<String, String> {
     let mut held = std::collections::BTreeMap::new();
     for entry in &transaction.entries {
@@ -213,8 +246,7 @@ fn disc_sets_to_keep(
         if held.contains_key(&lead) {
             continue;
         }
-        let unchanged = capture_identity(&entry.destination_path)
-            .is_ok_and(|current| identity_matches(&entry.identity, &current));
+        let unchanged = unchanged(entry);
         let free = matches!(
             std::fs::symlink_metadata(&entry.source_path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -692,7 +724,20 @@ fn rollback_transaction_inner(
     let mut reported = std::collections::BTreeSet::new();
     let mut stopped_by_cancellation = false;
 
-    let held = disc_sets_to_keep(transaction);
+    let mut held = disc_sets_to_keep(transaction);
+    // A set the library could not follow is left whole too, so one such file
+    // never stops the others.
+    for (index, problem) in crate::database::organisation_paths::undo_problems(transaction) {
+        if let Some(lead) =
+            crate::database::organisation_paths::disc_set_of(&transaction.entries[index])
+        {
+            held.entry(lead.clone()).or_insert_with(|| {
+                format!(
+                    "kept with its disc set ({lead}): {problem}; nothing of this set was changed"
+                )
+            });
+        }
+    }
     let in_scope = |entry: &super::model::TransactionEntry| {
         only_sets.is_none_or(|sets| {
             crate::database::organisation_paths::disc_set_of(entry)
@@ -783,8 +828,47 @@ fn rollback_transaction_inner(
             }
         }
 
+        // A refusal here changed nothing: the entry is reported, a set already
+        // started is put together again, and the other games continue.
         let catalogue =
-            crate::database::organisation_paths::begin(&transaction.entries[index], true, false)?;
+            match crate::database::organisation_paths::begin_undo(&transaction.entries[index]) {
+                Ok(catalogue) => catalogue,
+                Err(reason) => {
+                    reported.insert(index);
+                    failed.push((transaction.entries[index].source_path.clone(), reason));
+                    if let Some(lead) = crate::database::organisation_paths::disc_set_of(
+                        &transaction.entries[index],
+                    ) {
+                        stopped_sets.insert(lead.clone());
+                        if only_sets.is_none()
+                            && let Some(back) = reversed_in_set.remove(&lead)
+                        {
+                            roll_forward_set(
+                                transaction,
+                                journal_dir,
+                                &mut fence,
+                                trusted,
+                                &lead,
+                                back,
+                                &mut rolled_back,
+                                &mut reported,
+                                &mut failed,
+                            )?;
+                        }
+                    }
+                    persist(journal_dir, transaction, &mut fence)?;
+                    continue;
+                }
+            };
+        // Sealed with the `RollingBack` checkpoint below, before any change.
+        {
+            use crate::database::organisation_paths::leftover::EXCHANGE_KEY;
+            let noted = &mut transaction.entries[index].unknown;
+            match catalogue.as_ref().and_then(|move_| move_.exchange()) {
+                Some(exchange) => noted.insert(EXCHANGE_KEY.into(), exchange),
+                None => noted.remove(EXCHANGE_KEY),
+            };
+        }
         // A hard link is removed through a private quarantine. Its names are
         // sealed into the journal with the `RollingBack` checkpoint, before any
         // filesystem change, so an interrupted removal can always be found and

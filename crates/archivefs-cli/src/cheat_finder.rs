@@ -45,9 +45,12 @@ Options for probe and find:
   --scratch-parent <dir> where the session folder goes (default: the EmuWiz cache)
   --blind                diagnostic: use no frame counter, so steps are unverified
 
-The game file is only read: the finder runs a copy. It never writes game
-memory, freezes values, or loads or saves states. Results are addresses
-only, not cheats. Type help at finder> for the search commands.";
+The game file is only read: the finder runs a copy. It never freezes values,
+or loads or saves states. On a Spectrum 48K (Fuse) find session it can change
+one value at a time while the game is paused (set, restore, undo-write), each
+change checked before and read back after; anything changed is put back
+before the game closes. Saved cheats (save, saved, apply) are never applied
+by themselves. Type help at finder> for the commands.";
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -658,9 +661,19 @@ fn interactive(run: &mut FinderRun, json: bool) {
                 say("The game has stopped running; closing the session.");
                 return;
             }
-            match lines.recv_timeout(STOP_POLL) {
+            // W3: a held value is written again between lines, never
+            // while a command runs.
+            let wait = run.tick_due().map_or(STOP_POLL, |d| d.min(STOP_POLL));
+            match lines.recv_timeout(wait) {
                 Ok(line) => break line,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(notice) = run.tick() {
+                        say("");
+                        print(&notice, json);
+                        let _ = write!(std::io::stdout(), "finder> ");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break None,
             }
         };
