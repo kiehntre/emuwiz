@@ -5102,7 +5102,7 @@ fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
             .ok()
             .and_then(|file| zip_open::open_zip(file).ok())
             .is_some_and(|archive| {
-                archive.len() > 0
+                !archive.is_empty()
                     && archive.file_names().all(|name| {
                         name.is_ok_and(|name| {
                             Path::new(name.as_ref())

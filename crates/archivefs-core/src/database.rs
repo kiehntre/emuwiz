@@ -22101,7 +22101,7 @@ echo "$out"
         write_archive_file(&source, "[BIOS] Damaged.zip", b"not a zip");
         let other = root.join("Sega - Master System");
         zip_fixture(&other, "[BIOS] Console.zip", "Bios.rom", b"rom");
-        let mut database = Database::open_or_create(&root.join("library.sqlite3")).unwrap();
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         for folder in [&source, &other] {
             let config = config_for(folder, &root.join("mount"));
             scan_and_persist(&mut database, &config, "initial").unwrap();

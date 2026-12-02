@@ -294,7 +294,7 @@ mod tests {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Game (Europe).zip");
-        let mut shows = |disks: &[(&str, Vec<u8>)]| {
+        let shows = |disks: &[(&str, Vec<u8>)]| {
             let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
             for (name, bytes) in disks {
                 zip.start_file(*name, zip::write::SimpleFileOptions::default())
