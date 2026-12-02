@@ -106,6 +106,31 @@ fn several_discs_none_and_bad_structure_are_refused() {
     }
 }
 
+/// A double-sided image keeps side 0's track 1 at physical track 2, so a
+/// file there is present only once the image reaches that far.
+#[test]
+fn a_cut_short_double_sided_disc_is_refused() {
+    // Only the catalogue: `!BOOT` at sector 2 has no data.
+    let mut bare = standard();
+    bare.truncate(2 * SECTOR);
+    let file = zip(&[("a.dsd", &bare)]);
+    assert!(read_disc(file.path()).unwrap_err().contains("cut short"));
+
+    // `!BOOT` at logical sector 10 (side 0, track 1).
+    let mut far = disc(&[("!BOOT", '$', 0xffff)], 3);
+    far[SECTOR + 8 + 7] = 10;
+    let mut single_length = far.clone();
+    single_length.resize(11 * SECTOR, 0);
+    let file = zip(&[("a.dsd", &single_length)]);
+    assert!(read_disc(file.path()).unwrap_err().contains("cut short"));
+    let file = zip(&[("a.ssd", &single_length)]);
+    assert!(read_disc(file.path()).unwrap().starts_itself());
+    let mut interleaved = far;
+    interleaved.resize(21 * SECTOR, 0);
+    let file = zip(&[("a.dsd", &interleaved)]);
+    assert!(read_disc(file.path()).unwrap().starts_itself());
+}
+
 #[test]
 fn an_oversized_member_is_refused() {
     let mut bytes = standard();

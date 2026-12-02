@@ -128,6 +128,8 @@ impl Disc {
     }
 }
 
+const SECTORS_PER_TRACK: usize = 10;
+
 /// Strict Acorn DFS catalogue check that, unlike [`crate::disk_format`]'s
 /// full-size one, accepts images trimmed after their last used sector (the
 /// usual form of a distributed `.ssd`).
@@ -165,10 +167,22 @@ fn parse_catalogue(bytes: &[u8], kind: DiscKind) -> Result<(String, u8, Vec<Disc
         if start < 2 || end > sectors {
             return Err(invalid("a file lies outside the disc"));
         }
-        // A single side is stored in order, so its data must really be there.
-        // (Some trimmed images lose only the last sector's padding.)
-        if kind == DiscKind::Ssd && start * SECTOR + length > bytes.len() {
-            return Err(invalid("the image is cut short"));
+        // The file's data must really be there. (Some trimmed images lose
+        // only the last sector's padding.) A double-sided image interleaves
+        // the sides track by track, so side 0's track `t` is stored at
+        // physical track `2t`; its last byte is checked where it is stored.
+        if length > 0 {
+            let last = start * SECTOR + length - 1;
+            let sector = last / SECTOR;
+            let stored = match kind {
+                DiscKind::Ssd => sector,
+                DiscKind::Dsd => {
+                    sector / SECTORS_PER_TRACK * 2 * SECTORS_PER_TRACK + sector % SECTORS_PER_TRACK
+                }
+            };
+            if stored * SECTOR + last % SECTOR >= bytes.len() {
+                return Err(invalid("the image is cut short"));
+            }
         }
         files.push(DiscFile {
             directory: char::from(directory),
