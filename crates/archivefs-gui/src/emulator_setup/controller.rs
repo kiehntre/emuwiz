@@ -19,12 +19,23 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_loose_content_ref(
         &self,
         path: &Path,
-    ) -> Option<archivefs_core::launch::LaunchContentRef> {
-        let (row_path, kind) = self.catalogued_loose_content.as_ref()?;
-        if row_path != path || !super::catalogued_content_shape_ok(*kind, path) {
-            return None;
+    ) -> super::media_checks::Checked<Option<archivefs_core::launch::LaunchContentRef>> {
+        use super::media_checks::{self, Checked};
+        match self.catalogued_loose_content.as_ref() {
+            // Not "no content" while the file's kind is still being read.
+            // A file that cannot be read has no runnable content, as before.
+            Some((row_path, kind)) if row_path == path => match media_checks::facts(path) {
+                Checked::Checking => Checked::Checking,
+                Checked::Failed(_) => Checked::Known(None),
+                // Gone, or not a file: nothing to run.
+                Checked::Known(None) => Checked::Known(None),
+                Checked::Known(Some(_)) if super::catalogued_content_shape_ok(*kind, path) => {
+                    media_checks::loose_content(*kind, path)
+                }
+                Checked::Known(Some(_)) => Checked::Known(None),
+            },
+            _ => Checked::Known(None),
         }
-        archivefs_core::launch::launch_content_ref_for_unmounted(*kind, path)
     }
 
     /// Whether `path` is a catalogued `arcade_set_directory`. The page's own

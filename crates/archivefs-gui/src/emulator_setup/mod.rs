@@ -31,6 +31,7 @@ pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
+pub(crate) mod media_checks;
 pub(crate) mod mesen;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
@@ -52,9 +53,11 @@ pub(crate) fn catalogued_content_shape_ok(
     kind: archivefs_core::ArchiveKind,
     path: &std::path::Path,
 ) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_file() || (kind == archivefs_core::ArchiveKind::ArcadeSetDirectory && meta.is_dir())
-    })
+    matches!(
+        media_checks::facts(path),
+        media_checks::Checked::Known(Some(facts)) if facts.is_file
+            || (kind == archivefs_core::ArchiveKind::ArcadeSetDirectory && facts.is_dir)
+    )
 }
 
 #[allow(unused_imports)]

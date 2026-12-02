@@ -332,14 +332,14 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::Mounts.purpose(),
         safety: ToolSafety::AsksFirst,
     });
-    // Reads cards and writes only new files in EmuWiz's own folders; no
-    // card, save or game file is ever changed from this page.
+    // Replaces or puts back a whole memory card only after a preview and
+    // confirmation, with a backup and Undo; everything else is a new file.
     let mut saves = group("Saves", &[S::SavesStates, S::Saves]);
     saves.tools.push(Tool {
         route: Route::Tool(ToolPage::SaveManager),
         title: ToolPage::SaveManager.title(),
         purpose: ToolPage::SaveManager.purpose(),
-        safety: ToolSafety::LookingOnly,
+        safety: ToolSafety::AsksFirst,
     });
     saves.tools.push(Tool {
         route: Route::Tool(ToolPage::MemoryCards),
