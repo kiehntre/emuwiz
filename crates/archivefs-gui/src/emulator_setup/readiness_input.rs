@@ -529,15 +529,12 @@ impl ReadinessSources<'_> {
                 },
             );
         }
-        // BBC Micro discs start in beebjit whenever the lane above settled the
-        // system: a verified match, the person's choice, or a one-time try.
+        // BBC Micro discs start in beebjit whenever the system is settled: a
+        // canonical identity from the game's identity report, or the lane
+        // above (a verified match, the person's choice, or a one-time try).
         // A folder name alone never reaches this (the Electron shares DFS).
-        if let Some(basis) = identity_unverified
-            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
-                &identity_status
-            && resolved.platform_id == archivefs_core::launch::beebjit::PLATFORM_ID
-            && let Some(path) = focused
-            && archivefs_core::launch::beebjit::is_candidate_path(path)
+        if let Some(path) = focused
+            && let Some(basis) = bbc_route_basis(identity_unverified, &identity_status, path)
         {
             return LaunchReadinessInput::Bbc(
                 crate::emulator_setup::beebjit::Controller::snapshot(
@@ -2131,6 +2128,27 @@ fn apply_mame_set_content(
     content.provenance = "verified MAME logical-set directory from the persisted DAT join".into();
 }
 
+/// Why a BBC Micro disc may start in beebjit, if it may. A canonical BBC
+/// identity that was already resolved before the unverified lane (from the
+/// saved identity report) is itself verification; the lane's own basis
+/// applies otherwise.
+fn bbc_route_basis(
+    identity_unverified: Option<crate::emulator_setup::unverified_media::SystemBasis>,
+    identity_status: &archivefs_core::launch::CanonicalIdentityStatus,
+    path: &std::path::Path,
+) -> Option<crate::emulator_setup::unverified_media::SystemBasis> {
+    let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) = identity_status
+    else {
+        return None;
+    };
+    (resolved.platform_id == archivefs_core::launch::beebjit::PLATFORM_ID
+        && archivefs_core::launch::beebjit::is_candidate_path(path))
+    .then(|| {
+        identity_unverified
+            .unwrap_or(crate::emulator_setup::unverified_media::SystemBasis::Verified)
+    })
+}
+
 #[cfg(test)]
 mod identity_reason_tests {
     use super::identity_unknown_reason;
@@ -2699,5 +2717,55 @@ mod arcade_set_shape_tests {
             &dir.join("19xx.zip")
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bbc_route_tests {
+    use super::bbc_route_basis;
+    use crate::emulator_setup::unverified_media::SystemBasis;
+    use archivefs_core::launch::{CanonicalIdentityStatus, ResolvedIdentity};
+    use std::path::Path;
+
+    fn resolved(platform: &str) -> CanonicalIdentityStatus {
+        CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: platform.into(),
+            game_key: "Chuckie Egg (1983)(A&F)".into(),
+        })
+    }
+
+    /// Codex review on #602: a disc with a canonical BBC identity from its
+    /// saved identity report never went through the unverified lane, so it
+    /// had no lane basis and was offered no beebjit Play.
+    #[test]
+    fn an_already_identified_bbc_disc_still_starts_in_beebjit() {
+        let bbc = archivefs_core::launch::beebjit::PLATFORM_ID;
+        let disc = Path::new("/games/Chuckie Egg.ssd");
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), disc),
+            Some(SystemBasis::Verified)
+        );
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.zip")),
+            Some(SystemBasis::Verified)
+        );
+        // The lane's own basis is kept, so a try is still shown as a try.
+        assert_eq!(
+            bbc_route_basis(Some(SystemBasis::Trial), &resolved(bbc), disc),
+            Some(SystemBasis::Trial)
+        );
+        // Nothing else reaches beebjit.
+        assert_eq!(
+            bbc_route_basis(None, &resolved("Acorn Electron"), disc),
+            None
+        );
+        assert_eq!(
+            bbc_route_basis(None, &CanonicalIdentityStatus::Unknown, disc),
+            None
+        );
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.uef")),
+            None
+        );
     }
 }
