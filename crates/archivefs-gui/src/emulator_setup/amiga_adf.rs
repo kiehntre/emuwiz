@@ -25,11 +25,17 @@ use std::time::{Duration, Instant, SystemTime};
 /// How long a plan-time identity is reused for the same unchanged files.
 const IDENTITY_REUSE: Duration = Duration::from_secs(10);
 
-pub(crate) struct AdfLaunchInputs {
+#[derive(Clone)]
+pub(crate) struct AdfLaunchInputs<R = FsUaeAdfLaunchRequest> {
     pub(crate) identity: CanonicalIdentityStatus,
     pub(crate) profiles: Vec<StandaloneProfileInput>,
-    pub(crate) requests: Vec<(String, String, FsUaeAdfLaunchRequest)>,
+    pub(crate) requests: Vec<(String, String, R)>,
 }
+
+/// The FS-UAE inputs for a zipped Amiga IPF disk set.
+pub(crate) type IpfZipLaunchInputs =
+    AdfLaunchInputs<archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest>;
+type CachedIpfZip = (PathBuf, String, Stamp, Instant, Option<IpfZipLaunchInputs>);
 
 type Stamp = Vec<Option<(u64, SystemTime)>>;
 /// The ADF, its file stamps, when it was checked, and what was found.
@@ -41,6 +47,7 @@ type CachedMedia = (PathBuf, Stamp, Instant, Option<LocalAdfMedia>);
 thread_local! {
     static IDENTITY: RefCell<Option<CachedIdentity>> = const { RefCell::new(None) };
     static MEDIA: RefCell<Option<CachedMedia>> = const { RefCell::new(None) };
+    static IPF_ZIP: RefCell<Option<CachedIpfZip>> = const { RefCell::new(None) };
 }
 
 fn stamp(paths: &[&Path]) -> Stamp {
@@ -172,13 +179,72 @@ pub(crate) fn inputs_for(
     })
 }
 
-fn collect(
+/// FS-UAE as a per-game alternative to RetroArch PUAE for a zipped Amiga
+/// IPF disk set (owner decision 2026-12-02). Offered only once the
+/// unverified lane has settled the game as Amiga under its own content key,
+/// and only for a ZIP whose disks name the Amiga. Profile discovery and the
+/// plugin check are reused briefly for the same unchanged ZIP; core
+/// re-checks everything at click time.
+pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchInputs> {
+    if !zip
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        || !archivefs_core::launch::unverified_media::is_unverified_key(game_key)
+        || archivefs_core::launch::unverified_media::media_system_evidence_cached(zip, "Amiga")
+            != archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees
+    {
+        return None;
+    }
+    let now = stamp(&[zip]);
+    IPF_ZIP.with(|cache| {
+        if let Some((cached, key, at_stamp, at, inputs)) = cache.borrow().as_ref()
+            && cached == zip
+            && key == game_key
+            && *at_stamp == now
+            && at.elapsed() < IDENTITY_REUSE
+        {
+            return inputs.clone();
+        }
+        let inputs = fresh_ipf_zip_inputs(zip, game_key);
+        *cache.borrow_mut() = Some((
+            zip.to_path_buf(),
+            game_key.to_string(),
+            now,
+            Instant::now(),
+            inputs.clone(),
+        ));
+        inputs
+    })
+}
+
+fn fresh_ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchInputs> {
+    let roots = AmigaProfileDiscoveryRoots::from_environment()?;
+    let states_root = archivefs_core::launch::fsuae_ipf_zip::default_states_root()?;
+    let inputs = collect(
+        CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
+            platform_id: "Amiga".into(),
+            game_key: game_key.into(),
+        }),
+        &roots,
+        |profile| {
+            archivefs_core::launch::fsuae_ipf_zip::build_fsuae_ipf_zip_request(
+                zip,
+                game_key,
+                profile,
+                &roots,
+                states_root.clone(),
+            )
+        },
+    );
+    (!inputs.profiles.is_empty()).then_some(inputs)
+}
+
+fn collect<R, E>(
     status: CanonicalIdentityStatus,
     roots: &AmigaProfileDiscoveryRoots,
-    build: impl Fn(
-        &archivefs_core::patch_manager::AmigaProfile,
-    ) -> Result<FsUaeAdfLaunchRequest, FsUaeAdfLaunchError>,
-) -> AdfLaunchInputs {
+    build: impl Fn(&archivefs_core::patch_manager::AmigaProfile) -> Result<R, E>,
+) -> AdfLaunchInputs<R> {
     let mut profiles = Vec::new();
     let mut requests = Vec::new();
     for profile in discover_amiga_profiles(roots).profiles {

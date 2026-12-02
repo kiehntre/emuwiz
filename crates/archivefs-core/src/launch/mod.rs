@@ -116,6 +116,7 @@ pub mod flycast_execution;
 pub mod flycast_gdi_readiness;
 pub mod fsuae_adf;
 pub mod fsuae_adf_local;
+pub mod fsuae_ipf_zip;
 pub mod fsuae_command;
 pub mod fsuae_execution;
 pub mod fuse_command;

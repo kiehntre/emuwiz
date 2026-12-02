@@ -12,7 +12,7 @@ use archivefs_core::launch::launch_choice::{
     self as core_choice, LaunchChoiceInputs, LaunchChoiceSource, LaunchOnceChoice,
     LaunchPreference, LaunchPreferenceScope,
 };
-use archivefs_core::launch::{LaunchCandidate, LaunchPlan};
+use archivefs_core::launch::{LaunchCandidate, LaunchPlan, LaunchTarget};
 use eframe::egui;
 
 /// Saved preferences (or why they could not be read) plus the unsaved
@@ -175,6 +175,21 @@ pub(super) fn show_controls(
     let option_id = core_choice::launch_option_id(&candidate.target);
     let chosen = core_choice::chosen_source(plan, candidate, state.inputs());
     let mut action = None;
+    // A demonstrated save-state problem in RetroArch PUAE that FS-UAE does
+    // not have: shown on the FS-UAE card as a recommendation, never applied
+    // by itself (the person still chooses).
+    if platform_id == "Amiga"
+        && matches!(
+            candidate.target,
+            LaunchTarget::Standalone {
+                adapter_id: "fsuae",
+                ..
+            }
+        )
+        && let Some(note) = archivefs_core::launch::fsuae_ipf_zip::save_state_note(game_key)
+    {
+        ui.label(egui::RichText::new(format!("Recommended: {note}")).small());
+    }
     ui.horizontal_wrapped(|ui| {
         if let Some(source) = chosen {
             ui.label(egui::RichText::new(source_label(source, platform_id)).strong());

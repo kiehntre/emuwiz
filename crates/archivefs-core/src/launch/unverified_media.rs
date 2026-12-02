@@ -38,6 +38,15 @@ pub fn is_unverified_key(game_key: &str) -> bool {
     game_key.starts_with(UNVERIFIED_KEY_PREFIX)
 }
 
+/// The content part of an `unverified:<name>:<digest>` key: the same for
+/// the same bytes whatever the file is called, so a rename or move keeps
+/// anything stored by it. `None` for any other key.
+pub fn unverified_content_digest(game_key: &str) -> Option<&str> {
+    let rest = game_key.strip_prefix(UNVERIFIED_KEY_PREFIX)?;
+    let digest = rest.rsplit(':').next()?;
+    (digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
 /// Readiness-time identity, cached by (path, size, mtime) so rebuilding the
 /// plan never re-reads the file. Preflight and spawn use [`zx_tape_identity_fresh`].
 pub fn zx_tape_identity(path: &Path) -> Option<ResolvedIdentity> {
