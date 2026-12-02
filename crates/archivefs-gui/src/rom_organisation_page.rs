@@ -1399,6 +1399,16 @@ impl RomOrganisationPageState {
             &master_root,
         ) {
             Ok(outcome) => {
+                // RetroArch playlists follow what this Undo put back. Never
+                // part of the Undo: a playlist failure is only reported.
+                let playlists = {
+                    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                    follow::follow_in_home(
+                        home.as_deref(),
+                        &follow::undone_moves(&before, &transaction),
+                    )
+                };
                 let dirs = outcome.directories_removed.len();
                 // Complete only when the engine and the journal agree.
                 let fully = matches!(
@@ -1433,6 +1443,10 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
+                if let (Some(line), Some(message)) = (&playlists, self.result_message.as_mut()) {
+                    message.push(' ');
+                    message.push_str(line);
+                }
                 if fully {
                     self.last_rollback = Some(transaction);
                     self.plan = None;

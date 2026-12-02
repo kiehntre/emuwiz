@@ -311,6 +311,16 @@ impl State {
                 &saves,
             )
         });
+        // RetroArch playlists follow the renamed game. Never part of the
+        // rename: a playlist that cannot be updated is only reported.
+        let playlists = result.as_ref().ok().and_then(|outcome| {
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+            let home = (!cfg!(test)).then(follow::home_folder).flatten();
+            follow::follow_in_home(
+                home.as_deref(),
+                &follow::applied_moves(&outcome.transaction),
+            )
+        });
         let renamed = result.is_ok();
         self.romm_line = None;
         self.renamed =
@@ -333,8 +343,12 @@ impl State {
             "RomM picks up the new file at its next scan of this system; it keeps its current title (RomM is only read)."
         };
         self.outcome = Some(result.map(|_| {
+            let playlists = playlists
+                .as_deref()
+                .map(|line| format!(" {line}"))
+                .unwrap_or_default();
             format!(
-                "Renamed to {}{saves}. Undo is in History. {romm}",
+                "Renamed to {}{saves}. Undo is in History. {romm}{playlists}",
                 preview.new_file_name
             )
         }));

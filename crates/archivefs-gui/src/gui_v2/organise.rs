@@ -447,10 +447,18 @@ impl State {
         };
         let mut restored = 0;
         let mut problems = Vec::new();
+        // What this Undo put back, for RetroArch's playlists.
+        let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         // Folder moves ran last, so they are undone first.
         for mut record in std::mem::take(&mut self.applied_folders).into_iter().rev() {
             match folder_move::undo(&mut record, &journal) {
-                Ok(()) => restored += 1,
+                Ok(()) => {
+                    restored += 1;
+                    if follow::is_back(&record.destination, &record.source) {
+                        back.insert(record.destination.clone(), record.source.clone());
+                    }
+                }
                 Err(why) => problems.push(format!("{}: {why}", record.destination.display())),
             }
         }
@@ -461,6 +469,7 @@ impl State {
                 .iter()
                 .filter(|e| e.state == EntryState::Applied)
                 .count();
+            let before = transaction.clone();
             use archivefs_core::dat::rename_apply::RollbackResult;
             match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
                 &mut transaction,
@@ -491,17 +500,23 @@ impl State {
                 },
                 Err(error) => problems.push(error),
             }
+            back.extend(follow::undone_moves(&before, &transaction));
         }
+        // Never part of the Undo: a playlist failure is only reported.
+        let home = (!cfg!(test)).then(follow::home_folder).flatten();
+        let playlists = follow::follow_in_home(home.as_deref(), &back)
+            .map(|line| format!(" {line}"))
+            .unwrap_or_default();
         self.library_changed = true;
         // An Undo that failed part-way leaves a record open: read it again.
         self.pending_folder_moves = None;
         self.undo_message = Some(if problems.is_empty() {
             format!(
-                "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system."
+                "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system.{playlists}"
             )
         } else {
             format!(
-                "Undo reversed {restored} move(s); some need History: {}",
+                "Undo reversed {restored} move(s); some need History: {}.{playlists}",
                 problems.join("; ")
             )
         });
