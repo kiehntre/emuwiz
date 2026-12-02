@@ -1,0 +1,1 @@
+{"backend": "mGBA GDB", "pattern_at_hw_address": true, "u16_counter_found": true, "candidates": 3, "write_seen_by_game": true, "hit_by_write_watch": ["OK", "T05watch:03000110;", 134217984]}
