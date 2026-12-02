@@ -96,7 +96,7 @@ pub fn audit_chd_tracks(
             if !container.fingerprint.describes_open(&file) {
                 return unread(AuditVerdict::NoUsableEvidence);
             }
-            let observed = match verify_open_chd_with(path, file, &[], cancel, &mut |_| {}) {
+            let observed = match verify_open_chd_with(file, &[], cancel, &mut |_| {}) {
                 Ok(report) => report
                     .tracks
                     .into_iter()

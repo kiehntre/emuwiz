@@ -323,15 +323,13 @@ pub fn verify_chd_file_with(
     progress: &mut dyn FnMut(ChdVerifyProgress),
 ) -> Result<ChdRedumpReport, ChdRedumpError> {
     let file = File::open(path).map_err(|error| ChdRedumpError::Io(error.to_string()))?;
-    verify_open_chd_with(path, file, expected, cancel, progress)
+    verify_open_chd_with(file, expected, cancel, progress)
 }
 
 /// [`verify_chd_file_with`] reading everything (track list and sectors) from
 /// `file`, already open: a caller that has checked the handle is the object
-/// it fingerprinted gets that object's tracks. `path` is only named in
-/// messages.
+/// it fingerprinted gets that object's tracks.
 pub fn verify_open_chd_with(
-    path: &Path,
     file: File,
     expected: &[ExpectedTrack],
     cancel: &AtomicBool,
