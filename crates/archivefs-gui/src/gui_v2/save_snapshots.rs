@@ -17,14 +17,13 @@ use crate::ui::{
     components::{StatusTone, status_badge},
     theme,
 };
+use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
-    persistent_state_inventory::{
-        PersistentStateRecord, PersistentStateType, StateEmulator, StatePathOrigin,
-    },
+    persistent_state_inventory::{PersistentStateRecord, PersistentStateType, StateEmulator},
     save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreConflict,
-        SaveSnapshotError, SaveSnapshotRequest,
+        SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
         history::{
             SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, create_snapshot_observed,
             history_for_location, list_snapshots, nearest_existing_directory,
@@ -196,28 +195,12 @@ fn sram_target(
 }
 
 /// The snapshot location for a live record, keyed by its emulator profile.
+/// Shared with Cheat Finder's pre-cheat protection, so both name it alike.
 pub(super) fn save_location(
     record: &PersistentStateRecord,
     artifact_type: SaveArtifactType,
 ) -> SaveLocation {
-    SaveLocation {
-        path: record.path.clone(),
-        emulator: Some(record.emulator.as_str().to_string()),
-        profile: record
-            .selected_installation
-            .as_ref()
-            .map(|installation| installation.installation_id.clone())
-            .or_else(|| record.slot_profile_account.clone()),
-        artifact_type,
-        provenance: match record.source_path_origin {
-            StatePathOrigin::Configured | StatePathOrigin::ExplicitCustom => {
-                SaveProvenance::ConfiguredPath
-            }
-            StatePathOrigin::Native | StatePathOrigin::Flatpak | StatePathOrigin::Portable => {
-                SaveProvenance::EmulatorProfile
-            }
-        },
-    }
+    archivefs_core::save_library::pre_cheat::location_for(record, artifact_type)
 }
 
 /// Worker: list, verify and compare snapshots and observe emulator closure.
@@ -501,6 +484,9 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
                 _ => ("Verified", StatusTone::Success),
             };
             status_badge(ui, label, tone);
+            if is_pre_cheat(&entry.snapshot) {
+                status_badge(ui, PRE_CHEAT_BADGE, StatusTone::Info);
+            }
         });
         ui.label(freshness_label(entry.freshness));
         for conflict in &entry.compatibility_conflicts {
@@ -544,7 +530,7 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
             clicked = ui
                 .add_enabled(
                     enabled && entry.compatible(),
-                    egui::Button::new("Preview restore…"),
+                    egui::Button::new(restore_button_text(&entry.snapshot)),
                 )
                 .on_hover_text(
                     "Shows exactly what would change. Nothing is written until you confirm.",
@@ -553,6 +539,18 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
         }
     });
     clicked
+}
+
+/// Shown on a snapshot EmuWiz kept before cheats were switched on.
+pub(super) const PRE_CHEAT_BADGE: &str = "Before cheats";
+
+/// The restore button's words: a pre-cheat snapshot says what it brings back.
+pub(super) fn restore_button_text(snapshot: &SaveSnapshot) -> &'static str {
+    if is_pre_cheat(snapshot) {
+        "Restore pre-cheat save…"
+    } else {
+        "Preview restore…"
+    }
 }
 
 pub(super) fn freshness_label(freshness: SnapshotFreshness) -> &'static str {
