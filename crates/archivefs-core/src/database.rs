@@ -98,6 +98,9 @@ mod amiga_adf_identity;
 #[path = "database/amiga_adf_identity_tests.rs"]
 mod amiga_adf_identity_tests;
 #[cfg(test)]
+#[path = "database/chd_redump_tests.rs"]
+mod chd_redump_tests;
+#[cfg(test)]
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
