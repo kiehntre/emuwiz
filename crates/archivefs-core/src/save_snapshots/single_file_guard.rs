@@ -25,7 +25,7 @@
 
 use super::{
     SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestoreError, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot, StateCompatibility,
+    SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot, StateRestoreGate,
     apply_single_file_restore_gated, apply_state_restore_gated,
     build_single_file_restore_preflight, build_state_restore_preflight, history::closure_binding,
     history::snapshot_closure_supported, undo_single_file_restore_gated,
@@ -157,31 +157,25 @@ pub fn restore_single_file_guarded(
 }
 
 /// [`restore_single_file_guarded`] for a save state, under exactly the same
-/// proof of closure. `compatibility` is decided by the caller now, from the
-/// state's recorded origin and the emulator that would load it; anything but
-/// `Same` refuses and the state stays as it is.
+/// proof of closure. `gate` carries the compatibility the caller decided now,
+/// from the state's recorded origin and the emulator that would load it, and
+/// whether the person chose Try restore; an incompatible state, or an unknown
+/// one without Try restore, refuses and the state stays as it is.
 pub fn restore_state_guarded(
     snapshot: &SaveSnapshot,
     confirmed: &SaveRestorePreflight,
-    compatibility: &StateCompatibility,
+    gate: &StateRestoreGate,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
     options: &SaveRestoreApplyOptions,
 ) -> Result<GuardedRestore, SaveRestoreError> {
-    restore_guarded(
-        snapshot,
-        confirmed,
-        Some(compatibility),
-        emulator,
-        observer,
-        options,
-    )
+    restore_guarded(snapshot, confirmed, Some(gate), emulator, observer, options)
 }
 
 fn restore_guarded(
     snapshot: &SaveSnapshot,
     confirmed: &SaveRestorePreflight,
-    state: Option<&StateCompatibility>,
+    state: Option<&StateRestoreGate>,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
     options: &SaveRestoreApplyOptions,
@@ -192,12 +186,9 @@ fn restore_guarded(
         None => {
             build_single_file_restore_preflight(snapshot, &confirmed.target_binding, window.before)
         }
-        Some(compatibility) => build_state_restore_preflight(
-            snapshot,
-            &confirmed.target_binding,
-            window.before,
-            compatibility,
-        ),
+        Some(gate) => {
+            build_state_restore_preflight(snapshot, &confirmed.target_binding, window.before, gate)
+        }
     };
     if fresh.snapshot_sha256 != confirmed.snapshot_sha256 {
         return Err(SaveRestoreError::Refused(
@@ -215,9 +206,7 @@ fn restore_guarded(
     let still = || window.still_closed();
     let result = match state {
         None => apply_single_file_restore_gated(snapshot, &fresh, options, &still)?,
-        Some(compatibility) => {
-            apply_state_restore_gated(snapshot, &fresh, compatibility, options, &still)?
-        }
+        Some(gate) => apply_state_restore_gated(snapshot, &fresh, gate, options, &still)?,
     };
     // A write that landed after publication shows as different bytes: report
     // it too, whatever the scan says.

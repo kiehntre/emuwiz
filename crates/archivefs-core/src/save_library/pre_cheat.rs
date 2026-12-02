@@ -15,7 +15,6 @@ use crate::persistent_state_inventory::{
     PersistentStateInventory, PersistentStateRecord, PersistentStateRoot, StateEmulator,
     StateInstallation, StatePathOrigin,
 };
-use crate::save_library::state_origin::{self, StateOrigin};
 use crate::save_library::storage::{Guard, Storage};
 use crate::save_snapshots::history::{
     SnapshotFreshness, SnapshotHistoryEntry, create_snapshot_observed, history_for_location,
@@ -31,9 +30,8 @@ use crate::save_snapshots::tree_restore::safety::{
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
     SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveSnapshotError,
-    SaveSnapshotRequest, SaveTargetBinding, StateCompatibility,
-    build_single_file_restore_preflight, build_state_restore_preflight,
-    default_single_file_restore_roots,
+    SaveSnapshotRequest, SaveTargetBinding, StateRestoreGate, build_single_file_restore_preflight,
+    build_state_restore_preflight, default_single_file_restore_roots,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -221,41 +219,6 @@ pub fn protect(
     root: &Path,
     guard: &Guard,
     observer: &dyn QuiescenceProvider,
-    origin: Option<&StateOrigin>,
-) -> Result<Protection, String> {
-    let protection = protect_save(
-        emulator,
-        location,
-        game_identity,
-        platform,
-        root,
-        guard,
-        observer,
-    )?;
-    // A state records what made it, once, for exactly its bytes.
-    if location.artifact_type == SaveArtifactType::SaveState
-        && let (Some(origin), Some(snapshot)) = (origin, protection.snapshot())
-        && state_origin::recorded_for_snapshot(snapshot).is_none()
-    {
-        state_origin::record_for_snapshot(snapshot, origin, now_seconds())?;
-    }
-    Ok(protection)
-}
-
-fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-fn protect_save(
-    emulator: StateEmulator,
-    location: &SaveLocation,
-    game_identity: &str,
-    platform: Option<String>,
-    root: &Path,
-    guard: &Guard,
-    observer: &dyn QuiescenceProvider,
 ) -> Result<Protection, String> {
     // Decided from the mount table before the save itself is touched.
     let place = guard.place(&location.path);
@@ -325,32 +288,22 @@ fn newest_entry(
         .find(|entry| is_pre_cheat(&entry.snapshot) && entry.compatible())
 }
 
-/// Whether the state in `entry` may go back for `now`; `None` for a save that
-/// is not a state.
-fn state_check(
-    entry: &SnapshotHistoryEntry,
-    now: Option<&StateOrigin>,
-) -> Option<StateCompatibility> {
-    (entry.snapshot.manifest.artifact_type == SaveArtifactType::SaveState)
-        .then(|| state_origin::snapshot_compatibility(&entry.snapshot, now))
-}
-
-/// The preview a restore of `entry` needs, observed now. For a save state,
-/// `now` is the emulator build (and core) that would load it; without a
-/// proved match the preview refuses and says why.
+/// The preview a restore of `entry` needs, observed now. A save state needs
+/// `state`, its gate decided now (`state_origin::gate_now`); without one, or
+/// when the gate does not allow it, the preview refuses and says why.
 pub fn preview(
     entry: &SnapshotHistoryEntry,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
-    now: Option<&StateOrigin>,
+    state: Option<&StateRestoreGate>,
 ) -> SaveRestorePreflight {
     let binding = SaveTargetBinding::from_snapshot(&entry.snapshot);
     let quiescence = restore_quiescence(emulator, &binding.target_path, observer);
-    match state_check(entry, now) {
-        None => build_single_file_restore_preflight(&entry.snapshot, &binding, quiescence),
-        Some(compatibility) => {
-            build_state_restore_preflight(&entry.snapshot, &binding, quiescence, &compatibility)
+    match state {
+        Some(gate) if entry.snapshot.manifest.artifact_type == SaveArtifactType::SaveState => {
+            build_state_restore_preflight(&entry.snapshot, &binding, quiescence, gate)
         }
+        _ => build_single_file_restore_preflight(&entry.snapshot, &binding, quiescence),
     }
 }
 
@@ -360,9 +313,9 @@ pub fn restore_refusal(
     entry: &SnapshotHistoryEntry,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
-    now: Option<&StateOrigin>,
+    state: Option<&StateRestoreGate>,
 ) -> Option<String> {
-    preview(entry, emulator, observer, now)
+    preview(entry, emulator, observer, state)
         .refusals
         .first()
         .map(ToString::to_string)
@@ -376,22 +329,23 @@ pub fn restore(
     confirmed: &SaveRestorePreflight,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
-    now: Option<&StateOrigin>,
+    state: Option<&StateRestoreGate>,
     options: &SaveRestoreApplyOptions,
 ) -> Result<GuardedRestore, SaveRestoreError> {
-    match state_check(entry, now) {
-        None => {
-            restore_single_file_guarded(&entry.snapshot, confirmed, emulator, observer, options)
+    match state {
+        // Decided again by the caller now: a build changed since the preview
+        // refuses.
+        Some(gate) if entry.snapshot.manifest.artifact_type == SaveArtifactType::SaveState => {
+            restore_state_guarded(
+                &entry.snapshot,
+                confirmed,
+                gate,
+                emulator,
+                observer,
+                options,
+            )
         }
-        // Decided again now: a build changed since the preview refuses.
-        Some(compatibility) => restore_state_guarded(
-            &entry.snapshot,
-            confirmed,
-            &compatibility,
-            emulator,
-            observer,
-            options,
-        ),
+        _ => restore_single_file_guarded(&entry.snapshot, confirmed, emulator, observer, options),
     }
 }
 

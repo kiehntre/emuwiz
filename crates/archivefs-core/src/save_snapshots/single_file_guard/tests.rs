@@ -4,8 +4,8 @@ use crate::save_snapshots::history::restore_quiescence;
 use crate::save_snapshots::tree_restore::safety::DirectorySaveBinding;
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveSnapshotRequest,
-    SaveTargetBinding, create_snapshot, list_single_file_restore_receipts,
-    undo_single_file_restore_gated,
+    SaveTargetBinding, StateCompatibility, StateRestoreGate, create_snapshot,
+    list_single_file_restore_receipts, undo_single_file_restore_gated,
 };
 use std::cell::Cell;
 use std::fs;
@@ -890,6 +890,13 @@ fn nw2_d02_backup_folders_are_durable_before_the_receipt_and_the_receipt_before_
     assert!(backup_root < receipt && receipt < save, "{synced:?}");
 }
 
+fn verified() -> StateRestoreGate {
+    StateRestoreGate {
+        compatibility: StateCompatibility::Verified,
+        try_unknown: false,
+    }
+}
+
 fn state_fixture(dir: &Path) -> (PathBuf, SaveSnapshot) {
     state_fixture_for(dir, "RetroArch", "game.state1")
 }
@@ -943,11 +950,15 @@ fn the_generic_preflight_still_refuses_every_state() {
     ] {
         let generic = build_single_file_restore_preflight(&f.snapshot, &binding, quiescence);
         for compatibility in [
-            StateCompatibility::Same,
-            StateCompatibility::Unproven("x".into()),
+            StateCompatibility::Verified,
+            StateCompatibility::Unknown("x".into()),
+            StateCompatibility::Incompatible("y".into()),
         ] {
-            let state =
-                build_state_restore_preflight(&f.snapshot, &binding, quiescence, &compatibility);
+            let gate = StateRestoreGate {
+                compatibility,
+                try_unknown: false,
+            };
+            let state = build_state_restore_preflight(&f.snapshot, &binding, quiescence, &gate);
             assert_eq!(state.refusals, generic.refusals);
         }
     }
@@ -962,7 +973,7 @@ fn a_compatible_state_is_still_refused_while_retroarch_runs_or_the_state_changed
         &snapshot,
         &binding,
         SaveQuiescenceRequirement::ConfirmedClosed,
-        &StateCompatibility::Same,
+        &verified(),
     );
     assert!(confirmed.ready(), "{:?}", confirmed.refusals);
     let options = SaveRestoreApplyOptions {
@@ -979,7 +990,7 @@ fn a_compatible_state_is_still_refused_while_retroarch_runs_or_the_state_changed
         refused(restore_state_guarded(
             &snapshot,
             &confirmed,
-            &StateCompatibility::Same,
+            &verified(),
             StateEmulator::RetroArch,
             &running,
             &options
@@ -992,7 +1003,7 @@ fn a_compatible_state_is_still_refused_while_retroarch_runs_or_the_state_changed
         refused(restore_state_guarded(
             &snapshot,
             &confirmed,
-            &StateCompatibility::Same,
+            &verified(),
             StateEmulator::RetroArch,
             &closed,
             &options
@@ -1012,7 +1023,7 @@ fn fs_uae_states_are_restored_only_while_fs_uae_and_its_launcher_are_closed() {
         &snapshot,
         &binding,
         SaveQuiescenceRequirement::ConfirmedClosed,
-        &StateCompatibility::Same,
+        &verified(),
     );
     let options = SaveRestoreApplyOptions {
         backup_root: dir.path().join("backups"),
@@ -1023,7 +1034,7 @@ fn fs_uae_states_are_restored_only_while_fs_uae_and_its_launcher_are_closed() {
         restore_state_guarded(
             &snapshot,
             &confirmed,
-            &StateCompatibility::Same,
+            &verified(),
             StateEmulator::FsUae,
             observer,
             &options,
@@ -1057,5 +1068,81 @@ fn fs_uae_states_are_restored_only_while_fs_uae_and_its_launcher_are_closed() {
     let receipts = list_single_file_restore_receipts(&options.receipt_root, &options.backup_root);
     assert_eq!(receipts.len(), 1);
     undo_single_file_guarded(&receipts[0], StateEmulator::FsUae, &closed).unwrap();
+    assert_eq!(fs::read(&state).unwrap(), b"state after");
+}
+
+#[test]
+fn an_unknown_state_goes_back_only_with_try_restore_and_an_incompatible_one_never() {
+    let dir = tempdir().unwrap();
+    let (state, snapshot) = state_fixture(dir.path());
+    let binding = SaveTargetBinding::from_snapshot(&snapshot);
+    let closed = proc(dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let options = SaveRestoreApplyOptions {
+        backup_root: dir.path().join("backups"),
+        receipt_root: dir.path().join("receipts"),
+        now_unix_seconds: 400,
+    };
+    let gate = |compatibility: StateCompatibility, try_unknown| StateRestoreGate {
+        compatibility,
+        try_unknown,
+    };
+    let unknown = || StateCompatibility::Unknown("no record".into());
+    let incompatible = || StateCompatibility::Incompatible("another core".into());
+    let preflight = |g: &StateRestoreGate| {
+        build_state_restore_preflight(
+            &snapshot,
+            &binding,
+            SaveQuiescenceRequirement::ConfirmedClosed,
+            g,
+        )
+    };
+    // Unknown without Try restore, and incompatible even with it: refused
+    // with the reason, nothing written, no backup made.
+    for (g, expected) in [
+        (
+            gate(unknown(), false),
+            SaveRestoreRefusal::SaveStateCompatibilityUnknown("no record".into()),
+        ),
+        (
+            gate(incompatible(), true),
+            SaveRestoreRefusal::SaveStateIncompatible("another core".into()),
+        ),
+    ] {
+        assert_eq!(preflight(&g).refusals, vec![expected.clone()]);
+        let confirmed = preflight(&gate(unknown(), true));
+        assert_eq!(
+            refused(restore_state_guarded(
+                &snapshot,
+                &confirmed,
+                &g,
+                StateEmulator::RetroArch,
+                &closed,
+                &options
+            )),
+            expected
+        );
+        assert_eq!(fs::read(&state).unwrap(), b"state after");
+        assert!(!options.backup_root.exists());
+    }
+    assert!(
+        SaveRestoreRefusal::SaveStateCompatibilityUnknown("no record".into())
+            .to_string()
+            .contains("Try restore")
+    );
+    // Try restore: the current state is backed up first, and Undo returns it.
+    let tried = gate(unknown(), true);
+    restore_state_guarded(
+        &snapshot,
+        &preflight(&tried),
+        &tried,
+        StateEmulator::RetroArch,
+        &closed,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&state).unwrap(), b"state before");
+    let receipts = list_single_file_restore_receipts(&options.receipt_root, &options.backup_root);
+    assert_eq!(receipts.len(), 1);
+    undo_single_file_guarded(&receipts[0], StateEmulator::RetroArch, &closed).unwrap();
     assert_eq!(fs::read(&state).unwrap(), b"state after");
 }

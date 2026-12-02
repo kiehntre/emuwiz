@@ -61,6 +61,7 @@ fn dirs(w: &World) -> Dirs {
     Dirs {
         backup_root: w.dir.path().join("backups"),
         receipt_root: w.dir.path().join("receipts"),
+        record_root: w.dir.path().join("records"),
     }
 }
 
@@ -69,6 +70,7 @@ fn prepared(w: &World, state: EmulatorQuiescence) -> Result<Box<Preview>, String
         Job::Prepare {
             snapshot: Box::new(w.snapshot.clone()),
             target: Box::new(w.target.clone()),
+            records: dirs(w).record_root,
         },
         &Observed(state),
     ) {
@@ -275,8 +277,9 @@ fn an_orphan_receipt_does_not_hide_the_real_undo_and_a_forged_one_is_ignored() {
     );
 }
 
-/// A pre-cheat save state with its recorded RetroArch build and core.
-fn state_world() -> (World, PathBuf, PathBuf) {
+/// A pre-cheat save state; `recorded` when EmuWiz saw its RetroArch build
+/// and core make it.
+fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
     use archivefs_core::save_library::state_origin::{self, StateOrigin};
     let mut w = world();
     let exe = w.dir.path().join("retroarch");
@@ -286,6 +289,33 @@ fn state_world() -> (World, PathBuf, PathBuf) {
     let state = w.dir.path().join("states/game.state1");
     fs::create_dir_all(state.parent().unwrap()).unwrap();
     fs::write(&state, b"state before cheats").unwrap();
+    if recorded {
+        let made = state_origin::as_installed_now(&StateOrigin {
+            emulator: StateEmulator::RetroArch,
+            emulator_version: Some("1.21.0".into()),
+            emulator_executable: Some(exe.clone()),
+            emulator_build_sha256: None,
+            core_path: Some(core.clone()),
+            core_sha256: None,
+            core_library_name: Some("Gambatte".into()),
+            core_version: None,
+        })
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let n = state_origin::record_after_run(
+            &dirs(&w).record_root,
+            std::slice::from_ref(&state),
+            &made,
+            false,
+            now - 60,
+            now,
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+    }
     let location = SaveLocation {
         path: state.clone(),
         emulator: Some("RetroArch".into()),
@@ -304,37 +334,16 @@ fn state_world() -> (World, PathBuf, PathBuf) {
         emulator_use: EmulatorUseStatus::NotDetected,
     })
     .unwrap();
-    let made = state_origin::as_installed_now(&StateOrigin {
-        emulator: StateEmulator::RetroArch,
-        emulator_version: Some("1.21.0".into()),
-        emulator_executable: Some(exe.clone()),
-        emulator_build_sha256: None,
-        core_path: Some(core.clone()),
-        core_sha256: None,
-        core_library_name: Some("Gambatte".into()),
-        core_version: None,
-    })
-    .unwrap();
-    state_origin::record_for_snapshot(&w.snapshot, &made, 100).unwrap();
     fs::write(&state, b"state after cheats").unwrap();
     w.target.location = location;
     (w, exe, core)
 }
 
-#[test]
-fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
-    let (w, _, _) = state_world();
-    assert!(restorable(&w.target));
-    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
-    assert!(
-        preview.preflight.ready(),
-        "{:?}",
-        preview.preflight.refusals
-    );
+fn apply_and_undo(w: &World, preview: Box<Preview>) {
     let Outcome::Applied { result, .. } = run_with(
         Job::Apply {
             preview,
-            dirs: dirs(&w),
+            dirs: dirs(w),
         },
         &Observed(EmulatorQuiescence::Closed),
     ) else {
@@ -343,7 +352,7 @@ fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
     result.unwrap();
     let state = &w.target.location.path;
     assert_eq!(fs::read(state).unwrap(), b"state before cheats");
-    let found = undoable_receipt(&dirs(&w).receipt_root, &dirs(&w).backup_root, state).unwrap();
+    let found = undoable_receipt(&dirs(w).receipt_root, &dirs(w).backup_root, state).unwrap();
     let Outcome::Undone { result, .. } = run_with(
         Job::Undo {
             receipt: found,
@@ -358,14 +367,47 @@ fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
 }
 
 #[test]
-fn a_state_is_kept_and_its_preview_says_why_once_retroarch_or_its_core_changed() {
+fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
+    let (w, _, _) = state_world(true);
+    assert!(restorable(&w.target));
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    assert!(
+        preview.preflight.ready(),
+        "{:?}",
+        preview.preflight.refusals
+    );
+    assert_eq!(preview.state, Some(StateCompatibility::Verified));
+    assert_eq!(confirm_text(preview.state.as_ref()), "Confirm restore");
+    apply_and_undo(&w, preview);
+}
+
+#[test]
+fn a_state_emuwiz_did_not_see_made_is_offered_as_try_restore_and_undone() {
+    let (w, _, _) = state_world(false);
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    assert!(
+        matches!(&preview.state, Some(StateCompatibility::Unknown(why)) if why.contains("did not see")),
+        "{:?}",
+        preview.state
+    );
+    assert!(
+        preview.preflight.ready(),
+        "{:?}",
+        preview.preflight.refusals
+    );
+    assert_eq!(confirm_text(preview.state.as_ref()), "Try restore");
+    apply_and_undo(&w, preview);
+}
+
+#[test]
+fn a_verified_preview_is_not_applied_once_retroarch_or_its_core_changed() {
     for change_core in [false, true] {
-        let (w, exe, core) = state_world();
+        let (w, exe, core) = state_world(true);
         // A preview made while the build was the same...
         let good = prepared(&w, EmulatorQuiescence::Closed).unwrap();
-        assert!(good.preflight.ready());
+        assert_eq!(good.state, Some(StateCompatibility::Verified));
         fs::write(if change_core { &core } else { &exe }, b"updated").unwrap();
-        // ...is refused at the write, and a new preview says why.
+        // ...is refused at the write, since Try restore was never chosen.
         let Outcome::Applied { result, .. } = run_with(
             Job::Apply {
                 preview: good,
@@ -376,15 +418,15 @@ fn a_state_is_kept_and_its_preview_says_why_once_retroarch_or_its_core_changed()
             unreachable!()
         };
         let refused = result.unwrap_err();
-        assert!(refused.contains("not restored automatically"), "{refused}");
-        let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
-        assert!(!preview.preflight.ready());
-        let said = preview.preflight.refusals[0].to_string();
-        assert!(said.contains("kept"), "{said}");
+        assert!(refused.contains("Try restore"), "{refused}");
         assert_eq!(
             fs::read(&w.target.location.path).unwrap(),
             b"state after cheats"
         );
         assert!(!dirs(&w).backup_root.exists());
+        // A new preview says why, and offers Try restore.
+        let again = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+        assert!(matches!(again.state, Some(StateCompatibility::Unknown(_))));
+        assert_eq!(confirm_text(again.state.as_ref()), "Try restore");
     }
 }

@@ -1,9 +1,8 @@
 use super::*;
 use crate::memory_card_inventory::restore_guard::ProcScanQuiescence;
-use crate::save_library::state_origin::StateOrigin;
 use crate::save_library::storage::Mounts;
 use crate::save_snapshots::{
-    SaveArtifactType, SaveProvenance, SaveRestoreRefusal, create_snapshot,
+    SaveArtifactType, SaveProvenance, SaveRestoreRefusal, StateCompatibility, create_snapshot,
     list_single_file_restore_receipts,
 };
 use std::fs;
@@ -72,7 +71,6 @@ fn protect_now(
         &w.root,
         &Guard::default(),
         observer,
-        None,
     )
 }
 
@@ -176,7 +174,6 @@ fn a_save_on_remote_storage_is_refused_before_it_is_read() {
         &w.root,
         &guard,
         &closed(&w),
-        None,
     )
     .unwrap_err();
     assert!(!refused.is_empty());
@@ -233,16 +230,10 @@ fn a_restore_is_refused_with_a_reason_while_retroarch_runs() {
     assert_eq!(fs::read(&w.save).unwrap(), b"cheated progress");
 }
 
-fn origin(build: &str, core: &str) -> StateOrigin {
-    StateOrigin {
-        emulator: StateEmulator::RetroArch,
-        emulator_version: Some("1.21.0".into()),
-        emulator_executable: None,
-        emulator_build_sha256: Some(build.into()),
-        core_path: Some(PathBuf::from("/cores/gambatte_libretro.so")),
-        core_sha256: Some(core.into()),
-        core_library_name: Some("Gambatte".into()),
-        core_version: None,
+fn gate(compatibility: StateCompatibility, try_unknown: bool) -> StateRestoreGate {
+    StateRestoreGate {
+        compatibility,
+        try_unknown,
     }
 }
 
@@ -263,39 +254,22 @@ fn options(w: &World) -> SaveRestoreApplyOptions {
 }
 
 #[test]
-fn a_state_with_the_same_build_and_core_goes_back_and_undo_returns_the_later_one() {
+fn a_verified_state_goes_back_and_undo_returns_the_later_one() {
     let (w, at) = state_world();
     let observer = closed(&w);
-    let made = origin("aa", "cc");
-    protect(
-        StateEmulator::RetroArch,
-        &at,
-        GAME,
-        None,
-        &w.root,
-        &Guard::default(),
-        &observer,
-        Some(&made),
-    )
-    .unwrap();
+    protect_now(&w, &at, &observer).unwrap();
     fs::write(&at.path, b"state after cheats").unwrap();
     let entry = newest(&w.root, &at, GAME).unwrap();
-    assert_eq!(
-        crate::save_library::state_origin::recorded_for_snapshot(&entry.snapshot),
-        Some(made.clone())
-    );
-    let now = origin("AA", "CC");
-    assert_eq!(
-        restore_refusal(&entry, StateEmulator::RetroArch, &observer, Some(&now)),
-        None
-    );
-    let confirmed = preview(&entry, StateEmulator::RetroArch, &observer, Some(&now));
+    let verified = gate(StateCompatibility::Verified, false);
+    let r = StateEmulator::RetroArch;
+    assert_eq!(restore_refusal(&entry, r, &observer, Some(&verified)), None);
+    let confirmed = preview(&entry, r, &observer, Some(&verified));
     let done = restore(
         &entry,
         &confirmed,
-        StateEmulator::RetroArch,
+        r,
         &observer,
-        Some(&now),
+        Some(&verified),
         &options(&w),
     )
     .unwrap();
@@ -305,82 +279,51 @@ fn a_state_with_the_same_build_and_core_goes_back_and_undo_returns_the_later_one
     let o = options(&w);
     let receipts = list_single_file_restore_receipts(&o.receipt_root, &o.backup_root);
     assert_eq!(receipts.len(), 1);
-    undo(&receipts[0], StateEmulator::RetroArch, &observer).unwrap();
+    undo(&receipts[0], r, &observer).unwrap();
     assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
 }
 
 #[test]
-fn a_state_is_kept_but_not_written_when_the_build_or_core_is_not_proved_the_same() {
+fn an_unknown_state_needs_try_restore_and_an_incompatible_or_ungated_one_is_never_written() {
     let (w, at) = state_world();
     let observer = closed(&w);
-    protect(
-        StateEmulator::RetroArch,
-        &at,
-        GAME,
-        None,
-        &w.root,
-        &Guard::default(),
-        &observer,
-        Some(&origin("aa", "cc")),
-    )
-    .unwrap();
+    protect_now(&w, &at, &observer).unwrap();
     fs::write(&at.path, b"state after cheats").unwrap();
     let entry = newest(&w.root, &at, GAME).unwrap();
-    let mut no_build = origin("aa", "cc");
-    no_build.emulator_build_sha256 = None;
-    for (now, says) in [
-        (Some(origin("bb", "cc")), "would load it now"),
-        (Some(origin("aa", "dd")), "another Gambatte core file"),
-        (Some(no_build), "cannot prove"),
-        (None, "cannot tell which emulator build"),
+    let r = StateEmulator::RetroArch;
+    let unknown = || StateCompatibility::Unknown("no record".into());
+    let tried = gate(unknown(), true);
+    // A preview confirmed with Try restore, applied with a gate decided again.
+    let good = preview(&entry, r, &observer, Some(&tried));
+    assert!(good.ready(), "{:?}", good.refusals);
+    for (state, says) in [
+        (Some(gate(unknown(), false)), "Try restore"),
+        (
+            Some(gate(
+                StateCompatibility::Incompatible("another core".into()),
+                true,
+            )),
+            "another core",
+        ),
+        (None, "compatibility checks"),
     ] {
-        let why =
-            restore_refusal(&entry, StateEmulator::RetroArch, &observer, now.as_ref()).unwrap();
-        assert!(why.contains("kept") && why.contains(says), "{why}");
-        // A preview confirmed with the right build, applied with another.
-        let good = preview(
-            &entry,
-            StateEmulator::RetroArch,
-            &observer,
-            Some(&origin("aa", "cc")),
-        );
-        assert!(good.ready());
-        let refused = restore(
-            &entry,
-            &good,
-            StateEmulator::RetroArch,
-            &observer,
-            now.as_ref(),
-            &options(&w),
-        );
+        let why = restore_refusal(&entry, r, &observer, state.as_ref()).unwrap();
+        assert!(why.contains(says), "{why}");
+        let refused = restore(&entry, &good, r, &observer, state.as_ref(), &options(&w));
         assert!(
-            matches!(
-                refused,
-                Err(SaveRestoreError::Refused(
-                    SaveRestoreRefusal::SaveStateCompatibilityUnproven(_)
-                ))
-            ),
+            matches!(refused, Err(SaveRestoreError::Refused(_))),
             "{refused:?}"
         );
         assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
         assert!(!options(&w).backup_root.exists());
     }
-}
-
-#[test]
-fn a_state_kept_without_its_origin_is_never_written() {
-    let (w, at) = state_world();
-    let observer = closed(&w);
-    protect_now(&w, &at, &observer).unwrap();
-    let entry = newest(&w.root, &at, GAME).unwrap();
-    let why = restore_refusal(
-        &entry,
-        StateEmulator::RetroArch,
-        &observer,
-        Some(&origin("aa", "cc")),
-    )
-    .unwrap();
-    assert!(why.contains("did not record"), "{why}");
+    // Try restore itself: backed up first, put back, and undoable.
+    restore(&entry, &good, r, &observer, Some(&tried), &options(&w)).unwrap();
+    assert_eq!(fs::read(&at.path).unwrap(), b"state before cheats");
+    let o = options(&w);
+    let receipts = list_single_file_restore_receipts(&o.receipt_root, &o.backup_root);
+    undo(&receipts[0], r, &observer).unwrap();
+    assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
 }
 
 fn retroarch_root(

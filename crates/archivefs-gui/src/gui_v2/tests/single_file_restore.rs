@@ -113,6 +113,7 @@ impl World {
         Dirs {
             backup_root: self.dir.path().join("restore-backups"),
             receipt_root: self.dir.path().join("restore-receipts"),
+            record_root: self.dir.path().join("state-records"),
         }
     }
 
@@ -223,6 +224,7 @@ fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
         Job::Prepare {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
+            records: world.dirs().record_root,
         },
         observer,
     );
