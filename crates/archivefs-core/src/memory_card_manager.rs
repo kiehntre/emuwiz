@@ -29,6 +29,9 @@ pub mod discovery;
 pub mod external_tools;
 mod ps1;
 mod ps2;
+pub mod restore;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
