@@ -85,44 +85,8 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
 
 #[cfg(not(test))]
 fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
-    let mut roots = archivefs_core::patch_manager::load_remembered_emulator_profiles_default()
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|profile| {
-            let emulator = match profile.adapter.as_str() {
-                "retroarch" => StateEmulator::RetroArch,
-                "duckstation" => StateEmulator::DuckStation,
-                "pcsx2" => StateEmulator::Pcsx2,
-                "rpcs3" => StateEmulator::Rpcs3,
-                "ppsspp" => StateEmulator::Ppsspp,
-                "dolphin" => StateEmulator::Dolphin,
-                "flycast" => StateEmulator::Flycast,
-                "mame" => StateEmulator::Mame,
-                "hatari" => StateEmulator::Hatari,
-                "fs-uae" => StateEmulator::FsUae,
-                "xemu" => StateEmulator::Xemu,
-                "xenia" => StateEmulator::Xenia,
-                "cemu" => StateEmulator::Cemu,
-                "vita3k" => StateEmulator::Vita3k,
-                _ => StateEmulator::Unknown,
-            };
-            (emulator != StateEmulator::Unknown).then(|| {
-                let mut root = PersistentStateRoot::configured(emulator, profile.root, None);
-                root.installation = Some(
-                    archivefs_core::persistent_state_inventory::StateInstallation {
-                        installation_id: profile.profile_id,
-                        executable: None,
-                        version: None,
-                        profile: None,
-                        firmware_context: None,
-                        selected: true,
-                    },
-                );
-                root
-            })
-        })
-        .collect::<Vec<_>>();
+    // The same roots Cheat Finder's pre-cheat protection looks in.
+    let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::Pcsx2,
@@ -716,7 +680,10 @@ pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game
                     })
                     .filter_map(|e| e.value.as_deref()),
             );
-        return origin.state == archivefs_core::sram_provenance::OriginState::Associated
+        // A save its own game wrote again (e.g. a cheat run) stays this
+        // cartridge's save: its kept snapshots must not disappear.
+        return (origin.state == archivefs_core::sram_provenance::OriginState::Associated
+            || archivefs_core::sram_provenance::rewritten_by_its_own_game(record))
             && gold.kind == IdentityKind::LooseRomSha256
             && gold.status == IdentityStatus::Verified
             && gold.value.as_deref() == Some(digest)
@@ -1077,8 +1044,9 @@ mod tests {
                     profile: "Native/User".into(),
                 },
             },
-            artifact: object,
+            artifact: object.clone(),
             explanation: "witness".into(),
+            rewritten_since: false,
         });
         assert!(record_belongs_to_game(&record, &game));
         game.dat_exact_hashes = None;
@@ -1117,6 +1085,33 @@ mod tests {
         other.archive.absolute_path = "/games/two/Game.gb".into();
         assert!(!record_belongs_to_game(&record, &other));
         record.sram_origin.as_mut().unwrap().state = OriginState::NeedsReview;
+        assert!(!record_belongs_to_game(&record, &game));
+        // Its own game wrote it again (a cheat run): still this game's save,
+        // so its snapshots stay listed, kept and restorable here.
+        record.sram_origin.as_mut().unwrap().rewritten_since = true;
+        record.warnings = vec![format!(
+            "{}Save bytes differ from the captured artifact.",
+            archivefs_core::sram_provenance::ORIGIN_REVIEW_WARNING
+        )];
+        assert!(record_belongs_to_game(&record, &game));
+        let target = super::super::save_snapshots::snapshot_target(&record, &game).unwrap();
+        assert_eq!(
+            target.game_identity,
+            format!("LooseRomSha256:{}", object.sha256)
+        );
+        // The page relies on the projection keeping a rewritten `.srm` a
+        // save: one still classed Unknown is never joined or snapshotted.
+        record.path = "/saves/Game.srm".into();
+        record.state_type = PersistentStateType::Unknown;
+        assert!(!record_belongs_to_game(&record, &game));
+        assert!(super::super::save_snapshots::snapshot_target(&record, &game).is_err());
+        record.state_type = PersistentStateType::NativeSave;
+        assert!(record_belongs_to_game(&record, &game));
+        // Any other doubt keeps it apart.
+        record.warnings.push("another warning".into());
+        assert!(!record_belongs_to_game(&record, &game));
+        record.warnings.clear();
+        record.sram_origin.as_mut().unwrap().rewritten_since = false;
         assert!(!record_belongs_to_game(&record, &game));
         record.sram_origin.as_mut().unwrap().state = OriginState::Associated;
         record.state_type = PersistentStateType::SaveState;
