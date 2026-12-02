@@ -2882,6 +2882,7 @@ impl App {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
+                                self.detail_cheats(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -2956,6 +2957,7 @@ impl App {
             self.detail_body(ui, game, &key);
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
+            self.detail_cheats(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3120,7 +3122,24 @@ impl App {
         if let Some(route) = readiness_route.or(refused_route) {
             self.go(route);
         }
-        // Stage B: the person's own cheats for this game, right under Play.
+        if self
+            .native_workflows
+            .as_mut()
+            .is_some_and(|workflows| workflows.take_lookup_online())
+        {
+            self.hasheous_check.reveal(id);
+        }
+    }
+
+    /// Everything else "Can I play it?" holds: saves, discs, verification and
+    /// identity notes. Long enough that small windows place it after the facts.
+    /// The recovery engine's card, for games it has a validated preparation
+    /// for (decided by two string checks; nothing is read here). The diagnosis
+    /// itself runs once on the Game recovery page's worker thread.
+    /// Stage B: the person's own cheats for this game, beside the other
+    /// game add-ons (after the facts, so Play and the facts come first).
+    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
         match self.game_cheats.show(ui, &game.archive.absolute_path) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
                 section: Section::Mods,
@@ -3137,20 +3156,8 @@ impl App {
             }
             None => {}
         }
-        if self
-            .native_workflows
-            .as_mut()
-            .is_some_and(|workflows| workflows.take_lookup_online())
-        {
-            self.hasheous_check.reveal(id);
-        }
     }
 
-    /// Everything else "Can I play it?" holds: saves, discs, verification and
-    /// identity notes. Long enough that small windows place it after the facts.
-    /// The recovery engine's card, for games it has a validated preparation
-    /// for (decided by two string checks; nothing is read here). The diagnosis
-    /// itself runs once on the Game recovery page's worker thread.
     fn detail_recovery(&mut self, ui: &mut egui::Ui, game: &Game) {
         let path = &game.archive.absolute_path;
         let platform = archivefs_core::canonical_platform_for_alias(&game.platform);

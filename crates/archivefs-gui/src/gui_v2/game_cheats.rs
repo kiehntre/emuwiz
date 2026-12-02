@@ -143,6 +143,25 @@ impl GameCheats {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, content: &Path) -> Option<CardAction> {
         self.load(content);
         let mut action = None;
+        // No cheats yet: one line, so the page is not pushed down.
+        if self.cheats.is_empty() && self.error.is_none() && self.note.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Cheats");
+                ui.weak("None saved for this game yet.");
+                if ui
+                    .small_button("Find a cheat…")
+                    .on_hover_text(
+                        "Cheat Finder tries values in a separate game window and saves only \
+                         what you saw work.",
+                    )
+                    .clicked()
+                {
+                    action = Some(CardAction::FindCheat);
+                }
+            });
+            ui.collapsing("Back up or restore all cheats", |ui| self.collection(ui));
+            return action;
+        }
         crate::ui::components::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Cheats");
@@ -180,8 +199,7 @@ impl GameCheats {
             if let Some(n) = &self.note {
                 ui.label(n);
             }
-            ui.separator();
-            self.collection(ui);
+            ui.collapsing("Back up or restore all cheats", |ui| self.collection(ui));
         });
         action
     }
