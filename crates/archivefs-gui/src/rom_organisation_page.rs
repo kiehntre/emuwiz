@@ -2635,6 +2635,34 @@ pub(crate) fn show_rom_organisation_page(ui: &mut egui::Ui, state: &mut RomOrgan
     }
 }
 
+/// Why a source scan stopped early, in words: the first reason, and how many
+/// more the details list.
+fn scan_stop_reasons(reasons: &[String]) -> String {
+    match reasons {
+        [] => String::new(),
+        [only] => only.trim_end_matches('.').to_string(),
+        [first, rest @ ..] => format!(
+            "{}; {} more in the details",
+            first.trim_end_matches('.'),
+            rest.len()
+        ),
+    }
+}
+
+/// What renaming or moving files does not update outside EmuWiz, as the
+/// one-game Rename preview says. Links leave the originals where they are.
+pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'static str> {
+    match mode {
+        OrganisationMode::RenameInPlace
+        | OrganisationMode::MoveRealFile
+        | OrganisationMode::OrganiseSymlinkOnly => Some(
+            "RetroArch playlists and ES-DE gamelists that list the old file names are not \
+             updated. RomM is not told either: it catches up at its next scan of the system.",
+        ),
+        OrganisationMode::BuildLinkedLibrary => None,
+    }
+}
+
 pub(crate) fn show_rom_organisation_page_with_busy(
     ui: &mut egui::Ui,
     state: &mut RomOrganisationPageState,
@@ -3087,7 +3115,7 @@ fn show_rom_organisation_page_with_options(
             ui.label(
                 egui::RichText::new(format!(
                     "Not every game was found: the scan stopped early ({}). Apply stays off until a complete scan. Narrow the source folders or rescan.",
-                    state.source_scan_incomplete.len()
+                    scan_stop_reasons(&state.source_scan_incomplete)
                 ))
                 .color(theme::warning(ui)),
             );
@@ -4088,6 +4116,11 @@ fn show_plan(
                 }
             });
         });
+    }
+    if suggested > 0
+        && let Some(note) = external_references_note(state.mode)
+    {
+        ui.label(egui::RichText::new(note).color(theme::muted(ui)));
     }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
@@ -6207,6 +6240,31 @@ mod tests {
         assert!(after.contains("3 game(s) ready to organise"), "{after}");
     }
 
+    /// Owner follow-up (msg 41): the bulk and Quick Rename previews say what
+    /// renaming or moving does not update, as the one-game preview does.
+    #[test]
+    fn renaming_or_moving_names_the_references_it_does_not_update() {
+        for mode in [
+            OrganisationMode::RenameInPlace,
+            OrganisationMode::MoveRealFile,
+            OrganisationMode::OrganiseSymlinkOnly,
+        ] {
+            let note = external_references_note(mode).expect("a note");
+            for name in ["RetroArch playlists", "ES-DE gamelists", "RomM"] {
+                assert!(note.contains(name), "{mode:?}: {note}");
+            }
+        }
+        // A linked library leaves the originals where they are.
+        assert_eq!(
+            external_references_note(OrganisationMode::BuildLinkedLibrary),
+            None
+        );
+        assert_eq!(
+            scan_stop_reasons(&["a".into(), "b.".into(), "c".into()]),
+            "a; 2 more in the details"
+        );
+    }
+
     /// Night Watch S11-06: a walk that hit its limit is said out loud and
     /// Apply is refused; nothing is organised from a partial list.
     #[test]
@@ -6227,6 +6285,9 @@ mod tests {
         );
         let text = page_text(&mut state);
         assert!(text.contains("Not every game was found"), "{text}");
+        // The reason is said, not only counted.
+        assert!(text.contains("3-file limit"), "{text}");
+        assert!(!text.contains("stopped early (1)"), "{text}");
 
         state.apply();
 
