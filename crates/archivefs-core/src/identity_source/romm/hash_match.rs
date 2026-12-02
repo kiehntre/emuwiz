@@ -96,8 +96,147 @@ pub enum RommHashMatch<'a> {
     None,
     One(RommHashHit<'a>),
     /// Several RomM games hold the same content: duplicates for a person to
-    /// review. None of them is preferred.
+    /// review. [`RommHashMatch::preferred`] says which one a display may use.
     Several(Vec<RommHashHit<'a>>),
+}
+
+/// What a game may show from RomM once duplicates are taken into account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RommPreferredRecord<'a> {
+    /// No RomM record holds the content.
+    None,
+    /// The record to use. `among` counts the RomM games that hold the
+    /// content and agree with each other on the game; 1 when there was
+    /// only one.
+    Use {
+        hit: RommHashHit<'a>,
+        among: usize,
+    },
+    /// Every RomM game holding the content is filed under a platform other
+    /// than the game's verified one, so none of them is used.
+    WrongPlatform,
+    /// The RomM games holding the content disagree about which game it is.
+    /// None of them is used.
+    Conflicting,
+}
+
+impl<'a> RommHashMatch<'a> {
+    /// The record a display may use, by one deterministic rule:
+    ///
+    /// 1. A record filed under another platform than the game's verified
+    ///    one is never used.
+    /// 2. The rest must agree on the game: no metadata provider (IGDB,
+    ///    MobyGames, ...) may give two of them different ids, and records
+    ///    sharing no provider id must have the same title. Otherwise none
+    ///    is used.
+    /// 3. Of agreeing records, the one with the most to show wins: a known
+    ///    matching platform first, then a cover, then the most game
+    ///    information. Ties go to the lowest RomM id, so the answer never
+    ///    depends on import order.
+    ///
+    /// Display only: the choice never verifies a game or feeds a write.
+    pub fn preferred(&self) -> RommPreferredRecord<'a> {
+        let hits: &[RommHashHit<'a>] = match self {
+            Self::None => return RommPreferredRecord::None,
+            Self::One(hit) => std::slice::from_ref(hit),
+            Self::Several(hits) => hits,
+        };
+        let usable: Vec<&RommHashHit<'a>> = hits
+            .iter()
+            .filter(|hit| !matches!(hit.platform, RommPlatformAgreement::Differs { .. }))
+            .collect();
+        if usable.is_empty() {
+            return RommPreferredRecord::WrongPlatform;
+        }
+        for (position, first) in usable.iter().enumerate() {
+            if usable[position + 1..]
+                .iter()
+                .any(|second| !same_game(first.record, second.record))
+            {
+                return RommPreferredRecord::Conflicting;
+            }
+        }
+        let best = usable
+            .iter()
+            .copied()
+            .max_by(|left, right| {
+                display_score(left)
+                    .cmp(&display_score(right))
+                    .then_with(|| game_id_order(right.record).cmp(&game_id_order(left.record)))
+            })
+            .expect("usable is not empty");
+        RommPreferredRecord::Use {
+            hit: best.clone(),
+            among: usable.len(),
+        }
+    }
+}
+
+/// Whether two RomM records describe the same game.
+fn same_game(left: &ExternalIdentityRecord, right: &ExternalIdentityRecord) -> bool {
+    let mut shared = false;
+    for ours in &left.metadata_provider_ids {
+        for theirs in &right.metadata_provider_ids {
+            if ours.provider.eq_ignore_ascii_case(&theirs.provider) {
+                if ours.id != theirs.id {
+                    return false;
+                }
+                shared = true;
+            }
+        }
+    }
+    if shared {
+        return true;
+    }
+    match (title_key(left), title_key(right)) {
+        (Some(ours), Some(theirs)) => ours == theirs,
+        _ => false,
+    }
+}
+
+fn title_key(record: &ExternalIdentityRecord) -> Option<String> {
+    let key: String = record
+        .title
+        .as_deref()?
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    (!key.is_empty()).then_some(key)
+}
+
+/// Higher is more to show: a known agreeing platform, a cover, then the
+/// number of game-information fields present.
+fn display_score(hit: &RommHashHit<'_>) -> (bool, bool, usize) {
+    let record = hit.record;
+    let information = [
+        record.synopsis.is_some(),
+        !record.genres.is_empty(),
+        record.players.is_some(),
+        record.rating.is_some(),
+        record.release_year.is_some(),
+        record.howlongtobeat.is_some(),
+        record
+            .artwork
+            .as_ref()
+            .is_some_and(|artwork| !artwork.screenshots.is_empty()),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    (
+        hit.platform == RommPlatformAgreement::Agrees,
+        record.artwork.is_some(),
+        information,
+    )
+}
+
+/// RomM ids are numbers; order them as numbers, any other id after them.
+fn game_id_order(record: &ExternalIdentityRecord) -> (bool, u64, &str) {
+    match record.provider_game_id.parse::<u64>() {
+        Ok(number) => (false, number, ""),
+        Err(_) => (true, 0, record.provider_game_id.as_str()),
+    }
 }
 
 /// The imported RomM records, indexed by content hash.

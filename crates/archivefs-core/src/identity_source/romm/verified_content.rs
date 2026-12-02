@@ -7,9 +7,11 @@
 //! ROM itself ([`crate::game_identity_view::GameIdentityView::lookup_hashes`]),
 //! and [`super::hash_match`] finds the RomM records holding that content.
 //!
-//! Only a game with a verified DAT match is looked up, and only exactly one
-//! RomM game is ever used. Several RomM games holding the same content are
-//! duplicates for a person to sort out; none of them is picked. A match is
+//! Only a game with a verified DAT match is looked up. When several RomM
+//! games hold the same content, one is used only if they agree on the game
+//! and are filed under the game's own platform
+//! ([`RommHashMatch::preferred`]); otherwise none is. A record filed under
+//! another platform is never used. A match is
 //! display enrichment only: it never verifies a game, never changes a
 //! platform and is never passed to a write as proof.
 //!
@@ -25,7 +27,7 @@ use crate::database::{ArchivePathLookup, Database};
 use crate::game_identity_view::GameIdentityView;
 use crate::identity_source::model::ExternalIdentityRecord;
 
-use super::hash_match::{RommHashKeys, RommHashMatch, RommLookupHashes};
+use super::hash_match::{RommHashKeys, RommHashMatch, RommLookupHashes, RommPreferredRecord};
 
 /// What the fallback found for one library file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,11 +41,20 @@ pub enum RommContentLookup<'a> {
 }
 
 impl<'a> RommContentLookup<'a> {
-    /// The RomM record to use, only when exactly one RomM game holds the
-    /// content.
-    pub fn single_record(&self) -> Option<&'a ExternalIdentityRecord> {
+    /// What a display may use, duplicates taken into account
+    /// ([`RommHashMatch::preferred`]).
+    pub fn preferred(&self) -> RommPreferredRecord<'a> {
         match self {
-            Self::Searched(RommHashMatch::One(hit)) => Some(hit.record),
+            Self::Searched(found) => found.preferred(),
+            Self::NotInLibrary | Self::NotVerified => RommPreferredRecord::None,
+        }
+    }
+
+    /// The record to show, and how many agreeing RomM games it was chosen
+    /// among (1 when there was only one).
+    pub fn record_to_show(&self) -> Option<(&'a ExternalIdentityRecord, usize)> {
+        match self.preferred() {
+            RommPreferredRecord::Use { hit, among } => Some((hit.record, among)),
             _ => None,
         }
     }

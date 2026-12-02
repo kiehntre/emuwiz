@@ -266,3 +266,121 @@ fn owned_keys_find_the_same_record_and_nothing_in_a_different_slice() {
     let shorter = &records[..1];
     assert_eq!(keys.find(shorter, &sha1_only(), None), RommHashMatch::None);
 }
+
+mod preferred {
+    use super::*;
+    use crate::identity_source::model::{ArtworkReference, MetadataProviderId};
+
+    fn gba(id: u64) -> ExternalIdentityRecord {
+        rom(id, "gba", &[("sha1_hash", SHA1)], 10)
+    }
+
+    fn with_more_to_show(mut record: ExternalIdentityRecord) -> ExternalIdentityRecord {
+        record.artwork = Some(ArtworkReference {
+            reference: "assets/cover.png".into(),
+            small_reference: None,
+            large_reference: None,
+            screenshots: Vec::new(),
+            manual: None,
+        });
+        record.synopsis = Some("A game.".into());
+        record
+    }
+
+    fn igdb(mut record: ExternalIdentityRecord, id: &str) -> ExternalIdentityRecord {
+        record.metadata_provider_ids = vec![MetadataProviderId {
+            provider: "igdb".into(),
+            id: id.into(),
+        }];
+        record
+    }
+
+    fn preferred_in(records: &[ExternalIdentityRecord]) -> RommPreferredRecord<'_> {
+        RommHashIndex::of(records)
+            .find(&sha1_only(), Some(platform("gba")))
+            .preferred()
+    }
+
+    fn used(preferred: &RommPreferredRecord<'_>) -> (String, usize) {
+        let RommPreferredRecord::Use { hit, among } = preferred else {
+            panic!("expected a record to use, got {preferred:?}");
+        };
+        (hit.record.provider_game_id.clone(), *among)
+    }
+
+    #[test]
+    fn the_one_record_on_the_games_platform_is_used() {
+        assert_eq!(used(&preferred_in(&[gba(1)])), ("1".into(), 1));
+    }
+
+    #[test]
+    fn a_record_filed_under_another_platform_is_never_used() {
+        let records = [rom(1, "snes", &[("sha1_hash", SHA1)], 10)];
+        assert_eq!(preferred_in(&records), RommPreferredRecord::WrongPlatform);
+    }
+
+    #[test]
+    fn of_agreeing_copies_the_one_with_most_to_show_is_used() {
+        let records = [gba(1), with_more_to_show(gba(2)), gba(3)];
+        assert_eq!(used(&preferred_in(&records)), ("2".into(), 3));
+    }
+
+    #[test]
+    fn equal_copies_go_to_the_lowest_romm_id_in_any_order() {
+        assert_eq!(used(&preferred_in(&[gba(9), gba(30)])).0, "9");
+        assert_eq!(used(&preferred_in(&[gba(30), gba(9)])).0, "9");
+    }
+
+    #[test]
+    fn copies_under_another_platform_are_left_out_however_rich() {
+        let records = [
+            gba(1),
+            with_more_to_show(rom(2, "snes", &[("sha1_hash", SHA1)], 10)),
+        ];
+        assert_eq!(used(&preferred_in(&records)), ("1".into(), 1));
+    }
+
+    #[test]
+    fn a_copy_on_the_games_platform_beats_one_with_no_known_platform() {
+        let mut unknown = with_more_to_show(gba(1));
+        unknown.platform_candidate = None;
+        let records = [unknown, gba(2)];
+        assert_eq!(used(&preferred_in(&records)), ("2".into(), 2));
+    }
+
+    #[test]
+    fn copies_naming_different_games_are_conflicting() {
+        let records = [igdb(gba(1), "100"), igdb(gba(2), "200")];
+        assert_eq!(preferred_in(&records), RommPreferredRecord::Conflicting);
+
+        let mut retitled = gba(2);
+        retitled.title = Some("Another Game".into());
+        assert_eq!(
+            preferred_in(&[gba(1), retitled]),
+            RommPreferredRecord::Conflicting
+        );
+    }
+
+    #[test]
+    fn a_shared_metadata_id_outweighs_a_different_title() {
+        let mut retitled = igdb(gba(2), "100");
+        retitled.title = Some("Game: Special Edition".into());
+        let records = [igdb(gba(1), "100"), retitled];
+        assert_eq!(used(&preferred_in(&records)).1, 2);
+    }
+
+    #[test]
+    fn a_copy_without_a_title_or_shared_id_is_conflicting() {
+        let mut untitled = gba(2);
+        untitled.title = None;
+        assert_eq!(
+            preferred_in(&[gba(1), untitled]),
+            RommPreferredRecord::Conflicting
+        );
+    }
+
+    #[test]
+    fn no_record_is_nothing_to_use() {
+        assert_eq!(preferred_in(&[]), RommPreferredRecord::None);
+    }
+}

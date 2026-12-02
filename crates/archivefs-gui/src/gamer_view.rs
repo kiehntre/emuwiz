@@ -1537,11 +1537,19 @@ fn show_game_information_provenance(
                         .unwrap_or("Unknown provider")
                 ));
                 ui.label("Read from the locally cached catalogue - not fetched while browsing.");
-                if found.matched_by == crate::game_metadata::RommRecordMatch::VerifiedContent {
+                if let crate::game_metadata::RommRecordMatch::VerifiedContent { among } =
+                    found.matched_by
+                {
                     ui.label(
                         "Matched by this game's verified content: RomM keeps it under \
                          another name or folder.",
                     );
+                    if among > 1 {
+                        ui.label(format!(
+                            "RomM holds this game {among} times; showing the copy with the \
+                             most information."
+                        ));
+                    }
                 }
             });
         }

@@ -1237,7 +1237,7 @@ impl RommCoverSource {
         let record = content
             .find(local_path)
             .ok()
-            .and_then(|found| found.single_record().cloned());
+            .and_then(|found| found.record_to_show().map(|(record, _)| record.clone()));
         self.by_content.insert(key, record.clone());
         record
     }
