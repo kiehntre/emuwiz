@@ -90,6 +90,8 @@ pub(super) fn project(
                 .push(format!("SRAM session {}: {reason}", receipt.session));
         }
         for mut origin in receipt.origins {
+            // Only this projection decides it; never a stored value.
+            origin.rewritten_since = false;
             let valid = (|| {
                 if origin.context != receipt.context
                     || origin.session != receipt.session

@@ -49,8 +49,9 @@ fn saves_kept_beside_the_game_are_found_as_retroarchs_settings_and_overrides_say
     // RetroArch's default: neither kind beside the game.
     fs::write(&config, "video_driver = \"vulkan\"\n").unwrap();
     assert_eq!(folders(&[]).unwrap(), flat(&d));
-    // Saves beside the game in the main settings; states by a core override,
-    // which is applied after it and wins.
+    // Saves and states beside the game in the main settings. A core override
+    // turning states off does not count: Play with cheats runs with
+    // overrides off, so any file turning a kind on adds the game's folder.
     fs::write(
         &config,
         "\u{feff}savefiles_in_content_dir = \"true\"\nsavestates_in_content_dir = \"true\"\n",
@@ -60,7 +61,7 @@ fn saves_kept_beside_the_game_are_found_as_retroarchs_settings_and_overrides_say
     let got = folders(std::slice::from_ref(&core_override)).unwrap();
     let beside = d.game.parent().unwrap().to_path_buf();
     assert_eq!(got.saves, vec![d.saves.clone(), beside.clone()]);
-    assert_eq!(got.states, vec![d.states.clone()]);
+    assert_eq!(got.states, vec![d.states.clone(), beside.clone()]);
     assert_eq!(got.beside_game, Some(beside.clone()));
     fs::write(beside.join("Sonic.srm"), b"beside").unwrap();
     assert!(
@@ -68,6 +69,11 @@ fn saves_kept_beside_the_game_are_found_as_retroarchs_settings_and_overrides_say
             .unwrap()
             .contains(&beside.join("Sonic.srm"))
     );
+    fs::write(&config, "savefiles_in_content_dir = \"false\"\n").unwrap();
+    fs::write(&core_override, "savestates_in_content_dir = \"true\"\n").unwrap();
+    let got = folders(std::slice::from_ref(&core_override)).unwrap();
+    assert_eq!(got.saves, vec![d.saves.clone()]);
+    assert_eq!(got.states, vec![d.states.clone(), beside.clone()]);
     // Settings that include others, or cannot be read, prove nothing.
     fs::write(&core_override, "#include \"/elsewhere.cfg\"\n").unwrap();
     assert!(folders(std::slice::from_ref(&core_override)).is_err());
@@ -105,7 +111,7 @@ fn only_this_games_saves_and_states_are_found_flat_or_sorted() {
 #[test]
 fn a_linked_or_unreadable_save_or_too_many_refuse_instead_of_leaving_one_out() {
     let d = dirs();
-    let files = |d: &Dirs| save_files(&flat(&d), "Genesis Plus GX", &d.game);
+    let files = |d: &Dirs| save_files(&flat(d), "Genesis Plus GX", &d.game);
     // Game.srm -> another file in the save folder: refused, never followed.
     fs::write(d.saves.join("elsewhere.bin"), b"x").unwrap();
     std::os::unix::fs::symlink(d.saves.join("elsewhere.bin"), d.saves.join("Sonic.srm")).unwrap();

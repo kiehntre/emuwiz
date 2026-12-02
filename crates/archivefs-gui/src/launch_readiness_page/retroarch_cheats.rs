@@ -589,9 +589,11 @@ pub(super) fn protect_saves_in(
     // inventories: it is named by its own place, and listed by its snapshot.
     let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
         locate(path, kind).or_else(|why| {
-            if path
-                .parent()
-                .is_some_and(|p| beside_game.iter().any(|b| b == p))
+            // Only a file no save folder lists; any other refusal stands.
+            if why.ends_with(archivefs_core::save_library::pre_cheat::NOT_LISTED)
+                && path
+                    .parent()
+                    .is_some_and(|p| beside_game.iter().any(|b| b == p))
             {
                 Ok(archivefs_core::save_snapshots::SaveLocation {
                     path: path.to_path_buf(),

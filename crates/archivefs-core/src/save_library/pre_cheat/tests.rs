@@ -361,3 +361,104 @@ fn a_snapshot_from_another_profile_is_not_reused_and_a_new_one_is_made() {
         Protection::Made(_)
     ));
 }
+
+#[test]
+fn a_save_its_own_game_rewrote_is_kept_again_but_any_other_doubt_refuses() {
+    use crate::sram_provenance::*;
+    let w = world();
+    let folder = w.save.parent().unwrap();
+    let mut inventory =
+        crate::persistent_state_inventory::inventory_persistent_state(&[retroarch_root(
+            folder,
+            "retroarch-main",
+        )]);
+    let stamp = Stamp {
+        device: 1,
+        inode: 2,
+        size: 4,
+        modified: 0,
+        modified_ns: 0,
+        changed: 0,
+        changed_ns: 0,
+        links: 1,
+        mode: 0o100600,
+        uid: 1,
+    };
+    let object = Object {
+        path: w.save.clone(),
+        stamp,
+        sha256: "aa".into(),
+    };
+    let i = inventory
+        .records
+        .iter()
+        .position(|r| r.path == w.save)
+        .expect("listed");
+    inventory.records[i].sram_origin = Some(SramOrigin {
+        state: OriginState::NeedsReview,
+        session: "s".into(),
+        context: Context {
+            cartridge: object.clone(),
+            cartridge_identity: crate::game_identity::IdentityEvidence {
+                kind: crate::game_identity::IdentityKind::LooseRomSha256,
+                status: crate::game_identity::IdentityStatus::Verified,
+                value: Some("aa".into()),
+                confidence: crate::game_identity::IdentityConfidence::ExactBytes,
+                provenance: crate::game_identity::IdentityProvenance {
+                    archive_path: object.path.clone(),
+                    member_path: None,
+                    member_index: None,
+                    method: "fixture".into(),
+                },
+                diagnostic: String::new(),
+            },
+            core: object.clone(),
+            executable: object.clone(),
+            scope: Scope {
+                selected_executable: object.path.clone(),
+                selected_core: object.path.clone(),
+                configuration: object.clone(),
+                saves: folder.to_path_buf(),
+                saves_identity: DirectoryIdentity {
+                    device: 1,
+                    inode: 3,
+                },
+                profile: "Native/User".into(),
+            },
+        },
+        artifact: object.clone(),
+        explanation: "Save bytes differ from the captured artifact.".into(),
+        rewritten_since: true,
+    });
+    inventory.records[i].warnings = vec![format!(
+        "{ORIGIN_REVIEW_WARNING}Save bytes differ from the captured artifact."
+    )];
+    let at = |inventory: &crate::persistent_state_inventory::PersistentStateInventory,
+              path: &Path| {
+        location_among(
+            inventory,
+            StateEmulator::RetroArch,
+            path,
+            SaveArtifactType::Sram,
+        )
+    };
+    // Its own game rewrote it (a cheat run): kept again.
+    assert_eq!(at(&inventory, &w.save).unwrap().path, w.save);
+    // One more doubt: refused.
+    inventory.records[i].warnings.push("another doubt".into());
+    assert!(at(&inventory, &w.save).is_err());
+    // Not marked as rewritten by its own game: refused.
+    inventory.records[i].warnings.truncate(1);
+    inventory.records[i]
+        .sram_origin
+        .as_mut()
+        .unwrap()
+        .rewritten_since = false;
+    assert!(at(&inventory, &w.save).is_err());
+    // A file no folder lists is refused with the named reason.
+    assert!(
+        at(&inventory, &folder.join("elsewhere.srm"))
+            .unwrap_err()
+            .ends_with(NOT_LISTED)
+    );
+}
