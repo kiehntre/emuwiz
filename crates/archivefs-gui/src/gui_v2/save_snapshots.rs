@@ -20,7 +20,9 @@ use crate::ui::{
 use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
-    persistent_state_inventory::{PersistentStateRecord, PersistentStateType, StateEmulator},
+    persistent_state_inventory::{
+        PersistentStateRecord, PersistentStateType, STATE_VERSION_WARNING, StateEmulator,
+    },
     save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreConflict,
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
@@ -115,7 +117,12 @@ pub(super) fn snapshot_target(
             );
         }
     };
-    if !record.warnings.is_empty() {
+    // A state's version warning says what a state is; it is shown on the
+    // state and in its restore preview, and does not hide it.
+    let needs_review = record.warnings.iter().any(|warning| {
+        !(artifact_type == SaveArtifactType::SaveState && warning == STATE_VERSION_WARNING)
+    });
+    if needs_review {
         return Err(
             "This save location needs review first. Check the warnings in Advanced details.",
         );
@@ -489,6 +496,9 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
             }
         });
         ui.label(freshness_label(entry.freshness));
+        if manifest.artifact_type == SaveArtifactType::SaveState {
+            ui.label(egui::RichText::new(STATE_NOTE).color(theme::warning(ui)));
+        }
         for conflict in &entry.compatibility_conflicts {
             ui.label(egui::RichText::new(conflict_label(conflict)).color(theme::warning(ui)));
         }
@@ -540,6 +550,10 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
     });
     clicked
 }
+
+/// Shown on every kept save state: it is never hidden, and restoring it is
+/// limited to the same emulator build.
+pub(super) const STATE_NOTE: &str = "Save state: it loads only in the emulator build (and core) that made it. It is kept whatever happens; Preview restore says whether it can go back now, and why not.";
 
 /// Shown on a snapshot EmuWiz kept before cheats were switched on.
 pub(super) const PRE_CHEAT_BADGE: &str = "Before cheats";

@@ -237,6 +237,7 @@ fn origin(build: &str, core: &str) -> StateOrigin {
     StateOrigin {
         emulator: StateEmulator::RetroArch,
         emulator_version: Some("1.21.0".into()),
+        emulator_executable: None,
         emulator_build_sha256: Some(build.into()),
         core_path: Some(PathBuf::from("/cores/gambatte_libretro.so")),
         core_sha256: Some(core.into()),

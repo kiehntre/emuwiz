@@ -25,7 +25,10 @@ pub struct StateOrigin {
     /// As the emulator reports it, for showing; never guessed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emulator_version: Option<String>,
-    /// SHA-256 of the emulator executable that made (or would load) the state.
+    /// The emulator executable that made (or would load) the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_executable: Option<PathBuf>,
+    /// SHA-256 of that executable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emulator_build_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +104,11 @@ pub fn compatibility(recorded: &StateOrigin, now: &StateOrigin) -> StateCompatib
             ));
         }
     }
+    // A RetroArch state is written by its core: without the core's
+    // fingerprint nothing is proved.
+    if recorded.emulator == StateEmulator::RetroArch && recorded.core_sha256.is_none() {
+        return unproven("EmuWiz did not record which core made it".into());
+    }
     if recorded.core_sha256.is_some()
         || now.core_sha256.is_some()
         || recorded.core_path.is_some()
@@ -120,6 +128,53 @@ pub fn compatibility(recorded: &StateOrigin, now: &StateOrigin) -> StateCompatib
         }
     }
     StateCompatibility::Same
+}
+
+/// The same emulator and core as `recorded`, as they are on disk now: the
+/// recorded executable and core file are hashed again. `None` when nothing
+/// was recorded to look at, or a file is gone or unreadable: then nothing is
+/// proved and nothing is restored.
+pub fn as_installed_now(recorded: &StateOrigin) -> Option<StateOrigin> {
+    let executable = recorded.emulator_executable.as_ref()?;
+    let mut now = recorded.clone();
+    now.emulator_build_sha256 = Some(file_sha256(executable)?);
+    if let Some(core) = &recorded.core_path {
+        now.core_sha256 = Some(file_sha256(core)?);
+    }
+    Some(now)
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Whether the state kept in `snapshot` may go back with the emulator and
+/// core it recorded, as they are installed now.
+pub fn compatibility_now(snapshot: &SaveSnapshot) -> StateCompatibility {
+    let now = recorded_for_snapshot(snapshot).and_then(|recorded| as_installed_now(&recorded));
+    snapshot_compatibility(snapshot, now.as_ref())
 }
 
 /// Writes `record` to `path` whole: a temporary file beside it, synced, then

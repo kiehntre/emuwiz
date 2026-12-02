@@ -1,4 +1,6 @@
-//! Restore and Undo for one single-file native save (RetroArch SRAM).
+//! Restore and Undo for one single-file save: RetroArch SRAM, or a save
+//! state when the emulator build (and core) that made it is installed
+//! unchanged (`save_library::state_origin`).
 //!
 //! Journey: pick a verified snapshot -> Preview (identity, freshness, exactly
 //! what changes, emulator closure) -> explicit Confirm -> guarded restore ->
@@ -10,12 +12,16 @@
 //! keep their own routes or stay inspection-only.
 
 use super::save_snapshots::{SnapshotTarget, format_unix_seconds};
+use archivefs_core::save_library::state_origin;
 use archivefs_core::save_snapshots::{
     SaveArtifactType, SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, build_single_file_restore_preflight,
+    SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, StateCompatibility,
+    build_single_file_restore_preflight, build_state_restore_preflight,
     history::restore_quiescence,
     list_single_file_restore_receipts,
-    single_file_guard::{restore_single_file_guarded, undo_single_file_guarded},
+    single_file_guard::{
+        restore_single_file_guarded, restore_state_guarded, undo_single_file_guarded,
+    },
     tree_restore::safety::QuiescenceProvider,
     verify_snapshot,
 };
@@ -27,9 +33,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Why a target may be restored here at all.
+/// Why a target may be restored here at all. A state is offered, and its
+/// preview says whether this one may go back and why not.
 pub(super) fn restorable(target: &SnapshotTarget) -> bool {
-    target.location.artifact_type == SaveArtifactType::Sram
+    matches!(
+        target.location.artifact_type,
+        SaveArtifactType::Sram | SaveArtifactType::SaveState
+    )
+}
+
+/// For a save state: whether it may go back now, decided from what it
+/// recorded and the emulator and core installed now. `None` for other saves.
+fn state_compatibility(snapshot: &SaveSnapshot) -> Option<StateCompatibility> {
+    (snapshot.manifest.artifact_type == SaveArtifactType::SaveState)
+        .then(|| state_origin::compatibility_now(snapshot))
 }
 
 #[derive(Clone, Debug)]
@@ -194,7 +211,12 @@ fn prepare(
     }
     let binding = SaveTargetBinding::from_snapshot(&snapshot);
     let quiescence = restore_quiescence(target.emulator, &target.location.path, observer);
-    let preflight = build_single_file_restore_preflight(&snapshot, &binding, quiescence);
+    let preflight = match state_compatibility(&snapshot) {
+        None => build_single_file_restore_preflight(&snapshot, &binding, quiescence),
+        Some(compatibility) => {
+            build_state_restore_preflight(&snapshot, &binding, quiescence, &compatibility)
+        }
+    };
     let snapshot_bytes = manifest
         .artifacts
         .first()
@@ -237,13 +259,24 @@ fn apply(
         receipt_root: dirs.receipt_root.clone(),
         now_unix_seconds: now(),
     };
-    restore_single_file_guarded(
-        &preview.snapshot,
-        &preview.preflight,
-        preview.target.emulator,
-        observer,
-        &options,
-    )
+    // A state's compatibility is decided again now, not taken from the preview.
+    match state_compatibility(&preview.snapshot) {
+        None => restore_single_file_guarded(
+            &preview.snapshot,
+            &preview.preflight,
+            preview.target.emulator,
+            observer,
+            &options,
+        ),
+        Some(compatibility) => restore_state_guarded(
+            &preview.snapshot,
+            &preview.preflight,
+            &compatibility,
+            preview.target.emulator,
+            observer,
+            &options,
+        ),
+    }
     .map(|done| (Box::new(done.result.receipt), done.opened_during_restore))
     .map_err(|error| format!("The save was not restored. {}", explain(&error)))
 }

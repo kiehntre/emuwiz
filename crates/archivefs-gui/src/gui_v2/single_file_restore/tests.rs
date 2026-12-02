@@ -274,3 +274,117 @@ fn an_orphan_receipt_does_not_hide_the_real_undo_and_a_forged_one_is_ignored() {
         .all(|receipt| !receipt.transaction_id.contains("forged"))
     );
 }
+
+/// A pre-cheat save state with its recorded RetroArch build and core.
+fn state_world() -> (World, PathBuf, PathBuf) {
+    use archivefs_core::save_library::state_origin::{self, StateOrigin};
+    let mut w = world();
+    let exe = w.dir.path().join("retroarch");
+    let core = w.dir.path().join("gambatte_libretro.so");
+    fs::write(&exe, b"retroarch 1.21.0").unwrap();
+    fs::write(&core, b"gambatte").unwrap();
+    let state = w.dir.path().join("states/game.state1");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(&state, b"state before cheats").unwrap();
+    let location = SaveLocation {
+        path: state.clone(),
+        emulator: Some("RetroArch".into()),
+        profile: Some("p".into()),
+        artifact_type: SaveArtifactType::SaveState,
+        provenance: SaveProvenance::EmulatorProfile,
+    };
+    w.snapshot = create_snapshot(&SaveSnapshotRequest {
+        location: location.clone(),
+        game_identity: Some("LooseRomSha256:abc".into()),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("pre-cheat-1-0".into()),
+        now_unix_seconds: Some(100),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    let made = state_origin::as_installed_now(&StateOrigin {
+        emulator: StateEmulator::RetroArch,
+        emulator_version: Some("1.21.0".into()),
+        emulator_executable: Some(exe.clone()),
+        emulator_build_sha256: None,
+        core_path: Some(core.clone()),
+        core_sha256: None,
+        core_library_name: Some("Gambatte".into()),
+        core_version: None,
+    })
+    .unwrap();
+    state_origin::record_for_snapshot(&w.snapshot, &made, 100).unwrap();
+    fs::write(&state, b"state after cheats").unwrap();
+    w.target.location = location;
+    (w, exe, core)
+}
+
+#[test]
+fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
+    let (w, _, _) = state_world();
+    assert!(restorable(&w.target));
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    assert!(
+        preview.preflight.ready(),
+        "{:?}",
+        preview.preflight.refusals
+    );
+    let Outcome::Applied { result, .. } = run_with(
+        Job::Apply {
+            preview,
+            dirs: dirs(&w),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    let state = &w.target.location.path;
+    assert_eq!(fs::read(state).unwrap(), b"state before cheats");
+    let found = undoable_receipt(&dirs(&w).receipt_root, &dirs(&w).backup_root, state).unwrap();
+    let Outcome::Undone { result, .. } = run_with(
+        Job::Undo {
+            receipt: found,
+            target: Box::new(w.target.clone()),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(state).unwrap(), b"state after cheats");
+}
+
+#[test]
+fn a_state_is_kept_and_its_preview_says_why_once_retroarch_or_its_core_changed() {
+    for change_core in [false, true] {
+        let (w, exe, core) = state_world();
+        // A preview made while the build was the same...
+        let good = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+        assert!(good.preflight.ready());
+        fs::write(if change_core { &core } else { &exe }, b"updated").unwrap();
+        // ...is refused at the write, and a new preview says why.
+        let Outcome::Applied { result, .. } = run_with(
+            Job::Apply {
+                preview: good,
+                dirs: dirs(&w),
+            },
+            &Observed(EmulatorQuiescence::Closed),
+        ) else {
+            unreachable!()
+        };
+        let refused = result.unwrap_err();
+        assert!(refused.contains("not restored automatically"), "{refused}");
+        let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+        assert!(!preview.preflight.ready());
+        let said = preview.preflight.refusals[0].to_string();
+        assert!(said.contains("kept"), "{said}");
+        assert_eq!(
+            fs::read(&w.target.location.path).unwrap(),
+            b"state after cheats"
+        );
+        assert!(!dirs(&w).backup_root.exists());
+    }
+}

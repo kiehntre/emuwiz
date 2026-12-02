@@ -8,6 +8,7 @@ fn retroarch(build: Option<&str>, version: Option<&str>, core: Option<&str>) -> 
     StateOrigin {
         emulator: StateEmulator::RetroArch,
         emulator_version: version.map(Into::into),
+        emulator_executable: None,
         emulator_build_sha256: build.map(Into::into),
         core_path: core.map(|_| PathBuf::from("/cores/core.so")),
         core_sha256: core.map(Into::into),
@@ -41,6 +42,12 @@ fn only_the_same_emulator_build_and_core_is_the_same() {
             "{now:?}"
         );
     }
+    // A RetroArch state with no recorded core is never proved.
+    let coreless = retroarch(Some("aa"), Some("1.21.0"), None);
+    assert!(matches!(
+        compatibility(&coreless, &coreless.clone()),
+        StateCompatibility::Unproven(_)
+    ));
     // Without any fingerprint, only the same reported version counts.
     let fs_uae = |version: Option<&str>| StateOrigin {
         emulator: StateEmulator::FsUae,
@@ -121,4 +128,50 @@ fn a_record_describes_only_the_exact_state_it_was_written_for() {
         .filter(|entry| entry.file_name().to_string_lossy().contains("partial"))
         .collect();
     assert!(left.is_empty());
+}
+
+#[test]
+fn a_state_goes_back_only_while_its_recorded_emulator_and_core_are_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("retroarch");
+    let core = dir.path().join("core_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    let snapshot = state_snapshot(dir.path(), b"state");
+    let made = as_installed_now(&StateOrigin {
+        emulator: StateEmulator::RetroArch,
+        emulator_version: Some("1.21.0".into()),
+        emulator_executable: Some(exe.clone()),
+        emulator_build_sha256: None,
+        core_path: Some(core.clone()),
+        core_sha256: None,
+        core_library_name: Some("Core".into()),
+        core_version: None,
+    })
+    .unwrap();
+    assert!(made.emulator_build_sha256.is_some() && made.core_sha256.is_some());
+    record_for_snapshot(&snapshot, &made, 1).unwrap();
+    assert_eq!(compatibility_now(&snapshot), StateCompatibility::Same);
+    // RetroArch updated in place: same version string, other bytes.
+    fs::write(&exe, b"retroarch build 2").unwrap();
+    assert!(matches!(
+        compatibility_now(&snapshot),
+        StateCompatibility::Unproven(_)
+    ));
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 2").unwrap();
+    assert!(matches!(
+        compatibility_now(&snapshot),
+        StateCompatibility::Unproven(_)
+    ));
+    // Core gone: nothing proved.
+    fs::remove_file(&core).unwrap();
+    assert!(matches!(
+        compatibility_now(&snapshot),
+        StateCompatibility::Unproven(_)
+    ));
+    // Nothing recorded to look at.
+    let mut bare = made.clone();
+    bare.emulator_executable = None;
+    assert_eq!(as_installed_now(&bare), None);
 }
