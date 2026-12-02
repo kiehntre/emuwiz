@@ -15,85 +15,23 @@
 //! is made once and never written again; one that is already there and turns
 //! disk writes off is the person's choice, and Play is refused instead.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use super::copy_settings::{Settings, copy_folder, read, value};
 use super::game_working_copy::create_whole as create;
-use crate::emulator_environment::HostReadOnlyFilesystem;
-use crate::emulator_environment::retroarch::{
-    DiscoveryEnvironment, ProfileRef, config_key_occurrences, discover_retroarch_environment,
-    resolve_configured_value,
-};
+use crate::emulator_environment::retroarch::ProfileRef;
 
 const OPTION: &str = "q88_save_to_disk_image";
 const OPTION_PREFIX: &str = "q88_";
 const CORE: &str = "QUASI88";
-const MAX_BYTES: u64 = 1024 * 1024;
-
-fn read(path: &Path) -> Result<Option<String>, String> {
-    use std::io::Read;
-    let mut text = String::new();
-    match std::fs::File::open(path) {
-        Ok(file) => file
-            .take(MAX_BYTES)
-            .read_to_string(&mut text)
-            .map(|_| Some(text))
-            .map_err(|e| format!("{} could not be read: {e}", path.display())),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!("{} could not be read: {e}", path.display())),
-    }
-}
-
-/// The value RetroArch uses for `key`: the first of repeated ones.
-fn value(text: &str, key: &str) -> Option<String> {
-    config_key_occurrences(text, &[key])
-        .occurrences
-        .into_iter()
-        .next()
-        .map(|(_, _, value)| value)
-}
 
 /// Turns on disk writes for the set `started` (its playlist) belongs to.
 pub(super) fn keep_writes_to(started: &Path, wanted: &ProfileRef) -> Result<(), String> {
-    let environment = DiscoveryEnvironment::from_process_environment();
-    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
-        .map_err(|error| format!("RetroArch could not be inspected: {error}"))?;
-    let profile = report
-        .profiles
-        .iter()
-        .find(|profile| {
-            profile.profile_kind == wanted.profile_kind && profile.scope == wanted.scope
-        })
-        .ok_or("the selected RetroArch settings could not be found")?;
-    let home = environment.home.as_ref().map(PathBuf::from);
-    enable(
-        Path::new(&profile.config_file.path.display),
-        home.as_deref(),
-        started,
-    )
+    enable(&Settings::of(wanted)?, started)
 }
 
-fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), String> {
-    let settings = read(config)?.ok_or("RetroArch settings could not be read")?;
-    let parent = config.parent().ok_or("RetroArch settings have no folder")?;
-    let path_of = |key: &str| -> Option<PathBuf> {
-        let raw = value(&settings, key).filter(|raw| !raw.is_empty() && raw != "default")?;
-        let resolved = match home {
-            Some(home) => resolve_configured_value(&raw, home)?,
-            None => PathBuf::from(raw),
-        };
-        resolved.is_absolute().then_some(resolved)
-    };
-    let on = |key: &str, default: bool| {
-        value(&settings, key).map_or(default, |v| matches!(v.as_str(), "true" | "1"))
-    };
-    if !on("game_specific_options", true) {
+fn enable(settings: &Settings, started: &Path) -> Result<(), String> {
+    if !settings.on("game_specific_options", true) {
         return Err(
             "what a game writes to its disks would be lost: RetroArch is set not to \
              load options for one folder. Turn on Settings > Configuration > \"Load \
@@ -101,29 +39,8 @@ fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), Stri
                 .into(),
         );
     }
-    let set = started
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .filter(|name| name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("this is not a set EmuWiz keeps")?;
-    let folder = match path_of("rgui_config_directory") {
-        Some(folder) => folder,
-        None if value(&settings, "rgui_config_directory")
-            .is_none_or(|raw| raw.is_empty() || raw == "default") =>
-        {
-            parent.join("config")
-        }
-        // Options in the wrong folder would not be read, and saves be lost.
-        None => {
-            return Err(
-                "RetroArch's configuration folder (rgui_config_directory) is not one EmuWiz \
-                 can follow"
-                    .into(),
-            );
-        }
-    }
-    .join(CORE);
+    let set = copy_folder(started).ok_or("this is not a set EmuWiz keeps")?;
+    let folder = settings.core_folder(CORE)?;
     // A game's own options come before its folder's.
     let own = started
         .file_stem()
@@ -158,32 +75,7 @@ fn enable(config: &Path, home: Option<&Path>, started: &Path) -> Result<(), Stri
         };
     }
     // The core's other options stay what they are.
-    let mut files = Vec::new();
-    if !on("global_core_options", false) {
-        files.push(folder.join(format!("{CORE}.opt")));
-    }
-    files.push(
-        path_of("core_options_path").unwrap_or_else(|| parent.join("retroarch-core-options.cfg")),
-    );
-    let mut text = None;
-    for file in files {
-        text = read(&file)?;
-        if text.is_some() {
-            break;
-        }
-    }
-    let text = text.unwrap_or_default();
-    let mut kept: String = text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&text)
-        .lines()
-        .filter(|line| {
-            line.split_once('=').is_some_and(|(name, _)| {
-                name.trim().starts_with(OPTION_PREFIX) && name.trim() != OPTION
-            })
-        })
-        .flat_map(|line| [line, "\n"])
-        .collect();
+    let mut kept = settings.options(CORE, OPTION_PREFIX, OPTION)?;
     kept.push_str(&format!("{OPTION} = \"enabled\"\n"));
     std::fs::create_dir_all(&folder)
         .map_err(|error| error.to_string())
@@ -217,11 +109,8 @@ mod tests {
         }
 
         fn enable(&self, started: &str) -> Result<(), String> {
-            enable(
-                &self.0.path().join("retroarch.cfg"),
-                None,
-                Path::new(started),
-            )
+            let config = self.0.path().join("retroarch.cfg");
+            enable(&Settings::at(&config, None)?, Path::new(started))
         }
 
         fn text(&self, name: &str) -> Option<String> {

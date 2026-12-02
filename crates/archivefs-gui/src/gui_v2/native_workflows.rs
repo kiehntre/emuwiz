@@ -76,6 +76,8 @@ pub(super) struct NativeWorkflows {
     setup_job: Option<u64>,
     launch_job: Option<u64>,
     launch_game_at_start: Option<i64>,
+    /// The file the launch in progress was started from.
+    launch_played: Option<PathBuf>,
     launch_was_active: bool,
     launch_kind: Option<LaunchKind>,
     /// Records each launch in the save-continuity session journal (records
@@ -85,6 +87,8 @@ pub(super) struct NativeWorkflows {
     /// launch was active.
     launch_sequence_mark: u64,
     launch_attempts: launch_readiness_summary::AttemptTracker,
+    /// A failed launch that has not been brought into view yet.
+    launch_refusal_new: bool,
     /// The summary the Game Details readiness card last displayed, keyed by
     /// game and path; read-only input for the Game Doctor.
     shown_readiness: Option<(i64, PathBuf, launch_readiness_summary::GameReadinessSummary)>,
@@ -587,11 +591,13 @@ impl NativeWorkflows {
             setup_job: None,
             launch_job: None,
             launch_game_at_start: None,
+            launch_played: None,
             launch_was_active: false,
             launch_kind: None,
             session_tracking: Default::default(),
             launch_sequence_mark: archivefs_core::launch::process_log::next_sequence(),
             launch_attempts: Default::default(),
+            launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
             pending_on_card: false,
@@ -704,6 +710,7 @@ impl NativeWorkflows {
         if active && !self.launch_was_active {
             self.launch_kind = self.active_launch_kind();
             self.launch_game_at_start = self.selected_game;
+            self.launch_played = self.selected.clone();
             self.launch_attempts.started();
             self.session_tracking.launch_began(
                 self.launch_sequence_mark,
@@ -718,9 +725,14 @@ impl NativeWorkflows {
             && let Some(job) = self.launch_job.take()
         {
             let error = self.launch_failure();
+            let failure = error
+                .clone()
+                .map(|error| self.launch_failure_in_words(error));
             self.session_tracking.launch_finished(error.clone());
+            super::kept_copies::session_ended(self.launch_played.take());
+            self.launch_refusal_new = failure.is_some();
             self.launch_attempts
-                .finished(self.launch_game_at_start.take(), error.clone());
+                .finished(self.launch_game_at_start.take(), failure);
             activity.finish(
                 job,
                 if error.is_some() {
@@ -4708,6 +4720,41 @@ impl NativeWorkflows {
         self.launch_active()
     }
 
+    /// What stopped this game's last launch. The Launch page shows it above
+    /// its buttons and its scroll area, so it is seen where Play or Try once
+    /// was pressed.
+    pub(super) fn show_launch_refusal(&mut self, ui: &mut egui::Ui, game: i64) -> Option<Route> {
+        if self.launch_active() {
+            return None;
+        }
+        let attempt = self.launch_attempts.for_game(game)?.clone();
+        if !matches!(
+            attempt,
+            launch_readiness_summary::Attempt::CouldNotStart { .. }
+        ) {
+            return None;
+        }
+        let shown = ui.scope(|ui| launch_readiness_summary::show_attempt(ui, &attempt));
+        if std::mem::take(&mut self.launch_refusal_new) {
+            // The button may be far down the page.
+            shown.response.scroll_to_me(Some(egui::Align::Center));
+        }
+        self.readiness_action_route(ui.ctx(), shown.inner?, game)
+    }
+
+    #[cfg(test)]
+    pub(super) fn launch_failed_for_test(&mut self, game: i64, message: &str, technical: &str) {
+        self.launch_refusal_new = true;
+        self.launch_attempts.started();
+        self.launch_attempts.finished(
+            Some(game),
+            Some(launch_readiness_summary::LaunchFailure::new(
+                Some(message),
+                technical.into(),
+            )),
+        );
+    }
+
     /// How the last launch of this game went, if it went wrong.
     pub(super) fn launch_attempt(&self, game: i64) -> Option<&launch_readiness_summary::Attempt> {
         self.launch_attempts.for_game(game)
@@ -4757,6 +4804,19 @@ impl NativeWorkflows {
             Some(LaunchKind::AmigaWhdLoad) => self.app.launch_amiga_whdload.failure_detail(),
             None => None,
         }
+    }
+
+    fn launch_failure_in_words(
+        &self,
+        technical: String,
+    ) -> launch_readiness_summary::LaunchFailure {
+        let message = match self.launch_kind {
+            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
+            Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
+            _ => None,
+        };
+        launch_readiness_summary::LaunchFailure::new(message, technical)
     }
 
     fn active_launch_kind(&self) -> Option<LaunchKind> {

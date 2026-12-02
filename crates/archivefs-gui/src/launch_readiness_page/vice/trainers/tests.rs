@@ -107,7 +107,8 @@ fn approved_bundle_uses_gold_preflight_runtime_receipt_and_post_exit_cleanup() {
     );
     let arguments = fs::read_to_string(f.lab.path.with_file_name("args")).unwrap();
     assert!(arguments.starts_with("+saveres\n-moncommands\n"));
-    assert!(arguments.ends_with(&format!("+cart\n-cartcrt\n{}\n", f.lab.path.display())));
+    let copy = super::super::tests::private_copy_in(&arguments, &f.lab.path);
+    assert!(arguments.ends_with(&format!("+cart\n-cartcrt\n{}\n", copy.display())));
     assert!(
         session
             .receipt()
