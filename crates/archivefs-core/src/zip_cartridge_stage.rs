@@ -360,6 +360,19 @@ pub fn stage_zip_cartridge_for_launch_checked(
     for member in &members {
         staged.push(extract_member(&mut archive, member, dir.path()).map_err(refuse)?);
     }
+    // A disk that says it is for another machine is refused likewise.
+    if platform == IdentityPlatform::Amiga
+        && staged.iter().any(|disk| {
+            matches!(
+                crate::launch::unverified_media::media_system_evidence(disk, "Amiga"),
+                crate::launch::unverified_media::MediaSystemEvidence::Contradicts(_)
+            )
+        })
+    {
+        return Err(refuse(
+            "a disk in this ZIP says it is for another machine, not the Amiga".into(),
+        ));
+    }
     // The name alone does not make a C64 cartridge: a raw ROM dump or another
     // machine's cartridge is refused before any emulator sees it.
     if platform_hint == COMMODORE_64

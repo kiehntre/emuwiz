@@ -452,24 +452,28 @@ pub fn to_restore(
             required,
         }));
     }
+    // The added disks are copied from the live copy: nothing may be writing
+    // to them before, during or after.
+    let provider = KeptCopyUse::new(observer, None);
+    let closed = || provider.observe(&binding(folder)) == EmulatorQuiescence::Closed;
+    if !closed() {
+        return Err("close the emulator first".into());
+    }
     let whole = tempfile::Builder::new()
         .prefix(".emuwiz-whole-")
         .tempdir_in(&folders.snapshots)
         .map_err(|e| e.to_string())?;
     let held = backup.storage_path.join("files");
-    let from_backup = backup.manifest.artifacts.iter();
-    let wanted = from_backup
-        .map(|a| (held.as_path(), a.relative_path.as_path()))
-        .chain(added.iter().map(|a| (folder.as_path(), a.as_path())));
-    for (from, inside) in wanted {
-        let to = whole.path().join(inside);
-        to.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(from.join(inside), &to))
-            .map_err(|e| format!("cannot copy {}: {e}", inside.display()))?;
+    for inside in backup.manifest.artifacts.iter().map(|a| &a.relative_path) {
+        copy_into(&held, inside, whole.path(), &|from, to| {
+            std::fs::copy(from, to)
+        })?;
     }
-    let provider = KeptCopyUse::new(observer, None);
-    let closed = || provider.observe(&binding(folder)) == EmulatorQuiescence::Closed;
+    for inside in &added {
+        copy_steady(folder, inside, whole.path(), &|from, to| {
+            std::fs::copy(from, to)
+        })?;
+    }
     if !closed() {
         return Err("close the emulator first".into());
     }
@@ -491,6 +495,47 @@ pub fn to_restore(
     verify_snapshot(&made).map_err(|e| e.to_string())?;
     note_filled_from(&made, backup).map_err(|e| e.to_string())?;
     Ok(made)
+}
+
+type Copy<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<u64>;
+
+fn copy_into(from: &Path, inside: &Path, to: &Path, copy: Copy) -> Result<(), String> {
+    let to = to.join(inside);
+    to.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| copy(&from.join(inside), &to))
+        .map(|_| ())
+        .map_err(|e| format!("cannot copy {}: {e}", inside.display()))
+}
+
+/// Copies a live file and refuses when it changed while it was copied: its
+/// size, change times or file are not the same after as before.
+fn copy_steady(from: &Path, inside: &Path, to: &Path, copy: Copy) -> Result<(), String> {
+    let stamp = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(from.join(inside))
+            .map(|m| {
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            })
+            .map_err(|e| format!("cannot inspect {}: {e}", inside.display()))
+    };
+    let before = stamp()?;
+    copy_into(from, inside, to, copy)?;
+    if stamp()? != before {
+        return Err(format!(
+            "{} changed while it was being copied. Close the emulator and try again.",
+            inside.display()
+        ));
+    }
+    Ok(())
 }
 
 /// One backup or restore of these copies at a time. Never waited for: one that

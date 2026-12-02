@@ -203,13 +203,26 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
 /// snapshots are far smaller.
 const MAX_JUDGED_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 
+/// A ZIP asked as Amiga, by name only; nothing is read.
+pub fn is_amiga_disk_zip(path: &Path, platform_id: &str) -> bool {
+    platform_id == "Amiga"
+        && path
+            .extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+}
+
 /// Whether `platform_id` is the Spectrum and the one game inside the `.7z` at
 /// `path` is itself Spectrum media by the rules a loose file is held to.
 /// Decompresses that game (bounded), so never call it while drawing. Never
 /// read on storage that cannot show a replaced file (network, archive mount):
 /// the answer could outlive the content. It says
 /// nothing about which game it is, and staging repeats every check at Play.
+///
+/// A zipped Amiga game answers from its IPF disks in the same way.
 pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
+    if is_amiga_disk_zip(path, platform_id) {
+        return crate::zip_floppy_set::ipf_set_shows_amiga(path);
+    }
     if platform_id != ZX_PLATFORM
         || !path
             .extension()
