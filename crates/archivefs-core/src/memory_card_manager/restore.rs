@@ -13,7 +13,7 @@ use super::{CardError, CardFormat, CardHealth, io_error, read_card_bytes, report
 use super::{sha256_hex, write_new_file};
 use crate::memory_card_inventory::restore_guard::{
     self, CardChange, CardWriteLease, ProcScanQuiescence, Ps2RecoveryOutcome, Ps2RestoreDiscovery,
-    Ps2RestoreGuardOptions, create, ps2_card_binding,
+    Ps2RestoreGuardOptions, Ps2RestoreJournal, create, ps2_card_binding,
 };
 use crate::memory_card_inventory::{
     MemoryCardHealth, MemoryCardInventory, Ps2PsuRestoreError, inspect_memory_card_bytes,
@@ -24,8 +24,9 @@ use crate::save_snapshots::tree_restore::safety::{
 };
 use std::cell::Cell;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Every emulator that may keep a PS1 or PS2 card in memory and write it back
 /// later. All are asked about, whichever folder the card is in: a card can be
@@ -165,6 +166,61 @@ impl Places {
     }
 }
 
+/// The folder a card goes into, or the innermost one there is. It stays open
+/// as long as the preview is kept, so that nothing else can come to have its
+/// device and inode: a drive that is taken away or exchanged meanwhile shows.
+#[derive(Debug, Clone)]
+struct Held {
+    path: PathBuf,
+    folder: Arc<fs::File>,
+}
+
+impl Held {
+    fn open(path: PathBuf) -> Result<Self, CardError> {
+        let folder = crate::safe_read::open_directory_no_symlinks(&path).map_err(|_| {
+            CardError::Refused(format!(
+                "the folder {} cannot be opened, or a link leads to it",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            path,
+            folder: Arc::new(folder),
+        })
+    }
+
+    fn id(&self) -> Result<(u64, u64), CardError> {
+        folder_id(&self.folder, &self.path)
+    }
+
+    /// Refuses unless the path still leads to the folder that was shown.
+    fn check(&self) -> Result<(), CardError> {
+        let now = Self::open(self.path.clone()).and_then(|now| now.id());
+        if now.is_ok_and(|now| self.id().is_ok_and(|then| then == now)) {
+            return Ok(());
+        }
+        Err(CardError::Refused(format!(
+            "{} is not the folder that was shown; its drive may have been taken away. Look at it \
+             again",
+            self.path.display()
+        )))
+    }
+}
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.id().ok() == other.id().ok()
+    }
+}
+impl Eq for Held {}
+
+fn folder_id(folder: &fs::File, path: &Path) -> Result<(u64, u64), CardError> {
+    let now = folder
+        .metadata()
+        .map_err(|error| io_error("cannot read", path, error))?;
+    Ok((now.dev(), now.ino()))
+}
+
 /// What a restore would do, from one read of the backup and of the card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePreview {
@@ -185,6 +241,7 @@ pub struct RestorePreview {
     /// confirmed.
     pub folders_to_make: Vec<PathBuf>,
     folders_confirmed: bool,
+    into: Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +295,7 @@ pub fn preview(
             (place, missing)
         }
     };
+    let into = Held::open(folder_there(&card, &folders_to_make)?)?;
     if guard.mounts().resolved(&backup.source) == card {
         // A drive that is mounted there is not taken for the one the card was
         // on. Where that cannot be told, only a place the person chose
@@ -293,6 +351,7 @@ pub fn preview(
             now: None,
             folders_to_make,
             folders_confirmed: false,
+            into,
             backup,
             card,
         });
@@ -338,6 +397,7 @@ pub fn preview(
         }),
         folders_to_make: Vec::new(),
         folders_confirmed: false,
+        into,
         backup,
         card,
     })
@@ -401,6 +461,7 @@ pub(crate) fn restore_hooked(
         let folder = folder_there(&preview.card, &preview.folders_to_make)?;
         same_storage(guard, storage, &folder)?;
     }
+    preview.into.check()?;
     local(guard, &preview.backup.backup_file)?;
     for folder in [&places.backups, &places.journals] {
         // Not made yet, perhaps: what it would be made in decides.
@@ -445,17 +506,20 @@ pub(crate) fn restore_hooked(
     let Some(there) = &preview.now else {
         // Nothing is made while an emulator runs or with a damaged backup.
         let mut made = Vec::new();
+        let mut folder_id = preview.into.id()?;
         if !preview.folders_to_make.is_empty() {
             let folder = folder_there(&preview.card, &preview.folders_to_make)?;
             if any.observe(&ps2_card_binding(&folder, &name)) == EmulatorQuiescence::Running {
                 return Err(any.explain(Ps2PsuRestoreError::EmulatorRunning));
             }
             verified_backup(&preview.backup)?;
-            make_folders(preview, &mut made)?;
+            folder_id = make_folders(preview, &mut made)?;
         }
         let journal = create::create_with_hook(
             &create::NewCard {
                 card: &preview.card,
+                folder: folder_id,
+                storage: SourceStorage::of(&preview.card),
                 source: &preview.backup.backup_file,
                 source_sha256: &preview.backup.sha256,
                 size: preview.backup.size_bytes,
@@ -569,7 +633,40 @@ pub fn recover(journal: &Path, guard: &Guard) -> Result<Ps2RecoveryOutcome, Card
     // Either may not be there: that is what is being judged.
     local_or_missing(guard, &recorded.card_path)?;
     local_or_missing(guard, &recorded.backup_path)?;
+    if recorded.created {
+        on_its_drive(guard, &recorded)?;
+    }
     restore_guard::recover_ps2_psu_restore(journal, restore_guard::unix_now()).map_err(explain)
+}
+
+/// Refuses to judge a card that was put where there was none unless the drive
+/// it was put on is there. Where a drive cannot be told from another, only
+/// finding the very content that was put there will do.
+fn on_its_drive(guard: &Guard, recorded: &Ps2RestoreJournal) -> Result<(), CardError> {
+    let later = || {
+        CardError::Refused(format!(
+            "an interrupted restore to {} cannot be judged until the drive it was on is there",
+            recorded.card_path.display()
+        ))
+    };
+    let folder = recorded.card_path.parent().ok_or_else(later)?;
+    if let Some(storage) = &recorded.card_storage {
+        same_storage(guard, storage, folder).map_err(|_| later())?;
+        if storage.filesystem_id.is_some() {
+            return Ok(());
+        }
+    }
+    let ours = |path: &Path| {
+        read_card_bytes(path).is_ok_and(|bytes| Some(sha256_hex(&bytes)) == recorded.post_sha256)
+    };
+    let aside = restore_guard::undo_temp_path(folder, &recorded.operation_id);
+    if ours(&recorded.card_path)
+        || ours(&aside)
+        || recorded.staged_path.as_deref().is_some_and(ours)
+    {
+        return Ok(());
+    }
+    Err(later())
 }
 
 fn local(guard: &Guard, path: &Path) -> Result<(), CardError> {
@@ -659,15 +756,17 @@ type Made = (fs::File, std::ffi::CString);
 
 /// Makes the confirmed folders, each inside the one just checked or made, so
 /// that a drive that is taken away meanwhile cannot redirect them.
-fn make_folders(preview: &RestorePreview, made: &mut Vec<Made>) -> Result<(), CardError> {
+fn make_folders(preview: &RestorePreview, made: &mut Vec<Made>) -> Result<(u64, u64), CardError> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     let result = (|| {
         let start = folder_there(&preview.card, &preview.folders_to_make)?;
         let changed =
             || CardError::Refused("the folder changed after it was shown; look at it again".into());
         let mut at = crate::safe_read::open_directory_no_symlinks(&start).map_err(|_| changed())?;
+        if folder_id(&at, &start)? != preview.into.id()? {
+            return Err(changed());
+        }
         let storage = preview.backup.source_storage.as_ref();
         if let Some(id) = storage.and_then(|storage| storage.filesystem_id) {
             crate::recovery::disk_identity::verify_id_on(&at, &start, id).map_err(|_| changed())?;
@@ -704,11 +803,11 @@ fn make_folders(preview: &RestorePreview, made: &mut Vec<Made>) -> Result<(), Ca
         // The path leads to what was made.
         let folder = preview.card.parent().ok_or_else(changed)?;
         let there = fs::symlink_metadata(folder).map_err(|_| changed())?;
-        let ours = at.metadata().map_err(|_| changed())?;
-        if (there.dev(), there.ino()) != (ours.dev(), ours.ino()) {
+        let ours = folder_id(&at, folder)?;
+        if (there.dev(), there.ino()) != ours {
             return Err(changed());
         }
-        Ok(())
+        Ok(ours)
     })();
     if result.is_err() {
         remove_made(made);

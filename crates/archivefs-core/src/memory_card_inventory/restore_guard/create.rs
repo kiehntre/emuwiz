@@ -12,6 +12,9 @@ use super::*;
 /// A card to put where there is none.
 pub(crate) struct NewCard<'a> {
     pub(crate) card: &'a Path,
+    /// The folder it goes into (device and inode), as it was shown or made.
+    pub(crate) folder: (u64, u64),
+    pub(crate) storage: Option<crate::memory_card_manager::backup::SourceStorage>,
     /// The verified backup it comes from, which Undo relies on.
     pub(crate) source: &'a Path,
     pub(crate) source_sha256: &'a str,
@@ -69,6 +72,10 @@ fn sync_folder(folder: &Path) -> Result<(), Ps2PsuRestoreError> {
     fs::File::open(folder)
         .and_then(|folder| folder.sync_all())
         .map_err(restore_error)
+}
+
+fn leads_to(folder: &Path, expected: (u64, u64)) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|now| (now.dev(), now.ino()) == expected)
 }
 
 fn is_exactly(path: &Path, identity: Option<FileIdentity>, sha: Option<&str>) -> bool {
@@ -147,8 +154,9 @@ pub(crate) fn create_with_hook(
         .card
         .parent()
         .ok_or_else(|| Ps2PsuRestoreError::InvalidPlan("card has no parent".into()))?;
-    let _operation_lock = ownership::lock(new.card)?;
-    if !recovery_evidence::confirmed_absent(new.card) {
+    // Held until the end, so the drive it is on cannot be unmounted normally.
+    let operation_lock = ownership::lock(new.card)?;
+    if !operation_lock.is(new.folder) || !recovery_evidence::confirmed_absent(new.card) {
         return Err(Ps2PsuRestoreError::CardChanged);
     }
     // Early refusal only: there is no card to lease yet, so anything less than
@@ -185,6 +193,7 @@ pub(crate) fn create_with_hook(
             detail: None,
             history: vec![(Ps2RestorePhase::Intent, options.unix_seconds)],
             created: true,
+            card_storage: new.storage.clone(),
         },
         path: &journal_path,
         seconds: options.unix_seconds,
@@ -201,7 +210,10 @@ pub(crate) fn create_with_hook(
                 // may hold somebody's writing, so it is not taken away.
                 (
                     Ps2RestorePhase::NeedsAttention,
-                    format!("{error}; the new card is kept as it is"),
+                    format!(
+                        "the card was put at {} but could not be checked ({error}); it is kept as it is",
+                        new.card.display()
+                    ),
                 )
             } else {
                 remove_owned_temp(&record.journal);
@@ -209,7 +221,8 @@ pub(crate) fn create_with_hook(
                     .journal
                     .staged_path
                     .as_deref()
-                    .is_none_or(recovery_evidence::confirmed_absent);
+                    .is_none_or(recovery_evidence::confirmed_absent)
+                    && leads_to(folder, new.folder);
                 let phase = if gone {
                     Ps2RestorePhase::Abandoned
                 } else {
@@ -217,7 +230,8 @@ pub(crate) fn create_with_hook(
                 };
                 (phase, error.to_string())
             };
-            match record.say(phase, text) {
+            match record.say(phase, text.clone()) {
+                Ok(()) if moved => Err(Ps2PsuRestoreError::RecoveryRequired(text)),
                 Ok(()) => Err(error),
                 Err(other) => Err(Ps2PsuRestoreError::RecoveryRequired(format!(
                     "{error}; journal update failed: {other}. Journal retained at {}",
@@ -258,15 +272,22 @@ fn put(
     record.journal.backup_sha256 = Some(new.source_sha256.to_string());
     record.set(Ps2RestorePhase::Intent)?;
     step(hook, Ps2RestoreStep::BeforeStageCreate)?;
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(restore_error)?;
-        file.write_all(&content).map_err(restore_error)?;
-        file.sync_all().map_err(restore_error)?;
+    if !leads_to(folder, new.folder) {
+        return Err(Ps2PsuRestoreError::CardChanged.into());
     }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(restore_error)?;
+    file.write_all(&content).map_err(restore_error)?;
+    file.sync_all().map_err(restore_error)?;
+    // Known from here on, so that a refusal below can take it away again.
+    let identity = path_identity(&staged)?;
+    record.journal.post_identity = Some(identity);
+    // What Undo would refuse is not put there.
+    ownership::validate(&file)?;
+    drop(file);
     let sound = |path: &Path| -> Result<bool, Ps2PsuRestoreError> {
         let card = inspect_memory_card(path).map_err(Ps2PsuRestoreError::Io)?;
         let bytes =
@@ -281,8 +302,6 @@ fn put(
         )
         .into());
     }
-    let identity = path_identity(&staged)?;
-    record.journal.post_identity = Some(identity);
     record.set(Ps2RestorePhase::Staged)?;
     step(hook, Ps2RestoreStep::AfterStaged)?;
 
@@ -298,6 +317,9 @@ fn put(
     step(hook, Ps2RestoreStep::BeforeRename)?;
     if !intact(held.as_ref()) {
         return Err(Ps2PsuRestoreError::CardInUse.into());
+    }
+    if !leads_to(folder, new.folder) {
+        return Err(Ps2PsuRestoreError::CardChanged.into());
     }
     rename_noreplace(&staged, new.card)
         .map_err(|error| move_error(error, Ps2PsuRestoreError::CardChanged))?;
@@ -417,12 +439,15 @@ pub(super) fn undo(
         #[cfg(test)]
         Err(Fail::Crash) => Err(Ps2PsuRestoreError::Io(SIMULATED_CRASH.into())),
         Err(Fail::Error(error)) => {
-            let phase = if moved {
-                Ps2RestorePhase::NeedsAttention
-            } else {
-                Ps2RestorePhase::Published
-            };
-            record.say(phase, format!("undo refused: {error}"))?;
+            if moved {
+                let text = format!(
+                    "Undo moved the card to {} and then stopped: {error}",
+                    aside.display()
+                );
+                record.say(Ps2RestorePhase::NeedsAttention, text.clone())?;
+                return Err(Ps2PsuRestoreError::RecoveryRequired(text));
+            }
+            record.say(Ps2RestorePhase::Published, format!("undo refused: {error}"))?;
             Err(error)
         }
     }
@@ -496,15 +521,18 @@ pub(super) fn recover(
         }
         let was_moved = !recovery_evidence::confirmed_absent(&aside);
         if was_moved {
-            // The exact file that was put there (`problem` checked it), unless
-            // a program still has it open.
+            // The exact file that was put there (`problem` checked it). It is
+            // taken away only if its content is still in the backup, and
+            // nothing has it open.
+            let backed_up = read_source_card(&journal.psu_path)
+                .is_ok_and(|bytes| Some(sha256_hex(&bytes)) == journal.post_sha256);
+            if !backed_up {
+                return Ok(kept(&aside));
+            }
             let held = journal
                 .post_identity
                 .map(|identity| CardWriteLease::acquire(&aside, Some(identity)));
-            if matches!(
-                held,
-                None | Some(CardLeaseAttempt::Writers | CardLeaseAttempt::Changed)
-            ) {
+            if !matches!(held, Some(CardLeaseAttempt::Held(_))) {
                 return Ok(kept(&aside));
             }
             clean_undo_temp(journal);

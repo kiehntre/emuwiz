@@ -934,6 +934,209 @@ fn a_program_that_opened_the_card_during_an_interrupted_undo_keeps_it() {
     world.empty();
 }
 
+/// The folder is exchanged, as when a drive is unmounted or another mounted.
+fn exchange(folder: &Path, away: &Path) {
+    fs::rename(folder, away).unwrap();
+    fs::create_dir(folder).unwrap();
+}
+
+#[test]
+fn a_drive_taken_away_after_the_question_is_never_written_below() {
+    // A chosen place, the card's own place without and with a known drive.
+    for (chosen, known) in [(true, true), (true, false), (false, true)] {
+        for late in [false, true] {
+            let world = World::ps1();
+            fs::remove_file(&world.card).unwrap();
+            let record = world.backup.record_file();
+            let place = if known { "elsewhere" } else { "cards" };
+            let folder = world.dir.path().join(if chosen { place } else { "cards" });
+            let _ = fs::create_dir(&folder);
+            if !known {
+                let backup = CardBackup {
+                    source_storage: None,
+                    ..world.backup.clone()
+                };
+                fs::write(&record, serde_json::to_vec(&backup).unwrap()).unwrap();
+            }
+            let card = folder.join("card.mcd");
+            let shown = preview(&record, chosen.then_some(&*card), &Guard::default()).unwrap();
+            let away = world.dir.path().join("away");
+            if !late {
+                exchange(&folder, &away);
+            }
+            let hook = |at| {
+                if late && at == Ps2RestoreStep::BeforeStageCreate {
+                    exchange(&folder, &away);
+                }
+                assert_ne!(at, Ps2RestoreStep::AfterStaged, "nothing is staged there");
+                Ok(())
+            };
+            let result = restore_hooked(&shown, &world.places, &Guard::default(), &CLOSED, &hook);
+            refused(
+                result,
+                if late {
+                    "changed after it was shown"
+                } else {
+                    "not the folder that was shown"
+                },
+            );
+            for folder in [&folder, &away] {
+                assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+            }
+        }
+    }
+}
+
+/// A default ACL that names another user: every file made inside gets one.
+/// False where the filesystem has none.
+fn give_default_acl(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, rights, who) in [
+        (1u16, 7u16, u32::MAX),
+        (2, 7, 12345),
+        (4, 5, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, 5, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(rights.to_le_bytes());
+        acl.extend(who.to_le_bytes());
+    }
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).unwrap();
+    // SAFETY: NUL-terminated strings and a buffer of the stated length.
+    unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        ) == 0
+    }
+}
+
+#[test]
+fn a_card_that_undo_would_refuse_is_not_put_there_and_nothing_is_left() {
+    let world = World::ps1();
+    fs::remove_file(&world.card).unwrap();
+    if !give_default_acl(world.card.parent().unwrap()) {
+        return;
+    }
+    refused(
+        world.restore(&world.preview().unwrap()),
+        "extended attributes",
+    );
+    world.empty();
+    let changes = super::restore::changes(&world.places);
+    assert!(
+        changes.records.iter().all(|change| !change.undo_available),
+        "{changes:?}"
+    );
+    assert_eq!(
+        load_ps2_restore_journal(&changes.records[0].path)
+            .unwrap()
+            .phase,
+        crate::memory_card_inventory::restore_guard::Ps2RestorePhase::Abandoned
+    );
+}
+
+#[test]
+fn an_interrupted_change_is_not_judged_while_its_drive_is_away() {
+    for undoing in [false, true] {
+        let world = World::ps1();
+        fs::remove_file(&world.card).unwrap();
+        let shown = world.preview().unwrap();
+        if undoing {
+            let journal = world.restore(&shown).unwrap().journal;
+            let crash = crash_at(Ps2RestoreStep::BeforeUndoRename);
+            assert!(undo_with_hook(&journal, &CLOSED, 5, &crash).is_err());
+        } else {
+            let crash = crash_at(Ps2RestoreStep::AfterRename);
+            let guard = Guard::default();
+            assert!(restore_hooked(&shown, &world.places, &guard, &CLOSED, &crash).is_err());
+        }
+        let journal = super::restore::changes(&world.places).records[0]
+            .path
+            .clone();
+        let recorded = fs::read(&journal).unwrap();
+        let cards = world.card.parent().unwrap().to_path_buf();
+        let away = world.dir.path().join("away");
+        // Below the drive that is gone there is a folder of that name.
+        exchange(&cards, &away);
+        for other in [|| OneDrive::is(78), OneDrive::none] {
+            other();
+            refused(recover(&journal, &Guard::default()), "cannot be judged");
+            assert_eq!(fs::read(&journal).unwrap(), recorded);
+        }
+        OneDrive::is(77);
+        fs::remove_dir(&cards).unwrap();
+        fs::rename(&away, &cards).unwrap();
+        assert!(matches!(
+            recover(&journal, &Guard::default()).unwrap(),
+            Ps2RecoveryOutcome::ConfirmedPublished | Ps2RecoveryOutcome::UndoNotApplied
+        ));
+        undo_with(&journal, &Guard::default(), &CLOSED).unwrap();
+        world.empty();
+    }
+    // A drive that cannot be told from another: only its content will do.
+    let world = World::ps1();
+    fs::remove_file(&world.card).unwrap();
+    OneDrive::none();
+    let place = world.dir.path().join("new.mcd");
+    let record = world.backup.record_file();
+    let shown = preview(&record, Some(&place), &Guard::default()).unwrap();
+    let crash = crash_at(Ps2RestoreStep::AfterRename);
+    let guard = Guard::default();
+    assert!(restore_hooked(&shown, &world.places, &guard, &CLOSED, &crash).is_err());
+    let journal = super::restore::changes(&world.places).records[0]
+        .path
+        .clone();
+    let hidden = world.dir.path().join("hidden");
+    fs::rename(&place, &hidden).unwrap();
+    refused(recover(&journal, &guard), "cannot be judged");
+    fs::rename(&hidden, &place).unwrap();
+    assert_eq!(
+        recover(&journal, &guard).unwrap(),
+        Ps2RecoveryOutcome::ConfirmedPublished
+    );
+}
+
+#[test]
+fn an_interrupted_undo_keeps_the_only_copy() {
+    let world = World::ps1();
+    fs::remove_file(&world.card).unwrap();
+    let journal = world.restore(&world.preview().unwrap()).unwrap().journal;
+    let crash = crash_at(Ps2RestoreStep::AfterUndoRename);
+    assert!(undo_with_hook(&journal, &CLOSED, 5, &crash).is_err());
+    let aside = fs::read_dir(world.card.parent().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let backup = &world.backup.backup_file;
+    let good = world.dir.path().join("good");
+    fs::rename(backup, &good).unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(backup, &world.after).unwrap();
+        }
+        assert!(matches!(
+            recover(&journal, &Guard::default()).unwrap(),
+            Ps2RecoveryOutcome::NeedsAttention(_)
+        ));
+        assert_eq!(fs::read(&aside).unwrap(), world.before);
+    }
+    fs::remove_file(backup).unwrap();
+    fs::rename(&good, backup).unwrap();
+    assert_eq!(
+        recover(&journal, &Guard::default()).unwrap(),
+        Ps2RecoveryOutcome::UndoCompleted
+    );
+    world.empty();
+}
+
 /// The card's folder is gone too (and the one above it).
 #[test]
 fn a_missing_folder_is_made_again_only_when_confirmed_and_on_the_same_drive() {

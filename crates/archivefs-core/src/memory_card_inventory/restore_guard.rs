@@ -184,6 +184,10 @@ pub struct Ps2RestoreJournal {
     /// There was no card: the change put one there (see `create`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created: bool,
+    /// The drive such a card was put on: an absent card proves nothing while
+    /// another one, or none, is at that place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_storage: Option<crate::memory_card_manager::backup::SourceStorage>,
 }
 
 fn journal_bytes(journal: &Ps2RestoreJournal) -> Result<Vec<u8>, Ps2PsuRestoreError> {
@@ -406,7 +410,7 @@ fn exchange_unsupported(error: &std::io::Error) -> bool {
     )
 }
 
-fn undo_temp_path(card_dir: &Path, operation_id: &str) -> PathBuf {
+pub(crate) fn undo_temp_path(card_dir: &Path, operation_id: &str) -> PathBuf {
     card_dir.join(format!("{STAGE_PREFIX}undo-{operation_id}.tmp"))
 }
 
@@ -739,6 +743,7 @@ pub(crate) fn apply_with_hook(
         detail: None,
         history: vec![(Ps2RestorePhase::Intent, options.unix_seconds)],
         created: false,
+        card_storage: None,
     };
     // Durable intent, before the first mutation.
     persist_journal(&journal_path, &journal)?;
