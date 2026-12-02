@@ -103,21 +103,15 @@ pub enum RommHashMatch<'a> {
 /// The imported RomM records, indexed by content hash.
 pub struct RommHashIndex<'a> {
     records: &'a [ExternalIdentityRecord],
-    by_hash: BTreeMap<(HashAlgorithm, &'a str), Vec<usize>>,
+    keys: RommHashKeys,
 }
 
 impl<'a> RommHashIndex<'a> {
     pub fn of(records: &'a [ExternalIdentityRecord]) -> Self {
-        let mut by_hash: BTreeMap<(HashAlgorithm, &'a str), Vec<usize>> = BTreeMap::new();
-        for (position, record) in records.iter().enumerate() {
-            for hash in &record.hashes {
-                by_hash
-                    .entry((hash.algorithm, hash.value.as_str()))
-                    .or_default()
-                    .push(position);
-            }
+        Self {
+            records,
+            keys: RommHashKeys::of(records),
         }
-        Self { records, by_hash }
     }
 
     /// Every RomM game holding this content. `verified_platform` is the
@@ -127,19 +121,59 @@ impl<'a> RommHashIndex<'a> {
         hashes: &RommLookupHashes,
         verified_platform: Option<&str>,
     ) -> RommHashMatch<'a> {
+        self.keys.find(self.records, hashes, verified_platform)
+    }
+}
+
+/// [`RommHashIndex`] without the borrow, for a holder that keeps the records
+/// itself (a long-lived worker). Only valid for the exact slice it was built
+/// from; given any other length it finds nothing rather than guess.
+#[derive(Debug, Default)]
+pub struct RommHashKeys {
+    by_hash: BTreeMap<(HashAlgorithm, String), Vec<usize>>,
+    record_count: usize,
+}
+
+impl RommHashKeys {
+    pub fn of(records: &[ExternalIdentityRecord]) -> Self {
+        let mut by_hash: BTreeMap<(HashAlgorithm, String), Vec<usize>> = BTreeMap::new();
+        for (position, record) in records.iter().enumerate() {
+            for hash in &record.hashes {
+                by_hash
+                    .entry((hash.algorithm, hash.value.clone()))
+                    .or_default()
+                    .push(position);
+            }
+        }
+        Self {
+            by_hash,
+            record_count: records.len(),
+        }
+    }
+
+    /// As [`RommHashIndex::find`], over the records these keys were built from.
+    pub fn find<'r>(
+        &self,
+        records: &'r [ExternalIdentityRecord],
+        hashes: &RommLookupHashes,
+        verified_platform: Option<&str>,
+    ) -> RommHashMatch<'r> {
+        if records.len() != self.record_count {
+            return RommHashMatch::None;
+        }
         let wanted = hashes.parsed();
         let mut candidates: Vec<usize> = wanted
             .iter()
-            .filter_map(|hash| self.by_hash.get(&(hash.algorithm, hash.value.as_str())))
+            .filter_map(|hash| self.by_hash.get(&(hash.algorithm, hash.value.clone())))
             .flatten()
             .copied()
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
 
-        let mut hits: Vec<RommHashHit<'a>> = Vec::new();
+        let mut hits: Vec<RommHashHit<'r>> = Vec::new();
         for position in candidates {
-            let record = &self.records[position];
+            let record = &records[position];
             let Some(agreed_on) = agreement(record, &wanted, hashes.size_bytes) else {
                 continue;
             };

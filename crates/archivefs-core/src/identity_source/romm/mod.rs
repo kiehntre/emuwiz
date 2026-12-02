@@ -39,6 +39,7 @@ pub mod media_mapping;
 pub mod normalise;
 pub mod stale_report;
 pub mod title_sync;
+pub mod verified_content;
 
 #[cfg(test)]
 mod tests;
