@@ -637,7 +637,12 @@ fn wl2_kin(section: usize) -> &'static [usize] {
 
 fn wl2_sum(view: &[u8], section: usize) -> Sum {
     let start = 0x404 + section * 0x200;
-    let end = start + if section.is_multiple_of(3) { 0x33 } else { 0x33 + 0x126 };
+    let end = start
+        + if section.is_multiple_of(3) {
+            0x33
+        } else {
+            0x33 + 0x126
+        };
     let sum = view[start..end]
         .iter()
         .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
