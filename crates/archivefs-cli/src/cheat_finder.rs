@@ -46,9 +46,9 @@ Options for probe and find:
   --blind                diagnostic: use no frame counter, so steps are unverified
 
 The game file is only read: the finder runs a copy. It never freezes values,
-or loads or saves states. On a Spectrum 48K (Fuse) or an original Game Boy
-(gambatte) find session it can change
-one value at a time while the game is paused (set, restore, undo-write), each
+or loads or saves states. On a Spectrum 48K (Fuse), an original Game Boy
+(gambatte) or a plain Mega Drive, SNES, PC Engine, Master System or Game Gear
+cartridge find session it can change one value at a time while the game is paused (set, restore, undo-write), each
 change checked before and read back after; anything changed is put back
 before the game closes. Saved cheats (save, saved, apply) are never applied
 by themselves. Type help at finder> for the commands.";

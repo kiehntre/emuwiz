@@ -66,6 +66,37 @@ fn a_saved_cheat_is_listed_again_and_its_file_is_checked() {
     assert_eq!(journal.iter().filter(|n| n.ends_with("-done")).count(), 2);
 }
 
+/// Found live: a Mega Drive cheat (0xFFFE24) was saved, and the next session
+/// refused the whole file.
+#[test]
+fn a_24_bit_cheat_is_read_again_and_only_where_its_machine_may_be_written() {
+    for b in core_ram::BINDINGS {
+        let span = b.proved_span();
+        let at = |address: u64| {
+            let mut c = cheat("Clock").to_json();
+            c["profile"] = b.profile_id.into();
+            c["address"] = address.into();
+            SavedCheat::from_json(&c)
+        };
+        let (first, end) = (u64::from(span.start), span.end);
+        for good in [first, end - 1] {
+            assert_eq!(u64::from(at(good).unwrap().address), good);
+        }
+        for bad in [first - 1, end, 1 << 32, u64::MAX] {
+            assert!(at(bad).is_err(), "{} {bad:#x}", b.profile_id);
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("cheat-workshop");
+        let store = CheatStore::open(&root).unwrap();
+        store.add(&key(), at(end - 1).unwrap()).unwrap();
+        let again = CheatStore::open(&root).unwrap().list(&key()).unwrap();
+        assert_eq!(u64::from(again[0].address), end - 1);
+    }
+    let mut c = cheat("Lives").to_json();
+    c["address"] = 0x1_0000.into();
+    assert!(SavedCheat::from_json(&c).is_err(), "a 16-bit machine");
+}
+
 #[test]
 fn a_changed_file_is_never_used_or_repaired() {
     let d = tempfile::tempdir().unwrap();

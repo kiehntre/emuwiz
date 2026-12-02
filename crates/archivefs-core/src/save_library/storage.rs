@@ -195,6 +195,12 @@ impl Mounts {
         self.follow(path).1
     }
 
+    /// Where the mount is that `path` is on, or would be.
+    pub fn mount_point(&self, path: &Path) -> Option<PathBuf> {
+        self.on(&self.resolved(path))
+            .map(|mount| mount.point.clone())
+    }
+
     /// Whether anything but local storage is mounted somewhere inside.
     pub fn other_inside(&self, path: &Path) -> bool {
         let (_, path) = self.follow(path);

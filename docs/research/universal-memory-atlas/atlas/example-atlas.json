@@ -1,0 +1,200 @@
+{
+ "schema": "emuwiz-universal-memory-atlas/0.1",
+ "address_kinds": {
+  "hardware": "address the original CPU uses",
+  "frontend": "address READ_CORE_MEMORY uses (descriptor start; can differ from hardware)",
+  "retroachievements": "rcheevos linear offset",
+  "core_offset": "offset in a retro_get_memory_data block or descriptor, after host_layout",
+  "host_process": "pointer in the emulator process; never stored, never exported"
+ },
+ "platforms": [
+  {
+   "rc_console_id": 1,
+   "name": "Sega Genesis",
+   "regions": [
+    {
+     "hardware_start": 16711680,
+     "length": 65536,
+     "retroachievements_start": 0,
+     "kind": "system_ram",
+     "description": "System RAM",
+     "cheat_write": "allowed_with_checks"
+    },
+    {
+     "hardware_start": 0,
+     "length": 65536,
+     "retroachievements_start": 65536,
+     "kind": "save_ram",
+     "description": "Cartridge RAM",
+     "cheat_write": "refuse_live"
+    }
+   ],
+   "evidence": [
+    {
+     "source": "rcheevos consoleinfo.c in RetroArch v1.22.2 (MIT)",
+     "status": "sourced"
+    }
+   ],
+   "key": "MD",
+   "cpu": {
+    "name": "Motorola 68000",
+    "byte_order": "be",
+    "address_bits": 24,
+    "status": "measured (calibration ROM executed)"
+   }
+  },
+  {
+   "rc_console_id": 3,
+   "name": "Super Nintendo Entertainment System",
+   "regions": [
+    {
+     "hardware_start": 8257536,
+     "length": 131072,
+     "retroachievements_start": 0,
+     "kind": "system_ram",
+     "description": "System RAM",
+     "cheat_write": "allowed_with_checks"
+    },
+    {
+     "hardware_start": 16777216,
+     "length": 524288,
+     "retroachievements_start": 131072,
+     "kind": "save_ram",
+     "description": "Cartridge RAM",
+     "cheat_write": "refuse_live"
+    },
+    {
+     "hardware_start": 17301504,
+     "length": 2048,
+     "retroachievements_start": 655360,
+     "kind": "system_ram",
+     "description": "I-RAM (SA-1)",
+     "cheat_write": "allowed_with_checks"
+    }
+   ],
+   "evidence": [
+    {
+     "source": "rcheevos consoleinfo.c in RetroArch v1.22.2 (MIT)",
+     "status": "sourced"
+    }
+   ],
+   "key": "SNES",
+   "cpu": {
+    "name": "Ricoh 5A22 (65816)",
+    "byte_order": "le",
+    "address_bits": 24,
+    "status": "measured (calibration ROM executed)"
+   }
+  },
+  {
+   "rc_console_id": 8,
+   "name": "PC Engine",
+   "regions": [
+    {
+     "hardware_start": 2031616,
+     "length": 8192,
+     "retroachievements_start": 0,
+     "kind": "system_ram",
+     "description": "System RAM",
+     "cheat_write": "allowed_with_checks"
+    }
+   ],
+   "evidence": [
+    {
+     "source": "rcheevos consoleinfo.c in RetroArch v1.22.2 (MIT)",
+     "status": "sourced"
+    }
+   ],
+   "key": "PCE",
+   "cpu": {
+    "name": "Hudson HuC6280",
+    "byte_order": "le",
+    "address_bits": 21,
+    "status": "measured (calibration ROM executed)"
+   }
+  }
+ ],
+ "bindings": [
+  {
+   "install": "flatpak",
+   "platform": "MD",
+   "core_file": "genesis_plus_gx",
+   "resolved_file": "genesis_plus_gx_libretro.so",
+   "library_name": "Genesis Plus GX",
+   "library_version": "v1.7.4 c2838c7",
+   "region": {
+    "space": "r2",
+    "kind": "retro_get_memory_data id",
+    "length": 65536
+   },
+   "hardware_base": 16711680,
+   "host_layout": "swap16",
+   "address_translation": "offset = (hw - base) xor 1",
+   "capabilities": {
+    "read": "measured",
+    "write_reaches_cpu": "measured",
+    "frame_step": "measured (headless host)",
+    "cheat_engine": "see cheat-translate-flatpak.json"
+   },
+   "rcheevos_region_start_agrees": true,
+   "note": null,
+   "verification": "calibration_rom",
+   "real_game_verified": false,
+   "status": "verified at one address by calibration ROM; region length is the core's own claim"
+  },
+  {
+   "install": "flatpak",
+   "platform": "SNES",
+   "core_file": "snes9x",
+   "resolved_file": "snes9x_libretro.so",
+   "library_name": "Snes9x",
+   "library_version": "1.63 890b5d4",
+   "region": {
+    "space": "r2",
+    "kind": "retro_get_memory_data id",
+    "length": 131072
+   },
+   "hardware_base": 8257536,
+   "host_layout": "id",
+   "address_translation": "offset = hw - base",
+   "capabilities": {
+    "read": "measured",
+    "write_reaches_cpu": "measured",
+    "frame_step": "measured (headless host)",
+    "cheat_engine": "see cheat-translate-flatpak.json"
+   },
+   "rcheevos_region_start_agrees": true,
+   "note": null,
+   "verification": "calibration_rom",
+   "real_game_verified": false,
+   "status": "verified at one address by calibration ROM; region length is the core's own claim"
+  },
+  {
+   "install": "flatpak",
+   "platform": "PCE",
+   "core_file": "mednafen_pce",
+   "resolved_file": "mednafen_pce_libretro.so",
+   "library_name": "Beetle PCE",
+   "library_version": "v1.29.0 6d6a35e",
+   "region": {
+    "space": "r2",
+    "kind": "retro_get_memory_data id",
+    "length": 24576
+   },
+   "hardware_base": 2031616,
+   "host_layout": "id",
+   "address_translation": "offset = hw - base",
+   "capabilities": {
+    "read": "measured",
+    "write_reaches_cpu": "measured",
+    "frame_step": "measured (headless host)",
+    "cheat_engine": "see cheat-translate-flatpak.json"
+   },
+   "rcheevos_region_start_agrees": true,
+   "note": null,
+   "verification": "calibration_rom",
+   "real_game_verified": false,
+   "status": "verified at one address by calibration ROM; region length is the core's own claim"
+  }
+ ]
+}

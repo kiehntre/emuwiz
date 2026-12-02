@@ -670,14 +670,31 @@ pub fn revalidate_organisation_plan(
             || re_entry.platform.as_deref() != entry.platform.as_deref()
             || re_entry.layout_folder != entry.layout_folder
         {
-            return Err(format!(
-                "the platform identity for {} changed since the plan was generated; regenerate \
-                 the plan",
-                entry.source_path.display()
-            ));
+            return Err(stale_entry_message(entry, &re_entry));
         }
     }
     Ok(())
+}
+
+/// Why a reviewed entry no longer matches a fresh plan: a destination that
+/// now exists is said as such; anything else is a changed identity.
+fn stale_entry_message(
+    entry: &super::model::OrganisationPlanEntry,
+    re_entry: &super::model::OrganisationPlanEntry,
+) -> String {
+    if re_entry.status == super::model::OrganisationStatus::Conflict
+        && re_entry.destination_path == entry.destination_path
+    {
+        return format!(
+            "{} now exists, so {} was not moved there; regenerate the plan",
+            entry.destination_path.display(),
+            entry.source_path.display()
+        );
+    }
+    format!(
+        "the platform identity for {} changed since the plan was generated; regenerate the plan",
+        entry.source_path.display()
+    )
 }
 
 /// The original one-entry-at-a-time revalidation, kept to prove the batched
@@ -738,11 +755,7 @@ pub(crate) fn revalidate_organisation_plan_per_entry(
             || re_entry.platform.as_deref() != entry.platform.as_deref()
             || re_entry.layout_folder != entry.layout_folder
         {
-            return Err(format!(
-                "the platform identity for {} changed since the plan was generated; regenerate \
-                 the plan",
-                entry.source_path.display()
-            ));
+            return Err(stale_entry_message(entry, re_entry));
         }
     }
     Ok(())

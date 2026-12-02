@@ -33,6 +33,134 @@ fn populated(context: &egui::Context, blue: bool, scale: f32) -> App {
     app
 }
 
+/// The selected game's readiness checks answer Ready: one ready candidate,
+/// nothing blocking. Everything after that answer is the real path: the
+/// route check on its worker, the card's status and whether Play is offered.
+fn checks_pass(app: &mut App) {
+    use super::launch_readiness_summary::tests::{candidate, plan};
+    use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchReadiness};
+    let mut ready = candidate(
+        LaunchReadiness::Ready,
+        FirmwareReadiness::NotRequired,
+        vec![],
+        vec![],
+        CandidatePreference::SoleEligible,
+        Some("/fixture/game.iso"),
+    );
+    // A route with its own Launch-page panel, so no emulator scan is needed
+    // for the route check to answer.
+    ready.target = archivefs_core::launch::LaunchTarget::Standalone {
+        adapter_id: "tsugaru",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    let workflows = app
+        .native_workflows
+        .as_mut()
+        .expect("the selected game has its workflows");
+    workflows.shown_input_for_test = Some(plan(vec![ready]));
+}
+
+/// Until the checks answer Ready, Play is off: Tab passes over it and it
+/// cannot be activated.
+/// The Checking half on its own page, so the Ready half starts from the top.
+fn checking_at(blue: bool, size: [f32; 2]) {
+    let context = egui::Context::default();
+    let mut app = populated(&context, blue, 1.6);
+    app.router.current = Route::BrowsePlayGame(1);
+    let _ = settled(&context, &mut app, size);
+    play_is_off_while_checking(&context, &mut app, size);
+}
+
+fn play_is_off_while_checking(context: &egui::Context, app: &mut App, size: [f32; 2]) {
+    let workflows = app.native_workflows.as_ref().expect("workflows");
+    assert!(
+        !workflows.play_offered(1),
+        "Play is offered before the checks answered"
+    );
+    // Tab to Play's neighbour, Game details, which scrolls their row into
+    // view; Play itself never takes focus on the way.
+    let mut row_shown = false;
+    for _ in 0..60 {
+        let _ = key_gesture(context, app, size, egui::Key::Tab, false);
+        let mut output = frame(context, app, size);
+        for _ in 0..7 {
+            output = frame(context, app, size);
+        }
+        let Some(rect) = focused_rect(context) else {
+            continue;
+        };
+        let on = |label: &str| {
+            text_bounds(&output, label)
+                .iter()
+                .any(|bounds| rect.contains(bounds.center()))
+        };
+        assert!(!on("Play"), "a disabled Play must not take keyboard focus");
+        if on("Game details") {
+            row_shown = true;
+            break;
+        }
+    }
+    assert!(row_shown, "Tab never reached Play's row (Game details)");
+    // Either Play is drawn switched off, and a click on it starts nothing,
+    // or it is not drawn at all while its row is on screen. Never neither.
+    let output = frame(context, app, size);
+    let shown = text_bounds(&output, "Play").first().copied();
+    match shown {
+        Some(_) => eprintln!("checking: Play drawn switched off; clicking it"),
+        None => {
+            assert!(
+                !text_bounds(&output, "Game details").is_empty(),
+                "Play's row must be on screen to show that Play is absent"
+            );
+            eprintln!("checking: Play absent from its row");
+        }
+    }
+    for (play, pressed) in shown
+        .into_iter()
+        .flat_map(|play| [(play, true), (play, false)])
+    {
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size[0], size[1]),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(play.center()),
+                    egui::Event::PointerButton {
+                        pos: play.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |context| app.show(context),
+        );
+    }
+    let _ = frame(context, app, size);
+    assert_eq!(
+        app.router.current,
+        Route::BrowsePlayGame(1),
+        "Play opened nothing"
+    );
+    let workflows = app.native_workflows.as_ref().expect("workflows");
+    assert_eq!(
+        workflows.play_pending(),
+        None,
+        "nothing is queued while Checking"
+    );
+    assert!(!workflows.play_offered(1), "and Play is still off");
+    // The test continues from no focus, as it started.
+    context.memory_mut(|memory| {
+        if let Some(id) = memory.focused() {
+            memory.surrender_focus(id);
+        }
+    });
+}
+
 fn points(window: (f32, f32), scale: f32) -> [f32; 2] {
     [window.0 / scale, window.1 / scale]
 }
@@ -241,9 +369,12 @@ fn body_band(output: &egui::FullOutput, size: [f32; 2]) -> egui::Rect {
 fn keyboard_focus_reveals_library_play_at_160_percent_in_both_profiles() {
     let size = points((1024.0, 640.0), 1.6);
     for blue in [true, false] {
+        checking_at(blue, size);
         let context = egui::Context::default();
         let mut app = populated(&context, blue, 1.6);
         app.router.current = Route::BrowsePlayGame(1);
+        let _ = settled(&context, &mut app, size);
+        checks_pass(&mut app);
         let mut output = settled(&context, &mut app, size);
         // Start inside the page, as a person does after clicking the search
         // field: this keeps the test on the Library body, not the sidebar.
@@ -439,9 +570,12 @@ fn wheel_scrolling_still_reaches_library_play_at_160_percent() {
 fn tab_from_the_top_never_loses_focus_off_screen_before_play() {
     let size = points((1024.0, 640.0), 1.6);
     for blue in [true, false] {
+        checking_at(blue, size);
         let context = egui::Context::default();
         let mut app = populated(&context, blue, 1.6);
         app.router.current = Route::BrowsePlayGame(1);
+        let _ = settled(&context, &mut app, size);
+        checks_pass(&mut app);
         let mut output = settled(&context, &mut app, size);
         let mut play_focused = false;
         for step in 0..140 {
@@ -589,7 +723,7 @@ fn side_panel_buttons_do_not_move_when_readiness_resolves() {
         let states = [
             (
                 "checking",
-                compact_view(None, true, true, true, "Checking."),
+                compact_view(None, true, true, false, "Checking."),
             ),
             (
                 "ready",

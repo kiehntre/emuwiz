@@ -29,6 +29,30 @@ pub struct CardBackup {
     /// What the card was when it was backed up, for display.
     pub card_kind: String,
     pub save_names: Vec<String>,
+    /// The storage the card was on, so that a card that is missing later is
+    /// put back only on that. Nothing in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_storage: Option<SourceStorage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStorage {
+    #[serde(with = "crate::save_library::path_text::one")]
+    pub mount_point: PathBuf,
+    /// Only where it can be verified again (ext4).
+    pub filesystem_id: Option<u64>,
+}
+
+impl SourceStorage {
+    /// Of the folder a card is in.
+    pub(super) fn of(card: &Path) -> Option<Self> {
+        let folder = fs::canonicalize(card.parent()?).ok()?;
+        let open = crate::safe_read::open_directory_no_symlinks(&folder).ok()?;
+        Some(Self {
+            mount_point: crate::save_library::storage::Mounts::live().mount_point(&folder)?,
+            filesystem_id: crate::recovery::disk_identity::verifiable_id(&open, &folder),
+        })
+    }
 }
 
 impl CardBackup {
@@ -37,7 +61,7 @@ impl CardBackup {
     }
 }
 
-fn record_path(backup_file: &Path) -> PathBuf {
+pub(super) fn record_path(backup_file: &Path) -> PathBuf {
     let mut name = backup_file.as_os_str().to_os_string();
     name.push(".json");
     PathBuf::from(name)
@@ -105,6 +129,7 @@ pub fn backup_card(card: &Path, backup_root: &Path) -> Result<CardBackup, CardEr
         created_unix_seconds,
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
+        source_storage: SourceStorage::of(card),
     };
     let record = serde_json::to_vec_pretty(&backup)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
