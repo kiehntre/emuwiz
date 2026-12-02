@@ -39,6 +39,19 @@ pub struct RommLookupHashes {
 }
 
 impl RommLookupHashes {
+    /// The hashes RomM can be searched by, from a game's shared lookup
+    /// hashes ([`crate::game_identity_view::GameIdentityView::lookup_hashes`]).
+    /// Those already describe the ROM itself, never an archive around it.
+    pub fn from_lookup(hashes: &crate::game_identity_view::LookupHashes) -> Self {
+        let value = |algorithm: &str| hashes.value(algorithm).map(str::to_string);
+        Self {
+            crc32: value("CRC32"),
+            md5: value("MD5"),
+            sha1: value("SHA-1"),
+            size_bytes: hashes.size_bytes,
+        }
+    }
+
     fn parsed(&self) -> Vec<ExternalHash> {
         [
             (HashAlgorithm::Sha1, &self.sha1),

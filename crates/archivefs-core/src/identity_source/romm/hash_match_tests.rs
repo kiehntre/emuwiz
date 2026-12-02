@@ -211,3 +211,41 @@ fn platform_is_unknown_when_either_side_has_none() {
     };
     assert_eq!(hit.platform, RommPlatformAgreement::Unknown);
 }
+
+#[test]
+fn shared_lookup_hashes_of_a_zipped_game_find_its_romm_record() {
+    use crate::game_identity_view::{LookupHashes, LookupScope};
+    let shared = LookupHashes {
+        checksums: vec![
+            ("CRC32".to_string(), CRC.to_string()),
+            ("SHA-1".to_string(), SHA1.to_string()),
+            ("SHA-256".to_string(), "ab".repeat(32)),
+        ],
+        size_bytes: None,
+        scope: LookupScope::ArchiveMember {
+            member_name: "Barunba (Japan).pce".to_string(),
+        },
+    };
+    let hashes = RommLookupHashes::from_lookup(&shared);
+    assert_eq!(hashes.sha1.as_deref(), Some(SHA1));
+    assert_eq!(hashes.crc32.as_deref(), Some(CRC));
+    assert_eq!(hashes.md5, None);
+    assert_eq!(hashes.size_bytes, None);
+    let records = vec![rom(
+        103421,
+        "tg16",
+        &[("sha1_hash", SHA1), ("crc_hash", CRC)],
+        10,
+    )];
+    let index = RommHashIndex::of(&records);
+    assert!(matches!(
+        index.find(&hashes, Some(platform("tg16"))),
+        RommHashMatch::One(_)
+    ));
+    // Without a size the CRC32 alone is not enough for a zipped game.
+    let crc_only = RommLookupHashes {
+        sha1: None,
+        ..hashes
+    };
+    assert_eq!(index.find(&crc_only, None), RommHashMatch::None);
+}
