@@ -4,7 +4,7 @@
 use super::*;
 use crate::memory_card_manager::sha256_hex;
 use crate::standalone_patch::{apply_bps, apply_ips};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 type ReadHook = Box<dyn FnOnce(&Path)>;
 
@@ -18,6 +18,22 @@ pub(super) fn after_read(path: &Path) {
     if let Some(hook) = AFTER_READ.with(|hook| hook.borrow_mut().take()) {
         hook(path);
     }
+}
+
+thread_local! {
+    /// Runs once right before the next copy is given its name.
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<ReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_publish(destination: &Path) {
+    if let Some(hook) = BEFORE_PUBLISH.with(|hook| hook.borrow_mut().take()) {
+        hook(destination);
+    }
+}
+
+fn before_next_publish(hook: impl FnOnce(&Path) + 'static) {
+    BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 fn after_next_read(hook: impl FnOnce(&Path) + 'static) {
@@ -449,34 +465,67 @@ impl ByteSource for Tripwire {
     }
 }
 
+fn staging_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".emuwiz-partial-"))
+        .collect()
+}
+
+fn tripwire(seed: u64, hook: impl FnOnce() + Send + 'static) -> SectionedDocument {
+    let source = Tripwire {
+        bytes: noise(seed, SCAN_BYTES + 10),
+        at: SCAN_BYTES as u64,
+        hook: std::sync::Mutex::new(Some(Box::new(hook))),
+    };
+    SectionedDocument::from_source(Box::new(source)).unwrap()
+}
+
 #[test]
-fn an_unfinished_copy_is_removed_but_a_file_put_in_its_place_is_kept() {
+fn a_failed_copy_leaves_no_file_and_a_file_put_at_its_name_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("copy.iso");
-    let moved = dir.path().join("moved.iso");
-    let (hook_copy, hook_moved) = (copy.clone(), moved.clone());
-    let source = Tripwire {
-        bytes: noise(8, SCAN_BYTES + 10),
-        at: SCAN_BYTES as u64,
-        hook: std::sync::Mutex::new(Some(Box::new(move || {
-            // Someone moves the partial copy away and puts their own file
-            // at its name before the copy fails.
-            fs::rename(&hook_copy, &hook_moved).unwrap();
-            fs::write(&hook_copy, b"the user's own file").unwrap();
-        }))),
-    };
-    let document = SectionedDocument::from_source(Box::new(source)).unwrap();
+    let theirs = copy.clone();
+    // Someone puts their own file at the name while the copy is written,
+    // then the copy fails.
+    let document = tripwire(8, move || {
+        fs::write(&theirs, b"the user's own file").unwrap()
+    });
     assert!(document.save_copy(&copy, &Progress::new()).is_err());
     assert_eq!(fs::read(&copy).unwrap(), b"the user's own file");
+    assert!(staging_leftovers(dir.path()).is_empty());
 
-    // Without interference the unfinished copy is removed as before.
-    let source = Tripwire {
-        bytes: noise(9, SCAN_BYTES + 10),
-        at: SCAN_BYTES as u64,
-        hook: std::sync::Mutex::new(Some(Box::new(|| {}))),
-    };
-    let document = SectionedDocument::from_source(Box::new(source)).unwrap();
+    // Without interference nothing is left behind at all.
+    let document = tripwire(9, || {});
     let other = dir.path().join("other.iso");
     assert!(document.save_copy(&other, &Progress::new()).is_err());
     assert!(!other.exists());
+    assert!(staging_leftovers(dir.path()).is_empty());
+}
+
+#[test]
+fn a_file_put_at_the_name_just_before_publishing_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.iso");
+    let document = memory(noise(10, 5000));
+    // The interleaving a check-then-delete cleanup loses: the name is
+    // taken after the copy is written and before it is published.
+    before_next_publish(|destination| fs::write(destination, b"the user's own file").unwrap());
+    assert_eq!(
+        document.save_copy(&copy, &Progress::new()),
+        Err(HexError::DestinationExists(copy.clone()))
+    );
+    assert_eq!(fs::read(&copy).unwrap(), b"the user's own file");
+    assert!(staging_leftovers(dir.path()).is_empty());
+
+    // A normal copy is published under its name and leaves no staging file.
+    let fresh = dir.path().join("fresh.iso");
+    document.save_copy(&fresh, &Progress::new()).unwrap();
+    assert_eq!(fs::read(&fresh).unwrap(), noise(10, 5000));
+    assert_eq!(
+        fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(staging_leftovers(dir.path()).is_empty());
 }

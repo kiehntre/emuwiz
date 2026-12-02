@@ -164,20 +164,40 @@ impl ByteSource for BytesSource {
     }
 }
 
-/// A file this document created, with the folder it was created in held
-/// open, so an unfinished copy can be removed without touching anything
-/// that has since been put at the same name.
-struct NewFile {
+/// A copy being written under a private staging name beside its
+/// destination, in a folder held open by descriptor. The destination name
+/// is only ever created, by a rename that refuses to replace anything, and
+/// never deleted: a failed or stopped copy removes only its staging name.
+struct Staged {
     directory: File,
+    destination: PathBuf,
     name: CString,
+    staging: CString,
     file: File,
-    identity: (u64, u64),
 }
 
-impl NewFile {
+fn exists_at(directory: &File, name: &CString) -> bool {
+    // SAFETY: zeroed `stat` is a valid out-parameter for fstatat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, C string and out-parameter.
+    unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+    }
+}
+
+/// Makes staging names unique within this process.
+static STAGING_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+impl Staged {
     fn create(path: &Path) -> Result<Self, HexError> {
+        let not_a_name = || HexError::Io(format!("{}: not a file name", path.display()));
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(HexError::Io(format!("{}: not a file name", path.display())));
+            return Err(not_a_name());
         };
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -186,61 +206,126 @@ impl NewFile {
         };
         let directory = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(parent)
             .map_err(|error| io(parent, error))?;
-        let name = CString::new(name.as_bytes())
-            .map_err(|_| HexError::Io(format!("{}: not a file name", path.display())))?;
-        // SAFETY: `directory` is an open descriptor and `name` a valid C
-        // string for the duration of the call.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
+        let staged_name = |serial: u64| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.subsec_nanos());
+            let mut staging = b".".to_vec();
+            staging.extend_from_slice(name.as_bytes());
+            staging.extend_from_slice(
+                format!(
+                    ".emuwiz-partial-{}-{serial}-{nanos:08x}",
+                    std::process::id()
+                )
+                .as_bytes(),
+            );
+            CString::new(staging)
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| not_a_name())?;
+        // Refuse early, before a long write, when the name is taken; the
+        // final rename refuses again if it is taken by then.
+        if exists_at(&directory, &name) {
+            return Err(HexError::DestinationExists(path.to_path_buf()));
+        }
+        for _ in 0..16 {
+            let serial = STAGING_SERIAL.fetch_add(1, Ordering::Relaxed);
+            let staging = staged_name(serial).map_err(|_| not_a_name())?;
+            // SAFETY: valid directory descriptor and C string.
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    staging.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                return Ok(Self {
+                    directory,
+                    destination: path.to_path_buf(),
+                    name,
+                    staging,
+                    // SAFETY: `fd` was just opened and is owned by nothing else.
+                    file: unsafe { File::from_raw_fd(fd) },
+                });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(io(path, error));
+            }
+        }
+        Err(HexError::Io(format!(
+            "{}: no free staging name beside it",
+            path.display()
+        )))
+    }
+
+    /// Gives the finished copy its name, refusing to replace anything that
+    /// is there by now. On any refusal the staging name is removed.
+    fn publish(self) -> Result<(), HexError> {
+        #[cfg(test)]
+        tests::before_publish(&self.destination);
+        let (directory, staging, name) = (self.directory.as_raw_fd(), &self.staging, &self.name);
+        // SAFETY: valid descriptor and C strings; RENAME_NOREPLACE makes
+        // the kernel refuse (EEXIST) instead of replacing the destination.
+        let renamed = unsafe {
+            libc::renameat2(
+                directory,
+                staging.as_ptr(),
+                directory,
                 name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
+                libc::RENAME_NOREPLACE,
             )
         };
-        if fd < 0 {
+        let result = if renamed == 0 {
+            Ok(())
+        } else {
             let error = std::io::Error::last_os_error();
-            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
-                HexError::DestinationExists(path.to_path_buf())
+            match error.raw_os_error() {
+                // A filesystem without RENAME_NOREPLACE: link the staging
+                // file to the name (which also refuses an existing name),
+                // then drop the staging name.
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+                    // SAFETY: valid descriptor and C strings.
+                    if unsafe {
+                        libc::linkat(directory, staging.as_ptr(), directory, name.as_ptr(), 0)
+                    } == 0
+                    {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                }
+                _ => Err(error),
+            }
+        };
+        let result = result.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                HexError::DestinationExists(self.destination.clone())
             } else {
-                io(path, error)
-            });
+                io(&self.destination, error)
+            }
+        });
+        // After a rename the staging name is gone already; after a link or
+        // a refusal it is ours to remove. Never the destination.
+        self.discard();
+        if result.is_ok() {
+            let _ = self.directory.sync_all();
         }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let metadata = file.metadata().map_err(|error| io(path, error))?;
-        Ok(Self {
-            directory,
-            name,
-            file,
-            identity: (metadata.dev(), metadata.ino()),
-        })
+        result
     }
 
-    /// Removes the created file, but only while the name still leads to it.
-    fn remove(self) {
-        // SAFETY: zeroed `stat` is a valid out-parameter for fstatat.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: valid descriptor, C string and out-parameter.
-        let found = unsafe {
-            libc::fstatat(
-                self.directory.as_raw_fd(),
-                self.name.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0;
-        if found && (stat.st_dev, stat.st_ino) == self.identity {
-            // SAFETY: valid descriptor and C string.
-            unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
-        }
-    }
-
-    fn sync_directory(&self) {
-        let _ = self.directory.sync_all();
+    /// Removes the staging name only.
+    fn discard(&self) {
+        // SAFETY: valid descriptor and C string.
+        unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.staging.as_ptr(), 0) };
     }
 }
 
@@ -672,22 +757,24 @@ impl SectionedDocument {
     }
 
     /// Writes the edited view to a new file at `destination`, which must not
-    /// exist; an unfinished copy is removed again.
+    /// exist. The copy is written under a staging name beside it and only
+    /// then given its name; nothing is ever deleted at `destination`.
     pub fn save_copy(&self, destination: &Path, progress: &Progress) -> Result<(), HexError> {
-        let mut created = NewFile::create(destination)?;
-        let written = self.stream_into(&mut created.file, destination, progress);
+        let mut staged = Staged::create(destination)?;
+        let written = self.stream_into(&mut staged.file, destination, progress);
         let written = written.and_then(|()| {
-            created
+            staged
                 .file
                 .sync_all()
                 .map_err(|error| io(destination, error))
         });
-        if let Err(error) = written {
-            created.remove();
-            return Err(error);
+        match written {
+            Ok(()) => staged.publish(),
+            Err(error) => {
+                staged.discard();
+                Err(error)
+            }
         }
-        created.sync_directory();
-        Ok(())
     }
 
     fn stream_into(

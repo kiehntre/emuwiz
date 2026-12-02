@@ -266,3 +266,44 @@ fn an_edit_after_comparing_marks_the_comparison_out_of_date() {
     scene.large.go_to(0);
     assert_eq!(scene.large.next_difference(), Some(0x10));
 }
+
+#[test]
+fn next_difference_reaches_the_tail_of_a_longer_compared_file() {
+    let mut scene = scene();
+    let longer = scene.dir.path().join("longer.bin");
+    fs::copy(&scene.path, &longer).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&longer).unwrap();
+    let extra = 2 * VIEW_BYTES as u64;
+    file.set_len(LENGTH + extra).unwrap();
+    file.write_all_at(b"TAIL", LENGTH + VIEW_BYTES as u64)
+        .unwrap();
+    let ctx = scene.ctx.clone();
+    scene.large.compare_with(&ctx, longer);
+    wait(&mut scene);
+
+    // The only difference is the other file's extra tail, past this
+    // file's end; Next difference goes there and moves on through it.
+    let first = scene.large.next_difference().unwrap();
+    assert!(first >= LENGTH - diff::ROW as u64, "{first:X}");
+    scene.large.go_to(first);
+    assert_eq!(scene.large.start, first / 16 * 16);
+    let shown = visible(&mut scene);
+    assert!(shown.contains("The other file"), "{shown}");
+    let mut stops = vec![scene.large.start];
+    while let Some(next) = scene.large.next_difference() {
+        scene.large.go_to(next);
+        assert!(
+            scene.large.start > *stops.last().unwrap(),
+            "stuck at {next:X}"
+        );
+        stops.push(scene.large.start);
+        if stops.len() > 3 {
+            break;
+        }
+    }
+    // Sections past this file's end show the other file's bytes.
+    scene.large.go_to(LENGTH + VIEW_BYTES as u64);
+    assert_eq!(scene.large.start, (LENGTH + VIEW_BYTES as u64) / 16 * 16);
+    let shown = visible(&mut scene);
+    assert!(shown.contains("54 41 49 4C"), "{shown}");
+}

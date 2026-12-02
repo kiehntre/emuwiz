@@ -200,8 +200,15 @@ impl Large {
         }
     }
 
+    /// How far the view reaches: the file, or a longer compared file, so
+    /// its extra tail can be shown and stepped through too.
+    fn extent(&self) -> u64 {
+        let other = self.compared.as_ref().map_or(0, |c| c.source.len());
+        self.document.len().max(other)
+    }
+
     fn go_to(&mut self, offset: u64) {
-        let last = self.document.len().saturating_sub(1);
+        let last = self.extent().saturating_sub(1);
         self.start = offset.min(last) / diff::ROW as u64 * diff::ROW as u64;
         self.search_from = self.start;
         self.scroll = true;
@@ -220,8 +227,15 @@ impl Large {
             .as_ref()
             .is_none_or(|view| view.start != self.start || view.revision != self.revision);
         if stale {
-            let edited = self.document.read(self.start, VIEW_BYTES)?;
-            let original = self.document.read_original(self.start, VIEW_BYTES)?;
+            // Past this file's end (in a longer compared file) it has no bytes.
+            let (edited, original) = if self.start < self.document.len() {
+                (
+                    self.document.read(self.start, VIEW_BYTES)?,
+                    self.document.read_original(self.start, VIEW_BYTES)?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let changed = differing_rows(&edited, &original);
             let other = match &self.compared {
                 Some(compared) => {
@@ -545,6 +559,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                 actions.find = Some(true);
             }
         });
+        let extent = large.extent();
         ui.horizontal_wrapped(|ui| {
             let step = VIEW_BYTES as u64;
             if action_button(ui, "Start", ActionStyle::Quiet, large.start > 0).clicked() {
@@ -554,17 +569,17 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
             {
                 actions.move_to = Some(large.start.saturating_sub(step));
             }
-            let more = large.start + step < length;
+            let more = large.start + step < extent;
             if action_button(ui, "Next section", ActionStyle::Quiet, more).clicked() {
                 actions.move_to = Some(large.start + step);
             }
             if action_button(ui, "End", ActionStyle::Quiet, more).clicked() {
-                actions.move_to = Some(length.saturating_sub(step));
+                actions.move_to = Some(extent.saturating_sub(step));
             }
             ui.label(format!(
                 "Showing {:X}–{:X} · 2048-byte sector {} · 2352-byte sector {}",
                 large.start,
-                (large.start + step).min(length).saturating_sub(1),
+                (large.start + step).min(extent).saturating_sub(1),
                 large.start / 2048,
                 large.start / 2352
             ));
