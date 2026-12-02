@@ -891,13 +891,17 @@ fn nw2_d02_backup_folders_are_durable_before_the_receipt_and_the_receipt_before_
 }
 
 fn state_fixture(dir: &Path) -> (PathBuf, SaveSnapshot) {
-    let state = dir.join("states").join("game.state1");
+    state_fixture_for(dir, "RetroArch", "game.state1")
+}
+
+fn state_fixture_for(dir: &Path, emulator: &str, name: &str) -> (PathBuf, SaveSnapshot) {
+    let state = dir.join("states").join(name);
     fs::create_dir_all(state.parent().unwrap()).unwrap();
     fs::write(&state, b"state before").unwrap();
     let snapshot = create_snapshot(&SaveSnapshotRequest {
         location: SaveLocation {
             path: state.clone(),
-            emulator: Some("RetroArch".into()),
+            emulator: Some(emulator.into()),
             profile: None,
             artifact_type: SaveArtifactType::SaveState,
             provenance: SaveProvenance::EmulatorProfile,
@@ -997,4 +1001,61 @@ fn a_compatible_state_is_still_refused_while_retroarch_runs_or_the_state_changed
     );
     assert_eq!(fs::read(&state).unwrap(), b"played again");
     assert!(!options.backup_root.exists());
+}
+
+#[test]
+fn fs_uae_states_are_restored_only_while_fs_uae_and_its_launcher_are_closed() {
+    let dir = tempdir().unwrap();
+    let (state, snapshot) = state_fixture_for(dir.path(), "FS-UAE", "Game_1.uss");
+    let binding = SaveTargetBinding::from_snapshot(&snapshot);
+    let confirmed = build_state_restore_preflight(
+        &snapshot,
+        &binding,
+        SaveQuiescenceRequirement::ConfirmedClosed,
+        &StateCompatibility::Same,
+    );
+    let options = SaveRestoreApplyOptions {
+        backup_root: dir.path().join("backups"),
+        receipt_root: dir.path().join("receipts"),
+        now_unix_seconds: 300,
+    };
+    let attempt = |observer: &ProcScanQuiescence| {
+        restore_state_guarded(
+            &snapshot,
+            &confirmed,
+            &StateCompatibility::Same,
+            StateEmulator::FsUae,
+            observer,
+            &options,
+        )
+    };
+    for (n, (comm, cmdline)) in [
+        ("fs-uae", &b"/usr/bin/fs-uae\0--config\0game.fs-uae\0"[..]),
+        ("fs-uae-launcher", b"/usr/bin/fs-uae-launcher\0"),
+        ("bwrap", b"bwrap\0--args\x0042\0net.fsuae.FS-UAE\0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let running = proc(dir.path(), &format!("running{n}"), &[("21", comm, cmdline)]);
+        assert_eq!(
+            refused(attempt(&running)),
+            SaveRestoreRefusal::EmulatorRunning,
+            "{comm}"
+        );
+        assert_eq!(fs::read(&state).unwrap(), b"state after");
+    }
+    assert!(!options.backup_root.exists());
+    // RetroArch running does not hold an FS-UAE state.
+    let closed = proc(
+        dir.path(),
+        "closed",
+        &[("22", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    attempt(&closed).unwrap();
+    assert_eq!(fs::read(&state).unwrap(), b"state before");
+    let receipts = list_single_file_restore_receipts(&options.receipt_root, &options.backup_root);
+    assert_eq!(receipts.len(), 1);
+    undo_single_file_guarded(&receipts[0], StateEmulator::FsUae, &closed).unwrap();
+    assert_eq!(fs::read(&state).unwrap(), b"state after");
 }

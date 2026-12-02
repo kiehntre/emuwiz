@@ -1150,7 +1150,11 @@ pub fn list_single_file_restore_receipts(
                 || !binding
                     .emulator
                     .as_deref()
-                    .is_some_and(|emulator| emulator.eq_ignore_ascii_case("retroarch"))
+                    // The emulators whose closure the guard can prove.
+                    .is_some_and(|emulator| {
+                        emulator.eq_ignore_ascii_case("retroarch")
+                            || emulator.eq_ignore_ascii_case("fs-uae")
+                    })
             {
                 return None;
             }

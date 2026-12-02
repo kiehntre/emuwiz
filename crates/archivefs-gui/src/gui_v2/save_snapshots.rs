@@ -3,7 +3,7 @@
 //! History, integrity and freshness come from
 //! `archivefs_core::save_snapshots::history`, computed by the worker. Creation
 //! uses the reviewed `create_snapshot` copy and is offered only when the
-//! emulator's closure is proven by a reviewed observer (PCSX2 and RetroArch).
+//! emulator's closure is proven by a reviewed observer (PCSX2, RetroArch and FS-UAE).
 //! Snapshots never write to a live save. Restore is offered only for
 //! single-file SRAM with verified cartridge association (see
 //! `single_file_restore`); other save types keep their own routes.

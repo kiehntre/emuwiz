@@ -216,13 +216,16 @@ pub fn history_for_location(
 }
 
 /// Emulators whose closure can be established by an existing, reviewed
-/// process observer: PCSX2 and RetroArch
+/// process observer: PCSX2, RetroArch and FS-UAE
 /// ([`ProcScanQuiescence`]: emulator executables plus open descriptors on the
 /// save). Other emulators always report `Unknown`, so snapshot creation is
 /// refused for them; neither names alone nor the absence of an EmuWiz-tracked
 /// launch is treated as proof that an emulator is closed.
 pub fn snapshot_closure_supported(emulator: StateEmulator) -> bool {
-    matches!(emulator, StateEmulator::Pcsx2 | StateEmulator::RetroArch)
+    matches!(
+        emulator,
+        StateEmulator::Pcsx2 | StateEmulator::RetroArch | StateEmulator::FsUae
+    )
 }
 
 /// The observer binding for one save file. Its `emulator` selects which
@@ -234,6 +237,13 @@ pub fn closure_binding(emulator: StateEmulator, save_path: &Path) -> DirectorySa
             emulator: "retroarch".to_string(),
             profile: save_path.to_string_lossy().into_owned(),
             artifact_type: SaveArtifactType::Sram,
+        }
+    } else if emulator == StateEmulator::FsUae {
+        DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique("save state".to_string()),
+            emulator: "fs-uae".to_string(),
+            profile: save_path.to_string_lossy().into_owned(),
+            artifact_type: SaveArtifactType::SaveState,
         }
     } else {
         ps2_card_binding(save_path, "save snapshot")

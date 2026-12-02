@@ -383,6 +383,13 @@ impl EmulatorIdentity {
                     &["dolphin-emu", "dolphinemu", "dolphin_emu"],
                 ),
                 "rpcs3" => (&["rpcs3"], "net.rpcs3.RPCS3", &["rpcs3"]),
+                // FS-UAE writes its save states itself while it runs; the
+                // launcher only starts it, but is refused as well.
+                "fs-uae" => (
+                    &["fs-uae", "fs-uae-launcher"],
+                    "net.fsuae.FS-UAE",
+                    &["fs-uae", "fsuae"],
+                ),
                 "ppsspp" => (
                     &["ppsspp", "ppssppsdl", "ppssppqt", "ppssppheadless"],
                     "org.ppsspp.PPSSPP",
