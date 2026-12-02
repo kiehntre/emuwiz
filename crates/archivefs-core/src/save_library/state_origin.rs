@@ -86,6 +86,67 @@ pub struct StateOriginRecord {
     pub game_key: Option<String>,
 }
 
+/// The build and core EmuWiz last started a game with: what Play loads a
+/// state into. Kept per verified game key, replaced by each ended run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastLaunch {
+    pub format_version: u32,
+    pub game_key: String,
+    pub ended_unix_seconds: u64,
+    pub origin: StateOrigin,
+}
+
+fn launch_path(root: &Path, game_key: &str) -> Option<PathBuf> {
+    let key = sha(&Some(game_key.to_string()))?;
+    Some(root.join("launches").join(format!("{key}.json")))
+}
+
+/// Keeps `origin` (fingerprinted) as how EmuWiz last started the game with
+/// this verified key, replacing the previous one.
+pub fn record_last_launch(
+    root: &Path,
+    game_key: &str,
+    origin: &StateOrigin,
+    now_unix_seconds: u64,
+) -> Result<(), String> {
+    if !origin.fingerprinted() {
+        return Err("the emulator build (and core) was not fingerprinted".into());
+    }
+    let path = launch_path(root, game_key).ok_or("the game has no verified key")?;
+    fs::create_dir_all(root.join("launches")).map_err(|e| format!("{}: {e}", root.display()))?;
+    save_json(
+        &path,
+        &LastLaunch {
+            format_version: 1,
+            game_key: game_key.to_ascii_lowercase(),
+            ended_unix_seconds: now_unix_seconds,
+            origin: origin.clone(),
+        },
+    )
+}
+
+/// The build and core EmuWiz last started the game with this verified key.
+pub fn last_launch(root: &Path, game_key: &str) -> Option<LastLaunch> {
+    let path = launch_path(root, game_key)?;
+    let mut text = String::new();
+    {
+        use std::io::Read;
+        open_plain(&path)
+            .ok()?
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+    }
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let launch: LastLaunch = serde_json::from_str(&text).ok()?;
+    (launch.format_version == 1
+        && sha(&Some(launch.game_key.clone())) == sha(&Some(game_key.to_string()))
+        && launch.origin.fingerprinted())
+    .then_some(launch)
+}
+
 /// A well-formed SHA-256, lower-cased; anything else counts as not recorded.
 fn sha(value: &Option<String>) -> Option<String> {
     value
@@ -242,6 +303,10 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 /// Writes `record` to `path` whole: a temporary file of this call's own
 /// beside it, synced, then renamed. Only that temporary file is ever removed.
 pub fn save(path: &Path, record: &StateOriginRecord) -> Result<(), String> {
+    save_json(path, record)
+}
+
+fn save_json(path: &Path, record: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no folder", path.display()))?;
@@ -311,15 +376,7 @@ pub fn record_after_run(
     }
     let mut recorded = 0;
     for state in states {
-        let Ok(metadata) = fs::symlink_metadata(state) else {
-            continue;
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-        if !metadata.is_file() || modified.is_none_or(|m| m < launched_unix_seconds) {
+        if !written_during(state, launched_unix_seconds, now_unix_seconds) {
             continue;
         }
         let state_sha = state_sha256(state)?;
@@ -339,6 +396,31 @@ pub fn record_after_run(
         recorded += 1;
     }
     Ok(recorded)
+}
+
+/// A plain file (not a link) last changed between the launch and now: never
+/// one from before the run, nor one dated in the future.
+fn written_during(path: &Path, launched_unix_seconds: u64, now_unix_seconds: u64) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    metadata.is_file()
+        && modified.is_some_and(|m| m >= launched_unix_seconds && m <= now_unix_seconds)
+}
+
+/// The file at `path` (through links, as the loader opens it) was not
+/// modified or replaced at or after `since`.
+fn unchanged_since(path: &Path, since: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).is_ok_and(|m| {
+        let before = |seconds: i64| u64::try_from(seconds).is_ok_and(|s| s < since);
+        before(m.mtime()) && before(m.ctime())
+    })
 }
 
 /// The record EmuWiz kept for the state with these bytes, if any.
@@ -471,15 +553,48 @@ pub fn record_retroarch_run(
         emulator_version: None,
         emulator_executable: Some(run.executable.clone()),
         emulator_build_sha256: None,
+        // The core file's own name tells cores apart (another core's states
+        // never load); another build of the same core may.
+        core_library_name: core
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string),
         core_path: Some(core),
         core_sha256: None,
-        core_library_name: None,
         core_version: None,
     })
     .ok_or("the RetroArch build or core could not be fingerprinted")?;
+    // Hashed at the end: only valid if neither changed since the launch.
+    for file in [
+        &run.executable,
+        origin.core_path.as_ref().unwrap_or(&run.executable),
+    ] {
+        if !unchanged_since(file, run.launched_unix_seconds) {
+            return Err(format!(
+                "{} changed during the run, so nothing is recorded",
+                file.display()
+            ));
+        }
+    }
+    let written: Vec<PathBuf> = retroarch_states(state_folder, &run.content)
+        .into_iter()
+        .filter(|state| written_during(state, run.launched_unix_seconds, now_unix_seconds))
+        .collect();
+    // States of this name written in more than one folder during the run
+    // cannot all be this run's: none is recorded.
+    let folders: std::collections::BTreeSet<_> =
+        written.iter().filter_map(|state| state.parent()).collect();
+    if folders.len() > 1 {
+        return Err(
+            "states of this game were written in more than one folder during the run".into(),
+        );
+    }
+    if let Some(key) = run.game_key.as_deref() {
+        record_last_launch(root, key, &origin, now_unix_seconds)?;
+    }
     record_after_run(
         root,
-        &retroarch_states(state_folder, &run.content),
+        &written,
         &origin,
         run.game_key.as_deref(),
         run.made_with_cheats,
@@ -549,12 +664,13 @@ pub fn attach_recorded_games(
             kind: IdentityKind::LooseRomSha256,
             status: IdentityStatus::Verified,
             value: Some(key),
-            confidence: IdentityConfidence::ExactBytes,
+            // The game's key, not these bytes: EmuWiz's own launch record.
+            confidence: IdentityConfidence::StructuredMetadata,
             provenance: IdentityProvenance {
                 archive_path: record.path.clone(),
                 member_path: None,
                 member_index: None,
-                method: "EmuWiz recorded this state being written while it ran this game".into(),
+                method: "state-origin record: EmuWiz saw this state written while it ran the game with this verified key; not the state's own bytes".into(),
             },
             diagnostic: String::new(),
         });
@@ -588,18 +704,55 @@ pub fn fs_uae_overlay_reason(state: &Path) -> Option<String> {
     })
 }
 
-/// The gate for restoring the state kept in `snapshot` now: its recorded
-/// origin against that emulator build and core as installed now, and
-/// `try_unknown` only as the person chose it.
+/// A recorded state against what Play loads it into: the build and core EmuWiz
+/// last started this snapshot's game with, both unchanged on disk since. A
+/// state recorded for another game, or a game EmuWiz has no launch of, is at
+/// most Unknown.
+fn state_against_last_launch(
+    root: &Path,
+    snapshot: &SaveSnapshot,
+    state_sha: &str,
+) -> StateCompatibility {
+    use StateCompatibility::Unknown;
+    let Some(record) = record_for_sha(root, state_sha) else {
+        return Unknown("EmuWiz did not see which emulator build made it".into());
+    };
+    let Some(game_key) = snapshot
+        .manifest
+        .game_identity
+        .as_deref()
+        .and_then(|identity| identity.strip_prefix("LooseRomSha256:"))
+    else {
+        return Unknown("this state is not kept for a game with a verified key".into());
+    };
+    if sha(&record.game_key) != sha(&Some(game_key.to_string())) {
+        return Unknown("EmuWiz recorded it while running a different game".into());
+    }
+    let Some(launch) = last_launch(root, game_key) else {
+        return Unknown("EmuWiz has no record of how it last started this game".into());
+    };
+    match as_installed_now(&launch.origin) {
+        Some(now) if now == launch.origin => compatibility(&record.origin, &now),
+        _ => Unknown(
+            "RetroArch or the core EmuWiz last started this game with has changed since".into(),
+        ),
+    }
+}
+
+/// The gate for restoring the state kept in `snapshot` now: its record
+/// against the build and core EmuWiz last started its game with (see
+/// `state_against_last_launch`), and `try_unknown` only as the person chose
+/// it.
 pub fn gate_now(root: &Path, snapshot: &SaveSnapshot, try_unknown: bool) -> StateRestoreGate {
     let compatibility = match snapshot_sha(snapshot) {
         None => {
             StateCompatibility::Incompatible("only a snapshot of one state file can go back".into())
         }
-        Some(state_sha) => {
-            let now = recorded_for_sha(root, state_sha).and_then(|r| as_installed_now(&r));
-            compatibility_of_sha(root, state_sha, now.as_ref())
+        // Without an absolute record folder nothing is looked up.
+        Some(_) if !root.is_absolute() => {
+            StateCompatibility::Unknown("EmuWiz's records cannot be read".into())
         }
+        Some(state_sha) => state_against_last_launch(root, snapshot, state_sha),
     };
     let fs_uae = snapshot
         .manifest

@@ -93,14 +93,8 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
         scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
     };
-    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native)
-        && !roots.iter().any(|root| folder.starts_with(&root.path))
-    {
-        roots.push(PersistentStateRoot::configured(
-            StateEmulator::RetroArch,
-            folder,
-            Some(PersistentStateType::SaveState),
-        ));
+    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
+        add_state_folder(&mut roots, folder);
     }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
@@ -110,6 +104,24 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         ));
     }
     roots
+}
+
+/// Adds RetroArch's save-state folder unless it and a root already listed
+/// contain one another (compared as real paths), so nothing is listed twice.
+pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    let new = real(&folder);
+    if roots.iter().any(|root| {
+        let old = real(&root.path);
+        new.starts_with(&old) || old.starts_with(&new)
+    }) {
+        return;
+    }
+    roots.push(PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder,
+        Some(PersistentStateType::SaveState),
+    ));
 }
 
 /// What the embedded, explicitly confirmed restore workflow supports.
@@ -1131,6 +1143,31 @@ mod tests {
         record.sram_origin.as_mut().unwrap().state = OriginState::Associated;
         record.state_type = PersistentStateType::SaveState;
         assert!(!record_belongs_to_game(&record, &game));
+    }
+
+    #[test]
+    fn retroarchs_state_folder_is_added_once_whichever_root_holds_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = dir.path().join("states");
+        let inner = states.join("Gambatte");
+        std::fs::create_dir_all(&inner).unwrap();
+        let root = |path: &std::path::Path| {
+            PersistentStateRoot::configured(StateEmulator::RetroArch, path, None)
+        };
+        // A listed root inside the state folder.
+        let mut roots = vec![root(&inner)];
+        add_state_folder(&mut roots, states.clone());
+        assert_eq!(roots.len(), 1);
+        // The state folder inside a listed root, reached through a link.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&states, &link).unwrap();
+        let mut roots = vec![root(dir.path())];
+        add_state_folder(&mut roots, link.join("Gambatte"));
+        assert_eq!(roots.len(), 1);
+        // Unrelated: added.
+        let mut roots = vec![root(&dir.path().join("saves"))];
+        add_state_folder(&mut roots, states);
+        assert_eq!(roots.len(), 2);
     }
 
     #[test]

@@ -131,7 +131,7 @@ fn state_snapshot(dir: &Path, emulator: &str, name: &str, bytes: &[u8]) -> SaveS
             artifact_type: SaveArtifactType::SaveState,
             provenance: SaveProvenance::EmulatorProfile,
         },
-        game_identity: Some("g".into()),
+        game_identity: Some(format!("LooseRomSha256:{}", h('e'))),
         platform: None,
         storage_root: dir.join("snapshots"),
         available_space_bytes: None,
@@ -158,6 +158,24 @@ fn seconds(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
+fn now_s() -> u64 {
+    seconds(SystemTime::now()) + 1
+}
+
+/// EmuWiz last started the game with key `key` with `origin`.
+fn last_started(records: &Path, key: &str, origin: &StateOrigin) {
+    record_last_launch(records, key, origin, 1).unwrap();
+}
+
+fn set_mtime(path: &Path, at: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(at))
+        .unwrap();
+}
+
 #[test]
 fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -169,7 +187,7 @@ fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_byte
     let new = states.join("game.state2");
     fs::write(&old, b"older state").unwrap();
     fs::write(&new, b"state from this run").unwrap();
-    let launched = SystemTime::now();
+    let launched = SystemTime::now() - Duration::from_secs(5);
     // The older state predates the launch.
     fs::File::options()
         .write(true)
@@ -182,7 +200,18 @@ fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_byte
     let all = [old.clone(), new.clone(), link, states.join("missing.state")];
     // Without fingerprints nothing is recorded.
     let bare = retroarch(None, None);
-    assert!(record_after_run(&records, &all, &bare, None, false, seconds(launched), 9).is_err());
+    assert!(
+        record_after_run(
+            &records,
+            &all,
+            &bare,
+            None,
+            false,
+            seconds(launched),
+            now_s()
+        )
+        .is_err()
+    );
     assert_eq!(
         record_after_run(
             &records,
@@ -191,7 +220,7 @@ fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_byte
             Some("aa11"),
             true,
             seconds(launched),
-            9
+            now_s()
         )
         .unwrap(),
         1
@@ -249,20 +278,44 @@ fn a_kept_state_is_gated_by_its_record_and_try_restore_is_only_what_was_chosen()
     assert!(unknown(&gate.compatibility) && !gate.try_unknown);
     assert!(gate_now(&records, &snapshot, true).try_unknown);
     let launched = seconds(SystemTime::now()) - 5;
+    let key = h('e');
     record_after_run(
         &records,
         std::slice::from_ref(&snapshot.manifest.original_save_path),
         &origin,
-        None,
+        Some(&key),
         false,
         launched,
-        9,
+        now_s(),
     )
     .unwrap();
+    // Recorded, but EmuWiz has no record of how it last started the game.
+    assert!(unknown(&gate_now(&records, &snapshot, false).compatibility));
+    last_started(&records, &key, &origin);
     assert_eq!(
         gate_now(&records, &snapshot, false).compatibility,
         StateCompatibility::Verified
     );
+    // Without an absolute record folder nothing is looked up.
+    assert!(unknown(
+        &gate_now(Path::new(""), &snapshot, false).compatibility
+    ));
+    // The game is now started with another core: never loads.
+    let mut other_core = origin.clone();
+    other_core.core_library_name = Some("Other".into());
+    last_started(&records, &key, &other_core);
+    assert!(matches!(
+        gate_now(&records, &snapshot, true).compatibility,
+        StateCompatibility::Incompatible(_)
+    ));
+    last_started(&records, &key, &origin);
+    // Kept for another game than the one its record names: at most Unknown.
+    let mut elsewhere = snapshot.clone();
+    elsewhere.manifest.game_identity = Some(format!("LooseRomSha256:{}", h('f')));
+    last_started(&records, &h('f'), &origin);
+    assert!(unknown(
+        &gate_now(&records, &elsewhere, false).compatibility
+    ));
     assert!(!made_with_cheats(&records, &snapshot));
     // RetroArch updated in place since: unknown again, never certified.
     fs::write(origin.emulator_executable.as_ref().unwrap(), b"build 2").unwrap();
@@ -292,46 +345,78 @@ fn a_retroarch_run_records_its_build_core_and_game_for_the_states_it_wrote() {
     let core = dir.path().join("gambatte_libretro.so");
     fs::write(&exe, b"retroarch build 1").unwrap();
     fs::write(&core, b"core build 1").unwrap();
+    // Installed before the run (a change at or after the launch second, or
+    // a later ctime, means nothing is recorded).
+    std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
     let folder = dir.path().join("states");
     fs::create_dir_all(folder.join("Gambatte")).unwrap();
+    let flat = folder.join("Tetris.state");
     let written = [
-        folder.join("Tetris.state"),
         folder.join("Gambatte/Tetris.state3"),
         folder.join("Gambatte/Tetris.state.auto"),
     ];
-    for path in &written {
+    for path in written.iter().chain([&flat]) {
         fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
     }
     // Not this game's, or not a state.
     fs::write(folder.join("Tetris 2.state"), b"x").unwrap();
     fs::write(folder.join("Gambatte/Tetris.state1.png"), b"x").unwrap();
+    let mut all = written.to_vec();
+    all.push(flat.clone());
+    all.sort();
     assert_eq!(
         retroarch_states(&folder, Path::new("/roms/Game Boy/Tetris.gb")),
-        {
-            let mut w = written.to_vec();
-            w.sort();
-            w
-        }
+        all
     );
+    let key = h('e');
     let run = RetroArchRun {
         executable: exe.clone(),
         arguments: vec!["-L".into(), core.clone().into(), "/roms/Tetris.gb".into()],
         content: PathBuf::from("/roms/Game Boy/Tetris.gb"),
-        game_key: Some("aa11".into()),
+        game_key: Some(key.clone()),
         made_with_cheats: false,
-        launched_unix_seconds: seconds(SystemTime::now()) - 60,
+        launched_unix_seconds: launched,
     };
-    assert_eq!(record_retroarch_run(&records, &run, &folder, 9).unwrap(), 3);
-    let sha = state_sha256(&written[1]).unwrap();
+    // Written in two folders during the run: not all this run's, none kept.
+    assert!(record_retroarch_run(&records, &run, &folder, now_s()).is_err());
+    assert!(!records.exists());
+    // The flat one predates the launch; one is dated in the future.
+    set_mtime(&flat, launched - 10);
+    let future = folder.join("Gambatte/Tetris.state7");
+    fs::write(&future, b"future").unwrap();
+    set_mtime(&future, now_s() + 3600);
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        2
+    );
+    let sha = state_sha256(&written[0]).unwrap();
     let record = record_for_snapshot_sha(&records, &sha);
-    assert_eq!(record.game_key.as_deref(), Some("aa11"));
+    assert_eq!(record.game_key.as_deref(), Some(key.as_str()));
     assert!(!record.made_with_cheats);
     assert_eq!(record.origin.core_path.as_deref(), Some(core.as_path()));
+    assert_eq!(
+        record.origin.core_library_name.as_deref(),
+        Some("gambatte_libretro")
+    );
+    assert!(record_for_sha(&records, &state_sha256(&flat).unwrap()).is_none());
+    assert!(record_for_sha(&records, &state_sha256(&future).unwrap()).is_none());
+    // How EmuWiz last started the game is kept too.
+    assert_eq!(last_launch(&records, &key).unwrap().origin, record.origin);
     // No core named: nothing recorded.
     let mut coreless = run.clone();
     coreless.arguments = vec!["/roms/Tetris.gb".into()];
-    assert!(record_retroarch_run(&dir.path().join("other"), &coreless, &folder, 9).is_err());
+    assert!(record_retroarch_run(&dir.path().join("other"), &coreless, &folder, now_s()).is_err());
     assert!(!dir.path().join("other").exists());
+    // RetroArch replaced during the run: its hash at the end proves nothing
+    // about the launch, so nothing is recorded.
+    fs::write(&exe, b"retroarch build 2").unwrap();
+    assert!(
+        record_retroarch_run(&dir.path().join("third"), &run, &folder, now_s())
+            .unwrap_err()
+            .contains("changed during the run")
+    );
+    assert!(!dir.path().join("third").exists());
 }
 
 fn record_for_snapshot_sha(root: &Path, sha: &str) -> StateOriginRecord {
@@ -361,7 +446,7 @@ fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
         Some(&key),
         false,
         seconds(SystemTime::now()) - 60,
-        9,
+        now_s(),
     )
     .unwrap();
     let mut inventory: PersistentStateInventory =

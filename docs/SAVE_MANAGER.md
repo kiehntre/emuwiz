@@ -150,14 +150,19 @@ state will load. It never certifies a state it cannot check.
 
 | Level | When | What the page offers |
 |---|---|---|
-| Verified | EmuWiz recorded this exact state (by SHA-256) being written during a run it launched, and the same RetroArch build and core file are installed now | **Confirm restore** |
-| Unknown | No record (a state made before EmuWiz recorded runs, or outside EmuWiz), or RetroArch or the core has been updated since | **Try restore**, with a warning; the current state is backed up first and Undo puts it back |
-| Known incompatible | Recorded with another emulator or another core, or an FS-UAE state with files beside it that would also need restoring | Not written; the reason is shown and the state is kept |
+| Verified | EmuWiz recorded this exact state (by SHA-256) being written while it ran this same game, with the same RetroArch build and core file EmuWiz last started the game with, and neither has changed since | **Confirm restore** |
+| Unknown | No record (a state made before EmuWiz recorded runs, or outside EmuWiz), a record for another game, no record of how EmuWiz last started the game, or RetroArch or the core updated since | **Try restore**, with a warning; the current state is backed up first and Undo puts it back |
+| Known incompatible | Recorded with another emulator, or another core than the one EmuWiz last started the game with, or an FS-UAE state with files beside it that would also need restoring | Not written; the reason is shown and the state is kept |
 
 - **Recording.** When a RetroArch run EmuWiz launched ends (Play, or Play with cheats), the
   build, the core file, the game's verified key and whether cheats were on are recorded for
-  each of that game's states written during the run, in `<data>/state-origins/<sha256>.json`.
-  Hashing happens off the screen thread; a recording failure never affects the launch.
+  each of that game's states written during the run, in `<data>/state-origins/<sha256>.json`,
+  and the build and core are kept as how EmuWiz last started that game
+  (`state-origins/launches/<game key>.json`). Only states last changed between the launch and
+  now are recorded; none if such states turn up in more than one folder, or if RetroArch or the
+  core changed during the run. A state copied into the folder during play cannot be told apart
+  from one RetroArch wrote. Hashing happens off the screen thread; a recording failure never
+  affects the launch.
 - **Discovery.** The Saves page also looks in RetroArch's own save-state folder as its settings
   name it, including per-core folders, numbered slots (`.state1`…) and automatic states
   (`.state.auto`).

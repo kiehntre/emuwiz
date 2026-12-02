@@ -866,6 +866,9 @@ fn an_ended_play_hands_its_build_core_and_game_on_so_its_new_states_become_verif
     let runs: Arc<Mutex<Vec<RetroArchRun>>> = Arc::default();
     let seen = runs.clone();
     state.record_states_with(Arc::new(move |run| seen.lock().unwrap().push(run)));
+    // RetroArch and the core were installed before this run started: a
+    // change at or after the launch second means nothing is recorded.
+    std::thread::sleep(Duration::from_millis(1100));
     state.start_with_cheats(world.request.clone());
     run_state(&mut state);
     let runs = runs.lock().unwrap().clone();

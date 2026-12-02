@@ -279,6 +279,8 @@ fn an_orphan_receipt_does_not_hide_the_real_undo_and_a_forged_one_is_ignored() {
 
 /// A pre-cheat save state; `recorded` when EmuWiz saw its RetroArch build
 /// and core make it.
+const GAME_KEY: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
 fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
     use archivefs_core::save_library::state_origin::{self, StateOrigin};
     let mut w = world();
@@ -309,13 +311,14 @@ fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
             &dirs(&w).record_root,
             std::slice::from_ref(&state),
             &made,
-            None,
+            Some(GAME_KEY),
             false,
             now - 60,
-            now,
+            now + 1,
         )
         .unwrap();
         assert_eq!(n, 1);
+        state_origin::record_last_launch(&dirs(&w).record_root, GAME_KEY, &made, now).unwrap();
     }
     let location = SaveLocation {
         path: state.clone(),
@@ -326,7 +329,7 @@ fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
     };
     w.snapshot = create_snapshot(&SaveSnapshotRequest {
         location: location.clone(),
-        game_identity: Some("LooseRomSha256:abc".into()),
+        game_identity: Some(format!("LooseRomSha256:{GAME_KEY}")),
         platform: Some("Game Boy".into()),
         storage_root: w.dir.path().join("snapshots"),
         available_space_bytes: Some(1 << 20),
@@ -337,6 +340,7 @@ fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
     .unwrap();
     fs::write(&state, b"state after cheats").unwrap();
     w.target.location = location;
+    w.target.game_identity = format!("LooseRomSha256:{GAME_KEY}");
     (w, exe, core)
 }
 
