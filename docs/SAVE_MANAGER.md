@@ -88,8 +88,12 @@ folder is refused, also through a link. There is no restore, import, rename or d
 ## Before cheats
 
 `save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
-shared mechanism for this: Cheat Finder calls it, and the Saves page shows and restores what it
-keeps.
+shared mechanism for this. The RetroArch cheat launch (Play with cheats) calls it through
+`cheat_finder::play_protect` before RetroArch starts: this game's saves and states in the
+launch's own save and state folders are kept first, and if that fails the game is not started
+with cheats (the page says why and offers Play without cheats). The Saves page shows and restores
+what it keeps. Cheat Finder's own search sessions run on a private copy and never touch real
+saves.
 
 - Each save is kept as an ordinary save snapshot whose id starts with `pre-cheat-`. The Saves
   page marks it **Before cheats**, and its button reads **Restore pre-cheat save…**.

@@ -11,6 +11,7 @@ pub mod lane;
 pub mod leftovers;
 pub mod native_export;
 pub mod native_undo;
+pub mod play_protect;
 pub mod profiles;
 pub mod retroarch_stdin;
 pub mod running_guard;
