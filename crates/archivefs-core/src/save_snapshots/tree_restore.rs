@@ -693,7 +693,7 @@ pub fn load_tree_restore_journal(path: &Path) -> Result<TreeRestoreJournal, Tree
     serde_json::from_slice(&bytes).map_err(|e| io_err(path, e))
 }
 
-fn lock_path_for(root: &Path) -> PathBuf {
+pub(super) fn lock_path_for(root: &Path) -> PathBuf {
     let mut digest = Sha256::new();
     digest.update(root.as_os_str().as_encoded_bytes());
     let token: String = digest
@@ -707,7 +707,8 @@ fn lock_path_for(root: &Path) -> PathBuf {
         .join(format!(".emuwiz-restore-lock-{token}"))
 }
 
-fn acquire_lock(path: &Path, transaction_id: &str) -> Result<(), TreeRestoreError> {
+/// The lock is another's only while this is kept.
+fn acquire_lock(path: &Path, transaction_id: &str) -> Result<File, TreeRestoreError> {
     let mut file = File::options()
         .write(true)
         .create_new(true)
@@ -719,12 +720,115 @@ fn acquire_lock(path: &Path, transaction_id: &str) -> Result<(), TreeRestoreErro
                 io_err(path, error)
             }
         })?;
+    // Before it says whose it is: one that names a finished transaction and is
+    // held by nobody is stale. Somebody looking at it holds it for a moment.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !lock_alone(&file) {
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                return Err(TreeRestoreError::Refused(vec![
+                    TreeRestoreRefusal::TransactionInProgress,
+                ]));
+            }
+            // Where there are no such locks, its owner removes it.
+            _ => break,
+        }
+    }
+    let same =
+        |now: fs::Metadata, own: fs::Metadata| (now.dev(), now.ino()) == (own.dev(), own.ino());
+    let own = file.metadata().map_err(|e| io_err(path, e))?;
+    if !fs::symlink_metadata(path).is_ok_and(|now| same(now, own)) {
+        return Err(TreeRestoreError::Refused(vec![
+            TreeRestoreRefusal::TransactionInProgress,
+        ]));
+    }
     file.write_all(transaction_id.as_bytes())
-        .map_err(|e| io_err(path, e))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_err(path, e))?;
+    Ok(file)
 }
 
-fn release_lock(path: &Path) {
-    let _ = fs::remove_file(path);
+fn lock_alone(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Keeps a lock nobody is working under now, whoever it was made by.
+fn hold_lock(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let (held, now) = (file.metadata().ok()?, fs::symlink_metadata(path).ok()?);
+    let same = (held.dev(), held.ino()) == (now.dev(), now.ino());
+    // Looked at again under the lock: it may have been replaced meanwhile.
+    (held.is_file() && same && lock_alone(&file))
+        .then(|| fs::symlink_metadata(path).ok())
+        .flatten()
+        .filter(|now| (now.dev(), now.ino()) == (held.dev(), held.ino()))?;
+    Some(file)
+}
+
+/// Not another transaction's, taken after this one's was cleared as stale.
+fn release_lock(path: &Path, transaction_id: &str) {
+    if lock_owner(path).as_deref() == Some(transaction_id.as_bytes()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn lock_owner(path: &Path) -> Option<Vec<u8>> {
+    safety::read_bounded_regular(path, 1024).ok()
+}
+
+/// How long a restore may take from its lock to its first record.
+const LOCK_ALONE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a restore of `root` is under way or never finished. The lock of one
+/// that did finish, or that stopped before it recorded anything (and so before
+/// it changed anything), is removed.
+pub(super) fn unsettled(root: &Path, journals: &Path) -> bool {
+    let lock = lock_path_for(root);
+    let Ok(about) = fs::symlink_metadata(&lock) else {
+        return false;
+    };
+    let Some(_held) = hold_lock(&lock) else {
+        return true;
+    };
+    let owner = lock_owner(&lock);
+    let mut records = Vec::new();
+    for entry in fs::read_dir(journals).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|x| x == "json") {
+            match load_tree_restore_journal(&entry.path()) {
+                Ok(journal) => records.push(journal),
+                Err(_) => return true,
+            }
+        }
+    }
+    records.retain(|journal| journal.destination_root == root);
+    let finished = |journal: &TreeRestoreJournal| {
+        matches!(
+            journal.status,
+            TreeRestoreStatus::Published
+                | TreeRestoreStatus::RolledBack
+                | TreeRestoreStatus::Undone
+        )
+    };
+    let its_own = records
+        .iter()
+        .find(|journal| owner.as_deref() == Some(journal.transaction_id.as_bytes()));
+    let age = about.modified().ok().and_then(|then| then.elapsed().ok());
+    let stale = about.is_file()
+        && records.iter().all(finished)
+        && (its_own.is_some() || age.is_some_and(|alone| alone >= LOCK_ALONE));
+    !(stale && fs::remove_file(&lock).is_ok())
 }
 
 fn new_transaction_id(now: u64) -> String {
@@ -832,7 +936,7 @@ pub(crate) fn apply_with_hook(
         .to_path_buf();
     let transaction_id = new_transaction_id(options.now_unix_seconds);
     let lock_path = lock_path_for(&root);
-    acquire_lock(&lock_path, &transaction_id)?;
+    let _held = acquire_lock(&lock_path, &transaction_id)?;
     let work_dir = parent.join(format!(".emuwiz-restore-{transaction_id}"));
     let mut journal = TreeRestoreJournal {
         transaction_id: transaction_id.clone(),
@@ -878,7 +982,7 @@ pub(crate) fn apply_with_hook(
         journal.detail = Some(format!("staging failed; destination untouched: {error}"));
         journal.finished_unix_seconds = Some(options.now_unix_seconds);
         let _ = persist_journal(&journal);
-        release_lock(&lock_path);
+        release_lock(&lock_path, &transaction_id);
         return Err(error);
     }
     journal.status = TreeRestoreStatus::Staged;
@@ -908,7 +1012,7 @@ pub(crate) fn apply_with_hook(
             });
         }
         let _ = fs::remove_dir_all(&work_dir);
-        release_lock(&lock_path);
+        release_lock(&lock_path, &transaction_id);
         return Err(io_err(&root, error));
     }
     journal.status = TreeRestoreStatus::Publishing;
@@ -945,7 +1049,7 @@ pub(crate) fn apply_with_hook(
             detail: format!("verified publication needs durable receipt/recovery: {error}"),
         });
     }
-    release_lock(&lock_path);
+    release_lock(&lock_path, &transaction_id);
     Ok(journal)
 }
 
@@ -1082,7 +1186,7 @@ fn roll_back(
                 };
             }
             let _ = fs::remove_dir_all(&journal.work_dir);
-            release_lock(&journal.lock_path);
+            release_lock(&journal.lock_path, &journal.transaction_id);
             TreeRestoreError::RolledBack {
                 journal_path: journal.journal_path.clone(),
                 cause,
@@ -1309,9 +1413,9 @@ pub(crate) fn undo_with_hook(
             conflicts,
         });
     }
-    acquire_lock(&journal.lock_path, &journal.transaction_id)?;
+    let _held = acquire_lock(&journal.lock_path, &journal.transaction_id)?;
     if let Err(error) = hook(Phase::BeforeUndo) {
-        release_lock(&journal.lock_path);
+        release_lock(&journal.lock_path, &journal.transaction_id);
         journal.detail = Some(format!("undo refused immediately before mutation: {error}"));
         persist_journal(&journal)?;
         return Err(io_err(journal_path, error));
@@ -1319,7 +1423,7 @@ pub(crate) fn undo_with_hook(
     journal.status = TreeRestoreStatus::Undoing;
     journal.undo_requested = true;
     if let Err(error) = persist_journal(&journal) {
-        release_lock(&journal.lock_path);
+        release_lock(&journal.lock_path, &journal.transaction_id);
         return Err(error);
     }
     match roll_back(
@@ -1475,7 +1579,7 @@ pub(crate) fn recover_with_hook(
         journal.finished_unix_seconds = Some(now);
         persist_journal(&journal)?;
         let _ = fs::remove_dir_all(&journal.work_dir);
-        release_lock(&journal.lock_path);
+        release_lock(&journal.lock_path, &journal.transaction_id);
         return Ok(journal);
     }
     let done = match journal.status {
@@ -1484,12 +1588,8 @@ pub(crate) fn recover_with_hook(
         | TreeRestoreStatus::Undone => {
             // A crash can occur after a durable completion record but before
             // releasing the lock. Only remove a lock still owned by this receipt.
-            if safety::read_bounded_regular(&journal.lock_path, 1024)
-                .ok()
-                .as_deref()
-                == Some(journal.transaction_id.as_bytes())
-            {
-                release_lock(&journal.lock_path);
+            if let Some(_held) = hold_lock(&journal.lock_path) {
+                release_lock(&journal.lock_path, &journal.transaction_id);
             }
             return Ok(journal);
         }

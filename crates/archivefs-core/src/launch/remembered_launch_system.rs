@@ -8,10 +8,14 @@
 //! - It is written only when the person ticks "Remember this launch choice"
 //!   on the Launch page. "Try anyway" on its own never writes it.
 //! - It is bound to one file *as it was when chosen*: absolute path, size and
-//!   modification time. Any change to the file makes the entry inert (it is
-//!   never applied to different bytes). The one exception is
-//!   [`move_remembered_launch_system_at`]: when the same file is proven to
-//!   have been renamed or moved, the entry follows it.
+//!   modification time. A change to any of these makes the entry inert. The
+//!   one exception is [`move_remembered_launch_system_at`]: when the same file
+//!   is proven to have been renamed or moved, the entry follows it.
+//! - Known limit (accepted by the owner 2026-12-01): there is no content hash,
+//!   so a replacement that keeps path, size and time keeps the choice. If its
+//!   contents name another system, or are not a format the system accepts, it
+//!   is still refused; if they name no system (an Acorn Electron disc in place
+//!   of a BBC Micro one), the replacement is not noticed.
 //! - It is launch-only. It never changes the library's recorded system, a
 //!   manual system choice, catalogue evidence or verified identity, and
 //!   anything the file says about itself (a header naming another system, a

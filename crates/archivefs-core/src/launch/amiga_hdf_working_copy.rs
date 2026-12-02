@@ -56,7 +56,7 @@ pub const ROOT_OVERRIDE_ENV: &str = "EMUWIZ_AMIGA_HDF_WORKING_DIR";
 /// and 5% of the drive, so a nearly full system drive is never filled.
 pub const MIN_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-const KEEP_NOTE_NAME: &str = "README-KEEP.txt";
+pub(crate) const KEEP_NOTE_NAME: &str = "README-KEEP.txt";
 const KEEP_NOTE: &str = "EmuWiz working copies.\n\nEach folder holds a private, writable copy of a game and the saves\nthe game wrote into it. This is not a cache: deleting it deletes those saves.\nThe original game files are never changed.\n";
 
 fn reserve_bytes(total: u64) -> u64 {
@@ -387,8 +387,21 @@ const SMALL_GAME_RESERVE: u64 = 1024 * 1024 * 1024;
 
 /// [`working_copy_for`] for a cartridge or floppy.
 pub(super) fn small_working_copy_for(original: &Path, root: &Path) -> Result<PathBuf, String> {
+    let name = original
+        .file_name()
+        .ok_or_else(|| "the game image has no file name".to_string())?;
+    small_working_copy_as(original, name, root)
+}
+
+/// [`small_working_copy_for`] kept under `name`.
+pub(super) fn small_working_copy_as(
+    original: &Path,
+    name: &std::ffi::OsStr,
+    root: &Path,
+) -> Result<PathBuf, String> {
     working_copy_keeping(
         original,
+        name,
         root,
         &[],
         &[],
@@ -463,8 +476,12 @@ pub fn working_copy_in(
     identities: &[FolderIdentity],
     before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    let name = original
+        .file_name()
+        .ok_or_else(|| "the game image has no file name".to_string())?;
     working_copy_keeping(
         original,
+        name,
         root,
         earlier_roots,
         must_exist,
@@ -474,8 +491,10 @@ pub fn working_copy_in(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn working_copy_keeping(
     original: &Path,
+    name: &std::ffi::OsStr,
     root: &Path,
     earlier_roots: &[PathBuf],
     must_exist: &[PathBuf],
@@ -483,10 +502,6 @@ fn working_copy_keeping(
     before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
     kind: CopyOf,
 ) -> Result<PathBuf, String> {
-    let name = original
-        .file_name()
-        .ok_or_else(|| "the game image has no file name".to_string())?
-        .to_owned();
     let (mut file, size) = open_original(original)?;
     let mut bytes = Vec::with_capacity(size as usize);
     (&mut file)
@@ -511,7 +526,7 @@ fn working_copy_keeping(
     let mut found = Vec::new();
     for folder in &searched {
         let required = must_exist.iter().any(|r| r.as_path() == *folder);
-        match probe(folder, &prefix, &name, required) {
+        match probe(folder, &prefix, name, required) {
             Probe::Found(path) => found.push(path),
             Probe::Absent => {}
             Probe::Unavailable(why) if kind == CopyOf::SmallGame => {
@@ -572,7 +587,7 @@ fn working_copy_keeping(
     }
     let dir = root.join(prefix);
     ensure_private_dir(&dir)?;
-    let target = dir.join(&name);
+    let target = dir.join(name);
     match std::fs::symlink_metadata(&target) {
         // Reused as-is: it may hold the game's own saves.
         Ok(meta) if meta.file_type().is_file() => return Ok(target),
@@ -613,7 +628,7 @@ fn working_copy_keeping(
         .unwrap_or(0);
     let mut temp_name = OsString::from(PARTIAL_PREFIX);
     temp_name.push(format!("{}-{nanos}-", std::process::id()));
-    temp_name.push(&name);
+    temp_name.push(name);
     let temp = dir.join(temp_name);
     let write = || -> std::io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;

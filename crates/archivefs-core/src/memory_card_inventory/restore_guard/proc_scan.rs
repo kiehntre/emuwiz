@@ -390,6 +390,7 @@ impl EmulatorIdentity {
                     "com.github.AmatCoder.mednaffe",
                     &["mednafen", "mednaffe", "epsxe", "pcsxr", "pcsx-redux"],
                 ),
+                "vice" => (&["x64", "x64sc", "xscpu64"], "net.sf.VICE", &["x64sc"]),
                 "ppsspp" => (
                     &["ppsspp", "ppssppsdl", "ppssppqt", "ppssppheadless"],
                     "org.ppsspp.PPSSPP",

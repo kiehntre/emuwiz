@@ -343,6 +343,12 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         confidence: MappingConfidence::StronglyKnown,
     },
     LaunchCompatibility {
+        platform_id: "BBC Micro",
+        standalone_adapters: &["beebjit"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
         platform_id: "ZX Spectrum",
         standalone_adapters: &["fuse"],
         retroarch_core_hints: &["fuse"],
