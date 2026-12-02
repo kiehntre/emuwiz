@@ -1151,3 +1151,72 @@ fn a_disk_copied_again_leaves_no_progress_behind() {
         .collect();
     assert_eq!(text, ["copied better", "progress"]);
 }
+
+/// Codex review on #599: a disk added since the backup is copied from the
+/// live copy. Nothing may run before the copy, and a disk that changes while
+/// it is copied is refused instead of being kept with half-written bytes.
+#[test]
+fn an_added_disk_that_changes_while_copied_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let whole = dir.path().join("whole");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("Disk 3.d64"), b"before").unwrap();
+    let inside = Path::new("Disk 3.d64");
+    let steady = |from: &Path, to: &Path| std::fs::copy(from, to);
+    copy_steady(&live, inside, &whole, &steady).unwrap();
+    assert_eq!(std::fs::read(whole.join(inside)).unwrap(), b"before");
+    let written_meanwhile = |from: &Path, to: &Path| {
+        let copied = std::fs::copy(from, to)?;
+        std::fs::write(from, b"written during the copy")?;
+        Ok(copied)
+    };
+    let refused = copy_steady(&live, inside, &whole, &written_meanwhile).unwrap_err();
+    assert!(
+        refused.contains("changed while it was being copied"),
+        "{refused}"
+    );
+}
+
+/// Running, and notes whether anything had been put together when first asked.
+struct RunsAndWatches {
+    snapshots: PathBuf,
+    copied_first: std::cell::Cell<Option<bool>>,
+}
+impl QuiescenceProvider for RunsAndWatches {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        if self.copied_first.get().is_none() {
+            let copied = std::fs::read_dir(&self.snapshots)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".emuwiz-whole-")
+                });
+            self.copied_first.set(Some(copied));
+        }
+        EmulatorQuiescence::Running
+    }
+}
+
+#[test]
+fn nothing_is_copied_while_the_game_runs() {
+    let g = Disks::new();
+    g.save("first");
+    let kept = g.kept(2);
+    let backup = back_up(&g.folders, &kept.folder, &NoEmulator)
+        .unwrap()
+        .snapshot;
+    // A disk added after the backup reaches the copy when the game is played.
+    g.add(3);
+    g.save("second");
+    assert_eq!(left_as_they_are(&backup), ["Game (Disk 3).d64"]);
+    let watch = RunsAndWatches {
+        snapshots: g.folders.snapshots.clone(),
+        copied_first: Default::default(),
+    };
+    assert!(to_restore(&g.folders, &backup, &watch).is_err());
+    assert_eq!(watch.copied_first.get(), Some(false));
+}

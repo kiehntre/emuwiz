@@ -347,6 +347,22 @@ pub fn media_system_evidence(path: &Path, platform_id: &str) -> MediaSystemEvide
             MediaSystemEvidence::Contradicts(SEGA_PICO_PLATFORM)
         };
     }
+    // Launch-only, as above: an IPF image lists the machines it is for.
+    if let Ok(Some(named)) = crate::ipf_info::read_ipf_platforms(path) {
+        if named.iter().flatten().any(|other| same(other)) {
+            return MediaSystemEvidence::Agrees;
+        }
+        // A machine this build does not map might be this one.
+        if let Some(other) = named
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|all| all.first().copied())
+        {
+            return MediaSystemEvidence::Contradicts(other);
+        }
+        return MediaSystemEvidence::Silent;
+    }
     // The file itself is the source root, so no folder alias can be read.
     // Only signatures count below, so the folder is not listed either.
     let mut request = DetectionRequest::new(path, path);
@@ -778,6 +794,29 @@ mod platform_media_tests {
             media_system_evidence(&games[0], "SNES"),
             MediaSystemEvidence::Contradicts("NES")
         );
+    }
+
+    #[test]
+    fn an_ipf_disk_agrees_only_with_the_machines_it_names() {
+        use MediaSystemEvidence::{Agrees, Contradicts, Silent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game (Europe).ipf");
+        for (named, platform, expected) in [
+            (&[1][..], "Amiga", Agrees),
+            (&[1], "AtariST", Contradicts("Amiga")),
+            (&[1], "ZX Spectrum", Contradicts("Amiga")),
+            (&[2], "Amiga", Contradicts("AtariST")),
+            (&[1, 2], "AtariST", Agrees),
+            (&[1, 9], "AtariST", Silent),
+            (&[9], "Amiga", Silent),
+        ] {
+            std::fs::write(&path, crate::ipf_info::tests::ipf_naming(named)).unwrap();
+            assert_eq!(
+                media_system_evidence(&path, platform),
+                expected,
+                "{named:?}"
+            );
+        }
     }
 
     #[test]
