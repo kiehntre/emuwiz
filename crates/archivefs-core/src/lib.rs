@@ -806,6 +806,10 @@ pub mod wiiu_disc;
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
 
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
+
 #[derive(Debug)]
 pub enum ArchiveFsError {
     Config(String),
