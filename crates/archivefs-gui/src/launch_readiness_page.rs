@@ -6156,6 +6156,7 @@ fn show_candidate(
         {
             ui.add_space(6.0);
             component_repair::show_fsuae_plugin_repair(ui, &request.plugins_dir);
+            component_repair::show_fsuae_states(ui, request);
         }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::AmigaWHDLoad(request)) = typed_launch_request(

@@ -141,18 +141,41 @@ pub fn default_states_root() -> Option<PathBuf> {
         .map(|data| data.join("emulator-states"))
 }
 
-/// `<states root>/fs-uae/<executable digest>/<game digest>`: one folder per
-/// FS-UAE build and per game, so a state is only ever offered back to the
-/// emulator build and game that wrote it.
-pub fn states_folder(states_root: &Path, executable_digest: &str, game_key: &str) -> PathBuf {
+/// `<states root>/fs-uae/<game digest>`: one folder per game, shared by
+/// every FS-UAE version, so an emulator update never hides a game's older
+/// states. Which version and build wrote each state is recorded beside them
+/// (see [`record_states`]) and checked before a launch.
+pub fn states_folder(states_root: &Path, game_key: &str) -> PathBuf {
     // The content digest only, so a renamed or moved ZIP keeps its states.
     let game =
         crate::launch::unverified_media::unverified_content_digest(game_key).unwrap_or("unkeyed");
-    let short = |value: &str| value.chars().take(16).collect::<String>();
-    states_root
-        .join("fs-uae")
-        .join(short(executable_digest))
-        .join(game)
+    states_root.join("fs-uae").join(game)
+}
+
+/// Why a launch waits for the person: states from another FS-UAE version.
+pub const OLDER_STATES_REFUSAL: &str = "This game has save states from another FS-UAE version. Choose \"Try older save states\" first; EmuWiz keeps a backup of them before FS-UAE starts.";
+
+/// FS-UAE writes its states as `.uss` files.
+pub fn is_fsuae_state(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("uss"))
+}
+
+/// The FS-UAE build at `executable`: its version from its own bytes and its
+/// fingerprint. Read only.
+pub fn current_build(
+    executable: &Path,
+) -> Result<crate::save_state_versions::EmulatorBuild, String> {
+    Ok(crate::save_state_versions::EmulatorBuild {
+        emulator: "FS-UAE".into(),
+        version: crate::save_state_versions::version_in_executable(
+            executable,
+            "FS-UAE ",
+            MAX_EXECUTABLE_BYTES,
+        ),
+        build_sha256: executable_digest(executable)?,
+    })
 }
 
 fn executable_digest(path: &Path) -> Result<String, String> {
@@ -170,7 +193,11 @@ fn executable_digest(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn option(flag: &str, value: &Path) -> std::ffi::OsString {
@@ -265,12 +292,22 @@ pub fn preflight_fsuae_ipf_zip_launch(
     let facts = [VerifiedIdentityFact::AmigaIdentity(key.clone())];
     let mut command = preflight_fsuae_launch(&staged_request, &request.roots, &identity, &facts)
         .map_err(|error| format!("FS-UAE cannot start this game: {}", error.detail))?;
-    let states = states_folder(
-        &request.states_root,
-        &executable_digest(&request.fsuae.expected_executable)?,
-        key,
-    );
+    let states = states_folder(&request.states_root, key);
     create_private_folder(&states)?;
+    let current = current_build(&request.fsuae.expected_executable)?;
+    let listed = crate::save_state_versions::entries(&states, &current, &is_fsuae_state);
+    if crate::save_state_versions::needs_confirmation(&listed) {
+        return Err(OLDER_STATES_REFUSAL.into());
+    }
+    // States from another version the person chose to try: copy them aside
+    // first, so a failed load never damages the originals.
+    if listed
+        .iter()
+        .any(|entry| entry.compatibility != crate::save_state_versions::Compatibility::SameVersion)
+    {
+        crate::save_state_versions::backup_states(&states, &is_fsuae_state)?;
+    }
+    crate::save_state_versions::begin_launch(&states, &current, &is_fsuae_state)?;
     add_launch_options(&mut command, &disks, &request.plugins_dir, &states);
     Ok((command, staged))
 }
@@ -302,35 +339,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn states_are_kept_per_fsuae_build_and_per_game() {
+    fn states_are_kept_per_game_for_every_fsuae_version() {
         let root = Path::new("/data/emulator-states");
         let key = "unverified:turrican-ii:1111222233334444";
-        let a = states_folder(root, "aaaaaaaaaaaaaaaaffff", key);
+        let a = states_folder(root, key);
         assert_eq!(
             a,
-            Path::new("/data/emulator-states/fs-uae/aaaaaaaaaaaaaaaa/1111222233334444")
+            Path::new("/data/emulator-states/fs-uae/1111222233334444")
         );
         assert_eq!(
             a,
-            states_folder(
-                root,
-                "aaaaaaaaaaaaaaaa",
-                "unverified:renamed:1111222233334444"
-            ),
+            states_folder(root, "unverified:renamed:1111222233334444"),
             "a renamed ZIP keeps its states"
         );
         assert_ne!(
             a,
-            states_folder(root, "bbbbbbbbbbbbbbbb", key),
-            "another FS-UAE build"
-        );
-        assert_ne!(
-            a,
-            states_folder(
-                root,
-                "aaaaaaaaaaaaaaaa",
-                "unverified:turrican-ii:5555222233334444"
-            ),
+            states_folder(root, "unverified:turrican-ii:5555222233334444"),
             "another game"
         );
     }

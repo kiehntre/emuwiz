@@ -129,3 +129,108 @@ fn undo_message(report: &component_install::UndoReport) -> RepairState {
         )
     })
 }
+
+type StatesCache = (
+    PathBuf,
+    PathBuf,
+    std::time::Instant,
+    Result<
+        (
+            archivefs_core::save_state_versions::EmulatorBuild,
+            Vec<archivefs_core::save_state_versions::StateEntry>,
+        ),
+        String,
+    >,
+);
+
+thread_local! {
+    static STATES: std::cell::RefCell<Option<StatesCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This game's FS-UAE save states, each with its compatibility with the
+/// FS-UAE that would start, reused for a few seconds (reading the version
+/// hashes the executable).
+fn states_for(
+    request: &archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+    refresh: bool,
+) -> StatesCache {
+    use archivefs_core::launch::fsuae_ipf_zip as route;
+    let folder = route::states_folder(&request.states_root, &request.fsuae.expected_game_key);
+    let executable = request.fsuae.expected_executable.clone();
+    STATES.with(|cache| {
+        if !refresh
+            && let Some(hit) = cache.borrow().as_ref()
+            && hit.0 == folder
+            && hit.1 == executable
+            && hit.2.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return hit.clone();
+        }
+        let value = route::current_build(&executable).map(|current| {
+            let listed = archivefs_core::save_state_versions::entries(
+                &folder,
+                &current,
+                &route::is_fsuae_state,
+            );
+            (current, listed)
+        });
+        let fresh = (folder, executable, std::time::Instant::now(), value);
+        *cache.borrow_mut() = Some(fresh.clone());
+        fresh
+    })
+}
+
+/// The save states this game has in FS-UAE, never hidden after an update:
+/// each is shown with whether this FS-UAE version is known to load it, and
+/// states from another version can be tried after the person confirms.
+pub(super) fn show_fsuae_states(
+    ui: &mut egui::Ui,
+    request: &archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+) {
+    use archivefs_core::save_state_versions::{self as versions, Compatibility};
+    let (folder, _, _, value) = states_for(request, false);
+    let Ok((current, listed)) = value else {
+        return;
+    };
+    if listed.is_empty() {
+        return;
+    }
+    let running = current.version.as_deref().unwrap_or("unknown version");
+    ui.group(|ui| {
+        ui.label(format!(
+            "Save states for this game: {} (FS-UAE {running} would start).",
+            listed.len()
+        ));
+        for entry in &listed {
+            let line = match &entry.compatibility {
+                Compatibility::SameVersion => format!("{}: made by this version", entry.file),
+                Compatibility::Established => {
+                    format!("{}: an earlier version, already tried here", entry.file)
+                }
+                Compatibility::Uncertain { written_by } => format!(
+                    "{}: made by {written_by}; it may not load in this version",
+                    entry.file
+                ),
+            };
+            ui.label(egui::RichText::new(line).small());
+        }
+        if versions::needs_confirmation(&listed) {
+            ui.label(
+                egui::RichText::new(
+                    "EmuWiz copies every state to a backup before FS-UAE starts, so trying them cannot damage the originals.",
+                )
+                .small(),
+            );
+            if ui.button("Try older save states").clicked() {
+                if let Err(reason) = versions::accept(
+                    &folder,
+                    &current,
+                    &archivefs_core::launch::fsuae_ipf_zip::is_fsuae_state,
+                ) {
+                    ui.label(reason);
+                }
+                let _ = states_for(request, true);
+            }
+        }
+    });
+}
