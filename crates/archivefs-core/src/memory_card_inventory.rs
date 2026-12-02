@@ -1371,10 +1371,6 @@ pub fn apply_ps2_psu_restore(
     ))
 }
 
-fn restore_contains_expected(card: &MemoryCardInventory, plan: &Ps2PsuRestorePlan) -> bool {
-    restore_contains_expected_at(card, plan, &plan.source_card_path)
-}
-
 /// Same check against the card image at `path` (a staged candidate or the live card).
 pub(crate) fn restore_contains_expected_at(
     card: &MemoryCardInventory,

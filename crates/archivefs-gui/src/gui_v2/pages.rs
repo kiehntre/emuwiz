@@ -324,8 +324,9 @@ impl App {
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
         if let Some(workflows) = &mut self.native_workflows {
-            workflows.app.external_catalogue_writer_busy =
-                self.scan_job.is_some() || self.tools.database.upgrading();
+            workflows.app.external_catalogue_writer_busy = self.scan_job.is_some()
+                || self.tools.database.upgrading()
+                || self.tools.homebrew_browser.changing_library();
         }
         // Kept until no other load is in flight, so the reload is not lost.
         if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
@@ -3725,7 +3726,15 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        if let Some(route) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.show_launch_refusal(ui, game_id))
+        {
+            self.go(route);
+        }
         self.nkit_guidance(ui, &game, true);
+        super::computer_play::show(self, ui, &game);
         let workflows = self
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
@@ -4309,6 +4318,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::kept_copies::settings(self, ui);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

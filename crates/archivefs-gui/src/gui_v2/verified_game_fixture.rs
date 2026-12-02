@@ -510,9 +510,11 @@ mod tests {
                 eframe::egui::Context::default(),
             );
             workflows.note_catalogue_row(row);
-            workflows
-                .app
-                .catalogued_loose_content_ref(&row.absolute_path)
+            crate::emulator_setup::media_checks::tests::until_known(|| {
+                workflows
+                    .app
+                    .catalogued_loose_content_ref(&row.absolute_path)
+            })
         };
         let content = content_for(&game.archive).expect("the loose ROM is runnable content");
         assert_eq!(
@@ -567,15 +569,16 @@ mod tests {
             workflows
                 .app
                 .catalogued_loose_content_ref(&fixture.roms.join("Game.md"))
-                .is_none()
+                == crate::emulator_setup::media_checks::Checked::Known(None)
         );
         fixture.remove_rom();
-        assert!(
-            workflows
-                .app
-                .catalogued_loose_content_ref(&fixture.rom)
-                .is_none()
+        // Noticed when the file is next read (off the drawing thread); a
+        // launch reads it again in any case.
+        let gone = crate::emulator_setup::media_checks::tests::until(
+            || workflows.app.catalogued_loose_content_ref(&fixture.rom),
+            Option::is_none,
         );
+        assert!(gone.is_none());
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

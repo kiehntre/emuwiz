@@ -793,10 +793,11 @@ pub(super) enum ToolPage {
     SaveManager,
     SaveEditor,
     GameRecovery,
+    HexWorkshop,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -824,6 +825,7 @@ impl ToolPage {
         Self::SaveManager,
         Self::SaveEditor,
         Self::GameRecovery,
+        Self::HexWorkshop,
     ];
 
     pub fn title(self) -> &'static str {
@@ -855,6 +857,7 @@ impl ToolPage {
             Self::SaveManager => "Save Manager",
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
+            Self::HexWorkshop => "Hex Workshop",
         }
     }
 
@@ -891,7 +894,7 @@ impl ToolPage {
                 "Preview one library source at a new folder without relocating anything."
             }
             Self::HomebrewBrowser => {
-                "Browse homebrew titles offline, or look up a GitHub repository's releases on request. Nothing is downloaded."
+                "Find homebrew games, download a checked selection of free ones, and play them."
             }
             Self::NetplayPreview => {
                 "Compare two manually supplied peer observations without connecting."
@@ -918,7 +921,7 @@ impl ToolPage {
                 "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
             }
             Self::SaveManager => {
-                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it. Originals are only read."
+                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
             }
             Self::SaveEditor => {
                 "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
@@ -928,6 +931,9 @@ impl ToolPage {
             }
             Self::GameRecovery => {
                 "See why a game cannot start, with the evidence, and let EmuWiz prepare a verified playable copy where that is safe. Your game file is only read; a copy is made of new files after you confirm."
+            }
+            Self::HexWorkshop => {
+                "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
             }
         }
     }
@@ -959,6 +965,7 @@ impl ToolPage {
             Self::Relocation => Section::Games,
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
+            Self::HexWorkshop => Section::Mods,
         }
     }
 
@@ -988,6 +995,7 @@ impl ToolPage {
             Self::Relocation => "Games & collection",
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
+            Self::HexWorkshop => "Tools",
         }
     }
 }

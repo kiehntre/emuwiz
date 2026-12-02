@@ -22,8 +22,16 @@ use std::time::{Duration, Instant};
 const BWRAP: &str = "/usr/bin/bwrap";
 #[cfg(target_os = "linux")]
 const PROBE_LIMIT: usize = 64 * 1024;
+/// `bwrap --help` takes milliseconds; this bounds a hung binary, not a busy
+/// machine (a 2 s limit refused Play under load).
 #[cfg(target_os = "linux")]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// A timed-out check is retried in the background this many more times,
+/// showing "Checking" meanwhile, before it is reported.
+#[cfg(target_os = "linux")]
+const TIMEOUT_RETRIES: u8 = 2;
+#[cfg(target_os = "linux")]
+const TIMED_OUT: &str = "Bubblewrap capability check timed out. Recheck readiness.";
 #[cfg(target_os = "linux")]
 const CHECKING: &str = "Checking Bubblewrap's required launch options…";
 
@@ -36,10 +44,12 @@ struct BubblewrapReceipt {
 
 #[cfg(target_os = "linux")]
 enum ProbeState {
+    /// The last field counts timed-out attempts so far.
     Pending(
         CapturedFileIdentity,
         bool,
         mpsc::Receiver<Result<BubblewrapReceipt, String>>,
+        u8,
     ),
     Complete(
         CapturedFileIdentity,
@@ -49,9 +59,18 @@ enum ProbeState {
     ),
 }
 
+/// The capability result of one exact Bubblewrap file (its identity). A
+/// success is kept until that file changes; a failure is re-checked after
+/// a few seconds.
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-struct ProbeCache(Option<ProbeState>);
+struct ProbeCache(Option<ProbeState>, Duration);
+
+#[cfg(target_os = "linux")]
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self(None, PROBE_TIMEOUT)
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl ProbeCache {
@@ -64,7 +83,7 @@ impl ProbeCache {
             }
         };
         let same = match &self.0 {
-            Some(ProbeState::Pending(previous, required, _)) => {
+            Some(ProbeState::Pending(previous, required, _, _)) => {
                 *previous == identity && *required == bind_fd
             }
             Some(ProbeState::Complete(previous, required, at, result)) => {
@@ -75,15 +94,16 @@ impl ProbeCache {
             None => false,
         };
         if !same {
-            let (sender, receiver) = mpsc::channel();
-            let path = path.to_path_buf();
-            std::thread::spawn(move || {
-                let _ = sender.send(probe_bubblewrap(&path, bind_fd));
-            });
-            self.0 = Some(ProbeState::Pending(identity, bind_fd, receiver));
+            self.start(path, identity, bind_fd, 0);
         }
-        if let Some(ProbeState::Pending(_, _, receiver)) = &self.0 {
+        if let Some(ProbeState::Pending(_, _, receiver, timeouts)) = &self.0 {
+            let timeouts = *timeouts;
             match receiver.try_recv() {
+                // A busy machine, not an answer: try again in the background.
+                Ok(Err(reason)) if reason == TIMED_OUT && timeouts < TIMEOUT_RETRIES => {
+                    self.start(path, identity, bind_fd, timeouts + 1);
+                    return Err(CHECKING.into());
+                }
                 Ok(result) => {
                     self.0 = Some(ProbeState::Complete(
                         identity,
@@ -107,6 +127,24 @@ impl ProbeCache {
             Some(ProbeState::Complete(_, _, _, result)) => result.clone(),
             _ => Err(CHECKING.into()),
         }
+    }
+
+    fn start(&mut self, path: &Path, identity: CapturedFileIdentity, bind_fd: bool, timeouts: u8) {
+        let (sender, receiver) = mpsc::channel();
+        let (path, limit) = (path.to_path_buf(), self.1);
+        std::thread::spawn(move || {
+            let _ = sender.send(probe_bubblewrap_within(&path, bind_fd, limit));
+        });
+        self.0 = Some(ProbeState::Pending(identity, bind_fd, receiver, timeouts));
+    }
+
+    /// Whether this exact file already passed the check for `bind_fd`.
+    fn proven(&self, ready: BubblewrapReceipt, bind_fd: bool) -> bool {
+        matches!(
+            &self.0,
+            Some(ProbeState::Complete(identity, required, _, Ok(receipt)))
+                if *receipt == ready && *identity == ready.identity && (*required || !bind_fd)
+        )
     }
 }
 
@@ -209,6 +247,15 @@ fn bounded_read(mut stream: impl Read) -> Result<Vec<u8>, String> {
 
 #[cfg(target_os = "linux")]
 fn probe_bubblewrap(path: &Path, bind_fd: bool) -> Result<BubblewrapReceipt, String> {
+    probe_bubblewrap_within(path, bind_fd, PROBE_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bubblewrap_within(
+    path: &Path,
+    bind_fd: bool,
+    limit: Duration,
+) -> Result<BubblewrapReceipt, String> {
     let before = bubblewrap_digest(path)?;
     let mut child = Command::new(path)
         .arg("--help")
@@ -231,7 +278,7 @@ fn probe_bubblewrap(path: &Path, bind_fd: bool) -> Result<BubblewrapReceipt, Str
         });
     }
     drop(sender);
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -239,7 +286,7 @@ fn probe_bubblewrap(path: &Path, bind_fd: bool) -> Result<BubblewrapReceipt, Str
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Bubblewrap capability check timed out. Recheck readiness.".into());
+                return Err(TIMED_OUT.into());
             }
             Err(e) => return Err(format!("Bubblewrap capability check failed: {e}")),
         }
@@ -281,9 +328,31 @@ fn probe_bubblewrap(path: &Path, bind_fd: bool) -> Result<BubblewrapReceipt, Str
     Ok(before)
 }
 
+/// At launch: the same exact file (identity and SHA-256, re-read now) whose
+/// options were already checked needs no second `--help`; anything else is
+/// checked in full again.
 #[cfg(target_os = "linux")]
 fn recheck_bubblewrap(path: &Path, ready: BubblewrapReceipt, bind_fd: bool) -> Result<(), String> {
-    if probe_bubblewrap(path, bind_fd)? != ready {
+    let proven = bubblewrap_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .proven(ready, bind_fd);
+    recheck_bubblewrap_with(path, ready, bind_fd, proven)
+}
+
+#[cfg(target_os = "linux")]
+fn recheck_bubblewrap_with(
+    path: &Path,
+    ready: BubblewrapReceipt,
+    bind_fd: bool,
+    proven: bool,
+) -> Result<(), String> {
+    let now = if proven {
+        bubblewrap_digest(path)?
+    } else {
+        probe_bubblewrap(path, bind_fd)?
+    };
+    if now != ready {
         return Err(
             "Bubblewrap changed since Play became ready. Recheck readiness before launching."
                 .into(),
@@ -672,14 +741,114 @@ mod tests {
         cache_retry_check(&path);
     }
 
+    /// A Bubblewrap whose `--help` sleeps `slow_calls` times before it
+    /// answers, counting every call in `<path>.calls`.
+    fn slow_bubblewrap(path: &Path, slow_calls: u32) {
+        let calls = format!("{}.calls", path.display());
+        write_script(
+            path,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --help ] || exit 91\necho x >> '{calls}'\n\
+                 [ $(wc -l < '{calls}') -le {slow_calls} ] && sleep 3\n\
+                 printf '%s\\n' '--bind-fd --ro-bind-data --bind --dev-bind --proc --perms'\n"
+            ),
+        );
+    }
+
+    fn calls(path: &Path) -> usize {
+        std::fs::read_to_string(format!("{}.calls", path.display()))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn settle(cache: &mut ProbeCache, path: &Path) -> Result<BubblewrapReceipt, String> {
+        for _ in 0..500 {
+            match cache.offer(path, true) {
+                Err(reason) if reason == CHECKING => std::thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
+        }
+        panic!("the Bubblewrap check never settled")
+    }
+
+    #[test]
+    fn a_slow_bubblewrap_check_shows_checking_and_retries_instead_of_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bwrap");
+        slow_bubblewrap(&path, 1);
+        let mut cache = ProbeCache(None, Duration::from_millis(300));
+        assert!(
+            settle(&mut cache, &path).is_ok(),
+            "one slow answer is retried, not refused"
+        );
+        assert_eq!(calls(&path), 2);
+        // A success is kept for this exact file: no further check.
+        assert!(cache.offer(&path, true).is_ok());
+        assert_eq!(calls(&path), 2);
+    }
+
+    #[test]
+    fn a_bubblewrap_that_never_answers_is_reported_after_its_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bwrap");
+        slow_bubblewrap(&path, 100);
+        let mut cache = ProbeCache(None, Duration::from_millis(200));
+        assert_eq!(settle(&mut cache, &path).unwrap_err(), TIMED_OUT);
+        assert_eq!(calls(&path), 1 + usize::from(TIMEOUT_RETRIES));
+    }
+
+    #[test]
+    fn launch_rechecks_the_exact_bubblewrap_without_a_second_help_and_refuses_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bwrap");
+        slow_bubblewrap(&path, 0);
+        let mut cache = ProbeCache(None, PROBE_TIMEOUT);
+        let receipt = settle(&mut cache, &path).unwrap();
+        assert!(cache.proven(receipt, true));
+        assert!(
+            cache.proven(receipt, false),
+            "--bind-fd checked covers without"
+        );
+        let before = calls(&path);
+        recheck_bubblewrap_with(&path, receipt, true, true).unwrap();
+        assert_eq!(
+            calls(&path),
+            before,
+            "no --help at launch for a proven file"
+        );
+
+        // Not proven for --bind-fd: checked in full.
+        let mut plain = ProbeCache(None, PROBE_TIMEOUT);
+        let ready = loop {
+            match plain.offer(&path, false) {
+                Err(reason) if reason == CHECKING => std::thread::sleep(Duration::from_millis(20)),
+                other => break other.unwrap(),
+            }
+        };
+        assert!(!plain.proven(ready, true));
+
+        // Replaced: refused, whatever was proven.
+        let replacement = dir.path().join("replacement");
+        fake_bubblewrap(&replacement, true);
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(
+            recheck_bubblewrap_with(&path, receipt, true, true)
+                .unwrap_err()
+                .contains("changed")
+        );
+    }
+
     fn cache_retry_check(path: &Path) {
         let identity = bubblewrap_identity(path).unwrap();
-        let mut cache = ProbeCache(Some(ProbeState::Complete(
-            identity,
-            true,
-            Instant::now() - Duration::from_secs(4),
-            Err("Bubblewrap capability check timed out. Recheck readiness.".into()),
-        )));
+        let mut cache = ProbeCache(
+            Some(ProbeState::Complete(
+                identity,
+                true,
+                Instant::now() - Duration::from_secs(4),
+                Err("Bubblewrap capability check timed out. Recheck readiness.".into()),
+            )),
+            PROBE_TIMEOUT,
+        );
         assert_eq!(cache.offer(path, true).unwrap_err(), CHECKING);
         for _ in 0..100 {
             match cache.offer(path, true) {

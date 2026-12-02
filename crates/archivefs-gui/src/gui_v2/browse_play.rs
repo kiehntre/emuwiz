@@ -2174,7 +2174,13 @@ impl App {
     /// when the game is ready or not yet checked, otherwise the step that
     /// fixes the first problem), then Game details. Preservation-only media
     /// gets no readiness check and no Play, only Game details.
-    fn play_row(this: &mut Self, ui: &mut egui::Ui, game: &Game, width: f32, tight: bool) {
+    pub(super) fn play_row(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        width: f32,
+        tight: bool,
+    ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
         let details = if game.is_preservation_only() {
@@ -2516,7 +2522,7 @@ mod classic_identity_status_tests {
 #[cfg(test)]
 mod play_wording_tests {
     use super::SELECT_VS_PLAY;
-    use crate::gui_v2::launch_readiness_summary::PLAY_RUNS_THE_CHECK;
+    use crate::gui_v2::launch_readiness_summary::PLAY_WAITS_FOR_CHECKS;
 
     /// Play launches directly now; no hint may still promise a detour through
     /// a readiness page or a confirmation step.
@@ -2524,7 +2530,7 @@ mod play_wording_tests {
     fn play_hints_do_not_describe_the_old_detour() {
         for text in [
             SELECT_VS_PLAY,
-            PLAY_RUNS_THE_CHECK,
+            PLAY_WAITS_FOR_CHECKS,
             crate::gui_v2::surprise_me::PLAY_NOTE,
         ] {
             let lower = text.to_lowercase();

@@ -49,6 +49,8 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
+mod hex_view;
+mod hex_workshop;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_retroarch_cheats;
@@ -117,6 +119,8 @@ mod r2_rename;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod computer_play;
+mod kept_copies;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -952,6 +956,14 @@ impl App {
             self.notice = Some(Notice {
                 message: "A library database upgrade is running. Scan again when it has finished; nothing was started.".into(),
                 technical: "Refused: Database status is scanning to upgrade the catalogue.".into(),
+            });
+            return;
+        }
+        // So does adding or taking out a homebrew game.
+        if scan && self.tools.homebrew_browser.changing_library() {
+            self.notice = Some(Notice {
+                message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
             });
             return;
         }
@@ -2190,6 +2202,7 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        kept_copies::poll(self);
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
@@ -2894,6 +2907,11 @@ impl eframe::App for App {
             reload_library = true;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
+            reload_library = true;
+        }
+        // Whatever page is open, so a finished download reaches the library.
+        self.tools.homebrew_browser.poll();
+        if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
         }
         #[cfg(target_os = "linux")]

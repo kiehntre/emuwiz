@@ -472,6 +472,29 @@ mod tests {
         assert!(is_xroar_play(&play_action(&fixture)));
     }
 
+    /// Readiness held the old tape; Play reads it again and starts nothing.
+    #[test]
+    fn a_tape_replaced_after_readiness_is_refused_at_play() {
+        use crate::emulator_setup::media_checks::{self, tests as checks};
+        checks::while_drawing(|| {
+            let fixture = fixture();
+            let request = StandaloneLaunchRequest::XRoar(request_for(&fixture));
+            checks::until_known(|| media_checks::facts(&fixture.tape));
+            checks::replace(&fixture.tape);
+            let mut state = StandaloneLaunchState::default();
+            state.start(request);
+            for _ in 0..500 {
+                state.poll();
+                if let Some(refusal) = state.failure_detail() {
+                    assert_eq!(refusal, media_checks::CHANGED_SINCE_CHECKED);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no answer");
+        });
+    }
+
     #[test]
     fn a_dragon_match_cannot_launch_a_coco_profile() {
         let fixture = fixture();

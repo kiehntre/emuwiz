@@ -93,12 +93,19 @@ pub mod game_firmware_adapters;
 /// already selected launch candidate. Explains; never decides or mutates.
 pub mod game_firmware_readiness;
 pub mod game_profile_planner;
+/// Which homebrew files may be downloaded, and downloading one.
+pub mod homebrew_acquire;
 /// Provider-neutral homebrew project, release and artifact metadata types.
 pub mod homebrew_artifact;
 /// Offline discovery from an explicitly supplied local metadata catalogue.
 pub mod homebrew_catalogue;
 /// GitHub Releases provider for already-known homebrew repositories.
 pub mod homebrew_github;
+/// Homebrew Hub catalogue provider.
+pub mod homebrew_hub;
+/// Importing downloaded homebrew into the library, and undoing it.
+pub mod homebrew_library;
+pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod identity_attention;
@@ -255,6 +262,7 @@ pub mod archive_mount_stage;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
 pub mod game_identity;
+pub mod ipf_info;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
@@ -774,6 +782,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
@@ -802,6 +812,10 @@ pub mod wiiu_disc;
 /// launch and cheat/mod execution keep re-verifying from a fresh
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
+
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
 
 #[derive(Debug)]
 pub enum ArchiveFsError {
@@ -4913,6 +4927,21 @@ impl Archive {
                         Err(_) => {}
                     }
                 }
+                // A floppy image shared by several computers that names exactly
+                // one of them.
+                if kind == ArchiveKind::DirectGameImage && metadata.is_some() {
+                    match ipf_info::read_ipf_platforms(path) {
+                        Ok(Some(named)) => {
+                            if let [Some(platform)] = named[..] {
+                                identity.platform = Some(platform.into());
+                                identity.platform_provenance =
+                                    Some(PlatformProvenance::HeaderIdentity);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(problem) => identity.inspection_problems.push(problem.to_string()),
+                    }
+                }
                 if path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rpx"))
@@ -5019,6 +5048,9 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     if extension == "prg" && folder_refuses_commodore_program(path, source_root) {
         return None;
     }
+    if extension == "zip" && is_amiga_firmware_zip(path, source_root) {
+        return None;
+    }
     // A disc's own track (a GDI's `track03.iso`, say) is never a second game.
     if extension == "iso"
         && ["cue", "gdi"]
@@ -5063,6 +5095,40 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     }
     let header_match = !nested_match && !source_root_match && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
+}
+
+/// A catalogue's `[BIOS]` ZIP in an Amiga folder that holds only ROM chips (a
+/// Kickstart or bootstrap): firmware, never a game. Anything that cannot be
+/// read stays listed.
+fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("[BIOS] "))
+        && in_amiga_folder(path, source_root)
+        && game_identity::open_read_only_regular(path, &safe_read::TrustedRoots::none())
+            .ok()
+            .and_then(|file| zip_open::open_zip(file).ok())
+            .is_some_and(|archive| {
+                !archive.is_empty()
+                    && archive.file_names().all(|name| {
+                        name.is_ok_and(|name| {
+                            Path::new(name.as_ref())
+                                .extension()
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("rom"))
+                        })
+                    })
+            })
+}
+
+/// Whether the file's folder (or the source root) is named for the Amiga.
+fn in_amiga_folder(path: &Path, source_root: &Path) -> bool {
+    detect_platform_from_folder_alias_with_match(path, source_root)
+        .is_some_and(|(platform, _)| platform == "Amiga")
+        || source_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(folder_platform_alias)
+            == Some("Amiga")
 }
 
 /// Whether the nearest folder (or the source root) names a platform whose
@@ -7162,6 +7228,7 @@ impl<'a> ArchiveScanner<'a> {
             // trusted from the cache.
             if fingerprint.non_archive_kind.is_none()
                 && !platform_assignment_needs_re_evaluation(path, fingerprint)
+                && !row_predates_amiga_media_checks(path, source_root, fingerprint)
                 && fingerprint.cache_version == SCAN_CACHE_VERSION
                 && fingerprint.scanner_version == SCANNER_VERSION
                 && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
@@ -7346,6 +7413,42 @@ const CONTAINER_DIRECTORY_SUFFIXES: &[&str] = &[".ngage"];
 const SHARED_SIGNATURE_RE_EVALUATION_EXTENSIONS: &[&str] = &[
     "md", "gen", "bin", "68k", "32x", "smd", "iso", "img", "sms", "gg", "tap", "tzx", "cdt", "min",
 ];
+
+/// Whether a cached library row may predate the IPF `INFO`-record check or
+/// the Amiga `[BIOS]` firmware exclusion, so a rescan of a library scanned
+/// before them must look at the file again rather than reuse the row.
+///
+/// Targeted, like [`platform_assignment_needs_re_evaluation`], instead of a
+/// scanner-version bump: only these files are re-read.
+/// - An `.ipf` whose platform did not come from its own header. Once the
+///   header named one machine the row says so (`HeaderIdentity`) and is
+///   reused; an image whose header names several or none is re-read, which
+///   costs one 108-byte read.
+/// - A `[BIOS] ` ZIP in an Amiga folder still listed as a game: the new
+///   check decides whether it is firmware.
+fn row_predates_amiga_media_checks(
+    path: &Path,
+    source_root: &Path,
+    fingerprint: &ScanFingerprint,
+) -> bool {
+    let Some(extension) = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    match extension.as_str() {
+        "ipf" => fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity),
+        "zip" => {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("[BIOS] "))
+                && in_amiga_folder(path, source_root)
+        }
+        _ => false,
+    }
+}
 
 fn platform_assignment_needs_re_evaluation(path: &Path, fingerprint: &ScanFingerprint) -> bool {
     fingerprint.platform_provenance == Some(PlatformProvenance::RegistryDetector)

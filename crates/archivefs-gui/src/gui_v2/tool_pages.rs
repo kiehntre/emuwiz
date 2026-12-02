@@ -39,6 +39,7 @@ pub(super) struct ToolPagesState {
     pub memory_cards: super::memory_cards::State,
     pub save_manager: Box<super::save_manager::State>,
     pub save_editor: super::save_editor::State,
+    pub hex_workshop: super::hex_workshop::State,
     pub game_recovery: super::game_recovery::State,
 }
 
@@ -65,6 +66,7 @@ impl ToolPagesState {
             memory_cards: Default::default(),
             save_manager: Default::default(),
             save_editor: Default::default(),
+            hex_workshop: Default::default(),
             game_recovery: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
@@ -84,9 +86,7 @@ impl App {
                 super::host_diagnostics::show(ui, &mut self.tools.host_diagnostics)
             }
             ToolPage::NetplayPreview => super::netplay_preview::show(ui, &mut self.tools.netplay),
-            ToolPage::HomebrewBrowser => {
-                super::homebrew_browser::show(ui, &mut self.tools.homebrew_browser)
-            }
+            ToolPage::HomebrewBrowser => self.homebrew_page(ui),
             ToolPage::AlternativeProviders => super::alternative_provider_preview::show(
                 ui,
                 &mut self.tools.alternative_provider_preview,
@@ -121,7 +121,8 @@ impl App {
             }
             ToolPage::DatabaseStatus => {
                 use super::database_status_page::{Request, show};
-                let app_scan = self.load_job.is_some();
+                let app_scan =
+                    self.load_job.is_some() || self.tools.homebrew_browser.changing_library();
                 let state = &mut self.tools.database;
                 state.poll(ui.ctx());
                 // The app's own scan finished: show the new status.
@@ -182,6 +183,7 @@ impl App {
                 }
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
                 // Walked only when the person asks for the list.

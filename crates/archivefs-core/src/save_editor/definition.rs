@@ -17,6 +17,9 @@ use std::ops::Range;
 pub(super) enum Store {
     /// The whole file, of exactly this size.
     Plain(usize),
+    /// The game's bytes, then possibly data an emulator keeps after them (one
+    /// of these lengths, such as a cartridge clock), which is left as it is.
+    Trailed(usize, &'static [usize]),
     /// Groups of eight bytes stored back to front (GBA EEPROM).
     Swapped8(usize),
     /// Nintendo 64 EEPROM: its own file, or the start of RetroArch's `.srm`.
@@ -26,6 +29,11 @@ pub(super) enum Store {
     /// Nintendo 64 flash memory, in either byte order.
     N64Flash,
 }
+
+/// The cartridge clock (MBC3) that VBA, VBA-M, mGBA, BGB and SameBoy add after
+/// the save: ten 32-bit registers, then the time as 32 or 64 bits. Gambatte and
+/// RetroArch's cores keep the clock in a file of its own.
+pub(super) const GB_CLOCK: &[usize] = &[0x2C, 0x30];
 
 /// RetroArch's combined Nintendo 64 save.
 const N64_SRM: usize = 0x4_8800;
@@ -108,6 +116,16 @@ impl Store {
         };
         match self {
             Self::Plain(size) => plain(size, Order::AsIs),
+            Self::Trailed(size, after) => {
+                if file_len != size && !after.iter().any(|extra| file_len == size + extra) {
+                    return Vec::new();
+                }
+                vec![Place {
+                    start: 0,
+                    len: size,
+                    order: Order::AsIs,
+                }]
+            }
             Self::Swapped8(size) => plain(size, Order::Swap8),
             Self::N64Eeprom => n64(&[0x200, 0x800], 0, 0x800, &[Order::AsIs]),
             Self::N64Sram => n64(&[0x8000], 0x2_0800, 0x8000, &[Order::AsIs, Order::Swap4]),
@@ -149,7 +167,7 @@ impl Sum {
         }
     }
 
-    fn ok(&self, view: &[u8]) -> bool {
+    pub(super) fn ok(&self, view: &[u8]) -> bool {
         view[self.at..self.at + self.expected.len()] == self.expected
     }
 }
@@ -167,6 +185,8 @@ pub(super) struct Num {
     pub big: bool,
     pub shift: u32,
     pub bits: u32,
+    /// Binary-coded decimal: each group of four bits is one digit.
+    pub bcd: bool,
 }
 
 const fn whole(bytes: usize, big: bool) -> Num {
@@ -175,6 +195,7 @@ const fn whole(bytes: usize, big: bool) -> Num {
         big,
         shift: 0,
         bits: bytes as u32 * 8,
+        bcd: false,
     }
 }
 pub(super) const U8: Num = whole(1, false);
@@ -183,6 +204,22 @@ pub(super) const U24: Num = whole(3, false);
 pub(super) const U32: Num = whole(4, false);
 pub(super) const U16BE: Num = whole(2, true);
 
+/// `bytes` bytes of decimal digits, lowest first.
+pub(super) const fn bcd(bytes: usize) -> Num {
+    Num {
+        bcd: true,
+        ..whole(bytes, false)
+    }
+}
+
+/// `bytes` bytes of decimal digits, highest first.
+pub(super) const fn bcd_be(bytes: usize) -> Num {
+    Num {
+        big: true,
+        ..bcd(bytes)
+    }
+}
+
 /// `bits` bits of one byte.
 pub(super) const fn bits(shift: u32, bits: u32) -> Num {
     Num {
@@ -190,6 +227,7 @@ pub(super) const fn bits(shift: u32, bits: u32) -> Num {
         big: false,
         shift,
         bits,
+        bcd: false,
     }
 }
 
@@ -200,6 +238,7 @@ pub(super) const fn bits32(shift: u32, bits: u32) -> Num {
         big: true,
         shift,
         bits,
+        bcd: false,
     }
 }
 
@@ -219,11 +258,18 @@ impl Num {
     }
 
     pub(super) fn get(self, view: &[u8], at: usize) -> u64 {
-        (self.raw(view, at) & self.mask()) >> self.shift
+        let stored = (self.raw(view, at) & self.mask()) >> self.shift;
+        if self.bcd { from_bcd(stored) } else { stored }
+    }
+
+    /// Whether what is stored is decimal digits (always, for a plain number).
+    pub(super) fn digits(self, view: &[u8], at: usize) -> bool {
+        !self.bcd || (0..self.bytes * 2).all(|n| self.raw(view, at) >> (4 * n) & 0xF <= 9)
     }
 
     /// `value` must fit; a field's range guarantees it.
     pub(super) fn set(self, view: &mut [u8], at: usize, value: u64) {
+        let value = if self.bcd { to_bcd(value) } else { value };
         let raw = self.raw(view, at) & !self.mask() | (value << self.shift) & self.mask();
         for index in 0..self.bytes {
             let place = if self.big {
@@ -234,6 +280,21 @@ impl Num {
             view[at + place] = (raw >> (8 * index)) as u8;
         }
     }
+}
+
+fn from_bcd(stored: u64) -> u64 {
+    (0..16)
+        .rev()
+        .fold(0, |sum, n| sum * 10 + (stored >> (4 * n) & 0xF))
+}
+
+fn to_bcd(mut value: u64) -> u64 {
+    let mut out = 0;
+    for n in 0..16 {
+        out |= (value % 10) << (4 * n);
+        value /= 10;
+    }
+    out
 }
 
 pub(super) type Options = &'static [(u64, &'static str)];
@@ -332,9 +393,9 @@ pub(super) struct Definition {
     pub info: FormatInfo,
     pub store: Store,
     /// The slots whose marker is present, whatever their checksums say.
-    pub slots: fn(&[u8]) -> Vec<Slot>,
-    pub sums: fn(&[u8], &Slot) -> Vec<Sum>,
-    pub copies: fn(&Slot) -> Vec<Copy>,
+    pub slots: Slots,
+    pub sums: Sums,
+    pub copies: Copies,
     /// Values the game itself could have written.
     pub sane: fn(&[u8], &Slot) -> bool,
     /// Recognised, but not to be edited.
@@ -349,8 +410,226 @@ pub(super) struct Definition {
     pub partly: (&'static [&'static str], &'static str),
 }
 
-pub(super) fn no_copies(_: &Slot) -> Vec<Copy> {
-    Vec::new()
+/// Where a game's slots are and how a used one is recognised.
+pub(super) enum Slots {
+    Rule(SlotRule),
+    /// For a layout no rule describes.
+    Custom(fn(&[u8]) -> Vec<Slot>),
+}
+
+/// `count` slots, `stride` apart from offset 0. Offsets are from a slot's base.
+pub(super) struct SlotRule {
+    pub count: usize,
+    pub stride: usize,
+    /// The bytes that belong to a slot, checksum included.
+    pub span: (usize, usize),
+    /// Bytes the file has once, wherever slots are used (a game's name).
+    pub file_marker: Option<(usize, &'static [u8])>,
+    /// Bytes every slot place has, used or not: all must be there.
+    pub every: Option<(usize, &'static [u8])>,
+    /// Bytes a used slot has.
+    pub marker: Option<(usize, &'static [u8])>,
+    /// A number that is not zero in a used slot.
+    pub used: Option<(usize, Num)>,
+}
+
+impl SlotRule {
+    /// The usual numbering: `file1`, `File 1`.
+    pub(super) const fn files(count: usize, stride: usize, span: (usize, usize)) -> Self {
+        Self {
+            count,
+            stride,
+            span,
+            file_marker: None,
+            every: None,
+            marker: None,
+            used: None,
+        }
+    }
+
+    pub(super) const fn file_marker(mut self, at: usize, bytes: &'static [u8]) -> Self {
+        self.file_marker = Some((at, bytes));
+        self
+    }
+
+    pub(super) const fn every(mut self, at: usize, bytes: &'static [u8]) -> Self {
+        self.every = Some((at, bytes));
+        self
+    }
+
+    pub(super) const fn marker(mut self, at: usize, bytes: &'static [u8]) -> Self {
+        self.marker = Some((at, bytes));
+        self
+    }
+
+    pub(super) const fn used(mut self, at: usize, num: Num) -> Self {
+        self.used = Some((at, num));
+        self
+    }
+
+    fn find(&self, view: &[u8]) -> Vec<Slot> {
+        let has = |at: usize, bytes: &[u8]| view.get(at..at + bytes.len()) == Some(bytes);
+        let bases = || (0..self.count).map(|n| (n, n * self.stride));
+        let file = self.file_marker.is_none_or(|(at, bytes)| has(at, bytes));
+        let every = |(at, bytes): (usize, &[u8])| bases().all(|(_, base)| has(base + at, bytes));
+        if !file || !self.every.is_none_or(every) {
+            return Vec::new();
+        }
+        bases()
+            .filter(|(_, base)| {
+                self.marker.is_none_or(|(at, bytes)| has(base + at, bytes))
+                    && self
+                        .used
+                        .is_none_or(|(at, num)| num.get(view, base + at) != 0)
+            })
+            .map(|(n, base)| Slot {
+                key: format!("file{}", n + 1),
+                name: format!("File {}", n + 1),
+                base,
+                range: base + self.span.0..base + self.span.1,
+            })
+            .collect()
+    }
+}
+
+impl Slots {
+    pub(super) fn find(&self, view: &[u8]) -> Vec<Slot> {
+        match self {
+            Self::Rule(rule) => rule.find(view),
+            Self::Custom(find) => find(view),
+        }
+    }
+}
+
+/// How a game checks a slot.
+pub(super) enum Sums {
+    None,
+    Rule(&'static [SumRule]),
+    Custom(fn(&[u8], &Slot) -> Vec<Sum>),
+}
+
+/// One stored checksum. Offsets are from the slot's base.
+pub(super) struct SumRule {
+    pub name: &'static str,
+    pub at: SumAt,
+    /// The bytes it covers.
+    pub over: (usize, usize),
+    /// Bytes inside `over` counted as zero (the checksums themselves).
+    pub gap: (usize, usize),
+    pub algorithm: Algorithm,
+}
+
+/// Where a checksum is kept.
+#[derive(Clone, Copy)]
+pub(super) enum SumAt {
+    /// At this offset from the slot's base.
+    Slot(usize),
+    /// In a table of every slot's checksum at `start`, for slots `stride`
+    /// apart from offset 0.
+    Table { start: usize, stride: usize },
+}
+
+/// The checksum algorithms games share. Results are stored little-endian.
+#[derive(Clone, Copy)]
+pub(super) enum Algorithm {
+    /// 8-bit sum of the bytes.
+    Bytes8,
+    /// 16-bit sum of the bytes, starting from `start`.
+    Bytes16 { start: u16 },
+    /// 16-bit sum of little-endian 16-bit words.
+    Words16,
+    /// The 16-bit sum of the words above, and their exclusive-or below.
+    AddXor32,
+    /// 32-bit sum of little-endian 32-bit words, starting from `start`, and
+    /// inverted when `invert`.
+    Words32 { start: u32, invert: bool },
+}
+
+impl Algorithm {
+    pub(super) fn of(self, bytes: &[u8]) -> Vec<u8> {
+        let words = || {
+            bytes
+                .chunks_exact(2)
+                .map(|word| u16::from_le_bytes([word[0], word[1]]))
+        };
+        match self {
+            Self::Words32 { start, invert } => {
+                let sum = bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                    .fold(start, u32::wrapping_add);
+                if invert { !sum } else { sum }.to_le_bytes().to_vec()
+            }
+            Self::Bytes8 => vec![bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))],
+            Self::Bytes16 { start } => bytes
+                .iter()
+                .fold(start, |sum, byte| sum.wrapping_add(u16::from(*byte)))
+                .to_le_bytes()
+                .to_vec(),
+            Self::Words16 => words()
+                .fold(0u16, |sum, word| sum.wrapping_add(word))
+                .to_le_bytes()
+                .to_vec(),
+            Self::AddXor32 => {
+                let (sum, mix) = words().fold((0u16, 0u16), |(sum, mix), word| {
+                    (sum.wrapping_add(word), mix ^ word)
+                });
+                (u32::from(sum) << 16 | u32::from(mix))
+                    .to_le_bytes()
+                    .to_vec()
+            }
+        }
+    }
+}
+
+impl Sums {
+    pub(super) fn of(&self, view: &[u8], slot: &Slot) -> Vec<Sum> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Rule(rules) => rules
+                .iter()
+                .map(|rule| {
+                    let mut over = view[slot.base + rule.over.0..slot.base + rule.over.1].to_vec();
+                    let gap = (rule.gap.0.max(rule.over.0), rule.gap.1.min(rule.over.1));
+                    if gap.0 < gap.1 {
+                        over[gap.0 - rule.over.0..gap.1 - rule.over.0].fill(0);
+                    }
+                    let expected = rule.algorithm.of(&over);
+                    let at = match rule.at {
+                        SumAt::Slot(at) => slot.base + at,
+                        SumAt::Table { start, stride } => {
+                            start + slot.base / stride * expected.len()
+                        }
+                    };
+                    Sum::new(rule.name, at, &expected)
+                })
+                .collect(),
+            Self::Custom(sums) => sums(view, slot),
+        }
+    }
+}
+
+/// A second copy the game keeps of each slot.
+pub(super) enum Copies {
+    None,
+    /// The whole slot again, `offset` bytes after it.
+    Whole(usize),
+    /// Given the save as it was before the edit, so a rule may follow a copy
+    /// only where it is alike.
+    Custom(fn(&[u8], &Slot) -> Vec<Copy>),
+}
+
+impl Copies {
+    pub(super) fn of(&self, view: &[u8], slot: &Slot) -> Vec<Copy> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Whole(offset) => vec![Copy {
+                from: slot.range.clone(),
+                to: slot.range.start + offset,
+            }],
+            Self::Custom(copies) => copies(view, slot),
+        }
+    }
 }
 pub(super) fn any_values(_: &[u8], _: &Slot) -> bool {
     true
@@ -369,18 +648,18 @@ impl Definition {
     fn find(&self, file: &[u8]) -> Option<Found> {
         self.store.places(file.len()).into_iter().find_map(|place| {
             let view = place.read(file);
-            let slots = (self.slots)(&view);
+            let slots = self.slots.find(&view);
             (!slots.is_empty()).then_some(Found { place, view, slots })
         })
     }
 
     fn good(&self, view: &[u8], slot: &Slot) -> bool {
-        (self.sums)(view, slot).iter().all(|sum| sum.ok(view))
+        self.sums.of(view, slot).iter().all(|sum| sum.ok(view))
     }
 
     /// Whether the game would put this slot right from its second copy.
     fn copy_is_good(&self, view: &[u8], slot: &Slot) -> bool {
-        let copies = (self.copies)(slot);
+        let copies = self.copies.of(view, slot);
         if copies.is_empty() {
             return false;
         }
@@ -388,7 +667,7 @@ impl Definition {
         for copy in &copies {
             restored.copy_within(copy.to..copy.to + copy.from.len(), copy.from.start);
         }
-        (self.slots)(&restored).contains(slot) && self.good(&restored, slot)
+        self.slots.find(&restored).contains(slot) && self.good(&restored, slot)
     }
 
     /// Every value of `slot`: its field id, its item, and where it is based.
@@ -562,7 +841,7 @@ impl SaveFormat for Definition {
                 .fold(0u64, |sum, byte| sum << 8 | u64::from(*byte))
         };
         let of = |slot: &Slot| {
-            let sums = (self.sums)(&view, slot).into_iter();
+            let sums = self.sums.of(&view, slot).into_iter();
             sums.map(|sum| Checksum {
                 name: format!("{}: {}", slot.name, sum.name),
                 stored: value(&view[sum.at..sum.at + sum.expected.len()]),
@@ -579,18 +858,24 @@ impl SaveFormat for Definition {
         };
         let mut view = before.place.read(file);
         for slot in &before.slots {
-            for sum in (self.sums)(&view, slot) {
+            for sum in self.sums.of(&view, slot) {
                 put(&mut view, sum.at, &sum.expected);
             }
             // The parts of a second copy belong together (a header holds the
             // checksum of its data), so all of them follow or none does.
-            let copies = (self.copies)(slot);
+            let copies = self.copies.of(&before.view, slot);
             let matched = copies.iter().all(|copy| {
                 before.view[copy.from.clone()] == before.view[copy.to..copy.to + copy.from.len()]
             });
             if matched {
                 for copy in copies {
                     view.copy_within(copy.from, copy.to);
+                }
+                // Checksums a custom rule takes from the copies (as Wario
+                // Land II's mirrors do) are put again now that they are the
+                // slot's bytes again.
+                for sum in self.sums.of(&view, slot) {
+                    put(&mut view, sum.at, &sum.expected);
                 }
             }
         }
@@ -603,10 +888,10 @@ impl SaveFormat for Definition {
         };
         let of = |slot: &Slot| {
             let mut ranges = vec![slot.range.clone()];
-            for sum in (self.sums)(&found.view, slot) {
+            for sum in self.sums.of(&found.view, slot) {
                 ranges.push(sum.at..sum.at + sum.expected.len());
             }
-            for copy in (self.copies)(slot) {
+            for copy in self.copies.of(&found.view, slot) {
                 ranges.push(copy.to..copy.to + copy.from.len());
             }
             ranges
