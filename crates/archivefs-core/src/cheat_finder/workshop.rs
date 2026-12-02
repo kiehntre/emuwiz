@@ -117,8 +117,8 @@ pub struct Workshop {
     /// configuration and the library database; failing to read either
     /// refuses the export).
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
-    /// W8: where RetroArch keeps cheat files and its own gambatte core.
-    retroarch: fn() -> Result<RetroArchTarget, String>,
+    /// W8: where RetroArch keeps cheat files and its own core.
+    retroarch: fn(&'static native_export::ExportRule) -> Result<RetroArchTarget, String>,
     /// W8.1: no running RetroArch could touch this cheat folder.
     retroarch_idle: fn(&Path) -> Result<(), String>,
     /// §9.3: the running core's fingerprint (SHA-256 hex), when known; a
@@ -219,14 +219,14 @@ fn ok(text: String, json: serde_json::Value) -> Result<Reply, String> {
 
 /// W8: a core file's SHA-256 (hex), read once, at most 64 MiB.
 fn file_sha(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("RetroArch's core could not be read: {e}"))?;
     if !meta.is_file() || meta.len() > 64 << 20 {
-        return Err("RetroArch's Gambatte core is not a plain file of a usable size".into());
+        return Err("RetroArch's core is not a plain file of a usable size".into());
     }
     std::fs::read(path)
         .map(|b| native_export::sha_hex(&b))
-        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))
+        .map_err(|e| format!("RetroArch's core could not be read: {e}"))
 }
 
 /// A refusal: nothing was sent, the session goes on.
@@ -2139,19 +2139,19 @@ impl Workshop {
     /// applied.
     fn retroarch_cht(&mut self, step: ChtStep) -> Result<Reply, String> {
         const EV: &str = "retroarch_cht";
-        if self.profile_id != native_export::GAME_BOY_PROFILE {
+        let Some(rule) = native_export::rule_for(self.profile_id) else {
             return refused(
                 EV,
-                "RetroArch cheat files are made for original Game Boy games (gambatte) only, for now",
+                "RetroArch cheat files are made for original Game Boy, Mega Drive, SNES, PC Engine, \
+                 Master System and Game Gear games only, for now",
             );
-        }
-        let mut head = [0u8; 0x150];
-        let original = std::fs::File::open(&self.content)
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-            .is_ok()
-            && super::write::content_is_original_game_boy(&head);
-        if !original {
-            return refused(EV, "this game file is not an original Game Boy game");
+        };
+        if !rule.allows(&self.content) {
+            return refused(
+                EV,
+                "this game file is not a plain game of this machine (for the Game Boy: an \
+                 original Game Boy game)",
+            );
         }
         let (store, key) = match self.store() {
             Ok(s) => s,
@@ -2161,7 +2161,7 @@ impl Workshop {
             Ok(c) => c,
             Err(why) => return refused(EV, &why),
         };
-        let target = match (self.retroarch)() {
+        let target = match (self.retroarch)(rule) {
             Ok(t) => t,
             Err(why) => return refused(EV, &why),
         };
@@ -2171,7 +2171,7 @@ impl Workshop {
             None => {
                 return refused(
                     EV,
-                    "RetroArch's own Gambatte core was not found, so the cheats cannot be \
+                    "RetroArch's own core for this machine was not found, so the cheats cannot be \
                      checked against it",
                 );
             }
@@ -2569,7 +2569,7 @@ mod tests {
         Ok(Vec::new())
     }
 
-    fn no_retroarch() -> Result<RetroArchTarget, String> {
+    fn no_retroarch(_: &'static native_export::ExportRule) -> Result<RetroArchTarget, String> {
         Err("no RetroArch in this test".into())
     }
 
@@ -3271,7 +3271,7 @@ mod tests {
 
     static RA_TARGET: std::sync::Mutex<Option<RetroArchTarget>> = std::sync::Mutex::new(None);
 
-    fn test_retroarch() -> Result<RetroArchTarget, String> {
+    fn test_retroarch(_: &'static native_export::ExportRule) -> Result<RetroArchTarget, String> {
         RA_TARGET
             .lock()
             .unwrap()
@@ -3306,6 +3306,7 @@ mod tests {
         let root = d.path().join("ra-cheats");
         std::fs::create_dir_all(&root).unwrap();
         *RA_TARGET.lock().unwrap() = Some(RetroArchTarget {
+            rule: native_export::rule_for(native_export::GAME_BOY_PROFILE).unwrap(),
             cheat_root: root.clone(),
             core_file: Some(core),
         });

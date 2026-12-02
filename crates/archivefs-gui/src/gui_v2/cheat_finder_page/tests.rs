@@ -137,7 +137,7 @@ fn the_profile_comes_from_the_launched_core_and_is_never_better_than_it() {
         Availability::NotSupported { .. }
     ));
     assert_eq!(
-        Availability::for_launch(&core("snes9x"), &[]),
+        Availability::for_launch(&core("nestopia"), &[]),
         Availability::NoProfile
     );
 }
@@ -850,6 +850,24 @@ fn reply(json: serde_json::Value) -> Reply {
         text: json["text"].as_str().unwrap_or("finder words").to_string(),
         json,
     }
+}
+
+/// Found live (Sonic, 2026-12-02): after "Keep playing" the change panel was
+/// still drawn and "Yes, it changed" did nothing. It is now only where its
+/// clicks work, and comes back on the next Result screen.
+#[test]
+fn the_change_panel_is_only_where_its_clicks_work() {
+    let mut page = result_with_one_place(json!({"available": true}));
+    assert!(page.workshop_shown());
+    assert_eq!(
+        page.act(Action::KeepPlaying),
+        Some(Effect::Send(Command::Play))
+    );
+    page.on_event(answer(3, ok("play")));
+    assert_eq!(page.screen, Screen::Playing);
+    assert!(page.workshop_open(), "the session may still write");
+    assert!(!page.workshop_shown(), "but the panel is not drawn here");
+    assert_eq!(page.act(Action::Seen(Seen::Yes)), None);
 }
 
 #[test]

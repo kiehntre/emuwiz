@@ -318,6 +318,7 @@ fn is_core_file_name(name: &str, core_file: &str) -> bool {
 pub fn stdin_options(profile: &Profile, blind: bool) -> StdinOptions {
     let mut options = StdinOptions::new(profile.core_file, profile.discovery);
     options.input_polling = profile.input_polling;
+    options.core_ram = super::core_ram::binding(profile.id);
     if blind {
         options.frame_witness = None;
         options.witness_search = None;

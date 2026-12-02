@@ -93,7 +93,9 @@ impl App {
         if !kept {
             // Once per opening, read only.
             let availability = match self.finder_launch(ui.ctx(), game_id) {
-                Ok(paths) => Availability::for_launch(&paths.core, &game_head(&paths.content)),
+                Ok(paths) => {
+                    Availability::for_game(&paths.core, &paths.content, &game_head(&paths.content))
+                }
                 Err(why) => Availability::CannotLaunch(why),
             };
             if let Err(other) = self.mods.open_finder_page(game_id, || availability) {
@@ -339,7 +341,8 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             ui.label(
                 "A separate game window will open. It uses a temporary copy: your real saves \
                  and settings are not used or changed. Searching only reads memory; a value \
-                 changes only when you choose Set value (Spectrum 48K, and games for the original Game Boy).",
+                 changes only when you choose Set value, on machines that allow it (the \
+                 line above says whether this one does).",
             );
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
@@ -522,7 +525,10 @@ fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Actio
     }
     ui.label("Games often store pictures as \"what you see + 1\" or \"minus 1\".");
     ui.label(LIKELY_MATCH);
-    workshop(ui, page, click);
+    // Only where its clicks are handled (see FinderPage::workshop_shown).
+    if matches!(page.screen, Screen::Result | Screen::Play) {
+        workshop(ui, page, click);
+    }
     if page.running() && !page.waiting && primary(ui, "Finish and close the game") {
         click(Action::Close);
     }

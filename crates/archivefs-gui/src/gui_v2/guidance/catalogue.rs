@@ -697,10 +697,10 @@ pub(crate) static CATALOGUE: &[GuidanceScript] = &[
         requires: &[K::CheatFinderReadOnly],
         priority: 50,
         mascot: M::Helpful,
-        quick: "Cheat Finder's search only reads this game's memory, in a separate game window with a temporary copy. It helps you find where the game keeps a number, such as lives. On a Spectrum 48K or an original Game Boy game you can then change one value, only when you choose to. It does not change your game file or your saves.",
+        quick: "Cheat Finder's search only reads this game's memory, in a separate game window with a temporary copy. It helps you find where the game keeps a number, such as lives. On a Spectrum 48K, an original Game Boy game, or a plain Mega Drive, SNES, PC Engine, Master System or Game Gear cartridge you can then change one value, only when you choose to. It does not change your game file or your saves.",
         minimal: Some("Searching only reads memory. Your game file and saves are not changed."),
         explain: Some(
-            "A place found here is a candidate, not a cheat: it shows where a number seemed to be kept in this session. On a Spectrum 48K or an original Game Boy game you can change it once, while paused, to prove it; anything changed is put back before the game closes. Holding (freezing) a value is not offered yet.",
+            "A place found here is a candidate, not a cheat: it shows where a number seemed to be kept in this session. On a Spectrum 48K, an original Game Boy game, or a plain Mega Drive, SNES, PC Engine, Master System or Game Gear cartridge you can change it, while paused, to prove it, or hold it at a value; anything changed is put back before the game closes.",
         ),
         technical: Some(
             "Technical details: the session uses its own temporary settings, saves and game copy. They are normally discarded once the session closes and cleanup succeeds; after an abnormal end, some may be kept as recovery evidence. Advanced details on the page show the session limits and frame counting.",
