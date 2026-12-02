@@ -563,7 +563,7 @@ fn build(
 fn apply_session(index: &mut EditionIndex, session: &HashSet<i64>) {
     for game in session {
         if let Some(at) = index.work_index(*game)
-            && index.works[at].kind == WorkKind::Suggested
+            && index.works[at].kind.session_choice_only()
         {
             // A version whose files went missing is never the one shown.
             let work = &index.works[at];
@@ -692,6 +692,8 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         "Chosen · "
     } else if work.kind == WorkKind::Suggested {
         "Suggested · "
+    } else if work.kind == WorkKind::SameSerial {
+        "Same serial · "
     } else if work.by_name() > 0 {
         "Some by name · "
     } else {
@@ -1248,7 +1250,7 @@ impl App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let can = match work.kind {
-                            WorkKind::Suggested => Ok(()),
+                            kind if kind.session_choice_only() => Ok(()),
                             _ => preferences::pin_for(work, at).map(|_| ()),
                         };
                         if edition.playability != Playability::Unavailable
@@ -1261,8 +1263,8 @@ impl App {
                             );
                             let button = match can {
                                 Err(why) => button.on_disabled_hover_text(why),
-                                Ok(()) if work.kind == WorkKind::Suggested => button
-                                    .on_hover_text("Until you close EmuWiz: suggested groups are not saved"),
+                                Ok(()) if work.kind.session_choice_only() => button
+                                    .on_hover_text("Until you close EmuWiz: this group's choice is not saved"),
                                 Ok(()) => button,
                             };
                             if button.clicked() {
@@ -1332,7 +1334,7 @@ impl App {
                 Ok((work, edition)) => {
                     self.one_per_game.change_pin(work, Some(edition), ui.ctx());
                 }
-                Err(_) if work.kind == WorkKind::Suggested => {
+                Err(_) if work.kind.session_choice_only() => {
                     let game = work.editions[at].first_game();
                     self.one_per_game
                         .change_session(work_at, Some(game), ui.ctx());

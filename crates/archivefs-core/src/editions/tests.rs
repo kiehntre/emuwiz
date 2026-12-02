@@ -2337,30 +2337,31 @@ fn name_suggestions_do_not_split_a_same_serial_release() {
 }
 
 #[test]
-fn different_checked_contents_with_one_serial_are_never_copies() {
-    let mut rev_a = verified(1, "PSX", "c", "Game (USA)");
-    rev_a.verified_serials = vec!["SLUS-00001".into()];
-    let mut rev_b = verified(2, "PSX", "c", "Game (USA) (Rev 1)");
-    rev_b.verified_serials = vec!["SLUS-00001".into()];
-    let mut copy_of_b = verified(3, "PSX", "c", "Game (USA) (Rev 1)");
-    copy_of_b.verified_serials = vec!["SLUS-00001".into()];
-    let index = index_with(
-        &[rev_a, rev_b, copy_of_b],
-        &evidence(&[]),
-        Options::default(),
+fn catalogue_checked_files_are_never_grouped_by_serial() {
+    // TOSEC-style checked discs of one set (different hashes, one serial,
+    // a catalogue that publishes no links) keep their catalogue handling:
+    // the serial pass never joins or splits them.
+    let mut disc1 = verified(1, "PSX", "c", "Game (Disc 1)");
+    disc1.verified_serials = vec!["SLUS-00001".into()];
+    let mut disc2 = verified(2, "PSX", "c", "Game (Disc 2)");
+    disc2.verified_serials = vec!["SLUS-00001".into()];
+    let mut rev1 = verified(3, "PSX", "c", "Game (Rev 1)");
+    rev1.verified_serials = vec!["SLUS-00001".into()];
+    let index = index_with(&[disc1, disc2, rev1], &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+    assert!(
+        index
+            .works
+            .iter()
+            .flat_map(|work| work.editions.iter().flat_map(|edition| &edition.files))
+            .all(|file| file.evidence != FileEvidence::SameSerial)
     );
-    let works = same_serial_works(&index);
-    assert_eq!(works.len(), 1);
-    assert_eq!(
-        works[0].editions.len(),
-        2,
-        "different checked contents stay apart"
-    );
-    let mut sizes: Vec<usize> = works[0]
-        .editions
-        .iter()
-        .map(|edition| edition.files.len())
-        .collect();
-    sizes.sort();
-    assert_eq!(sizes, vec![1, 2], "identical checked contents are copies");
+}
+
+#[test]
+fn same_serial_groups_take_session_choices_like_suggestions() {
+    assert!(WorkKind::SameSerial.session_choice_only());
+    assert!(WorkKind::Suggested.session_choice_only());
+    assert!(!WorkKind::Catalogue.session_choice_only());
+    assert!(!WorkKind::Arcade.session_choice_only());
 }

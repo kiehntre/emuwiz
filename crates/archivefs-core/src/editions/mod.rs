@@ -201,6 +201,14 @@ pub enum WorkKind {
     Suggested,
 }
 
+impl WorkKind {
+    /// Groups whose choice holds only until EmuWiz closes: they have no
+    /// catalogue reference to save a choice against.
+    pub fn session_choice_only(self) -> bool {
+        matches!(self, Self::Suggested | Self::SameSerial)
+    }
+}
+
 /// How EmuWiz knows what one file is. Never added into one "verified" total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FileEvidence {
@@ -1212,12 +1220,15 @@ fn known_different(left: &GameInput, right: &GameInput) -> bool {
     disjoint(sums(left), sums(right)) || disjoint(serials(left), serials(right))
 }
 
-/// Files that are still on their own, on one system, and read exactly one
-/// and the same serial from their own content: one release, its copies.
-/// Runs after every catalogue and arcade placement, so it never moves a file
-/// those placed, and before name suggestions, which only see what is left.
-/// A file with several serials (a disc set, or evidence
-/// that disagrees) is left alone. Contents are not compared.
+/// Files that are still on their own, have no catalogue check, are on one
+/// system and read exactly one and the same serial from their own content:
+/// one release. Editions are the serial plus the file's own revision and
+/// region facts; a disc number is a part. Runs after every catalogue and
+/// arcade placement, so it never moves a file those placed, and before name
+/// suggestions, which only see what is left. A checked file, or one with
+/// several serials (a disc set, or evidence that disagrees), is left alone.
+/// Contents are not compared. Choices here hold only for the session
+/// ([`WorkKind::session_choice_only`]).
 fn place_same_serial<'a>(
     unplaced: Vec<(&'a GameInput, Alone)>,
     drafts: &mut BTreeMap<String, Draft<'a>>,
@@ -1226,11 +1237,15 @@ fn place_same_serial<'a>(
     let mut left = Vec::new();
     for (game, reason) in unplaced {
         match (game.platform.as_deref(), game.verified_serials.as_slice()) {
+            // Only files with no catalogue check: a checked file belongs to
+            // its catalogue's grouping (or stays alone), never to this one.
             (Some(platform), [serial])
-                if !matches!(
-                    reason,
-                    Alone::NoPlatform | Alone::ArcadeNotAudited | Alone::ArcadeNotAGame
-                ) && !serial.trim().is_empty() =>
+                if game.verified.is_empty()
+                    && !matches!(
+                        reason,
+                        Alone::NoPlatform | Alone::ArcadeNotAudited | Alone::ArcadeNotAGame
+                    )
+                    && !serial.trim().is_empty() =>
             {
                 by_serial
                     .entry((platform.to_string(), serial.trim().to_string()))
@@ -1265,18 +1280,8 @@ fn place_same_serial<'a>(
                 .release_qualifiers
                 .iter()
                 .partition(|qualifier| qualifier.starts_with("DolphinDiscNumber="));
-            // Files whose checked contents differ are never copies, whatever
-            // their serial says (as in `known_different`): checked hashes
-            // join the key, so only identical checked contents share it.
-            let checked: BTreeSet<String> = game
-                .verified
-                .iter()
-                .filter_map(|entry| entry.sha1.as_deref())
-                .map(|sha1| format!("sha1:{}", sha1.to_ascii_lowercase()))
-                .collect();
             let edition = std::iter::once(serial.as_str())
                 .chain(others.into_iter().map(String::as_str))
-                .chain(checked.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("\u{0}");
             let part = std::iter::once(edition.as_str())
