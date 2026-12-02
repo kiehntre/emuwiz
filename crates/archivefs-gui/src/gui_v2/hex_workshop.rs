@@ -12,16 +12,19 @@ use archivefs_core::hex_workshop::checksums::{self, Checksums};
 use archivefs_core::hex_workshop::document::{HexDocument, MAX_DOCUMENT_BYTES};
 use archivefs_core::hex_workshop::input::parse_bytes;
 use archivefs_core::hex_workshop::patch_export::PatchKind;
+use archivefs_core::hex_workshop::summary::{DiffSummary, MAX_MARKED_ROWS, summarise};
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::save_editor::diff;
 use eframe::egui;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 enum Outcome {
     Opened(Result<(Box<HexDocument>, Checksums), String>),
     Compared(PathBuf, Result<Vec<u8>, String>),
-    Wrote(Result<String, String>),
+    /// The revision that was written, and how it went.
+    Wrote(u64, Result<String, String>),
     Summed(Checksums),
 }
 
@@ -42,6 +45,14 @@ pub(super) struct State {
     message: Option<(bool, String)>,
     /// Fixed trusted roots (tests); otherwise read from the configuration.
     trusted: Option<TrustedRoots>,
+    /// Bumped by every change to the working copy and by opening a file.
+    revision: u64,
+    /// The revision last written out as a copy or a patch.
+    kept: Option<u64>,
+    /// How the working copy differs from the original, for `revision`.
+    changes: Option<(u64, Arc<DiffSummary>)>,
+    /// How it differs from the compared file, for `revision`.
+    comparison: Option<(u64, Arc<DiffSummary>)>,
 }
 
 /// Library folders a symbolic link may lead into, as configured.
@@ -89,17 +100,24 @@ impl State {
             Outcome::Opened(Ok((document, sums))) => {
                 self.document = Some(document);
                 self.original_sums = Some(sums);
-                self.working_sums = None;
                 self.compared = None;
+                self.kept = None;
+                self.edited();
                 self.scroll_to = Some(0);
                 self.message = None;
             }
             Outcome::Opened(Err(why)) => self.message = Some((false, why)),
-            Outcome::Compared(path, Ok(bytes)) => self.compared = Some((path, bytes)),
+            Outcome::Compared(path, Ok(bytes)) => {
+                self.compared = Some((path, bytes));
+                self.comparison = None;
+            }
             Outcome::Compared(_, Err(why)) => self.message = Some((false, why)),
-            Outcome::Wrote(result) => {
+            Outcome::Wrote(revision, result) => {
                 self.message = Some(match result {
-                    Ok(done) => (true, done),
+                    Ok(done) => {
+                        self.kept = Some(revision);
+                        (true, done)
+                    }
                     Err(why) => (false, why),
                 })
             }
@@ -146,12 +164,14 @@ impl State {
         let Some(document) = self.document.clone() else {
             return;
         };
+        let revision = self.revision;
         self.start(ctx, "Writing a new file…", move || {
             let result = match patch {
                 Some(kind) => document.export_patch(kind, &destination),
                 None => document.save_copy(&destination),
             };
             Outcome::Wrote(
+                revision,
                 result
                     .map(|()| format!("Created {}.", destination.display()))
                     .map_err(|error| format!("Nothing was written: {error}.")),
@@ -175,7 +195,7 @@ impl State {
         };
         match document.set_bytes(offset, &bytes) {
             Ok(()) => {
-                self.working_sums = None;
+                self.edited();
                 self.scroll_to = Some(offset / diff::ROW);
                 self.message = None;
             }
@@ -185,6 +205,40 @@ impl State {
 
     fn modified(&self) -> bool {
         self.document.as_ref().is_some_and(|d| d.is_modified())
+    }
+
+    /// Changes not yet written out as a copy or a patch.
+    fn unsaved(&self) -> bool {
+        self.modified() && self.kept != Some(self.revision)
+    }
+
+    fn edited(&mut self) {
+        self.revision += 1;
+        self.working_sums = None;
+    }
+
+    /// Worked out once per revision, never per frame.
+    fn changes(&mut self) -> Option<Arc<DiffSummary>> {
+        let document = self.document.as_ref()?;
+        if self.changes.as_ref().map(|(revision, _)| *revision) != Some(self.revision) {
+            let summary = summarise(document.original(), document.working());
+            self.changes = Some((self.revision, Arc::new(summary)));
+        }
+        self.changes
+            .as_ref()
+            .map(|(_, summary)| Arc::clone(summary))
+    }
+
+    fn comparison(&mut self) -> Option<Arc<DiffSummary>> {
+        let document = self.document.as_ref()?;
+        let (_, other) = self.compared.as_ref()?;
+        if self.comparison.as_ref().map(|(revision, _)| *revision) != Some(self.revision) {
+            let summary = summarise(document.working(), other);
+            self.comparison = Some((self.revision, Arc::new(summary)));
+        }
+        self.comparison
+            .as_ref()
+            .map(|(_, summary)| Arc::clone(summary))
     }
 }
 
@@ -204,13 +258,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let mut open = None;
     let mut compare = None;
     ui.horizontal_wrapped(|ui| {
-        let can_open = idle && !state.modified();
+        let can_open = idle && !state.unsaved();
         if action_button(ui, "Open a file…", ActionStyle::Primary, can_open).clicked() {
             open = rfd::FileDialog::new()
                 .set_title("Choose a file to look at")
                 .pick_file();
         }
-        if state.modified() {
+        if state.unsaved() {
             ui.label("Save a copy, export a patch or revert before opening another file.");
         }
         if let Some(busy) = state.busy {
@@ -237,11 +291,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     if let Some(path) = open {
         state.open(&ctx, path);
     }
+    let (Some(changes), comparison) = (state.changes(), state.comparison()) else {
+        return;
+    };
     let Some(document) = state.document.as_deref() else {
         return;
     };
-    let ranges = document.changed_ranges();
-    let changed: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+    let changed = changes.bytes;
     card(ui, |ui| {
         if let Some(source) = document.source() {
             ui.strong(source.display().to_string());
@@ -253,7 +309,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             } else {
                 status_badge(
                     ui,
-                    format!("{changed} byte(s) changed in {} place(s)", ranges.len()),
+                    format!("{changed} byte(s) changed in {} place(s)", changes.places),
                     StatusTone::Warning,
                 );
             }
@@ -287,12 +343,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             }
         });
         ui.label("Changed rows are highlighted. The original file is never changed.");
-        let marked = diff::rows(&ranges);
+        if changes.rows_truncated {
+            ui.label(format!(
+                "Only the first {MAX_MARKED_ROWS} changed rows are highlighted."
+            ));
+        }
         super::hex_view::rows(
             ui,
             document.working(),
             "hex_workshop_rows",
-            &marked,
+            &changes.rows,
             state.scroll_to,
         );
     });
@@ -335,27 +395,26 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         });
         ui.label("A copy or patch is always a new file; an existing file is never replaced.");
     });
-    if let Some((path, other)) = &state.compared {
+    if let (Some((path, other)), Some(comparison)) = (&state.compared, &comparison) {
         card(ui, |ui| {
-            let ranges = diff::ranges(document.working(), other);
-            let bytes: usize = ranges.iter().map(ExactSizeIterator::len).sum();
             ui.label(format!(
-                "Compared with {}: {bytes} byte(s) differ, in {} place(s).",
+                "Compared with {}: {} byte(s) differ, in {} place(s).",
                 path.display(),
-                ranges.len()
+                comparison.bytes,
+                comparison.places
             ));
-            let rows = diff::rows(&ranges);
+            let rows = &comparison.rows;
             ui.columns(2, |columns| {
                 columns[0].strong("This file");
                 super::hex_view::rows(
                     &mut columns[0],
                     document.working(),
                     "hex_workshop_left",
-                    &rows,
+                    rows,
                     None,
                 );
                 columns[1].strong("The other file");
-                super::hex_view::rows(&mut columns[1], other, "hex_workshop_right", &rows, None);
+                super::hex_view::rows(&mut columns[1], other, "hex_workshop_right", rows, None);
             });
         });
     }
@@ -391,16 +450,18 @@ impl Actions {
             state.set();
         }
         if self.undo
-            && let Some(document) = state.document.as_mut()
+            && state
+                .document
+                .as_mut()
+                .is_some_and(|document| document.undo())
         {
-            document.undo();
-            state.working_sums = None;
+            state.edited();
         }
         if self.revert
             && let Some(document) = state.document.as_mut()
         {
             document.revert_all();
-            state.working_sums = None;
+            state.edited();
         }
         if self.sums {
             state.sums(ctx);

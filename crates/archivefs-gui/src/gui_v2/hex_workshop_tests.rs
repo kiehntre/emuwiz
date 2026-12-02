@@ -153,3 +153,73 @@ fn compare_counts_differing_bytes() {
     let shown = visible(&mut scene);
     assert!(shown.contains("byte(s) differ, in 1 place(s)"), "{shown}");
 }
+
+/// Codex P2 on #627: after a copy or patch was written, "Open a file…"
+/// stayed disabled because the copy still differed from the original.
+#[test]
+fn writing_a_copy_or_patch_lets_another_file_be_opened() {
+    let mut scene = opened();
+    scene.state.offset = "0".into();
+    scene.state.bytes = "74".into();
+    scene.state.set();
+    assert!(scene.state.unsaved());
+    let ctx = scene.ctx.clone();
+    let taken = scene.file.clone();
+    scene.state.write(&ctx, taken, None);
+    wait(&mut scene);
+    assert!(
+        scene.state.unsaved(),
+        "a failed write keeps the changes unsaved"
+    );
+    let patch = scene.dir.path().join("first.bps");
+    scene.state.write(&ctx, patch, Some(PatchKind::Bps));
+    wait(&mut scene);
+    assert!(
+        !scene.state.unsaved(),
+        "the written revision counts as kept"
+    );
+    let shown = visible(&mut scene);
+    assert!(!shown.contains("before opening another file"), "{shown}");
+    scene.state.offset = "1".into();
+    scene.state.bytes = "48".into();
+    scene.state.set();
+    assert!(scene.state.unsaved(), "a later change is unsaved again");
+    assert!(scene.state.document.as_mut().unwrap().undo());
+    scene.state.edited();
+    assert!(scene.state.unsaved(), "Undo is a new revision too");
+}
+
+/// Codex P2 on #627: the differences were worked out again on every frame.
+#[test]
+fn differences_are_worked_out_once_per_change() {
+    let mut scene = opened();
+    let first = scene.state.changes().unwrap();
+    visible(&mut scene);
+    visible(&mut scene);
+    assert!(Arc::ptr_eq(&first, &scene.state.changes().unwrap()));
+    assert_eq!(first.bytes, 0);
+    scene.state.offset = "4".into();
+    scene.state.bytes = "51 55".into();
+    scene.state.set();
+    let after = scene.state.changes().unwrap();
+    assert!(!Arc::ptr_eq(&first, &after));
+    assert_eq!(
+        (after.bytes, after.places, after.rows.clone()),
+        (2, 1, vec![0])
+    );
+
+    let other = scene.dir.path().join("other.bin");
+    fs::write(&other, b"The quick brown fox jumps over the lazy cat").unwrap();
+    let ctx = scene.ctx.clone();
+    scene.state.compare_with(&ctx, other);
+    wait(&mut scene);
+    visible(&mut scene);
+    let compared = scene.state.comparison().unwrap();
+    visible(&mut scene);
+    assert!(Arc::ptr_eq(&compared, &scene.state.comparison().unwrap()));
+    assert_eq!((compared.bytes, compared.places), (5, 2));
+    scene.state.document.as_mut().unwrap().revert_all();
+    scene.state.edited();
+    let reverted = scene.state.comparison().unwrap();
+    assert_eq!((reverted.bytes, reverted.places), (3, 1));
+}
