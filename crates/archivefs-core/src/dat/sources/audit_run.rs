@@ -853,6 +853,45 @@ pub fn run_dat_audit_with_targets(
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
+    // A CHD CD image against a Redump catalogue: every track is hashed as
+    // Redump hashed its `.bin` and the disc is judged as a whole (see
+    // `dat::chd_track_audit`). Other catalogues identify a CHD by its header
+    // (step 3.5), never by these track hashes.
+    let mut chd_known = std::collections::BTreeMap::new();
+    if catalogue_ecosystem == Some(DatEcosystem::Redump) {
+        let chds: Vec<&PathBuf> = scan
+            .files
+            .iter()
+            .filter(|path| path.to_str().is_some() && is_chd_path(path))
+            .collect();
+        for (at, path) in chds.iter().enumerate() {
+            on_progress(DatAuditProgress::Hashing {
+                index: at + 1,
+                total: chds.len(),
+                file_name: file_name_of(path),
+            });
+            let judged = crate::dat::chd_track_audit::audit_chd_tracks(
+                path,
+                trusted,
+                &catalogue_games,
+                &index,
+                cancel,
+            )
+            .map_err(|_| DatAuditError::Cancelled)?;
+            let local_path = path.to_string_lossy().into_owned();
+            report.entries.push(AuditEntry {
+                local_path: local_path.clone(),
+                local_filename: file_name_of(path),
+                verdict: judged.verdict,
+            });
+            if let Some(hashes) = judged.hashes {
+                chd_known.insert(local_path, hashes);
+            }
+        }
+        if !chds.is_empty() {
+            report.summary = combined_summary(&report.entries);
+        }
+    }
     // `forcepacking="fileonly"` (see `DatPackingPolicy::FileOnly`): the
     // archive file itself is the hashed DAT item, already matched above
     // through `known`/`report` (loose-file evidence already includes each
@@ -1040,6 +1079,7 @@ pub fn run_dat_audit_with_targets(
                     hashes.header_removal = Some(header_match);
                 }
             }
+            known_hashes.extend(chd_known);
             known_hashes
         },
         loose_discs,

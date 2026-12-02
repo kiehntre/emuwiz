@@ -39,6 +39,7 @@ pub mod audit;
 pub mod authority;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
+pub mod chd_track_audit;
 pub mod classification;
 pub mod coverage;
 pub mod coverage_expectations;

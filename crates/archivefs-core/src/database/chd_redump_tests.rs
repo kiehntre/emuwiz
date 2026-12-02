@@ -1,0 +1,202 @@
+//! A CHD PlayStation disc against a Redump catalogue, end to end on a
+//! synthetic chdman fixture and a disposable database: scan -> audit (every
+//! track hashed as Redump hashed its `.bin`) -> saved identity -> freshness.
+use super::*;
+use crate::dat::chd_track_audit::TRACK_SHA1;
+use crate::dat::library_identity_summary::{DatProvenanceFreshness, LibraryItemHashes};
+use crate::dat::limits::DatLimits;
+use crate::dat::sources::DatSourceKind;
+use crate::dat::sources::audit_cache::AuditCacheConfig;
+use crate::dat::sources::audit_run::{DatAuditRequest, run_dat_audit_with_cache};
+use crate::safe_read::TrustedRoots;
+use std::sync::atomic::AtomicBool;
+
+const SOURCE: &str = "redump-psx";
+
+/// The two `.bin` files `redump-two-track.chd` was made from (see the
+/// fixture README): name, size, CRC32, SHA-1.
+const TRACKS: [(&str, u64, &str, &str); 2] = [
+    (
+        "Orbit (USA) (Track 1).bin",
+        17 * 2352,
+        "bf087800",
+        "d4328d4793fcda7bec74fc60d1673c4ff690e911",
+    ),
+    (
+        "Orbit (USA) (Track 2).bin",
+        20 * 2352,
+        "1f945bd7",
+        "f069e31530b95e014867af48b14ad8c7f6df0c4a",
+    ),
+];
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chd_cdrom/redump-two-track.chd")
+}
+
+/// A catalogue entry with a sheet and the given tracks.
+fn game(name: &str, tracks: &[(&str, u64, &str, &str)]) -> String {
+    let mut roms = format!(
+        r#"<rom name="{name}.cue" size="200" sha1="{}"/>"#,
+        "ab".repeat(20)
+    );
+    for (rom, size, crc, sha1) in tracks {
+        roms.push_str(&format!(
+            r#"<rom name="{rom}" size="{size}" crc="{crc}" sha1="{sha1}"/>"#
+        ));
+    }
+    format!(r#"<game name="{name}">{roms}</game>"#)
+}
+
+struct Library {
+    root: PathBuf,
+    chd: PathBuf,
+    database: Database,
+}
+
+fn library(catalogue: &str) -> Library {
+    let root = tempfile::tempdir().unwrap().keep();
+    let games = root.join("games").join("psx");
+    fs::create_dir_all(&games).unwrap();
+    let chd = games.join("Orbit (USA).chd");
+    fs::copy(fixture(), &chd).unwrap();
+    fs::write(
+        root.join("redump.dat"),
+        format!(
+            r#"<?xml version="1.0"?><datafile><header><name>Sony - PlayStation</name><version>2026-10-01</version><author>redump.org</author></header>{catalogue}</datafile>"#
+        ),
+    )
+    .unwrap();
+    let config = crate::Config {
+        configured_source_roots: Some(vec![root.join("games")]),
+        source_folders: vec![root.join("games")],
+        mount_root: root.join("mount"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    crate::scan_and_persist(&mut database, &config, "test").unwrap();
+    Library {
+        root,
+        chd,
+        database,
+    }
+}
+
+impl Library {
+    fn audit(&mut self) -> crate::dat::sources::audit_run::DatAuditOutcome {
+        let outcome = run_dat_audit_with_cache(
+            &DatAuditRequest {
+                source_id: SOURCE.into(),
+                source_display_name: "Redump PSX".into(),
+                dat_path: self.root.join("redump.dat"),
+                dat_kind: DatSourceKind::File,
+                scan_root: self.root.join("games"),
+                limits: DatLimits::default(),
+                policy: None,
+                platform: None,
+            },
+            &TrustedRoots::none(),
+            &AtomicBool::new(false),
+            &|_| {},
+            AuditCacheConfig::Disabled,
+        )
+        .unwrap();
+        self.database
+            .persist_library_dat_identities_from_audit(&outcome)
+            .unwrap();
+        outcome
+    }
+
+    fn summary(&self) -> Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary> {
+        let archive = self
+            .database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.absolute_path == self.chd)
+            .expect("the CHD is a library entry");
+        self.database
+            .library_dat_identity_summary_for_item(
+                archive.id,
+                SOURCE,
+                Some(&LibraryItemHashes {
+                    size_bytes: archive.size_bytes,
+                    ..Default::default()
+                }),
+                None,
+                true,
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_chd_whose_every_track_matches_redump_is_saved_verified_and_current() {
+    let mut lib = library(&game("Orbit (USA)", &TRACKS));
+    let outcome = lib.audit();
+    let entry = outcome
+        .report
+        .entries
+        .iter()
+        .find(|e| Path::new(&e.local_path) == lib.chd)
+        .expect("the CHD was audited");
+    assert_eq!(
+        entry.verdict,
+        crate::dat::audit::AuditVerdict::Exact {
+            game_name: "Orbit (USA)".into(),
+            rom_name: "Orbit (USA) (Track 1).bin".into(),
+            algorithm: TRACK_SHA1,
+        }
+    );
+    let summary = lib.summary().expect("an identity was saved for the CHD");
+    assert!(summary.is_verified(), "{summary:?}");
+    assert_eq!(
+        summary.provenance_freshness,
+        DatProvenanceFreshness::Current
+    );
+
+    // The same file, rewritten: the saved identity no longer describes it.
+    let bytes = fs::read(&lib.chd).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&lib.chd, bytes).unwrap();
+    let summary = lib.summary().unwrap();
+    assert_ne!(
+        summary.provenance_freshness,
+        DatProvenanceFreshness::Current
+    );
+}
+
+#[test]
+fn a_chd_is_not_verified_when_one_track_differs_or_is_missing() {
+    let mut wrong = TRACKS;
+    wrong[1].3 = "f069e31530b95e014867af48b14ad8c7f6df0c40";
+    let mut lib = library(&game("Orbit (USA)", &wrong));
+    lib.audit();
+    assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+
+    // A catalogue disc with a third track the CHD does not have.
+    let mut three = TRACKS.to_vec();
+    three.push(("Orbit (USA) (Track 3).bin", 2352, "00000000", "cd"));
+    let mut lib = library(&game("Orbit (USA)", &three));
+    lib.audit();
+    assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+}
+
+#[test]
+fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
+    let mut lib = library(&game("Orbit (USA)", &TRACKS));
+    let dat = lib.root.join("redump.dat");
+    let text = fs::read_to_string(&dat)
+        .unwrap()
+        .replace("redump.org", "someone");
+    fs::write(&dat, text).unwrap();
+    let outcome = lib.audit();
+    assert!(
+        !outcome
+            .report
+            .entries
+            .iter()
+            .any(|e| Path::new(&e.local_path) == lib.chd)
+    );
+}

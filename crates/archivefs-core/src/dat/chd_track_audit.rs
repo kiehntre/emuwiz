@@ -1,0 +1,170 @@
+//! A CHD CD image judged against a Redump-style catalogue, track by track.
+//!
+//! Redump lists a disc as one `.bin` per track (plus a `.cue`). A CHD holds
+//! the same sectors, so [`crate::chd_redump`] hashes each of its tracks as
+//! Redump hashed the `.bin`. A disc is identified only when every track of
+//! one catalogue entry matches and the CHD has no track that entry lacks;
+//! the `.cue` itself is text a CHD does not keep, so it is not compared.
+//!
+//! The saved hashes are those of the `.chd` file itself, so later freshness
+//! checks compare like with like; the fingerprint is taken before reading
+//! and checked again afterwards, so a file that changed meanwhile is not
+//! described.
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use crate::chd_redump::{
+    ChdRedumpError, ExpectedTrack, ObservedTrack, SubchannelState, TrackHashes,
+    TrackVerificationStatus, compare_track_sets, verify_chd_file_with,
+};
+use crate::dat::audit::AuditVerdict;
+use crate::dat::index::DatIndex;
+use crate::dat::model::DatGameEntry;
+use crate::dat::sources::audit_run::AuditedFileHashes;
+use crate::identity_source::hashing::{FileFingerprint, HashRefusal, hash_file};
+use crate::safe_read::TrustedRoots;
+
+/// What the identity says the match rests on: every track's SHA-1.
+pub const TRACK_SHA1: &str = "track-sha1";
+
+/// The judgement of one CHD, and the `.chd` file's own hashes when it was
+/// read completely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChdTrackAudit {
+    pub verdict: AuditVerdict,
+    pub hashes: Option<AuditedFileHashes>,
+}
+
+/// The check was stopped; nothing about the file is concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+pub fn audit_chd_tracks(
+    path: &Path,
+    trusted: &TrustedRoots,
+    games: &[DatGameEntry],
+    index: &DatIndex,
+    cancel: &AtomicBool,
+) -> Result<ChdTrackAudit, Cancelled> {
+    let unread = |verdict| {
+        Ok(ChdTrackAudit {
+            verdict,
+            hashes: None,
+        })
+    };
+    let container = match hash_file(path, trusted, Some(cancel)) {
+        Ok(hashes) => hashes,
+        Err(HashRefusal::Cancelled) => return Err(Cancelled),
+        Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+    };
+    let observed = match verify_chd_file_with(path, &[], cancel, &mut |_| {}) {
+        Ok(report) => report
+            .tracks
+            .into_iter()
+            .filter_map(|track| track.observed)
+            .collect::<Vec<_>>(),
+        Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
+        Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+    };
+    if FileFingerprint::observe(path).as_ref() != Some(&container.fingerprint) {
+        return unread(AuditVerdict::NoUsableEvidence);
+    }
+    let hashes = Some(AuditedFileHashes {
+        fingerprint: Some(container.fingerprint.clone()),
+        size_bytes: Some(container.fingerprint.size_bytes),
+        crc32: Some(container.crc32.clone()),
+        md5: Some(container.md5.clone()),
+        sha1: Some(container.sha1.clone()),
+        ..AuditedFileHashes::default()
+    });
+    let verdict = judge(&observed, games, index);
+    Ok(ChdTrackAudit { verdict, hashes })
+}
+
+fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -> AuditVerdict {
+    if observed.is_empty() || observed.iter().any(|track| track.hashes.is_none()) {
+        // A track the CHD does not hold raw cannot be compared; neither a
+        // match nor a "not in the catalogue" is known.
+        return AuditVerdict::NoUsableEvidence;
+    }
+    let first = observed
+        .iter()
+        .min_by_key(|track| track.number)
+        .and_then(|track| track.hashes.as_ref())
+        .and_then(|hashes| hashes.sha1.as_deref())
+        .unwrap_or_default();
+    let mut candidates: Vec<usize> = index
+        .lookup_sha1(first)
+        .iter()
+        .map(|rom| rom.game_index)
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return AuditVerdict::NotInDat;
+    }
+    let matched: Vec<&DatGameEntry> = candidates
+        .iter()
+        .filter_map(|at| games.get(*at))
+        .filter(|game| {
+            let expected = expected_tracks(game);
+            !expected.is_empty()
+                && compare_track_sets(&expected, observed)
+                    .iter()
+                    .all(|track| track.status == TrackVerificationStatus::Match)
+        })
+        .collect();
+    match matched.as_slice() {
+        [] => AuditVerdict::Ambiguous {
+            detail: "The first track matches a catalogue disc, but the disc's other tracks do not"
+                .into(),
+        },
+        [game] => AuditVerdict::Exact {
+            game_name: game.name.clone(),
+            rom_name: track_roms(game)
+                .next()
+                .map(|rom| rom.name.clone())
+                .unwrap_or_default(),
+            algorithm: TRACK_SHA1,
+        },
+        several => AuditVerdict::ExactMultipleCandidates {
+            algorithm: TRACK_SHA1,
+            count: several.len(),
+            game_names: several.iter().map(|game| game.name.clone()).collect(),
+        },
+    }
+}
+
+fn track_roms(game: &DatGameEntry) -> impl Iterator<Item = &crate::dat::model::DatRomEntry> {
+    game.roms.iter().filter(|rom| {
+        Path::new(&rom.name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
+    })
+}
+
+/// One expected track per `.bin`, numbered in the catalogue's order, which
+/// is the disc's track order in Redump's catalogues.
+fn expected_tracks(game: &DatGameEntry) -> Vec<ExpectedTrack> {
+    track_roms(game)
+        .zip(1..)
+        .map(|(rom, number)| ExpectedTrack {
+            number,
+            track_type: None,
+            mode: None,
+            form: None,
+            frames: rom
+                .size_bytes
+                .filter(|size| size % 2352 == 0)
+                .and_then(|size| u32::try_from(size / 2352).ok()),
+            pregap: None,
+            subchannel: SubchannelState::Unknown,
+            hashes: TrackHashes {
+                crc32: rom.crc32.as_deref().map(str::to_ascii_lowercase),
+                md5: rom.md5.as_deref().map(str::to_ascii_lowercase),
+                sha1: rom.sha1.as_deref().map(str::to_ascii_lowercase),
+            },
+        })
+        .collect()
+}
