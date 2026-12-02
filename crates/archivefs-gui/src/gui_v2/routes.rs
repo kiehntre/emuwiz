@@ -918,7 +918,7 @@ impl ToolPage {
                 "Preview moving one game file to another library folder or drive, and see every recorded move with its true recovery state. Moving is disabled in this build."
             }
             Self::SaveManager => {
-                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it. Originals are only read."
+                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
             }
             Self::SaveEditor => {
                 "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."

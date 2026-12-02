@@ -50,7 +50,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
     let cards = format!("Memory cards ({})", state.library.cards.len());
     let backups = format!(
         "Backups ({})",
-        state.card_backups.len() + state.backups.len()
+        state.kept.card_backups.len() + state.kept.backups.len()
     );
     if let Some(tab) = tab_row(
         ui,
@@ -902,7 +902,8 @@ fn cards_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request
 }
 
 fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
-    if state.card_backups.is_empty() && state.backups.is_empty() {
+    card_changes(ui, state, idle);
+    if state.kept.card_backups.is_empty() && state.kept.backups.is_empty() {
         ui.label("No backups yet.");
         return;
     }
@@ -911,10 +912,13 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
          that again. EmuWiz deletes none of them.",
     );
     let mut check_card = None;
+    let mut restore_card = None;
+    let mut restore_to = None;
+    let mut answer = None;
     let mut check_save = None;
     card(ui, |ui| {
         ui.set_width(ui.available_width());
-        for backup in &state.card_backups {
+        for backup in &state.kept.card_backups {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "{}  ·  {}  ·  {}  ·  {} save(s)  ·  {}",
@@ -928,12 +932,29 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 if action_button(ui, "Check", ActionStyle::Quiet, idle).clicked() {
                     check_card = Some(backup.clone());
                 }
+                if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Shows what would change first")
+                    .clicked()
+                {
+                    restore_card = Some(backup.clone());
+                }
+                if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Puts the card in a place you choose")
+                    .clicked()
+                {
+                    restore_to = Some(backup.clone());
+                }
             });
+            if let Some(preview) = &state.restoring
+                && preview.backup.backup_file == backup.backup_file
+            {
+                answer = restore_question(ui, preview, idle).or(answer);
+            }
             if let Some(text) = state.checks.get(&backup.record_file()) {
                 ui.label(egui::RichText::new(text).small());
             }
         }
-        for backup in &state.backups {
+        for backup in &state.kept.backups {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "{}  ·  {}  ·  {} ({})  ·  {}",
@@ -956,10 +977,166 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             }
         }
     });
+    match answer {
+        Some(true) => {
+            if let Some(mut preview) = state.restoring.take() {
+                // The question named them.
+                preview.confirm_folders();
+                state.act(ui.ctx(), Act::Restore(preview));
+            }
+        }
+        Some(false) => state.restoring = None,
+        None => {}
+    }
+    if let Some(backup) = restore_card {
+        state.preview_restore(ui.ctx(), &backup, None);
+    }
+    if let Some(backup) = restore_to {
+        state.preview_restore_to(ui.ctx(), &backup);
+    }
     if let Some(backup) = check_card {
         state.check_card_backup(ui.ctx(), &backup);
     }
     if let Some(backup) = check_save {
         state.check_backup(ui.ctx(), &backup);
+    }
+}
+
+/// What a restore would do, and the choice; `None` until one is made.
+fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> Option<bool> {
+    let names = |names: &[String]| {
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    let mut answer = None;
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let creates = preview.creates();
+        ui.label(if creates {
+            "There is no card at this place now. Put the whole card from this backup there?"
+        } else {
+            "Restore the whole card to what it was in this backup?"
+        });
+        ui.add(
+            egui::Label::new(egui::RichText::new(preview.card.display().to_string()).monospace())
+                .wrap(),
+        );
+        if let Some(folder) = preview.folders_to_make.last() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Its folder is missing too and will be created: {}. The drive it was on is \
+                     connected.",
+                    folder.display()
+                ),
+            );
+        }
+        ui.label(format!(
+            "Saves on it afterwards: {}",
+            names(&preview.saves_after)
+        ));
+        if preview.card_unreadable {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "The card cannot be read completely now, so what is on it is not listed.",
+            );
+            if let Some(size) = preview.wrong_size {
+                ui.label(format!(
+                    "It is {} where the backup is {}.",
+                    format_size(Some(size)),
+                    format_size(Some(preview.backup.size_bytes))
+                ));
+            }
+        } else if !preview.saves_lost.is_empty() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Saves on the card now that are not in the backup, and go: {}",
+                    names(&preview.saves_lost)
+                ),
+            );
+        }
+        ui.label(if creates {
+            "Undo takes the card away again while it has not been used since; it keeps the folder, \
+             and anything that came later. Nothing that is there now is replaced. Close the \
+             emulators first."
+        } else {
+            "Progress made since the backup is replaced, in every game on this card. The card as \
+             it is now is backed up and verified first, and this can be undone while the card has \
+             not been used since. Save states are not changed: loading an older state may bring \
+             older progress back. Close the emulators first."
+        });
+        ui.horizontal_wrapped(|ui| {
+            let label = match (creates, preview.folders_to_make.is_empty()) {
+                (false, _) => "Back up and restore",
+                (true, true) => "Put the card there",
+                (true, false) => "Create the folder and put the card there",
+            };
+            if action_button(ui, label, ActionStyle::Primary, idle).clicked() {
+                answer = Some(true);
+            }
+            if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
+/// Every change made to a card here, with its Undo.
+fn card_changes(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    let changes = &state.kept.changes;
+    if changes.records.is_empty() && changes.is_complete() {
+        return;
+    }
+    let mut undo = None;
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.strong("Card changes");
+        if !changes.is_complete() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "The list of changes could not be read completely.",
+            );
+        }
+        for change in &changes.records {
+            let name = change
+                .card_path
+                .as_deref()
+                .map_or_else(|| file_name(&change.path), file_name);
+            let status = if let Some(error) = &change.error {
+                format!("its record cannot be read: {error}")
+            } else if change.undo_available {
+                "restored from a backup".into()
+            } else if change.needs_recovery || change.needs_attention {
+                change
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "needs a look; nothing is changed by itself".into())
+            } else {
+                match change.phase {
+                    Some(Ps2RestorePhase::Undone) => "undone".into(),
+                    _ => "not done; the card was left as it was".into(),
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{name}  ·  {status}"))
+                    .on_hover_text(change.path.display().to_string());
+                if change.undo_available
+                    && action_button(ui, "Undo", ActionStyle::Undo, idle)
+                        .on_hover_text("Puts the place back as it was before the restore")
+                        .clicked()
+                {
+                    undo = Some(change.path.clone());
+                }
+            });
+        }
+    });
+    ui.add_space(6.0);
+    if let Some(journal) = undo {
+        state.act(ui.ctx(), Act::Undo(journal));
     }
 }

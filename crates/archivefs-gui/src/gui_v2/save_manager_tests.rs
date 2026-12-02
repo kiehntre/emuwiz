@@ -62,6 +62,7 @@ fn scene() -> Scene {
             backups: root.join("data/backups"),
             exports: root.join("data/exports"),
             links: root.join("data/links.json"),
+            journals: root.join("data/card-changes"),
         },
     );
     let mut checker = DiscChecker::new(
@@ -106,6 +107,7 @@ fn wait(state: &mut State, ctx: &egui::Context) {
             || state.matching()
             || state.links_unsaved
             || state.links_job.is_some()
+            || state.look_again
     };
     while working(state) {
         state.poll(ctx);
@@ -243,10 +245,10 @@ fn page_shows_saves_by_game_and_backs_up_and_exports_without_changing_them() {
         scene.state.message
     );
     assert_eq!(
-        scene.state.backups[0].title.as_deref(),
+        scene.state.kept.backups[0].title.as_deref(),
         Some("Star Racer (Europe)")
     );
-    let backup = scene.state.backups[0].clone();
+    let backup = scene.state.kept.backups[0].clone();
     scene.state.check_backup(&ctx, &backup);
     wait(&mut scene.state, &ctx);
     assert!(scene.state.checks[&backup.location].contains("intact"));
@@ -258,7 +260,7 @@ fn page_shows_saves_by_game_and_backs_up_and_exports_without_changing_them() {
     }
     scene.state.act(&ctx, Act::BackUp(card.entries.clone()));
     wait(&mut scene.state, &ctx);
-    assert_eq!(scene.state.card_backups.len(), 1);
+    assert_eq!(scene.state.kept.card_backups.len(), 1);
     for (act, count) in [
         (Act::ExportOne(card.entries[0]), 1),
         (Act::ExportOne(star.entries[0]), 2),
@@ -859,7 +861,7 @@ fn the_page_never_waits_for_storage_while_matching_linking_or_drawing() {
     assert!(scene.root.join("data/links.json").exists());
     scene.state.act(&ctx, Act::BackUp(game.entries));
     wait(&mut scene.state, &ctx);
-    assert_eq!(scene.state.card_backups.len(), 1);
+    assert_eq!(scene.state.kept.card_backups.len(), 1);
 }
 
 #[test]
@@ -944,8 +946,8 @@ fn backups_are_listed_and_compared_on_local_storage_only() {
         wait(&mut scene.state, &ctx);
     }
     let (card, state) = (
-        scene.state.card_backups[0].clone(),
-        scene.state.backups[0].clone(),
+        scene.state.kept.card_backups[0].clone(),
+        scene.state.kept.backups[0].clone(),
     );
     let root = fs::canonicalize(&scene.root).unwrap();
     let away = |folder: &str| {
@@ -968,7 +970,7 @@ fn backups_are_listed_and_compared_on_local_storage_only() {
     scene.state.guard.fixed = away("data");
     scene.state.refresh(&ctx);
     wait(&mut scene.state, &ctx);
-    assert!(scene.state.card_backups.is_empty() && scene.state.backups.is_empty());
+    assert!(scene.state.kept.card_backups.is_empty() && scene.state.kept.backups.is_empty());
     assert!(draw(&mut scene, 1300.0).contains("EmuWiz backups"));
     // Nor is the list of links replaced by an empty one.
     assert!(scene.state.links_problem.is_some());
@@ -976,7 +978,7 @@ fn backups_are_listed_and_compared_on_local_storage_only() {
     scene.state.refresh(&ctx);
     wait(&mut scene.state, &ctx);
     assert!(scene.state.links_problem.is_none());
-    assert_eq!(scene.state.backups.len(), 1);
+    assert_eq!(scene.state.kept.backups.len(), 1);
 }
 
 #[test]
@@ -1168,4 +1170,181 @@ fn a_card_found_after_the_person_left_the_page_is_not_opened() {
         }
     }
     assert!(scene.state.request.is_none());
+}
+
+struct Emulators(archivefs_core::save_snapshots::tree_restore::safety::EmulatorQuiescence);
+impl QuiescenceProvider for Emulators {
+    fn observe(
+        &self,
+        _: &archivefs_core::save_snapshots::tree_restore::safety::DirectorySaveBinding,
+    ) -> archivefs_core::save_snapshots::tree_restore::safety::EmulatorQuiescence {
+        self.0
+    }
+}
+
+/// The page holds a restore question; if not, says what the page and the
+/// engine say instead.
+fn shown_question(scene: &Scene, backup: &CardBackup, place: Option<&Path>) {
+    let state = &scene.state;
+    assert!(
+        state.restoring.is_some(),
+        "no question. message: {:?}; busy: {:?}; job: {}; engine: {:?}",
+        state.message,
+        state.busy,
+        state.job.is_some(),
+        restore::preview(&backup.record_file(), place, &state.guard).err()
+    );
+}
+
+/// A card that is backed up and then played on, with its backup listed.
+fn played_card() -> (Scene, PathBuf, Vec<u8>, Vec<u8>) {
+    use archivefs_core::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let mut scene = scene();
+    scene.state.emulators = Some(Arc::new(Emulators(EmulatorQuiescence::Closed)));
+    let card = scene.root.join("duck/memcards/game.mcd");
+    let before = fs::read(&card).unwrap();
+    let after = super::super::memory_cards::tests::ps1_card(b"BASLUS-00999LATE");
+    let ctx = scene.ctx.clone();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.act(&ctx, Act::BackUpCard(card.clone()));
+    wait(&mut scene.state, &ctx);
+    fs::write(&card, &after).unwrap();
+    scene.state.tab = Tab::Backups;
+    // Shown once, as in the window: its first look for saves is finished
+    // before anything is pressed, while the buttons are enabled.
+    draw(&mut scene, 1400.0);
+    wait(&mut scene.state, &ctx);
+    (scene, card, before, after)
+}
+
+#[test]
+fn a_card_is_restored_from_its_backup_and_undone_on_the_page() {
+    let (mut scene, card, before, after) = played_card();
+    let ctx = scene.ctx.clone();
+    assert!(draw(&mut scene, 1400.0).contains("Restore…"));
+    let backup = scene.state.kept.card_backups[0].clone();
+    scene
+        .state
+        .preview_restore(&ctx, &backup, Some(card.clone()));
+    wait(&mut scene.state, &ctx);
+    shown_question(&scene, &backup, Some(&card));
+    let text = draw(&mut scene, 1400.0);
+    for part in [
+        "Saves on it afterwards: BASLUS-00067SAVE",
+        "not in the backup, and go: BASLUS-00999LATE",
+        "Back up and restore",
+        "every game on this card",
+        "Save states are not changed",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // Shown only.
+    assert_eq!(fs::read(&card).unwrap(), after);
+
+    let preview = scene.state.restoring.take().unwrap();
+    scene.state.act(&ctx, Act::Restore(preview));
+    wait(&mut scene.state, &ctx);
+    scene.state.poll(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&card).unwrap(), before);
+    // Its saves were read again.
+    let names = |scene: &Scene| -> Vec<String> {
+        let names = scene.state.library.entries.iter();
+        names
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::CardSave { name, .. } => Some(name.clone()),
+                EntryKind::State { .. } => None,
+            })
+            .collect()
+    };
+    assert_eq!(names(&scene), ["BASLUS-00067SAVE"]);
+    assert_eq!(scene.state.kept.card_backups.len(), 2);
+    let text = draw(&mut scene, 1400.0);
+    assert!(
+        text.contains("Card changes") && text.contains("restored from a backup"),
+        "{text}"
+    );
+
+    let journal = scene.state.kept.changes.records[0].path.clone();
+    scene.state.act(&ctx, Act::Undo(journal));
+    wait(&mut scene.state, &ctx);
+    scene.state.poll(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&card).unwrap(), after);
+    assert_eq!(names(&scene), ["BASLUS-00999LATE"]);
+    let text = draw(&mut scene, 1400.0);
+    assert!(text.contains("undone"), "{text}");
+}
+
+#[test]
+fn a_restore_the_engine_refuses_says_why_and_changes_nothing() {
+    use archivefs_core::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let (mut scene, card, _, after) = played_card();
+    let ctx = scene.ctx.clone();
+    scene.state.emulators = Some(Arc::new(Emulators(EmulatorQuiescence::Running)));
+    let backup = scene.state.kept.card_backups[0].clone();
+    scene
+        .state
+        .preview_restore(&ctx, &backup, Some(card.clone()));
+    wait(&mut scene.state, &ctx);
+    let preview = scene.state.restoring.take().unwrap();
+    scene.state.act(&ctx, Act::Restore(preview));
+    wait(&mut scene.state, &ctx);
+    let (good, text) = scene.state.message.clone().unwrap();
+    assert!(!good && text.contains("PCSX2 is running"), "{text}");
+    assert_eq!(fs::read(&card).unwrap(), after);
+
+    fs::write(&backup.backup_file, b"damaged").unwrap();
+    scene
+        .state
+        .preview_restore(&ctx, &backup, Some(card.clone()));
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.restoring.is_none());
+    let (good, text) = scene.state.message.clone().unwrap();
+    assert!(
+        !good && text.contains("no longer matches its record"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_missing_card_and_its_folder_are_put_back_after_the_question_names_them() {
+    let (mut scene, card, before, _) = played_card();
+    let ctx = scene.ctx.clone();
+    let folder = card.parent().unwrap().to_path_buf();
+    fs::rename(&folder, scene.root.join("gone")).unwrap();
+    let backup = scene.state.kept.card_backups[0].clone();
+    assert!(draw(&mut scene, 1400.0).contains("Restore to…"));
+    scene.state.preview_restore(&ctx, &backup, None);
+    wait(&mut scene.state, &ctx);
+    // Only where this machine can tell which drive the test folder is on.
+    let known = backup.source_storage.as_ref();
+    if known.and_then(|storage| storage.filesystem_id).is_none() {
+        let (good, text) = scene.state.message.clone().unwrap();
+        assert!(!good && text.contains("“Restore to…”"), "{text}");
+        assert!(!folder.exists());
+        return;
+    }
+    shown_question(&scene, &backup, None);
+    let text = draw(&mut scene, 1400.0);
+    for part in [
+        card.to_str().unwrap(),
+        "Its folder is missing too and will be created",
+        "Create the folder and put the card there",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!folder.exists());
+    let mut preview = scene.state.restoring.take().unwrap();
+    preview.confirm_folders();
+    scene.state.act(&ctx, Act::Restore(preview));
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&card).unwrap(), before);
+    let (good, text) = scene.state.message.clone().unwrap();
+    assert!(good && !text.contains("kept as a backup"), "{text}");
+    let journal = scene.state.kept.changes.records[0].path.clone();
+    scene.state.act(&ctx, Act::Undo(journal));
+    wait(&mut scene.state, &ctx);
+    assert!(!card.exists() && folder.is_dir());
 }
