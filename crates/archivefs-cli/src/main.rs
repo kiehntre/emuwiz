@@ -6254,7 +6254,7 @@ fn print_help() {
         "  cheat-source set-priority <id> <priority>  Set a cheat source's priority (1-999) and persist to cheat_sources.toml; add --json for structured output. Ties are broken by source ID."
     );
     println!(
-        "  identity source romm <status|configure|test|mappings|import|refresh|records|record|conflicts|verify-hash|enable|disable|remove>  Use a local RomM server as an external identity source. Read-only towards RomM: no command writes to it, triggers a scan, edits metadata, or touches a ROM. Only loopback and private LAN addresses are accepted. The token is passed by file path with --token-file and is never printed, logged or stored in config or cache JSON. Add --json for structured output on stdout, with progress on stderr."
+        "  identity source romm <status|configure|test|mappings|import|refresh|records|record|conflicts|verify-hash|hash-matches|enable|disable|remove>  Use a local RomM server as an external identity source. Read-only towards RomM: no command writes to it, triggers a scan, edits metadata, or touches a ROM. Only loopback and private LAN addresses are accepted. The token is passed by file path with --token-file and is never printed, logged or stored in config or cache JSON. Add --json for structured output on stdout, with progress on stderr."
     );
     println!(
         "  identity source romm configure --url <local-url> --token-file <path> [--path-kind relative|absolute] [--page-size <n>] [--enable]  Store the RomM URL and the path to a read-only client token (suggested ~/.config/emuwiz/romm-token, which EmuWiz never creates for you). The URL is resolved and refused now if it is not local; the token file must be a regular non-symlink file with restrictive permissions. --path-kind declares the shape of path this instance reports: `relative` for RomM 5.1.0, which returns `roms/gb/game.gb`, or `absolute` for an installation that returns `/romm/library/gb/game.gb`. The shape is never guessed from an individual path; run `test` to see which one your server uses. Contacts nothing."
@@ -6270,6 +6270,9 @@ fn print_help() {
     );
     println!(
         "  identity source romm verify-hash --path <file>  Hash one local file (CRC32, MD5, SHA-1 in one pass) and compare it with what RomM published for that path. Opens the file read-only through the shared trusted-root policy; refuses escaping symlinks, broken symlinks, non-regular files, paths outside the configured source folders, and files that change while being read. Never triggers whole-library hashing."
+    );
+    println!(
+        "  identity source romm hash-matches [--platform P] [--limit N]  For up to N games EmuWiz has verified against a DAT (default 25, at most 500), list the RomM games in the imported cache that hold the same content: one, several (duplicates) or none, and whether RomM's platform agrees. Uses each game's current verified lookup hashes; for a game inside an archive these describe the ROM, never the archive. Read-only: never contacts RomM, never writes, never proof of identity.",
     );
     println!(
         "  identity source romm stale-summary [--examples <n>]  Explain the stale records in the published cache instead of just counting them: grouped by why no file could be matched (nothing there, a directory, a link whose target is gone, a whole folder missing), and by platform, RomM path prefix, local folder, extension and mapping used. Says how many RomM itself already reports as missing on its own filesystem, which is what distinguishes ordinary library drift from a mapping fault. Reads the cache and file metadata only: no network request, no file contents, no hashing, and nothing written. Group and example lists are bounded, with the remainder stated as a count."

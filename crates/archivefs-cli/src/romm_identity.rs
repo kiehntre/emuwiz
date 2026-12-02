@@ -59,6 +59,7 @@ pub const COMMANDS: &[&str] = &[
     "stale-summary",
     "artwork",
     "verify-hash",
+    "hash-matches",
     "enable",
     "disable",
     "remove",
@@ -134,6 +135,7 @@ fn dispatch(
         "stale-summary" => stale_summary(&context, args),
         "artwork" => artwork(&context, args),
         "verify-hash" => verify_hash(&context, args),
+        "hash-matches" => hash_matches::hash_matches(&context, args),
         "enable" => {
             reject_extra(&args, "enable")?;
             set_enabled(&context, true)
@@ -2813,6 +2815,8 @@ pub fn run_captured(args: &[&str], source_roots: &[&std::path::Path]) -> Capture
         stderr: err.borrow().clone(),
     }
 }
+
+mod hash_matches;
 
 #[cfg(test)]
 mod tests;
