@@ -11,7 +11,9 @@ use archivefs_core::cheat_finder::finder::{
 };
 use archivefs_core::cheat_finder::kept_log::default_kept_logs_dir;
 use archivefs_core::cheat_finder::profiles::Profile;
+use archivefs_core::cheat_finder::progress::{self, StartChoices};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
+use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::DiscoveryEnvironment;
 use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
@@ -92,11 +94,18 @@ pub(in crate::gui_v2) fn resolve_launch(
                 .into(),
         );
     }
+    // The player's folders, read only, for starting from their progress.
+    let folders = archivefs_core::launch::cheat_runtime_retroarch::real_retroarch_folders(
+        &command,
+        &HostReadOnlyFilesystem,
+        &DiscoveryEnvironment::from_process_environment(),
+    );
     Ok(LaunchPaths {
         retroarch: command.executable,
         core: command.selection.core_library,
         content: command.selection.content_path,
         seed_config: request.expected_configuration_file.clone(),
+        folders,
     })
 }
 
@@ -108,6 +117,7 @@ pub(in crate::gui_v2) fn finder_args(
     paths: &LaunchPaths,
     profile: &'static Profile,
     mode: Mode,
+    progress: Option<FinderProgress>,
 ) -> Result<FinderArgs, String> {
     let launched = paths.core.file_stem().and_then(|s| s.to_str());
     let core = if launched == Some(profile.core_file) {
@@ -131,7 +141,57 @@ pub(in crate::gui_v2) fn finder_args(
         // A failed start shows RetroArch's last output (Advanced details).
         diagnostics: true,
         kept_logs: default_kept_logs_dir(),
+        progress,
     })
+}
+
+/// The player's saves and states this finder profile may start from,
+/// through CHRONOS's gate (read only; local storage only). The core's own
+/// folder is the finder core's; a save kept under the launched core's
+/// folder is offered too (a battery save is the game's, not the core's),
+/// but a state only for the core that made it.
+pub(in crate::gui_v2) fn start_choices(
+    paths: &LaunchPaths,
+    profile: &'static Profile,
+) -> StartChoices {
+    let folders = match &paths.folders {
+        Ok(f) => f,
+        Err(why) => {
+            return StartChoices {
+                not_offered: vec![format!("Your RetroArch save folders were not found: {why}")],
+                ..StartChoices::default()
+            };
+        }
+    };
+    let finder_core = paths
+        .core
+        .with_file_name(format!("{}.so", profile.core_file));
+    let name = |core: &Path| folders.core_name(core).unwrap_or_default().to_string();
+    let mut choices = progress::start_choices(
+        &folders.saves,
+        &folders.states,
+        &name(&finder_core),
+        &paths.content,
+        &progress::chronos_gate,
+        &progress::state_trust_until_records,
+    );
+    let launched = name(&paths.core);
+    if launched != name(&finder_core) && !launched.is_empty() {
+        let other = progress::start_choices(
+            &folders.saves,
+            &folders.states,
+            &launched,
+            &paths.content,
+            &progress::chronos_gate,
+            &progress::state_trust_until_records,
+        );
+        for save in other.saves {
+            if !choices.saves.contains(&save) {
+                choices.saves.push(save);
+            }
+        }
+    }
+    choices
 }
 
 /// The start of the game file, read only, at most [`HEAD_BYTES`].

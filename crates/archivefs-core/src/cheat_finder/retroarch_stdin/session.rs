@@ -161,6 +161,142 @@ pub struct FinderLaunch {
     /// [`CoreOption`] values exist, so nothing outside the allowlist can be
     /// set; each option name may appear once.
     pub core_options: Vec<CoreOption>,
+    /// The player's own progress to start from (owner 2026-12-02): copies
+    /// only, placed in the session's scratch folder. `None`: a new game.
+    pub progress: Option<FinderProgress>,
+}
+
+/// Where a finder session starts (owner 2026-12-02). The player's files are
+/// only read: each is copied into the session's scratch folder, which is
+/// discarded with the session, so the originals never change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinderProgress {
+    /// The game's own save: its `.srm` battery file and, when the game has a
+    /// clock, the `.rtc` beside it.
+    Save(Vec<PathBuf>),
+    /// One RetroArch save state for this game and core, loaded as the game
+    /// starts.
+    State(PathBuf),
+}
+
+/// One file the session started from: kept in the session's evidence (never
+/// in a cheat's key), so a later check can see which progress a cheat was
+/// found in (CALIBURN 2026-12-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededFile {
+    pub source: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+    /// The session's copy.
+    pub copy: PathBuf,
+}
+
+/// The largest save or state the finder copies. Real RetroArch states for
+/// the cores the finder runs are well under this.
+pub const PROGRESS_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Copies the player's progress into scratch, named as RetroArch looks for
+/// it for `content` (the session's own copy of the game). A save keeps its
+/// `.srm`/`.rtc` extension; a state becomes the auto-load state. Each source
+/// must be a plain file (not a link), read once: the bytes hashed are the
+/// bytes written.
+fn seed_progress(
+    progress: &FinderProgress,
+    scratch: &Path,
+    content: &Path,
+) -> Result<Vec<SeededFile>, FinderStartError> {
+    let fail = |why: String| FinderStartError::Scratch(why);
+    let stem = content
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail("the game's copy has no usable name".into()))?;
+    let targets: Vec<(&PathBuf, PathBuf)> = match progress {
+        FinderProgress::Save(files) => {
+            if files.is_empty() {
+                return Err(fail("no save file was chosen".into()));
+            }
+            let mut seen = Vec::new();
+            let mut out = Vec::new();
+            for file in files {
+                let ext = file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|e| e == "srm" || e == "rtc")
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "{} is not a RetroArch save (.srm or .rtc)",
+                            file.display()
+                        ))
+                    })?;
+                if seen.contains(&ext) {
+                    return Err(fail(format!("two .{ext} files were chosen for one game")));
+                }
+                out.push((file, scratch.join("saves").join(format!("{stem}.{ext}"))));
+                seen.push(ext);
+            }
+            out
+        }
+        FinderProgress::State(file) => {
+            vec![(
+                file,
+                scratch.join("states").join(format!("{stem}.state.auto")),
+            )]
+        }
+    };
+    let mut seeded = Vec::new();
+    for (source, target) in targets {
+        let meta =
+            fs::symlink_metadata(source).map_err(|e| fail(format!("{}: {e}", source.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(fail(format!("{} is not a plain file", source.display())));
+        }
+        if meta.len() > PROGRESS_LIMIT {
+            return Err(fail(format!(
+                "{} is larger than the {PROGRESS_LIMIT} byte limit for a save or state",
+                source.display()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                fs::File::open(source).map_err(|e| fail(format!("{}: {e}", source.display())))?,
+                PROGRESS_LIMIT + 1,
+            ),
+            &mut bytes,
+        )
+        .map_err(|e| fail(format!("{}: {e}", source.display())))?;
+        if bytes.len() as u64 > PROGRESS_LIMIT {
+            return Err(fail(format!("{} grew while it was read", source.display())));
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+            .map_err(|e| fail(format!("{}: {e}", target.display())))?;
+        let sha256 = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        log::info!(
+            "cheat finder: started from {} (sha256 {sha256}, {} bytes), copied to {}",
+            source.display(),
+            bytes.len(),
+            target.display()
+        );
+        seeded.push(SeededFile {
+            source: source.clone(),
+            sha256,
+            bytes: bytes.len() as u64,
+            copy: target,
+        });
+    }
+    Ok(seeded)
 }
 
 /// The Spectrum model the Fuse core emulates.
@@ -1339,6 +1475,7 @@ pub fn prepare(
     launch: &FinderLaunch,
 ) -> Result<(PathBuf, Vec<OsString>, SeedOutcome), FinderStartError> {
     prepare_seeded(launch, read_seed_once(launch.seed_config.as_deref()))
+        .map(|(config, args, outcome, _)| (config, args, outcome))
 }
 
 /// The core options for this content, the session's own copy. A Game Boy
@@ -1364,7 +1501,7 @@ fn options_for_content(options: &[CoreOption], content: &Path) -> Vec<CoreOption
 fn prepare_seeded(
     launch: &FinderLaunch,
     seed_read: SeedRead,
-) -> Result<(PathBuf, Vec<OsString>, SeedOutcome), FinderStartError> {
+) -> Result<(PathBuf, Vec<OsString>, SeedOutcome, Vec<SeededFile>), FinderStartError> {
     check_scratch(&launch.scratch)?;
     // Before anything is created in scratch.
     refuse_multi_file(&launch.content)?;
@@ -1405,6 +1542,10 @@ fn prepare_seeded(
     for file in &launch.firmware {
         copy_in(file, &launch.scratch.join("system"), &mut budget)?;
     }
+    let seeded = match &launch.progress {
+        Some(progress) => seed_progress(progress, &launch.scratch, &content)?,
+        None => Vec::new(),
+    };
     let SeedRead {
         text: seed,
         outcome,
@@ -1428,6 +1569,26 @@ fn prepare_seeded(
     let system = launch.scratch.join("system");
     let mut generated =
         generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
+    if matches!(launch.progress, Some(FinderProgress::State(_))) {
+        // The one change for a chosen state: RetroArch loads it as the game
+        // starts, so no menu is ever needed.
+        const OFF: &str = "savestate_auto_load = \"false\"";
+        if generated.lines().filter(|l| *l == OFF).count() != 1 {
+            return Err(FinderStartError::Config(
+                "the finder's settings do not name the state auto-load once".into(),
+            ));
+        }
+        generated = generated
+            .lines()
+            .map(|l| {
+                if l == OFF {
+                    "savestate_auto_load = \"true\"\n".to_string()
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+    }
     generated.push_str(&core_info_config(&core_info).map_err(FinderStartError::Config)?);
     let live_log = launch.options.core_ram.is_some();
     if live_log {
@@ -1462,7 +1623,7 @@ fn prepare_seeded(
         launch.core.clone().into_os_string(),
         content.into_os_string(),
     ]);
-    Ok((config, args, outcome))
+    Ok((config, args, outcome, seeded))
 }
 
 pub struct FinderSession {
@@ -1491,6 +1652,8 @@ pub struct FinderSession {
     /// W3: the values this session holds (freezes). Owned here, so a tick
     /// can write only an entry the session itself holds (delta review B3).
     held: Vec<Held>,
+    /// The player's progress this session started from (evidence only).
+    progress: Vec<SeededFile>,
 }
 
 /// W3: a value the session holds, written again on every freeze tick
@@ -1533,7 +1696,7 @@ impl FinderSession {
         // Read once, before anything runs: the hash is of what is parsed.
         let seed_read = read_seed_once(launch.seed_config.as_deref());
         let seed_before = seed_read.hash.clone();
-        let (_config, args, seed) = prepare_seeded(&launch, seed_read)?;
+        let (_config, args, seed, progress) = prepare_seeded(&launch, seed_read)?;
         let runtime = launch
             .environment
             .xdg_runtime_dir
@@ -1591,6 +1754,7 @@ impl FinderSession {
                     .content
                     .file_name()
                     .map(|n| launch.scratch.join("content").join(n)),
+                progress,
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1609,6 +1773,11 @@ impl FinderSession {
                 })
             }
         }
+    }
+
+    /// The player's files this session started from; empty for a new game.
+    pub fn started_from(&self) -> &[SeededFile] {
+        &self.progress
     }
 
     pub fn backend(&mut self) -> &mut RetroArchStdinBackend {

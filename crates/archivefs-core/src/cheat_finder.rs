@@ -15,6 +15,7 @@ pub mod native_undo;
 pub mod play_cheats;
 pub mod play_protect;
 pub mod profiles;
+pub mod progress;
 pub mod retroarch_stdin;
 pub mod running_guard;
 pub mod scratch_cleanup;

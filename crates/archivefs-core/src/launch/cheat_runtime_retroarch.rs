@@ -475,15 +475,36 @@ fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
         .map(|p| PathBuf::from(&p.display))
 }
 
-/// Builds the planner's facts from the freshly discovered environment for the
-/// exact profile the canonical preflight selected.
-pub fn retroarch_facts(
+/// The real RetroArch settings file and folders for the exact profile the
+/// canonical preflight selected, freshly discovered. Read only. Shared by
+/// Play with cheats and the Cheat Finder's start from progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealRetroArchFolders {
+    pub config: PathBuf,
+    pub saves: PathBuf,
+    pub states: PathBuf,
+    pub system: Option<PathBuf>,
+    /// Each installed core's file stem and the name its `.info` gives
+    /// (`corename`): RetroArch's folder name when saves are sorted by core.
+    pub core_names: Vec<(String, String)>,
+}
+
+impl RealRetroArchFolders {
+    /// The `corename` for a core file such as `gambatte_libretro.so`.
+    pub fn core_name(&self, core: &Path) -> Option<&str> {
+        let stem = core.file_stem()?.to_str()?;
+        self.core_names
+            .iter()
+            .find(|(s, _)| s == stem)
+            .map(|(_, name)| name.as_str())
+    }
+}
+
+pub fn real_retroarch_folders(
     command: &RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
-    selection: &RetroArchCheatSelection,
-    launch_root: PathBuf,
-) -> Result<RetroArchLaunchFacts, String> {
+) -> Result<RealRetroArchFolders, String> {
     let report = discover_retroarch_environment(filesystem, environment)
         .map_err(|e: DiscoveryError| format!("environment discovery failed: {e:?}"))?;
     let profile = report
@@ -518,6 +539,42 @@ pub fn retroarch_facts(
         .ok_or("RetroArch's save directory is not resolved; saves cannot be protected")?;
     let states = find(PathPurpose::SaveStates)
         .ok_or("RetroArch's save-state directory is not resolved; states cannot be protected")?;
+    let core_names = profile
+        .cores
+        .iter()
+        .filter_map(|core| match &core.info {
+            crate::emulator_environment::retroarch::CoreInfoFinding::Found {
+                core_name: Some(name),
+                ..
+            } => Some((core.core_stem.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    Ok(RealRetroArchFolders {
+        config,
+        saves,
+        states,
+        system: find(PathPurpose::System),
+        core_names,
+    })
+}
+
+/// Builds the planner's facts from the freshly discovered environment for the
+/// exact profile the canonical preflight selected.
+pub fn retroarch_facts(
+    command: &RetroArchCommand,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+    selection: &RetroArchCheatSelection,
+    launch_root: PathBuf,
+) -> Result<RetroArchLaunchFacts, String> {
+    let RealRetroArchFolders {
+        config,
+        saves,
+        states,
+        system,
+        ..
+    } = real_retroarch_folders(command, filesystem, environment)?;
     Ok(RetroArchLaunchFacts {
         launch_root: Some(launch_root),
         real_config_path: Some(config),
@@ -525,7 +582,7 @@ pub fn retroarch_facts(
         real_state_directory: Some(states),
         content_path: command.selection.content_path.clone(),
         core_library_name: selection.core_library_name.clone(),
-        system_directory: find(PathPurpose::System),
+        system_directory: system,
         // The generated config redirects every auxiliary directory (see the
         // planner), which is what the planner calls a disposable profile.
         profile_isolation: RetroArchProfileIsolation::DisposableProfile,
