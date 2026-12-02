@@ -1211,6 +1211,7 @@ fn validate_extra_field(field: &str, value: &str) -> Option<ChtEntryWarningKind>
             | "cheat_type"
             | "address"
             | "address_mask"
+            | "address_bit_position"
             | "value"
             | "repeat_count"
             | "repeat_add_to_address"
