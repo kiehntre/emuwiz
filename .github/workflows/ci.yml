@@ -257,8 +257,15 @@ jobs:
     name: R2 filesystem gate
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Same as the validation and DOSBox jobs: the archivefs-core test build
+      # with debuginfo outgrew the runner (batch #602, 2026-12-02: runner shutdown
+      # signal, exit 143, mid-build before any test ran). Tests unchanged.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
+      - name: Ensure runner disk headroom
+        run: scripts/ci-disk.sh ensure 10
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"

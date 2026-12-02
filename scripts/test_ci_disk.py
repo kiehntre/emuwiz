@@ -122,11 +122,15 @@ class WorkflowUse(unittest.TestCase):
         self.assertLess(ensure, job.index("Swatinem/rust-cache"))
         self.assertLess(ensure, job.index("cargo "))
         self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", job)
-        # Only the two test jobs drop debuginfo; never a release or packaging build.
+        # Only the three test jobs drop debuginfo; never a release or packaging build.
         dosbox = re.search(r"(?ms)^  dosbox-sandbox-enforcement:\n.*?(?=^  \S)", text).group(0)
         self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", dosbox)
         self.assertLess(dosbox.index("run: scripts/ci-disk.sh ensure "), dosbox.index("cargo "))
-        self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", text.replace(job, "").replace(dosbox, ""))
+        r2 = re.search(r"(?ms)^  r2-filesystem-gate:\n.*?(?=^  \S)", text).group(0)
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", r2)
+        self.assertLess(r2.index("run: scripts/ci-disk.sh ensure "), r2.index("cargo "))
+        rest = text.replace(job, "").replace(dosbox, "").replace(r2, "")
+        self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", rest)
         step = re.search(r"(?ms)- name: Ensure runner disk headroom.*?(?=^      - )", job).group(0)
         self.assertNotIn("if:", step)
         self.assertNotIn("continue-on-error", step)
