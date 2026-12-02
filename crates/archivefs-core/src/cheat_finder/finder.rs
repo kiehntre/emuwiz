@@ -31,7 +31,7 @@ use super::profiles::{Area, Basis, Profile, core_stem};
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
     CLOSED_NOTICE, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
-    PlaySaves, SeedCheck, SessionStop, StdinOptions, StopOutcome, WitnessState,
+    SeedCheck, SessionStop, StdinOptions, StopOutcome, WitnessState,
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
@@ -71,9 +71,6 @@ pub struct FinderArgs {
     /// ([`kept_log`]); `Err`: why there is no such folder (reported, never
     /// silently skipped).
     pub kept_logs: Result<PathBuf, String>,
-    /// Stage B Play with cheats: the player's real save folders (backed up
-    /// first by the caller). `None` for every Cheat Finder run.
-    pub play_saves: Option<PlaySaves>,
 }
 
 /// `$XDG_CACHE_HOME/emuwiz/cheat-finder` (absolute values only), else
@@ -1431,7 +1428,6 @@ impl FinderRun {
             term_wait: FinderLaunch::DEFAULT_TERM_WAIT,
             dbus_daemon: PathBuf::from(DBUS_DAEMON),
             core_options,
-            play_saves: args.play_saves.clone(),
         };
         let mut session = match FinderSession::start(launch) {
             Ok(s) => s,
@@ -1534,10 +1530,6 @@ impl FinderRun {
                 Err("a probe never changes values".into()),
             )
         };
-        let mut workshop = workshop;
-        if args.play_saves.is_some() {
-            workshop.in_play();
-        }
         started.text = format!("{}\n{}", started.text, workshop.availability_line());
         if let Some(map) = started.json.as_object_mut() {
             map.insert("writing".into(), workshop.availability());
@@ -2244,7 +2236,6 @@ mod tests {
             blind: false,
             diagnostics: false,
             kept_logs: Err("not used by this test".into()),
-            play_saves: None,
         })
         .err()
         .unwrap();

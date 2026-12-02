@@ -366,9 +366,6 @@ pub(super) enum Action {
     // ---- W6: play with saved cheats (this session only) ----
     /// "Play with saved cheats": the same isolated session, no search.
     PlayWithCheats,
-    /// Stage B: ordinary Play from Game Details, in the player's real saves
-    /// (backed up first), with the cheats turned on there applied by EmuWiz.
-    PlayOrdinary,
     /// A tick box on saved cheat n: chosen for this session, or not.
     PickSaved(CheatId, bool),
     /// "Allow freezes this session" (best-effort consent).
@@ -413,20 +410,6 @@ pub(super) struct SavedRow {
     /// W6: recorded for another emulator version; may be re-verified here.
     pub reverify: bool,
     pub freeze: bool,
-    /// Stage B: turned on in Game Details (used by ordinary Play).
-    pub enabled: bool,
-}
-
-/// Stage B: ordinary Play's automatic steps, in order. Each waits for the
-/// finder's reply to the one before; nothing is applied unless it is turned
-/// on in Game Details and the finder says it may be played here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AutoPlay {
-    Picking,
-    Consent,
-    Applying,
-    Listing,
-    Playing,
 }
 
 /// What the page asks the finder slot to do; at most one per click or
@@ -585,14 +568,6 @@ pub(super) struct FinderPage {
     pub play: bool,
     /// W6: the finder confirmed freeze consent for this session.
     pub freeze_consent: bool,
-    /// Stage B: ordinary Play (see [`AutoPlay`]); `None` in Cheat Finder.
-    pub ordinary: Option<AutoPlay>,
-    /// Stage B: cheats already offered for picking in this session.
-    pub auto_tried: Vec<CheatId>,
-    /// Stage B: what was protected before the game started (shown).
-    pub protected: Option<String>,
-    /// Stage B: ordinary Play was refused before anything started.
-    pub ordinary_failed: bool,
     /// W8: the last RetroArch cheat file plan or result, in the finder's
     /// words.
     pub cht: Option<ChtView>,
@@ -691,10 +666,6 @@ impl FinderPage {
             file_text: String::new(),
             play: false,
             freeze_consent: false,
-            ordinary: None,
-            auto_tried: Vec::new(),
-            protected: None,
-            ordinary_failed: false,
             cht: None,
         }
     }
@@ -724,15 +695,6 @@ impl FinderPage {
         self.session = Some(session);
         self.screen = Screen::Starting;
         self.waiting = true;
-    }
-
-    /// Stage B: ordinary Play could not start with cheats (the saves could not
-    /// be protected): said why; the page offers Play without cheats.
-    pub(super) fn ordinary_refused(&mut self, why: String) {
-        self.ordinary = None;
-        self.play = false;
-        self.ordinary_failed = true;
-        self.refused(why);
     }
 
     /// The slot refused a start or a command: shown, nothing else changes.
@@ -808,15 +770,6 @@ impl FinderPage {
                 None
             }
             (a, Screen::Result | Screen::Play) if self.workshop_shown() => self.workshop_act(a),
-            (Action::PlayOrdinary, Screen::Before) => {
-                let profile = self.profile?;
-                self.play = true;
-                self.ordinary = Some(AutoPlay::Picking);
-                Some(Effect::Start {
-                    profile,
-                    mode: Mode::Find,
-                })
-            }
             (Action::PlayWithCheats, Screen::Before) => {
                 let profile = self.profile?;
                 self.play = true;
@@ -1206,11 +1159,6 @@ impl FinderPage {
                             .collect()
                     })
                     .unwrap_or_default();
-                if self.ordinary == Some(AutoPlay::Listing) {
-                    // Applied and listed: the game starts.
-                    self.ordinary = Some(AutoPlay::Playing);
-                    return self.toggle("play");
-                }
                 return None;
             }
             Command::Saved => {
@@ -1240,7 +1188,6 @@ impl FinderPage {
                                         picked: r["picked"] == true,
                                         reverify: r["reverify"] == true,
                                         freeze: r["kind"] == "freeze",
-                                        enabled: r["enabled"] == true,
                                     })
                                 })
                                 .collect()
@@ -1257,9 +1204,6 @@ impl FinderPage {
                     .is_some_and(|(id, _)| self.saved_row(*id).is_none())
                 {
                     self.renaming = None;
-                }
-                if self.ordinary == Some(AutoPlay::Picking) {
-                    return self.auto_next();
                 }
                 return None;
             }
@@ -1287,31 +1231,10 @@ impl FinderPage {
                 self.workshop_line = Some((reply.text.clone(), false));
                 return self.command("saved");
             }
-            // Stage B: a pick the finder refused is skipped, never retried.
-            Command::Pick { .. } if self.ordinary == Some(AutoPlay::Picking) => {
-                self.workshop_line = Some((reply.text.clone(), true));
-                return self.auto_next();
-            }
             Command::Seen { seen, .. } if j["verified"] == true => {
                 self.seen = Some(seen);
                 self.workshop_line = Some((reply.text.clone(), false));
                 return self.command("saved");
-            }
-            Command::AllowFreezes if self.ordinary == Some(AutoPlay::Consent) => {
-                self.freeze_consent = j["freeze_consent"] == true;
-                self.workshop_line = Some((reply.text.clone(), refusal));
-                return if self.freeze_consent {
-                    self.ordinary = Some(AutoPlay::Applying);
-                    self.command("apply-picked")
-                } else {
-                    self.ordinary = Some(AutoPlay::Playing);
-                    self.toggle("play")
-                };
-            }
-            Command::ApplyPicked if self.ordinary == Some(AutoPlay::Applying) => {
-                self.ordinary = Some(AutoPlay::Listing);
-                self.workshop_line = Some((reply.text.clone(), warn));
-                return self.command("writes");
             }
             Command::AllowFreezes if j["freeze_consent"] == true => {
                 self.freeze_consent = true;
@@ -1349,35 +1272,6 @@ impl FinderPage {
         } else {
             None
         }
-    }
-
-    /// Stage B: the next automatic step of ordinary Play after a saved list.
-    fn auto_next(&mut self) -> Option<Effect> {
-        let rows = self.saved.clone().unwrap_or_default();
-        if let Some(r) = rows
-            .iter()
-            .find(|r| r.enabled && r.playable && !r.picked && !self.auto_tried.contains(&r.id))
-        {
-            self.auto_tried.push(r.id);
-            return self.command(&format!("pick {}", r.n));
-        }
-        let picked: Vec<&SavedRow> = rows.iter().filter(|r| r.picked).collect();
-        if picked.is_empty() {
-            self.ordinary = Some(AutoPlay::Playing);
-            self.workshop_line = Some((
-                "None of the cheats turned on for this game can be used with this emulator, \
-                 so the game plays without them."
-                    .into(),
-                true,
-            ));
-            return self.toggle("play");
-        }
-        if picked.iter().any(|r| r.freeze) && !self.freeze_consent {
-            self.ordinary = Some(AutoPlay::Consent);
-            return self.command("allow-freezes");
-        }
-        self.ordinary = Some(AutoPlay::Applying);
-        self.command("apply-picked")
     }
 
     /// The typed number needs two bytes and this game's profile does not

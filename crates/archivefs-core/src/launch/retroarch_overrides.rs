@@ -6,9 +6,10 @@
 //! directory override (`.../<content folder name>.cfg`) and a per-game override
 //! (`.../<content file stem>.cfg`) on top of `retroarch.cfg`. A cheat launch
 //! pins a few settings (see [`RETROARCH_MANDATORY_KEYS`]) in its own generated
-//! profile and turns automatic overrides off, but the planner also refuses
-//! when an override that exists would set one of those keys, because then the
-//! launch's behaviour no longer matches what was planned.
+//! profile and keeps the person's overrides (Stage B, owner 2026-12-02: Play
+//! with cheats is ordinary Play), so the planner refuses when an override
+//! that exists would set one of those keys: then the saves or the cheats
+//! would no longer go where was planned.
 //!
 //! This module only looks. It never follows a link, opens nothing but regular
 //! files (no-follow, non-blocking, size-bounded), and treats anything it cannot

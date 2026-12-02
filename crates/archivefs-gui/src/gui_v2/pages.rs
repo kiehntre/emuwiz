@@ -3137,15 +3137,6 @@ impl App {
             }
             None => {}
         }
-        // Stage B: Play was pressed with cheats turned on for this game.
-        if let Some(game) = self
-            .native_workflows
-            .as_mut()
-            .and_then(|w| w.take_cheat_play())
-        {
-            self.mods.request_ordinary_play(game);
-            self.go(Route::CheatFinder(game));
-        }
         if self
             .native_workflows
             .as_mut()

@@ -109,10 +109,6 @@ pub struct Workshop {
     last_sample: Option<Instant>,
     /// W4 §7: a restore was not confirmed; only Stop or one more restore.
     state_unknown: bool,
-    /// Stage B: ordinary Play with cheats, in the player's real save folders.
-    /// The session's save-state steps are refused (slot 0 there is the
-    /// player's own state).
-    play: bool,
     /// W5: places where an imported cheat was just tried (applied by the
     /// person), with its id. Only an explicit Yes there, under the usual
     /// rules (a freeze must have been put back), verifies it.
@@ -242,12 +238,6 @@ fn refused(event: &str, why: &str) -> Result<Reply, String> {
 }
 
 impl Workshop {
-    /// Stage B: this workshop serves ordinary Play in the player's real save
-    /// folders (see [`Self::play`]).
-    pub fn in_play(&mut self) {
-        self.play = true;
-    }
-
     /// Binds writing for this session when the profile may write (Fuse 48K
     /// only); any other profile gets a workshop that refuses every change.
     pub fn start(
@@ -291,7 +281,6 @@ impl Workshop {
             next_chunk: 0,
             last_sample: None,
             state_unknown: false,
-            play: false,
             trying: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
             retroarch: native_export::discover_target,
@@ -1088,10 +1077,7 @@ impl Workshop {
     /// W4: sampling for the verification set runs while savestates are
     /// offered and writing is on.
     fn sampling(&self) -> bool {
-        !self.play
-            && self.available.is_ok()
-            && self.stopped.is_none()
-            && profile_may_savestate(self.profile_id)
+        self.available.is_ok() && self.stopped.is_none() && profile_may_savestate(self.profile_id)
     }
 
     /// W4 §7: one chunk of the running sample, between commands (the
@@ -1120,13 +1106,6 @@ impl Workshop {
     /// Never resumes or steps the game.
     fn save_state_steps(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
         const EV: &str = "save-state";
-        if self.play {
-            return refused(
-                EV,
-                "during Play your save states are your own; use RetroArch's or the game's own \
-                 save. Nothing was saved",
-            );
-        }
         if !profile_may_savestate(self.profile_id) {
             return refused(EV, "scratch states are not available for this machine yet");
         }
@@ -1584,7 +1563,7 @@ impl Workshop {
                        "carried": c.carried, "imported": c.stage == Stage::Imported,
                        "offered": self.offered(c), "id": c.id,
                        "playable": self.playable(c).is_ok(),
-                       "picked": self.picked.contains(&c.id), "enabled": c.enabled,
+                       "picked": self.picked.contains(&c.id),
                        "reverify": self.may_reverify(c).is_ok(),
                        "other_versions": c.also_verified.len()})
             })
@@ -2618,7 +2597,6 @@ mod tests {
             next_chunk: 0,
             last_sample: None,
             state_unknown: false,
-            play: false,
             trying: BTreeMap::new(),
             library_roots: no_library,
             retroarch: no_retroarch,
@@ -3136,21 +3114,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn in_play_the_players_state_slot_is_never_saved_over_and_freezes_stay() {
-        let d = tempfile::tempdir().unwrap();
-        let (mut w, mut s) = paused_session(d.path(), 1);
-        w.in_play();
-        w.frozen.insert(0x5000, frozen(Value::U8(1)));
-        s.held = 1;
-        let r = w.save_state(&mut s).unwrap();
-        assert!(r.json["refused"].is_string(), "{}", r.text);
-        assert!(r.text.contains("your own"), "{}", r.text);
-        assert!(s.slot.is_none() && s.log.is_empty(), "{:?}", s.log);
-        assert_eq!((w.frozen.len(), s.held), (1, 1), "nothing released");
-        assert!(!w.sampling());
     }
 
     #[test]

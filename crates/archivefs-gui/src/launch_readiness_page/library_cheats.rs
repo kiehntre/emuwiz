@@ -1,16 +1,34 @@
-//! Stage B: whether Play should start with the cheats a person turned on for
-//! this game in EmuWiz's cheat library (Game Details). Play with cheats then
-//! runs on EmuWiz's own checked-write engine (Cheat Finder's session in its
-//! ordinary-Play mode, with the player's real saves backed up first), so
-//! cheats can be switched on and off while the game runs.
+//! Stage B: Play uses the cheats a person turned on for this game in EmuWiz's
+//! own cheat library (Game Details), with no RetroArch menus. The cheats go
+//! through the same canonical cheat launch as a ticked `.cht` file
+//! (`retroarch_cheats::launch`): the person's own RetroArch settings (copied
+//! whole, overrides and per-game options still applied), real saves backed
+//! up first, the launch-owned cheat file applied on load, every check
+//! repeated just before RetroArch starts.
 //!
 //! Plain Play is never slowed or changed for a game without cheats: the
 //! library is only consulted for a cartridge-sized file whose core has an
 //! EmuWiz cheat rule, outside any archive.
 
+use super::retroarch_cheats::{self, Choice, Row};
 use archivefs_core::cheat_finder::cheat_store::{CheatStore, GameKey};
 use archivefs_core::cheat_finder::native_export;
-use archivefs_core::launch::RetroArchLaunchRequest;
+use archivefs_core::cheat_finder::play_cheats::{self, PlayCheats};
+use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
+use archivefs_core::emulator_environment::retroarch::DiscoveryEnvironment;
+use archivefs_core::game_identity::{
+    IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
+};
+use archivefs_core::launch::cheat_runtime_retroarch::RetroArchCheatLaunch;
+use archivefs_core::launch::libretro_probe::ProbeLauncher;
+use archivefs_core::launch::retroarch_cheat_candidates::retroarch_launch_candidates;
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::patch_manager::{
+    CheatPackAssociation, CheatPackCatalogueGame, CheatPackIdentityRequirement, CheatPackLimits,
+    UserCheatLibraryGame, preview_cheat_pack,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// The largest game file looked at for cheats at Play (the cartridge
 /// machines with cheat rules are all far smaller).
@@ -55,4 +73,136 @@ pub(crate) fn has_cheats_on(request: &RetroArchLaunchRequest) -> bool {
     store
         .list(&key)
         .is_ok_and(|cheats| cheats.iter().any(|c| c.enabled))
+}
+
+/// The worker's half: decides the cheats against the exact core RetroArch
+/// will load, then starts the canonical cheat launch (or a plain one when
+/// none can be used, after saying why on the page).
+pub(super) fn launch(
+    request: &RetroArchLaunchRequest,
+    probe: &dyn ProbeLauncher,
+    environment: &DiscoveryEnvironment,
+) -> Result<(RetroArchCheatLaunch, PlayCheats), String> {
+    let refuse = |why: String| format!("RetroArch was not started: {why}");
+    let command = preflight_retroarch_launch(request, &HostReadOnlyFilesystem, environment)
+        .map_err(|e| refuse(format!("{e:?}")))?;
+    let root = CheatStore::default_root().map_err(refuse)?;
+    let store = CheatStore::open(&root).map_err(refuse)?;
+    let play = play_cheats::prepare(
+        &store,
+        &root,
+        &request.selected_content_path,
+        &request.core_stem,
+        &command.selection.core_library,
+    )
+    .map_err(refuse)?
+    .ok_or_else(|| refuse("the cheats were turned off just now; press Play again".into()))?;
+    let choice = match &play.source {
+        Some(source) => Some(from_library(request, source, &play)?),
+        None => None,
+    };
+    let launched = match choice {
+        Some(choice) => retroarch_cheats::launch(request, &choice, probe, environment)?,
+        // On, but none usable with this core: plain Play, and the page
+        // shows which and why (never silently).
+        None => retroarch_cheats::launch_selection(
+            request,
+            retroarch_cheats::empty_selection(),
+            probe,
+            environment,
+        )?,
+    };
+    Ok((launched, play))
+}
+
+fn fact(kind: IdentityKind, value: &str, content: &Path) -> IdentityEvidence {
+    IdentityEvidence {
+        kind,
+        status: IdentityStatus::Verified,
+        value: Some(value.into()),
+        confidence: IdentityConfidence::StructuredMetadata,
+        provenance: IdentityProvenance {
+            archive_path: content.to_path_buf(),
+            member_path: None,
+            member_index: None,
+            method: "SHA-256 read at Play from the game file EmuWiz's cheats are saved for".into(),
+        },
+        diagnostic: String::new(),
+    }
+}
+
+/// A choice of exactly the library's cheats for this game, every one
+/// ticked. The game's SHA-256 was read from the file just now and names the
+/// cheats' store file, so the cheats are matched by content, not by title.
+fn from_library(
+    request: &RetroArchLaunchRequest,
+    source: &Path,
+    play: &PlayCheats,
+) -> Result<Choice, String> {
+    let name = source
+        .file_name()
+        .map(PathBuf::from)
+        .ok_or("the cheats for Play have no file name")?;
+    let title = request
+        .selected_content_path
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let catalogue = [CheatPackCatalogueGame {
+        game: UserCheatLibraryGame {
+            game_id: request.expected_game_key.clone(),
+            title: title.clone(),
+            platform: Some(request.expected_platform_id.clone()),
+            ..UserCheatLibraryGame::default()
+        },
+        facts: vec![fact(
+            IdentityKind::LooseRomSha256,
+            &play.game_sha256,
+            &request.selected_content_path,
+        )],
+        revision: None,
+    }];
+    let association = CheatPackAssociation {
+        title: Some(title),
+        platform: Some(request.expected_platform_id.clone()),
+        identities: vec![CheatPackIdentityRequirement {
+            kind: IdentityKind::LooseRomSha256,
+            value: play.game_sha256.clone(),
+        }],
+        ..CheatPackAssociation::default()
+    };
+    let preview = preview_cheat_pack(
+        source,
+        &catalogue,
+        &BTreeMap::from([(name, association)]),
+        &BTreeSet::new(),
+        &CheatPackLimits::default(),
+    )
+    .map_err(|e| format!("RetroArch was not started: the cheats could not be prepared: {e}"))?;
+    let game = preview
+        .games
+        .first()
+        .ok_or("RetroArch was not started: the cheats did not match this game")?;
+    let found = retroarch_launch_candidates(&preview, &game.key.clone());
+    if found.candidates.len() != play.included.len() {
+        return Err(format!(
+            "RetroArch was not started: {} of {} cheats could be prepared",
+            found.candidates.len(),
+            play.included.len()
+        ));
+    }
+    Ok(Choice::ticked(
+        request,
+        source,
+        found
+            .candidates
+            .into_iter()
+            .map(|candidate| Row {
+                candidate,
+                ticked: true,
+                variant: None,
+                acknowledged: false,
+            })
+            .collect(),
+        found.excluded,
+    ))
 }

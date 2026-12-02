@@ -103,9 +103,6 @@ pub(super) struct NativeWorkflows {
     waiting_for_bios: bool,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
-    /// Stage B: Play was pressed for a game with cheats turned on; the page
-    /// opens Play with cheats (EmuWiz's engine) for it.
-    cheat_play: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
@@ -589,7 +586,6 @@ impl NativeWorkflows {
             play_asked: None,
             waiting_for_bios: false,
             play_check_failed: None,
-            cheat_play: None,
             plain_next: false,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
@@ -1461,11 +1457,6 @@ impl NativeWorkflows {
         route
     }
 
-    /// Stage B: the game whose Play should open Play with cheats, once.
-    pub(super) fn take_cheat_play(&mut self) -> Option<i64> {
-        self.cheat_play.take()
-    }
-
     /// Starts the game through the planner's single safe request, exactly as
     /// Gamer View's Play does. Never picks between equally valid emulators.
     pub(super) fn try_play(&mut self, game_id: i64) -> PlayOutcome {
@@ -1499,15 +1490,16 @@ impl NativeWorkflows {
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
                 self.play_asked = None;
-                // Stage B: cheats turned on for this game: Play with cheats on
-                // EmuWiz's engine (saves backed up first), never by surprise
-                // after "Play without cheats".
+                // Stage B: cheats turned on for this game in Game Details:
+                // the canonical cheat launch with the person's own RetroArch
+                // settings; never after "Play without cheats".
                 let plain = std::mem::take(&mut self.plain_next);
                 if !plain
-                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &request
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
                     && launch_readiness_page::library_cheats::has_cheats_on(r)
                 {
-                    self.cheat_play = Some(game_id);
+                    self.app.launch_retroarch.start_library_cheats(r.clone());
+                    self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
                 request.start(

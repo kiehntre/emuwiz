@@ -2709,6 +2709,31 @@ impl RetroArchLaunchState {
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
+    /// Stage B: Play with the cheats turned on for this game in EmuWiz's
+    /// cheat library, through the canonical cheat launch (the person's own
+    /// RetroArch settings, saves backed up first). Every refusal happens in
+    /// the worker before RetroArch starts.
+    pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
+        if self.is_active() {
+            return;
+        }
+        let key = RetroArchLaunchKey::from_request(&request);
+        let probe = self
+            .probe
+            .clone()
+            .unwrap_or_else(retroarch_cheats::production_probe);
+        let environment = self.environment.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let environment =
+                environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
+            let result = library_cheats::launch(&request, probe.as_ref(), &environment)
+                .map(|(launched, _)| launched);
+            let _ = sender.send(result);
+        });
+        self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
+    }
+
     /// Launches with the user's cheat choices (Advanced view only). Without a
     /// choice for this exact request it is an ordinary launch. Every refusal
     /// happens in the worker before RetroArch starts.

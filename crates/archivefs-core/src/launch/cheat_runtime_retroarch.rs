@@ -744,6 +744,47 @@ pub fn launch_prepared_command(
             "your RetroArch settings could not be carried into the cheat launch ({why}), so it was not started; launching with default settings would silently drop your controls and video options"
         )));
     }
+    // Stage B (owner, 2026-12-02): settings changed during play are kept, as
+    // in normal Play. The copy saves on exit when the person's own settings
+    // do (RetroArch's default is on); what changed is written back after
+    // RetroArch exits (see `settings_writeback`).
+    let saves_on_exit = seed_text.as_deref().is_none_or(|seed| {
+        seed.lines()
+            .filter(|l| config_key(l) == Some("config_save_on_exit"))
+            .last()
+            .and_then(|l| l.split_once('='))
+            .is_none_or(|(_, v)| {
+                !matches!(
+                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+                    "false" | "0"
+                )
+            })
+    });
+    if saves_on_exit && let Some(settings) = &mut plan.retroarch {
+        settings.base_config_contents = settings.base_config_contents.replace(
+            "config_save_on_exit = \"false\"",
+            "config_save_on_exit = \"true\"",
+        );
+    }
+    let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
+        (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
+            .ok()
+            .map(|data| settings_writeback::SettingsWriteback {
+                copy: settings.base_config_path.clone(),
+                real: real.clone(),
+                launched: compose_base_config(Some(seed), &settings.base_config_contents).0,
+                real_sha256: settings_writeback::sha256(seed.as_bytes()),
+                owned: settings
+                    .base_config_contents
+                    .lines()
+                    .filter_map(config_key)
+                    .map(str::to_string)
+                    .collect(),
+                launch_root: launch_root.clone(),
+                backup_dir: data.join("retroarch-settings-backups"),
+            }),
+        _ => None,
+    };
     let runtime = retroarch_runtime_plan(&plan, &launch_root, seed_text.as_deref())
         .map_err(RetroArchCheatLaunchError::Cheats)?;
     let Some((runtime, seeded)) = runtime else {
@@ -787,6 +828,9 @@ pub fn launch_prepared_command(
             }
         },
     );
+    if let Some(w) = writeback {
+        session.after_exit(move || settings_writeback::write_back(&w).words());
+    }
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
@@ -823,6 +867,9 @@ pub fn receipt_of(launch: &RetroArchCheatLaunch) -> Option<&CheatRuntimeReceipt>
         RetroArchCheatLaunch::WithCheats { session, .. } => Some(session.receipt()),
     }
 }
+
+#[path = "cheat_runtime_retroarch/settings_writeback.rs"]
+pub mod settings_writeback;
 
 #[cfg(test)]
 mod tests;

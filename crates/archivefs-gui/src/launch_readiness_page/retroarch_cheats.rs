@@ -180,6 +180,26 @@ impl Choice {
         })
     }
 
+    /// Stage B: a choice whose rows were prepared elsewhere (the library's
+    /// cheats, matched by content), for exactly this request.
+    pub(super) fn ticked(
+        request: &RetroArchLaunchRequest,
+        file: &Path,
+        rows: Vec<Row>,
+        excluded: Vec<ExcludedCheat>,
+    ) -> Self {
+        Self {
+            content: request.selected_content_path.clone(),
+            game_key: request.expected_game_key.clone(),
+            platform: request.expected_platform_id.clone(),
+            profile: request.profile,
+            core_stem: request.core_stem.clone(),
+            file: file.to_path_buf(),
+            rows,
+            excluded,
+        }
+    }
+
     pub(super) fn matches(&self, request: &RetroArchLaunchRequest) -> bool {
         self.content == request.selected_content_path
             && self.game_key == request.expected_game_key
@@ -355,6 +375,20 @@ pub(super) fn launch(
         probe,
         environment,
     )
+}
+
+/// Stage B: no cheats (the canonical handoff then starts a plain launch).
+pub(super) fn empty_selection() -> RetroArchCheatSelection {
+    RetroArchCheatSelection {
+        candidates: Vec::new(),
+        selections: Vec::new(),
+        core_library_name: String::new(),
+        effective_overrides: Vec::new(),
+        expected_core: None,
+        expected_executable: None,
+        additional_sources: Vec::new(),
+        start_from_snapshot: false,
+    }
 }
 
 /// Common canonical handoff for native .cht choices and verified Fuse POK
