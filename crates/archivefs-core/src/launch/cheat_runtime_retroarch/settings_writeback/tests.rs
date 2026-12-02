@@ -170,3 +170,17 @@ fn save_on_exit_follows_the_players_own_setting() {
     )));
     assert!(on(Some("# config_save_on_exit = \"false\"\n")));
 }
+
+#[test]
+fn global_core_options_stay_the_players_own() {
+    use super::super::beside_the_settings as beside;
+    let real = Path::new("/home/p/.config/retroarch/retroarch.cfg");
+    let want = vec![(
+        "core_options_path",
+        "/home/p/.config/retroarch/retroarch-core-options.cfg".to_string(),
+    )];
+    assert_eq!(beside(None, real), want);
+    assert_eq!(beside(Some("video_driver = \"gl\"\n"), real), want);
+    assert_eq!(beside(Some("core_options_path = \"\"\n"), real), want);
+    assert!(beside(Some("core_options_path = \"/x/all.opt\"\n"), real).is_empty());
+}

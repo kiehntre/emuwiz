@@ -177,6 +177,39 @@ fn config_key(line: &str) -> Option<&str> {
     trimmed.split_once('=').map(|(key, _)| key.trim())
 }
 
+/// Stage B: settings RetroArch looks for next to the settings file it was
+/// given, unless the person names them. RetroArch runs on the launch's copy,
+/// so without these it would use the copy's folder: global core options
+/// (`retroarch-core-options.cfg`) would be missing, and changes to them lost.
+/// Per-game options, overrides and remaps come from the configuration folder
+/// and are unaffected. Nothing is added for a key the person sets.
+#[must_use]
+pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str, String)> {
+    let named = |key: &str| {
+        seed.is_some_and(|seed| {
+            seed.lines()
+                .filter(|l| config_key(l) == Some(key))
+                .last()
+                .and_then(|l| l.split_once('='))
+                .is_some_and(|(_, v)| !v.trim().trim_matches('"').is_empty())
+        })
+    };
+    let Some(folder) = real.parent() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if !named("core_options_path") {
+        out.push((
+            "core_options_path",
+            folder
+                .join("retroarch-core-options.cfg")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+    }
+    out
+}
+
 /// Stage B: whether this person's RetroArch saves its settings on exit
 /// (`config_save_on_exit`, last value wins; RetroArch's default is on). When
 /// it does not, nothing changed during play is kept, as in normal Play.
@@ -773,6 +806,16 @@ pub fn launch_prepared_command(
             "config_save_on_exit = \"false\"",
             "config_save_on_exit = \"true\"",
         );
+    }
+    // Settings RetroArch finds beside its settings file when the person has
+    // not named them: pointed back at theirs, since RetroArch is given the
+    // launch's copy (see `beside_the_settings`).
+    if let (Some(real), Some(settings)) = (&seed_path, &mut plan.retroarch) {
+        for (key, value) in beside_the_settings(seed_text.as_deref(), real) {
+            settings
+                .base_config_contents
+                .push_str(&format!("{key} = \"{value}\"\n"));
+        }
     }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
         (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
