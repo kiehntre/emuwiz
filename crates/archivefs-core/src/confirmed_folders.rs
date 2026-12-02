@@ -1,0 +1,391 @@
+//! Systems the person confirmed once for a whole folder of games.
+//!
+//! A game whose file format several systems share (a `.d64`, `.adf`, `.dsk`,
+//! `.tap`, ...) is only guessed from its folder, and a guess never enables
+//! ordinary Play. Confirming the folder's system makes every game in it that
+//! the system can use count as the person's choice, now and for games a later
+//! scan finds there, across restarts and rebuilt libraries:
+//!
+//! * A rule is a folder, a system and the folder's storage
+//!   ([`SourceRootBinding`]). A different drive or share mounted at the same
+//!   path is not the folder that was confirmed: its rule stays inactive and
+//!   its games are guessed again until it is confirmed there.
+//! * Rules live beside the library database (written atomically, the previous
+//!   version kept as a backup), so a rebuilt library gets them back.
+//! * Applying a rule records the system as `confirmed_folder` evidence. It
+//!   never replaces a game's own manual choice, header, RomM or verified
+//!   catalogue evidence; a game whose stronger evidence says another system is
+//!   reported as a conflict. A file whose format the system does not use is
+//!   left out. It is never shown or counted as verified.
+//! * The nearest confirmed folder wins, so a `c128` folder inside a confirmed
+//!   `c64` folder can be confirmed as a C128.
+//! * Undo removes the rule and the folder's confirmation rows, and each game's
+//!   earlier system becomes current again.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalogue_health::SourceRootBinding;
+use crate::database::confirmed_folders::{ConfirmOutcome, FolderGame, format_fits};
+use crate::database::{CONFIRMED_FOLDER_SOURCE, Database};
+
+pub const FILE_NAME: &str = "confirmed-platform-folders.json";
+/// The version before the last change.
+pub const BACKUP_SUFFIX: &str = ".previous";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub folder: PathBuf,
+    pub platform: String,
+    /// The folder's storage when it was confirmed.
+    pub binding: Option<SourceRootBinding>,
+    pub confirmed_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    pub version: u32,
+    pub rules: Vec<Rule>,
+}
+
+/// Whether a rule applies now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleState {
+    Active,
+    /// The folder is there, but on other storage than the one confirmed.
+    OtherStorage,
+    /// The folder cannot be reached now.
+    Away,
+}
+
+/// The store beside the library database.
+pub fn store_path(database_path: &Path) -> PathBuf {
+    database_path.with_file_name(FILE_NAME)
+}
+
+pub fn load(store: &Path) -> crate::Result<Rules> {
+    match std::fs::read_to_string(store) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::ArchiveFsError::Database(format!(
+                "the confirmed system folders ({}) cannot be read: {error}",
+                store.display()
+            ))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Rules {
+            version: 1,
+            rules: Vec::new(),
+        }),
+        Err(error) => Err(crate::ArchiveFsError::Database(format!(
+            "the confirmed system folders ({}) cannot be read: {error}",
+            store.display()
+        ))),
+    }
+}
+
+/// Writes the rules atomically, keeping the version before as a backup.
+fn save(store: &Path, rules: &Rules) -> crate::Result<()> {
+    let text = serde_json::to_string_pretty(rules)
+        .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
+    if let Ok(previous) = std::fs::read_to_string(store) {
+        let backup = store.with_file_name(format!("{FILE_NAME}{BACKUP_SUFFIX}"));
+        crate::atomic_write_text(&backup, &previous)?;
+    }
+    crate::atomic_write_text(store, &text)
+}
+
+pub fn state(rule: &Rule) -> RuleState {
+    match (SourceRootBinding::inspect(&rule.folder), &rule.binding) {
+        (None, _) => RuleState::Away,
+        (Some(now), Some(then)) if now.same_storage(then) => RuleState::Active,
+        _ => RuleState::OtherStorage,
+    }
+}
+
+/// The nearest rule for `path` among `rules`.
+pub fn nearest<'a>(rules: &'a [Rule], path: &Path) -> Option<&'a Rule> {
+    rules
+        .iter()
+        .filter(|rule| path.starts_with(&rule.folder) && path != rule.folder)
+        .max_by_key(|rule| rule.folder.components().count())
+}
+
+/// The nearest folder above `game` whose name is `platform`'s (for example
+/// `.../C64/Games/Archon.d64` gives `.../C64`): the folder to offer for
+/// confirmation from a game's Launch page.
+pub fn suggested_folder(game: &Path, platform: &str) -> Option<PathBuf> {
+    game.ancestors().skip(1).find_map(|folder| {
+        let name = folder.file_name()?.to_string_lossy().into_owned();
+        crate::platform::detect::nearest_platform_folder(&[name])
+            .filter(|(found, _)| found.id == platform)
+            .map(|_| folder.to_path_buf())
+    })
+}
+
+/// What confirming or applying did, for the person to see.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub confirmed: usize,
+    pub already: usize,
+    /// Games with a system the person chose for them alone.
+    pub own_choice: usize,
+    /// Files whose format the folder's system does not use.
+    pub left_out: Vec<PathBuf>,
+    /// Games whose stronger evidence says another system.
+    pub conflicts: Vec<Conflict>,
+    /// Rules not applied: the folder is away or on other storage.
+    pub inactive: Vec<(PathBuf, RuleState)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub path: PathBuf,
+    pub platform: String,
+    pub source: String,
+}
+
+/// Confirms `platform` for every game in each folder in one step, and
+/// applies it. A folder that cannot be reached, or one already confirmed for
+/// another system, is refused before anything changes.
+pub fn confirm(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+) -> crate::Result<Applied> {
+    let mut rules = load(store)?;
+    let now = crate::dat::sources::now_unix();
+    for (folder, platform) in folders {
+        let binding = SourceRootBinding::inspect(folder).ok_or_else(|| {
+            crate::ArchiveFsError::Database(format!(
+                "{} cannot be reached, so it cannot be confirmed now",
+                folder.display()
+            ))
+        })?;
+        if folder.to_str().is_none() {
+            return Err(crate::ArchiveFsError::Database(format!(
+                "{} has a name EmuWiz cannot keep",
+                folder.display()
+            )));
+        }
+        rules.rules.retain(|rule| &rule.folder != folder);
+        rules.rules.push(Rule {
+            folder: folder.clone(),
+            platform: platform.clone(),
+            binding: Some(binding),
+            confirmed_at_unix: now,
+        });
+    }
+    rules.version = 1;
+    save(store, &rules)?;
+    apply_rules(database, &rules.rules)
+}
+
+/// Takes back each folder's confirmation: the rule goes, and every game it
+/// set has its earlier system again. A system the person chose for one game
+/// stays. Returns how many games changed.
+pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate::Result<usize> {
+    let mut rules = load(store)?;
+    let before = rules.clone();
+    rules.rules.retain(|rule| !folders.contains(&rule.folder));
+    let mut changed = 0;
+    for folder in folders {
+        for game in database.games_in_folder(folder)? {
+            // A game a nearer folder that stays confirmed covers keeps it.
+            let undone = nearest(&before.rules, &game.path)
+                .is_none_or(|rule| folders.contains(&rule.folder));
+            if !undone {
+                continue;
+            }
+            if database.unconfirm_folder_platform(game.archive_id)? {
+                changed += 1;
+            }
+        }
+    }
+    if rules != before {
+        save(store, &rules)?;
+    }
+    // What an outer folder that stays confirmed covers is applied again.
+    apply_rules(database, &rules.rules)?;
+    Ok(changed)
+}
+
+/// Applies the store's rules to the library, after a scan or a rebuild:
+/// games found since get the confirmed system. Rules whose folder is away
+/// or on other storage are not applied, and what they set is taken back.
+pub fn apply(database: &mut Database, store: &Path) -> crate::Result<Applied> {
+    let rules = load(store)?;
+    if rules.rules.is_empty() {
+        return Ok(Applied::default());
+    }
+    apply_rules(database, &rules.rules)
+}
+
+fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied> {
+    let mut applied = Applied::default();
+    let mut active = Vec::new();
+    for rule in rules {
+        match state(rule) {
+            RuleState::Active => active.push(rule.clone()),
+            other => {
+                // Another drive at this path: what was confirmed is not its.
+                if other == RuleState::OtherStorage {
+                    for game in database.games_in_folder(&rule.folder)? {
+                        let covered = nearest(rules, &game.path)
+                            .is_some_and(|nearest| nearest.folder == rule.folder);
+                        if covered {
+                            database.unconfirm_folder_platform(game.archive_id)?;
+                        }
+                    }
+                }
+                applied.inactive.push((rule.folder.clone(), other));
+            }
+        }
+    }
+    for rule in &active {
+        for game in database.games_in_folder(&rule.folder)? {
+            if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != rule.folder) {
+                continue;
+            }
+            if !format_fits(game.direct, &game.path, &rule.platform) {
+                applied.left_out.push(game.path);
+                continue;
+            }
+            match database.confirm_folder_platform(game.archive_id, &rule.platform)? {
+                ConfirmOutcome::Confirmed => applied.confirmed += 1,
+                ConfirmOutcome::Already => applied.already += 1,
+                ConfirmOutcome::OwnChoice => applied.own_choice += 1,
+                ConfirmOutcome::Conflict { platform, source } => applied.conflicts.push(Conflict {
+                    path: game.path,
+                    platform,
+                    source,
+                }),
+            }
+        }
+    }
+    Ok(applied)
+}
+
+/// One folder that could be confirmed in bulk, from the systems the library
+/// already took from folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub folder: PathBuf,
+    pub platform: String,
+    /// Games in it that would be confirmed.
+    pub games: usize,
+    /// Files whose format this system does not use: left out.
+    pub left_out: usize,
+    /// Games in it already given another system by stronger evidence, or by
+    /// the person for that game alone: left as they are.
+    pub conflicts: usize,
+    /// Games in it whose folder suggests a different system: the folder is
+    /// mixed and is not offered.
+    pub mixed: usize,
+    pub already_confirmed: bool,
+}
+
+/// The folders the library's folder-based systems came from, each with what
+/// confirming it would do. Read-only; reads no game file.
+pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate>> {
+    let rules = load(store)?.rules;
+    let mut found: BTreeMap<(PathBuf, String), Candidate> = BTreeMap::new();
+    for game in database.games_with_folder_systems()? {
+        let Some((platform, source)) = &game.current else {
+            continue;
+        };
+        let folder = match source.as_str() {
+            crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE => game.source_root.clone(),
+            CONFIRMED_FOLDER_SOURCE => match nearest(&rules, &game.path) {
+                Some(rule) => rule.folder.clone(),
+                None => continue,
+            },
+            _ => platform_folder(&game, platform),
+        };
+        let entry = found
+            .entry((folder.clone(), platform.clone()))
+            .or_insert_with(|| Candidate {
+                already_confirmed: rules
+                    .iter()
+                    .any(|rule| rule.folder == folder && &rule.platform == platform),
+                folder,
+                platform: platform.clone(),
+                games: 0,
+                left_out: 0,
+                conflicts: 0,
+                mixed: 0,
+            });
+        if format_fits(game.direct, &game.path, platform) {
+            entry.games += 1;
+        } else {
+            entry.left_out += 1;
+        }
+    }
+    // Games under each folder that something stronger, or the person, put
+    // on another system; and folder-guessed games of another system.
+    let candidates: Vec<(PathBuf, String)> = found.keys().cloned().collect();
+    for (folder, platform) in candidates {
+        let mut conflicts = 0;
+        let mut mixed = 0;
+        for game in database.games_in_folder(&folder)? {
+            let Some((other, source)) = &game.current else {
+                continue;
+            };
+            if other == &platform {
+                continue;
+            }
+            let from_folder = matches!(
+                source.as_str(),
+                "folder_alias"
+                    | crate::database::CUSTOM_FOLDER_ALIAS_SOURCE
+                    | crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
+            );
+            // A nested folder of its own system is its own candidate.
+            let nested = from_folder
+                && platform_folder(&game, other) != folder
+                && platform_folder(&game, other).starts_with(&folder);
+            match (from_folder, nested) {
+                (true, true) => {}
+                (true, false) => mixed += 1,
+                (false, _) => conflicts += 1,
+            }
+        }
+        if let Some(candidate) = found.get_mut(&(folder, platform)) {
+            candidate.conflicts = conflicts;
+            candidate.mixed = mixed;
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// The folder a folder-name system came from: the nearest folder above the
+/// game whose name is that system's, or the game's own folder.
+fn platform_folder(game: &FolderGame, platform: &str) -> PathBuf {
+    let own = game
+        .path
+        .parent()
+        .unwrap_or(&game.source_root)
+        .to_path_buf();
+    let Some((found, name)) =
+        crate::detect_platform_from_folder_alias_with_match(&game.path, &game.source_root)
+    else {
+        return own;
+    };
+    if found != platform {
+        return own;
+    }
+    game.path
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(&game.source_root))
+        .find(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy() == name)
+        })
+        .map_or(own, Path::to_path_buf)
+}
+
+#[cfg(test)]
+#[path = "confirmed_folders_tests.rs"]
+mod tests;

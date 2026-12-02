@@ -1,0 +1,297 @@
+use super::*;
+
+const C64: &str = "Commodore 64";
+const C128: &str = "Commodore 128";
+
+struct Lib {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    db: Database,
+    store: PathBuf,
+}
+
+impl Lib {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = temp.path().join("lib.sqlite3");
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let store = store_path(&db_path);
+        Lib {
+            _temp: temp,
+            root,
+            db,
+            store,
+        }
+    }
+
+    /// A game at `relative`, with `system` from `source` (as a scan would).
+    fn game(&mut self, relative: &str, system: Option<(&str, &str)>) -> i64 {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, relative.as_bytes()).unwrap();
+        let folder = self.db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&path, &self.root).unwrap();
+        let id = self
+            .db
+            .upsert_archive(folder, &self.root, &archive)
+            .unwrap()
+            .archive_id;
+        if let Some((platform, source)) = system {
+            self.db.assign_platform(id, Some(platform), source).unwrap();
+        }
+        id
+    }
+
+    fn current(&self, id: i64) -> Option<(String, String)> {
+        rusqlite::Connection::open(self.db.path())
+            .unwrap()
+            .query_row(
+                "SELECT platform, source FROM platform_assignments WHERE archive_id=?1 AND is_current=1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    fn reopen(&mut self) {
+        let path = self.db.path().to_path_buf();
+        self.db = Database::open_or_create(&path).unwrap();
+    }
+}
+
+fn pair(platform: &str, source: &str) -> Option<(String, String)> {
+    Some((platform.to_string(), source.to_string()))
+}
+
+#[test]
+fn a_confirmed_folder_gives_its_games_the_system_and_reaches_games_found_later() {
+    let mut lib = Lib::new();
+    let a = lib.game("C64/Archon.tap", Some((C64, "folder_alias")));
+    let b = lib.game("C64/Elite/Elite.tap", None);
+    let text = lib.game("C64/Stray Amiga.adf", None);
+    let folder = lib.root.join("C64");
+
+    let done = confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert_eq!(done.confirmed, 2);
+    assert_eq!(done.left_out, vec![lib.root.join("C64/Stray Amiga.adf")]);
+    assert_eq!(lib.current(a), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(b), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(text), None);
+
+    // A later scan's folder guess never replaces it ...
+    lib.db
+        .assign_platform(a, Some(C64), "folder_alias")
+        .unwrap();
+    lib.db
+        .assign_platform(a, Some("Other"), "heuristic-path-detector")
+        .unwrap();
+    assert_eq!(lib.current(a), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    // ... and a game found after a restart gets it from the stored rule.
+    lib.reopen();
+    let later = lib.game("C64/New/Later.tap", Some((C64, "folder_alias")));
+    let again = apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!((again.confirmed, again.already), (1, 2));
+    assert_eq!(lib.current(later), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}
+
+#[test]
+fn stronger_evidence_and_the_persons_own_choice_win_and_are_reported() {
+    let mut lib = Lib::new();
+    let header = lib.game("C64/Odd.tap", Some(("ZX Spectrum", "header_identity")));
+    let mine = lib.game("C64/Mine.tap", None);
+    lib.db.set_manual_platform(mine, C128).unwrap();
+    let folder = lib.root.join("C64");
+
+    let done = confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert_eq!(done.confirmed, 0);
+    assert_eq!(done.own_choice, 1);
+    assert_eq!(done.conflicts.len(), 1);
+    assert_eq!(done.conflicts[0].path, lib.root.join("C64/Odd.tap"));
+    assert_eq!(done.conflicts[0].platform, "ZX Spectrum");
+    assert_eq!(lib.current(header), pair("ZX Spectrum", "header_identity"));
+    assert_eq!(lib.current(mine), pair(C128, "manual"));
+
+    // Undo keeps the person's choice for one game inside the folder.
+    undo(&mut lib.db, &lib.store, &[folder]).unwrap();
+    assert_eq!(lib.current(mine), pair(C128, "manual"));
+}
+
+#[test]
+fn undo_gives_each_game_its_earlier_system_and_survives_a_restart() {
+    let mut lib = Lib::new();
+    let guessed = lib.game("C64/Archon.tap", Some((C64, "folder_alias")));
+    let unknown = lib.game("C64/Unknown.tap", None);
+    let folder = lib.root.join("C64");
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    // Confirmed after the guessed game: a manual choice later is its own.
+    let changed = lib.game("C64/Later.tap", Some((C64, "folder_alias")));
+    apply(&mut lib.db, &lib.store).unwrap();
+    lib.db.set_manual_platform(changed, C128).unwrap();
+
+    lib.reopen();
+    assert_eq!(
+        undo(&mut lib.db, &lib.store, std::slice::from_ref(&folder)).unwrap(),
+        2
+    );
+    assert_eq!(lib.current(guessed), pair(C64, "folder_alias"));
+    assert_eq!(lib.current(unknown), None);
+    assert_eq!(lib.current(changed), pair(C128, "manual"));
+    assert!(load(&lib.store).unwrap().rules.is_empty());
+
+    // Nothing comes back after a restart and the next scan's hook.
+    lib.reopen();
+    apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(lib.current(guessed), pair(C64, "folder_alias"));
+    // Clearing the manual choice never brings the confirmation back.
+    lib.db.clear_manual_platform(changed).unwrap();
+    assert_ne!(
+        lib.current(changed).map(|c| c.1).as_deref(),
+        Some(CONFIRMED_FOLDER_SOURCE)
+    );
+}
+
+#[test]
+fn the_store_is_written_with_the_previous_version_kept() {
+    let mut lib = Lib::new();
+    lib.game("C64/A.tap", None);
+    lib.game("C128/B.d71", None);
+    let c64 = lib.root.join("C64");
+    let c128 = lib.root.join("C128");
+    confirm(&mut lib.db, &lib.store, &[(c64.clone(), C64.into())]).unwrap();
+    let first = std::fs::read_to_string(&lib.store).unwrap();
+    confirm(&mut lib.db, &lib.store, &[(c128.clone(), C128.into())]).unwrap();
+    let backup = lib
+        .store
+        .with_file_name(format!("{FILE_NAME}{BACKUP_SUFFIX}"));
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), first);
+    let rules = load(&lib.store).unwrap().rules;
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().all(|rule| rule.binding.is_some()));
+
+    // A damaged store is reported, never taken as "nothing confirmed".
+    std::fs::write(&lib.store, "{not json").unwrap();
+    assert!(load(&lib.store).is_err());
+    assert!(apply(&mut lib.db, &lib.store).is_err());
+}
+
+#[test]
+fn other_storage_at_the_same_path_does_not_inherit_the_confirmation() {
+    let mut lib = Lib::new();
+    let a = lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    let folder = lib.root.join("C64");
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert_eq!(lib.current(a), pair(C64, CONFIRMED_FOLDER_SOURCE));
+
+    // Another folder now at the same path (as another drive would be).
+    let moved = lib.root.join("C64-was");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("A.tap"), b"other drive").unwrap();
+    let rule = load(&lib.store).unwrap().rules.remove(0);
+    assert_eq!(state(&rule), RuleState::OtherStorage);
+
+    let done = apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(
+        done.inactive,
+        vec![(folder.clone(), RuleState::OtherStorage)]
+    );
+    assert_eq!(lib.current(a), pair(C64, "folder_alias"));
+
+    // Unreachable: not applied, nothing taken back.
+    std::fs::remove_file(folder.join("A.tap")).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    assert_eq!(state(&rule), RuleState::Away);
+
+    // The original back where it was is the same storage again.
+    std::fs::rename(&moved, &folder).unwrap();
+    assert_eq!(state(&rule), RuleState::Active);
+
+    // Other storage there instead: confirming it again binds the rule to it.
+    std::fs::rename(&folder, &moved).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("A.tap"), b"other drive").unwrap();
+    assert_eq!(state(&rule), RuleState::OtherStorage);
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    let rebound = load(&lib.store).unwrap().rules.remove(0);
+    assert_eq!(state(&rebound), RuleState::Active);
+    assert_eq!(lib.current(a), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}
+
+#[test]
+fn the_nearest_confirmed_folder_wins() {
+    let mut lib = Lib::new();
+    let c64 = lib.game("Commodore/Game.tap", None);
+    let c128 = lib.game("Commodore/C128/Disk.d71", None);
+    let outer = lib.root.join("Commodore");
+    let inner = lib.root.join("Commodore/C128");
+    confirm(
+        &mut lib.db,
+        &lib.store,
+        &[(outer.clone(), C64.into()), (inner.clone(), C128.into())],
+    )
+    .unwrap();
+    assert_eq!(lib.current(c64), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(c128), pair(C128, CONFIRMED_FOLDER_SOURCE));
+
+    // Undoing the inner folder hands its games to the outer rule.
+    undo(&mut lib.db, &lib.store, &[inner]).unwrap();
+    let now = lib.current(c128);
+    if crate::platform::platform_by_id(C64)
+        .unwrap()
+        .accepts_extension("d71")
+    {
+        assert_eq!(now, pair(C64, CONFIRMED_FOLDER_SOURCE));
+    } else {
+        assert_eq!(
+            now, None,
+            "a format the outer system does not use is left out"
+        );
+    }
+    assert_eq!(lib.current(c64), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}
+
+#[test]
+fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
+    let mut lib = Lib::new();
+    for name in ["A", "B", "C"] {
+        lib.game(&format!("C64/{name}.tap"), Some((C64, "folder_alias")));
+    }
+    lib.game("C64/Other Amiga.adf", Some((C64, "folder_alias")));
+    lib.game("C64/Spec.tap", Some(("ZX Spectrum", "header_identity")));
+    lib.game("C64/Stray.tap", Some(("ZX Spectrum", "folder_alias")));
+    lib.game("Amiga/X.adf", Some(("Amiga", "folder_alias")));
+    lib.game("C64/C128/D.d71", Some((C128, "folder_alias")));
+
+    let preview = preview(&lib.db, &lib.store).unwrap();
+    let c64 = preview
+        .iter()
+        .find(|c| c.folder == lib.root.join("C64") && c.platform == C64)
+        .unwrap();
+    assert_eq!((c64.games, c64.left_out, c64.conflicts), (3, 1, 1));
+    // Stray.tap's folder guess is another system; the nested C128 folder
+    // is its own candidate and does not count.
+    assert_eq!(c64.mixed, 1, "{preview:#?}");
+    assert!(!c64.already_confirmed);
+    assert!(
+        preview
+            .iter()
+            .any(|c| c.folder == lib.root.join("C64/C128") && c.platform == C128)
+    );
+    assert!(preview.iter().any(|c| c.folder == lib.root.join("Amiga")));
+    // Preview changes nothing.
+    assert!(!lib.store.exists());
+}
+
+#[test]
+fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
+    let game = Path::new("/games/Commodore/C64/Disks/Archon (1984).d64");
+    assert_eq!(
+        suggested_folder(game, C64),
+        Some(PathBuf::from("/games/Commodore/C64"))
+    );
+    assert_eq!(suggested_folder(game, C128), None);
+}

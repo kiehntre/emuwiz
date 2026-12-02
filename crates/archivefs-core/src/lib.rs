@@ -186,21 +186,22 @@ pub use database::database_restore_fault_injection;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
-    BulkPlatformAssignmentResult, CUSTOM_FOLDER_ALIAS_SOURCE, CatalogueStats, CompletedScanSummary,
-    CueDiscCatalogue, CueDiscRevalidation, CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE,
-    DatDiscOrderOutcome, DatRecheckAttempt, Database, DatabaseCheckOutcome, DatabaseCheckStatus,
-    DatabaseDiagnostic, DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding,
-    DatabaseHealth, DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan,
-    DatabaseRestoreReceipt, DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding,
-    DatabaseSidecarKind, DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord,
-    DiscoveryDetailsPage, DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition,
-    JournalRecoveryReceipt, JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE,
-    MAX_RETAINED_DISCOVERY_RUNS, MissingArchiveRemovalResult, PersistedArchive,
-    PersistedSetAuditDependency, PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange,
-    PlatformCorrectionCandidate, PlatformCorrectionGroup, PlatformCorrectionPreview,
-    PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary, PlatformCorrectionRefusal,
-    PlatformCorrectionReview, PlatformCorrections, PlatformCorrectionsApplied,
-    PlatformCorrectionsUndone, PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    BulkPlatformAssignmentResult, CONFIRMED_FOLDER_SOURCE, CUSTOM_FOLDER_ALIAS_SOURCE,
+    CatalogueStats, CompletedScanSummary, CueDiscCatalogue, CueDiscRevalidation,
+    CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE, DatDiscOrderOutcome, DatRecheckAttempt,
+    Database, DatabaseCheckOutcome, DatabaseCheckStatus, DatabaseDiagnostic,
+    DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding, DatabaseHealth,
+    DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
+    DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
+    DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
+    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, JournalRecoveryReceipt,
+    JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS,
+    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
+    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
+    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
+    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
+    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
+    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
     PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
     PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
     RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
@@ -748,6 +749,7 @@ pub mod mod_history;
 pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
+pub mod confirmed_folders;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
@@ -8136,7 +8138,7 @@ pub(crate) fn disc_sheet_platform(
         })
 }
 
-fn detect_platform_from_folder_alias_with_match(
+pub(crate) fn detect_platform_from_folder_alias_with_match(
     path: &Path,
     source_root: &Path,
 ) -> Option<(&'static str, String)> {

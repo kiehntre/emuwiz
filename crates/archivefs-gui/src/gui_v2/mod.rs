@@ -20,6 +20,7 @@ mod cheat_finder_page;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
+mod confirmed_folders_page;
 #[cfg(test)]
 mod dat_exact_tests;
 mod database_recovery;
@@ -563,6 +564,7 @@ pub(super) struct App {
     equiv: equivalent_duplicates::EquivalentState,
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
+    folder_systems: confirmed_folders_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
@@ -712,6 +714,7 @@ impl App {
             equiv: Default::default(),
             storage: Default::default(),
             reconcile: Default::default(),
+            folder_systems: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
@@ -2519,6 +2522,13 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::FolderSystems(found) => {
+                                    let note = found.note.clone().unwrap_or_else(|| {
+                                        "Read the folder systems. Nothing was changed.".into()
+                                    });
+                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    self.finish_folder_systems(Ok(found));
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -2545,6 +2555,9 @@ impl App {
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
+                            }
+                            if self.folder_systems.job == Some(id) {
+                                self.finish_folder_systems(Err(error.clone()));
                             }
                             if was_load_job {
                                 self.library_load_failed(&error);
