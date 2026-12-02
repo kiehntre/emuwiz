@@ -228,13 +228,11 @@ pub(super) fn show_controls(
                 option_id: option_id.clone(),
             }));
         }
-        // A launch-only file-hash key is not a stable game identity, so it is
-        // never written as a per-game default (use once / system stay available).
-        if chosen != Some(LaunchChoiceSource::Game)
-            && !archivefs_core::launch::unverified_media::is_unverified_key(game_key)
-            && super::azahar::game_default_allowed(game_key)
-            && super::vita3k::game_default_allowed(game_key)
-            && ui.button("Default for this game").clicked()
+        // Every game can keep its own choice, identified or not: choosing
+        // an emulator is a preference, not an identity claim (owner decision
+        // 2026-12-02). Core stores an unidentified game's choice by its
+        // contents and its system.
+        if chosen != Some(LaunchChoiceSource::Game) && ui.button("Default for this game").clicked()
         {
             action = Some(LaunchChoiceAction::SetDefault(LaunchPreference::game(
                 platform_id,

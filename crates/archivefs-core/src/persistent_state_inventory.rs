@@ -596,6 +596,10 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
     if matches!(extension.as_str(), "state" | "savestate" | "sta" | "sst") {
         return PersistentStateType::SaveState;
     }
+    // FS-UAE writes its save states as `.uss`.
+    if emulator == StateEmulator::FsUae && extension == "uss" {
+        return PersistentStateType::SaveState;
+    }
     if matches!(extension.as_str(), "mcr" | "mcd" | "mc2" | "ps2" | "vmu") {
         return PersistentStateType::MemoryCard;
     }
@@ -680,6 +684,19 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn fsuae_uss_files_are_save_states() {
+        assert_eq!(
+            classify_path(StateEmulator::FsUae, Path::new("/s/t2/Saved State 1.uss")),
+            PersistentStateType::SaveState
+        );
+        assert_ne!(
+            classify_path(StateEmulator::Hatari, Path::new("/s/x.uss")),
+            PersistentStateType::SaveState,
+            "only FS-UAE's own format"
+        );
+    }
 
     #[test]
     fn inventory_is_read_only_and_classifies_state_types() {
