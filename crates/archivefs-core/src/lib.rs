@@ -775,6 +775,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
