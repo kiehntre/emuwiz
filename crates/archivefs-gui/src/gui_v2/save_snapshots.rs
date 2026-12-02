@@ -169,9 +169,7 @@ fn sram_target(
     use archivefs_core::{game_identity::IdentityKind, sram_provenance::OriginState};
     let origin = record.sram_origin.as_ref()?;
     let rewritten = archivefs_core::sram_provenance::rewritten_by_its_own_game(record);
-    let kind_ok = record.state_type == PersistentStateType::NativeSave
-        || (rewritten && record.state_type == PersistentStateType::Unknown);
-    if !kind_ok
+    if record.state_type != PersistentStateType::NativeSave
         || record.emulator != StateEmulator::RetroArch
         || (origin.state != OriginState::Associated && !rewritten)
         || origin.context.cartridge_identity.kind != IdentityKind::LooseRomSha256
