@@ -1111,10 +1111,56 @@ pub enum ReauditProgress {
 /// Held for a whole run so two re-checks of one library never interleave.
 struct RunLock {
     _file: File,
+    background: bool,
+}
+
+/// An automatic background run ([`run_reaudit_in_background`]) holds the
+/// run lock in this process.
+static BACKGROUND_HOLDING: AtomicBool = AtomicBool::new(false);
+/// A run someone asked for is waiting for that background run to let go.
+static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How long a run someone asked for waits for a background run to stop.
+const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a run someone asked for is waiting for the background run: the
+/// background run should stop at once (its current set is given up, so
+/// nothing of it is saved) and try again later.
+pub fn background_yield_requested() -> bool {
+    FOREGROUND_WAITING.load(Ordering::Acquire) > 0
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if self.background {
+            BACKGROUND_HOLDING.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl RunLock {
-    fn acquire(database_path: &Path) -> Result<Self, String> {
+    /// A background run never waits. A run someone asked for waits (at most
+    /// [`FOREGROUND_WAIT`]) only for a background run of this process, which
+    /// stops as soon as it sees [`background_yield_requested`]; any other
+    /// holder is refused at once, as before.
+    fn acquire_as(database_path: &Path, background: bool) -> Result<Self, String> {
+        let first = Self::acquire(database_path, background);
+        if first.is_ok() || background || !BACKGROUND_HOLDING.load(Ordering::Acquire) {
+            return first;
+        }
+        FOREGROUND_WAITING.fetch_add(1, Ordering::AcqRel);
+        let deadline = std::time::Instant::now() + FOREGROUND_WAIT;
+        let result = loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let attempt = Self::acquire(database_path, false);
+            if attempt.is_ok() || std::time::Instant::now() >= deadline {
+                break attempt;
+            }
+        };
+        FOREGROUND_WAITING.fetch_sub(1, Ordering::AcqRel);
+        result
+    }
+
+    fn acquire(database_path: &Path, background: bool) -> Result<Self, String> {
         let mut name = database_path
             .file_name()
             .ok_or("The library database path has no file name.")?
@@ -1135,7 +1181,13 @@ impl RunLock {
                 "Another re-check of this library is already running. Nothing was checked.".into(),
             );
         }
-        Ok(Self { _file: file })
+        if background {
+            BACKGROUND_HOLDING.store(true, Ordering::Release);
+        }
+        Ok(Self {
+            _file: file,
+            background,
+        })
     }
 }
 
@@ -1984,7 +2036,56 @@ pub fn run_reaudit(
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
 ) -> Result<ReauditReport, String> {
-    let _lock = RunLock::acquire(database_path)?;
+    let lock = RunLock::acquire_as(database_path, false)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+/// [`run_reaudit`] for automatic background identification
+/// ([`super::auto_identify`]): it never waits for the run lock, and a run
+/// someone asks for meanwhile waits for it to stop instead of being refused
+/// (the background run watches [`background_yield_requested`]).
+pub fn run_reaudit_in_background(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<ReauditReport, String> {
+    let lock = RunLock::acquire_as(database_path, true)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_locked(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+    _lock: RunLock,
+) -> Result<ReauditReport, String> {
     let planned = plan.games();
     let mut report = ReauditReport {
         planned,

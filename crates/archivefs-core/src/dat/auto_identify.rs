@@ -1,0 +1,306 @@
+//! Automatic background identification against the installed catalogues.
+//!
+//! One bounded *pass* is the ordinary DAT re-check ([`super::reaudit`]) run
+//! without a person pressing a button: first the saved results that are not
+//! current evidence any more (issue #279: saved before proof was recorded,
+//! the file or the catalogue changed), then first-time matching of games
+//! that have no saved result yet. Nothing new is decided here:
+//!
+//! - every result comes from reading the game now, through
+//!   [`super::reaudit::run_reaudit`], which saves bounded sets in one
+//!   transaction each, so a stop or a closed EmuWiz never leaves part of a
+//!   set behind;
+//! - several catalogues for one system are matched together and only an
+//!   identity they all agree on is saved; anything uncertain stays unverified;
+//! - games on network or archive-mounted storage are never read (they stay
+//!   for a person to include from Check Games);
+//! - games already tried against the same catalogue bytes, and current
+//!   results, are not read again.
+//!
+//! A pass yields to other work: it does not start while the journal-writer
+//! gate is closed or while the caller reports other library work
+//! (`busy`), it re-checks both between its two halves, and the caller stops it
+//! at the next set through `cancel` when other work begins. The worker thread
+//! lowers its own CPU and disk priority first, so games and the interface keep
+//! theirs.
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
+use super::configured_catalogues::ConfiguredCatalogue;
+use super::reaudit::{
+    FirstMatchScope, ReauditBlock, ReauditLimits, ReauditPlan, ReauditProgress, ReauditReport,
+    background_yield_requested, plan_first_matching_in, plan_reaudit, run_reaudit_in_background,
+};
+use crate::safe_read::TrustedRoots;
+
+/// How much one pass may read before it hands back to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoPassLimits {
+    /// Games read in one pass, re-checks and first-time matches together.
+    pub games_per_pass: usize,
+    pub sets: ReauditLimits,
+}
+
+impl Default for AutoPassLimits {
+    fn default() -> Self {
+        Self {
+            games_per_pass: 1000,
+            sets: ReauditLimits {
+                max_games_per_set: 100,
+                max_bytes_per_set: 2 * 1024 * 1024 * 1024,
+            },
+        }
+    }
+}
+
+/// What a pass needs from the catalogue stores and the environment.
+pub struct AutoPassInputs<'a> {
+    pub configured: &'a HashMap<String, ConfiguredCatalogue>,
+    pub for_platform: &'a dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+    pub resolve: &'a dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    pub trusted: &'a TrustedRoots,
+    /// The journal-writer gate ([`super::rename_apply::writer_gate::check`]
+    /// in the application). `Err` means "not now": nothing is read.
+    pub gate: &'a dyn Fn() -> Result<(), String>,
+    /// Other library work is running (a scan, a rename, an Undo, ...).
+    /// Also asked from a watcher thread while a set is read, so a set stops
+    /// as soon as other work begins.
+    pub busy: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// Which half of a pass is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPhase {
+    /// Saved results that need checking again.
+    Recheck,
+    /// Games with no saved result yet.
+    FirstMatch,
+}
+
+#[derive(Clone, Debug)]
+pub enum AutoPassProgress {
+    Phase { phase: AutoPhase, games: usize },
+    Run(ReauditProgress),
+}
+
+/// Why a pass did not start, or stopped before reading everything planned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoPassHeld {
+    /// The journal-writer gate is closed (why).
+    Gate(String),
+    /// Other library work is running, or a check someone asked for is
+    /// waiting for this one.
+    Busy,
+    /// The caller asked it to stop.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AutoPassReport {
+    pub recheck: Option<ReauditReport>,
+    pub first_match: Option<ReauditReport>,
+    /// Games left for a later pass by the pass limit.
+    pub left_for_later: usize,
+    pub held: Option<AutoPassHeld>,
+}
+
+impl AutoPassReport {
+    fn reports(&self) -> impl Iterator<Item = &ReauditReport> {
+        self.recheck.iter().chain(self.first_match.iter())
+    }
+    pub fn read(&self) -> usize {
+        self.reports()
+            .map(|r| r.verified + r.no_match + r.ambiguous + r.not_checked.len())
+            .sum()
+    }
+    pub fn verified(&self) -> usize {
+        self.reports().map(|r| r.verified).sum()
+    }
+    pub fn no_match(&self) -> usize {
+        self.reports().map(|r| r.no_match).sum()
+    }
+    pub fn need_choice(&self) -> usize {
+        self.reports().map(|r| r.ambiguous).sum()
+    }
+    /// Rows written to the library: the caller reloads it when non-zero.
+    pub fn saved(&self) -> usize {
+        self.reports().map(|r| r.saved).sum()
+    }
+    /// Whether another pass straight away would find more to read.
+    pub fn more_to_do(&self) -> bool {
+        self.held.is_none()
+            && self.left_for_later > 0
+            && self.reports().all(|r| r.stopped.is_none())
+    }
+}
+
+fn left_out(plan: &ReauditPlan) -> usize {
+    plan.blocked
+        .iter()
+        .filter(|blocked| blocked.block == ReauditBlock::LeftOutOfThisRun)
+        .count()
+}
+
+fn held(inputs: &AutoPassInputs<'_>, cancel: &AtomicBool) -> Option<AutoPassHeld> {
+    must_stop(inputs.busy, cancel).or_else(|| (inputs.gate)().err().map(AutoPassHeld::Gate))
+}
+
+/// Runs one bounded background pass over `database_path`.
+///
+/// Returns `Err` only when planning failed and nothing was read. A pass that
+/// is held or stopped says so in [`AutoPassReport::held`]; sets saved before
+/// that stay saved.
+pub fn run_background_pass(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    limits: AutoPassLimits,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(AutoPassProgress),
+) -> Result<AutoPassReport, String> {
+    let mut report = AutoPassReport::default();
+    if let Some(why) = held(inputs, cancel) {
+        report.held = Some(why);
+        return Ok(report);
+    }
+    let mut budget = limits.games_per_pass;
+
+    let recheck = plan_reaudit(database_path, inputs.configured)?.truncated(budget);
+    report.left_for_later += left_out(&recheck);
+    if recheck.games() > 0 {
+        budget = budget.saturating_sub(recheck.games());
+        progress(AutoPassProgress::Phase {
+            phase: AutoPhase::Recheck,
+            games: recheck.games(),
+        });
+        let (run, why) = guarded(database_path, &recheck, inputs, limits, cancel, progress);
+        report.recheck = Some(run?);
+        if why.is_some() {
+            report.held = why;
+            return Ok(report);
+        }
+    }
+    if let Some(why) = held(inputs, cancel) {
+        report.held = Some(why);
+        return Ok(report);
+    }
+
+    let first = plan_first_matching_in(
+        database_path,
+        inputs.configured,
+        inputs.for_platform,
+        inputs.resolve,
+        FirstMatchScope::default(),
+    )?
+    .truncated(budget);
+    report.left_for_later += first.left_out();
+    if first.plan.games() > 0 {
+        progress(AutoPassProgress::Phase {
+            phase: AutoPhase::FirstMatch,
+            games: first.plan.games(),
+        });
+        let (run, why) = guarded(database_path, &first.plan, inputs, limits, cancel, progress);
+        report.first_match = Some(run?);
+        report.held = why;
+    }
+    Ok(report)
+}
+
+/// Why a running set must stop now, if it must.
+fn must_stop(busy: &(dyn Fn() -> bool + Sync), cancel: &AtomicBool) -> Option<AutoPassHeld> {
+    if cancel.load(Ordering::Relaxed) {
+        Some(AutoPassHeld::Cancelled)
+    } else if background_yield_requested() || busy() {
+        Some(AutoPassHeld::Busy)
+    } else {
+        None
+    }
+}
+
+/// Runs `plan` in the background, stopping its set as soon as the caller
+/// cancels, other work begins or a check someone asked for is waiting: both
+/// at every progress step (on this thread) and from a watcher thread (for one
+/// long file). A stopped set is given up whole by the engine.
+fn guarded(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    inputs: &AutoPassInputs<'_>,
+    limits: AutoPassLimits,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(AutoPassProgress),
+) -> (Result<ReauditReport, String>, Option<AutoPassHeld>) {
+    let stop = AtomicBool::new(false);
+    let why: Mutex<Option<AutoPassHeld>> = Mutex::new(None);
+    let finished = AtomicBool::new(false);
+    let busy = inputs.busy;
+    let check = || {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(reason) = must_stop(busy, cancel) else {
+            return false;
+        };
+        if let Ok(mut why) = why.lock() {
+            why.get_or_insert(reason);
+        }
+        stop.store(true, Ordering::Relaxed);
+        true
+    };
+    let run = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) && !check() {
+                std::thread::sleep(WATCH_INTERVAL);
+            }
+        });
+        let run = run_reaudit_in_background(
+            database_path,
+            plan,
+            inputs.resolve,
+            inputs.trusted,
+            &stop,
+            limits.sets,
+            &|p| {
+                progress(AutoPassProgress::Run(p));
+                check();
+            },
+        );
+        finished.store(true, Ordering::Relaxed);
+        run
+    });
+    let why = why.into_inner().ok().flatten();
+    // A run that finished before the stop was seen keeps everything it saved
+    // and is not held. One the engine itself stopped because the library kept
+    // changing waits like one held by other work.
+    let held = match run.as_ref().map(|r| r.stopped.is_some()) {
+        Ok(true) => Some(why.unwrap_or(AutoPassHeld::Busy)),
+        _ => None,
+    };
+    (run, held)
+}
+
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Lowers the calling thread's CPU priority (nice 19) and disk priority
+/// (idle class) for the rest of its life. Only for a thread made for
+/// background work: an unprivileged thread cannot raise them again. Best
+/// effort; returns whether both were lowered.
+pub fn lower_this_thread_priority() -> bool {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+    const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
+    // SAFETY: plain integer syscalls naming the calling thread (its tid, or
+    // 0 for ioprio); no memory is passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        let nice = libc::setpriority(libc::PRIO_PROCESS, tid, 19) == 0;
+        let io = libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0,
+            IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+        ) == 0;
+        nice && io
+    }
+}

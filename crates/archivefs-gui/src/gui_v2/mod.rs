@@ -8,6 +8,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
+mod auto_identify;
 mod backend;
 mod bezel;
 mod bezel_history;
@@ -462,6 +463,7 @@ pub(super) struct App {
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    auto_identify: auto_identify::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
     notice: Option<Notice>,
@@ -622,6 +624,7 @@ impl App {
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            auto_identify: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
             notice: None,
@@ -1356,6 +1359,7 @@ impl App {
             ),
             welcome_dismissed: self.welcome_dismissed,
             beginner_hints_enabled: self.beginner_hints_enabled,
+            auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -1370,6 +1374,7 @@ impl App {
     fn restore_preferences(&mut self, mut preferences: Preferences) {
         self.welcome_dismissed = preferences.welcome_dismissed;
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
+        self.auto_identify.enabled = preferences.auto_identify;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();
@@ -2875,6 +2880,7 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        self.poll_auto_identify();
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
@@ -2891,6 +2897,9 @@ impl eframe::App for App {
         }
         self.hasheous_check.poll();
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
+            reload_library = true;
+        }
+        if self.load_job.is_none() && self.auto_identify.take_saved() {
             reload_library = true;
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {

@@ -1,0 +1,454 @@
+//! Automatic background identification against the installed catalogues.
+//!
+//! Runs the core pass ([`archivefs_core::dat::auto_identify`]) on its own
+//! low-priority worker after the library loads, after a scan or a catalogue
+//! change reloads it, and again while a pass leaves games for later. It never
+//! starts before the saved preferences are read (so "off" is honoured before
+//! any work), while other library work runs (a scan, a load, a rename or
+//! Undo, a manual check, ...), or after the person stopped it for this
+//! session; when other work begins it stops at once, giving up only the set
+//! it was reading, and tries again later. Results land where Check Games puts
+//! them, so every page reads them in the usual way.
+use archivefs_core::dat::auto_identify::{
+    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassProgress, AutoPassReport, AutoPhase,
+    lower_this_thread_priority, run_background_pass,
+};
+use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
+use archivefs_core::safe_read::TrustedRoots;
+use eframe::egui;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+#[path = "auto_identify_tests.rs"]
+mod tests;
+
+/// After the library loads, before the first pass: let the interface settle.
+pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
+/// Between passes while games are left for later.
+pub(super) const NEXT_PASS: Duration = Duration::from_secs(2);
+/// After other work held or stopped a pass.
+pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
+/// After the journal-writer gate was closed, or a pass could not run.
+pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
+
+pub(super) const TOGGLE: &str = "Identify games automatically in the background";
+
+pub(super) enum Message {
+    Progress(AutoPassProgress),
+    Done(Result<AutoPassReport, String>),
+}
+
+/// Totals for this session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Totals {
+    pub read: usize,
+    pub verified: usize,
+    pub no_match: usize,
+    pub need_choice: usize,
+}
+
+/// The pass that is running.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Running {
+    pub phase: Option<AutoPhase>,
+    pub planned: usize,
+    pub done: usize,
+}
+
+pub(super) struct State {
+    /// The person's setting (saved with the Blue preferences; on by default).
+    pub enabled: bool,
+    /// The person stopped it until EmuWiz is opened again.
+    pub stopped_for_session: bool,
+    /// Something asked for a pass, not before this moment.
+    pub due: Option<Instant>,
+    pub running: Option<Running>,
+    pub totals: Totals,
+    /// Why the last pass could not run (shown until the next one does).
+    pub problem: Option<String>,
+    /// The last finished pass left nothing for later.
+    pub up_to_date: bool,
+    /// Other library work holds the next pass back.
+    pub waiting_for_other_work: bool,
+    receiver: Option<Receiver<Message>>,
+    cancel: Option<Arc<AtomicBool>>,
+    /// Told to the worker every frame; the core pass reads it between sets
+    /// and from its watcher while a set is read.
+    others_busy: Arc<AtomicBool>,
+    /// Rows were saved: the library must be read again.
+    saved: bool,
+    /// The next library load is the reload this asked for; it is not a new
+    /// reason to look again.
+    own_reload: bool,
+    was_loading: bool,
+    seen_first_load: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stopped_for_session: false,
+            due: None,
+            running: None,
+            totals: Totals::default(),
+            problem: None,
+            up_to_date: false,
+            waiting_for_other_work: false,
+            receiver: None,
+            cancel: None,
+            others_busy: Arc::new(AtomicBool::new(false)),
+            saved: false,
+            own_reload: false,
+            was_loading: false,
+            seen_first_load: false,
+        }
+    }
+}
+
+/// What the rest of the application looks like this frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Frame {
+    /// The library has loaded once and the saved preferences have been read.
+    pub ready: bool,
+    pub loading: bool,
+    pub others_busy: bool,
+}
+
+impl State {
+    pub(super) fn busy(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    /// Whether new evidence was saved since this was last asked. The reload
+    /// that follows is not a new reason to look again.
+    pub(super) fn take_saved(&mut self) -> bool {
+        let saved = std::mem::take(&mut self.saved);
+        self.own_reload |= saved;
+        saved
+    }
+
+    fn ask(&mut self, at: Instant) {
+        self.due = Some(self.due.map_or(at, |due| due.min(at)));
+    }
+
+    /// Notes what happened this frame and says whether a pass should start
+    /// now. Stops a running pass as soon as other work begins.
+    pub(super) fn tick(&mut self, now: Instant, frame: Frame) -> bool {
+        self.others_busy.store(frame.others_busy, Ordering::Relaxed);
+        if frame.ready && !self.seen_first_load {
+            self.seen_first_load = true;
+            self.ask(now + FIRST_DELAY);
+        }
+        if self.was_loading && !frame.loading && self.seen_first_load {
+            // A scan, a catalogue change or another page reloaded the library.
+            if !std::mem::take(&mut self.own_reload) {
+                self.ask(now + FIRST_DELAY);
+            }
+        }
+        self.was_loading = frame.loading;
+        if self.busy() {
+            if frame.others_busy || !self.enabled || self.stopped_for_session {
+                self.request_stop();
+            }
+            return false;
+        }
+        self.waiting_for_other_work = self.due.is_some() && frame.others_busy;
+        frame.ready
+            && self.enabled
+            && !self.stopped_for_session
+            && !frame.others_busy
+            && !frame.loading
+            && self.due.is_some_and(|due| now >= due)
+    }
+
+    fn request_stop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts a pass with `job` on a worker. `job` gets the cancel flag and
+    /// the shared "other work is running" flag.
+    pub(super) fn start_with(
+        &mut self,
+        job: impl FnOnce(
+            &AtomicBool,
+            &AtomicBool,
+            &dyn Fn(AutoPassProgress),
+        ) -> Result<AutoPassReport, String>
+        + Send
+        + 'static,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let (sender, receiver): (Sender<Message>, _) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let others = self.others_busy.clone();
+        self.receiver = Some(receiver);
+        self.cancel = Some(cancel.clone());
+        self.due = None;
+        self.running = Some(Running::default());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let progress = sender.clone();
+            let result = job(&cancel, &others, &move |p| {
+                let _ = progress.send(Message::Progress(p));
+            });
+            let _ = sender.send(Message::Done(result));
+        });
+    }
+
+    /// Stops the running pass (its current set is given up, earlier sets stay
+    /// saved) and starts no other until EmuWiz is opened again.
+    pub(super) fn stop_for_session(&mut self) {
+        self.stopped_for_session = true;
+        self.request_stop();
+    }
+
+    pub(super) fn resume(&mut self, now: Instant) {
+        self.stopped_for_session = false;
+        self.ask(now);
+    }
+
+    pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
+        self.enabled = enabled;
+        if enabled {
+            self.ask(now);
+        } else {
+            self.request_stop();
+        }
+    }
+
+    pub(super) fn poll(&mut self, now: Instant) {
+        loop {
+            let message = match self.receiver.as_ref().map(Receiver::try_recv) {
+                Some(Ok(message)) => message,
+                Some(Err(TryRecvError::Empty)) | None => return,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    // Finished sets are in the library whatever happened.
+                    self.saved = true;
+                    self.finish(
+                        now,
+                        Err("the background worker stopped unexpectedly".into()),
+                    );
+                    return;
+                }
+            };
+            match message {
+                Message::Progress(AutoPassProgress::Phase { phase, games }) => {
+                    if let Some(running) = &mut self.running {
+                        *running = Running {
+                            phase: Some(phase),
+                            planned: games,
+                            done: 0,
+                        };
+                    }
+                }
+                Message::Progress(AutoPassProgress::Run(ReauditProgress::SetSaved {
+                    verified,
+                    no_match,
+                    ambiguous,
+                    not_checked,
+                })) => {
+                    if let Some(running) = &mut self.running {
+                        running.done += verified + no_match + ambiguous + not_checked;
+                    }
+                }
+                Message::Progress(_) => {}
+                Message::Done(result) => {
+                    self.finish(now, result);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
+        self.receiver = None;
+        self.cancel = None;
+        self.running = None;
+        match result {
+            Ok(report) => {
+                self.problem = None;
+                self.saved |= report.saved() > 0;
+                self.totals.read += report.read();
+                self.totals.verified += report.verified();
+                self.totals.no_match += report.no_match();
+                self.totals.need_choice += report.need_choice();
+                self.up_to_date = false;
+                match &report.held {
+                    None if report.more_to_do() => self.ask(now + NEXT_PASS),
+                    None => self.up_to_date = true,
+                    Some(AutoPassHeld::Busy | AutoPassHeld::Cancelled) => {
+                        // Other work, a switch-off or a stop: look again later
+                        // (tick never starts while switched off or stopped).
+                        self.ask(now + AFTER_OTHER_WORK);
+                    }
+                    Some(AutoPassHeld::Gate(why)) => {
+                        self.problem = Some(why.clone());
+                        self.ask(now + AFTER_REFUSAL);
+                    }
+                }
+            }
+            Err(error) => {
+                self.problem = Some(error);
+                self.ask(now + AFTER_REFUSAL);
+            }
+        }
+    }
+
+    pub(super) fn status_line(&self) -> String {
+        let totals = |t: &Totals| {
+            format!(
+                "{} verified, {} in no installed catalogue, {} need a choice",
+                count(t.verified),
+                count(t.no_match),
+                count(t.need_choice)
+            )
+        };
+        if !self.enabled {
+            return "Off. Games are only checked when you ask (Check Games below).".into();
+        }
+        if let Some(running) = &self.running {
+            let what = match running.phase {
+                Some(AutoPhase::Recheck) => "Checking saved results again",
+                Some(AutoPhase::FirstMatch) => "Identifying games not checked before",
+                None => "Getting ready",
+            };
+            let of = if running.planned > 0 {
+                format!(": {} of {}", count(running.done), count(running.planned))
+            } else {
+                String::new()
+            };
+            return format!(
+                "{what}{of}. Runs at low priority and pauses for anything else you do. This session: {}.",
+                totals(&self.totals)
+            );
+        }
+        if self.stopped_for_session {
+            return "Stopped until EmuWiz is opened again. Finished results are kept.".into();
+        }
+        if let Some(problem) = &self.problem {
+            return format!("Waiting to try again: {problem}");
+        }
+        if self.waiting_for_other_work {
+            return "Waiting for other library work to finish.".into();
+        }
+        if self.up_to_date {
+            return format!(
+                "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.",
+                totals(&self.totals)
+            );
+        }
+        "Starts shortly after the library loads.".into()
+    }
+
+    /// The card's controls. Returns the new setting when the person changed it.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, now: Instant) -> Option<bool> {
+        if self.busy() || self.due.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        // One quiet line: it works by itself, so it should not push the
+        // platform list down the page.
+        let mut changed = None;
+        ui.horizontal_wrapped(|ui| {
+            let mut enabled = self.enabled;
+            if ui.checkbox(&mut enabled, TOGGLE).changed() {
+                self.set_enabled(enabled, now);
+                changed = Some(enabled);
+            }
+            if self.enabled {
+                if self.busy() && !self.stopped_for_session {
+                    if ui.small_button("Stop for now").clicked() {
+                        self.stop_for_session();
+                    }
+                } else if self.stopped_for_session && ui.small_button("Start again").clicked() {
+                    self.resume(now);
+                }
+            }
+            ui.weak(self.status_line());
+        });
+        changed
+    }
+}
+
+fn count(n: usize) -> String {
+    super::job_card::count(n as u64)
+}
+
+/// The real pass: the person's library, catalogues and trusted roots, the
+/// journal-writer gate, on a worker thread at the lowest priority.
+fn production_pass(
+    cancel: &AtomicBool,
+    others: &AtomicBool,
+    progress: &dyn Fn(AutoPassProgress),
+) -> Result<AutoPassReport, String> {
+    lower_this_thread_priority();
+    let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
+    let catalogues = ReauditCatalogues::load_default()?;
+    let configured = catalogues.configured();
+    let trusted = archivefs_core::Config::load_default()
+        .ok()
+        .as_ref()
+        .map(TrustedRoots::from_config)
+        .unwrap_or_else(TrustedRoots::none);
+    run_background_pass(
+        &database,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| catalogues.for_platform(platform),
+            resolve: &|id| catalogues.resolve(id),
+            trusted: &trusted,
+            gate: &archivefs_core::dat::rename_apply::writer_gate::check,
+            busy: &|| others.load(Ordering::Relaxed),
+        },
+        AutoPassLimits::default(),
+        cancel,
+        progress,
+    )
+}
+
+impl super::App {
+    /// Other work a background pass must not run beside.
+    fn other_library_work(&self) -> bool {
+        self.load_job.is_some()
+            || self.scan_job.is_some()
+            || self.activity.active() > 0
+            || self.saved_recheck.busy()
+            || self.game_dat_check.busy()
+            || self.folder_check.busy()
+            || self.folder_check.organise.busy()
+            || self.game_rename.romm.is_some()
+            || self.mods.finder_running()
+            || self.repair_job.is_some()
+            || self.undo_job.is_some()
+            || self.playing_library_job.is_some()
+            || self.canonical_organisation_job.is_some()
+    }
+
+    /// Called every frame from the application's poll.
+    pub(super) fn poll_auto_identify(&mut self) {
+        let now = Instant::now();
+        self.auto_identify.poll(now);
+        let frame = Frame {
+            ready: self.loaded && self.preferences_restored,
+            loading: self.load_job.is_some(),
+            others_busy: self.other_library_work(),
+        };
+        // Tests never read the person's library: they start passes explicitly.
+        if self.auto_identify.tick(now, frame) && !cfg!(test) {
+            self.auto_identify.start_with(production_pass);
+        }
+    }
+
+    /// The card on Check Games.
+    pub(super) fn show_auto_identify(&mut self, ui: &mut egui::Ui) {
+        if self.auto_identify.show(ui, Instant::now()).is_some() {
+            self.preferences_dirty = Some(Instant::now());
+        }
+    }
+}
