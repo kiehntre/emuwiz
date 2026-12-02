@@ -368,6 +368,21 @@ fn save_remembered_launch_choice(path: &Path, system: Option<&'static str>) -> R
     .map_err(|error| format!("The launch choice was not saved: {error}"))
 }
 
+/// What this file is remembered to start as, with the button that forgets it
+/// and brings the question back. True when the button was pressed.
+fn remembered_launch_choice_row(ui: &mut egui::Ui, path: &Path) -> bool {
+    let Some(system) =
+        archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+    else {
+        return false;
+    };
+    ui.label(format!(
+        "Remembered launch choice: this file starts as {} while it is unchanged. This is your choice, not game identification.",
+        archivefs_core::platform::display_name_for(system)
+    ));
+    ui.button(FORGET_LAUNCH_CHOICE).clicked()
+}
+
 /// The Launch page's identity button and the sentence above it, per reason.
 /// Unsupported archives have no identity screen to go to, so they offer only
 /// the readiness retry plus the plain instruction.
@@ -806,8 +821,6 @@ impl NativeWorkflows {
         {
             self.app.launch_remember_error = None;
         }
-        let remembered_system =
-            archivefs_core::launch::remembered_launch_system::remembered_launch_system(path);
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
@@ -847,12 +860,13 @@ impl NativeWorkflows {
                 _ => None,
             };
             let has_route = |system: &str| {
-                environment.is_some_and(|environment| {
-                    archivefs_core::launch::planning::retroarch_core_installed_for(
-                        system,
-                        environment,
-                    )
-                })
+                crate::emulator_setup::beebjit::has_route(path, system)
+                    || environment.is_some_and(|environment| {
+                        archivefs_core::launch::planning::retroarch_core_installed_for(
+                            system,
+                            environment,
+                        )
+                    })
             };
             // A disc started from its verified prepared copy is offered for
             // the one system it was prepared for, never for every system
@@ -1016,6 +1030,7 @@ impl NativeWorkflows {
                             || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
                                 path, system,
                             )
+                            || crate::emulator_setup::archive_member::is_bbc_disc(path, system)
                             || crate::emulator_setup::prepared_media::for_game(path, Some(system))
                                 .is_some()
                     })
@@ -1060,7 +1075,7 @@ impl NativeWorkflows {
                 if folder_hint.is_none_or(|hint| trial_systems.contains(&hint))
                     && ui
                     .checkbox(&mut remember, REMEMBER_LAUNCH_CHOICE)
-                    .on_hover_text("Saves the system you press next for this file only, so you are not asked again. It applies only while the file is unchanged, is not game identification, never changes the library's recorded system, and anything the file itself shows still wins. Launch safety checks still apply. You can forget it here later.")
+                    .on_hover_text("Saves the system you press next for this file only, so you are not asked again. It applies only while the file is unchanged, is not game identification, never changes the library's recorded system, and anything the file itself shows still wins. Launch safety checks still apply. You can forget it here or in Game Details later.")
                     .changed()
                 {
                     self.app.launch_remember_choice = remember.then(|| path.to_path_buf());
@@ -1098,14 +1113,8 @@ impl NativeWorkflows {
                     }
                 });
             }
-            if let Some(system) = remembered_system {
-                ui.label(format!(
-                    "Remembered launch choice: this file starts as {} while it is unchanged. This is your choice, not game identification.",
-                    archivefs_core::platform::display_name_for(system)
-                ));
-                if ui.button(FORGET_LAUNCH_CHOICE).clicked() {
-                    remember_pick = Some(None);
-                }
+            if remembered_launch_choice_row(ui, path) {
+                remember_pick = Some(None);
             }
             if let Some((_, error)) = self
                 .app
@@ -1143,16 +1152,25 @@ impl NativeWorkflows {
             self.recheck_readiness_in_place(ui.ctx());
         }
         if let Some(pick) = remember_pick {
-            let result = save_remembered_launch_choice(path, pick);
-            self.app.launch_remember_error = result.err().map(|error| (path.to_path_buf(), error));
-            self.app.launch_remember_choice = None;
-            self.recheck_readiness_in_place(ui.ctx());
+            self.apply_remembered_launch_choice(ui.ctx(), path, pick);
         }
         if retry_readiness {
             self.recheck_readiness_in_place(ui.ctx());
         }
         self.observe_launch_activity(activity);
         recovery_route
+    }
+
+    fn apply_remembered_launch_choice(
+        &mut self,
+        context: &egui::Context,
+        path: &Path,
+        pick: Option<&'static str>,
+    ) {
+        let result = save_remembered_launch_choice(path, pick);
+        self.app.launch_remember_error = result.err().map(|error| (path.to_path_buf(), error));
+        self.app.launch_remember_choice = None;
+        self.recheck_readiness_in_place(context);
     }
 
     /// Render the compact Game Details projection over the same launch input
@@ -1211,6 +1229,27 @@ impl NativeWorkflows {
             launch_readiness_summary::note_file_missing(&mut summary);
         }
         let action = launch_readiness_summary::show(ui, &summary, saved.identity_label);
+        // A ready game's Play never opens the Launch page, so the remembered
+        // choice can be taken back here too. Not while a game is starting.
+        let launch_active = self.launch_active();
+        let remembered =
+            archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+                .is_some();
+        if remembered
+            && ui
+                .add_enabled_ui(!launch_active, |ui| remembered_launch_choice_row(ui, path))
+                .inner
+        {
+            self.apply_remembered_launch_choice(ui.ctx(), path, None);
+        }
+        if let Some((_, error)) = self
+            .app
+            .launch_remember_error
+            .as_ref()
+            .filter(|(p, _)| p == path)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
         let unchanged = self
             .shown_readiness
             .as_ref()
@@ -4491,6 +4530,7 @@ impl NativeWorkflows {
                 "IdentityConflicting".into()
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
+            launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }
     }
