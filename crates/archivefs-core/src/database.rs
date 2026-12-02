@@ -22051,6 +22051,79 @@ echo "$out"
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
     }
 
+    /// A scan records the one machine an IPF disk names, over a folder that
+    /// says otherwise but never over the person's own choice.
+    #[test]
+    fn an_ipf_disk_is_filed_under_the_one_machine_it_names() {
+        use crate::ipf_info::tests::ipf_naming;
+        let root = temp_dir("ingestion-ipf");
+        let source = root.join("disks");
+        write_archive_file(&source, "Amiga Game.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Chosen.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Both.ipf", &ipf_naming(&[1, 2]));
+        write_archive_file(&source, "Unmapped.ipf", &ipf_naming(&[9]));
+        write_archive_file(&source, "Damaged.ipf", b"CAPS");
+        write_archive_file(&source, "atarist/Misfiled.ipf", &ipf_naming(&[1]));
+        let database_path = root.join("library.sqlite3");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(&database_path).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let found = |database: &Database, name: &str| {
+            let row = database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.absolute_path.ends_with(name))
+                .unwrap();
+            (row.id, row.platform, row.platform_source)
+        };
+        let amiga = (Some("Amiga".into()), Some("header_identity".into()));
+        for name in ["Amiga Game.ipf", "atarist/Misfiled.ipf"] {
+            let (_, platform, source) = found(&database, name);
+            assert_eq!((platform, source), amiga, "{name}");
+        }
+        for name in ["Both.ipf", "Unmapped.ipf", "Damaged.ipf"] {
+            assert_eq!(found(&database, name).1, None, "{name}");
+        }
+        let chosen = found(&database, "Chosen.ipf").0;
+        database.set_manual_platform(chosen, "AtariST").unwrap();
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(found(&database, "Chosen.ipf").1.as_deref(), Some("AtariST"));
+    }
+
+    #[test]
+    fn kickstart_zips_in_an_amiga_folder_are_not_games() {
+        let root = temp_dir("ingestion-kickstart");
+        let source = root.join("Commodore - Amiga");
+        zip_fixture(&source, "[BIOS] Kickstart (v1.3).zip", "Kick.rom", b"rom");
+        zip_fixture(&source, "[BIOS] Really a game.zip", "Game.ipf", b"ipf");
+        zip_fixture(&source, "Kickstart story.zip", "Kick.rom", b"rom");
+        write_archive_file(&source, "[BIOS] Damaged.zip", b"not a zip");
+        let other = root.join("Sega - Master System");
+        zip_fixture(&other, "[BIOS] Console.zip", "Bios.rom", b"rom");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        for folder in [&source, &other] {
+            let config = config_for(folder, &root.join("mount"));
+            scan_and_persist(&mut database, &config, "initial").unwrap();
+        }
+        let mut names: Vec<String> = database
+            .load_archives()
+            .unwrap()
+            .iter()
+            .filter_map(|row| Some(row.absolute_path.file_name()?.to_str()?.to_string()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Kickstart story.zip",
+                "[BIOS] Console.zip",
+                "[BIOS] Damaged.zip",
+                "[BIOS] Really a game.zip"
+            ]
+        );
+    }
+
     #[test]
     fn whdload_folder_is_visible_in_ingestion_stats() {
         let root = temp_dir("ingestion-whdload");
