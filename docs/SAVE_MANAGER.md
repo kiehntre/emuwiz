@@ -85,6 +85,23 @@ Every copy is read back and compared, and the original is read again afterwards:
 meanwhile, nothing is kept. Nothing is overwritten. A destination inside an emulator's save
 folder is refused, also through a link. There is no restore, import, rename or delete here.
 
+## Before cheats
+
+`save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
+shared mechanism for this: Cheat Finder calls it, and the Saves page shows and restores what it
+keeps.
+
+- Each save is kept as an ordinary save snapshot whose id starts with `pre-cheat-`. The Saves
+  page marks it **Before cheats**, and its button reads **Restore pre-cheat save…**.
+- Storage that is remote, or has other storage mounted inside it, is refused before the save is
+  read. The emulator must be proved closed, under a kernel lease where possible. An unchanged
+  save reuses the newest verified pre-cheat snapshot instead of being copied again.
+- A restore goes through the reviewed single-file guard. The current save is backed up first,
+  the write is atomic and read back, and a receipt makes it undoable from the Saves page.
+- Nothing is restored automatically: progress made while playing, with or without cheats, stays
+  saved. Pre-cheat snapshots are never pruned automatically.
+- Save states are kept, but their restore is still refused by the guard.
+
 ## Licences
 
 myMCpp, PSMemoryManager and MemcardRex are GPL-3.0, so none of their code is used; EmuWiz can
