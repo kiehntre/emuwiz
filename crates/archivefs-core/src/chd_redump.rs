@@ -1,38 +1,38 @@
-//! Bounded, read-only logical-track verification for CHD images.
+//! Bounded, read-only verification of CHD CD images against Redump.
 //!
 //! This is deliberately a verification layer, not a CHD writer or a second
-//! optical decoder.  CHD metadata supplies the ordered track description and
-//! [`crate::chd_logical_media`] supplies the existing streamed logical reader.
-//! Only the proven single-track logical path is hashed here; unusual layouts
-//! are reported as specialist/unsupported instead of being guessed.
+//! optical decoder. CHD metadata supplies the ordered track description; each
+//! track whose raw sectors the CHD holds is hashed as Redump hashes its `.bin`
+//! (2352-byte sectors, stored pregap included, audio in `.bin` byte order).
+//! Other layouts are reported as specialist/unsupported instead of guessed.
+//! Memory stays bounded by one decoded hunk.
 //!
 //! A MAME/CHD `<disk sha1>` remains the CHD combined identity, not a per-track
 //! Redump hash. Callers must provide per-track expectations explicitly; this
 //! module never repurposes a container hash as a track hash.
 
 use std::fmt;
+use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chd::Chd;
+use chd::header::Header;
 
 use md5::Md5;
 use sha1::Sha1;
 use sha1::digest::Digest;
 
 use crate::chd_identity::{
-    CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, GdromTrackFact,
-    needs_specialist_optical_backend, observe_chd_identity_file,
+    CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, needs_specialist_optical_backend,
+    observe_chd_identity_open,
 };
-use crate::chd_logical_media::open_chd_track_logical_media_file;
 use crate::dat::model::DatChecksum;
 use crate::identity_source::hashing::Crc32;
-use crate::logical_media::{LogicalMedia, LogicalMediaError};
 use crate::optical_fingerprint::{
     OpticalFingerprintComparison, compare_optical_fingerprints, fingerprint_chd,
     fingerprint_cue_bin_exact,
 };
-
-/// Fixed memory bound for logical hashing.  CHD hunks are separately bounded
-/// by the existing logical reader; this buffer does not grow with disc size.
-pub const LOGICAL_HASH_CHUNK_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackVerificationStatus {
@@ -126,6 +126,7 @@ pub enum ChdRedumpError {
     SpecialistBackendRequired,
     LogicalReader(String),
     Io(String),
+    Cancelled,
 }
 
 impl fmt::Display for ChdRedumpError {
@@ -138,6 +139,7 @@ impl fmt::Display for ChdRedumpError {
             }
             Self::LogicalReader(error) => write!(f, "logical CHD reader unavailable: {error}"),
             Self::Io(error) => write!(f, "CHD verification I/O error: {error}"),
+            Self::Cancelled => f.write_str("CHD verification was stopped"),
         }
     }
 }
@@ -282,14 +284,59 @@ fn compare_track(
     }
 }
 
-/// Verify a CHD's declared tracks and hash the proven logical track stream.
-/// The existing reader currently exposes only track 1 with zero pregap, so
-/// other tracks remain visible but `UNVERIFIED`; no bytes are guessed.
+/// How far a CHD verification has read: CD frames hashed, of all the
+/// frames of the tracks that are hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChdVerifyProgress {
+    pub frames_done: u64,
+    pub frames_total: u64,
+}
+
+/// A CD frame as chdman stores it: 2352 sector bytes, then 96 subcode bytes.
+const CD_FRAME_BYTES: u64 = 2448;
+const CD_SECTOR_BYTES: usize = 2352;
+/// chdman pads every track to a multiple of this many frames.
+const CD_TRACK_PADDING_FRAMES: u64 = 4;
+
+/// Verify a CHD against Redump's per-track hashes.
+///
+/// Redump hashes each track's `.bin`: its raw 2352-byte sectors, the pregap
+/// included when the disc image holds it. Every track the CHD stores that way
+/// (MODE1_RAW, MODE2_RAW and AUDIO, with any pregap kept as data) is hashed
+/// from the CHD's frames; audio, which a CHD keeps byte-swapped, is put back
+/// in `.bin` order first. A track whose raw bytes the CHD does not hold (a
+/// cooked MODE1/MODE2 track, a pregap that was not stored) is `Unsupported`,
+/// never guessed.
 pub fn verify_chd_file(
     path: &Path,
     expected: &[ExpectedTrack],
 ) -> Result<ChdRedumpReport, ChdRedumpError> {
-    let identity = observe_chd_identity_file(path)
+    verify_chd_file_with(path, expected, &AtomicBool::new(false), &mut |_| {})
+}
+
+/// [`verify_chd_file`] for background work: `cancel` stops it between hunks,
+/// and `progress` hears how far it has read.
+pub fn verify_chd_file_with(
+    path: &Path,
+    expected: &[ExpectedTrack],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ChdVerifyProgress),
+) -> Result<ChdRedumpReport, ChdRedumpError> {
+    let file = File::open(path).map_err(|error| ChdRedumpError::Io(error.to_string()))?;
+    verify_open_chd_with(file, expected, cancel, progress)
+}
+
+/// [`verify_chd_file_with`] reading everything (track list and sectors) from
+/// `file`, already open: a caller that has checked the handle is the object
+/// it fingerprinted gets that object's tracks.
+pub fn verify_open_chd_with(
+    file: File,
+    expected: &[ExpectedTrack],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ChdVerifyProgress),
+) -> Result<ChdRedumpReport, ChdRedumpError> {
+    let mut file = file;
+    let identity = observe_chd_identity_open(&mut file)
         .map_err(|error| ChdRedumpError::Header(error.to_string()))?;
     let ChdMetadataOutcome::Observed(metadata) = identity.metadata else {
         return Err(ChdRedumpError::MetadataUnavailable);
@@ -297,36 +344,160 @@ pub fn verify_chd_file(
     if needs_specialist_optical_backend(&metadata) {
         return Err(ChdRedumpError::SpecialistBackendRequired);
     }
-    let observed = metadata
+    if identity.parent_required {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD needs its parent CHD".into(),
+        ));
+    }
+    if metadata
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.fact, ChdMetadataFact::GdromTrack(_)))
+    {
+        return Err(ChdRedumpError::SpecialistBackendRequired);
+    }
+    let facts: Vec<&CdromTrackFact> = metadata
         .entries
         .iter()
         .filter_map(|entry| match &entry.fact {
-            ChdMetadataFact::CdromTrack(track) => Some(observed_from_cdrom(track)),
-            ChdMetadataFact::GdromTrack(track) => Some(observed_from_gdrom(track)),
+            ChdMetadataFact::CdromTrack(track) => Some(track),
             _ => None,
         })
-        .map(|mut track| {
-            if track.number == 1
-                && track.pregap == Some(0)
-                && track.track_type != "AUDIO"
-                && matches!(
-                    track.track_type.as_str(),
-                    "MODE1" | "MODE1_RAW" | "MODE2_RAW"
-                )
-            {
-                match open_chd_track_logical_media_file(path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|media| hash_logical_media(&media))
-                {
-                    Ok(hashes) => track.hashes = Some(hashes),
-                    Err(error) => {
-                        track.unsupported_reason = Some(error);
+        .collect();
+    if facts.is_empty() {
+        return Err(ChdRedumpError::MetadataUnavailable);
+    }
+    // A CD's tracks are numbered 1, 2, 3... in order. Anything else (a
+    // repeated number above all) would let a later track hide behind an
+    // earlier one when tracks are matched by number.
+    if facts
+        .iter()
+        .zip(1_u32..)
+        .any(|(fact, number)| fact.track != number)
+    {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD's track numbers are not 1, 2, 3... in order".into(),
+        ));
+    }
+
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| ChdRedumpError::Io(error.to_string()))?;
+    let mut chd = Chd::open(file, None)
+        .map_err(|error| ChdRedumpError::LogicalReader(format!("{error:?}")))?;
+    let Header::V5Header(header) = chd.header() else {
+        return Err(ChdRedumpError::LogicalReader(
+            "expected a CHD v5 header".into(),
+        ));
+    };
+    let hunk_bytes = u64::from(header.hunk_bytes);
+    let unit_bytes = u64::from(header.unit_bytes);
+    let total_units = header.logical_bytes / unit_bytes.max(1);
+    if unit_bytes != CD_FRAME_BYTES || hunk_bytes == 0 || !hunk_bytes.is_multiple_of(unit_bytes) {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD does not hold CD frames".into(),
+        ));
+    }
+
+    // Where each track starts, and whether its raw bytes are in the CHD.
+    let mut plan = Vec::new();
+    let mut start = 0_u64;
+    for fact in &facts {
+        let mut track = observed_from_cdrom(fact);
+        let frames = u64::from(fact.frames);
+        let stored_pregap = fact
+            .pregap_type
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with('V'));
+        if !matches!(
+            fact.track_type.as_str(),
+            "MODE1_RAW" | "MODE2_RAW" | "AUDIO"
+        ) {
+            track.unsupported_reason = Some(format!(
+                "the CHD keeps track {} as {}, without the raw sectors Redump hashes",
+                fact.track, fact.track_type
+            ));
+        } else if fact.postgap.unwrap_or(0) > 0 {
+            // Where chdman keeps a postgap is not proven by a fixture here.
+            track.unsupported_reason = Some(format!(
+                "the CHD records a postgap after track {}",
+                fact.track
+            ));
+        } else if fact.pregap.unwrap_or(0) > 0 && !stored_pregap {
+            track.unsupported_reason = Some(format!(
+                "the CHD does not hold track {}'s pregap",
+                fact.track
+            ));
+        } else if start + frames > total_units {
+            return Err(ChdRedumpError::LogicalReader(
+                "the track list runs past the end of the CHD".into(),
+            ));
+        }
+        let hashed = track.unsupported_reason.is_none();
+        plan.push((track, start, frames, hashed));
+        start += frames.next_multiple_of(CD_TRACK_PADDING_FRAMES);
+    }
+    let frames_total: u64 = plan
+        .iter()
+        .filter(|(_, _, _, hashed)| *hashed)
+        .map(|(_, _, frames, _)| frames)
+        .sum();
+
+    let frames_per_hunk = hunk_bytes / unit_bytes;
+    let mut hunk: Option<(u64, Vec<u8>)> = None;
+    let mut compressed = Vec::new();
+    let mut frames_done = 0_u64;
+    let mut observed = Vec::new();
+    for (mut track, start, frames, hashed) in plan {
+        if hashed {
+            let audio = track.track_type == "AUDIO";
+            let (mut crc, mut md5, mut sha1) = (Crc32::new(), Md5::new(), Sha1::new());
+            let mut sector = [0_u8; CD_SECTOR_BYTES];
+            for frame in start..start + frames {
+                let index = frame / frames_per_hunk;
+                if hunk.as_ref().is_none_or(|(at, _)| *at != index) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ChdRedumpError::Cancelled);
                     }
+                    let mut output = chd.get_hunksized_buffer();
+                    let decoded = chd
+                        .hunk(index as u32)
+                        .and_then(|mut it| it.read_hunk_in(&mut compressed, &mut output))
+                        .map_err(|error| ChdRedumpError::LogicalReader(format!("{error:?}")))?;
+                    if decoded != output.len() {
+                        return Err(ChdRedumpError::LogicalReader(
+                            "a CHD hunk decoded short".into(),
+                        ));
+                    }
+                    hunk = Some((index, output));
+                    progress(ChdVerifyProgress {
+                        frames_done,
+                        frames_total,
+                    });
                 }
+                let bytes = &hunk.as_ref().expect("decoded above").1;
+                let at = ((frame % frames_per_hunk) * unit_bytes) as usize;
+                sector.copy_from_slice(&bytes[at..at + CD_SECTOR_BYTES]);
+                if audio {
+                    sector.chunks_exact_mut(2).for_each(<[u8]>::reverse);
+                }
+                crc.update(&sector);
+                md5.update(sector);
+                sha1.update(sector);
+                frames_done += 1;
             }
-            Ok(track)
-        })
-        .collect::<Result<Vec<_>, ChdRedumpError>>()?;
+            track.hashes = Some(TrackHashes {
+                crc32: Some(crc.finish_hex()),
+                md5: Some(hex(md5.finalize())),
+                sha1: Some(hex(sha1.finalize())),
+            });
+        }
+        observed.push(track);
+    }
+    progress(ChdVerifyProgress {
+        frames_done,
+        frames_total,
+    });
     Ok(ChdRedumpReport {
         tracks: compare_track_sets(expected, &observed),
         specialist_required: false,
@@ -334,17 +505,6 @@ pub fn verify_chd_file(
 }
 
 fn observed_from_cdrom(track: &CdromTrackFact) -> ObservedTrack {
-    observed_track(
-        track.track,
-        &track.track_type,
-        &track.subtype,
-        track.frames,
-        track.pregap,
-        track.pregap_subtype.as_deref(),
-    )
-}
-
-fn observed_from_gdrom(track: &GdromTrackFact) -> ObservedTrack {
     observed_track(
         track.track,
         &track.track_type,
@@ -395,32 +555,6 @@ fn observed_track(
     }
 }
 
-fn hash_logical_media<M: LogicalMedia>(media: &M) -> Result<TrackHashes, String> {
-    let mut crc = Crc32::new();
-    let mut md5 = Md5::new();
-    let mut sha1 = Sha1::new();
-    let mut offset = 0_u64;
-    let mut buffer = vec![0_u8; LOGICAL_HASH_CHUNK_BYTES];
-    while offset < media.len() {
-        let count = (media.len() - offset).min(buffer.len() as u64) as usize;
-        media
-            .read_at(offset, &mut buffer[..count])
-            .map_err(|error| match error {
-                LogicalMediaError::DecodeFailed { detail } => detail,
-                other => other.to_string(),
-            })?;
-        crc.update(&buffer[..count]);
-        md5.update(&buffer[..count]);
-        sha1.update(&buffer[..count]);
-        offset += count as u64;
-    }
-    Ok(TrackHashes {
-        crc32: Some(crc.finish_hex()),
-        md5: Some(hex(md5.finalize())),
-        sha1: Some(hex(sha1.finalize())),
-    })
-}
-
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes
         .as_ref()
@@ -450,40 +584,6 @@ pub fn compare_cue_bin_chd_logical(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A track longer than one read is hashed in chunks; its CRC-32 must be
-    /// the bit-at-a-time definition's, whatever the chunking.
-    #[test]
-    fn a_track_hashed_in_chunks_has_the_crc32_of_the_whole_track() {
-        fn bitwise(bytes: &[u8]) -> u32 {
-            let mut crc = 0xffff_ffff_u32;
-            for byte in bytes {
-                crc ^= u32::from(*byte);
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 {
-                        (crc >> 1) ^ 0xedb8_8320
-                    } else {
-                        crc >> 1
-                    };
-                }
-            }
-            !crc
-        }
-        for length in [0, 9, LOGICAL_HASH_CHUNK_BYTES, LOGICAL_HASH_CHUNK_BYTES + 5] {
-            let data: Vec<u8> = (0..length as u32)
-                .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
-                .collect();
-            let hashes = hash_logical_media(&crate::logical_media::SliceMedia(&data)).unwrap();
-            assert_eq!(
-                hashes.crc32.as_deref(),
-                Some(format!("{:08x}", bitwise(&data)).as_str()),
-                "length {length}"
-            );
-        }
-        let published =
-            hash_logical_media(&crate::logical_media::SliceMedia(b"123456789")).unwrap();
-        assert_eq!(published.crc32.as_deref(), Some("cbf43926"));
-    }
 
     fn expected(number: u32, mode: &str) -> ExpectedTrack {
         ExpectedTrack {
@@ -573,5 +673,95 @@ mod tests {
             compare_track_sets(&[left], &[right])[0].status,
             TrackVerificationStatus::Mismatch
         );
+    }
+
+    /// A Redump-style two-track disc (17-frame MODE1/2352 data track, then a
+    /// 20-frame audio track whose 10-frame pregap is in its `.bin`), made with
+    /// `chdman createcd`; see tests/fixtures/chd_cdrom/README.md.
+    fn two_track() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/chd_cdrom/redump-two-track.chd")
+    }
+
+    fn redump(number: u32, crc32: &str, md5: &str, sha1: &str) -> ExpectedTrack {
+        ExpectedTrack {
+            number,
+            track_type: None,
+            mode: None,
+            form: None,
+            frames: None,
+            pregap: None,
+            subchannel: SubchannelState::Unknown,
+            hashes: TrackHashes {
+                crc32: Some(crc32.into()),
+                md5: Some(md5.into()),
+                sha1: Some(sha1.into()),
+            },
+        }
+    }
+
+    fn two_track_dat() -> Vec<ExpectedTrack> {
+        vec![
+            redump(
+                1,
+                "bf087800",
+                "ff5dce1836f6e68e5d6d7e26a325313b",
+                "d4328d4793fcda7bec74fc60d1673c4ff690e911",
+            ),
+            redump(
+                2,
+                "1f945bd7",
+                "cee6d752385d240654bc4b43f8f4d1e5",
+                "f069e31530b95e014867af48b14ad8c7f6df0c4a",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_track_of_a_chd_matches_the_bin_redump_hashed() {
+        let report = verify_chd_file(&two_track(), &two_track_dat()).unwrap();
+        let statuses: Vec<_> = report.tracks.iter().map(|t| t.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                TrackVerificationStatus::Match,
+                TrackVerificationStatus::Match
+            ],
+            "{report:?}"
+        );
+        // The audio track's pregap is part of its frames, as in its .bin.
+        assert_eq!(report.tracks[1].observed.as_ref().unwrap().frames, 20);
+    }
+
+    #[test]
+    fn a_wrong_track_hash_is_a_mismatch_and_a_missing_track_incomplete() {
+        let mut dat = two_track_dat();
+        dat[1].hashes.sha1 = Some("00".repeat(20));
+        let report = verify_chd_file(&two_track(), &dat).unwrap();
+        assert_eq!(report.tracks[0].status, TrackVerificationStatus::Match);
+        assert_eq!(report.tracks[1].status, TrackVerificationStatus::Mismatch);
+        let report = verify_chd_file(&two_track(), &two_track_dat()[..1]).unwrap();
+        assert_eq!(report.tracks[1].status, TrackVerificationStatus::Incomplete);
+    }
+
+    #[test]
+    fn background_verification_reports_progress_and_stops_when_asked() {
+        let mut seen = Vec::new();
+        verify_chd_file_with(
+            &two_track(),
+            &two_track_dat(),
+            &AtomicBool::new(false),
+            &mut |step| seen.push(step),
+        )
+        .unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!((last.frames_done, last.frames_total), (37, 37));
+        let stopped = verify_chd_file_with(
+            &two_track(),
+            &two_track_dat(),
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        assert_eq!(stopped, Err(ChdRedumpError::Cancelled));
     }
 }
