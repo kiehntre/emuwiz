@@ -537,7 +537,9 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         .iter()
         .find(|r| r.path == second_artifact.path)
         .unwrap();
-    assert_eq!(stale.state_type, PersistentStateType::Unknown);
+    // A rewritten `.srm` stays a save (its kind was witnessed), so the Saves
+    // page still ties it, and its pre-cheat snapshot, to its game.
+    assert_eq!(stale.state_type, PersistentStateType::NativeSave);
     assert_eq!(
         stale.sram_origin.as_ref().unwrap().state,
         OriginState::NeedsReview

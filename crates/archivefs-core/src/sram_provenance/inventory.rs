@@ -188,7 +188,10 @@ pub(super) fn project(
                 origin.state = OriginState::NeedsReview;
                 origin.explanation = "Save bytes differ from the captured artifact.".into();
             }
-            if origin.state == OriginState::Associated
+            // The kind was witnessed for this exact path in a session whose
+            // context is still current: true too when only its own game
+            // wrote it again (a `.srm` is otherwise Unknown).
+            if (origin.state == OriginState::Associated || origin.rewritten_since)
                 && record.state_type == PersistentStateType::Unknown
             {
                 record.state_type = PersistentStateType::NativeSave;

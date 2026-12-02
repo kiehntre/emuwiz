@@ -1099,6 +1099,14 @@ mod tests {
             target.game_identity,
             format!("LooseRomSha256:{}", object.sha256)
         );
+        // The page relies on the projection keeping a rewritten `.srm` a
+        // save: one still classed Unknown is never joined or snapshotted.
+        record.path = "/saves/Game.srm".into();
+        record.state_type = PersistentStateType::Unknown;
+        assert!(!record_belongs_to_game(&record, &game));
+        assert!(super::super::save_snapshots::snapshot_target(&record, &game).is_err());
+        record.state_type = PersistentStateType::NativeSave;
+        assert!(record_belongs_to_game(&record, &game));
         // Any other doubt keeps it apart.
         record.warnings.push("another warning".into());
         assert!(!record_belongs_to_game(&record, &game));
