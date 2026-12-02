@@ -4,8 +4,10 @@
 //! The workshop builds on what already exists rather than replacing it: the
 //! save editor's byte comparison ([`crate::save_editor::diff`]), the hardened
 //! patch appliers in [`crate::standalone_patch`] and the shared CRC-32.
-//! Originals are never written here. Work happens on in-memory copies, and
+//! Originals are never written here. Work happens on in-memory copies (or,
+//! for large files, an overlay of edits over a file read in sections), and
 //! what leaves the workshop is either a new file or a patch.
 
 pub mod document;
 pub mod patch_export;
+pub mod sectioned;
