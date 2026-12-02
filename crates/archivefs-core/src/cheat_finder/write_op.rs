@@ -24,8 +24,8 @@ use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::registrations::ErrorLog;
 use crate::cheat_finder::write::{
     ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, MachineFact, Order, Refusal,
-    SeriousFailure, SessionIdentity, SessionState, Value, WriteGate, WriteKind, WriteLock,
-    WriteRequest, profile_content_header, profile_ram_fact,
+    SeriousFailure, SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest,
+    profile_content_header, profile_ram_fact,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,

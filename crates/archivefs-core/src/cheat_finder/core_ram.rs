@@ -507,7 +507,7 @@ impl RamMap {
         if !matches!(n, 1 | 2 | 4) {
             return Err(Refusal("a value is 1, 2 or 4 bytes".into()));
         }
-        if address % n != 0 {
+        if !address.is_multiple_of(n) {
             return Err(Refusal(format!(
                 "a {}-bit value must start at a multiple of {n}",
                 n * 8

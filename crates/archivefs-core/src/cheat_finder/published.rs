@@ -230,7 +230,7 @@ fn n64(p: &Published, lines: &[&str]) -> Result<Vec<CodeWrite>, String> {
                     0x8000_0000
                 };
                 let console = window | (*address as u32 & 0x00FF_FFFF);
-                if console % 2 != 0 {
+                if !console.is_multiple_of(2) {
                     return Err(refuse(line, "a 16-bit write must be at an even address"));
                 }
                 let offset = p

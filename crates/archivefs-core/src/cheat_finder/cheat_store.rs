@@ -410,7 +410,7 @@ impl SavedCheat {
                     let span = b.proved_span();
                     address >= u64::from(span.start)
                         && address.saturating_add(width) <= span.end
-                        && address % width == 0
+                        && address.is_multiple_of(width)
                 }
                 None => address.saturating_add(width) <= 0x1_0000,
             }
