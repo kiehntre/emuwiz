@@ -30,10 +30,10 @@
 use super::retroarch_stdin::protocol::Parsed;
 use super::write::{Refusal, Span};
 
-/// Largest system RAM any binding has (SNES, 128 KiB).
-pub const MAX_SYSTEM_RAM: u32 = 0x2_0000;
+/// Largest system RAM any binding has (Nintendo 64, 8 MiB of RDRAM).
+pub const MAX_SYSTEM_RAM: u32 = 0x80_0000;
 /// Largest total (system RAM and save RAM) that is probed.
-pub const MAX_TOTAL: u32 = 0x10_0000;
+pub const MAX_TOTAL: u32 = 0x100_0000;
 /// Largest single read. RetroArch's reply buffer is `40 + 3n`, and the reply
 /// line must fit the link's line limit; this is far below both.
 pub const MAX_READ: u32 = 0x4000;
@@ -47,6 +47,10 @@ pub enum Layout {
     Identity,
     /// The two bytes of each 16-bit word are swapped (Mega Drive).
     Swap16,
+    /// The four bytes of each 32-bit word are reversed (Nintendo 64 RDRAM
+    /// in parallel_n64: measured, CALIBURN 2026-12-02, Super Mario 64's code
+    /// at its entry point equals the ROM only under `offset ^ 3`).
+    Swap32,
 }
 
 /// What RetroArch called a region when it registered it.
@@ -120,6 +124,8 @@ pub enum ContentRule {
     PcEngine,
     MasterSystem,
     GameGear,
+    Nintendo64,
+    NintendoDs,
 }
 
 /// The RetroArch version all bindings were measured on. The log and reply
@@ -133,10 +139,22 @@ const PICODRIVE: &str = "7ae16ad3744f22e81b9bc57cf45e1ec336656aab4897412855ce4a4
 const SNES9X: &str = "9d3106f176219204e13e354980b6d58913738326827aa0a6f591e0e6abfdd14c";
 const MEDNAFEN_PCE: &str = "aa8577cb8daf6c4646f763e4ff4689dfd5c88e272628df920db2a4718877d094";
 const MEDNAFEN_PCE_FAST: &str = "a5675476f0ee2223d59ace6ef851a8ae2e588ea56c8a81a9716f45b716a44547";
+// CALIBURN 2026-12-02 (ledger caliburn/FINDINGS.md, real games): the
+// distro's mupen64plus_next is a link to this file, so it is one row.
+const PARALLEL_N64: &str = "500680aacf4b5ee00b6c6846b9f7da7be00c57b95460b609b88bcdb52e9a9bef";
+const MELONDS: &str = "769708f23993cf5c514f8b76331a4c84dafdf9455be25612cd056033dfadd554";
+const NOODS: &str = "608eecf1c2df44b5fb4ac2eade7eaf24ea6bf0a020cc1be7b4f9cf9f9ed696a4";
+const DESMUME2015: &str = "84803c79a42d4c83a8a43de09f04857a8417ac90862ad4ff0bf89f84d750b2e1";
 
 /// Every binding: the seven native rows of the 2026-12-01 calibration
-/// (stage-a-evidence/rev3/r4.jsonl). Flatpak rows are not here: EmuWiz's
-/// finder does not start Flatpak, and its writes need their own validation.
+/// (stage-a-evidence/rev3/r4.jsonl), then CALIBURN's rows measured on real
+/// games (2026-12-02, ledger caliburn/FINDINGS.md: registration set, a byte
+/// written, read back and restored, and a counter the game kept counting on
+/// from the written value). Flatpak rows are not here: EmuWiz's finder does
+/// not start Flatpak, and its writes need their own validation.
+///
+/// Nintendo 64 and Nintendo DS addresses are RetroAchievements' (RDRAM
+/// offset; main RAM offset, the console's 0x0200_0000 + address).
 pub const BINDINGS: &[Binding] = &[
     Binding {
         profile_id: "mega-drive-genesis-plus-gx",
@@ -229,7 +247,43 @@ pub const BINDINGS: &[Binding] = &[
         core_sha256: GENESIS_PLUS_GX,
         content: ContentRule::GameGear,
     },
+    Binding {
+        profile_id: "nintendo-64-parallel-n64",
+        system: "nintendo_64",
+        base: 0,
+        system_len: 0x80_0000,
+        proved_len: 0x80_0000,
+        writable: [span(0, 0x80_0000)],
+        layout: Layout::Swap32,
+        rows: &[system(0x80_0000), save(0x4_8800, 0x80_0000)],
+        exe_sha256: EXE,
+        core_sha256: PARALLEL_N64,
+        content: ContentRule::Nintendo64,
+    },
+    nds("nintendo-ds-melonds", MELONDS),
+    nds("nintendo-ds-noods", NOODS),
+    nds("nintendo-ds-desmume2015", DESMUME2015),
 ];
+
+const NDS_ROWS: &[Row] = &[system(0x40_0000)];
+
+/// Nintendo DS: 4 MiB of main RAM and nothing else registered, measured
+/// identical on all three cores (New Super Mario Bros.).
+const fn nds(profile_id: &'static str, core_sha256: &'static str) -> Binding {
+    Binding {
+        profile_id,
+        system: "nds",
+        base: 0,
+        system_len: 0x40_0000,
+        proved_len: 0x40_0000,
+        writable: [span(0, 0x40_0000)],
+        layout: Layout::Identity,
+        rows: NDS_ROWS,
+        exe_sha256: EXE,
+        core_sha256,
+        content: ContentRule::NintendoDs,
+    }
+}
 
 /// The binding of a profile that uses the CORE_RAM commands.
 pub fn binding(profile_id: &str) -> Option<&'static Binding> {
@@ -252,6 +306,7 @@ impl Binding {
         Some(match self.layout {
             Layout::Identity => offset,
             Layout::Swap16 => offset ^ 1,
+            Layout::Swap32 => offset ^ 3,
         })
     }
 }
@@ -645,8 +700,49 @@ impl ContentRule {
             Self::PcEngine => is_plain_hucard(name, bytes),
             Self::MasterSystem => sega_8bit_region(bytes).is_some_and(|r| matches!(r, 3 | 4)),
             Self::GameGear => sega_8bit_region(bytes).is_some_and(|r| matches!(r, 5..=7)),
+            Self::Nintendo64 => is_n64(bytes),
+            Self::NintendoDs => is_plain_nds(bytes),
         }
     }
+}
+
+/// A Nintendo 64 cartridge image in any of its three byte orders (`.z64`
+/// big-endian, `.v64` 16-bit swapped, `.n64` 32-bit swapped): the header's
+/// first word, and a size of whole 1 MiB steps up to the 64 MiB cartridge
+/// space. A 64DD disk is not one.
+pub fn is_n64(bytes: &[u8]) -> bool {
+    const FIRST: [[u8; 4]; 3] = [
+        [0x80, 0x37, 0x12, 0x40],
+        [0x37, 0x80, 0x40, 0x12],
+        [0x40, 0x12, 0x37, 0x80],
+    ];
+    (0x10_0000..=0x400_0000).contains(&bytes.len())
+        && bytes.len().is_multiple_of(0x10_0000)
+        && FIRST.iter().any(|f| bytes[..4] == f[..])
+}
+
+/// A Nintendo DS cartridge image: the header's logo checksum (0xCF56, the
+/// same in every licensed game) and the header checksum over its first
+/// 0x15E bytes (CRC-16/MODBUS) both agree; at most the 512 MiB card size.
+/// A DSi-only or a damaged header is searched, never changed.
+pub fn is_plain_nds(bytes: &[u8]) -> bool {
+    if !(0x200..=0x2000_0000).contains(&bytes.len()) {
+        return false;
+    }
+    let mut crc: u16 = 0xFFFF;
+    for &b in &bytes[..0x15E] {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let logo = u16::from_le_bytes([bytes[0x15C], bytes[0x15D]]);
+    let header = u16::from_le_bytes([bytes[0x15E], bytes[0x15F]]);
+    logo == 0xCF56 && header == crc && bytes[0x12] == 0
 }
 
 /// Exactly one of the two plain console names at 0x100 (not 32X, Pico, CD or

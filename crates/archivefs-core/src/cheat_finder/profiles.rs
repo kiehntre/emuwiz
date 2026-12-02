@@ -309,6 +309,12 @@ const PC_ENGINE_RANGE: &[(u64, u64)] = &[(0x1F_0000, 0x2000)];
 const PC_ENGINE_AREAS: &[Area] = &[work_ram(0x1F_0000, 0x2000)];
 const SEGA_8BIT_RANGE: &[(u64, u64)] = &[(0xC000, 0x2000)];
 const SEGA_8BIT_AREAS: &[Area] = &[work_ram(0xC000, 0x2000)];
+// CALIBURN 2026-12-02: RetroAchievements addresses (RDRAM offset; DS main
+// RAM offset, the console's 0x0200_0000 + address).
+const N64_RANGE: &[(u64, u64)] = &[(0, 0x80_0000)];
+const N64_AREAS: &[Area] = &[work_ram(0, 0x80_0000)];
+const NDS_RANGE: &[(u64, u64)] = &[(0, 0x40_0000)];
+const NDS_AREAS: &[Area] = &[work_ram(0, 0x40_0000)];
 
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
@@ -673,6 +679,38 @@ pub const PROFILES: &[Profile] = &[
         SEGA_8BIT_AREAS,
         ByteOrder::Little,
     ),
+    ram_profile(
+        "nintendo-64-parallel-n64",
+        "Nintendo 64 (ParaLLEl N64 core)",
+        "parallel_n64_libretro",
+        N64_RANGE,
+        N64_AREAS,
+        ByteOrder::Big,
+    ),
+    ram_profile(
+        "nintendo-ds-melonds",
+        "Nintendo DS (melonDS core)",
+        "melonds_libretro",
+        NDS_RANGE,
+        NDS_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "nintendo-ds-noods",
+        "Nintendo DS (NooDS core)",
+        "noods_libretro",
+        NDS_RANGE,
+        NDS_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "nintendo-ds-desmume2015",
+        "Nintendo DS (DeSmuME 2015 core)",
+        "desmume2015_libretro",
+        NDS_RANGE,
+        NDS_AREAS,
+        ByteOrder::Little,
+    ),
 ];
 
 /// The profile with this id.
@@ -980,6 +1018,10 @@ mod tests {
                 ("pc-engine-mednafen-pce-fast", "partly usable"),
                 ("master-system-genesis-plus-gx", "partly usable"),
                 ("game-gear-genesis-plus-gx", "partly usable"),
+                ("nintendo-64-parallel-n64", "partly usable"),
+                ("nintendo-ds-melonds", "partly usable"),
+                ("nintendo-ds-noods", "partly usable"),
+                ("nintendo-ds-desmume2015", "partly usable"),
             ]
         );
     }
