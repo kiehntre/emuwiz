@@ -105,8 +105,8 @@ impl App {
     }
 
     /// The card's own Play (`ReadinessAction::Play`): it starts the planner's
-    /// single safe request, or waits or is refused, with the reason, on the
-    /// Launch page. Media Play is never offered for opens its card, which
+    /// single safe request once that game's checks have passed; until then it
+    /// opens the Launch page, which shows them, and starts nothing. Media Play is never offered for opens its card, which
     /// says why.
     pub(super) fn card_play(&mut self, context: &egui::Context, id: i64) {
         let Some(game) = self.library.game(id) else {

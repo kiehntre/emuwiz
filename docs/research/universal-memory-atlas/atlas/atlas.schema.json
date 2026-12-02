@@ -1,0 +1,202 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "EmuWiz Universal Memory Atlas 0.1",
+ "type": "object",
+ "required": [
+  "schema",
+  "address_kinds",
+  "platforms",
+  "bindings"
+ ],
+ "properties": {
+  "schema": {
+   "const": "emuwiz-universal-memory-atlas/0.1"
+  },
+  "address_kinds": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "string"
+   }
+  },
+  "platforms": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "required": [
+     "rc_console_id",
+     "name",
+     "regions",
+     "evidence"
+    ],
+    "properties": {
+     "rc_console_id": {
+      "type": "integer"
+     },
+     "key": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "cpu": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "byte_order": {
+        "enum": [
+         "le",
+         "be"
+        ]
+       },
+       "address_bits": {
+        "type": "integer"
+       },
+       "status": {
+        "type": "string"
+       }
+      }
+     },
+     "regions": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "required": [
+        "hardware_start",
+        "length",
+        "retroachievements_start",
+        "kind",
+        "cheat_write"
+       ],
+       "properties": {
+        "hardware_start": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "length": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "retroachievements_start": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "kind": {
+         "enum": [
+          "system_ram",
+          "save_ram",
+          "video_ram",
+          "read_only",
+          "hardware_registers",
+          "mirror",
+          "unused"
+         ]
+        },
+        "description": {
+         "type": "string"
+        },
+        "cheat_write": {
+         "enum": [
+          "allowed_with_checks",
+          "visual_only",
+          "refuse_live",
+          "refuse",
+          "use_canonical_address"
+         ]
+        }
+       }
+      }
+     },
+     "evidence": {
+      "type": "array"
+     }
+    }
+   }
+  },
+  "bindings": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "required": [
+     "platform",
+     "core_file",
+     "resolved_file",
+     "library_name",
+     "library_version",
+     "region",
+     "hardware_base",
+     "host_layout",
+     "verification",
+     "real_game_verified"
+    ],
+    "properties": {
+     "install": {
+      "enum": [
+       "native",
+       "flatpak"
+      ]
+     },
+     "platform": {
+      "type": "string"
+     },
+     "core_file": {
+      "type": "string"
+     },
+     "resolved_file": {
+      "type": "string"
+     },
+     "library_name": {
+      "type": "string"
+     },
+     "library_version": {
+      "type": "string"
+     },
+     "region": {
+      "type": "object",
+      "required": [
+       "space",
+       "kind",
+       "length"
+      ],
+      "properties": {
+       "space": {
+        "pattern": "^[rm][0-9]+$"
+       },
+       "kind": {
+        "type": "string"
+       },
+       "length": {
+        "type": "integer",
+        "minimum": 1
+       }
+      }
+     },
+     "hardware_base": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "host_layout": {
+      "enum": [
+       "id",
+       "swap16",
+       "swap32"
+      ]
+     },
+     "verification": {
+      "enum": [
+       "calibration_rom",
+       "real_game"
+      ]
+     },
+     "real_game_verified": {
+      "type": "boolean"
+     }
+    }
+   }
+  }
+ }
+}

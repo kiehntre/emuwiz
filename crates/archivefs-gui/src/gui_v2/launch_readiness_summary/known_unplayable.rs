@@ -12,12 +12,11 @@
 //! never offers a rescan or a launch.
 
 use super::diagnosis::{Cause, Finding};
-use super::{GameReadinessSummary, ReadinessPresentationState as State};
-use std::collections::HashMap;
+use super::{GameReadinessSummary, ReadinessAction, ReadinessPresentationState as State};
+use crate::emulator_setup::media_checks::{self, Checked};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 /// A redump-sized original Xbox disc image.
 const XBOX_DISC_BYTES: u64 = 7_825_162_240;
@@ -222,9 +221,9 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     }];
 }
 
-/// [`inspect`] once per file: the answer is kept for the session, keyed by
-/// the path with its size and modified time, so the card costs nothing per
-/// frame and a replaced file is read again.
+/// Adds the file's own reason to a not-ready answer. While drawing, the file
+/// is read on a background worker: until it has answered, a launch is neither
+/// offered nor started, because the answer may be that none is possible.
 pub(crate) fn note_known_unplayable(summary: &mut GameReadinessSummary, path: &Path) {
     if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
         return;
@@ -232,22 +231,34 @@ pub(crate) fn note_known_unplayable(summary: &mut GameReadinessSummary, path: &P
     if !has_extension(path, "zip") && !has_extension(path, "pkg") {
         return;
     }
-    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
-    static CACHE: Mutex<Option<HashMap<Key, Option<KnownUnplayable>>>> = Mutex::new(None);
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
-    };
-    let key = (path.to_path_buf(), metadata.len(), metadata.modified().ok());
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let known = *cache
-        .get_or_insert_with(HashMap::new)
-        .entry(key)
-        .or_insert_with(|| inspect(path));
-    drop(cache);
-    if let Some(kind) = known {
-        apply(summary, kind);
+    note_answer(summary, media_checks::unplayable(path));
+}
+
+fn note_answer(summary: &mut GameReadinessSummary, answer: Checked<Option<KnownUnplayable>>) {
+    let launches = matches!(
+        summary.primary_action,
+        Some(ReadinessAction::Play | ReadinessAction::TryAnyway)
+    );
+    match answer {
+        Checked::Known(Some(kind)) => apply(summary, kind),
+        Checked::Known(None) => {}
+        Checked::Checking if launches => {
+            summary.status = State::Checking;
+            summary.headline = "Checking this game's file".into();
+            summary.explanation =
+                "EmuWiz is checking this game's file. Play is offered when the check has finished."
+                    .into();
+            summary.primary_action = None;
+        }
+        Checked::Failed(why) if launches => {
+            summary.status = State::Blocked;
+            summary.headline = "Could not check this game's file".into();
+            summary.explanation = format!(
+                "EmuWiz could not check this game's file: {why}. Press Retry readiness check to try again."
+            );
+            summary.primary_action = Some(ReadinessAction::RecheckReadiness);
+        }
+        Checked::Checking | Checked::Failed(_) => {}
     }
 }
 
@@ -255,6 +266,49 @@ pub(crate) fn note_known_unplayable(summary: &mut GameReadinessSummary, path: &P
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_launch_waits_for_the_file_and_a_failed_check_offers_only_a_retry() {
+        for action in [ReadinessAction::Play, ReadinessAction::TryAnyway] {
+            let offered = || GameReadinessSummary {
+                status: State::NeedsIdentityReview,
+                primary_action: Some(action),
+                ..super::super::not_started_summary()
+            };
+            let mut pending = offered();
+            note_answer(&mut pending, Checked::Checking);
+            assert_eq!(pending.status, State::Checking);
+            assert_eq!(pending.primary_action, None);
+            let mut failed = offered();
+            note_answer(
+                &mut failed,
+                Checked::Failed("the disk has not answered yet"),
+            );
+            assert_eq!(failed.status, State::Blocked);
+            assert_eq!(
+                failed.primary_action,
+                Some(ReadinessAction::RecheckReadiness)
+            );
+            assert!(failed.explanation.contains("the disk has not answered yet"));
+            let mut fine = offered();
+            note_answer(&mut fine, Checked::Known(None));
+            assert_eq!(fine.primary_action, Some(action));
+            let mut never = offered();
+            note_answer(
+                &mut never,
+                Checked::Known(Some(KnownUnplayable::Ps3Package)),
+            );
+            assert_eq!(never.primary_action, None);
+        }
+        // Other actions do not launch, so they stay available meanwhile.
+        let mut setup = GameReadinessSummary {
+            primary_action: Some(ReadinessAction::SetUpEmulator),
+            ..super::super::not_started_summary()
+        };
+        note_answer(&mut setup, Checked::Checking);
+        assert_eq!(setup.primary_action, Some(ReadinessAction::SetUpEmulator));
+    }
 
     fn package(dir: &Path, name: &str, header: &[u8]) -> PathBuf {
         let path = dir.join(name);

@@ -736,6 +736,29 @@ impl Workshop {
                 &format!("{other:#06x} was changed with another size; restore it first"),
             );
         }
+        // A fresh CORE_RAM session only holds once a checked change has
+        // arrived: make that change the same value, set once (paused), so a
+        // saved freeze works from the start (codex P2 on #598).
+        let needs = session.needs_first_write();
+        let paused = if needs { self.ready(session) } else { Ok(()) };
+        match prove_first(needs, paused, || {
+            self.write(
+                session,
+                address,
+                value,
+                WriteKind::SetOnce,
+                SessionState::Active,
+            )
+        }) {
+            Ok(Some(before)) => {
+                self.originals.entry(address).or_insert(Original {
+                    bytes: before,
+                    at: SystemTime::now(),
+                });
+            }
+            Ok(None) => {}
+            Err(why) => return refused(event, &why),
+        }
         if let Err(r) = session.hold(address, value) {
             return refused(event, &r.0);
         }
@@ -2562,6 +2585,21 @@ impl Workshop {
     }
 }
 
+/// Before holding in a fresh CORE_RAM session (`needs`): the same value set
+/// once, paused, so it is known that changes arrive. `Some` is the bytes found
+/// before that write; `None` when nothing had to be set.
+fn prove_first(
+    needs: bool,
+    paused: Result<(), String>,
+    set: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !needs {
+        return Ok(None);
+    }
+    paused?;
+    set().map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2607,6 +2645,32 @@ mod tests {
             freeze_consent: false,
             reverifying: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn a_fresh_ram_session_sets_a_freeze_once_before_holding_it() {
+        // Codex P2 on #598: a saved freeze in a fresh CORE_RAM session was
+        // always refused, because holding needs a proved change first.
+        let mut called = false;
+        let out = prove_first(true, Ok(()), || {
+            called = true;
+            Ok(vec![7])
+        });
+        assert_eq!(out, Ok(Some(vec![7])));
+        assert!(called, "the value is set once first");
+        // Already proved (or not a CORE_RAM session): nothing extra is sent.
+        assert_eq!(prove_first(false, Ok(()), || panic!("no write")), Ok(None));
+        // Not paused, or the write refused: no hold, and the reason is given.
+        assert_eq!(
+            prove_first(true, Err("pause the game first".into()), || panic!(
+                "no write"
+            )),
+            Err("pause the game first".into())
+        );
+        assert_eq!(
+            prove_first(true, Ok(()), || Err("refused".into())),
+            Err("refused".into())
+        );
     }
 
     fn frozen(value: Value) -> Frozen {

@@ -2189,6 +2189,16 @@ impl FinderSession {
         &self.held
     }
 
+    /// Stage A: a CORE_RAM session that has not yet seen a checked change
+    /// arrive. [`Self::hold`] refuses until one has; a caller freezing a value
+    /// sets it once first (codex P2 on #598).
+    pub fn needs_first_write(&self) -> bool {
+        self.write_bound
+            .as_ref()
+            .and_then(|b| b.ram.as_ref())
+            .is_some_and(|r| !r.proved)
+    }
+
     /// W3: start holding a value (written by the next [`Self::freeze_tick`]).
     /// At most four entries, none overlapping (D2, R2.5); only while writing
     /// is bound and the lock is open. Sends nothing.

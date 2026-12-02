@@ -1,0 +1,88 @@
+//! What stopped a launch is seen where Play or Try once was pressed: without
+//! scrolling, and without opening Activity.
+use super::*;
+
+const SIZE: [f32; 2] = [1024.0, 600.0];
+
+fn seen(output: &egui::FullOutput, needle: &str) -> bool {
+    fn visible(shape: &egui::Shape, clip: egui::Rect, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => {
+                text.galley.text().contains(needle)
+                    && clip.contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| visible(s, clip, needle)),
+            _ => false,
+        }
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into());
+    output
+        .shapes
+        .iter()
+        .any(|s| visible(&s.shape, s.clip_rect.intersect(screen), needle))
+}
+
+#[test]
+fn a_refused_launch_says_why_beside_its_button_wherever_the_page_was() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("game.crt");
+    fs::write(&path, b"synthetic").unwrap();
+    for wheel in [0.0, -5000.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let mut game = archive(7, "Synthetic game", Some("Commodore 64"));
+        game.absolute_path = path.clone();
+        app.library = Arc::new(Library::new(vec![game]));
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::Task {
+            section: Section::Launch,
+            game: 7,
+        };
+        for _ in 0..5 {
+            frame(&context, &mut app, SIZE);
+        }
+        for _ in 0..5 {
+            let events = vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, wheel),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ];
+            frame_with(&context, &mut app, SIZE, events);
+        }
+        let says = "its settings line input_game_focus_toggle is there twice. Remove one";
+        assert!(!seen(&frame(&context, &mut app, SIZE), says));
+        app.native_workflows
+            .as_mut()
+            .expect("the Launch page is open")
+            .launch_failed_for_test(
+                7,
+                "RetroArch failed to launch.",
+                &format!("Spawn(Spawn(Custom {{ kind: Other, error: {says:?} }}))"),
+            );
+        // Scrolling into view is animated.
+        let mut output = frame(&context, &mut app, SIZE);
+        for _ in 0..60 {
+            output = frame(&context, &mut app, SIZE);
+        }
+        for line in [
+            "The emulator could not be started.",
+            says,
+            "EmuWiz did not change your game files. It is safe to try again once this is put right.",
+            "Set up emulator",
+        ] {
+            assert!(seen(&output, line), "{line} ({wheel}): {:?}", text(&output));
+        }
+        app.router.current = Route::Task {
+            section: Section::Launch,
+            game: 8,
+        };
+        assert!(
+            !seen(&frame(&context, &mut app, SIZE), says),
+            "another game"
+        );
+    }
+}

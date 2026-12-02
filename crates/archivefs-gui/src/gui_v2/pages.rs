@@ -3742,7 +3742,15 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        if let Some(route) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.show_launch_refusal(ui, game_id))
+        {
+            self.go(route);
+        }
         self.nkit_guidance(ui, &game, true);
+        super::computer_play::show(self, ui, &game);
         let workflows = self
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
@@ -4326,6 +4334,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::kept_copies::settings(self, ui);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

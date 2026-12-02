@@ -267,6 +267,13 @@ pub(crate) fn verify_id_on(directory: &File, path: &Path, id: u64) -> Result<(),
     }
 }
 
+/// The identity of the filesystem an open folder is on, if it can be verified
+/// again later (see [`verify_id_on`]).
+pub(crate) fn verifiable_id(directory: &File, path: &Path) -> Option<u64> {
+    let id = filesystem_of(directory, path).ok()?.id?;
+    verify_id_on(directory, path, id).is_ok().then_some(id)
+}
+
 /// Proves that an open folder is on the filesystem the person named, or says
 /// why not. Nothing is written and nothing is created. Every refusal means
 /// "do not write here": the folder is on another filesystem (its disk is not

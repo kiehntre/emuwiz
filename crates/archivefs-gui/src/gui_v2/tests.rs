@@ -8,6 +8,8 @@ mod cheat_finder_slot;
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
 mod first_start_preferences;
+#[path = "tests/launch_refusal.rs"]
+mod launch_refusal;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 

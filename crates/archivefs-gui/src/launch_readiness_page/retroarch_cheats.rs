@@ -278,7 +278,13 @@ pub(super) fn describe(error: RetroArchCheatLaunchError) -> String {
                     format!("RetroArch could not be started ({detail})")
                 }
             };
-            format!("{what}. Temporary files: {:?}.", receipt.cleanup)
+            let left = match receipt.cleanup {
+                archivefs_core::launch::cheat_runtime::CleanupOutcome::Failed { .. } => {
+                    " Some temporary files could not be removed."
+                }
+                _ => "",
+            };
+            format!("{what}.{left}")
         }
         RetroArchCheatLaunchError::Preflight(error) => preflight_message(error),
         RetroArchCheatLaunchError::Cheats(error) => {

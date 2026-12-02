@@ -118,6 +118,8 @@ mod r2_rename;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod computer_play;
+mod kept_copies;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -2194,6 +2196,7 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        kept_copies::poll(self);
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);

@@ -727,7 +727,10 @@ pub fn for_game(core: &Path, content: &Path, head: &[u8]) -> CoreProfiles {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    let region = (head.get(0x7FF0..0x7FF8) == Some(b"TMR SEGA")).then(|| head[0x7FFF] >> 4);
+    // A short or truncated file has no region byte: never read past `head`.
+    let region = (head.get(0x7FF0..0x7FF8) == Some(b"TMR SEGA"))
+        .then(|| head.get(0x7FFF).map(|b| b >> 4))
+        .flatten();
     let id = match (head.get(0x100..0x104), region, ext.as_deref()) {
         (Some(b"SEGA"), _, _) => "mega-drive-genesis-plus-gx",
         (_, Some(3 | 4), _) => "master-system-genesis-plus-gx",
@@ -1016,6 +1019,26 @@ mod tests {
             for_game(Path::new("snes9x_libretro.so"), Path::new("a.sfc"), &[]),
             CoreProfiles::One(by_id("snes-snes9x").unwrap())
         );
+    }
+
+    #[test]
+    fn a_truncated_file_with_the_sega_signature_never_panics() {
+        // Codex P2 on #598: "TMR SEGA" fits at 0x7FF0 but the file ends before
+        // the region byte at 0x7FFF. Opening Cheat Finder for it crashed.
+        let core = Path::new("/x/genesis_plus_gx_libretro.so");
+        for len in 0x7FF8..0x8000 {
+            let mut head = vec![0u8; len];
+            head[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+            // No region byte: decided by the file type, or not at all.
+            assert!(matches!(
+                for_game(core, Path::new("a.bin"), &head),
+                CoreProfiles::Ambiguous(_)
+            ));
+            assert_eq!(
+                for_game(core, Path::new("a.gg"), &head),
+                CoreProfiles::One(by_id("game-gear-genesis-plus-gx").unwrap())
+            );
+        }
     }
 
     #[test]
