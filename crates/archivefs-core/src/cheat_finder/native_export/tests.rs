@@ -461,10 +461,26 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
         let chosen = choose(gb_rule(), std::slice::from_ref(&c), None);
         assert!(chosen.included.is_empty());
     }
-    // One rule for each binding, and none without a measurement.
+    // One rule for each binding whose cheat file offsets were measured, and
+    // none without a measurement; the others are named here (CALIBURN rows
+    // whose .cht offsets are not measured yet).
+    const EXPORT_NOT_MEASURED: &[&str] = &[
+        "nintendo-64-parallel-n64",
+        "nintendo-ds-melonds",
+        "nintendo-ds-noods",
+        "nintendo-ds-desmume2015",
+    ];
     for b in core_ram::BINDINGS {
-        assert!(rule_for(b.profile_id).is_some());
+        assert_eq!(
+            rule_for(b.profile_id).is_some(),
+            !EXPORT_NOT_MEASURED.contains(&b.profile_id),
+            "{}",
+            b.profile_id
+        );
     }
-    assert_eq!(RULES.len(), core_ram::BINDINGS.len() + 1);
+    assert_eq!(
+        RULES.len(),
+        core_ram::BINDINGS.len() - EXPORT_NOT_MEASURED.len() + 1
+    );
     assert!(rule_for("spectrum-48k-fuse").is_none());
 }

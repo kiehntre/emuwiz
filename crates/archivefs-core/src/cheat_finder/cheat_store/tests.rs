@@ -82,7 +82,15 @@ fn a_24_bit_cheat_is_read_again_and_only_where_its_machine_may_be_written() {
         for good in [first, end - 1] {
             assert_eq!(u64::from(at(good).unwrap().address), good);
         }
-        for bad in [first - 1, end, 1 << 32, u64::MAX] {
+        for bad in [
+            first.checked_sub(1),
+            Some(end),
+            Some(1 << 32),
+            Some(u64::MAX),
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(at(bad).is_err(), "{} {bad:#x}", b.profile_id);
         }
         let d = tempfile::tempdir().unwrap();
