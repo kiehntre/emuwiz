@@ -75,6 +75,10 @@ pub struct GameInput {
     /// Such a copy is never shown before another copy of the same part.
     pub virtual_path: bool,
     pub verified: Vec<VerifiedEntry>,
+    /// Serials and product codes read from the file's own content and still
+    /// current, from [`crate::game_identity_view::GameIdentityView`]. Empty
+    /// when none is known, or when the file's own evidence disagrees.
+    pub verified_serials: Vec<String>,
 }
 
 /// The parts of a catalogue that grouping needs.
@@ -186,6 +190,9 @@ pub enum WorkKind {
     Catalogue,
     /// MAME parent/clone data between audited sets.
     Arcade,
+    /// Files no catalogue placed that read the same serial from their own
+    /// content: one release. Contents not compared.
+    SameSerial,
     /// Similar names only.
     Suggested,
 }
@@ -197,6 +204,9 @@ pub enum FileEvidence {
     Verified,
     /// The arcade set's files are all there; contents are not verified.
     ArcadeSet,
+    /// The same serial read from this file's own content as from another
+    /// file. Says they are one release; contents not compared.
+    SameSerial,
     /// Grouped by name only.
     SuggestedName,
     /// Same name as another file. Contents not compared.
@@ -384,7 +394,7 @@ impl Work {
         self.editions
             .iter()
             .flat_map(|edition| &edition.files)
-            .filter(|file| file.evidence > FileEvidence::ArcadeSet)
+            .filter(|file| file.evidence >= FileEvidence::SuggestedName)
             .count()
     }
 
@@ -520,6 +530,7 @@ pub struct SystemCounts {
     pub catalogue_families: usize,
     pub arcade_families: usize,
     pub suggested_groups: usize,
+    pub same_serial_groups: usize,
     pub ties: usize,
     /// Files grouped with another file, by how EmuWiz knows them.
     pub grouped: BTreeMap<FileEvidence, usize>,
@@ -580,6 +591,7 @@ impl EditionIndex {
                 WorkKind::Catalogue => counts.catalogue_families += 1,
                 WorkKind::Arcade => counts.arcade_families += 1,
                 WorkKind::Suggested => counts.suggested_groups += 1,
+                WorkKind::SameSerial => counts.same_serial_groups += 1,
             }
             for file in work.editions.iter().flat_map(|edition| &edition.files) {
                 *counts.grouped.entry(file.evidence).or_default() += 1;
@@ -665,6 +677,7 @@ pub fn build_index(
     if options.suggested {
         unplaced = place_suggested(unplaced, evidence, &mut drafts);
     }
+    unplaced = place_same_serial(unplaced, &mut drafts);
     for (game, reason) in unplaced {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
         index.alone.insert(game.id, reason);
@@ -1183,8 +1196,79 @@ fn known_different(left: &GameInput, right: &GameInput) -> bool {
             .map(str::to_ascii_lowercase)
             .collect()
     };
-    let (left, right) = (sums(left), sums(right));
-    !left.is_empty() && !right.is_empty() && left.is_disjoint(&right)
+    let disjoint = |left: BTreeSet<String>, right: BTreeSet<String>| {
+        !left.is_empty() && !right.is_empty() && left.is_disjoint(&right)
+    };
+    let serials =
+        |game: &GameInput| -> BTreeSet<String> { game.verified_serials.iter().cloned().collect() };
+    // Two different checked contents, or two different serials read from
+    // the files themselves, are never copies of each other.
+    disjoint(sums(left), sums(right)) || disjoint(serials(left), serials(right))
+}
+
+/// Files that are still on their own, on one system, and read exactly one
+/// and the same serial from their own content: one release, its copies.
+/// Runs after every catalogue, arcade and name placement, so it never moves a
+/// file those placed. A file with several serials (a disc set, or evidence
+/// that disagrees) is left alone. Contents are not compared.
+fn place_same_serial<'a>(
+    unplaced: Vec<(&'a GameInput, Alone)>,
+    drafts: &mut BTreeMap<String, Draft<'a>>,
+) -> Vec<(&'a GameInput, Alone)> {
+    let mut by_serial: BTreeMap<(String, String), Vec<(&'a GameInput, Alone)>> = BTreeMap::new();
+    let mut left = Vec::new();
+    for (game, reason) in unplaced {
+        match (game.platform.as_deref(), game.verified_serials.as_slice()) {
+            (Some(platform), [serial])
+                if !matches!(
+                    reason,
+                    Alone::NoPlatform | Alone::ArcadeNotAudited | Alone::ArcadeNotAGame
+                ) && !serial.trim().is_empty() =>
+            {
+                by_serial
+                    .entry((platform.to_string(), serial.trim().to_string()))
+                    .or_default()
+                    .push((game, reason));
+            }
+            _ => left.push((game, reason)),
+        }
+    }
+    for ((platform, serial), mut files) in by_serial {
+        if files.len() < 2 {
+            left.extend(files);
+            continue;
+        }
+        // A file that is there describes the group; a missing one only joins.
+        files.sort_by_key(|(game, _)| (game.missing, game.virtual_path, game.path.clone()));
+        let title = edition_tokens(&files[0].0.file_stem).title;
+        let mut draft = Draft {
+            kind: WorkKind::SameSerial,
+            platform: platform.clone(),
+            title,
+            work_ref: None,
+            placed: Vec::new(),
+            alone: Alone::OnlyEdition,
+        };
+        for (game, _) in files {
+            let tokens = edition_tokens(&game.file_stem);
+            draft.placed.push(Placed {
+                input: game,
+                edition: serial.clone(),
+                display: tokens.edition_key.clone(),
+                part: serial.clone(),
+                tokens,
+                evidence: FileEvidence::SameSerial,
+                complete: true,
+                runs: None,
+                disc_total: None,
+                is_parent: false,
+                bad_dump: false,
+                content: None,
+            });
+        }
+        drafts.insert(format!("i\u{0}{platform}\u{0}{serial}"), draft);
+    }
+    left
 }
 
 fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {

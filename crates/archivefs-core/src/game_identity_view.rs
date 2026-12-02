@@ -37,6 +37,21 @@ use crate::dat::library_identity_summary::{DatProvenanceFreshness, LibraryDatIde
 use crate::game_identity::{GameIdentityReport, IdentityConfidence, IdentityKind, IdentityStatus};
 use crate::verified_identity_cache::{IdentityFactFreshness, PersistedIdentityFact};
 
+/// Kinds that name one release (a disc or package serial, product code or
+/// game id), read from the content itself. Shared so every consumer that
+/// asks "which release is this" means the same thing.
+pub const RELEASE_SERIAL_KINDS: &[IdentityKind] = &[
+    IdentityKind::Ps1Serial,
+    IdentityKind::Ps2Serial,
+    IdentityKind::PspDiscId,
+    IdentityKind::Ps3TitleId,
+    IdentityKind::Ps4TitleId,
+    IdentityKind::SaturnProductNumber,
+    IdentityKind::DreamcastProductCode,
+    IdentityKind::SegaCdProductCode,
+    IdentityKind::DolphinGameId,
+];
+
 /// Whether a fact in the view can be relied on now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewFreshness {

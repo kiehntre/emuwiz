@@ -422,6 +422,13 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
                 .get(&game.archive.id)
                 .cloned()
                 .unwrap_or_default(),
+            verified_serials: archivefs_core::game_identity_view::GameIdentityView::build(
+                game.archive.identity_report.as_ref(),
+                !game.inspection_incomplete,
+                &[],
+                &[],
+            )
+            .verified_values(archivefs_core::game_identity_view::RELEASE_SERIAL_KINDS),
         })
         .collect()
 }
@@ -817,6 +824,9 @@ fn evidence_text(evidence: FileEvidence) -> &'static str {
     match evidence {
         FileEvidence::Verified => "Verified against its catalogue",
         FileEvidence::ArcadeSet => "Arcade set audit (contents not verified)",
+        FileEvidence::SameSerial => {
+            "Same serial read from the file itself as another file (contents not compared)"
+        }
         FileEvidence::SuggestedName => "Grouped by name only",
         FileEvidence::SuspectedCopy => "Same name as another file (contents not compared)",
         FileEvidence::SameNameAndSize => {
@@ -855,6 +865,7 @@ fn group_text(work: &Work, evidence: &Evidence) -> String {
                 "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
             )
         }
+        (WorkKind::SameSerial, _) => "One release: each file here reads the same serial from its own content. No catalogue lists it, and the contents were not compared.".into(),
         _ if work
             .editions
             .iter()
