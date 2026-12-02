@@ -8,6 +8,9 @@
 //! for large files, an overlay of edits over a file read in sections), and
 //! what leaves the workshop is either a new file or a patch.
 
+pub mod checksums;
 pub mod document;
+pub mod input;
 pub mod patch_export;
 pub mod sectioned;
+pub mod summary;
