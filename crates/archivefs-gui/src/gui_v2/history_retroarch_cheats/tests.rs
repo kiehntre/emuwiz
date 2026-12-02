@@ -6,6 +6,7 @@ pub(in crate::gui_v2) fn cheat(name: &str, address: u32) -> SavedCheat {
     SavedCheat {
         id: SavedCheat::new_id().unwrap(),
         name: name.into(),
+        description: String::new(),
         stage: Stage::BehaviourVerified,
         evidence: "seen here".into(),
         profile: GAME_BOY_PROFILE.into(),

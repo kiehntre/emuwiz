@@ -413,6 +413,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         diagnostics: log::log_enabled!(log::Level::Debug),
         // Kept on disk whenever a session fails (the closing says where).
         kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
+        play_saves: None,
     }) {
         Ok(r) => r,
         Err(f) => {

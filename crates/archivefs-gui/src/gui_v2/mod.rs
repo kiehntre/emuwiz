@@ -17,6 +17,7 @@ mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
+mod game_cheats;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -523,6 +524,8 @@ pub(super) struct App {
     /// first ("Close the game window?").
     finder_leave: Option<FinderLeave>,
     native_workflows: Option<native_workflows::NativeWorkflows>,
+    /// Stage B: the cheats card on Game Details.
+    game_cheats: game_cheats::GameCheats,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -675,6 +678,7 @@ impl App {
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,
+            game_cheats: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),

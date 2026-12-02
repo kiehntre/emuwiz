@@ -60,6 +60,8 @@ pub(super) struct ModsPageState {
     /// The Cheat Finder page, kept with its session so leaving and
     /// reopening the page shows the same search.
     finder_page: Option<super::cheat_finder_page::FinderPage>,
+    /// Stage B: Play with cheats asked for this game, not started yet.
+    ordinary_play: Option<i64>,
     /// The last session number given; never reused, so an event from an
     /// earlier session can never match the current one.
     finder_sessions: u64,
@@ -262,6 +264,24 @@ impl ModsPageState {
 
     pub(super) fn finder_page(&self) -> Option<&super::cheat_finder_page::FinderPage> {
         self.finder_page.as_ref()
+    }
+
+    pub(super) fn finder_page_mut(&mut self) -> Option<&mut super::cheat_finder_page::FinderPage> {
+        self.finder_page.as_mut()
+    }
+
+    /// Stage B: Play with cheats was asked for `game` (from Game Details).
+    pub(super) fn request_ordinary_play(&mut self, game: i64) {
+        self.ordinary_play = Some(game);
+    }
+
+    /// Stage B: whether Play with cheats waits to start for `game`, once.
+    pub(super) fn take_ordinary_play(&mut self, game: i64) -> bool {
+        if self.ordinary_play == Some(game) {
+            self.ordinary_play = None;
+            return true;
+        }
+        false
     }
 
     /// Opens the page for `game`: the page kept for it, or a new one. Never

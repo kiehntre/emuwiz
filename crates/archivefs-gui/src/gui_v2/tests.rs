@@ -181,6 +181,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
+        game_cheats: Default::default(),
         environment: None,
         environment_job: None,
         setup_actions: Default::default(),

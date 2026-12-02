@@ -161,6 +161,20 @@ pub struct FinderLaunch {
     /// [`CoreOption`] values exist, so nothing outside the allowlist can be
     /// set; each option name may appear once.
     pub core_options: Vec<CoreOption>,
+    /// Stage B Play with cheats: the player's real save folders. `None` (every
+    /// Cheat Finder session): saves and states stay in scratch.
+    pub play_saves: Option<PlaySaves>,
+}
+
+/// Stage B: where ordinary Play with cheats keeps the game's saves, the exact
+/// folders the person's own RetroArch uses for this game (sorting already
+/// resolved, so the session's sorting stays off). The caller backs up what
+/// is there first (Save Manager's pre-cheat backup). The session's own
+/// save-state steps are refused in Play: slot 0 there is the player's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaySaves {
+    pub saves: PathBuf,
+    pub states: PathBuf,
 }
 
 /// The Spectrum model the Fuse core emulates.
@@ -1086,7 +1100,20 @@ pub fn core_info_config(info: &CoreInfo) -> Result<String, String> {
 
 /// The keys the finder owns. Written last, so they override the seed.
 pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String> {
+    generated_config_for(scratch, system, None)
+}
+
+/// [`generated_config`], with the player's real save folders in Play.
+pub fn generated_config_for(
+    scratch: &Path,
+    system: &Path,
+    play: Option<&PlaySaves>,
+) -> Result<String, String> {
     let dir = |name: &str| quoted(&scratch.join(name));
+    let (saves, states) = match play {
+        Some(p) => (quoted(&p.saves)?, quoted(&p.states)?),
+        None => (dir("saves")?, dir("states")?),
+    };
     let lines = vec![
         ("config_save_on_exit", "\"false\"".to_string()),
         // One stdin QUIT must be enough (default needs two within 3 s).
@@ -1170,8 +1197,8 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         // RetroArch's own log is written only with this on; it is kept as
         // a diagnostic when a session fails (see the finder).
         ("log_verbosity", "\"true\"".into()),
-        ("savefile_directory", dir("saves")?),
-        ("savestate_directory", dir("states")?),
+        ("savefile_directory", saves),
+        ("savestate_directory", states),
         ("system_directory", quoted(system)?),
         ("cheat_database_path", dir("cheats")?),
         ("log_dir", dir("logs")?),
@@ -1426,8 +1453,8 @@ fn prepare_seeded(
         ));
     }
     let system = launch.scratch.join("system");
-    let mut generated =
-        generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
+    let mut generated = generated_config_for(&launch.scratch, &system, launch.play_saves.as_ref())
+        .map_err(FinderStartError::Config)?;
     generated.push_str(&core_info_config(&core_info).map_err(FinderStartError::Config)?);
     let live_log = launch.options.core_ram.is_some();
     if live_log {

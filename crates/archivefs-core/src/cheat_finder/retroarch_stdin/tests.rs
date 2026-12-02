@@ -1987,6 +1987,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
+        play_saves: None,
     }
 }
 
@@ -2822,6 +2823,7 @@ fn live_launch() -> super::session::FinderLaunch {
                 FuseMachine::Spectrum48K
             },
         )],
+        play_saves: None,
     }
 }
 
@@ -3975,4 +3977,46 @@ fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
     );
     assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
     assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}
+
+#[test]
+fn play_uses_the_players_real_save_folders_and_every_other_session_scratch() {
+    use super::session::{PlaySaves, generated_config_for};
+    let scratch = Path::new("/s");
+    let play = PlaySaves {
+        saves: PathBuf::from("/home/p/saves/Genesis Plus GX"),
+        states: PathBuf::from("/home/p/states/Genesis Plus GX"),
+    };
+    let value = |text: &str, key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key} = ")).map(str::to_string))
+            .unwrap()
+    };
+    let finder = generated_config(scratch, Path::new("/s/system")).unwrap();
+    assert_eq!(value(&finder, "savefile_directory"), "\"/s/saves\"");
+    let p = generated_config_for(scratch, Path::new("/s/system"), Some(&play)).unwrap();
+    assert_eq!(
+        value(&p, "savefile_directory"),
+        "\"/home/p/saves/Genesis Plus GX\""
+    );
+    assert_eq!(
+        value(&p, "savestate_directory"),
+        "\"/home/p/states/Genesis Plus GX\""
+    );
+    // Everything else is the finder's own, unchanged: sorting stays off,
+    // cheats stay in scratch, no automatic states.
+    for key in [
+        "sort_savestates_enable",
+        "cheat_database_path",
+        "savestate_auto_save",
+        "config_save_on_exit",
+        "kiosk_mode_enable",
+    ] {
+        assert_eq!(value(&p, key), value(&finder, key), "{key}");
+    }
+    let bad = PlaySaves {
+        saves: PathBuf::from("/x\"y"),
+        states: PathBuf::from("/s"),
+    };
+    assert!(generated_config_for(scratch, Path::new("/s/system"), Some(&bad)).is_err());
 }

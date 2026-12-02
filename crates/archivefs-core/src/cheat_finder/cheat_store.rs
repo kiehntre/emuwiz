@@ -84,6 +84,16 @@ pub const MAX_CHEATS: usize = 64;
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The longest cheat name, in bytes.
 pub const MAX_NAME_BYTES: usize = 48;
+/// Stage B: the longest description, in bytes.
+pub const MAX_DESCRIPTION_BYTES: usize = 512;
+/// Stage B: a whole-collection backup file.
+pub const COLLECTION_FORMAT: &str = "emuwiz-cheat-collection";
+/// Stage B: the largest backup file read or written.
+pub const MAX_COLLECTION_BYTES: u64 = 32 * 1024 * 1024;
+/// Stage B: the most games one backup holds.
+pub const MAX_COLLECTION_GAMES: usize = 20_000;
+/// Stage B: the evidence of a cheat whose value or kind was changed here.
+pub const EDITED_PREFIX: &str = "Changed here from";
 /// W5: the longest evidence text accepted from a file, in bytes.
 pub const MAX_EVIDENCE_BYTES: usize = 1024;
 /// The longest carried evidence: that text behind its "stage N: ".
@@ -181,13 +191,18 @@ pub const KIND_SET_ONCE: &str = "set-once";
 /// A cheat held while the session runs, once applied (W3).
 pub const KIND_FREEZE: &str = "freeze";
 
-/// One saved cheat. `enabled` is always false: saved cheats are never
-/// applied by themselves.
+/// One saved cheat. `enabled` (Stage B) puts it in this game's cheat
+/// profile: it is used when the person presses Play with cheats on, never
+/// otherwise. A new, imported or changed cheat is off; only a cheat the
+/// person saw working can be turned on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedCheat {
     /// Random 128-bit id, as 32 hex digits.
     pub id: String,
     pub name: String,
+    /// Stage B: the person's own note (may be empty). Stored only when not
+    /// empty, so older files keep their bytes.
+    pub description: String,
     pub stage: Stage,
     /// What was seen, in words (for people).
     pub evidence: String,
@@ -227,6 +242,11 @@ impl SavedCheat {
             })
     }
 
+    /// Stage B: its value or kind was changed here and not tried since.
+    pub fn edited(&self) -> bool {
+        self.stage == Stage::Imported && self.evidence.starts_with(EDITED_PREFIX)
+    }
+
     pub fn new_id() -> Result<String, String> {
         let mut b = [0u8; 16];
         // SAFETY: getrandom(2) into a buffer we own, of its length.
@@ -263,6 +283,9 @@ impl SavedCheat {
             "core_sha256": self.core_sha256,
             "saved_at": self.saved_at,
         });
+        if !self.description.is_empty() {
+            v["description"] = json!(self.description);
+        }
         // Only when present, so files saved before W5 keep their bytes.
         if let Some(c) = &self.carried {
             v["carried_evidence"] = json!(c);
@@ -284,6 +307,7 @@ impl SavedCheat {
     /// Words for the stage, for people.
     pub fn stage_words(&self) -> &'static str {
         match self.stage {
+            Stage::Imported if self.edited() => "changed, not verified yet",
             Stage::Imported => "imported, not verified here",
             Stage::WriteTested => "memory effect only",
             Stage::BehaviourVerified => {
@@ -312,6 +336,14 @@ impl SavedCheat {
         }
         let name = s("name")?;
         check_name(&name)?;
+        let description = match &v["description"] {
+            Json::Null => String::new(),
+            Json::String(d) => {
+                check_description(d)?;
+                d.clone()
+            }
+            _ => return Err("cheat field description is not valid".into()),
+        };
         let stage = match n("stage")? {
             1 => Stage::Imported,
             2 => Stage::WriteTested,
@@ -349,9 +381,13 @@ impl SavedCheat {
         let enabled = v["enabled"]
             .as_bool()
             .ok_or("cheat field enabled is missing")?;
+        if enabled && stage != Stage::BehaviourVerified {
+            return Err("a cheat not seen working cannot be on".into());
+        }
         Ok(Self {
             id,
             name,
+            description,
             stage,
             evidence: s("evidence")?,
             profile,
@@ -417,6 +453,85 @@ fn sha_hex(b: &[u8]) -> String {
 }
 
 /// Canonical JSON: object keys sorted, no insignificant whitespace.
+/// Stage B: a description: up to [`MAX_DESCRIPTION_BYTES`] bytes, no
+/// control characters other than line breaks.
+pub fn check_description(d: &str) -> Result<(), String> {
+    if d.len() > MAX_DESCRIPTION_BYTES {
+        return Err(format!(
+            "the description is longer than {MAX_DESCRIPTION_BYTES} bytes"
+        ));
+    }
+    if d.chars().any(|c| c.is_control() && c != '\n') {
+        return Err("the description has a control character".into());
+    }
+    Ok(())
+}
+
+/// Stage B: what an edit changes (`None`: leave as it is).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub value: Option<u32>,
+    pub kind: Option<String>,
+}
+
+/// Stage B: what a collection restore did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CollectionReport {
+    /// The backup was made by this store (its seal checked): cheats keep
+    /// how far they were proved. Otherwise they come in as imported.
+    pub sealed: bool,
+    pub games: usize,
+    pub added: usize,
+    pub skipped: usize,
+    /// (game hint, cheat name, why).
+    pub refused: Vec<(String, String, String)>,
+}
+
+/// HMAC-SHA256 (RFC 2104), for the backup seal.
+fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(key);
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// Compares two equal-length byte strings in time that does not depend on
+/// where they differ.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn key_from_json(game: &Json) -> Result<GameKey, String> {
+    let sha = game["sha256"].as_str().ok_or("a game has no sha256")?;
+    let crc = game["crc32"].as_str().ok_or("a game has no crc32")?;
+    let size = game["size"].as_u64().ok_or("a game has no size")?;
+    let hint = game["basename_hint"].as_str().unwrap_or_default();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("a game's sha256 is not 64 hex digits".into());
+    }
+    if hint.len() > 255 || hint.contains('/') || hint.chars().any(char::is_control) {
+        return Err("a game's name hint is not valid".into());
+    }
+    let mut sha256 = [0u8; 32];
+    for (i, b) in sha256.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&sha[2 * i..2 * i + 2], 16)
+            .map_err(|_| "a game's sha256 is not hex".to_string())?;
+    }
+    Ok(GameKey {
+        sha256,
+        crc32: u32::from_str_radix(crc, 16).map_err(|_| "a game's crc32 is not hex")?,
+        size,
+        basename_hint: hint.to_string(),
+    })
+}
+
 pub fn canonical(v: &Json) -> String {
     match v {
         Json::Object(map) => {
@@ -692,7 +807,7 @@ pub fn write_export_file(path: &Path, text: &[u8]) -> Result<(), String> {
 
 /// W5: reads a file to import: a plain file (no link), at most
 /// [`MAX_FILE_BYTES`].
-pub fn read_import_file(path: &Path) -> Result<Vec<u8>, String> {
+fn read_plain_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let f =
         open_nofollow(path).map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
     let m = f
@@ -701,14 +816,24 @@ pub fn read_import_file(path: &Path) -> Result<Vec<u8>, String> {
     if !m.is_file() {
         return Err(format!("{} is not a plain file", path.display()));
     }
-    if m.len() > MAX_FILE_BYTES {
+    if m.len() > limit {
         return Err("the file is larger than a cheat file may be".into());
     }
     let mut out = Vec::new();
-    f.take(MAX_FILE_BYTES + 1)
+    f.take(limit + 1)
         .read_to_end(&mut out)
         .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
     Ok(out)
+}
+
+pub fn read_import_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_plain_file(path, MAX_FILE_BYTES)
+}
+
+/// Stage B: reads a whole-collection backup (a plain file, never followed
+/// through a link, at most [`MAX_COLLECTION_BYTES`]).
+pub fn read_backup_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_plain_file(path, MAX_COLLECTION_BYTES)
 }
 
 /// The store. Opening it creates the folders and runs the recovery pass.
@@ -1082,6 +1207,299 @@ impl CheatStore {
             Ok(())
         })
         .or_else(|e| if e == NOTHING_ADDED { Ok(()) } else { Err(e) })?;
+        Ok(report)
+    }
+
+    /// Stage B: changes a cheat's name, description, value or kind. A new
+    /// value or kind is a different cheat in the game: it becomes "changed,
+    /// not verified yet" (stage 1, its old label kept in the evidence),
+    /// turned off, and its re-verifications on other cores are dropped.
+    /// Trying it and answering Yes verifies it again.
+    pub fn edit(&self, key: &GameKey, id: &str, edit: &Edit) -> Result<(), String> {
+        if let Some(n) = &edit.name {
+            check_name(n)?;
+        }
+        if let Some(d) = &edit.description {
+            check_description(d)?;
+        }
+        if let Some(k) = &edit.kind
+            && k != KIND_SET_ONCE
+            && k != KIND_FREEZE
+        {
+            return Err(format!("cheat kind {k} is not known"));
+        }
+        self.modify(key, "edit", |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            let before = c.memory_label();
+            if let Some(v) = edit.value {
+                let max = if c.ty == "u16le" { 0xffff } else { 0xff };
+                if v > max {
+                    return Err(format!("{v} does not fit this cheat (0 to {max})"));
+                }
+                c.value = v;
+            }
+            if let Some(k) = &edit.kind {
+                c.kind = k.clone();
+            }
+            if c.memory_label() != before {
+                c.stage = Stage::Imported;
+                c.evidence = format!("{EDITED_PREFIX} \"{before}\"; not verified yet.");
+                c.enabled = false;
+                c.carried = None;
+                c.also_verified.clear();
+            }
+            if let Some(n) = &edit.name {
+                c.name = n.clone();
+            }
+            if let Some(d) = &edit.description {
+                c.description = d.clone();
+            }
+            Ok(())
+        })
+    }
+
+    /// Stage B: turns a cheat on or off in this game's cheat profile. Only
+    /// a cheat the person saw working can be turned on.
+    pub fn set_enabled(&self, key: &GameKey, id: &str, on: bool) -> Result<(), String> {
+        self.modify(key, if on { "enable" } else { "disable" }, |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            if on && c.stage != Stage::BehaviourVerified {
+                return Err(format!(
+                    "\"{}\" is {}: try it and answer Yes before turning it on",
+                    c.name,
+                    c.stage_words()
+                ));
+            }
+            c.enabled = on;
+            Ok(())
+        })
+    }
+
+    /// Stage B: every game that has saved cheats, with its cheats. A game
+    /// file that fails its checks is reported, never skipped silently.
+    pub fn all_games(&self) -> Result<Vec<(GameKey, Vec<SavedCheat>)>, String> {
+        let dir = self.root.join("games");
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .map_err(|e| format!("the cheat store could not be listed: {e}"))?
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.len() == 69 && n.ends_with(".json"))
+            .collect();
+        names.sort();
+        if names.len() > MAX_COLLECTION_GAMES {
+            return Err(format!(
+                "the cheat store holds more than {MAX_COLLECTION_GAMES} games"
+            ));
+        }
+        let mut out = Vec::new();
+        for n in names {
+            let text = read_bounded(&dir.join(&n))?
+                .ok_or_else(|| format!("{n} disappeared while being read"))?;
+            let v: Json =
+                serde_json::from_slice(&text).map_err(|_| format!("{n} is not valid JSON"))?;
+            let key = key_from_json(&v["game"]).map_err(|e| format!("{n}: {e}"))?;
+            if format!("{}.json", key.sha_hex()) != n {
+                return Err(format!("{n} holds another game's cheats"));
+            }
+            let cheats = parse(&key, &text).map_err(|e| format!("{n}: {e}"))?;
+            if !cheats.is_empty() {
+                out.push((key, cheats));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stage B: the file sizes of the games that have saved cheats. A game
+    /// file of another size cannot have cheats here, so it is never read
+    /// (no speculative reads of large or remote-backed files).
+    pub fn game_sizes(&self) -> Result<std::collections::BTreeSet<u64>, String> {
+        Ok(self.all_games()?.into_iter().map(|(k, _)| k.size).collect())
+    }
+
+    /// The seal key of this store, made once (32 random bytes, 0600).
+    fn seal_key(&self) -> Result<[u8; 32], String> {
+        let path = self.root.join("backup-seal.key");
+        if let Some(bytes) = read_up_to(&path, 32)? {
+            return bytes
+                .try_into()
+                .map_err(|_| "the backup seal key is damaged".to_string());
+        }
+        let mut k = [0u8; 32];
+        // SAFETY: getrandom(2) into a buffer we own, of its length.
+        let n = unsafe { libc::getrandom(k.as_mut_ptr().cast(), k.len(), 0) };
+        if n != 32 {
+            return Err("no backup seal key could be made".into());
+        }
+        match write_new_synced(&path, &k) {
+            Ok(()) => Ok(k),
+            // Made by another window just now: use that one.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.seal_key(),
+            Err(e) => Err(format!("the backup seal key could not be saved: {e}")),
+        }
+    }
+
+    /// Stage B: the text of a backup of every saved cheat, and its counts
+    /// (games, cheats). Sealed with this store's key, so restoring it here
+    /// keeps how far each cheat was proved and which are on.
+    pub fn export_collection(&self) -> Result<(String, usize, usize), String> {
+        let games = self.all_games()?;
+        if games.is_empty() {
+            return Err("there are no saved cheats to back up".into());
+        }
+        let count = games.iter().map(|(_, c)| c.len()).sum();
+        let mut v = json!({
+            "format": COLLECTION_FORMAT,
+            "version": VERSION,
+            "exported_at": now_secs(),
+            "games": games
+                .iter()
+                .map(|(k, c)| json!({
+                    "game": k.to_json(),
+                    "cheats": c.iter().map(SavedCheat::to_json).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let body = canonical(&v);
+        v["seal"] = json!(hex(&hmac_sha256(&self.seal_key()?, body.as_bytes())));
+        let sum = sha_hex(canonical(&v).as_bytes());
+        v["checksum"] = json!(sum);
+        let text = canonical(&v);
+        if text.len() as u64 > MAX_COLLECTION_BYTES {
+            return Err("the backup would be larger than allowed".into());
+        }
+        Ok((text, games.len(), count))
+    }
+
+    /// Stage B: restores a backup into this store, game by game (each one
+    /// journaled). Nothing here is overwritten: the same cheat is skipped,
+    /// a different cheat with the same id is refused. A backup sealed by
+    /// this store keeps each cheat's proof and on/off; any other file is
+    /// treated as an import (off, "imported, not verified here", and only
+    /// for machines and places that may be changed).
+    pub fn import_collection(&self, text: &[u8]) -> Result<CollectionReport, String> {
+        if text.len() as u64 > MAX_COLLECTION_BYTES {
+            return Err("the file is larger than a cheat backup may be".into());
+        }
+        let mut v: Json = serde_json::from_slice(text)
+            .map_err(|_| "the file is not an EmuWiz cheat backup".to_string())?;
+        let Some(map) = v.as_object_mut() else {
+            return Err("the file is not an EmuWiz cheat backup".into());
+        };
+        let Some(Json::String(sum)) = map.remove("checksum") else {
+            return Err("the file has no checksum".into());
+        };
+        if sha_hex(canonical(&v).as_bytes()) != sum {
+            return Err("the file failed its checksum (it was changed or damaged)".into());
+        }
+        let seal = v
+            .as_object_mut()
+            .and_then(|m| m.remove("seal"))
+            .and_then(|s| s.as_str().map(str::to_string));
+        if v["format"] != COLLECTION_FORMAT || v["version"] != VERSION {
+            return Err("the file is not an EmuWiz cheat backup of a known version".into());
+        }
+        let sealed = match seal {
+            Some(s) => {
+                let want = hex(&hmac_sha256(&self.seal_key()?, canonical(&v).as_bytes()));
+                same_bytes(s.as_bytes(), want.as_bytes())
+            }
+            None => false,
+        };
+        let games = v["games"].as_array().ok_or("the file has no game list")?;
+        if games.len() > MAX_COLLECTION_GAMES {
+            return Err(format!(
+                "the file holds more than {MAX_COLLECTION_GAMES} games"
+            ));
+        }
+        // Check everything before changing anything.
+        let mut parsed = Vec::with_capacity(games.len());
+        for g in games {
+            let key = key_from_json(&g["game"])?;
+            let cheats = g["cheats"].as_array().ok_or("a game has no cheat list")?;
+            if cheats.is_empty() || cheats.len() > MAX_CHEATS {
+                return Err(format!("each game must hold 1 to {MAX_CHEATS} cheats"));
+            }
+            let cheats = cheats
+                .iter()
+                .map(SavedCheat::from_json)
+                .collect::<Result<Vec<_>, _>>()?;
+            parsed.push((key, cheats));
+        }
+        let mut report = CollectionReport {
+            sealed,
+            games: parsed.len(),
+            ..CollectionReport::default()
+        };
+        for (key, incoming) in parsed {
+            if sealed {
+                let mut added = 0;
+                let mut skipped = 0;
+                let mut refused = Vec::new();
+                let r = self.modify(&key, "restore", |cheats| {
+                    for c in incoming {
+                        match cheats.iter().find(|h| h.id == c.id) {
+                            Some(h) if *h == c => skipped += 1,
+                            Some(h) if same_cheat(h, &c) => skipped += 1,
+                            Some(_) => refused.push((
+                                c.name.clone(),
+                                "a different cheat with the same id is already saved here"
+                                    .to_string(),
+                            )),
+                            None if cheats.len() >= MAX_CHEATS => refused.push((
+                                c.name.clone(),
+                                format!("this game already has {MAX_CHEATS} saved cheats"),
+                            )),
+                            None => {
+                                cheats.push(c);
+                                added += 1;
+                            }
+                        }
+                    }
+                    if added == 0 {
+                        return Err(NOTHING_ADDED.into());
+                    }
+                    Ok(())
+                });
+                match r {
+                    Ok(()) => {}
+                    Err(e) if e == NOTHING_ADDED => {}
+                    Err(e) => return Err(format!("{}: {e}", key.basename_hint)),
+                }
+                report.added += added;
+                report.skipped += skipped;
+                let hint = key.basename_hint.clone();
+                report
+                    .refused
+                    .extend(refused.into_iter().map(|(n, w)| (hint.clone(), n, w)));
+            } else {
+                let export = {
+                    let mut e = json!({
+                        "format": EXPORT_FORMAT,
+                        "version": VERSION,
+                        "game": key.to_json(),
+                        "exported_at": 0,
+                        "cheats": incoming.iter().map(SavedCheat::to_json).collect::<Vec<_>>(),
+                    });
+                    let s = sha_hex(canonical(&e).as_bytes());
+                    e["checksum"] = json!(s);
+                    canonical(&e)
+                };
+                let r = self
+                    .import(&key, export.as_bytes())
+                    .map_err(|e| format!("{}: {e}", key.basename_hint))?;
+                report.added += r.added.len();
+                report.skipped += r.skipped.len();
+                let hint = key.basename_hint.clone();
+                report
+                    .refused
+                    .extend(r.refused.into_iter().map(|(n, w)| (hint.clone(), n, w)));
+            }
+        }
         Ok(report)
     }
 

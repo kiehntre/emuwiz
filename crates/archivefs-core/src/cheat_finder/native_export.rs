@@ -147,6 +147,11 @@ pub const RULES: &[ExportRule] = &[
     ),
 ];
 
+/// Stage B: some machine's cheats can be used with this RetroArch core.
+pub fn has_rule_for_core(core_stem: &str) -> bool {
+    RULES.iter().any(|r| r.core_stem == core_stem)
+}
+
 /// The export rule of a profile; `None`: its cheats are not exported.
 pub fn rule_for(profile: &str) -> Option<&'static ExportRule> {
     RULES.iter().find(|r| r.profile == profile)

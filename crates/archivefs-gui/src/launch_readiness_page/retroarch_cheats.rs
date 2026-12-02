@@ -419,6 +419,11 @@ pub(super) fn launch_selection(
         return Err(refuse(why));
     }
     selection.effective_overrides = overrides.findings;
+    // Stage B (owner, 2026-12-02): before RetroArch starts with any cheat,
+    // the game's saves are backed up through Save Manager and checked.
+    if !selection.selections.is_empty() {
+        protect_saves(request, &command, &facts, &probed.library_name).map_err(refuse)?;
+    }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
         .ensure_unchanged()
@@ -434,6 +439,60 @@ pub(super) fn launch_selection(
         &launch_id(),
     )
     .map_err(|e| refuse(describe(e)))
+}
+
+/// The start of every message of a launch refused because the saves could
+/// not be protected (the page then offers Play without cheats).
+pub(crate) const PROTECTION_FAILED: &str = "Your saves could not be backed up before playing with \
+     cheats, so the game was not started with cheats: ";
+
+/// Backs up this game's saves and states (Save Manager's verified backups,
+/// labelled "Pre-cheat backup"), reusing an unchanged one. Nothing is
+/// restored afterwards: progress made with cheats is kept.
+fn protect_saves(
+    request: &RetroArchLaunchRequest,
+    command: &archivefs_core::launch::RetroArchCommand,
+    facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+    core_library_name: &str,
+) -> Result<(), String> {
+    use archivefs_core::cheat_finder::play_protect;
+    use archivefs_core::save_library::{preserve, storage::Guard};
+    let fail = |why: String| format!("{PROTECTION_FAILED}{why}. You can play without cheats.");
+    let (Some(saves), Some(states)) = (&facts.real_save_directory, &facts.real_state_directory)
+    else {
+        return Err(fail("RetroArch's save folders are not known".into()));
+    };
+    let mut files = play_protect::save_files(
+        saves,
+        states,
+        core_library_name,
+        &request.selected_content_path,
+    );
+    for f in play_protect::save_files(
+        saves,
+        states,
+        core_library_name,
+        &command.selection.content_path,
+    ) {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
+    let root = preserve::default_backup_root().map_err(|e| fail(e.to_string()))?;
+    let title = request
+        .selected_content_path
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    play_protect::protect(
+        &files,
+        &title,
+        &format!("RetroArch ({core_library_name})"),
+        &root,
+        &[saves.clone(), states.clone()],
+        &Guard::default(),
+    )
+    .map(|_| ())
+    .map_err(fail)
 }
 
 /// The exact content file, core `library_name`, settings file and overlay

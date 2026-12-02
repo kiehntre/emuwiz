@@ -3120,6 +3120,32 @@ impl App {
         if let Some(route) = readiness_route.or(refused_route) {
             self.go(route);
         }
+        // Stage B: the person's own cheats for this game, right under Play.
+        match self.game_cheats.show(ui, &game.archive.absolute_path) {
+            Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
+                section: Section::Mods,
+                game: id,
+            }),
+            Some(super::game_cheats::CardAction::PlayWithoutCheats) => {
+                let route = self
+                    .native_workflows
+                    .as_mut()
+                    .and_then(|w| w.play_without_cheats(ui.ctx(), id));
+                if let Some(route) = route {
+                    self.go(route);
+                }
+            }
+            None => {}
+        }
+        // Stage B: Play was pressed with cheats turned on for this game.
+        if let Some(game) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|w| w.take_cheat_play())
+        {
+            self.mods.request_ordinary_play(game);
+            self.go(Route::CheatFinder(game));
+        }
         if self
             .native_workflows
             .as_mut()

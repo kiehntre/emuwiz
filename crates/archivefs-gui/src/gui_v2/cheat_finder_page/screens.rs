@@ -103,7 +103,37 @@ impl App {
                 return;
             }
         }
-        ui.heading(format!("Find a value: {title}"));
+        // Stage B: Play with cheats from Game Details starts by itself.
+        if self.mods.take_ordinary_play(game_id) {
+            self.finder_act(ui.ctx(), game_id, Action::PlayOrdinary);
+        }
+        let ordinary = self
+            .mods
+            .finder_page()
+            .is_some_and(|p| p.ordinary.is_some() || p.ordinary_failed);
+        if ordinary {
+            ui.heading(format!("Play with cheats: {title}"));
+            let page = self.mods.finder_page();
+            if let Some(line) = page.and_then(|p| p.protected.clone()) {
+                ui.label(line);
+            }
+            if page.is_some_and(|p| p.ordinary_failed) {
+                if primary(ui, "Play without cheats") {
+                    let route = self
+                        .native_workflows
+                        .as_mut()
+                        .and_then(|w| w.play_without_cheats(ui.ctx(), game_id));
+                    self.mods.forget_finder_page();
+                    self.go(route.unwrap_or(Route::Game(game_id)));
+                }
+                if let Some(e) = page.and_then(|p| p.error.clone()) {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+                return;
+            }
+        } else {
+            ui.heading(format!("Find a value: {title}"));
+        }
         let Some(page) = self.mods.finder_page() else {
             return;
         };
@@ -120,13 +150,45 @@ impl App {
             return;
         }
         // Only a start needs the launch paths; read them fresh then.
-        let paths = matches!(action, Action::Start | Action::PlayWithCheats)
-            .then(|| self.finder_launch(ctx, game_id));
+        let paths = matches!(
+            action,
+            Action::Start | Action::PlayWithCheats | Action::PlayOrdinary
+        )
+        .then(|| self.finder_launch(ctx, game_id));
+        // Stage B: ordinary Play protects the saves before anything starts.
+        let mut play_saves = None;
+        if action == Action::PlayOrdinary
+            && let Some(Ok(paths)) = &paths
+            && let Some(profile) = self.mods.finder_page().and_then(|p| p.profile)
+        {
+            let core = finder_args(paths, profile, Mode::Find).map(|a| a.core);
+            match core.and_then(|core| ordinary_play_saves(paths, &core)) {
+                Ok((saves, summary)) => {
+                    if let Some(page) = self.mods.finder_page_mut() {
+                        page.protected = Some(summary);
+                    }
+                    play_saves = Some(saves);
+                }
+                Err(why) => {
+                    let Some(page) = self.mods.finder_page_mut() else {
+                        return;
+                    };
+                    page.ordinary_refused(format!(
+                        "Your saves could not be backed up, so the game was not started with \
+                         cheats: {why}. You can play without cheats."
+                    ));
+                    return;
+                }
+            }
+        }
         let repaint = ctx.clone();
         self.mods.finder_act(
             action,
             move |profile, mode| match paths {
-                Some(Ok(paths)) => finder_args(&paths, profile, mode),
+                Some(Ok(paths)) => finder_args(&paths, profile, mode).map(|mut a| {
+                    a.play_saves = play_saves;
+                    a
+                }),
                 Some(Err(why)) => Err(why),
                 None => Err("EmuWiz has not checked how this game launches.".into()),
             },

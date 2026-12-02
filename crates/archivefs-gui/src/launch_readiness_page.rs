@@ -53,6 +53,7 @@ pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
 pub(crate) mod flycast;
+pub(crate) mod library_cheats;
 mod melonds_cheats;
 mod mgba;
 pub(crate) use mgba::CHECKING_BLOCKER as MGBA_CHECKING_BLOCKER;

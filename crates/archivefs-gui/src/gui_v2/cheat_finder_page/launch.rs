@@ -131,6 +131,7 @@ pub(in crate::gui_v2) fn finder_args(
         // A failed start shows RetroArch's last output (Advanced details).
         diagnostics: true,
         kept_logs: default_kept_logs_dir(),
+        play_saves: None,
     })
 }
 
@@ -151,4 +152,78 @@ fn is_program(path: &PathBuf) -> bool {
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok()
         && magic == *b"\x7fELF"
+}
+
+/// Stage B, ordinary Play with cheats: the exact folders the person's own
+/// RetroArch keeps this game's saves in, after every save and state there
+/// for this game was backed up (Save Manager's pre-cheat backup) and checked.
+/// `Err`: why the game cannot start with cheats (the page then offers Play
+/// without cheats). Reads files and runs the core-name probe; never writes a
+/// save.
+pub(in crate::gui_v2) fn ordinary_play_saves(
+    paths: &LaunchPaths,
+    core: &Path,
+) -> Result<
+    (
+        archivefs_core::cheat_finder::retroarch_stdin::PlaySaves,
+        String,
+    ),
+    String,
+> {
+    use archivefs_core::cheat_finder::play_protect;
+    use archivefs_core::emulator_environment::retroarch::{
+        PathPurpose, discover_retroarch_environment,
+    };
+    use archivefs_core::launch::libretro_probe::{
+        CurrentExecutableLauncher, probe_core_library_name,
+    };
+    use archivefs_core::save_library::{preserve, storage::Guard};
+    let config = paths
+        .seed_config
+        .as_ref()
+        .ok_or("RetroArch's own settings file is not known, so where saves go cannot be proven")?;
+    let report = discover_retroarch_environment(
+        &HostReadOnlyFilesystem,
+        &DiscoveryEnvironment::from_process_environment(),
+    )
+    .map_err(|e| format!("RetroArch's folders could not be found: {e:?}"))?;
+    let profile = report
+        .profiles
+        .iter()
+        .find(|p| !p.config_file.path.lossy && Path::new(&p.config_file.path.display) == config)
+        .ok_or("this game's RetroArch settings are no longer where they were")?;
+    let find = |purpose: PathPurpose| {
+        profile
+            .paths
+            .iter()
+            .find(|p| p.purpose == purpose)
+            .and_then(|p| p.resolved_path.as_ref())
+            .filter(|p| !p.lossy)
+            .map(|p| PathBuf::from(&p.display))
+    };
+    let name = probe_core_library_name(core, &CurrentExecutableLauncher)
+        .map_err(|e| e.explanation())?
+        .library_name;
+    let saves = play_protect::play_saves(
+        config,
+        find(PathPurpose::Saves).as_deref(),
+        find(PathPurpose::SaveStates).as_deref(),
+        &name,
+        &paths.content,
+    )?;
+    let files = play_protect::save_files(&saves.saves, &saves.states, "", &paths.content);
+    let title = paths
+        .content
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let root = preserve::default_backup_root().map_err(|e| e.to_string())?;
+    let done = play_protect::protect(
+        &files,
+        &title,
+        &format!("RetroArch ({name})"),
+        &root,
+        &[saves.saves.clone(), saves.states.clone()],
+        &Guard::default(),
+    )?;
+    Ok((saves, done.summary()))
 }
