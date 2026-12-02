@@ -25,8 +25,9 @@
 
 use super::{
     SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestoreError, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot,
-    apply_single_file_restore_gated, build_single_file_restore_preflight, history::closure_binding,
+    SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot, StateCompatibility,
+    apply_single_file_restore_gated, apply_state_restore_gated,
+    build_single_file_restore_preflight, build_state_restore_preflight, history::closure_binding,
     history::snapshot_closure_supported, undo_single_file_restore_gated,
 };
 use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
@@ -152,10 +153,52 @@ pub fn restore_single_file_guarded(
     observer: &dyn QuiescenceProvider,
     options: &SaveRestoreApplyOptions,
 ) -> Result<GuardedRestore, SaveRestoreError> {
+    restore_guarded(snapshot, confirmed, None, emulator, observer, options)
+}
+
+/// [`restore_single_file_guarded`] for a save state, under exactly the same
+/// proof of closure. `compatibility` is decided by the caller now, from the
+/// state's recorded origin and the emulator that would load it; anything but
+/// `Same` refuses and the state stays as it is.
+pub fn restore_state_guarded(
+    snapshot: &SaveSnapshot,
+    confirmed: &SaveRestorePreflight,
+    compatibility: &StateCompatibility,
+    emulator: StateEmulator,
+    observer: &dyn QuiescenceProvider,
+    options: &SaveRestoreApplyOptions,
+) -> Result<GuardedRestore, SaveRestoreError> {
+    restore_guarded(
+        snapshot,
+        confirmed,
+        Some(compatibility),
+        emulator,
+        observer,
+        options,
+    )
+}
+
+fn restore_guarded(
+    snapshot: &SaveSnapshot,
+    confirmed: &SaveRestorePreflight,
+    state: Option<&StateCompatibility>,
+    emulator: StateEmulator,
+    observer: &dyn QuiescenceProvider,
+    options: &SaveRestoreApplyOptions,
+) -> Result<GuardedRestore, SaveRestoreError> {
     let target = &confirmed.target_binding.target_path;
     let window = Window::open(emulator, target, observer);
-    let fresh =
-        build_single_file_restore_preflight(snapshot, &confirmed.target_binding, window.before);
+    let fresh = match state {
+        None => {
+            build_single_file_restore_preflight(snapshot, &confirmed.target_binding, window.before)
+        }
+        Some(compatibility) => build_state_restore_preflight(
+            snapshot,
+            &confirmed.target_binding,
+            window.before,
+            compatibility,
+        ),
+    };
     if fresh.snapshot_sha256 != confirmed.snapshot_sha256 {
         return Err(SaveRestoreError::Refused(
             SaveRestoreRefusal::SnapshotHashChanged,
@@ -169,8 +212,13 @@ pub fn restore_single_file_guarded(
         ));
     }
     // Re-proved after the journal is durable, immediately before publication.
-    let result =
-        apply_single_file_restore_gated(snapshot, &fresh, options, &|| window.still_closed())?;
+    let still = || window.still_closed();
+    let result = match state {
+        None => apply_single_file_restore_gated(snapshot, &fresh, options, &still)?,
+        Some(compatibility) => {
+            apply_state_restore_gated(snapshot, &fresh, compatibility, options, &still)?
+        }
+    };
     // A write that landed after publication shows as different bytes: report
     // it too, whatever the scan says.
     let bytes_intact = super::hash_and_metadata(target)

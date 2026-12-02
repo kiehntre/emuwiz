@@ -889,3 +889,112 @@ fn nw2_d02_backup_folders_are_durable_before_the_receipt_and_the_receipt_before_
     let save = after(receipt, f.save.parent().unwrap());
     assert!(backup_root < receipt && receipt < save, "{synced:?}");
 }
+
+fn state_fixture(dir: &Path) -> (PathBuf, SaveSnapshot) {
+    let state = dir.join("states").join("game.state1");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(&state, b"state before").unwrap();
+    let snapshot = create_snapshot(&SaveSnapshotRequest {
+        location: SaveLocation {
+            path: state.clone(),
+            emulator: Some("RetroArch".into()),
+            profile: None,
+            artifact_type: SaveArtifactType::SaveState,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        game_identity: Some("LooseRomSha256:abc".into()),
+        platform: None,
+        storage_root: dir.join("snapshots"),
+        available_space_bytes: None,
+        snapshot_id: Some("state-snap".into()),
+        now_unix_seconds: Some(100),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    fs::write(&state, b"state after").unwrap();
+    (state, snapshot)
+}
+
+#[test]
+fn the_generic_preflight_still_refuses_every_state() {
+    let dir = tempdir().unwrap();
+    let (_, snapshot) = state_fixture(dir.path());
+    let binding = SaveTargetBinding::from_snapshot(&snapshot);
+    let generic = build_single_file_restore_preflight(
+        &snapshot,
+        &binding,
+        SaveQuiescenceRequirement::ConfirmedClosed,
+    );
+    assert!(
+        generic
+            .refusals
+            .contains(&SaveRestoreRefusal::SaveStateRestoreNotSupported)
+    );
+    // And a state preflight changes nothing for a save that is not a state.
+    let f = fixture();
+    let binding = SaveTargetBinding::from_snapshot(&f.snapshot);
+    for quiescence in [
+        SaveQuiescenceRequirement::ConfirmedClosed,
+        SaveQuiescenceRequirement::Running,
+    ] {
+        let generic = build_single_file_restore_preflight(&f.snapshot, &binding, quiescence);
+        for compatibility in [
+            StateCompatibility::Same,
+            StateCompatibility::Unproven("x".into()),
+        ] {
+            let state =
+                build_state_restore_preflight(&f.snapshot, &binding, quiescence, &compatibility);
+            assert_eq!(state.refusals, generic.refusals);
+        }
+    }
+}
+
+#[test]
+fn a_compatible_state_is_still_refused_while_retroarch_runs_or_the_state_changed() {
+    let dir = tempdir().unwrap();
+    let (state, snapshot) = state_fixture(dir.path());
+    let binding = SaveTargetBinding::from_snapshot(&snapshot);
+    let confirmed = build_state_restore_preflight(
+        &snapshot,
+        &binding,
+        SaveQuiescenceRequirement::ConfirmedClosed,
+        &StateCompatibility::Same,
+    );
+    assert!(confirmed.ready(), "{:?}", confirmed.refusals);
+    let options = SaveRestoreApplyOptions {
+        backup_root: dir.path().join("backups"),
+        receipt_root: dir.path().join("receipts"),
+        now_unix_seconds: 200,
+    };
+    let running = proc(
+        dir.path(),
+        "running",
+        &[("11", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    assert_eq!(
+        refused(restore_state_guarded(
+            &snapshot,
+            &confirmed,
+            &StateCompatibility::Same,
+            StateEmulator::RetroArch,
+            &running,
+            &options
+        )),
+        SaveRestoreRefusal::EmulatorRunning
+    );
+    let closed = proc(dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    fs::write(&state, b"played again").unwrap();
+    assert_eq!(
+        refused(restore_state_guarded(
+            &snapshot,
+            &confirmed,
+            &StateCompatibility::Same,
+            StateEmulator::RetroArch,
+            &closed,
+            &options
+        )),
+        SaveRestoreRefusal::DestinationChanged
+    );
+    assert_eq!(fs::read(&state).unwrap(), b"played again");
+    assert!(!options.backup_root.exists());
+}
