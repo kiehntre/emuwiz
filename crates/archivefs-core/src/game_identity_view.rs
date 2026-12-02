@@ -52,6 +52,15 @@ pub const RELEASE_SERIAL_KINDS: &[IdentityKind] = &[
     IdentityKind::DolphinGameId,
 ];
 
+/// Kinds that tell revisions, discs or regions of one release apart, read
+/// from the content itself. A serial alone is shared by every revision.
+pub const RELEASE_QUALIFIER_KINDS: &[IdentityKind] = &[
+    IdentityKind::DolphinRevision,
+    IdentityKind::DolphinDiscNumber,
+    IdentityKind::DolphinRegion,
+    IdentityKind::Pcsx2ExecutableCrc,
+];
+
 /// Whether a fact in the view can be relied on now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewFreshness {
@@ -223,6 +232,20 @@ impl GameIdentityView {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The current, non-conflicting revision/disc/region qualifiers of this
+    /// release, as stable `Kind=value` strings in a fixed order. Two files
+    /// with the same serial are the same release only when these are equal.
+    pub fn release_qualifiers(&self) -> Vec<String> {
+        RELEASE_QUALIFIER_KINDS
+            .iter()
+            .flat_map(|kind| {
+                self.verified_values(std::slice::from_ref(kind))
+                    .into_iter()
+                    .map(move |value| format!("{kind:?}={value}"))
+            })
+            .collect()
     }
 
     /// Reads the cached verified facts for one archive and builds the view.

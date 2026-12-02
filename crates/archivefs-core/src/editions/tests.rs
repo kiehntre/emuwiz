@@ -27,6 +27,7 @@ fn file(id: i64, platform: &str, stem: &str) -> GameInput {
         virtual_path: false,
         verified: Vec::new(),
         verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
     }
 }
 
@@ -1719,6 +1720,7 @@ fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
         virtual_path: false,
         verified: Vec::new(),
         verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
     }
 }
 
@@ -2268,4 +2270,47 @@ fn different_verified_serials_are_never_copies_by_name() {
     assert!(known_different(&left, &right));
     let unknown = file(3, "PS2", "Same Name");
     assert!(!known_different(&left, &unknown));
+}
+
+#[test]
+fn one_serial_with_different_revisions_is_two_editions_of_one_release() {
+    let mut rev0 = with_serial(1, "GameCube", "Game", &["GALE01"]);
+    rev0.release_qualifiers = vec!["DolphinRevision=0".into()];
+    let mut rev1 = with_serial(2, "GameCube", "Game v1.1", &["GALE01"]);
+    rev1.release_qualifiers = vec!["DolphinRevision=1".into()];
+    let mut rev1_copy = with_serial(3, "GameCube", "game-copy", &["GALE01"]);
+    rev1_copy.release_qualifiers = vec!["DolphinRevision=1".into()];
+    let index = index_with(&[rev0, rev1, rev1_copy], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1, "one release by serial");
+    assert_eq!(works[0].editions.len(), 2, "revisions stay apart");
+    let mut sizes: Vec<usize> = works[0]
+        .editions
+        .iter()
+        .map(|edition| edition.files.len())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, vec![1, 2], "only the same revision is a copy");
+}
+
+#[test]
+fn discs_of_one_revision_are_parts_of_one_edition() {
+    let mut disc1 = with_serial(1, "GameCube", "Game (Disc 1)", &["GTOE8P"]);
+    disc1.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
+    let mut disc2 = with_serial(2, "GameCube", "Game (Disc 2)", &["GTOE8P"]);
+    disc2.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
+    let index = index_with(&[disc1, disc2], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert_eq!(
+        works[0].editions.len(),
+        1,
+        "both discs belong to one edition"
+    );
+    let parts: BTreeSet<&str> = works[0].editions[0]
+        .files
+        .iter()
+        .map(|file| file.part.as_str())
+        .collect();
+    assert_eq!(parts.len(), 2, "each disc is its own part");
 }

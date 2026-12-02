@@ -79,6 +79,10 @@ pub struct GameInput {
     /// current, from [`crate::game_identity_view::GameIdentityView`]. Empty
     /// when none is known, or when the file's own evidence disagrees.
     pub verified_serials: Vec<String>,
+    /// Revision, disc and region facts read from the file's own content
+    /// ([`crate::game_identity_view::GameIdentityView::release_qualifiers`]).
+    /// Files with one serial but different qualifiers are different editions.
+    pub release_qualifiers: Vec<String>,
 }
 
 /// The parts of a catalogue that grouping needs.
@@ -1251,11 +1255,27 @@ fn place_same_serial<'a>(
         };
         for (game, _) in files {
             let tokens = edition_tokens(&game.file_stem);
+            // One serial is shared by every revision of a release: only files
+            // whose revision/region facts also agree are one edition, and a
+            // disc number names a part of that edition, never another one.
+            let (discs, others): (Vec<&String>, Vec<&String>) = game
+                .release_qualifiers
+                .iter()
+                .partition(|qualifier| qualifier.starts_with("DolphinDiscNumber="));
+            let edition = std::iter::once(&serial)
+                .chain(others)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\u{0}");
+            let part = std::iter::once(edition.as_str())
+                .chain(discs.into_iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\u{0}");
             draft.placed.push(Placed {
                 input: game,
-                edition: serial.clone(),
+                edition,
                 display: tokens.edition_key.clone(),
-                part: serial.clone(),
+                part,
                 tokens,
                 evidence: FileEvidence::SameSerial,
                 complete: true,

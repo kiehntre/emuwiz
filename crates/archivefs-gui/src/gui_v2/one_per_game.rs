@@ -403,32 +403,37 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
     library
         .games
         .iter()
-        .map(|game| GameInput {
-            id: game.archive.id,
-            file_stem: game
-                .archive
-                .absolute_path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: game.archive.absolute_path.clone(),
-            platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
-            missing: game.not_here().is_some(),
-            unavailable: game.unavailable(),
-            size: game.archive.size_bytes,
-            virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
-            verified: sources
-                .verified
-                .get(&game.archive.id)
-                .cloned()
-                .unwrap_or_default(),
-            verified_serials: archivefs_core::game_identity_view::GameIdentityView::build(
+        .map(|game| {
+            use archivefs_core::game_identity_view::{GameIdentityView, RELEASE_SERIAL_KINDS};
+            // Finished-scan report only: the same rule as Save Manager.
+            let view = GameIdentityView::build(
                 game.archive.identity_report.as_ref(),
                 !game.inspection_incomplete,
                 &[],
                 &[],
-            )
-            .verified_values(archivefs_core::game_identity_view::RELEASE_SERIAL_KINDS),
+            );
+            GameInput {
+                id: game.archive.id,
+                file_stem: game
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: game.archive.absolute_path.clone(),
+                platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
+                missing: game.not_here().is_some(),
+                unavailable: game.unavailable(),
+                size: game.archive.size_bytes,
+                virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
+                verified: sources
+                    .verified
+                    .get(&game.archive.id)
+                    .cloned()
+                    .unwrap_or_default(),
+                verified_serials: view.verified_values(RELEASE_SERIAL_KINDS),
+                release_qualifiers: view.release_qualifiers(),
+            }
         })
         .collect()
 }
