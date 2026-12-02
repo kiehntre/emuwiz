@@ -3297,3 +3297,15 @@ fn the_review_listing_names_each_game_without_its_folder() {
     );
     assert!(lines.iter().all(|line| !line.contains('/')));
 }
+
+#[test]
+fn hash_matches_refuses_without_a_library_database_and_rejects_unknown_arguments() {
+    let tree = Tree::new("hash-matches");
+    let message = tree.run(&["hash-matches"]).error_text().to_string();
+    assert!(message.contains("library database"), "{message}");
+    let message = tree
+        .run(&["hash-matches", "--sideways"])
+        .error_text()
+        .to_string();
+    assert!(message.contains("--sideways"), "{message}");
+}
