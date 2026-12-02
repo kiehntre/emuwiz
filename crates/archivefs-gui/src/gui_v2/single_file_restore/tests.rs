@@ -281,9 +281,14 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     let mut w = world();
     let save = w.target.location.path.clone();
     fs::write(&save, b"before cheats").unwrap();
+    // A disc game's launch file, with no verified cartridge evidence: the
+    // key is the one Play with cheats derives from the same file.
+    let content = w.dir.path().join("Game (Disc 1).cue");
+    fs::write(&content, b"FILE \"Game (Disc 1).bin\" BINARY\n").unwrap();
+    let key = archivefs_core::save_library::pre_cheat::game_key_of_content(&content).unwrap();
     let backup = create_snapshot(&SaveSnapshotRequest {
         location: w.target.location.clone(),
-        game_identity: Some("LooseRomSha256:abc".into()),
+        game_identity: Some(format!("LooseRomSha256:{key}")),
         platform: Some("Game Boy".into()),
         storage_root: w.dir.path().join("snapshots"),
         available_space_bytes: Some(1 << 20),
@@ -295,12 +300,12 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     // The cheat run changed the save: it is no longer listed as the game's.
     fs::write(&save, b"after cheats").unwrap();
     let root = w.dir.path().join("snapshots");
-    let listed = super::super::save_snapshots::pre_cheat_backups(&root, "abc", &[]);
+    let listed = super::super::save_snapshots::pre_cheat_backups(&root, &content, &[]);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].storage_path, backup.storage_path);
     // A live save that lists its own history hides the duplicate.
     assert!(
-        super::super::save_snapshots::pre_cheat_backups(&root, "abc", &[w.target.clone()])
+        super::super::save_snapshots::pre_cheat_backups(&root, &content, &[w.target.clone()])
             .is_empty()
     );
     // Restored to the place it was kept from, with its owner unproved, then

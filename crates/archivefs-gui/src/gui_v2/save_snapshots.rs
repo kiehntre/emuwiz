@@ -302,33 +302,23 @@ pub(super) fn create(
     })
 }
 
-/// Called after the selected game's records are known. Starts a read-only
-/// history check when the report is missing or belongs to another game or
-/// inventory generation.
-/// This game's verified loose-ROM key, as its identity report gives it: the
-/// key its pre-cheat backups were taken under.
-pub(super) fn pre_cheat_key(game: &Game) -> Option<String> {
-    use archivefs_core::game_identity::IdentityKind;
-    if game.inspection_incomplete {
-        return None;
-    }
-    game.archive
-        .identity_report
-        .as_ref()?
-        .evidence
-        .iter()
-        .find(|e| e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified)
-        .and_then(|e| e.value.clone())
+/// The plain file Play with cheats launches for this game. Its backups'
+/// key is derived from it on the worker by the same function the launch
+/// used (`pre_cheat::game_key_of_content`), for verified, disc and
+/// unverified games alike.
+pub(super) fn pre_cheat_key(game: &Game) -> Option<std::path::PathBuf> {
+    Some(game.archive.absolute_path.clone())
 }
 
-/// Worker: the backups taken before cheats for `game_key` that are not
-/// already listed under one of `targets` (a live save shows its own).
+/// Worker: the backups taken before cheats for the game launched from
+/// `content` that are not already listed under one of `targets` (a live save
+/// shows its own).
 pub(super) fn pre_cheat_backups(
     root: &std::path::Path,
-    game_key: &str,
+    content: &std::path::Path,
     targets: &[SnapshotTarget],
 ) -> Vec<archivefs_core::save_snapshots::SaveSnapshot> {
-    archivefs_core::save_library::pre_cheat::backups_for_game(root, game_key)
+    archivefs_core::save_library::pre_cheat::backups_for_content(root, content)
         .into_iter()
         .filter(|s| {
             !targets
@@ -395,11 +385,14 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// Called after the selected game's records are known. Starts a read-only
+/// history check when the report is missing or belongs to another game or
+/// inventory generation.
 pub(super) fn ensure_history(
     app: &mut App,
     game_id: i64,
     targets: Vec<SnapshotTarget>,
-    game_key: Option<String>,
+    game_content: Option<std::path::PathBuf>,
 ) {
     let generation = app.saves_states.generation;
     let panel = &mut app.saves_states.snapshots;
@@ -413,11 +406,11 @@ pub(super) fn ensure_history(
         return;
     };
     panel.loaded_for = Some((game_id, generation));
-    if targets.is_empty() && game_key.is_none() {
+    if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
         return;
     }
-    app.start_snapshot_history(root, targets, game_key);
+    app.start_snapshot_history(root, targets, game_content);
 }
 
 /// The Snapshots section shown under one record on a game page.

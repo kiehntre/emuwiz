@@ -32,7 +32,7 @@ use crate::save_snapshots::{
     SaveSnapshotRequest, SaveTargetBinding, build_single_file_restore_preflight,
     default_single_file_restore_roots,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "pre-cheat-";
@@ -212,6 +212,56 @@ pub fn is_pre_cheat(snapshot: &SaveSnapshot) -> bool {
 /// the save was this game's), never by the save file as it is now, so they
 /// stay listed after the cheat run changed it, and a save kept beside the
 /// game is listed too.
+/// The one game key pre-cheat backups are kept and listed under: the
+/// SHA-256 of the exact plain file Play with cheats launches. The same for a
+/// verified cartridge, a disc's launch file and an owner-approved unverified
+/// game, so a backup made at launch is always listed for its game. Reads the
+/// whole file.
+pub fn game_key_of_content(content: &Path) -> Result<String, String> {
+    Ok(crate::cheat_finder::cheat_store::GameKey::of_file(content)?
+        .sha_hex()
+        .to_ascii_lowercase())
+}
+
+/// [`backups_for_game`] for the game launched from `content`. The file is
+/// read only when there is any backup taken before cheats to match, and its
+/// key is remembered while its size and modification time are unchanged.
+pub fn backups_for_content(root: &Path, content: &Path) -> Vec<SaveSnapshot> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Seen = (PathBuf, u64, Option<SystemTime>);
+    static KEYS: OnceLock<Mutex<HashMap<Seen, String>>> = OnceLock::new();
+    if !list_snapshots(root).snapshots.iter().any(is_pre_cheat) {
+        return Vec::new();
+    }
+    let Ok(metadata) = std::fs::metadata(content) else {
+        return Vec::new();
+    };
+    if !metadata.is_file() {
+        return Vec::new();
+    }
+    let seen = (
+        content.to_path_buf(),
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    let keys = KEYS.get_or_init(Default::default);
+    let known = keys.lock().ok().and_then(|k| k.get(&seen).cloned());
+    let key = match known {
+        Some(key) => key,
+        None => match game_key_of_content(content) {
+            Ok(key) => {
+                if let Ok(mut k) = keys.lock() {
+                    k.insert(seen, key.clone());
+                }
+                key
+            }
+            Err(_) => return Vec::new(),
+        },
+    };
+    backups_for_game(root, &key)
+}
+
 pub fn backups_for_game(root: &Path, game_key: &str) -> Vec<SaveSnapshot> {
     let identity = format!("LooseRomSha256:{}", game_key.to_ascii_lowercase());
     let mut found: Vec<SaveSnapshot> = list_snapshots(root)
@@ -272,6 +322,21 @@ pub fn protect(
     if let Some(newest) = newest_entry(root, location, game_identity)
         && newest.freshness == SnapshotFreshness::MatchesCurrentSave
     {
+        // Only the copy is skipped: the emulator must be proved closed now,
+        // exactly as for a new copy, or Play with cheats could start while
+        // another RetroArch can still write this save.
+        match crate::save_snapshots::history::snapshot_emulator_use(
+            emulator,
+            &location.path,
+            observer,
+        ) {
+            EmulatorUseStatus::NotDetected => {}
+            EmulatorUseStatus::Running => return Err(explain(&SaveSnapshotError::EmulatorRunning)),
+            EmulatorUseStatus::CardInUse => return Err(explain(&SaveSnapshotError::CardInUse)),
+            EmulatorUseStatus::Unknown => {
+                return Err(explain(&SaveSnapshotError::EmulatorUseUnknown));
+            }
+        }
         return Ok(Protection::Reused(newest.snapshot));
     }
     let available_space_bytes =

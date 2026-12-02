@@ -155,6 +155,29 @@ fn a_running_retroarch_with_its_own_config_is_seen_and_nothing_is_made() {
 }
 
 #[test]
+fn an_unchanged_save_is_not_reused_while_retroarch_still_runs() {
+    let w = world();
+    let made = protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    assert!(matches!(made, Protection::Made(_)));
+    // RetroArch started elsewhere: the backup still matches, but it is not
+    // offered as protection while the save can still be written.
+    let running = processes(
+        &w,
+        "running-again",
+        &[("13", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    let refused = protect_now(&w, &sram(&w), &running).unwrap_err();
+    assert!(refused.contains("running"), "{refused}");
+    assert_eq!(snapshots(&w), 1);
+    // Closed again: reused, not copied.
+    assert!(matches!(
+        protect_now(&w, &sram(&w), &closed(&w)).unwrap(),
+        Protection::Reused(_)
+    ));
+    assert_eq!(snapshots(&w), 1);
+}
+
+#[test]
 fn a_save_on_remote_storage_is_refused_before_it_is_read() {
     let w = world();
     let line = |id: u64, point: &Path, kind: &str, source: &str| {

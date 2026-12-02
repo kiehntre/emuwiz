@@ -258,8 +258,9 @@ pub(super) enum Command {
     SaveSnapshotHistory {
         root: std::path::PathBuf,
         targets: Vec<super::save_snapshots::SnapshotTarget>,
-        /// The game's verified key, for its backups taken before cheats.
-        game_key: Option<String>,
+        /// The file Play with cheats launches for this game, for its backups
+        /// taken before cheats.
+        game_content: Option<std::path::PathBuf>,
         generation: u64,
     },
     CreateSaveSnapshot {
@@ -1186,7 +1187,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::SaveSnapshotHistory {
             root,
             targets,
-            game_key,
+            game_content,
             generation,
         } => {
             let mut report = super::save_snapshots::load_history(
@@ -1198,8 +1199,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     .as_ref()
                     .map(|(backups, receipts)| (receipts.as_path(), backups.as_path())),
             );
-            if let Some(key) = &game_key {
-                report.pre_cheat = super::save_snapshots::pre_cheat_backups(&root, key, &targets);
+            if let Some(content) = &game_content {
+                report.pre_cheat =
+                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
             }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
