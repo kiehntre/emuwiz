@@ -834,7 +834,10 @@ impl PersistedLibraryDatIdentity {
             .canonical
             .canonical_rom_name
             .as_deref()
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".cue"));
+            .is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name.ends_with(".cue") || name.ends_with(".gdi")
+            });
         // Only a loose sheet stands for a disc on its own; an archive whose
         // representative member happens to be a `.cue` keeps its own
         // (archive-level) freshness rules.

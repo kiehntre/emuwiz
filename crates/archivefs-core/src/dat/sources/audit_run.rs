@@ -3078,7 +3078,9 @@ fn audit_loose_cue_discs(
             Path::new(&entry.local_path)
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+                })
         })
         .map(|entry| {
             let refused = |detail: String| LooseDiscAudit {
@@ -3088,12 +3090,19 @@ fn audit_loose_cue_discs(
                 detail: Some(detail),
             };
             let cue = Path::new(&entry.local_path);
-            let companions = match crate::ingestion::cue_bin::resolve_cue_all_files_lenient(cue) {
-                Ok(all) => match all.into_iter().collect::<Result<Vec<_>, _>>() {
-                    Ok(canonical) => canonical,
-                    Err(error) => return refused(error.to_string()),
-                },
-                Err(error) => return refused(error.to_string()),
+            let gdi = cue
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gdi"));
+            let resolved = if gdi {
+                crate::ingestion::gdi::resolve_gdi_all_tracks(cue).map_err(|e| e.to_string())
+            } else {
+                crate::ingestion::cue_bin::resolve_cue_all_files_lenient(cue)
+                    .and_then(|all| all.into_iter().collect::<Result<Vec<_>, _>>())
+                    .map_err(|e| e.to_string())
+            };
+            let companions = match resolved {
+                Ok(canonical) => canonical,
+                Err(error) => return refused(error),
             };
             // The resolver returns canonical paths; audit entries use the
             // walk's spelling, so map back through the sheet's folder.
@@ -3143,7 +3152,7 @@ fn audit_loose_cue_discs(
             let disc = DatArchiveAudit {
                 archive_path: cue.to_path_buf(),
                 outer_identity: None,
-                format: "cue".into(),
+                format: if gdi { "gdi" } else { "cue" }.into(),
                 total_members: evidence.len(),
                 completion: ArchivePassCompletion::Complete,
                 members: evidence,

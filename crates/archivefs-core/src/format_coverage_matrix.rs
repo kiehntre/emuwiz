@@ -135,12 +135,6 @@ pub struct DeferredStrongExtension {
 /// game the plain scan cannot store, so each needs a real reason.
 pub const DEFERRED_STRONG_EXTENSIONS: &[DeferredStrongExtension] = &[
     DeferredStrongExtension {
-        extension: "gdi",
-        platform_id: "Dreamcast",
-        reason: "a GD-ROM is a sheet plus track files; the explicit Discovery import validates every \
-                 track as a companion (`ingestion::gdi`), the plain scan has no structural gate yet",
-    },
-    DeferredStrongExtension {
         extension: "ecm",
         platform_id: "PSX",
         reason: "ECM is a generic error-correction-stripped wrapper around any CD image, not a \

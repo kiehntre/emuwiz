@@ -21,6 +21,13 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - Downloads a small selection of games checked against their developer's own site, from the developer's
     published releases. Every other game can be browsed and links to its official page.
   - The network is used only when asked. A game taken out of the library is kept, not deleted.
+- A library scan now lists loose disc games of Sega Saturn, Sega CD and PC Engine CD (CUE sheets) and
+  Dreamcast (GDI, and CUE that marks a GD-ROM's areas), not only PlayStation. A Dreamcast CUE is
+  listed and can be checked but not played yet; when the same tracks are also a GDI, one of the
+  two is the entry: the one already in the library, or else the GDI. The sheet is the game and its
+  tracks are never separate games. A sheet with a missing, shared or unsafe track is reported and not listed. Checking against
+  a catalogue covers the sheet and every track together. A track ISO that is already in the library
+  keeps its entry.
 - A game can be moved to another library folder, on the same drive or another one (All tools > Move a
   game between library folders).
   - A CUE, GDI or M3U moves with its whole set, several discs can move together, and progress RetroArch

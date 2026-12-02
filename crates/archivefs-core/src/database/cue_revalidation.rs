@@ -81,7 +81,10 @@ impl Database {
             return refused("the disc is no longer in the library");
         };
         let cue = archive.absolute_path;
-        if let Err(refusal) = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(&cue) {
+        if let Err(refusal) = crate::ingestion::disc_sheet::inspect_disc_sheet(
+            &cue,
+            archive.platform.as_deref().unwrap_or("PSX"),
+        ) {
             return Ok(CueDiscRevalidation::Refused {
                 reason: refusal.to_string(),
             });

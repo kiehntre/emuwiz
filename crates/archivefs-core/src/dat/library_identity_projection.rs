@@ -185,7 +185,7 @@ pub fn project_dat_audit_for_library_identity(
             (true, disc, _) => {
                 withdrawn = AuditVerdict::Ambiguous {
                     detail: format!(
-                        "the CUE sheet alone is not the disc: {}",
+                        "the disc sheet alone is not the disc: {}",
                         disc.and_then(|disc| disc.detail.as_deref())
                             .unwrap_or("the disc's files were not judged together")
                     ),
@@ -265,7 +265,9 @@ fn is_cue_path(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+        })
 }
 
 fn is_positive(verdict: &AuditVerdict) -> bool {
