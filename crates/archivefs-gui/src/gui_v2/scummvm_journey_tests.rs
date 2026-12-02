@@ -173,7 +173,17 @@ fn child_entry() {
         // not detour through the Launch page; the optional trainer profile
         // stays reachable from the Launch page.
         let mut blue = Blue::open(&folder, Route::Game(9));
-        blue.wait_until(|b| b.shown("Play"), 45);
+        // Play is shown switched off while the checks run.
+        blue.wait_until(
+            |b| {
+                b.shown("Play")
+                    && b.app
+                        .native_workflows
+                        .as_ref()
+                        .is_some_and(|w| w.play_offered(9))
+            },
+            45,
+        );
         blue.guard_executable(&root);
         blue.click("Play");
         assert_ne!(
