@@ -27,7 +27,9 @@ use crate::database::{ArchivePathLookup, Database};
 use crate::game_identity_view::GameIdentityView;
 use crate::identity_source::model::ExternalIdentityRecord;
 
-use super::hash_match::{RommHashKeys, RommHashMatch, RommLookupHashes, RommPreferredRecord};
+use super::hash_match::{
+    RommHashKeys, RommHashMatch, RommLookupHashes, RommPreferredRecord, RommShownRecord,
+};
 
 /// What the fallback found for one library file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +39,12 @@ pub enum RommContentLookup<'a> {
     /// The game has no current verified DAT match to look up by.
     NotVerified,
     /// The game was looked up by its verified content.
-    Searched(RommHashMatch<'a>),
+    Searched {
+        found: RommHashMatch<'a>,
+        /// The game's verified DAT names, for
+        /// [`RommHashMatch::preferred`].
+        verified_titles: Vec<String>,
+    },
 }
 
 impl<'a> RommContentLookup<'a> {
@@ -45,16 +52,18 @@ impl<'a> RommContentLookup<'a> {
     /// ([`RommHashMatch::preferred`]).
     pub fn preferred(&self) -> RommPreferredRecord<'a> {
         match self {
-            Self::Searched(found) => found.preferred(),
+            Self::Searched {
+                found,
+                verified_titles,
+            } => found.preferred(verified_titles),
             Self::NotInLibrary | Self::NotVerified => RommPreferredRecord::None,
         }
     }
 
-    /// The record to show, and how many agreeing RomM games it was chosen
-    /// among (1 when there was only one).
-    pub fn record_to_show(&self) -> Option<(&'a ExternalIdentityRecord, usize)> {
+    /// The record to show, with how it was chosen.
+    pub fn record_to_show(&self) -> Option<RommShownRecord<'a>> {
         match self.preferred() {
-            RommPreferredRecord::Use { hit, among } => Some((hit.record, among)),
+            RommPreferredRecord::Use(shown) => Some(shown),
             _ => None,
         }
     }
@@ -74,6 +83,11 @@ pub struct RommVerifiedContent {
     /// The database's `data_version` when `paths` and the catalogues were
     /// read.
     data_version: i64,
+    /// The DAT sources configuration and every catalogue file read so far,
+    /// as they were when read. Catalogues live outside the database, so a
+    /// catalogue disabled, replaced or added changes this, not
+    /// `data_version`.
+    catalogue_stamp: Vec<FileStamp>,
     /// Counts the times the library changed under this matcher.
     revision: u64,
 }
@@ -112,25 +126,50 @@ impl RommVerifiedContent {
             catalogues: HashMap::new(),
             catalogues_read: HashSet::new(),
             data_version,
+            catalogue_stamp: Vec::new(),
             revision: 0,
+        })
+        .map(|mut content| {
+            content.catalogue_stamp = content.catalogue_stamp_now();
+            content
         })
     }
 
-    /// Notices a library changed since the last call (a game verified,
-    /// rescanned, added or removed) and rereads what was read from it. The
-    /// number returned changes exactly when that happened, so a holder of
-    /// earlier answers knows to forget them.
+    /// Notices a library or catalogue change since the last call (a game
+    /// verified, rescanned, added or removed; a catalogue enabled, disabled
+    /// or replaced) and rereads what was read from it. The number returned
+    /// changes exactly when that happened, so a holder of earlier answers
+    /// knows to forget them.
     pub fn revision(&mut self) -> crate::Result<u64> {
         let now = self.database.data_version()?;
-        if now != self.data_version {
+        let catalogue_stamp = self.catalogue_stamp_now();
+        if now != self.data_version || catalogue_stamp != self.catalogue_stamp {
             self.paths = self.database.archive_path_lookup()?;
-            // A changed library often comes with changed catalogues.
             self.catalogues.clear();
             self.catalogues_read.clear();
             self.data_version = now;
+            self.catalogue_stamp = self.catalogue_stamp_now();
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(self.revision)
+    }
+
+    /// The configuration file and the catalogue files read so far, as they
+    /// are now.
+    fn catalogue_stamp_now(&self) -> Vec<FileStamp> {
+        let mut paths: Vec<&Path> = self
+            .dat_sources_config
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        paths.extend(
+            self.catalogues
+                .values()
+                .map(|catalogue| catalogue.path.as_path()),
+        );
+        paths.sort_unstable();
+        paths.dedup();
+        paths.into_iter().map(FileStamp::of).collect()
     }
 
     /// Looks one library file up by its verified content.
@@ -145,7 +184,7 @@ impl RommVerifiedContent {
         let Some(archive) = self.database.load_archive(archive_id)? else {
             return Ok(RommContentLookup::NotInLibrary);
         };
-        let verified_sources: HashSet<String> = self
+        let verified: Vec<_> = self
             .database
             .library_dat_identities_for_item(archive.id)?
             .into_iter()
@@ -155,22 +194,32 @@ impl RommVerifiedContent {
                     DatVerificationState::VerifiedSingleMatch { .. }
                 )
             })
-            .map(|row| row.source.source_id)
             .collect();
-        if verified_sources.is_empty() {
+        if verified.is_empty() {
             return Ok(RommContentLookup::NotVerified);
         }
+        let verified_sources: HashSet<String> = verified
+            .iter()
+            .map(|row| row.source.source_id.clone())
+            .collect();
         self.read_catalogues(&verified_sources);
 
         let view = GameIdentityView::load_with_lookup(&self.database, &archive, &self.catalogues)?;
         let Some(lookup) = view.lookup_hashes() else {
             return Ok(RommContentLookup::NotVerified);
         };
-        Ok(RommContentLookup::Searched(self.keys.find(
-            &self.records,
-            &RommLookupHashes::from_lookup(lookup),
-            archive.platform.as_deref(),
-        )))
+        let verified_titles: Vec<String> = verified
+            .into_iter()
+            .filter_map(|row| row.canonical.canonical_dat_name)
+            .collect();
+        Ok(RommContentLookup::Searched {
+            found: self.keys.find(
+                &self.records,
+                &RommLookupHashes::from_lookup(lookup),
+                archive.platform.as_deref(),
+            ),
+            verified_titles,
+        })
     }
 
     /// Reads the catalogues not read before, once each. A catalogue that is
@@ -186,6 +235,24 @@ impl RommVerifiedContent {
                 .extend(load_configured_catalogues_among(config, Some(&unread)));
         }
         self.catalogues_read.extend(unread);
+        self.catalogue_stamp = self.catalogue_stamp_now();
+    }
+}
+
+/// A file as it stands: its path, and its identity, size and modification
+/// time when it exists. Any replacement or rewrite changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    seen: Option<crate::identity_source::hashing::FileFingerprint>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            seen: crate::identity_source::hashing::FileFingerprint::observe(path),
+        }
     }
 }
 

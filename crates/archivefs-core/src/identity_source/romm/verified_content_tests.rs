@@ -132,6 +132,11 @@ impl Fixture {
 /// Configures the NES catalogue as read, without touching the real
 /// configuration.
 fn configure(content: &mut RommVerifiedContent) {
+    configure_at(content, Path::new("/dats/nes.dat"));
+}
+
+/// As [`configure`], with the catalogue file at `dat`.
+fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
     content.catalogues.insert(
         SOURCE.into(),
         ConfiguredCatalogue {
@@ -141,13 +146,14 @@ fn configure(content: &mut RommVerifiedContent) {
             },
             source_id: SOURCE.into(),
             display_name: "NES".into(),
-            path: "/dats/nes.dat".into(),
+            path: dat.to_path_buf(),
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
         },
     );
     content.catalogues_read.insert(SOURCE.into());
+    content.catalogue_stamp = content.catalogue_stamp_now();
 }
 
 struct Matcher {
@@ -196,9 +202,14 @@ fn verified_game(records: Vec<ExternalIdentityRecord>, configured: bool) -> (Pat
 fn a_verified_game_finds_the_one_romm_game_holding_its_content() {
     let (path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], true);
     let found = matcher.content.find(&path).unwrap();
-    let record = found.single_record().expect("one RomM game");
-    assert_eq!(record.provider_game_id, "7");
-    let RommContentLookup::Searched(RommHashMatch::One(hit)) = found else {
+    let shown = found.record_to_show().expect("one RomM game");
+    assert_eq!(shown.hit.record.provider_game_id, "7");
+    assert!(!shown.platform_mismatch);
+    let RommContentLookup::Searched {
+        found: RommHashMatch::One(hit),
+        ..
+    } = found
+    else {
         panic!("expected one match, got {found:?}");
     };
     assert_eq!(
@@ -208,20 +219,39 @@ fn a_verified_game_finds_the_one_romm_game_holding_its_content() {
 }
 
 #[test]
-fn duplicates_in_romm_supply_no_record() {
+fn a_duplicate_under_another_platform_is_left_out() {
     let (path, mut matcher) = verified_game(
         vec![romm(7, "nes", SHA1_TEST), romm(8, "snes", SHA1_TEST)],
         true,
     );
     let found = matcher.content.find(&path).unwrap();
     assert!(
-        matches!(&found, RommContentLookup::Searched(RommHashMatch::Several(hits)) if hits.len() == 2),
+        matches!(&found, RommContentLookup::Searched { found: RommHashMatch::Several(hits), .. } if hits.len() == 2),
         "{found:?}"
     );
+    let shown = found.record_to_show().expect("the NES copy");
+    assert_eq!(shown.hit.record.provider_game_id, "7");
+    assert_eq!((shown.among, shown.platform_mismatch), (1, false));
+}
+
+#[test]
+fn only_a_wrong_platform_copy_with_the_verified_title_is_shown_flagged() {
+    let mut named = romm(8, "snes", SHA1_TEST);
+    named.title = Some("Game".into());
+    let (path, mut matcher) = verified_game(vec![named], true);
+    let shown = matcher
+        .content
+        .find(&path)
+        .unwrap()
+        .record_to_show()
+        .expect("shown by its verified title");
+    assert!(shown.platform_mismatch);
+
+    let (path, mut matcher) = verified_game(vec![romm(8, "snes", SHA1_TEST)], true);
     assert_eq!(
-        found.single_record(),
-        None,
-        "none of the duplicates is picked"
+        matcher.content.find(&path).unwrap().preferred(),
+        RommPreferredRecord::WrongPlatform,
+        "another title on the wrong platform is never used"
     );
 }
 
@@ -229,9 +259,16 @@ fn duplicates_in_romm_supply_no_record() {
 fn other_content_in_romm_is_no_match() {
     let other = "07e11eec7bfbdd63a92100e793ecf87071ba7f28";
     let (path, mut matcher) = verified_game(vec![romm(7, "nes", other)], true);
-    assert_eq!(
-        matcher.content.find(&path).unwrap(),
-        RommContentLookup::Searched(RommHashMatch::None)
+    let found = matcher.content.find(&path).unwrap();
+    assert!(
+        matches!(
+            &found,
+            RommContentLookup::Searched {
+                found: RommHashMatch::None,
+                ..
+            }
+        ),
+        "{found:?}"
     );
 }
 
@@ -300,9 +337,9 @@ fn a_game_verified_after_the_matcher_opened_is_found_once_the_library_changed() 
             .content
             .find(&path)
             .unwrap()
-            .single_record()
-            .map(|record| record.provider_game_id.as_str()),
-        Some("7")
+            .record_to_show()
+            .map(|shown| shown.hit.record.provider_game_id.clone()),
+        Some("7".to_string())
     );
 }
 
@@ -324,4 +361,63 @@ fn a_game_added_after_the_matcher_opened_is_in_the_library_once_it_changed() {
         RommContentLookup::NotVerified,
         "now in the library, not yet verified"
     );
+}
+
+#[test]
+fn a_catalogue_replaced_after_it_was_read_is_read_again() {
+    let (path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], false);
+    let dat = matcher.fixture.root.join("nes.dat");
+    std::fs::write(&dat, b"<datafile/>").unwrap();
+    configure_at(&mut matcher.content, &dat);
+    assert!(
+        matcher
+            .content
+            .find(&path)
+            .unwrap()
+            .record_to_show()
+            .is_some()
+    );
+    let before = matcher.content.revision().unwrap();
+
+    // A new release of the DAT, written to a new file and renamed in.
+    let replacement = matcher.fixture.root.join("nes.dat.new");
+    std::fs::write(&replacement, b"<datafile><header/></datafile>").unwrap();
+    std::fs::rename(&replacement, &dat).unwrap();
+    assert_ne!(
+        matcher.content.revision().unwrap(),
+        before,
+        "a replaced catalogue is a change"
+    );
+    // Nothing configures it again here, so the old reading is gone and the
+    // game no longer counts as verified against it.
+    assert_eq!(
+        matcher.content.find(&path).unwrap(),
+        RommContentLookup::NotVerified
+    );
+}
+
+#[test]
+fn a_changed_catalogue_configuration_is_a_change() {
+    let mut fixture = Fixture::new();
+    let (path, id) = fixture.game("Game.nes", b"test");
+    fixture.verify(&path, id);
+    let config = fixture.root.join("dat_sources.toml");
+    std::fs::write(&config, b"# no sources\n").unwrap();
+    let database_path = fixture.root.join("library.sqlite3");
+    let mut content = RommVerifiedContent::open(
+        &database_path,
+        Some(config.clone()),
+        vec![romm(7, "nes", SHA1_TEST)],
+    )
+    .unwrap();
+    let before = content.revision().unwrap();
+    assert_eq!(
+        content.revision().unwrap(),
+        before,
+        "unchanged while nothing changed"
+    );
+
+    // A catalogue disabled or enabled rewrites the configuration.
+    std::fs::write(&config, b"# a source was disabled\n").unwrap();
+    assert_ne!(content.revision().unwrap(), before);
 }

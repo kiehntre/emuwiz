@@ -105,74 +105,113 @@ pub enum RommHashMatch<'a> {
 pub enum RommPreferredRecord<'a> {
     /// No RomM record holds the content.
     None,
-    /// The record to use. `among` counts the RomM games that hold the
-    /// content and agree with each other on the game; 1 when there was
-    /// only one.
-    Use {
-        hit: RommHashHit<'a>,
-        among: usize,
-    },
-    /// Every RomM game holding the content is filed under a platform other
-    /// than the game's verified one, so none of them is used.
+    /// The record to show.
+    Use(RommShownRecord<'a>),
+    /// Every RomM game holding the content is filed under another platform
+    /// and none has the verified game's title, so none of them is used.
     WrongPlatform,
     /// The RomM games holding the content disagree about which game it is.
     /// None of them is used.
     Conflicting,
 }
 
+/// The record a display may show, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RommShownRecord<'a> {
+    pub hit: RommHashHit<'a>,
+    /// How many RomM games it was chosen among (1 when there was only one).
+    pub among: usize,
+    /// RomM files the game under another platform than EmuWiz verified.
+    /// Shown for its artwork and description only, labelled as such; the
+    /// RomM platform is never used for anything.
+    pub platform_mismatch: bool,
+}
+
 impl<'a> RommHashMatch<'a> {
-    /// The record a display may use, by one deterministic rule:
+    /// The record a display may use, by one deterministic rule.
+    /// `verified_titles` are the game's verified DAT names.
     ///
-    /// 1. A record filed under another platform than the game's verified
-    ///    one is never used.
-    /// 2. The rest must agree on the game: no metadata provider (IGDB,
-    ///    MobyGames, ...) may give two of them different ids, and records
-    ///    sharing no provider id must have the same title. Otherwise none
-    ///    is used.
-    /// 3. Of agreeing records, the one with the most to show wins: a known
+    /// 1. Records filed under the game's verified platform (or under one
+    ///    EmuWiz cannot compare) are preferred. Only when there are none,
+    ///    records under another platform whose title agrees with a verified
+    ///    title are used, flagged as a platform mismatch.
+    /// 2. The candidates must agree on the game. Records RomM identified
+    ///    (with a metadata provider id: IGDB, ScreenScraper, ...) may not
+    ///    give two different ids for one provider, and two identified records
+    ///    sharing no provider must have the same title. A record RomM did not
+    ///    identify says nothing about which game it is and never conflicts.
+    ///    On any disagreement none is used.
+    /// 3. Of the candidates, the one with the most to show wins: a known
     ///    matching platform first, then a cover, then the most game
     ///    information. Ties go to the lowest RomM id, so the answer never
     ///    depends on import order.
     ///
-    /// Display only: the choice never verifies a game or feeds a write.
-    pub fn preferred(&self) -> RommPreferredRecord<'a> {
+    /// Display only: the choice never verifies a game, never sets a platform
+    /// and never feeds a write, an emulator choice or a grouping.
+    pub fn preferred(&self, verified_titles: &[String]) -> RommPreferredRecord<'a> {
         let hits: &[RommHashHit<'a>] = match self {
             Self::None => return RommPreferredRecord::None,
             Self::One(hit) => std::slice::from_ref(hit),
             Self::Several(hits) => hits,
         };
-        let usable: Vec<&RommHashHit<'a>> = hits
+        let (elsewhere, on_platform): (Vec<&RommHashHit<'a>>, Vec<&RommHashHit<'a>>) = hits
             .iter()
-            .filter(|hit| !matches!(hit.platform, RommPlatformAgreement::Differs { .. }))
+            .partition(|hit| matches!(hit.platform, RommPlatformAgreement::Differs { .. }));
+        if !on_platform.is_empty() {
+            return pick(&on_platform, false);
+        }
+        let wanted: Vec<String> = verified_titles
+            .iter()
+            .filter_map(|title| title_key(title))
             .collect();
-        if usable.is_empty() {
+        let titled: Vec<&RommHashHit<'a>> = elsewhere
+            .into_iter()
+            .filter(|hit| {
+                hit.record
+                    .title
+                    .as_deref()
+                    .and_then(title_key)
+                    .is_some_and(|key| wanted.contains(&key))
+            })
+            .collect();
+        if titled.is_empty() {
             return RommPreferredRecord::WrongPlatform;
         }
-        for (position, first) in usable.iter().enumerate() {
-            if usable[position + 1..]
-                .iter()
-                .any(|second| !same_game(first.record, second.record))
-            {
-                return RommPreferredRecord::Conflicting;
-            }
-        }
-        let best = usable
-            .iter()
-            .copied()
-            .max_by(|left, right| {
-                display_score(left)
-                    .cmp(&display_score(right))
-                    .then_with(|| game_id_order(right.record).cmp(&game_id_order(left.record)))
-            })
-            .expect("usable is not empty");
-        RommPreferredRecord::Use {
-            hit: best.clone(),
-            among: usable.len(),
-        }
+        pick(&titled, true)
     }
 }
 
-/// Whether two RomM records describe the same game.
+/// Step 2 and 3 of [`RommHashMatch::preferred`] over non-empty candidates.
+fn pick<'a>(candidates: &[&RommHashHit<'a>], platform_mismatch: bool) -> RommPreferredRecord<'a> {
+    let identified: Vec<&ExternalIdentityRecord> = candidates
+        .iter()
+        .map(|hit| hit.record)
+        .filter(|record| !record.metadata_provider_ids.is_empty())
+        .collect();
+    for (position, first) in identified.iter().enumerate() {
+        if identified[position + 1..]
+            .iter()
+            .any(|second| !same_game(first, second))
+        {
+            return RommPreferredRecord::Conflicting;
+        }
+    }
+    let Some(best) = candidates.iter().copied().max_by(|left, right| {
+        display_score(left)
+            .cmp(&display_score(right))
+            .then_with(|| game_id_order(right.record).cmp(&game_id_order(left.record)))
+    }) else {
+        return RommPreferredRecord::None;
+    };
+    RommPreferredRecord::Use(RommShownRecord {
+        hit: best.clone(),
+        among: candidates.len(),
+        platform_mismatch,
+    })
+}
+
+/// Whether two identified RomM records describe the same game: equal ids
+/// for every metadata provider both name, or, sharing none, the same title.
 fn same_game(left: &ExternalIdentityRecord, right: &ExternalIdentityRecord) -> bool {
     let mut shared = false;
     for ours in &left.metadata_provider_ids {
@@ -185,24 +224,20 @@ fn same_game(left: &ExternalIdentityRecord, right: &ExternalIdentityRecord) -> b
             }
         }
     }
-    if shared {
-        return true;
-    }
-    match (title_key(left), title_key(right)) {
-        (Some(ours), Some(theirs)) => ours == theirs,
-        _ => false,
-    }
+    shared
+        || matches!(
+            (left.title.as_deref().and_then(title_key), right.title.as_deref().and_then(title_key)),
+            (Some(ours), Some(theirs)) if ours == theirs
+        )
 }
 
-fn title_key(record: &ExternalIdentityRecord) -> Option<String> {
-    let key: String = record
-        .title
-        .as_deref()?
-        .chars()
-        .filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    (!key.is_empty()).then_some(key)
+/// A title's comparison key, by the library's existing title rule
+/// ([`crate::loose_cartridge::title_key`]: tags in brackets dropped, case and
+/// punctuation ignored). That rule takes a file name, so the title is given
+/// a placeholder extension to keep a trailing "Bros. 3" whole, and slashes
+/// ("AC/DC") are not read as folders.
+fn title_key(title: &str) -> Option<String> {
+    crate::loose_cartridge::title_key(&format!("{}.title", title.replace(['/', '\\'], " ")))
 }
 
 /// Higher is more to show: a known agreeing platform, a cover, then the

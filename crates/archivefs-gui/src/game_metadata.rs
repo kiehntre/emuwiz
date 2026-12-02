@@ -254,10 +254,13 @@ pub(crate) enum RommRecordMatch {
     /// RomM's record names this exact file.
     FilePath,
     /// RomM keeps the game elsewhere; found by the content this game was
-    /// verified to have. `among` is how many RomM games hold it and agree on
-    /// the game (1 when only one does); the one with the most to show is
-    /// used.
-    VerifiedContent { among: usize },
+    /// verified to have. `among` is how many RomM games it was chosen among
+    /// (1 when only one); `platform_mismatch` when RomM files it under
+    /// another platform, so only its artwork and description are shown.
+    VerifiedContent {
+        among: usize,
+        platform_mismatch: bool,
+    },
 }
 
 /// One answer, bound to the path that asked for it - a reply for a path
@@ -396,7 +399,13 @@ fn lookup(
         .and_then(|content| content.find(local_path).ok())
         .and_then(|found| found.record_to_show())
     {
-        Some((record, among)) => found(record, RommRecordMatch::VerifiedContent { among }),
+        Some(shown) => found(
+            shown.hit.record,
+            RommRecordMatch::VerifiedContent {
+                among: shown.among,
+                platform_mismatch: shown.platform_mismatch,
+            },
+        ),
         None => GameMetadataResult::NotFound,
     }
 }
