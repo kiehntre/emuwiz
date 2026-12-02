@@ -472,3 +472,32 @@ fn a_removal_stopped_part_way_is_settled_when_the_list_is_read() {
         assert!(receipts.receipts.iter().all(|r| !r.removing), "{step:?}");
     }
 }
+
+#[test]
+fn a_file_that_appears_at_the_passing_name_is_never_replaced() {
+    let w = world(synthetic_media::nes_ines());
+    let path = w.import().unwrap().receipt.path;
+    let removed = w.paths.prepared().unwrap().removed();
+    act_at(Before::Move, move || {
+        for entry in fs::read_dir(&removed).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            fs::write(
+                removed.join(format!(".{name}.leaving")),
+                b"someone else's file",
+            )
+            .unwrap();
+        }
+    });
+    let error = remove(&w.paths, &w.target, &path).unwrap_err();
+    assert!(error.contains("Could not move"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), synthetic_media::nes_ines());
+    let kept = kept_files(&w);
+    assert_eq!(kept.len(), 1, "only the other file stays: {kept:?}");
+    assert!(kept[0].0.ends_with(".leaving"));
+    assert_eq!(kept[0].1, b"someone else's file");
+    assert_eq!(
+        installed(&w.paths).unwrap().len(),
+        1,
+        "the game is still listed"
+    );
+}

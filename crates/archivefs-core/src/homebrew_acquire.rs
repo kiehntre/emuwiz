@@ -270,6 +270,11 @@ pub fn decide(
     if !published || !theirs {
         return no("This is not a file from a published release. See the developer's page.");
     }
+    if !crate::homebrew_library::direct_rom_file(&artifact.filename) {
+        return no(
+            "This file is packed in an archive EmuWiz does not unpack. Download it from the developer's page.",
+        );
+    }
     let Some(platform) = artifact
         .platform_claims
         .iter()

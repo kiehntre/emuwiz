@@ -33,6 +33,15 @@ const SCAN_TRIGGER: &str = "homebrew-import";
 static WRITER: Mutex<()> = Mutex::new(());
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a release file is a game EmuWiz can check as it is, by its name.
+/// Archives such as `game.nes.zip` are not unpacked, so they are not offered.
+pub fn direct_rom_file(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    [".nes", ".gb", ".gbc", ".gba"]
+        .iter()
+        .any(|extension| lower.len() > extension.len() && lower.ends_with(extension))
+}
+
 pub fn supported_platform(platform: &str) -> bool {
     matches!(
         platform,
@@ -429,7 +438,8 @@ fn take_out(path: &Path, kept: &Path, checked: Identity) -> Result<(), Interrupt
     }
     step(Before::Move);
     let aside = leaving(kept);
-    if let Err(error) = fs::rename(path, &aside) {
+    // Never replaces a file that appeared at the passing name.
+    if let Err(error) = crate::dat::rename_apply::noclobber::rename_noreplace(path, &aside) {
         unlink_kept();
         return Err(Interrupted::Undone(format!(
             "Could not move the file: {error}"

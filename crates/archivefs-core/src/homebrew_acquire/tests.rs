@@ -141,6 +141,18 @@ fn only_a_published_file_of_a_free_checked_game_is_allowed() {
         |a| a.platform_claims[0].platform = "PlayStation".into()
     ));
     assert!(!change(|a| a.platform_claims.clear()));
+    // Only a file EmuWiz can check as it is: an archive would be downloaded
+    // and then thrown away.
+    for packed in ["a.nes.zip", "a.zip", "a.7z", "a.nes.tar.gz", ".nes"] {
+        let mut a = artifact();
+        a.filename = packed.into();
+        assert!(!allowed(Some(&theirs), Free, false, &a), "{packed}");
+    }
+    for direct in ["a.NES", "b.gb", "c.gbc", "d.gba"] {
+        let mut a = artifact();
+        a.filename = direct.into();
+        assert!(allowed(Some(&theirs), Free, false, &a), "{direct}");
+    }
     let Decision::Allowed(approved) = decision(Some(&theirs), Free, false, &artifact()) else {
         panic!()
     };
