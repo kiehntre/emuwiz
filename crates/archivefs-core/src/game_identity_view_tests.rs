@@ -247,3 +247,75 @@ fn load_reads_cached_facts_through_the_existing_store() {
         .expect("load an empty view");
     assert_eq!(view, GameIdentityView::default());
 }
+
+#[test]
+fn a_finished_scan_that_rejects_a_serial_suppresses_the_cached_one() {
+    for status in [
+        IdentityStatus::Missing,
+        IdentityStatus::Invalid,
+        IdentityStatus::Ambiguous,
+        IdentityStatus::Candidate,
+    ] {
+        let live = report(&[(
+            IdentityKind::Ps2Serial,
+            status,
+            "SLES-50001",
+            IdentityConfidence::StructuredMetadata,
+        )]);
+        let facts = [cached(
+            IdentityKind::Ps2Serial,
+            "SLES-50001",
+            IdentityFactFreshness::Current,
+        )];
+        let view = GameIdentityView::build(Some(&live), true, &facts, &[]);
+        assert!(
+            view.verified_values(SERIALS).is_empty(),
+            "{status:?} from a finished scan must suppress the cached serial"
+        );
+        assert!(view.facts.is_empty(), "{status:?}");
+    }
+}
+
+#[test]
+fn a_finished_scan_that_did_not_check_a_kind_keeps_the_cached_fact() {
+    for status in [
+        IdentityStatus::Deferred,
+        IdentityStatus::Unsupported,
+        IdentityStatus::ResourceLimitReached,
+    ] {
+        let live = report(&[(
+            IdentityKind::Ps2Serial,
+            status,
+            "",
+            IdentityConfidence::Unavailable,
+        )]);
+        let facts = [cached(
+            IdentityKind::Ps2Serial,
+            "SLES-50001",
+            IdentityFactFreshness::Current,
+        )];
+        let view = GameIdentityView::build(Some(&live), true, &facts, &[]);
+        assert_eq!(
+            view.verified_values(SERIALS),
+            vec!["SLES-50001"],
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_scan_does_not_suppress_the_cache() {
+    let live = report(&[(
+        IdentityKind::Ps2Serial,
+        IdentityStatus::Missing,
+        "",
+        IdentityConfidence::Unavailable,
+    )]);
+    let facts = [cached(
+        IdentityKind::Ps2Serial,
+        "SLES-50001",
+        IdentityFactFreshness::Current,
+    )];
+    let view = GameIdentityView::build(Some(&live), false, &facts, &[]);
+    assert_eq!(view.verified_values(SERIALS), vec!["SLES-50001"]);
+}

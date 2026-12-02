@@ -17,8 +17,11 @@
 //! # Freshness rule
 //!
 //! * A live report from a scan that finished is current evidence and wins
-//!   over the cache for every kind it reports. A report an unfinished scan
-//!   left behind is history and is ignored.
+//!   over the cache for every kind it reached a verdict on - a rejected value
+//!   (Missing, Invalid, Ambiguous, Candidate) suppresses the cached fact just
+//!   as a verified one replaces it. "Not checked" statuses (Deferred,
+//!   Unsupported, ResourceLimitReached) leave the cache alone. A report an
+//!   unfinished scan left behind is history and is ignored.
 //! * A cached fact counts only when its file snapshot is
 //!   [`IdentityFactFreshness::Current`]. `Stale` facts are dropped; `Unknown`
 //!   ones are kept as [`ViewFreshness::NotRechecked`] and never returned as
@@ -96,8 +99,14 @@ impl GameIdentityView {
         dat: &[LibraryDatIdentitySummary],
     ) -> Self {
         let mut facts: Vec<ViewFact> = Vec::new();
+        // Kinds the finished scan looked at and reached a verdict on, whether
+        // it confirmed a value or rejected one. The cache never outranks them.
+        let mut superseded: Vec<IdentityKind> = Vec::new();
         if let Some(report) = live.filter(|_| live_current) {
             for evidence in &report.evidence {
+                if supersedes_cache(evidence.status) && !superseded.contains(&evidence.kind) {
+                    superseded.push(evidence.kind);
+                }
                 if evidence.status != IdentityStatus::Verified
                     || evidence.confidence == IdentityConfidence::FilenameOnly
                 {
@@ -118,11 +127,10 @@ impl GameIdentityView {
             }
         }
         for (fact, freshness) in cached {
-            // A finished scan is newer evidence for every kind it reported.
-            if facts
-                .iter()
-                .any(|f| f.source == ViewSource::LiveReport && f.kind == fact.kind)
-            {
+            // A finished scan is newer evidence for every kind it reached a
+            // verdict on, including a rejected value (Missing, Invalid,
+            // Ambiguous, Candidate): the old cached value must not survive it.
+            if superseded.contains(&fact.kind) {
                 continue;
             }
             if fact.confidence == IdentityConfidence::FilenameOnly {
@@ -221,6 +229,23 @@ impl GameIdentityView {
         let cached = database
             .verified_identity_facts_for_archive_with_freshness(archive_id, current_file)?;
         Ok(Self::build(live, live_current, &cached, dat))
+    }
+}
+
+/// Whether a finished scan's evidence of this status replaces the cache for
+/// its kind. Statuses that mean "not checked" (Deferred, Unsupported,
+/// ResourceLimitReached) leave the cached fact in place under its own
+/// freshness rule.
+fn supersedes_cache(status: IdentityStatus) -> bool {
+    match status {
+        IdentityStatus::Verified
+        | IdentityStatus::Candidate
+        | IdentityStatus::Missing
+        | IdentityStatus::Invalid
+        | IdentityStatus::Ambiguous => true,
+        IdentityStatus::Deferred
+        | IdentityStatus::Unsupported
+        | IdentityStatus::ResourceLimitReached => false,
     }
 }
 
