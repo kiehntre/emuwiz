@@ -5,6 +5,7 @@
 //! changes a user setting. Results are stage 1 ("address found, not tested").
 
 pub mod cheat_store;
+pub mod core_ram;
 pub mod finder;
 pub mod kept_log;
 pub mod lane;

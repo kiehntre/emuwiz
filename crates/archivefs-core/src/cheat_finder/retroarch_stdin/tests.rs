@@ -1893,6 +1893,7 @@ fn generated_config_keeps_everything_in_scratch_and_off_the_network() {
         assert_eq!(value(key), "\"false\"", "{key}");
     }
     assert_eq!(value("stdin_cmd_enable"), "\"true\"");
+    assert_eq!(value("frontend_log_level"), "\"1\"");
     assert!(generated_config(Path::new("/bad\"path"), Path::new("/s")).is_err());
 }
 

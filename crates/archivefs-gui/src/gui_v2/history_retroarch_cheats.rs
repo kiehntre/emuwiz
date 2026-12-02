@@ -33,7 +33,7 @@ fn real_source() -> Option<Source> {
     use archivefs_core::cheat_finder::{cheat_store::CheatStore, native_export, running_guard};
     Some(Source {
         data_dir: CheatStore::default_root().ok()?.parent()?.to_path_buf(),
-        target_root: native_export::discover_target().map(|t| t.cheat_root),
+        target_root: native_export::discover_target(&native_export::RULES[0]).map(|t| t.cheat_root),
         idle: running_guard::retroarch_idle,
     })
 }

@@ -57,6 +57,14 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
     searching or editing, and there is no mGBA editing support yet.
   - Single-byte writes at 0xC000-0xCFFF only, so some games' lives or health cannot be found or changed.
   - RetroArch export contains verified freeze cheats only, disabled by default.
+- Cheat Finder: Mega Drive, Super Nintendo, PC Engine, Master System and Game Gear games can be
+  searched, and cheats found, changed, frozen, saved, reused and exported to a RetroArch cheat file.
+  Current limits:
+  - The distribution's RetroArch 1.21.0 with Genesis Plus GX, PicoDrive, Snes9x, Beetle PCE or Beetle
+    PCE Fast. Another version of RetroArch is refused; another version of the core is searched only.
+  - Single bytes in the machine's work RAM, in plain cartridges whose header proves the machine. Other
+    games (32X, CD, games with extra chips, SNES games with a save battery) are searched only or refused.
+  - Only in the Cheat Finder's own session, with copied saves. Not in Flatpak RetroArch or ordinary play.
 - Play can open a game inside a `.7z` (cartridge systems and ZX Spectrum tapes and snapshots) or a
   small zipped cue/bin disc, through native RetroArch and a private read-only Ratarmount mount.
 - Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with

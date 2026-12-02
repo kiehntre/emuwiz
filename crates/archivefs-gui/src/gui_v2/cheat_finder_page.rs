@@ -128,10 +128,17 @@ pub(super) enum Availability {
 }
 
 impl Availability {
-    /// From the launched core. `head` is the start of the game file, read
-    /// only to decide whether another core suits it.
+    /// From the launched core alone.
+    #[cfg(test)]
     pub(super) fn for_launch(core: &Path, head: &[u8]) -> Self {
-        match profiles::for_core(core) {
+        Self::for_game(core, Path::new(""), head)
+    }
+
+    /// From the launched core and game. `head` is the start of the game file,
+    /// read only to decide which machine it is for (where one core runs
+    /// several) and whether another core suits it.
+    pub(super) fn for_game(core: &Path, content: &Path, head: &[u8]) -> Self {
+        match profiles::for_game(core, content, head) {
             CoreProfiles::NoProfile => Self::NoProfile,
             CoreProfiles::One(p) => Self::for_profile(p, core, head, None),
             // Fuse: 48K first, with a link to 128K (owner rule).
@@ -663,11 +670,10 @@ impl FinderPage {
         }
     }
 
-    /// W8: RetroArch cheat files are offered for original Game Boy
-    /// (gambatte) games only.
+    /// W8: RetroArch cheat files are offered where the export is measured.
     pub(super) fn cht_offered(&self) -> bool {
         self.profile
-            .is_some_and(|p| p.id == archivefs_core::cheat_finder::native_export::GAME_BOY_PROFILE)
+            .is_some_and(|p| archivefs_core::cheat_finder::native_export::rule_for(p.id).is_some())
     }
 
     /// The game window is open (from start until the session closed).
@@ -763,8 +769,7 @@ impl FinderPage {
                 self.file_text = t;
                 None
             }
-            (a, Screen::Result) if self.workshop_open() => self.workshop_act(a),
-            (a, Screen::Play) if self.workshop_open() => self.workshop_act(a),
+            (a, Screen::Result | Screen::Play) if self.workshop_shown() => self.workshop_act(a),
             (Action::PlayWithCheats, Screen::Before) => {
                 let profile = self.profile?;
                 self.play = true;
@@ -849,6 +854,14 @@ impl FinderPage {
 
     /// The workshop panel is offered: the finder said writing is on, and
     /// the search is down to the candidates.
+    /// The change panel is drawn only where its clicks are handled: on
+    /// the Result screen and when playing with saved cheats. (Found live:
+    /// after "Keep playing" it was still drawn, and "Yes, it changed" did
+    /// nothing.)
+    pub(super) fn workshop_shown(&self) -> bool {
+        self.workshop_open() && matches!(self.screen, Screen::Result | Screen::Play)
+    }
+
     pub(super) fn workshop_open(&self) -> bool {
         matches!(self.writing, Some(Ok(())))
             && self.running()
