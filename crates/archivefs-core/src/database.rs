@@ -2337,6 +2337,140 @@ fn sha256_file(path: &Path) -> Result<String> {
         .collect())
 }
 
+/// A verified copy of the library database, taken before work that saves
+/// results in bulk without a person confirming each run (automatic
+/// identification takes one before its first run).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedLibraryBackup {
+    pub backup_path: PathBuf,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub schema: i64,
+    pub created_unix: i64,
+}
+
+/// Copies the library database beside itself as
+/// `<db>.<purpose>-<unix time>.backup` with the same engine an upgrade uses
+/// (SQLite's online backup of a read-only connection, then `quick_check` and
+/// the schema of the copy, then its SHA-256), after the same free-space
+/// check. The live database is only read. A copy that cannot be made or
+/// verified is removed and the error says why; nothing else is touched.
+///
+/// It is not an upgrade backup: it has its own name, so it is never counted
+/// against or confused with those, and it is restored like any other backup
+/// (Database Recovery / `database-restore`). EmuWiz never deletes it.
+pub fn create_verified_library_backup(
+    path: impl AsRef<Path>,
+    purpose: &str,
+) -> Result<VerifiedLibraryBackup> {
+    let path = path.as_ref();
+    if purpose.is_empty()
+        || !purpose
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ArchiveFsError::Database(format!(
+            "invalid backup purpose {purpose:?}. Nothing was changed."
+        )));
+    }
+    let identity = backup_ownership::SourceIdentity::capture(path)?;
+    let source = open_read_only_connection(path)?;
+    identity.recheck(path)?;
+    let schema = schema_version(&source)?;
+    verify_database_connection(&source, schema).map_err(|error| {
+        ArchiveFsError::Database(format!(
+            "The library database did not pass SQLite's safety check, so no backup was made. \
+             Nothing was changed: {error}"
+        ))
+    })?;
+    let wal_bytes = {
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        fs::metadata(PathBuf::from(wal))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let source_bytes = fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
+    backup_ownership::capacity_preflight(path, source_bytes.saturating_add(wal_bytes))?;
+
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| ArchiveFsError::Database("the library database has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    // Claim a name that is not in use; never overwrite anything.
+    let mut backup_path = None;
+    for sequence in 0..100u32 {
+        let suffix = if sequence == 0 {
+            String::new()
+        } else {
+            format!(".{sequence}")
+        };
+        let candidate = parent.join(format!("{name}.{purpose}-{created_unix}.backup{suffix}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(_) => {
+                backup_path = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ArchiveFsError::io(candidate, error)),
+        }
+    }
+    let backup_path = backup_path.ok_or_else(|| {
+        ArchiveFsError::Database("could not find a free backup name. Nothing was changed.".into())
+    })?;
+    let give_up = |message: String| {
+        let _ = fs::remove_file(&backup_path);
+        ArchiveFsError::Database(message)
+    };
+    if let Err(error) = source.backup(
+        MAIN_DB,
+        &backup_path,
+        None::<fn(rusqlite::backup::Progress)>,
+    ) {
+        return Err(give_up(format!(
+            "Could not make a backup of the library database. Nothing was changed: {error}"
+        )));
+    }
+    drop(source);
+    if let Err(error) = verify_database_backup(&backup_path, schema) {
+        return Err(give_up(format!(
+            "The library database backup did not verify, so it was removed. Nothing else was \
+             changed: {error}"
+        )));
+    }
+    let sha256 = sha256_file(&backup_path).map_err(|error| give_up(error.to_string()))?;
+    let size_bytes = fs::metadata(&backup_path)
+        .map(|m| m.len())
+        .map_err(|error| give_up(error.to_string()))?;
+    fs::File::open(&backup_path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(VerifiedLibraryBackup {
+        backup_path,
+        sha256,
+        size_bytes,
+        schema,
+        created_unix,
+    })
+}
+
 fn verify_database_backup(path: &Path, expected_version: i64) -> Result<()> {
     let connection = open_read_only_connection(path)?;
     verify_database_connection(&connection, expected_version)

@@ -65,6 +65,10 @@ pub struct AutoPassInputs<'a> {
     /// The journal-writer gate ([`super::rename_apply::writer_gate::check`]
     /// in the application). `Err` means "not now": nothing is read.
     pub gate: &'a dyn Fn() -> Result<(), String>,
+    /// Makes the one verified library backup taken before the first pass
+    /// that would save anything ([`crate::create_verified_library_backup`]
+    /// with [`FIRST_RUN_BACKUP_PURPOSE`] in the application).
+    pub make_backup: &'a dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
     /// Other library work is running (a scan, a rename, an Undo, ...).
     /// Also asked from a watcher thread while a set is read, so a set stops
     /// as soon as other work begins.
@@ -96,6 +100,9 @@ pub enum AutoPassHeld {
     Busy,
     /// The caller asked it to stop.
     Cancelled,
+    /// The one verified library backup needed before the first pass could
+    /// not be made (why). Nothing was read or saved; the pass waits.
+    Backup(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +111,9 @@ pub struct AutoPassReport {
     pub first_match: Option<ReauditReport>,
     /// Games left for a later pass by the pass limit.
     pub left_for_later: usize,
+    /// The verified library backup this pass took before its first save
+    /// (only ever the first pass that had work).
+    pub backup_taken: Option<crate::VerifiedLibraryBackup>,
     pub held: Option<AutoPassHeld>,
 }
 
@@ -165,12 +175,31 @@ pub fn run_background_pass(
         report.held = Some(why);
         return Ok(report);
     }
-    let mut budget = limits.games_per_pass;
+    let recheck = plan_reaudit(database_path, inputs.configured)?.truncated(limits.games_per_pass);
+    let first = plan_first_matching_in(
+        database_path,
+        inputs.configured,
+        inputs.for_platform,
+        inputs.resolve,
+        FirstMatchScope::default(),
+    )?
+    .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
+    report.left_for_later = left_out(&recheck) + first.left_out();
+    if recheck.games() + first.plan.games() == 0 {
+        return Ok(report);
+    }
+    // Saving anything needs the one verified backup first.
+    match ensure_first_run_backup(database_path, inputs.make_backup) {
+        Ok(taken) => report.backup_taken = taken,
+        Err(why) => {
+            report.held = Some(AutoPassHeld::Backup(why));
+            return Ok(report);
+        }
+    }
 
-    let recheck = plan_reaudit(database_path, inputs.configured)?.truncated(budget);
-    report.left_for_later += left_out(&recheck);
+    // Saved results that need checking again (#279) and the games never
+    // checked are different games, so both were planned up front.
     if recheck.games() > 0 {
-        budget = budget.saturating_sub(recheck.games());
         progress(AutoPassProgress::Phase {
             phase: AutoPhase::Recheck,
             games: recheck.games(),
@@ -182,21 +211,11 @@ pub fn run_background_pass(
             return Ok(report);
         }
     }
-    if let Some(why) = held(inputs, cancel) {
-        report.held = Some(why);
-        return Ok(report);
-    }
-
-    let first = plan_first_matching_in(
-        database_path,
-        inputs.configured,
-        inputs.for_platform,
-        inputs.resolve,
-        FirstMatchScope::default(),
-    )?
-    .truncated(budget);
-    report.left_for_later += first.left_out();
     if first.plan.games() > 0 {
+        if let Some(why) = held(inputs, cancel) {
+            report.held = Some(why);
+            return Ok(report);
+        }
         progress(AutoPassProgress::Phase {
             phase: AutoPhase::FirstMatch,
             games: first.plan.games(),
@@ -206,6 +225,61 @@ pub fn run_background_pass(
         report.held = why;
     }
     Ok(report)
+}
+
+/// The `purpose` of the backup taken before the first automatic pass.
+pub const FIRST_RUN_BACKUP_PURPOSE: &str = "before-auto-identify";
+
+fn backup_record_path(database_path: &Path) -> std::path::PathBuf {
+    let mut name = database_path.as_os_str().to_os_string();
+    name.push(".auto-identify-backup.json");
+    std::path::PathBuf::from(name)
+}
+
+/// The recorded first-run backup, when its file is still there at its
+/// recorded size. `None` means a pass that would save takes one first.
+pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::VerifiedLibraryBackup> {
+    let text = std::fs::read(backup_record_path(database_path)).ok()?;
+    let backup: crate::VerifiedLibraryBackup = serde_json::from_slice(&text).ok()?;
+    let on_disk = std::fs::symlink_metadata(&backup.backup_path).ok()?;
+    (on_disk.is_file() && on_disk.len() == backup.size_bytes).then_some(backup)
+}
+
+/// Makes sure one verified backup exists before anything is saved; takes it
+/// (and records it beside the library) only when none is recorded.
+fn ensure_first_run_backup(
+    database_path: &Path,
+    make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
+) -> Result<Option<crate::VerifiedLibraryBackup>, String> {
+    if recorded_first_run_backup(database_path).is_some() {
+        return Ok(None);
+    }
+    let backup = make(database_path).map_err(|error| error.to_string())?;
+    let record = backup_record_path(database_path);
+    let mut temporary = record.as_os_str().to_os_string();
+    temporary.push(".new");
+    let temporary = std::path::PathBuf::from(temporary);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(&serde_json::to_vec_pretty(&backup).map_err(std::io::Error::other)?)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &record)
+    })();
+    written.map_err(|error| {
+        format!(
+            "the backup {} was made and verified, but could not be recorded ({error}); nothing was read or saved",
+            backup.backup_path.display()
+        )
+    })?;
+    Ok(Some(backup))
 }
 
 /// Why a running set must stop now, if it must.

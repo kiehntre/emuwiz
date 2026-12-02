@@ -5,7 +5,7 @@ use super::first_matching::inputs_for;
 use super::*;
 use crate::dat::auto_identify::{
     AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassProgress, AutoPassReport, AutoPhase,
-    run_background_pass,
+    FIRST_RUN_BACKUP_PURPOSE, recorded_first_run_backup, run_background_pass,
 };
 use std::sync::Mutex;
 
@@ -19,6 +19,12 @@ fn limits(games_per_pass: usize, per_set: usize) -> AutoPassLimits {
     }
 }
 
+type MakeBackup = dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>;
+
+fn real_backup(path: &Path) -> crate::Result<crate::VerifiedLibraryBackup> {
+    crate::create_verified_library_backup(path, FIRST_RUN_BACKUP_PURPOSE)
+}
+
 fn pass_with(
     f: &Fixture,
     limits: AutoPassLimits,
@@ -26,6 +32,18 @@ fn pass_with(
     gate: &dyn Fn() -> Result<(), String>,
     busy: &(dyn Fn() -> bool + Sync),
     progress: &dyn Fn(AutoPassProgress),
+) -> AutoPassReport {
+    pass_backing_up(f, limits, cancel, gate, busy, progress, &real_backup)
+}
+
+fn pass_backing_up(
+    f: &Fixture,
+    limits: AutoPassLimits,
+    cancel: &AtomicBool,
+    gate: &dyn Fn() -> Result<(), String>,
+    busy: &(dyn Fn() -> bool + Sync),
+    progress: &dyn Fn(AutoPassProgress),
+    make_backup: &MakeBackup,
 ) -> AutoPassReport {
     f.sized();
     let registry = f.registry();
@@ -43,6 +61,7 @@ fn pass_with(
             },
             trusted: &TrustedRoots::none(),
             gate,
+            make_backup,
             busy,
         },
         limits,
@@ -289,9 +308,165 @@ fn a_check_someone_asks_for_waits_for_the_background_pass_to_yield_instead_of_fa
     let (background, foreground) = report;
     assert_eq!(background.held, Some(AutoPassHeld::Busy), "{background:#?}");
     let by_background = background.recheck.as_ref().unwrap().verified;
-    assert!(by_background >= 1 && by_background < 12);
+    assert!((1..12).contains(&by_background));
     // The person's plan was made while the pass ran, so it may hold a game
     // the pass finished meanwhile; that one is simply read again.
     assert!(by_background + foreground.verified >= 12);
     assert!(f.statuses().values().all(|s| *s == Status::Current));
+}
+
+fn backups_beside(f: &Fixture) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(f.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".before-auto-identify-") && n.contains(".backup"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn sha256_of(path: &Path) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn the_first_pass_that_saves_takes_one_verified_backup_first_and_later_passes_take_none() {
+    let f = world();
+    // Nothing to do: no backup.
+    let idle = Fixture::new();
+    let nothing = pass(&idle, limits(100, 2));
+    assert_eq!((nothing.read(), nothing.backup_taken.is_some()), (0, false));
+    assert!(backups_beside(&idle).is_empty());
+
+    let library_before = rows(&f);
+    let first = pass(&f, limits(2, 1));
+    let backup = first
+        .backup_taken
+        .clone()
+        .expect("a backup before the first save");
+    assert_eq!(backups_beside(&f), vec![backup.backup_path.clone()]);
+    // The copy is verified, matches its record and is a library at the same
+    // schema holding the rows as they were before anything was saved.
+    assert_eq!(sha256_of(&backup.backup_path), backup.sha256);
+    assert_eq!(recorded_first_run_backup(&f.db), Some(backup.clone()));
+    let conn = rusqlite::Connection::open_with_flags(
+        &backup.backup_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let saved_then: i64 = conn
+        .query_row("SELECT COUNT(*) FROM library_dat_identities", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        saved_then as usize,
+        library_before.values().map(Vec::len).sum::<usize>()
+    );
+    // Later passes (more work left) take no further backup.
+    while pass(&f, limits(2, 1)).more_to_do() {}
+    assert_eq!(backups_beside(&f).len(), 1);
+
+    // A backup the person removed is taken again before the next save.
+    std::fs::remove_file(&backup.backup_path).unwrap();
+    f.add(20, "later.tap", Some(&body(2)), Some("ZX Spectrum"));
+    let again = pass(&f, limits(100, 2));
+    assert!(again.backup_taken.is_some());
+    assert_eq!(backups_beside(&f).len(), 1);
+}
+
+#[test]
+fn a_backup_that_cannot_be_made_holds_the_pass_before_anything_is_read_or_saved() {
+    let f = world();
+    let before = rows(&f);
+    let read = AtomicBool::new(false);
+    let report = pass_backing_up(
+        &f,
+        limits(100, 2),
+        &AtomicBool::new(false),
+        &|| Ok(()),
+        &|| false,
+        &|_| read.store(true, Ordering::Relaxed),
+        &|_| {
+            Err(crate::ArchiveFsError::Database(
+                "not enough free space".into(),
+            ))
+        },
+    );
+    match &report.held {
+        Some(AutoPassHeld::Backup(why)) => assert!(why.contains("not enough free space")),
+        other => panic!("{other:?}"),
+    }
+    assert!(!read.load(Ordering::Relaxed), "nothing was read");
+    assert!(report.recheck.is_none() && report.first_match.is_none());
+    assert!(!report.more_to_do());
+    assert_eq!(rows(&f), before);
+    assert_eq!(recorded_first_run_backup(&f.db), None);
+    // Once a backup can be made, the next pass goes ahead.
+    let next = pass(&f, limits(100, 2));
+    assert!(
+        next.backup_taken.is_some() && next.verified() == 4,
+        "{next:#?}"
+    );
+}
+
+/// Every row of `table`, as text, in a stable order.
+fn table_dump(f: &Fixture, table: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let mut statement = conn
+        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            Ok((0..columns)
+                .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                .collect::<Vec<_>>()
+                .join("|"))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn game_files(f: &Fixture) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    std::fs::read_dir(&f.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| {
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            (path.clone(), (std::fs::read(&path).unwrap(), modified))
+        })
+        .collect()
+}
+
+#[test]
+fn passes_keep_manual_choices_shared_identity_facts_and_game_files_exactly_as_they_were() {
+    let f = world();
+    // Every system in this library was chosen by hand ('manual').
+    let manual = table_dump(&f, "platform_assignments");
+    assert!(
+        manual.iter().all(|row| row.contains("manual")),
+        "{manual:?}"
+    );
+    let games = table_dump(&f, "archives");
+    let facts = table_dump(&f, "verified_identity_facts");
+    let files = game_files(&f);
+    while pass(&f, limits(2, 1)).more_to_do() {}
+    assert!(
+        rows(&f).values().map(Vec::len).sum::<usize>() > 0,
+        "results were saved"
+    );
+    assert_eq!(table_dump(&f, "platform_assignments"), manual);
+    assert_eq!(table_dump(&f, "archives"), games);
+    assert_eq!(table_dump(&f, "verified_identity_facts"), facts);
+    assert_eq!(game_files(&f), files);
 }

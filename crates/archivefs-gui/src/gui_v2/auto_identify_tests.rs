@@ -21,6 +21,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         first_match: None,
         left_for_later: left,
         held: None,
+        backup_taken: None,
     }
 }
 
@@ -250,4 +251,48 @@ fn switching_it_off_is_saved_and_read_back_and_the_default_is_not_written() {
     // A file written before this setting existed reads as on.
     let older: Preferences = serde_json::from_str("{}").unwrap();
     assert!(older.auto_identify);
+}
+
+#[test]
+fn a_backup_that_cannot_be_made_waits_longer_and_says_nothing_was_saved() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Backup("not enough free space".into())),
+            left_for_later: 0,
+            ..Default::default()
+        })
+    });
+    assert!(!state.take_saved());
+    let status = state.status_line();
+    assert!(status.contains("library backup is needed"), "{status}");
+    assert!(
+        status.contains("not enough free space") && status.contains("Nothing was read or saved")
+    );
+    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
+    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+}
+
+#[test]
+fn the_backup_taken_before_the_first_save_is_named_once_up_to_date() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            backup_taken: Some(archivefs_core::VerifiedLibraryBackup {
+                backup_path: "/x/library.db.before-auto-identify-1.backup".into(),
+                sha256: String::new(),
+                size_bytes: 1,
+                schema: 1,
+                created_unix: 1,
+            }),
+            ..report(2, 2, 0)
+        })
+    });
+    assert!(state.status_line().ends_with(
+        "A verified library backup was taken first: library.db.before-auto-identify-1.backup."
+    ));
 }

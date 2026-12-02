@@ -38,7 +38,7 @@ pub(super) const TOGGLE: &str = "Identify games automatically in the background"
 
 pub(super) enum Message {
     Progress(AutoPassProgress),
-    Done(Result<AutoPassReport, String>),
+    Done(Box<Result<AutoPassReport, String>>),
 }
 
 /// Totals for this session.
@@ -71,6 +71,8 @@ pub(super) struct State {
     pub problem: Option<String>,
     /// The last finished pass left nothing for later.
     pub up_to_date: bool,
+    /// The verified library backup taken this session before the first save.
+    pub backup_taken: Option<std::path::PathBuf>,
     /// Other library work holds the next pass back.
     pub waiting_for_other_work: bool,
     receiver: Option<Receiver<Message>>,
@@ -96,6 +98,7 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            backup_taken: None,
             up_to_date: false,
             waiting_for_other_work: false,
             receiver: None,
@@ -198,7 +201,7 @@ impl State {
             let result = job(&cancel, &others, &move |p| {
                 let _ = progress.send(Message::Progress(p));
             });
-            let _ = sender.send(Message::Done(result));
+            let _ = sender.send(Message::Done(Box::new(result)));
         });
     }
 
@@ -260,7 +263,7 @@ impl State {
                 }
                 Message::Progress(_) => {}
                 Message::Done(result) => {
-                    self.finish(now, result);
+                    self.finish(now, *result);
                     return;
                 }
             }
@@ -274,6 +277,9 @@ impl State {
         match result {
             Ok(report) => {
                 self.problem = None;
+                if let Some(backup) = &report.backup_taken {
+                    self.backup_taken = Some(backup.backup_path.clone());
+                }
                 self.saved |= report.saved() > 0;
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
@@ -287,6 +293,12 @@ impl State {
                         // Other work, a switch-off or a stop: look again later
                         // (tick never starts while switched off or stopped).
                         self.ask(now + AFTER_OTHER_WORK);
+                    }
+                    Some(AutoPassHeld::Backup(why)) => {
+                        self.problem = Some(format!(
+                            "a library backup is needed before results are saved and it could not be made ({why}). Nothing was read or saved"
+                        ));
+                        self.ask(now + AFTER_REFUSAL);
                     }
                     Some(AutoPassHeld::Gate(why)) => {
                         self.problem = Some(why.clone());
@@ -338,9 +350,20 @@ impl State {
         if self.waiting_for_other_work {
             return "Waiting for other library work to finish.".into();
         }
+        let backup = self
+            .backup_taken
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| {
+                format!(
+                    " A verified library backup was taken first: {}.",
+                    name.to_string_lossy()
+                )
+            })
+            .unwrap_or_default();
         if self.up_to_date {
             return format!(
-                "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.",
+                "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.{backup}",
                 totals(&self.totals)
             );
         }
@@ -404,6 +427,12 @@ fn production_pass(
             resolve: &|id| catalogues.resolve(id),
             trusted: &trusted,
             gate: &archivefs_core::dat::rename_apply::writer_gate::check,
+            make_backup: &|path| {
+                archivefs_core::create_verified_library_backup(
+                    path,
+                    archivefs_core::dat::auto_identify::FIRST_RUN_BACKUP_PURPOSE,
+                )
+            },
             busy: &|| others.load(Ordering::Relaxed),
         },
         AutoPassLimits::default(),

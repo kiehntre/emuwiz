@@ -223,6 +223,7 @@ pub use database::{
     review_database_rollback,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
 pub use inspector::{
