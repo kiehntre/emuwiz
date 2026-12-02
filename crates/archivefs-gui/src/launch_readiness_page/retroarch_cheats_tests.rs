@@ -895,12 +895,13 @@ fn launch_protecting(
         choice,
         &TestProbe,
         &world.environment,
-        &|request, command, facts, core| {
+        &|request, command, facts, core, overrides| {
             super::retroarch_cheats::protect_saves_in(
                 request,
                 command,
                 facts,
                 core,
+                overrides,
                 &snapshots,
                 &Guard::default(),
                 observer,
@@ -980,4 +981,32 @@ fn a_linked_save_is_not_left_out_and_the_game_is_not_started_with_cheats() {
     );
     assert!(!world.args().exists(), "RetroArch must not have started");
     assert_eq!(fs::read(&real).unwrap(), b"hard mode, level 4");
+}
+
+#[test]
+fn a_save_kept_beside_the_game_is_backed_up_before_play_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let mut config = fs::read_to_string(world.real_config()).unwrap();
+    config.push_str("savefiles_in_content_dir = \"true\"\n");
+    fs::write(world.real_config(), config).unwrap();
+    let beside = world
+        .request
+        .selected_content_path
+        .with_file_name("game.srm");
+    fs::write(&beside, b"hard mode, level 4").unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let closed = processes(&world, "proc-closed", "bash");
+    let mut launched = launch_protecting(&world, &choice, &closed).expect("launch");
+    finish(&mut launched);
+    let listing =
+        archivefs_core::save_snapshots::history::list_snapshots(&world.root.join("snapshots"));
+    assert!(
+        listing
+            .snapshots
+            .iter()
+            .any(|s| s.manifest.original_save_path == beside),
+        "{:?}",
+        listing.snapshots
+    );
+    assert_eq!(fs::read(&beside).unwrap(), b"hard mode, level 4");
 }

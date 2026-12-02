@@ -97,12 +97,21 @@ pub(super) fn project(
                 {
                     return Err("Inconsistent capture receipt".into());
                 }
-                context_current(&origin.context, scope)?;
-                current(&origin.artifact)
+                context_current(&origin.context, scope)
             })();
-            if let Err(e) = valid {
-                origin.state = OriginState::NeedsReview;
-                origin.explanation = e;
+            match valid {
+                Err(e) => {
+                    origin.state = OriginState::NeedsReview;
+                    origin.explanation = e;
+                }
+                Ok(()) => {
+                    if let Err(e) = current(&origin.artifact) {
+                        // Only the save's bytes changed since the session.
+                        origin.state = OriginState::NeedsReview;
+                        origin.explanation = e;
+                        origin.rewritten_since = true;
+                    }
+                }
             }
             by_path
                 .entry(origin.artifact.path.clone())
@@ -118,9 +127,11 @@ pub(super) fn project(
         let mut selected = origins
             .iter()
             .find(|o| o.state == OriginState::Associated)
+            .or_else(|| origins.iter().find(|o| o.rewritten_since))
             .unwrap_or(&origins[0])
             .clone();
         if conflict {
+            selected.rewritten_since = false;
             selected.state = OriginState::NeedsReview;
             selected.explanation =
                 "Conflicting cartridge/core/scope origin records; no automatic association.".into();
@@ -150,6 +161,7 @@ pub(super) fn project(
                         .is_some_and(|v| v != &selected.context.cartridge.sha256)
             });
         if kind_conflict || identity_conflict {
+            selected.rewritten_since = false;
             selected.state = OriginState::NeedsReview;
             selected.explanation="Conflicting inventory kind or cartridge identity metadata; no automatic association.".into();
         }
@@ -167,6 +179,10 @@ pub(super) fn project(
             if record.sha256.as_ref() != Some(&origin.artifact.sha256)
                 || record.size_bytes != origin.artifact.stamp.size
             {
+                // Changed since the witness, yet still the witnessed session's
+                // file under a current context: rewritten by its own game.
+                origin.rewritten_since =
+                    origin.state == OriginState::Associated || origin.rewritten_since;
                 origin.state = OriginState::NeedsReview;
                 origin.explanation = "Save bytes differ from the captured artifact.".into();
             }
@@ -179,9 +195,11 @@ pub(super) fn project(
                 );
             }
             if origin.state == OriginState::NeedsReview {
-                record
-                    .warnings
-                    .push(format!("SRAM origin needs review: {}", origin.explanation));
+                record.warnings.push(format!(
+                    "{}{}",
+                    super::ORIGIN_REVIEW_WARNING,
+                    origin.explanation
+                ));
             }
             record.sram_origin = Some(origin);
         }

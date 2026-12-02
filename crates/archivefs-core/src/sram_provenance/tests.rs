@@ -241,6 +241,7 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
                 context: ctx.clone(),
                 artifact,
                 explanation: "isolated native witness".into(),
+                rewritten_since: false,
             }],
             reason: None,
         });
@@ -314,6 +315,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         context: ctx.clone(),
         artifact: artifact.clone(),
         explanation: "witness".into(),
+        rewritten_since: false,
     };
     let receipt = Receipt {
         version: 1,
@@ -504,6 +506,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         inventory.records[0].sram_origin.as_ref().unwrap().state,
         OriginState::NeedsReview
     );
+    assert!(!super::rewritten_by_its_own_game(&inventory.records[0]));
     let mut changed_scope = ctx.scope.clone();
     changed_scope.selected_executable = t.path().join("another installation");
     let mut selected = inventory_persistent_state(&roots);
@@ -512,6 +515,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         selected.records[0].sram_origin.as_ref().unwrap().state,
         OriginState::NeedsReview
     );
+    assert!(!super::rewritten_by_its_own_game(&selected.records[0]));
     let moved = ctx.scope.saves.join("same bytes elsewhere.srm");
     fs::rename(&artifact.path, &moved).unwrap();
     let mut missing = inventory_persistent_state(&roots);
@@ -538,6 +542,10 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         stale.sram_origin.as_ref().unwrap().state,
         OriginState::NeedsReview
     );
+    // Only its bytes changed, under the same current session context: its own
+    // game wrote it again. Still never Associated.
+    assert!(stale.sram_origin.as_ref().unwrap().rewritten_since);
+    assert!(super::rewritten_by_its_own_game(stale));
     let mut inventory = inventory_persistent_state(&roots);
     inventory::project(&mut inventory, vec![receipt], Some(&ctx.scope));
     assert_eq!(

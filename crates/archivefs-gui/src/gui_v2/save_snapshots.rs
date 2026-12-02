@@ -161,9 +161,12 @@ fn sram_target(
 ) -> Option<Result<SnapshotTarget, &'static str>> {
     use archivefs_core::{game_identity::IdentityKind, sram_provenance::OriginState};
     let origin = record.sram_origin.as_ref()?;
-    if record.state_type != PersistentStateType::NativeSave
+    let rewritten = archivefs_core::sram_provenance::rewritten_by_its_own_game(record);
+    let kind_ok = record.state_type == PersistentStateType::NativeSave
+        || (rewritten && record.state_type == PersistentStateType::Unknown);
+    if !kind_ok
         || record.emulator != StateEmulator::RetroArch
-        || origin.state != OriginState::Associated
+        || (origin.state != OriginState::Associated && !rewritten)
         || origin.context.cartridge_identity.kind != IdentityKind::LooseRomSha256
         || origin.context.cartridge_identity.status != IdentityStatus::Verified
         || origin.context.cartridge_identity.value.as_ref()
@@ -171,7 +174,7 @@ fn sram_target(
     {
         return None;
     }
-    if !record.warnings.is_empty() {
+    if !record.warnings.is_empty() && !rewritten {
         return Some(Err(
             "This save location needs review first. Check the warnings in Advanced details.",
         ));
