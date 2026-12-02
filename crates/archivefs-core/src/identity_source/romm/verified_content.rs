@@ -60,6 +60,11 @@ pub struct RommVerifiedContent {
     dat_sources_config: Option<PathBuf>,
     catalogues: HashMap<String, ConfiguredCatalogue>,
     catalogues_read: HashSet<String>,
+    /// The database's `data_version` when `paths` and the catalogues were
+    /// read.
+    data_version: i64,
+    /// Counts the times the library changed under this matcher.
+    revision: u64,
 }
 
 impl RommVerifiedContent {
@@ -86,6 +91,7 @@ impl RommVerifiedContent {
             .collect();
         let keys = RommHashKeys::of(&records);
         let paths = database.archive_path_lookup()?;
+        let data_version = database.data_version()?;
         Ok(Self {
             records,
             keys,
@@ -94,7 +100,26 @@ impl RommVerifiedContent {
             dat_sources_config,
             catalogues: HashMap::new(),
             catalogues_read: HashSet::new(),
+            data_version,
+            revision: 0,
         })
+    }
+
+    /// Notices a library changed since the last call (a game verified,
+    /// rescanned, added or removed) and rereads what was read from it. The
+    /// number returned changes exactly when that happened, so a holder of
+    /// earlier answers knows to forget them.
+    pub fn revision(&mut self) -> crate::Result<u64> {
+        let now = self.database.data_version()?;
+        if now != self.data_version {
+            self.paths = self.database.archive_path_lookup()?;
+            // A changed library often comes with changed catalogues.
+            self.catalogues.clear();
+            self.catalogues_read.clear();
+            self.data_version = now;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(self.revision)
     }
 
     /// Looks one library file up by its verified content.
@@ -102,6 +127,7 @@ impl RommVerifiedContent {
     /// Reads the file's metadata (the shared freshness rule), never its
     /// contents, and only for a game with a verified DAT match.
     pub fn find(&mut self, local_path: &Path) -> crate::Result<RommContentLookup<'_>> {
+        self.revision()?;
         let Some(archive_id) = self.paths.find(local_path)? else {
             return Ok(RommContentLookup::NotInLibrary);
         };

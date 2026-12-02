@@ -120,33 +120,38 @@ impl Fixture {
         let database_path = self.root.join("library.sqlite3");
         let mut content = RommVerifiedContent::open(&database_path, None, records).unwrap();
         if configured {
-            content.catalogues.insert(
-                SOURCE.into(),
-                ConfiguredCatalogue {
-                    reference: CatalogueRef::Local {
-                        source_id: SOURCE.into(),
-                        member: None,
-                    },
-                    source_id: SOURCE.into(),
-                    display_name: "NES".into(),
-                    path: "/dats/nes.dat".into(),
-                    kind: DatSourceKind::File,
-                    sha256: Some(CATALOGUE_SHA256.into()),
-                    revision: Some("v1".into()),
-                },
-            );
+            configure(&mut content);
         }
-        // Read already: a test never touches the real configuration.
-        content.catalogues_read.insert(SOURCE.into());
         Matcher {
-            _fixture: self,
+            fixture: self,
             content,
         }
     }
 }
 
+/// Configures the NES catalogue as read, without touching the real
+/// configuration.
+fn configure(content: &mut RommVerifiedContent) {
+    content.catalogues.insert(
+        SOURCE.into(),
+        ConfiguredCatalogue {
+            reference: CatalogueRef::Local {
+                source_id: SOURCE.into(),
+                member: None,
+            },
+            source_id: SOURCE.into(),
+            display_name: "NES".into(),
+            path: "/dats/nes.dat".into(),
+            kind: DatSourceKind::File,
+            sha256: Some(CATALOGUE_SHA256.into()),
+            revision: Some("v1".into()),
+        },
+    );
+    content.catalogues_read.insert(SOURCE.into());
+}
+
 struct Matcher {
-    _fixture: Fixture,
+    fixture: Fixture,
     content: RommVerifiedContent,
 }
 
@@ -267,5 +272,56 @@ fn a_match_against_a_catalogue_no_longer_configured_is_not_looked_up() {
     assert_eq!(
         matcher.content.find(&path).unwrap(),
         RommContentLookup::NotVerified
+    );
+}
+
+#[test]
+fn a_game_verified_after_the_matcher_opened_is_found_once_the_library_changed() {
+    let mut fixture = Fixture::new();
+    let (path, id) = fixture.game("Game.nes", b"test");
+    let mut matcher = fixture.matcher(vec![romm(7, "nes", SHA1_TEST)], true);
+    assert_eq!(
+        matcher.content.find(&path).unwrap(),
+        RommContentLookup::NotVerified
+    );
+    let before = matcher.content.revision().unwrap();
+    assert_eq!(
+        matcher.content.revision().unwrap(),
+        before,
+        "unchanged while nothing changed"
+    );
+
+    matcher.fixture.verify(&path, id);
+    let after = matcher.content.revision().unwrap();
+    assert_ne!(after, before, "a verification is a library change");
+    configure(&mut matcher.content);
+    assert_eq!(
+        matcher
+            .content
+            .find(&path)
+            .unwrap()
+            .single_record()
+            .map(|record| record.provider_game_id.as_str()),
+        Some("7")
+    );
+}
+
+#[test]
+fn a_game_added_after_the_matcher_opened_is_in_the_library_once_it_changed() {
+    let mut fixture = Fixture::new();
+    let (first, first_id) = fixture.game("First.nes", b"test");
+    fixture.verify(&first, first_id);
+    let mut matcher = fixture.matcher(vec![romm(7, "nes", SHA1_TEST)], true);
+    let later = matcher.fixture.root.join("Later.nes");
+    assert_eq!(
+        matcher.content.find(&later).unwrap(),
+        RommContentLookup::NotInLibrary
+    );
+
+    let (later, _id) = matcher.fixture.game("Later.nes", b"more");
+    assert_eq!(
+        matcher.content.find(&later).unwrap(),
+        RommContentLookup::NotVerified,
+        "now in the library, not yet verified"
     );
 }

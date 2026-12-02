@@ -7960,6 +7960,16 @@ impl Database {
             .map_err(|error| db_error("failed to read archive", error))
     }
 
+    /// SQLite's `data_version` for this connection: it changes whenever
+    /// another connection commits a change to the database. A long-lived
+    /// read-only reader uses it to notice that what it read may be out of
+    /// date.
+    pub fn data_version(&self) -> Result<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| db_error("failed to read data_version", error))
+    }
+
     /// Loads the latest explicitly accepted ScreenScraper metadata. This is
     /// descriptive enrichment only; callers must keep the returned values
     /// separate from platform and identity evidence.

@@ -1142,9 +1142,14 @@ pub(crate) struct RommCoverSource {
     /// this game was verified to have. `None` when the library database could
     /// not be opened.
     content: Option<archivefs_core::identity_source::romm::verified_content::RommVerifiedContent>,
-    /// Content answers already worked out, so a row asks once per index.
+    /// Content answers already worked out, so a row asks once per library
+    /// state. Forgotten whenever the library changes (a game verified,
+    /// rescanned or added), so a game browsed before it was verified gets its
+    /// cover once it is.
     by_content:
         HashMap<PathBuf, Option<archivefs_core::identity_source::model::ExternalIdentityRecord>>,
+    /// The library revision `by_content` was worked out at.
+    by_content_revision: u64,
     artwork: archivefs_core::identity_source::artwork::ArtworkCache,
     /// Validated lazily and at most once. A failure here degrades the list to
     /// cache-only rather than disabling it: covers already on disk still draw.
@@ -1220,15 +1225,19 @@ impl RommCoverSource {
         if let Some(record) = self.by_path.get(&key) {
             return Some(record.clone());
         }
+        let content = self.content.as_mut()?;
+        let revision = content.revision().ok()?;
+        if revision != self.by_content_revision {
+            self.by_content.clear();
+            self.by_content_revision = revision;
+        }
         if let Some(known) = self.by_content.get(&key) {
             return known.clone();
         }
-        let record = self.content.as_mut().and_then(|content| {
-            content
-                .find(local_path)
-                .ok()
-                .and_then(|found| found.single_record().cloned())
-        });
+        let record = content
+            .find(local_path)
+            .ok()
+            .and_then(|found| found.single_record().cloned());
         self.by_content.insert(key, record.clone());
         record
     }
@@ -1303,6 +1312,7 @@ impl RommCoverSource {
             by_path: index_by_path(&cache),
             content: crate::game_metadata::open_verified_content(&cache),
             by_content: HashMap::new(),
+            by_content_revision: 0,
             artwork: ArtworkCache::new(&identity_root, IdentityProvider::Romm),
             source: None,
             transport: archivefs_core::identity_source::romm::client::UreqTransport::new(),
