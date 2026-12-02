@@ -1473,7 +1473,7 @@ fn parse_ips(b: &[u8]) -> (PatchInspectionState, Fields) {
 /// Patch files are untrusted input, so every step is checked and a malformed
 /// integer is an error rather than a wrap or a panic. Ten septets cover the
 /// whole u64 range.
-fn read_var(b: &[u8], p: &mut usize) -> Result<u64, &'static str> {
+pub(crate) fn read_var(b: &[u8], p: &mut usize) -> Result<u64, &'static str> {
     let mut value = 0u64;
     let mut multiplier = 1u64;
     for _ in 0..10 {
