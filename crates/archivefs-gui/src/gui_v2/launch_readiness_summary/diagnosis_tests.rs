@@ -777,6 +777,7 @@ fn a_refused_cheat_launch_offers_play_without_cheats() {
     let technical = "RetroArch was not started: 0 of 1 cheats could be prepared";
     let attempt = Attempt::CouldNotStart {
         cause: classify_start_failure(technical),
+        reason: String::new(),
         technical: technical.into(),
     };
     assert_eq!(attempt.title(), "Play with cheats did not start.");
@@ -787,6 +788,7 @@ fn a_refused_cheat_launch_offers_play_without_cheats() {
     // An ordinary failed start is unchanged.
     let other = Attempt::CouldNotStart {
         cause: classify_start_failure("NotFound"),
+        reason: String::new(),
         technical: "NotFound".into(),
     };
     assert_eq!(other.fix(), ReadinessAction::SetUpEmulator);
