@@ -24,8 +24,9 @@ use archivefs_core::launch::libretro_probe::ProbeLauncher;
 use archivefs_core::launch::retroarch_cheat_candidates::retroarch_launch_candidates;
 use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
 use archivefs_core::patch_manager::{
-    CheatPackAssociation, CheatPackCatalogueGame, CheatPackIdentityRequirement, CheatPackLimits,
-    UserCheatLibraryGame, preview_cheat_pack,
+    CheatApplicabilityIssue, CheatApplicabilityMatch, CheatApplicabilityReport,
+    CheatApplicabilityState, CheatPackAssociation, CheatPackCatalogueGame,
+    CheatPackIdentityRequirement, CheatPackLimits, UserCheatLibraryGame, preview_cheat_pack,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -196,13 +197,45 @@ fn from_library(
         found
             .candidates
             .into_iter()
-            .map(|candidate| Row {
-                candidate,
-                ticked: true,
-                variant: None,
-                acknowledged: false,
+            .map(|candidate| {
+                // Ticking the cheat on this game's own card is the review,
+                // but only for a cheat matched to this exact file by content.
+                let acknowledged = candidate
+                    .variants
+                    .iter()
+                    .all(|v| reviewed_on_the_card(&v.applicability));
+                Row {
+                    candidate,
+                    ticked: true,
+                    variant: None,
+                    acknowledged,
+                }
             })
             .collect(),
         found.excluded,
     ))
 }
+
+/// Whether the person's tick on this game's Game Details card stands in for
+/// the launch's "I reviewed this cheat for this game". Only when the cheat is
+/// tied to this exact game file by its SHA-256 (read at Play) and the one
+/// thing left unproven is whether the emulator, format or cheat engine
+/// supports it, which no RetroArch cheat file can prove. Any identity doubt,
+/// weaker match or other issue still needs the review on the launch page.
+pub(super) fn reviewed_on_the_card(report: &CheatApplicabilityReport) -> bool {
+    use CheatApplicabilityIssue as I;
+    report.identity_match == CheatApplicabilityMatch::ExactHash
+        && report.state == CheatApplicabilityState::NeedsReview
+        && report.warnings.iter().all(|w| !w.is_hard_refusal())
+        && report.blockers.iter().all(|b| {
+            matches!(
+                b,
+                I::EmulatorCapabilityUnknown
+                    | I::FormatCapabilityUnknown
+                    | I::EngineCapabilityUnknown
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests;
