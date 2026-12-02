@@ -1874,19 +1874,10 @@ impl StandaloneLaunchState {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
-        let plain_error = matches!(request, StandaloneLaunchRequest::OpenRct2(_));
-        // Atari800 refusals are already complete sentences for the user.
-        #[cfg(target_os = "linux")]
-        let plain_error = plain_error || matches!(request, StandaloneLaunchRequest::Atari800(_));
         thread::spawn(move || {
-            // OpenRCT2 already returns a readable sentence; Debug-formatting
-            // it would wrap it in quotes and escape them.
-            let result = if plain_error {
-                request.execute()
-            } else {
-                request.execute().map_err(|error| format!("{error:?}"))
-            };
-            let _ = sender.send(result);
+            // Each already says what went wrong: Debug-formatting that would
+            // wrap it in quotes and escape them.
+            let _ = sender.send(request.execute());
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
     }
@@ -2710,6 +2701,16 @@ impl RetroArchLaunchState {
                 .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3050,6 +3051,16 @@ impl DolphinLaunchState {
         )
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, DolphinLaunchStage::Failed { error })) => {
+                Some(dolphin_launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3199,6 +3210,21 @@ impl Pcsx2LaunchState {
                 Pcsx2LaunchStage::Starting { .. } | Pcsx2LaunchStage::Running { .. }
             ))
         )
+    }
+
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        // What is told then is what the cheats said.
+        #[cfg(target_os = "linux")]
+        if self.cheats.failure_detail().is_some() {
+            return None;
+        }
+        match &self.tracked {
+            Some((_, Pcsx2LaunchStage::Failed { error })) => {
+                Some(pcsx2_launch_error_message(error).0)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {

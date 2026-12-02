@@ -164,10 +164,23 @@ fn exact_dat_through_real_planner_offers_explicit_play_and_tracks_process_exit()
         "VICE exited normally; this does not prove the game ran."
     );
     assert_eq!(fs::read(&f.lab.path).unwrap(), before);
+    let spawned = fs::read_to_string(f.lab.path.with_file_name("spawned")).unwrap();
+    let copy = private_copy_in(&spawned, &f.lab.path);
     assert_eq!(
-        fs::read_to_string(f.lab.path.with_file_name("spawned")).unwrap(),
-        format!("+saveres\n+cart\n-cartcrt\n{}\n", f.lab.path.display())
+        spawned,
+        format!("+saveres\n+cart\n-cartcrt\n{}\n", copy.display())
     );
+}
+
+/// VICE saves into the cartridge it is given: the last argument is the
+/// private copy of `game`, as it came.
+pub(super) fn private_copy_in(arguments: &str, game: &std::path::Path) -> std::path::PathBuf {
+    let copy = std::path::PathBuf::from(arguments.lines().last().unwrap());
+    let root = archivefs_core::launch::game_working_copy::root().unwrap();
+    assert!(copy.starts_with(root), "{}", copy.display());
+    assert_eq!(copy.file_name(), game.file_name());
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(game).unwrap());
+    copy
 }
 
 #[test]

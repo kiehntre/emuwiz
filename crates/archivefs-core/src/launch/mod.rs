@@ -98,8 +98,11 @@ pub mod dosbox_command;
 pub mod dosbox_execution;
 pub mod dosbox_sandbox;
 pub mod dosbox_target;
+mod loose_disk_set;
 pub mod unverified_media;
 pub use dosbox_target::{DosBoxLaunchIdentity, UserApprovedDosBoxTarget};
+pub mod computer_play;
+mod copy_settings;
 pub mod duckstation_command;
 pub mod duckstation_execution;
 #[cfg(target_os = "linux")]
@@ -131,6 +134,7 @@ pub mod mame_execution;
 pub mod media_handoff;
 pub mod multidisc_launch;
 pub mod pc8801_disk_saves;
+pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
