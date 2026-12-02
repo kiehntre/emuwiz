@@ -31,7 +31,7 @@ mod capture;
 mod inventory;
 mod protocol;
 mod store;
-pub(crate) use capture::{prepare, prepare_attested};
+pub(crate) use capture::prepare_attested;
 pub use inventory::inventory_with_sram_origins;
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 fn diagnostic(reason: String) {

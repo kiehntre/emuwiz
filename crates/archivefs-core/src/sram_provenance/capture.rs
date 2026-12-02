@@ -370,7 +370,7 @@ impl Prepared {
             if let Some(attestation) = &self.cheats {
                 let root =
                     crate::save_snapshots::default_snapshot_root().map_err(|e| e.to_string())?;
-                pre_cheat_backups_hold(&root, attestation)?;
+                pre_cheat_backups_hold(&root, attestation, &self.ctx.scope.saves)?;
             }
             let t = transcript?;
             if !t.complete() {
@@ -511,10 +511,12 @@ pub(super) fn attested_config(
 }
 
 /// Every pre-cheat snapshot the attestation names still exists, verifies,
-/// and was kept for this game.
+/// was kept for this game, and (for a battery save) was kept from the save
+/// folder this run wrote to.
 pub(super) fn pre_cheat_backups_hold(
     root: &Path,
     attestation: &CheatRunAttestation,
+    saves: &Path,
 ) -> Result<(), String> {
     let identity = format!("LooseRomSha256:{}", attestation.game_sha256);
     let listing = crate::save_snapshots::history::list_snapshots(root);
@@ -522,6 +524,8 @@ pub(super) fn pre_cheat_backups_hold(
         let ok = listing.snapshots.iter().any(|s| {
             &s.manifest.snapshot_id == id
                 && crate::save_library::pre_cheat::is_pre_cheat(s)
+                && (s.manifest.artifact_type != crate::save_snapshots::SaveArtifactType::Sram
+                    || s.manifest.original_save_path.parent() == Some(saves))
                 && s.manifest
                     .game_identity
                     .as_deref()
@@ -537,12 +541,8 @@ pub(super) fn pre_cheat_backups_hold(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn prepare(command: &RetroArchCommand) -> std::io::Result<LaunchObservation> {
-    prepare_attested(command, None)
-}
-
-/// [`prepare`] for a Play with cheats launch with its attestation.
+/// Prepares observation of a native RetroArch launch; `cheats` is a Play
+/// with cheats launch's attestation (None for plain Play).
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_attested(
     command: &RetroArchCommand,
@@ -577,10 +577,7 @@ pub(crate) fn prepare_attested(
     command: &RetroArchCommand,
     _cheats: Option<&CheatRunAttestation>,
 ) -> std::io::Result<LaunchObservation> {
-    prepare(command)
-}
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn prepare(_command: &RetroArchCommand) -> std::io::Result<LaunchObservation> {
+    let _ = command;
     Ok(LaunchObservation {
         observed: None,
         unobserved: None,

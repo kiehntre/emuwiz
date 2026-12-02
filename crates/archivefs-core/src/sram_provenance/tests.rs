@@ -771,12 +771,17 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         game_sha256: "ABC".into(),
         pre_cheat_snapshots: ids.iter().map(|s| s.to_string()).collect(),
     };
-    capture::pre_cheat_backups_hold(&root, &attest(&[])).unwrap();
-    capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"])).unwrap();
+    capture::pre_cheat_backups_hold(&root, &attest(&[]), t.path()).unwrap();
+    capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).unwrap();
+    // Kept from another folder than the one this run saves to.
+    assert!(
+        capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), &t.path().join("x"))
+            .is_err()
+    );
     // Another game's backup, a plain snapshot, or one that does not exist.
     for id in ["pre-cheat-2-0", "ordinary-3", "pre-cheat-9-9"] {
         assert!(
-            capture::pre_cheat_backups_hold(&root, &attest(&[id])).is_err(),
+            capture::pre_cheat_backups_hold(&root, &attest(&[id]), t.path()).is_err(),
             "{id}"
         );
     }
@@ -786,5 +791,5 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         .join("files")
         .join(&kept.manifest.artifacts[0].relative_path);
     fs::write(&file, b"tampered").unwrap();
-    assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"])).is_err());
+    assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).is_err());
 }
