@@ -56,6 +56,8 @@ pub(crate) enum ReadinessAction {
     RecheckReadiness,
     ReviewDiscSet,
     OpenActivity,
+    /// A cheat launch was refused: start the same game with no cheats.
+    PlayWithoutCheats,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -1085,6 +1087,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness => "Recheck readiness",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::OpenActivity => "Open Activity",
+        ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }

@@ -1411,6 +1411,9 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if action == ReadinessAction::PlayWithoutCheats {
+            return self.play_without_cheats(context, game_id);
+        }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
@@ -6042,12 +6045,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
-        ReadinessAction::Play | ReadinessAction::ChooseEmulator | ReadinessAction::TryAnyway => {
-            Some(Route::Task {
-                section: Section::Launch,
-                game: game_id,
-            })
-        }
+        ReadinessAction::Play
+        | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::ChooseEmulator
+        | ReadinessAction::TryAnyway => Some(Route::Task {
+            section: Section::Launch,
+            game: game_id,
+        }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity

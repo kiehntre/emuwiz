@@ -469,3 +469,43 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
     assert_eq!(RULES.len(), core_ram::BINDINGS.len() + 1);
     assert!(rule_for("spectrum-48k-fuse").is_none());
 }
+
+/// Stage B demo defect (2026-12-02): Play with cheats renders this file and
+/// hands it to the canonical cheat launch. Its entries are RetroArch memory
+/// cheats with no code, and the launch must accept them: every entry parses
+/// as selectable, without blocking warnings, and is rendered back enabled
+/// with its fields intact.
+#[test]
+fn every_rendered_cheat_is_a_selectable_retroarch_memory_cheat() {
+    use crate::patch_manager::cht_document::{ChtInstallEntry, parse_cht_text, render_cht_file};
+    let text = render_cht(
+        gb_rule(),
+        &[
+            gb("Level time held", KIND_FREEZE, 0xcfe1, 2),
+            gb("Lives held", KIND_FREEZE, 0xcfe2, 9),
+        ],
+    );
+    let doc = parse_cht_text(&text).unwrap();
+    assert_eq!(doc.entries.len(), 2);
+    for entry in &doc.entries {
+        assert!(entry.is_memory_cheat(), "{entry:?}");
+        assert!(entry.is_selectable(), "{:?}", entry.warnings);
+        assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+    }
+    let back = ChtInstallEntry::from_entry(&doc.entries[0], true).unwrap();
+    let out = render_cht_file(&[back], &[]);
+    for line in [
+        "cheat0_code = \"\"",
+        "cheat0_enable = true",
+        "cheat0_handler = \"1\"",
+        "cheat0_address = \"4065\"",
+        "cheat0_value = \"2\"",
+        "cheat0_memory_search_size = \"3\"",
+        "cheat0_cheat_type = \"1\"",
+    ] {
+        assert!(
+            out.lines().any(|l| l == line),
+            "{line} missing from:\n{out}"
+        );
+    }
+}

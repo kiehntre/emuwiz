@@ -332,6 +332,9 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         .collect()
 }
 
+/// How every cheat launch's refusal begins (retroarch_cheats, library_cheats).
+pub(crate) const CHEAT_LAUNCH_REFUSED: &str = "RetroArch was not started: ";
+
 /// What happened the last time the person pressed Play.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Attempt {
@@ -349,6 +352,9 @@ pub(crate) enum StartFailure {
     ProgramMissing,
     PermissionDenied,
     Refused,
+    /// A cheat launch declined before RetroArch was started (the cheat
+    /// launches all say "RetroArch was not started: <why>"). Nothing ran.
+    CheatsRefused,
     Other,
 }
 
@@ -358,7 +364,9 @@ pub(crate) enum StartFailure {
 /// diagnosis; the UI words it as "may" and keeps the original text in Details.
 /// (Backend evidence gap, see the launch-diagnosis doc.)
 pub(crate) fn classify_start_failure(technical: &str) -> StartFailure {
-    if technical.contains("NotFound") {
+    if technical.starts_with(CHEAT_LAUNCH_REFUSED) {
+        StartFailure::CheatsRefused
+    } else if technical.contains("NotFound") {
         StartFailure::ProgramMissing
     } else if technical.contains("PermissionDenied") {
         StartFailure::PermissionDenied
@@ -372,6 +380,10 @@ pub(crate) fn classify_start_failure(technical: &str) -> StartFailure {
 impl Attempt {
     pub(crate) fn title(&self) -> &'static str {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::CheatsRefused,
+                ..
+            } => "Play with cheats did not start.",
             Self::CouldNotStart { .. } => "The emulator could not be started.",
             Self::EndedQuickly { .. } => "The emulator closed shortly after it was started.",
         }
@@ -380,6 +392,12 @@ impl Attempt {
     /// What EmuWiz actually knows, with no cause implied.
     pub(crate) fn why(&self) -> &'static str {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::CheatsRefused,
+                ..
+            } => {
+                "EmuWiz stopped before starting the game, so nothing ran and nothing was changed. The reason is in Technical details. You can play without cheats."
+            }
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
@@ -404,12 +422,16 @@ impl Attempt {
             StartFailure::Refused => Some(
                 "The error text suggests EmuWiz's final pre-launch check declined to start it. This is a hint, not a confirmed diagnosis.",
             ),
-            StartFailure::Other => None,
+            StartFailure::CheatsRefused | StartFailure::Other => None,
         }
     }
 
     pub(crate) fn fix(&self) -> ReadinessAction {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::CheatsRefused,
+                ..
+            } => ReadinessAction::PlayWithoutCheats,
             Self::CouldNotStart { .. } => ReadinessAction::SetUpEmulator,
             Self::EndedQuickly { .. } => ReadinessAction::OpenActivity,
         }

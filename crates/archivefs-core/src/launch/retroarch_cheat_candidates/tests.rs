@@ -306,3 +306,24 @@ fn a_single_chosen_file_is_bound_by_its_own_real_path() {
     assert_eq!(source.source_path.as_deref(), Some(file.as_path()));
     assert_eq!(source.source_sha256.as_deref().map(str::len), Some(64));
 }
+
+/// Stage B demo defect (2026-12-02): Play with cheats gives the launch a file
+/// of RetroArch memory cheats (handler 1, no code), and every one must
+/// become a candidate; an incomplete one never does.
+#[test]
+fn a_complete_retroarch_memory_cheat_becomes_a_candidate() {
+    let root = tempdir().unwrap();
+    let memory = "cheats = 2\n\
+        cheat0_desc = \"Time stop\"\ncheat0_code = \"\"\ncheat0_enable = \"false\"\n\
+        cheat0_handler = \"1\"\ncheat0_memory_search_size = \"3\"\ncheat0_cheat_type = \"1\"\n\
+        cheat0_value = \"5\"\ncheat0_address = \"65061\"\n\
+        cheat1_desc = \"Broken\"\ncheat1_code = \"\"\ncheat1_enable = \"false\"\n\
+        cheat1_handler = \"1\"\ncheat1_value = \"5\"\n";
+    write(root.path(), "example.cht", memory);
+    let p = preview(&root, exact());
+    let found = retroarch_launch_candidates(&p, &key(&p));
+    let titles: Vec<&str> = found.candidates.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles, ["Time stop"], "{:?}", found.excluded);
+    assert_eq!(found.excluded.len(), 1);
+    assert_eq!(found.excluded[0].reason, CandidateExclusion::Malformed);
+}
