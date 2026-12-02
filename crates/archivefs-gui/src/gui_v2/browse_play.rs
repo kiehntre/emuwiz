@@ -2516,7 +2516,7 @@ mod classic_identity_status_tests {
 #[cfg(test)]
 mod play_wording_tests {
     use super::SELECT_VS_PLAY;
-    use crate::gui_v2::launch_readiness_summary::PLAY_RUNS_THE_CHECK;
+    use crate::gui_v2::launch_readiness_summary::PLAY_WAITS_FOR_CHECKS;
 
     /// Play launches directly now; no hint may still promise a detour through
     /// a readiness page or a confirmation step.
@@ -2524,7 +2524,7 @@ mod play_wording_tests {
     fn play_hints_do_not_describe_the_old_detour() {
         for text in [
             SELECT_VS_PLAY,
-            PLAY_RUNS_THE_CHECK,
+            PLAY_WAITS_FOR_CHECKS,
             crate::gui_v2::surprise_me::PLAY_NOTE,
         ] {
             let lower = text.to_lowercase();

@@ -43,6 +43,7 @@ use super::{
     routes::{Route, Section},
 };
 use crate::emulator_setup::firmware_answers::LaunchAnswer;
+use crate::emulator_setup::media_checks;
 use crate::{
     ArchiveFsApp, DolphinLocalProfilesState, FlycastProfilesState, LoadState,
     Pcsx2FirmwareEvidenceState, Pcsx2LaunchProfilesState, RetroArchProfilesState, app_polling,
@@ -79,6 +80,14 @@ pub(super) struct NativeWorkflows {
     /// The file the launch in progress was started from.
     launch_played: Option<PathBuf>,
     launch_was_active: bool,
+    /// Offers Play for this game whatever its checks say.
+    #[cfg(test)]
+    pub(super) offer_play_for_test: Option<i64>,
+    /// What the readiness checks answer for the drawn pages, in place of
+    /// scanning emulators this test does not have. Play itself still builds
+    /// its own input.
+    #[cfg(test)]
+    pub(super) shown_input_for_test: Option<launch_readiness_page::LaunchReadinessInput>,
     launch_kind: Option<LaunchKind>,
     /// Records each launch in the save-continuity session journal (records
     /// only; never touches a save).
@@ -161,6 +170,29 @@ enum LaunchKind {
     Pcsx2,
     Standalone,
     AmigaWhdLoad,
+}
+
+/// The card's and Play's shared answer when the chosen RetroArch cannot run.
+fn note_retroarch_refusal(
+    summary: &mut launch_readiness_summary::GameReadinessSummary,
+    input: &launch_readiness_page::LaunchReadinessInput,
+) {
+    if let launch_readiness_page::LaunchReadinessInput::Plan {
+        plan, retroarch, ..
+    } = input
+        && let Some(candidate) = launch_readiness_summary::selected_candidate(plan)
+        && matches!(
+            candidate.target,
+            archivefs_core::launch::LaunchTarget::RetroArchCore { .. }
+        )
+        && let Err(refusal) = launch_readiness_page::retroarch_launch_request_checked(
+            plan,
+            candidate,
+            retroarch.as_ref(),
+        )
+    {
+        launch_readiness_summary::note_retroarch_installation_refusal(summary, &refusal);
+    }
 }
 
 fn dat_health_label(state: archivefs_core::dat::sources::DatHealthState) -> &'static str {
@@ -564,6 +596,7 @@ impl NativeWorkflows {
         crate::emulator_setup::zx_snapshot::poll(&context);
         crate::emulator_setup::archive_member::poll(&context);
         crate::emulator_setup::dosbox_folder::poll(&context);
+        crate::emulator_setup::media_checks::poll(&context);
         #[cfg(not(test))]
         let mut app = ArchiveFsApp::new_without_initial_load(context.clone());
         #[cfg(test)]
@@ -593,6 +626,10 @@ impl NativeWorkflows {
             launch_game_at_start: None,
             launch_played: None,
             launch_was_active: false,
+            #[cfg(test)]
+            offer_play_for_test: None,
+            #[cfg(test)]
+            shown_input_for_test: None,
             launch_kind: None,
             session_tracking: Default::default(),
             launch_sequence_mark: archivefs_core::launch::process_log::next_sequence(),
@@ -1039,9 +1076,8 @@ impl NativeWorkflows {
                     && !trial_systems.iter().any(|system| {
                         crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
-                            || archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(
-                                path, system,
-                            )
+                            || crate::emulator_setup::media_checks::cartridge_may_fit(path, system)
+                                != crate::emulator_setup::media_checks::Checked::Known(false)
                             || crate::emulator_setup::archive_member::is_bbc_disc(path, system)
                             || crate::emulator_setup::prepared_media::for_game(path, Some(system))
                                 .is_some()
@@ -1057,10 +1093,10 @@ impl NativeWorkflows {
                 }
                 let folder_hint = crate::emulator_setup::unverified_media::folder_hint(path);
                 if let Some(hint) = folder_hint {
-                    let header_agrees =
-                        archivefs_core::launch::unverified_media::media_system_evidence_cached(
-                            path, hint,
-                        ) == archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees;
+                    let header_agrees = media_checks::system(path, hint)
+                        == media_checks::Checked::Known(
+                            archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees,
+                        );
                     if trial_systems.contains(&hint) && header_agrees {
                         ui.label(format!(
                             "The file's own header says this is a {hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file."
@@ -1317,7 +1353,7 @@ impl NativeWorkflows {
         {
             launch_readiness_summary::note_vita3k_package(&mut summary, &vita);
         }
-        launch_readiness_summary::compact(&summary, self.selected_checksum_pending())
+        self.compact_of(&summary)
     }
 
     /// True when the current selected-evidence state (loading, ready or
@@ -1384,6 +1420,14 @@ impl NativeWorkflows {
         }
     }
 
+    fn selected_checksum_running(&self) -> bool {
+        matches!(
+            &self.app.selected_evidence_ui.selected_evidence_enrichment,
+            crate::selected_evidence_pipeline::SelectedEvidenceEnrichmentState::Loading { path, .. }
+                if self.selected.as_ref() == Some(path)
+        )
+    }
+
     /// Select the game, start (or keep) its read-only readiness check, and
     /// project the current launch input. Owns no readiness facts. `checksum`
     /// also starts the deferred whole-file checksum pass.
@@ -1418,22 +1462,7 @@ impl NativeWorkflows {
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
         }
-        if let launch_readiness_page::LaunchReadinessInput::Plan {
-            plan, retroarch, ..
-        } = &*input
-            && let Some(candidate) = launch_readiness_summary::selected_candidate(plan)
-            && matches!(
-                candidate.target,
-                archivefs_core::launch::LaunchTarget::RetroArchCore { .. }
-            )
-            && let Err(refusal) = launch_readiness_page::retroarch_launch_request_checked(
-                plan,
-                candidate,
-                retroarch.as_ref(),
-            )
-        {
-            launch_readiness_summary::note_retroarch_installation_refusal(&mut summary, &refusal);
-        }
+        note_retroarch_refusal(&mut summary, &input);
         self.note_launch_route(&mut summary, game_id, path, &input, Some(context));
         launch_readiness_summary::note_flatpak_graphics(
             &mut summary,
@@ -1464,9 +1493,14 @@ impl NativeWorkflows {
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
-        if action == ReadinessAction::Play {
+        if action == ReadinessAction::Play && !self.play_offered(game_id) {
+            // Nothing is queued: the Launch page shows the checks, and Play
+            // is pressed again once they pass.
+            self.pending_play = None;
+            self.play_asked = None;
+        } else if action == ReadinessAction::Play {
             // Play launches. The Launch page is only the fallback for a plan
-            // that is still loading, needs an emulator choice, or is blocked.
+            // that needs an emulator choice, is blocked, or changed since.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
@@ -1486,6 +1520,23 @@ impl NativeWorkflows {
             }
         }
         route_for_action(action, game_id)
+    }
+
+    /// Whether the checks for exactly this game, the one selected, have passed,
+    /// so that Play may be pressed. Another game's answer never counts.
+    pub(super) fn play_offered(&self, game_id: i64) -> bool {
+        #[cfg(test)]
+        if self.offer_play_for_test == Some(game_id) {
+            return true;
+        }
+        // Asks for the launch-route answer as the card does (off this
+        // thread), so a page without the card still gets its answer.
+        self.selected_game == Some(game_id)
+            && self
+                .selected
+                .as_deref()
+                .and_then(|path| self.summary_of(game_id, path, Some(&self.context)))
+                .is_some_and(|summary| self.compact_of(&summary).play_enabled)
     }
 
     /// Starts the game through the planner's single safe request, exactly as
@@ -1533,6 +1584,13 @@ impl NativeWorkflows {
                 PlayOutcome::Started
             }
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
+                PlayOutcome::Waiting
+            }
+            // The whole-file check this press asked for has not answered yet.
+            GamerPlayAction::BlockedTyped(blocker)
+                if blocker.kind == launch_readiness_page::GamerBlockerKind::UnknownSystem
+                    && self.selected_checksum_pending() =>
+            {
                 PlayOutcome::Waiting
             }
             GamerPlayAction::BlockedTyped(_) => {
@@ -1636,7 +1694,12 @@ impl NativeWorkflows {
         &self,
         summary: &launch_readiness_summary::GameReadinessSummary,
     ) -> launch_readiness_summary::CompactReadiness {
-        launch_readiness_summary::compact(summary, self.selected_checksum_pending())
+        let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
+        if self.selected_checksum_running() {
+            launch_readiness_summary::compact_while_reading_whole_file(view)
+        } else {
+            view
+        }
     }
 
     /// The current readiness answer for the game on screen, for reading only.
@@ -1644,6 +1707,16 @@ impl NativeWorkflows {
         &self,
         game_id: i64,
         path: &Path,
+    ) -> Option<launch_readiness_summary::GameReadinessSummary> {
+        self.summary_of(game_id, path, None)
+    }
+
+    /// `repaint`: also asks for the launch-route answer when it is missing.
+    fn summary_of(
+        &self,
+        game_id: i64,
+        path: &Path,
+        repaint: Option<&egui::Context>,
     ) -> Option<launch_readiness_summary::GameReadinessSummary> {
         if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return None;
@@ -1659,7 +1732,8 @@ impl NativeWorkflows {
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
         }
-        self.note_launch_route(&mut summary, game_id, path, &input, None);
+        note_retroarch_refusal(&mut summary, &input);
+        self.note_launch_route(&mut summary, game_id, path, &input, repaint);
         launch_readiness_summary::note_flatpak_graphics(
             &mut summary,
             &input,
@@ -4428,6 +4502,7 @@ impl NativeWorkflows {
         // An explicit recheck also forgets any cached MAME answer for this game,
         // and the launch input the pages were drawing.
         crate::arcade_mame_probe::invalidate_path(&path);
+        crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
@@ -4598,6 +4673,10 @@ impl NativeWorkflows {
     /// [`Self::build_launch_input`] in one way only: its BIOS answers may be
     /// ones already held while they are verified again off this thread.
     fn build_shown_launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
+        #[cfg(test)]
+        if let Some(input) = &self.shown_input_for_test {
+            return input.clone();
+        }
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
             LoadState::Loading { previous, .. } => previous.as_deref(),
@@ -4945,16 +5024,19 @@ mod tests {
     }
 
     #[test]
-    fn play_waits_then_falls_back_to_the_launch_page_instead_of_launching_blind() {
+    fn play_before_the_checks_pass_queues_nothing_and_opens_the_launch_page() {
         let mut workflows = NativeWorkflows::new(egui::Context::default());
-        // No selected game / no loaded evidence: Play must not start anything,
-        // must remember the request, and must route to the Launch page.
+        // No selected game / no loaded evidence: Play must not start or queue
+        // anything, and must route to the Launch page, which shows the checks.
         let route =
             workflows.readiness_action_route(&egui::Context::default(), ReadinessAction::Play, 5);
-        assert_eq!(workflows.pending_play.map(|(game, _)| game), Some(5));
+        assert!(!workflows.play_offered(5));
+        assert_eq!(workflows.pending_play, None);
         assert!(matches!(route, Some(Route::Task { game: 5, .. })));
         assert!(!workflows.launch_active());
-        // A different game's pending request is never carried over.
+        // Nor does another game's answer ever offer Play.
+        workflows.selected_game = Some(5);
+        assert!(!workflows.play_offered(6));
         assert_eq!(workflows.try_play(6), PlayOutcome::Waiting);
     }
 
