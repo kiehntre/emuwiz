@@ -1,0 +1,404 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    rom: PathBuf,
+    roots: Snes9xSaveRoots,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let games = root.join("games");
+        fs::create_dir_all(&games).unwrap();
+        let rom = games.join("Game (USA).sfc");
+        fs::write(&rom, b"synthetic-snes-rom").unwrap();
+        fs::create_dir_all(root.join("user-config/snes9x")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let roots = Snes9xSaveRoots {
+            data_dir: root.join("data"),
+            user_config_home: Some(root.join("user-config")),
+        };
+        Self {
+            _temp: temp,
+            root,
+            rom,
+            roots,
+        }
+    }
+
+    fn exe(&self, name: &str) -> PathBuf {
+        self.root.join("bin").join(name)
+    }
+
+    fn games(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.rom.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn private_config(saves: &Snes9xSaves, name: &str) -> String {
+    let (key, value) = &saves.environment[0];
+    assert_eq!(key, "XDG_CONFIG_HOME");
+    fs::read_to_string(PathBuf::from(value).join("snes9x").join(name)).unwrap()
+}
+
+#[test]
+fn gtk_folders_all_point_at_the_games_save_folder_and_the_user_keeps_their_settings() {
+    let f = Fixture::new();
+    let user = f.root.join("user-config/snes9x/snes9x.conf");
+    let original = "[Joypad 0]\nb0 = Keyboard x\n\n[Files]\nSRAMDirectory = \nLastDirectory = /games\n\n[Display]\nFullscreen = true\n";
+    fs::write(&user, original).unwrap();
+
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .expect("GTK needs a private config");
+
+    let config = private_config(&saves, "snes9x.conf");
+    let folder = saves.save_dir.to_str().unwrap();
+    for key in [
+        "SRAMDirectory",
+        "SaveStateDirectory",
+        "CheatDirectory",
+        "PatchDirectory",
+        "ExportDirectory",
+    ] {
+        assert!(
+            config.contains(&format!("{key}=\"{folder}\"")),
+            "{key}: {config}"
+        );
+    }
+    assert_eq!(config.matches("[Files]").count(), 1, "{config}");
+    assert!(!config.contains("LastDirectory"), "{config}");
+    assert!(
+        config.contains("b0 = Keyboard x"),
+        "controls kept: {config}"
+    );
+    assert!(
+        config.contains("Fullscreen = true"),
+        "display kept: {config}"
+    );
+    assert_eq!(
+        fs::read_to_string(&user).unwrap(),
+        original,
+        "user config untouched"
+    );
+    assert!(
+        saves
+            .save_dir
+            .starts_with(f.roots.data_dir.join("snes9x-saves"))
+    );
+    let mode = fs::metadata(&saves.save_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn qt_uses_custom_locations_for_every_folder() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x-qt.conf"),
+        "[Files]\nSRAMLocation=ROMDirectory\n[Sound]\nMute=false\n",
+    )
+    .unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-qt"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    let config = private_config(&saves, "snes9x-qt.conf");
+    assert!(!config.contains("ROMDirectory"), "{config}");
+    let folder = saves.save_dir.to_str().unwrap();
+    for kind in ["SRAM", "State", "Cheat", "Patch", "Export"] {
+        assert!(
+            config.contains(&format!("{kind}Location=Custom")),
+            "{config}"
+        );
+        assert!(
+            config.contains(&format!("{kind}Folder=\"{folder}\"")),
+            "{config}"
+        );
+    }
+    assert!(config.contains("Mute=false"), "{config}");
+}
+
+#[test]
+fn a_portable_qt_copy_is_refused_rather_than_writing_beside_the_game() {
+    let f = Fixture::new();
+    fs::write(f.exe("snes9x-qt.conf"), "").unwrap();
+    let error =
+        prepare_snes9x_saves(&f.exe("snes9x-qt"), &f.rom, "snes:abc", &f.roots).unwrap_err();
+    assert!(error.contains("Nothing was started"), "{error}");
+}
+
+#[test]
+fn the_unix_port_needs_nothing_and_nothing_is_created() {
+    let f = Fixture::new();
+    assert_eq!(
+        prepare_snes9x_saves(&f.exe("snes9x"), &f.rom, "snes:abc", &f.roots),
+        Ok(None)
+    );
+    assert!(!f.roots.data_dir.exists());
+}
+
+#[test]
+fn each_game_has_its_own_save_folder_and_a_missing_user_config_is_fine() {
+    let f = Fixture::new();
+    let a = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:a", &f.roots)
+        .unwrap()
+        .unwrap();
+    let b = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:b", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert_ne!(a.save_dir, b.save_dir);
+    assert!(private_config(&a, "snes9x.conf").contains("SRAMDirectory="));
+}
+
+#[test]
+fn a_save_beside_the_game_is_copied_in_once_and_never_changed() {
+    let f = Fixture::new();
+    let beside = f.rom.with_extension("srm");
+    fs::write(&beside, b"old progress").unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    let copy = saves.save_dir.join("Game (USA).srm");
+    assert_eq!(fs::read(&copy).unwrap(), b"old progress");
+
+    // Newer progress in EmuWiz's folder is never replaced by the old file.
+    fs::write(&copy, b"new progress").unwrap();
+    prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"new progress");
+    assert_eq!(fs::read(&beside).unwrap(), b"old progress");
+}
+
+#[test]
+fn a_symlinked_save_beside_the_game_is_not_followed() {
+    let f = Fixture::new();
+    let elsewhere = f.root.join("elsewhere.srm");
+    fs::write(&elsewhere, b"not this").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.rom.with_extension("srm")).unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert!(!saves.save_dir.join("Game (USA).srm").exists());
+}
+
+#[test]
+fn an_awkward_save_folder_is_refused() {
+    assert!(config_value(Path::new("/data/a,b")).is_err());
+    assert!(config_value(Path::new("/data/a#b")).is_err());
+    assert!(config_value(Path::new("/data/a\"b")).is_err());
+    assert_eq!(
+        config_value(Path::new("/data/My Saves")).unwrap(),
+        "/data/My Saves"
+    );
+}
+
+/// End to end: a fake snes9x-gtk that writes its battery save wherever its
+/// config says leaves the game folder exactly as it was.
+#[test]
+fn a_launched_gtk_snes9x_writes_its_save_into_emuwiz_not_beside_the_game() {
+    let f = Fixture::new();
+    let exe = f.exe("snes9x-gtk");
+    let body = "#!/bin/sh\n\
+        dir=$(sed -n 's/^SRAMDirectory=\"\\(.*\\)\"$/\\1/p' \"$XDG_CONFIG_HOME/snes9x/snes9x.conf\")\n\
+        [ -n \"$dir\" ] || dir=$(dirname \"$1\")\n\
+        name=$(basename \"$1\" .sfc)\n\
+        printf saved > \"$dir/$name.srm\"\n";
+    // Written by a separate process so no descriptor of ours is open on it
+    // when it is executed (ETXTBSY).
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let before = f.games();
+    let command = PreparedProcessCommand {
+        executable: exe,
+        arguments: vec![f.rom.clone().into_os_string()],
+        working_directory: None,
+    };
+    let mut process =
+        crate::launch::snes9x_execution::spawn_snes9x_with(&command, "snes:abc", &f.roots).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while process.poll().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake Snes9x never exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(f.games(), before, "nothing new beside the game");
+    let digest: String = Sha256::digest(b"snes:abc")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let save = f
+        .roots
+        .data_dir
+        .join("snes9x-saves")
+        .join(digest)
+        .join("Game (USA).srm");
+    assert_eq!(fs::read(save).unwrap(), b"saved");
+}
+
+use crate::launch::process_spawn::PreparedProcessCommand;
+
+fn seeded(f: &Fixture) -> (PathBuf, PathBuf) {
+    let beside = f.rom.with_extension("srm");
+    fs::write(&beside, b"v1").unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    (beside, saves.save_dir.join("Game (USA).srm"))
+}
+
+#[test]
+fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    assert_eq!(outside_save_change(&f.rom, "snes:abc", &f.roots), None);
+
+    // Snes9x played on its own: the file beside the game moves on.
+    fs::write(&beside, b"v2 outside").unwrap();
+    fs::write(&inside, b"v2 inside").unwrap();
+    // Launching does not copy it over EmuWiz's save.
+    prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots).unwrap();
+    assert_eq!(fs::read(&inside).unwrap(), b"v2 inside");
+    let change = outside_save_change(&f.rom, "snes:abc", &f.roots).expect("offered");
+    assert_eq!(change.outside, beside);
+    assert_eq!(change.inside, inside);
+
+    // Keep EmuWiz's: not asked again until the file changes again.
+    keep_emuwiz_save(&f.rom, "snes:abc", &f.roots).unwrap();
+    assert_eq!(outside_save_change(&f.rom, "snes:abc", &f.roots), None);
+    assert_eq!(fs::read(&inside).unwrap(), b"v2 inside");
+    fs::write(&beside, b"v3 outside").unwrap();
+    assert!(outside_save_change(&f.rom, "snes:abc", &f.roots).is_some());
+
+    // Use it: EmuWiz's copy is backed up first, the original only read.
+    let backup = use_outside_save(&f.rom, "snes:abc", &f.roots).unwrap();
+    assert_eq!(fs::read(&inside).unwrap(), b"v3 outside");
+    assert_eq!(fs::read(&beside).unwrap(), b"v3 outside");
+    assert!(backup.starts_with(f.roots.data_dir.join("save-backups")));
+    // CHRONOS's backup stores the copy under a safe name beside its record.
+    let kept: Vec<Vec<u8>> = walk(&backup)
+        .into_iter()
+        .map(|p| fs::read(p).unwrap())
+        .filter(|bytes| bytes.as_slice() == b"v2 inside")
+        .collect();
+    assert_eq!(
+        kept,
+        vec![b"v2 inside".to_vec()],
+        "the replaced save was kept"
+    );
+    assert_eq!(outside_save_change(&f.rom, "snes:abc", &f.roots), None);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[test]
+fn settings_changed_during_the_game_are_merged_and_files_never_leak() {
+    let user = "[Display]\nFullscreen = false\nScale = 2\n\n[Joypad 0]\nb0 = Keyboard x\n";
+    let launched = with_files_section(user, Snes9xPort::Gtk, "/emuwiz/saves");
+    assert_eq!(merged_settings(user, &launched, &launched), None);
+
+    let exited = launched
+        .replace("Fullscreen = false", "Fullscreen = true")
+        .replace("b0 = Keyboard x", "b0 = Keyboard z\nb1 = Keyboard c")
+        .replace(
+            "SRAMDirectory=\"/emuwiz/saves\"",
+            "SRAMDirectory=\"/elsewhere\"",
+        )
+        + "\n[Shaders]\nPath = /shaders/crt.glslp\n";
+    // The person changed Scale outside EmuWiz meanwhile; that stays.
+    let now = user.replace("Scale = 2", "Scale = 3");
+    let merged = merged_settings(&now, &launched, &exited).unwrap();
+    assert!(merged.contains("Fullscreen = true"), "{merged}");
+    assert!(merged.contains("Scale = 3"), "{merged}");
+    assert!(merged.contains("b0 = Keyboard z"), "{merged}");
+    assert!(merged.contains("b1 = Keyboard c"), "{merged}");
+    assert!(
+        merged.contains("[Shaders]\nPath = /shaders/crt.glslp"),
+        "{merged}"
+    );
+    assert!(!merged.contains("[Files]"), "{merged}");
+    assert!(
+        !merged.contains("/emuwiz/saves") && !merged.contains("/elsewhere"),
+        "{merged}"
+    );
+    let joypad = merged.find("[Joypad 0]").unwrap();
+    assert!(merged.find("b1 = Keyboard c").unwrap() > joypad, "{merged}");
+}
+
+#[test]
+fn the_write_back_keeps_a_copy_of_the_persons_file_first() {
+    let f = Fixture::new();
+    let user = f.root.join("user-config/snes9x/snes9x.conf");
+    fs::write(&user, "[Display]\nFullscreen = false\n").unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saves.settings.apply(),
+        Ok(0),
+        "nothing changed, nothing written"
+    );
+    let private = fs::read_to_string(&saves.settings.private).unwrap();
+    fs::write(
+        &saves.settings.private,
+        private.replace("Fullscreen = false", "Fullscreen = true"),
+    )
+    .unwrap();
+    assert_eq!(saves.settings.apply(), Ok(1));
+    let text = fs::read_to_string(&user).unwrap();
+    assert!(
+        text.contains("Fullscreen = true") && !text.contains("[Files]"),
+        "{text}"
+    );
+    let backups = walk(&saves.settings.backups);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&backups[0]).unwrap(),
+        "[Display]\nFullscreen = false\n"
+    );
+}
+
+#[test]
+fn an_export_never_overwrites_and_never_writes_into_emuwiz_or_beside_the_game() {
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let folder = f.root.join("exports");
+    let first = export_save(&f.rom, "snes:abc", &f.roots, &folder).unwrap();
+    assert!(first.starts_with(&folder));
+    assert_eq!(fs::read(&first).unwrap(), b"v1");
+    fs::write(&inside, b"v2").unwrap();
+    let second = export_save(&f.rom, "snes:abc", &f.roots, &folder).unwrap();
+    assert_ne!(first, second, "a second export never overwrites the first");
+    assert_eq!(fs::read(&first).unwrap(), b"v1");
+    assert!(export_save(&f.rom, "snes:abc", &f.roots, inside.parent().unwrap()).is_err());
+    assert!(export_save(&f.rom, "snes:abc", &f.roots, f.rom.parent().unwrap()).is_err());
+    assert_eq!(fs::read(&beside).unwrap(), b"v1");
+}
