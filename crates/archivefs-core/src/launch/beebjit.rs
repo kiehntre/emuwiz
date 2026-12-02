@@ -23,7 +23,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -472,61 +472,162 @@ fn command_with(
     }
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+/// EmuWiz's own session folder, opened so every later step works inside it
+/// and nowhere else. A symlink, a folder another user owns, or one others
+/// can read or write is refused: nothing is created in it or removed from it.
+struct SessionDir {
+    path: PathBuf,
+    fd: std::os::fd::OwnedFd,
 }
 
-/// Removes this module's own copies once they are old. beebjit reads the whole
+fn session_dir(path: &Path) -> Result<SessionDir, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let refuse = |why: &str| format!("the BBC Micro session folder {} {why}", path.display());
+    let parent = path.parent().ok_or_else(|| refuse("has no parent"))?;
+    std::fs::create_dir_all(parent).map_err(|e| refuse(&format!("cannot be created: {e}")))?;
+    // Create only the last component, never through a link.
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(refuse(&format!("cannot be created: {e}"))),
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| refuse("has an unusable name"))?;
+    // SAFETY: a valid NUL-terminated path; the result is checked.
+    let raw = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(refuse("is not a folder EmuWiz made (it may be a link)"));
+    }
+    // SAFETY: `raw` is a fresh descriptor this function owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: zeroed stat is a valid out-parameter for fstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor and out-pointer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(refuse("cannot be checked"));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || stat.st_uid != me
+        || stat.st_mode & 0o077 != 0
+    {
+        return Err(refuse("is not private to this user"));
+    }
+    Ok(SessionDir {
+        path: path.to_path_buf(),
+        fd,
+    })
+}
+
+/// Whether `name` is exactly the name [`private_copy`] gives a copy:
+/// `bbc-<16 hex>-<pid>-<nanoseconds>.ssd|dsd`.
+fn is_copy_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".ssd")
+        .or_else(|| name.strip_suffix(".dsd"))
+        .and_then(|rest| rest.strip_prefix("bbc-"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 16
+        && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        && [parts[1], parts[2]]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Removes this module's own copies once they are old: inside the opened
+/// session folder only, never through a link, and only a regular, read-only
+/// file this user owns under a copy's exact name. beebjit reads the whole
 /// disc at start, so a running game does not need its file.
-fn prune(root: &Path, age: Duration) {
-    let Ok(entries) = std::fs::read_dir(root) else {
+fn prune(dir: &SessionDir, age: Duration) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.fd.as_raw_fd())) else {
         return;
     };
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .is_some_and(|n| n.starts_with("bbc-") && (n.ends_with(".ssd") || n.ends_with(".dsd")));
-        let old = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| {
-            m.is_file()
-                && m.modified()
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|e| e > age)
-        });
-        if ours && old {
-            let _ = std::fs::remove_file(entry.path());
+        if !name.to_str().is_some_and(is_copy_name) {
+            continue;
+        }
+        let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+            continue;
+        };
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid directory descriptor, NUL-terminated name, out-pointer.
+        let found = unsafe {
+            libc::fstatat(
+                dir.fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0;
+        let ours = found
+            && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+            && stat.st_uid == me
+            && stat.st_mode & 0o7777 == 0o400
+            && now - stat.st_mtime > age.as_secs() as i64;
+        if ours {
+            // SAFETY: valid directory descriptor and NUL-terminated name.
+            unsafe { libc::unlinkat(dir.fd.as_raw_fd(), c_name.as_ptr(), 0) };
         }
     }
 }
 
-/// Writes the validated bytes to a new read-only file under `root`.
+/// Writes the validated bytes to a new read-only file in EmuWiz's own
+/// session folder under `root`.
 fn private_copy(root: &Path, disc: &Disc) -> Result<PathBuf, String> {
-    private_dir(root)?;
-    prune(root, SESSION_AGE);
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let dir = session_dir(root)?;
+    prune(&dir, SESSION_AGE);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = root.join(format!(
+    let name = format!(
         "bbc-{}-{}-{unique}.{}",
         &disc.sha256[..16],
         std::process::id(),
         disc.kind.extension()
-    ));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o400)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| format!("cannot create the private disc copy: {e}"))?;
+    );
+    let c_name = std::ffi::CString::new(name.as_str()).map_err(|e| e.to_string())?;
+    // SAFETY: valid directory descriptor and NUL-terminated name; the result
+    // is checked.
+    let raw = unsafe {
+        libc::openat(
+            dir.fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o400 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(format!(
+            "cannot create the private disc copy: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw` is a fresh descriptor this function owns.
+    let mut out = unsafe { std::fs::File::from_raw_fd(raw) };
     out.write_all(&disc.bytes)
         .map_err(|e| format!("cannot write the private disc copy: {e}"))?;
-    Ok(path)
+    Ok(dir.path.join(name))
 }
 
 /// Re-reads everything that was checked when Play was offered, then starts the

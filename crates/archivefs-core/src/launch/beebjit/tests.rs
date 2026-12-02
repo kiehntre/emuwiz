@@ -216,22 +216,118 @@ fn the_command_never_makes_the_disc_writable() {
 #[test]
 fn the_private_copy_is_read_only_and_old_ones_go() {
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bbc-sessions");
     let source = zip(&[("a.ssd", &standard())]);
     let before = std::fs::read(source.path()).unwrap();
     let disc = read_disc(source.path()).unwrap();
-    let copy = private_copy(dir.path(), &disc).unwrap();
+    let copy = private_copy(&root, &disc).unwrap();
     assert_eq!(std::fs::read(&copy).unwrap(), disc.bytes);
     assert_eq!(
         std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
         0o400
     );
+    assert_eq!(
+        std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     assert_eq!(std::fs::read(source.path()).unwrap(), before);
-    let other = dir.path().join("keep.ssd");
+    // Not ours: another name, or a copy's name on a file that is not a
+    // read-only copy.
+    let other = root.join("keep.ssd");
     std::fs::write(&other, b"not ours").unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    prune(dir.path(), Duration::from_millis(1));
+    let lookalike = root.join("bbc-0123456789abcdef-1-2.ssd");
+    std::fs::write(&lookalike, b"writable").unwrap();
+    for path in [&copy, &other, &lookalike] {
+        make_old(path);
+    }
+    prune(&session_dir(&root).unwrap(), SESSION_AGE);
     assert!(!copy.exists());
     assert!(other.exists());
+    assert!(lookalike.exists());
+}
+
+/// Sets a file's modification time three days back.
+fn make_old(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as libc::time_t
+        - 3 * 24 * 3600;
+    let times = [
+        libc::timespec {
+            tv_sec: old,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: old,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: valid path and two timespecs.
+    let result = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0);
+}
+
+/// Codex review on #607: a session folder that is a link to another folder
+/// was followed, and old `bbc-*.ssd` files there (the person's own games)
+/// were deleted. A link, or a folder others can use, is now refused: nothing
+/// is created there and nothing is removed.
+#[test]
+fn a_linked_or_shared_session_folder_is_never_used_or_cleaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let games = dir.path().join("games");
+    std::fs::create_dir(&games).unwrap();
+    let personal = games.join("bbc-personal.ssd");
+    std::fs::write(&personal, b"the person's game").unwrap();
+    let copy_named = games.join("bbc-0123456789abcdef-1-2.ssd");
+    std::fs::write(&copy_named, b"also theirs").unwrap();
+    std::fs::set_permissions(&copy_named, std::fs::Permissions::from_mode(0o400)).unwrap();
+    make_old(&personal);
+    make_old(&copy_named);
+    let root = dir.path().join("bbc-sessions");
+    std::os::unix::fs::symlink(&games, &root).unwrap();
+    let disc = read_disc(zip(&[("a.ssd", &standard())]).path()).unwrap();
+    let error = private_copy(&root, &disc).unwrap_err();
+    assert!(error.contains("session folder"), "{error}");
+    assert!(personal.exists() && copy_named.exists(), "nothing removed");
+    assert_eq!(
+        std::fs::read_dir(&games).unwrap().count(),
+        2,
+        "nothing added"
+    );
+
+    // A real folder others can read or write is not private either.
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_copy(&shared, &disc).is_err());
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+}
+
+#[test]
+fn only_the_exact_copy_name_counts_as_ours() {
+    assert!(is_copy_name(
+        "bbc-0123456789abcdef-4242-1733100000000000000.ssd"
+    ));
+    assert!(is_copy_name("bbc-0123456789abcdef-1-2.dsd"));
+    for name in [
+        "bbc-personal.ssd",
+        "bbc-0123456789abcdef-1.ssd",
+        "bbc-0123456789abcdeg-1-2.ssd",
+        "bbc-0123456789abcdef-1-2.uef",
+        "bbc-0123456789abcdef-x-2.ssd",
+    ] {
+        assert!(!is_copy_name(name), "{name}");
+    }
 }
 
 /// What a remembered choice does and does not notice. The choice is bound to
