@@ -2191,6 +2191,106 @@ fn awakening(size: usize, stride: usize) -> Vec<u8> {
     save
 }
 
+fn sml3() -> Vec<u8> {
+    let mut save = vec![0xFF; 0x2000];
+    for slot in 0..3 {
+        save[slot * 0x40..slot * 0x40 + 0x20].fill(0);
+        put(&mut save, slot * 0x40, &[0x19, 0x64, 0x39, 0x57]);
+    }
+    // File 3: course 7, 20 coins, 38 hearts, 5 lives, Bull Wario, one
+    // course cleared.
+    put(&mut save, 0x84, &[7, 0, 0, 0x20, 0x38, 0x05, 2, 1, 0, 1]);
+    let mut save = settle(&games_gb::SUPER_MARIO_LAND_3, save);
+    // The game writes the slot a second time.
+    save.copy_within(0x80..0xA0, 0xA0);
+    save
+}
+
+/// Wario Land II's checksum of `section`, as the game keeps it.
+fn wl2_settle(save: &mut [u8]) {
+    for section in 0..6 {
+        let start = 0x404 + section * 0x200;
+        let end = start + if section % 3 == 0 { 0x33 } else { 0x33 + 0x126 };
+        let sum = save[start..end]
+            .iter()
+            .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+        let place = [0, 2, 4, 1, 3, 5][section];
+        put(save, 1 + place * 2, &sum.to_be_bytes());
+    }
+}
+
+/// Sections 1 and 2 hold the newer (count 2, 45 coins in the stage) and the
+/// older save (count 1, 12 coins); 4 and 5 are their mirrors.
+fn wl2() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    for section in 0..6 {
+        put(
+            &mut save,
+            0x400 + section * 0x200,
+            &[0x19, 0x64, 0x05, 0x07],
+        );
+    }
+    for (section, count, coins) in [(1, 2, 0x45), (2, 1, 0x12)] {
+        let at = 0x400 + section * 0x200;
+        save[at + 7] = count;
+        save[at + 0x13] = coins;
+    }
+    save.copy_within(0x600..0x800, 0xC00);
+    save.copy_within(0x800..0xA00, 0xE00);
+    wl2_settle(&mut save);
+    save
+}
+
+fn wl3() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    put(&mut save, 0x380, b"war3");
+    put(&mut save, 0x384, &[0, 0, 0, 4, 0x00, 0x02]);
+    save.copy_within(0x380..0x3F0, 0xB80);
+    let sum = save[0x384..0x3F0]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    put(&mut save, 0x791, &sum.to_be_bytes());
+    put(&mut save, 0x793, &sum.to_be_bytes());
+    save
+}
+
+fn wl4() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    put(&mut save, 0x100, b"AutoSAVE");
+    put(&mut save, 0x120, &566u32.to_le_bytes());
+    let mut save = settle(&games_gba::WARIO_LAND_4, save);
+    save.copy_within(0x100..0x2E0, 0x300);
+    save
+}
+
+fn johto(game: &'static definition::Definition, money: usize) -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    // "PASS", ended and padded as the game does.
+    put(
+        &mut save,
+        0x200B,
+        &[0x8F, 0x80, 0x92, 0x92, 0x50, 0x50, 0x50, 0x50],
+    );
+    put(&mut save, money, &[0x00, 0x0B, 0xB8]);
+    settle(game, save)
+}
+
+fn gold() -> Vec<u8> {
+    johto(&games_gb::POKEMON_GOLD_SILVER, 0x23DB)
+}
+
+fn crystal() -> Vec<u8> {
+    johto(&games_gb::POKEMON_CRYSTAL, 0x23DC)
+}
+
+/// The SNES game's slots at the start of the Game Boy Advance save.
+fn fantasy_advance() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    put(&mut save, 0, &fantasy());
+    put(&mut save, 0x1F00, b"FINAL FANTASY VI     ADVANCE    ");
+    save
+}
+
 /// The definitions added in stage 2, with a save each.
 fn stage2() -> Vec<(&'static definition::Definition, Vec<u8>)> {
     vec![
@@ -2201,6 +2301,13 @@ fn stage2() -> Vec<(&'static definition::Definition, Vec<u8>)> {
         (&games_gba::ARIA_OF_SORROW, aria()),
         (&games_gb::LINKS_AWAKENING, awakening(0x2000, 0x385)),
         (&games_gb::LINKS_AWAKENING_DX, awakening(0x8000, 0x3AD)),
+        (&games_gb::SUPER_MARIO_LAND_3, sml3()),
+        (&games_gb::WARIO_LAND_II, wl2()),
+        (&games_gb::WARIO_LAND_3, wl3()),
+        (&games_gba::WARIO_LAND_4, wl4()),
+        (&games_gb::POKEMON_GOLD_SILVER, gold()),
+        (&games_gb::POKEMON_CRYSTAL, crystal()),
+        (&games_snes::FINAL_FANTASY_VI_ADVANCE, fantasy_advance()),
     ]
 }
 
@@ -2231,6 +2338,12 @@ fn stage_2_saves_are_recognised_and_edited_only_where_tried() {
         (fantasy(), "file2.gil", "file2.0.mp"),
         (aria(), "file2.gold", "file2.mp"),
         (awakening(0x2000, 0x385), "file2.rupees", "file2.pieces"),
+        (sml3(), "file3.lives", "file3.coins"),
+        (wl3(), "file1.coins", "file1.power"),
+        (wl4(), "file1.money", "file1.medals"),
+        (gold(), "file1.money", "file1.zephyr"),
+        (crystal(), "file1.money", "file1.coins"),
+        (fantasy_advance(), "file2.gil", "file2.0.mp"),
     ] {
         assert!(!gap(save.clone(), seen), "{seen}");
         assert!(gap(save, unseen), "{unseen}");
@@ -2408,4 +2521,182 @@ fn a_slot_rule_finds_used_slots_only_where_every_marker_is() {
     view[0x20] = 0;
     let rule = SlotRule::files(3, 0x10, (0, 0x10)).every(0, b"M");
     assert!(definition::Slots::Rule(rule).find(&view).is_empty());
+}
+
+#[test]
+fn a_release_names_its_regions_by_its_catalogue_name() {
+    use release::{Region::*, regions_of};
+    assert_eq!(
+        regions_of("Donkey Kong Country (USA, Europe) (Rev 2)"),
+        [Usa, Europe]
+    );
+    assert_eq!(
+        regions_of("Legend of Zelda, The - Link's Awakening DX (Germany) (SGB Enhanced)"),
+        [Europe]
+    );
+    assert_eq!(
+        regions_of("Legend of Zelda, The - Oracle of Ages (USA, Australia)"),
+        [Usa]
+    );
+    assert_eq!(
+        regions_of("Wario Land 3 (World) (En,Ja)"),
+        [Usa, Europe, Japan]
+    );
+    // A language list is not a region.
+    assert_eq!(
+        regions_of("Castlevania - Aria of Sorrow (Europe) (En,Fr,De)"),
+        [Europe]
+    );
+    assert!(regions_of("Final Fantasy III (Beta)").is_empty());
+}
+
+/// Every Stage 2 game is edited from USA and European saves alike, or says
+/// it never came out in that region.
+#[test]
+fn stage_2_games_cover_usa_and_europe() {
+    use release::{Coverage, Region};
+    let coverage = release::coverage();
+    for (game, _) in stage2() {
+        let id = game.info().id;
+        let (_, regions) = coverage.iter().find(|(info, _)| info.id == id).unwrap();
+        for (region, standing) in regions {
+            let world = matches!(id, "gb-wario-land-super-mario-land-3" | "gbc-wario-land-3");
+            match (id, region) {
+                ("snes-final-fantasy-vi", Region::Europe) => {
+                    assert_eq!(*standing, Coverage::NotReleased)
+                }
+                ("gba-final-fantasy-vi-advance", Region::Usa) => {
+                    assert_eq!(*standing, Coverage::Listed(release::Support::SameLayout))
+                }
+                (_, Region::Japan) if world => assert_eq!(
+                    *standing,
+                    Coverage::Listed(release::Support::Verified),
+                    "{id}: one World release"
+                ),
+                (_, Region::Usa | Region::Europe) => assert_eq!(
+                    *standing,
+                    Coverage::Listed(release::Support::Verified),
+                    "{id} {region:?}"
+                ),
+                (_, Region::Japan) => assert!(
+                    !matches!(standing, Coverage::Listed(release::Support::Verified)),
+                    "{id}: Japan was not tried in the game"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn wario_land_ii_edits_the_newest_save_and_only_the_copies_alike_with_it() {
+    let game = &games_gb::WARIO_LAND_II;
+    let save = wl2();
+    let fields = game.fields(&save);
+    let coins = fields.iter().find(|f| f.id == "save.stage-coins").unwrap();
+    assert_eq!(coins.value, number(45));
+    let mut edited = save.clone();
+    game.write(&mut edited, "save.stage-coins", &number(999))
+        .unwrap();
+    game.repair(&save, &mut edited);
+    assert_eq!(game.probe(&edited), Probe::Valid);
+    // The newest save and its mirror changed; the older save and its mirror
+    // did not.
+    assert_eq!(edited[0x600..0x800], edited[0xC00..0xE00]);
+    assert_eq!(edited[0x612..0x614], [0x09, 0x99]);
+    assert_eq!(edited[0x800..0xA00], save[0x800..0xA00]);
+    assert_eq!(edited[0xE00..0x1000], save[0xE00..0x1000]);
+    let mut settled = edited.clone();
+    wl2_settle(&mut settled);
+    assert_eq!(settled, edited, "every checksum the game reads is right");
+    // A twin the game left alike follows too.
+    let mut tie = save.clone();
+    tie.copy_within(0x600..0x800, 0x800);
+    tie.copy_within(0x600..0x800, 0xE00);
+    wl2_settle(&mut tie);
+    let mut edited = tie.clone();
+    game.write(&mut edited, "save.stage-coins", &number(7))
+        .unwrap();
+    game.repair(&tie, &mut edited);
+    for at in [0x800, 0xC00, 0xE00] {
+        assert_eq!(edited[at..at + 0x200], edited[0x600..0x800], "{at:#x}");
+    }
+    // A file never saved to (count 0) is not a save.
+    let mut blank = save.clone();
+    for section in 0..6 {
+        blank[0x404 + section * 0x200..0x408 + section * 0x200].fill(0);
+    }
+    wl2_settle(&mut blank);
+    assert_eq!(game.probe(&blank), Probe::No);
+}
+
+#[test]
+fn shared_checksum_rules_cover_tables_gaps_and_inverted_sums() {
+    use definition::Algorithm::*;
+    assert_eq!(Bytes8.of(&[0xF0, 0x20]), [0x10]);
+    assert_eq!(
+        Words32 {
+            start: u32::MAX,
+            invert: false
+        }
+        .of(&[2, 0, 0, 0]),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(
+        Words32 {
+            start: u32::MAX,
+            invert: true
+        }
+        .of(&[2, 0, 0, 0]),
+        (!1u32).to_le_bytes()
+    );
+    // Super Mario Land 3 keeps each slot's checksum in a table at 0xC0.
+    let save = sml3();
+    let sum = save[0x80..0xA0]
+        .iter()
+        .fold(0u8, |sum, b| sum.wrapping_add(*b));
+    assert_eq!(save[0xC2], sum);
+    // Wario Land 4 leaves both of its checksums out of what they cover.
+    let save = wl4();
+    let mut words = save[0x100..0x2E0].to_vec();
+    words[0x10..0x18].fill(0);
+    let sum = words
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .fold(u32::MAX, u32::wrapping_add);
+    assert_eq!(save[0x110..0x114], sum.to_le_bytes());
+    assert_eq!(save[0x114..0x118], (!sum).to_le_bytes());
+}
+
+#[test]
+fn a_japanese_pokemon_save_is_not_read_as_crystal() {
+    // Japanese Gold keeps a shorter name and another after it, where the
+    // other releases pad the name.
+    let mut save = crystal();
+    put(
+        &mut save,
+        0x200B,
+        &[0x2A, 0xB3, 0xB6, 0xB8, 0x50, 0x50, 0xB5, 0xB6, 0xB1],
+    );
+    let sum = save[0x2009..0x2B83]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    put(&mut save, 0x2D0D, &sum.to_le_bytes());
+    assert!(!matches!(
+        games_gb::POKEMON_CRYSTAL.probe(&save),
+        Probe::Valid
+    ));
+    // Gold and Crystal are told apart by where their checksums are.
+    assert_eq!(
+        SaveDocument::open(gold()).unwrap().info().id,
+        "gbc-pokemon-gold-silver"
+    );
+    assert_eq!(
+        SaveDocument::open(crystal()).unwrap().info().id,
+        "gbc-pokemon-crystal"
+    );
+    // The SNES Final Fantasy VI never takes a Game Boy Advance save.
+    assert_eq!(
+        SaveDocument::open(fantasy_advance()).unwrap().info().id,
+        "gba-final-fantasy-vi-advance"
+    );
 }

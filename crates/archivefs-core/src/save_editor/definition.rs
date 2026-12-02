@@ -149,7 +149,7 @@ impl Sum {
         }
     }
 
-    fn ok(&self, view: &[u8]) -> bool {
+    pub(super) fn ok(&self, view: &[u8]) -> bool {
         view[self.at..self.at + self.expected.len()] == self.expected
     }
 }
@@ -191,6 +191,14 @@ pub(super) const fn bcd(bytes: usize) -> Num {
     Num {
         bcd: true,
         ..whole(bytes, false)
+    }
+}
+
+/// `bytes` bytes of decimal digits, highest first.
+pub(super) const fn bcd_be(bytes: usize) -> Num {
+    Num {
+        big: true,
+        ..bcd(bytes)
     }
 }
 
@@ -485,21 +493,38 @@ pub(super) enum Sums {
 /// One stored checksum. Offsets are from the slot's base.
 pub(super) struct SumRule {
     pub name: &'static str,
-    pub at: usize,
+    pub at: SumAt,
     /// The bytes it covers.
     pub over: (usize, usize),
+    /// Bytes inside `over` counted as zero (the checksums themselves).
+    pub gap: (usize, usize),
     pub algorithm: Algorithm,
+}
+
+/// Where a checksum is kept.
+#[derive(Clone, Copy)]
+pub(super) enum SumAt {
+    /// At this offset from the slot's base.
+    Slot(usize),
+    /// In a table of every slot's checksum at `start`, for slots `stride`
+    /// apart from offset 0.
+    Table { start: usize, stride: usize },
 }
 
 /// The checksum algorithms games share. Results are stored little-endian.
 #[derive(Clone, Copy)]
 pub(super) enum Algorithm {
+    /// 8-bit sum of the bytes.
+    Bytes8,
     /// 16-bit sum of the bytes, starting from `start`.
     Bytes16 { start: u16 },
     /// 16-bit sum of little-endian 16-bit words.
     Words16,
     /// The 16-bit sum of the words above, and their exclusive-or below.
     AddXor32,
+    /// 32-bit sum of little-endian 32-bit words, starting from `start`, and
+    /// inverted when `invert`.
+    Words32 { start: u32, invert: bool },
 }
 
 impl Algorithm {
@@ -510,6 +535,14 @@ impl Algorithm {
                 .map(|word| u16::from_le_bytes([word[0], word[1]]))
         };
         match self {
+            Self::Words32 { start, invert } => {
+                let sum = bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                    .fold(start, u32::wrapping_add);
+                if invert { !sum } else { sum }.to_le_bytes().to_vec()
+            }
+            Self::Bytes8 => vec![bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))],
             Self::Bytes16 { start } => bytes
                 .iter()
                 .fold(start, |sum, byte| sum.wrapping_add(u16::from(*byte)))
@@ -538,8 +571,19 @@ impl Sums {
             Self::Rule(rules) => rules
                 .iter()
                 .map(|rule| {
-                    let over = &view[slot.base + rule.over.0..slot.base + rule.over.1];
-                    Sum::new(rule.name, slot.base + rule.at, &rule.algorithm.of(over))
+                    let mut over = view[slot.base + rule.over.0..slot.base + rule.over.1].to_vec();
+                    let gap = (rule.gap.0.max(rule.over.0), rule.gap.1.min(rule.over.1));
+                    if gap.0 < gap.1 {
+                        over[gap.0 - rule.over.0..gap.1 - rule.over.0].fill(0);
+                    }
+                    let expected = rule.algorithm.of(&over);
+                    let at = match rule.at {
+                        SumAt::Slot(at) => slot.base + at,
+                        SumAt::Table { start, stride } => {
+                            start + slot.base / stride * expected.len()
+                        }
+                    };
+                    Sum::new(rule.name, at, &expected)
                 })
                 .collect(),
             Self::Custom(sums) => sums(view, slot),
@@ -552,18 +596,20 @@ pub(super) enum Copies {
     None,
     /// The whole slot again, `offset` bytes after it.
     Whole(usize),
-    Custom(fn(&Slot) -> Vec<Copy>),
+    /// Given the save as it was before the edit, so a rule may follow a copy
+    /// only where it is alike.
+    Custom(fn(&[u8], &Slot) -> Vec<Copy>),
 }
 
 impl Copies {
-    pub(super) fn of(&self, slot: &Slot) -> Vec<Copy> {
+    pub(super) fn of(&self, view: &[u8], slot: &Slot) -> Vec<Copy> {
         match self {
             Self::None => Vec::new(),
             Self::Whole(offset) => vec![Copy {
                 from: slot.range.clone(),
                 to: slot.range.start + offset,
             }],
-            Self::Custom(copies) => copies(slot),
+            Self::Custom(copies) => copies(view, slot),
         }
     }
 }
@@ -595,7 +641,7 @@ impl Definition {
 
     /// Whether the game would put this slot right from its second copy.
     fn copy_is_good(&self, view: &[u8], slot: &Slot) -> bool {
-        let copies = self.copies.of(slot);
+        let copies = self.copies.of(view, slot);
         if copies.is_empty() {
             return false;
         }
@@ -799,13 +845,18 @@ impl SaveFormat for Definition {
             }
             // The parts of a second copy belong together (a header holds the
             // checksum of its data), so all of them follow or none does.
-            let copies = self.copies.of(slot);
+            let copies = self.copies.of(&before.view, slot);
             let matched = copies.iter().all(|copy| {
                 before.view[copy.from.clone()] == before.view[copy.to..copy.to + copy.from.len()]
             });
             if matched {
                 for copy in copies {
                     view.copy_within(copy.from, copy.to);
+                }
+                // A copy whose checksum is kept apart (in a table) gets it
+                // now that its bytes are the slot's again.
+                for sum in self.sums.of(&view, slot) {
+                    put(&mut view, sum.at, &sum.expected);
                 }
             }
         }
@@ -821,7 +872,7 @@ impl SaveFormat for Definition {
             for sum in self.sums.of(&found.view, slot) {
                 ranges.push(sum.at..sum.at + sum.expected.len());
             }
-            for copy in self.copies.of(slot) {
+            for copy in self.copies.of(&found.view, slot) {
                 ranges.push(copy.to..copy.to + copy.from.len());
             }
             ranges

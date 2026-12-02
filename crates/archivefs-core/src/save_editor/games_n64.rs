@@ -160,7 +160,7 @@ pub(super) static SUPER_MARIO_64: Definition = Definition {
     store: Store::N64Eeprom,
     slots: Slots::Custom(sm64_slots),
     sums: Sums::Custom(sm64_sums),
-    copies: Copies::Custom(sm64_copies),
+    copies: Copies::Custom(|_, slot| sm64_copies(slot)),
     sane: any_values,
     refuse: never_refused,
     marker_is_proof: true,
@@ -253,7 +253,7 @@ pub(super) static MARIO_KART_64: Definition = Definition {
     store: Store::N64Eeprom,
     slots: Slots::Custom(mk64_slots),
     sums: Sums::Custom(|view, _| vec![Sum::new("cups", 0x186, &mk64_cups(view))]),
-    copies: Copies::Custom(|_| {
+    copies: Copies::Custom(|_, _| {
         vec![Copy {
             from: 0x180..0x188,
             to: 0x1F8,
@@ -688,7 +688,7 @@ pub(super) static OCARINA_OF_TIME: Definition = Definition {
     store: Store::N64Sram,
     slots: Slots::Custom(oot_slots),
     sums: Sums::Custom(oot_sums),
-    copies: Copies::Custom(|slot| {
+    copies: Copies::Custom(|_, slot| {
         vec![Copy {
             from: slot.range.clone(),
             to: slot.range.start + OOT_COPY,
@@ -1307,7 +1307,7 @@ pub(super) static MAJORAS_MASK: Definition = Definition {
         let sum = byte_sum(&view[slot.base..slot.base + 0x100A]);
         vec![Sum::new("checksum", slot.base + 0x100A, &sum.to_be_bytes())]
     }),
-    copies: Copies::Custom(|slot| {
+    copies: Copies::Custom(|_, slot| {
         vec![Copy {
             from: slot.range.clone(),
             to: slot.range.start + MM_COPY,

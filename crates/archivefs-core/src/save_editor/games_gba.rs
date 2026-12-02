@@ -80,7 +80,7 @@ pub(super) static MINISH_CAP: Definition = Definition {
     store: Store::Swapped8(0x2000),
     slots: Slots::Custom(minish_slots),
     sums: Sums::Custom(minish_sums),
-    copies: Copies::Custom(minish_copies),
+    copies: Copies::Custom(|_, slot| minish_copies(slot)),
     sane: |view, slot| {
         let (max, now) = (view[slot.base + 0x12B], view[slot.base + 0x12A]);
         max.is_multiple_of(8) && (8..=160).contains(&max) && now <= max
@@ -615,7 +615,7 @@ fn aria_sane(view: &[u8], slot: &Slot) -> bool {
 
 pub(super) static ARIA_OF_SORROW: Definition = Definition {
     partly: (&[], ""),
-    // Gold and HP were seen in the game (USA) after an edit.
+    // Gold and HP were seen in the game (USA and Europe) after an edit.
     unseen: &["file*.mp"],
     info: FormatInfo {
         id: "gba-aria-of-sorrow",
@@ -668,7 +668,7 @@ pub(super) static ARIA_OF_SORROW: Definition = Definition {
             Code::Cart("A2CE", 0),
             "Castlevania - Aria of Sorrow (USA)",
         ),
-        untested(
+        tested(
             "europe",
             "Europe",
             Code::Cart("A2CP", 0),
@@ -679,6 +679,78 @@ pub(super) static ARIA_OF_SORROW: Definition = Definition {
             "Japan",
             Code::Cart("A2CJ", 0),
             "Castlevania - Akatsuki no Minuet (Japan)",
+        ),
+    ],
+};
+
+// --- Wario Land 4 --------------------------------------------------------------
+
+/// Two slots 0x400 apart; a used one says "AutoSAVE" at 0x100. Each has a
+/// second area 0x200 later that the game may leave older.
+const WL4_SUMS: Sums = Sums::Rule(&[
+    SumRule {
+        name: "checksum",
+        at: SumAt::Slot(0x110),
+        over: (0x100, 0x2E0),
+        gap: (0x110, 0x118),
+        algorithm: Algorithm::Words32 {
+            start: u32::MAX,
+            invert: false,
+        },
+    },
+    SumRule {
+        name: "inverse checksum",
+        at: SumAt::Slot(0x114),
+        over: (0x100, 0x2E0),
+        gap: (0x110, 0x118),
+        algorithm: Algorithm::Words32 {
+            start: u32::MAX,
+            invert: true,
+        },
+    },
+]);
+
+pub(super) static WARIO_LAND_4: Definition = Definition {
+    partly: (&[], ""),
+    // Money was seen in the game after an edit.
+    unseen: &["file*.medals"],
+    info: FormatInfo {
+        id: "gba-wario-land-4",
+        game: "Wario Land 4",
+        platform: "Game Boy Advance",
+        notes: "Money and medals. Levels, treasures and the story are not changed.",
+    },
+    store: Store::Plain(0x8000),
+    slots: Slots::Rule(SlotRule::files(2, 0x400, (0x100, 0x2E0)).marker(0x100, b"AutoSAVE")),
+    sums: WL4_SUMS,
+    copies: Copies::Whole(0x200),
+    sane: |view, slot| {
+        U32.get(view, slot.base + 0x120) <= 99_999
+            && U16.get(view, slot.base + 0x11C) <= 999
+            && U8.get(view, slot.base + 0x118) <= 2
+    },
+    refuse: never_refused,
+    marker_is_proof: false,
+    groups: &[group(
+        "Wario",
+        &[
+            item("money", "Money (tens)", 0x120, U32, Kind::Number(0, 99_999)),
+            count("medals", "Medals", 0x11C, U16, 999),
+            item("difficulty", "Difficulty", 0x118, U8, Kind::Shown),
+        ],
+    )],
+    releases: &[
+        tested(
+            "usa",
+            "USA and Europe",
+            Code::Cart("AWAE", 0),
+            "Wario Land 4 (USA, Europe)",
+        ),
+        untested(
+            "japan",
+            "Japan (Wario Land Advance)",
+            Code::Cart("AWAJ", 0),
+            "Wario Land Advance - Youki no Otakara (Japan)",
         ),
     ],
 };

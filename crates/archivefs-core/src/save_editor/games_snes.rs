@@ -5,7 +5,7 @@
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
 use super::definition::*;
-use super::release::{Code, loaded, tested, untested};
+use super::release::{Code, loaded, same_layout, tested, untested};
 use super::{FormatInfo, u16le};
 
 // --- Super Metroid --------------------------------------------------------
@@ -423,7 +423,7 @@ const DKC_UNSEEN: &[&str] = &[
 
 pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
     partly: (&[], ""),
-    // A bonus room found was seen in the game (USA), with its completion
+    // A bonus room found was seen in the game (USA and Europe), with its completion
     // count; clearing a level was not.
     unseen: DKC_UNSEEN,
     info: FormatInfo {
@@ -437,8 +437,9 @@ pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
     slots: Slots::Custom(dkc_slots),
     sums: Sums::Rule(&[SumRule {
         name: "checksum",
-        at: 8,
+        at: SumAt::Slot(8),
         over: (0xC, 0x11E),
+        gap: (0, 0),
         algorithm: Algorithm::AddXor32,
     }]),
     copies: Copies::None,
@@ -850,12 +851,41 @@ pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
             ],
         ),
     ],
-    releases: &[tested(
-        "usa",
-        "USA",
-        Code::Snes(0xEF80),
-        "Donkey Kong Country (USA)",
-    )],
+    // Europe was tried in the game too; the later revisions' own saves pass
+    // every check here.
+    releases: &[
+        tested(
+            "usa",
+            "USA",
+            Code::Snes(0xEF80),
+            "Donkey Kong Country (USA)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Snes(0xA109),
+            "Donkey Kong Country (Europe) (En,Fr,De)",
+        ),
+        same_layout(
+            "usa-later",
+            "USA (Rev 1 and 2)",
+            Code::Snes(0xD17C),
+            "Donkey Kong Country (USA) (Rev 1)",
+        )
+        .also(&[(Code::Snes(0x2BCC), "Donkey Kong Country (USA) (Rev 2)")]),
+        same_layout(
+            "europe-rev1",
+            "Europe (Rev 1)",
+            Code::Snes(0x53B7),
+            "Donkey Kong Country (Europe) (En,Fr,De) (Rev 1)",
+        ),
+        untested(
+            "japan",
+            "Japan (Super Donkey Kong)",
+            Code::Snes(0x0C17),
+            "Super Donkey Kong (Japan)",
+        ),
+    ],
 };
 
 // --- Final Fantasy VI ------------------------------------------------------
@@ -922,6 +952,68 @@ fn ff6_within<const NOW: usize>(view: &mut [u8], base: usize) {
     U16.set(view, base + NOW, now);
 }
 
+/// The slots, checksums and values the SNES game and the Game Boy Advance
+/// version share.
+const FF6_GROUPS: &[Group] = &[
+    group("Party", &[count("gil", "Gil", 0x260, U24, 9_999_999)]),
+    Group {
+        title: "",
+        entries: &[
+            "Member 1",
+            "Member 2",
+            "Member 3",
+            "Member 4",
+            "Member 5",
+            "Member 6",
+            "Member 7",
+            "Member 8",
+            "Member 9",
+            "Member 10",
+            "Member 11",
+            "Member 12",
+            "Member 13",
+            "Member 14",
+        ],
+        stride: FF6_CHARACTER,
+        present: |view, slot, who| ff6_there(view, slot.base, who),
+        items: &[
+            item(
+                "max-hp",
+                "HP capacity",
+                0xB,
+                FF6_CAPACITY,
+                Kind::Number(1, 9999),
+            )
+            .then(ff6_within::<9>),
+            // A wounded member has no HP until healed in the game.
+            item("hp", "HP now", 9, U16, Kind::Limited(1, ff6_hp_limit)),
+            item(
+                "max-mp",
+                "MP capacity",
+                0xF,
+                FF6_CAPACITY,
+                Kind::Number(0, 999),
+            )
+            .then(ff6_within::<0xD>),
+            item(
+                "mp",
+                "MP now",
+                0xD,
+                U16,
+                Kind::Limited(0, |view, base| FF6_CAPACITY.get(view, base + 0xF)),
+            ),
+        ],
+    },
+];
+
+const FF6_SUMS: Sums = Sums::Rule(&[SumRule {
+    name: "checksum",
+    at: SumAt::Slot(0x9FE),
+    over: (0, 0x9FE),
+    gap: (0, 0),
+    algorithm: Algorithm::Bytes16 { start: 0 },
+}]);
+
 pub(super) static FINAL_FANTASY_VI: Definition = Definition {
     partly: (&[], ""),
     // Gil and HP capacity were seen in the game (USA) after an edit.
@@ -938,71 +1030,80 @@ pub(super) static FINAL_FANTASY_VI: Definition = Definition {
     // The file has no name in it: a slot was used when its checksum is not
     // zero, and the release says which game it is.
     slots: Slots::Rule(SlotRule::files(3, 0xA00, (0, 0xA00)).used(0x9FE, U16)),
-    sums: Sums::Rule(&[SumRule {
-        name: "checksum",
-        at: 0x9FE,
-        over: (0, 0x9FE),
-        algorithm: Algorithm::Bytes16 { start: 0 },
-    }]),
+    sums: FF6_SUMS,
     copies: Copies::None,
     sane: ff6_sane,
     refuse: never_refused,
     marker_is_proof: false,
-    groups: &[
-        group("Party", &[count("gil", "Gil", 0x260, U24, 9_999_999)]),
-        Group {
-            title: "",
-            entries: &[
-                "Member 1",
-                "Member 2",
-                "Member 3",
-                "Member 4",
-                "Member 5",
-                "Member 6",
-                "Member 7",
-                "Member 8",
-                "Member 9",
-                "Member 10",
-                "Member 11",
-                "Member 12",
-                "Member 13",
-                "Member 14",
-            ],
-            stride: FF6_CHARACTER,
-            present: |view, slot, who| ff6_there(view, slot.base, who),
-            items: &[
-                item(
-                    "max-hp",
-                    "HP capacity",
-                    0xB,
-                    FF6_CAPACITY,
-                    Kind::Number(1, 9999),
-                )
-                .then(ff6_within::<9>),
-                // A wounded member has no HP until healed in the game.
-                item("hp", "HP now", 9, U16, Kind::Limited(1, ff6_hp_limit)),
-                item(
-                    "max-mp",
-                    "MP capacity",
-                    0xF,
-                    FF6_CAPACITY,
-                    Kind::Number(0, 999),
-                )
-                .then(ff6_within::<0xD>),
-                item(
-                    "mp",
-                    "MP now",
-                    0xD,
-                    U16,
-                    Kind::Limited(0, |view, base| FF6_CAPACITY.get(view, base + 0xF)),
-                ),
-            ],
-        },
+    groups: FF6_GROUPS,
+    // Never sold in Europe on the SNES.
+    releases: &[
+        tested(
+            "usa",
+            "USA (Final Fantasy III)",
+            Code::Snes(0x5F32),
+            "Final Fantasy III (USA)",
+        ),
+        same_layout(
+            "usa-rev1",
+            "USA (Final Fantasy III, Rev 1)",
+            Code::Snes(0x8A60),
+            "Final Fantasy III (USA) (Rev 1)",
+        ),
+        untested(
+            "japan",
+            "Japan",
+            Code::Snes(0xA172),
+            "Final Fantasy VI (Japan)",
+        ),
     ],
-    releases: &[tested(
-        "usa",
-        "USA (Final Fantasy III)",
-        Code::Snes(0x5F32),
-        "Final Fantasy III (USA)",
-    )],
+};
+
+/// Final Fantasy VI Advance keeps the SNES game's three slots at the start
+/// of its save, and its own records (espers, bestiary) after them, which
+/// are not changed.
+pub(super) static FINAL_FANTASY_VI_ADVANCE: Definition = Definition {
+    partly: (&[], ""),
+    // Gil and HP capacity were seen in the game (Europe) after an edit; the
+    // USA release's own saves pass every check here.
+    unseen: &["file*.*.hp", "file*.*.mp", "file*.*.max-mp"],
+    info: FormatInfo {
+        id: "gba-final-fantasy-vi-advance",
+        game: "Final Fantasy VI Advance",
+        platform: "Game Boy Advance",
+        notes: "Money, and the HP and MP of the party, as in the SNES game. Levels, equipment, \
+                items, magic, espers and the story are not changed.",
+    },
+    store: Store::Plain(0x8000),
+    slots: Slots::Rule(
+        SlotRule::files(3, 0xA00, (0, 0xA00))
+            .file_marker(0x1F00, b"FINAL FANTASY VI     ADVANCE    ")
+            .used(0x9FE, U16),
+    ),
+    sums: FF6_SUMS,
+    copies: Copies::None,
+    sane: ff6_sane,
+    refuse: never_refused,
+    marker_is_proof: false,
+    groups: FF6_GROUPS,
+    releases: &[
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("BZ6P", 0),
+            "Final Fantasy VI Advance (Europe) (En,Fr,De,Es,It)",
+        ),
+        same_layout(
+            "usa",
+            "USA",
+            Code::Cart("BZ6E", 0),
+            "Final Fantasy VI Advance (USA)",
+        ),
+        untested(
+            "japan",
+            "Japan",
+            Code::Cart("BZ6J", 0),
+            "Final Fantasy VI Advance (Japan)",
+        ),
+    ],
 };
