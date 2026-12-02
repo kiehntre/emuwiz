@@ -1340,6 +1340,7 @@ impl super::App {
         // than listing them.
         let database_busy = self.load_job.is_some()
             || self.tools.database.upgrading()
+            || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
         if self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
