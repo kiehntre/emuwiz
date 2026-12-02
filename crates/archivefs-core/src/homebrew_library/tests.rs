@@ -501,3 +501,23 @@ fn a_file_that_appears_at_the_passing_name_is_never_replaced() {
         "the game is still listed"
     );
 }
+
+#[test]
+fn an_identical_file_someone_else_put_there_is_not_taken_over() {
+    let w = world(synthetic_media::nes_ines());
+    let folder = w.paths.games().join("nes");
+    fs::create_dir_all(&folder).unwrap();
+    let theirs = folder.join("Concentration Room b.nes");
+    fs::write(&theirs, synthetic_media::nes_ines()).unwrap();
+    let path = w.import().unwrap().receipt.path;
+    assert_ne!(path, theirs, "a name of its own");
+    assert!(
+        remove(&w.paths, &w.target, &theirs).is_err(),
+        "not EmuWiz's file"
+    );
+    assert_eq!(fs::read(&theirs).unwrap(), synthetic_media::nes_ines());
+    // A second download of the same game reuses only EmuWiz's own copy.
+    assert_eq!(w.import().unwrap().receipt.path, path);
+    remove(&w.paths, &w.target, &path).unwrap();
+    assert!(theirs.is_file(), "still where its owner put it");
+}

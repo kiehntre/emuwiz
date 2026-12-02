@@ -207,7 +207,13 @@ pub fn import(
     let paths = paths.prepared()?;
     let mut receipts = load_reconciled(&paths)?;
     let downloaded = download(approved, backend, &paths.downloads())?;
-    let published = publish(&paths, &downloaded.path, approved, &details.title);
+    let published = publish(
+        &paths,
+        &downloaded.path,
+        approved,
+        &details.title,
+        &receipts,
+    );
     // EmuWiz's own temporary copy; the library folder holds the game now.
     let _ = fs::remove_file(&downloaded.path);
     let (path, format) = published?;
@@ -640,6 +646,7 @@ fn publish(
     downloaded: &Path,
     approved: &ApprovedDownload,
     title: &str,
+    receipts: &Receipts,
 ) -> Result<(PathBuf, RomFormat), String> {
     let mut bytes = Vec::new();
     fs::File::open(downloaded)
@@ -661,15 +668,26 @@ fn publish(
     }
     let digest = hex(&Sha256::digest(&bytes));
     let stem = file_stem(title);
-    for name in [
-        format!("{stem}.{}", format.extension),
-        format!("{stem} ({}).{}", &digest[..8], format.extension),
-    ] {
+    // Equal content is not ownership: only a file EmuWiz already holds a
+    // receipt for is reused. Anything else keeps its name.
+    let ours = |path: &Path| {
+        receipts
+            .receipts
+            .iter()
+            .any(|r| r.path == path && r.removed_to.is_none() && !r.removing)
+    };
+    let names = [format!("{stem}.{}", format.extension)]
+        .into_iter()
+        .chain((1..100).map(|n| match n {
+            1 => format!("{stem} ({}).{}", &digest[..8], format.extension),
+            n => format!("{stem} ({}-{n}).{}", &digest[..8], format.extension),
+        }));
+    for name in names {
         let path = folder.join(name);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
-                // The very same file is already here: nothing to write.
-                if metadata.file_type().is_file() && sha256(&path)? == digest {
+                // EmuWiz's own copy of the very same file: nothing to write.
+                if ours(&path) && metadata.file_type().is_file() && sha256(&path)? == digest {
                     return Ok((path, format));
                 }
             }
