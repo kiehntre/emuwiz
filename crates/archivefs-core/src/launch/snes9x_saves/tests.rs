@@ -390,15 +390,141 @@ fn the_write_back_keeps_a_copy_of_the_persons_file_first() {
 fn an_export_never_overwrites_and_never_writes_into_emuwiz_or_beside_the_game() {
     let f = Fixture::new();
     let (beside, inside) = seeded(&f);
+    fs::write(inside.with_extension("003"), gz_state()).unwrap();
     let folder = f.root.join("exports");
     let first = export_save(&f.rom, "snes:abc", &f.roots, &folder).unwrap();
     assert!(first.starts_with(&folder));
-    assert_eq!(fs::read(&first).unwrap(), b"v1");
+    assert_eq!(fs::read(first.join("Game (USA).srm")).unwrap(), b"v1");
+    assert_eq!(
+        fs::read(first.join("Game (USA).003")).unwrap(),
+        gz_state(),
+        "a state keeps its slot number"
+    );
     fs::write(&inside, b"v2").unwrap();
     let second = export_save(&f.rom, "snes:abc", &f.roots, &folder).unwrap();
     assert_ne!(first, second, "a second export never overwrites the first");
-    assert_eq!(fs::read(&first).unwrap(), b"v1");
+    assert_eq!(fs::read(first.join("Game (USA).srm")).unwrap(), b"v1");
     assert!(export_save(&f.rom, "snes:abc", &f.roots, inside.parent().unwrap()).is_err());
     assert!(export_save(&f.rom, "snes:abc", &f.roots, f.rom.parent().unwrap()).is_err());
     assert_eq!(fs::read(&beside).unwrap(), b"v1");
+}
+
+fn gz_state() -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(b"#!s9xsnp:0011\nNAM:000019:Game (USA).sfc\n")
+        .unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn snes9x_states_are_recognised_plain_or_compressed_and_nothing_else_is() {
+    assert_eq!(snes9x_state_level(&gz_state()), StateLevel::Unknown);
+    assert_eq!(snes9x_state_level(b"#!s9xsnp:0011\n"), StateLevel::Unknown);
+    for other in [
+        &b"PK\x03\x04zip"[..],
+        b"",
+        b"#!s9x",
+        &[0x1f, 0x8b, 0, 0][..],
+    ] {
+        assert!(matches!(
+            snes9x_state_level(other),
+            StateLevel::Incompatible(_)
+        ));
+    }
+}
+
+#[test]
+fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
+    let f = Fixture::new();
+    let (_beside, inside) = seeded(&f);
+    let games = f.rom.parent().unwrap();
+    let state = gz_state();
+    fs::write(games.join("Game (USA).000"), &state).unwrap();
+    fs::write(games.join("Game (USA).007"), &state).unwrap();
+    fs::write(games.join("Game (USA).004"), b"not a state").unwrap();
+    fs::write(games.join("Game (USA).undo"), &state).unwrap();
+    fs::write(games.join("Game (USA).cht"), b"cheat\n").unwrap();
+    let originals: Vec<_> = walk(games)
+        .into_iter()
+        .map(|p| (fs::read(&p).unwrap(), p))
+        .collect();
+
+    let items = beside_game_items(&f.rom, "snes:abc", &f.roots);
+    let kinds: Vec<_> = items.iter().map(|item| item.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            BesideKind::State(0),
+            BesideKind::State(4),
+            BesideKind::State(7)
+        ],
+        "the battery save was copied in at launch; states wait"
+    );
+    assert!(items.iter().all(|item| !item.replaces));
+    assert!(items[1].incompatible.is_some());
+    assert!(
+        fs::symlink_metadata(inside.with_extension("000")).is_err(),
+        "nothing is imported until chosen"
+    );
+    let notes = beside_game_notes(&f.rom);
+    assert!(notes.undo.is_some() && notes.cheats.is_some());
+
+    // Imported into the same slot; an incompatible one is refused.
+    assert_eq!(
+        use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).000"),
+        Ok(None)
+    );
+    assert_eq!(fs::read(inside.with_extension("000")).unwrap(), state);
+    assert!(use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).004").is_err());
+    assert!(fs::symlink_metadata(inside.with_extension("004")).is_err());
+    // Left out: not asked again until it changes.
+    keep_emuwiz_item(&f.rom, "snes:abc", &f.roots, "Game (USA).007").unwrap();
+    keep_emuwiz_item(&f.rom, "snes:abc", &f.roots, "Game (USA).004").unwrap();
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+    // Only this game's save names are accepted.
+    assert!(use_beside_item(&f.rom, "snes:abc", &f.roots, "../x.000").is_err());
+    assert!(keep_emuwiz_item(&f.rom, "snes:abc", &f.roots, "Other.srm").is_err());
+
+    // A changed slot that EmuWiz also has: a conflict, EmuWiz's kept first.
+    fs::write(inside.with_extension("007"), b"#!s9xsnp:emuwiz").unwrap();
+    fs::write(games.join("Game (USA).007"), b"#!s9xsnp:outside newer").unwrap();
+    let items = beside_game_items(&f.rom, "snes:abc", &f.roots);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].replaces && items[0].inside_modified_unix.is_some());
+    let kept = use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).007")
+        .unwrap()
+        .expect("EmuWiz's state was kept first");
+    assert!(
+        walk(&kept)
+            .iter()
+            .any(|p| fs::read(p).unwrap() == b"#!s9xsnp:emuwiz")
+    );
+    assert_eq!(
+        fs::read(inside.with_extension("007")).unwrap(),
+        b"#!s9xsnp:outside newer"
+    );
+    for (bytes, path) in originals {
+        if path.extension().is_some_and(|e| e == "007") {
+            continue;
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "{} unchanged",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn a_linked_state_beside_the_game_is_not_followed() {
+    let f = Fixture::new();
+    seeded(&f);
+    let elsewhere = f.root.join("elsewhere.000");
+    fs::write(&elsewhere, gz_state()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.rom.parent().unwrap().join("Game (USA).002")).unwrap();
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+    assert!(use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).002").is_err());
 }

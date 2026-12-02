@@ -1,26 +1,27 @@
-//! Play stops to ask which save to use when the save beside the game moved on
-//! since EmuWiz copied it in (Snes9x started on its own). Nothing is chosen
-//! or overwritten without the person; without a conflict Play is unchanged.
+//! Play stops to ask when saves beside the game wait for a choice: a battery
+//! save that changed since EmuWiz copied it in (Snes9x started on its own),
+//! or Snes9x save states EmuWiz has not imported. Nothing is chosen, copied
+//! or overwritten without the person; without such saves Play is unchanged.
 //!
 //! The check runs off the drawing thread once per press. The question is an
 //! `egui::Modal` (the pad shell keeps controller focus inside it) drawn from
-//! `poll` on whatever page is open. The answers are the Launch page's own:
-//! [`use_outside_save`] keeps EmuWiz's save first (restored, with Undo, from
-//! the Saves page), [`keep_emuwiz_save`] copies nothing. After either, the waiting Play
-//! goes on and the game starts; Cancel drops the Play.
+//! `poll` on whatever page is open, with the Launch page's own rows and
+//! answers ([`launch_readiness_page::snes9x`]): using a save beside the game
+//! keeps EmuWiz's first (put back from the Saves page); keeping EmuWiz's or
+//! leaving a state out copies nothing. Once every save is answered the
+//! waiting Play goes on and the game starts; Cancel drops the Play.
 
 use super::*;
-use archivefs_core::launch::snes9x_saves::{
-    OutsideChange, Snes9xSaveRoots, keep_emuwiz_save, outside_save_change, use_outside_save,
-};
+use crate::launch_readiness_page::snes9x::{BesideAnswer, answer_beside, show_beside_items};
+use archivefs_core::launch::snes9x_saves::{BesideItem, Snes9xSaveRoots, beside_game_items};
 
-/// A Play waiting for the person's answer.
+/// A Play waiting for the person's answers.
 pub(super) struct SaveChoice {
     game_id: i64,
     asked: std::time::Instant,
     rom: PathBuf,
     key: String,
-    change: OutsideChange,
+    items: Vec<BesideItem>,
     focused: bool,
     failure: Option<String>,
 }
@@ -30,16 +31,10 @@ pub(super) enum SaveCheck {
     Running(
         i64,
         std::time::Instant,
-        std::sync::mpsc::Receiver<Option<OutsideChange>>,
+        std::sync::mpsc::Receiver<Vec<BesideItem>>,
     ),
-    /// Nothing to ask (or answered) for this press: Play goes on.
+    /// Nothing to ask (or all answered) for this press: Play goes on.
     Clear(i64, std::time::Instant),
-}
-
-fn when(seconds: Option<i64>) -> String {
-    seconds
-        .map(archivefs_core::format_unix_timestamp_utc)
-        .unwrap_or_else(|| "an unknown time".into())
 }
 
 impl NativeWorkflows {
@@ -63,22 +58,22 @@ impl NativeWorkflows {
             Some(SaveCheck::Running(game, at, receiver)) if *game == game_id && *at == asked => {
                 match receiver.try_recv() {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-                    Ok(Some(change)) => {
+                    Ok(items) if !items.is_empty() => {
                         self.save_check = None;
                         self.save_choice = Some(SaveChoice {
                             game_id,
                             asked,
                             rom,
                             key,
-                            change,
+                            items,
                             focused: false,
                             failure: None,
                         });
                         return false;
                     }
                     // Nothing to ask; a check that stopped asks nothing
-                    // either, and the launch itself refuses a conflict.
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // either, and the launch itself refuses waiting saves.
+                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.save_check = Some(SaveCheck::Clear(game_id, asked));
                         return true;
                     }
@@ -89,10 +84,10 @@ impl NativeWorkflows {
         let (sender, receiver) = std::sync::mpsc::channel();
         let context = context.clone();
         std::thread::spawn(move || {
-            let change = Snes9xSaveRoots::from_environment()
-                .ok()
-                .and_then(|roots| outside_save_change(&rom, &key, &roots));
-            let _ = sender.send(change);
+            let items = Snes9xSaveRoots::from_environment()
+                .map(|roots| beside_game_items(&rom, &key, &roots))
+                .unwrap_or_default();
+            let _ = sender.send(items);
             context.request_repaint();
         });
         self.save_check = Some(SaveCheck::Running(game_id, asked, receiver));
@@ -112,74 +107,53 @@ impl NativeWorkflows {
         let Some(choice) = &mut self.save_choice else {
             return;
         };
-        let outside_newer = match (
-            choice.change.outside_modified_unix,
-            choice.change.inside_modified_unix,
-        ) {
-            (Some(outside), Some(inside)) => Some(outside > inside),
-            _ => None,
-        };
-        let newest = |newer: bool| if newer { "  (newest)" } else { "" };
         let mut answer = None;
+        let mut cancel = false;
         egui::Modal::new(egui::Id::new("blue_save_choice")).show(context, |ui| {
-            ui.set_max_width(560.0);
-            ui.heading("Which save should this game use?");
+            ui.set_max_width(600.0);
+            ui.heading("Saves beside this game");
             ui.label(
-                "The save beside the game file changed after EmuWiz copied it, so the two saves differ. EmuWiz will not choose for you.",
+                "Snes9x saves next to the game file are waiting for a choice. EmuWiz will not choose for you. A save EmuWiz replaces is kept first; you can put it back from the Saves page.",
             );
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Beside the game: changed {}{}",
-                when(choice.change.outside_modified_unix),
-                newest(outside_newer == Some(true))
-            ));
-            ui.label(format!(
-                "EmuWiz's save: changed {}{}",
-                when(choice.change.inside_modified_unix),
-                newest(outside_newer == Some(false))
-            ));
-            ui.add_space(8.0);
-            let use_outside = ui.button("Use the save beside the game");
-            ui.small("EmuWiz's save is kept first; you can put it back from the Saves page.");
-            let keep = ui.button("Keep EmuWiz's save");
-            ui.small("Nothing is copied. You are asked again only if the save beside the game changes again.");
-            let cancel = ui.button("Cancel");
-            if !choice.focused {
-                use_outside.request_focus();
-                choice.focused = true;
-            }
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    let (clicked, first) = show_beside_items(ui, &choice.items);
+                    if !choice.focused
+                        && let Some(first) = first
+                    {
+                        first.request_focus();
+                        choice.focused = true;
+                    }
+                    answer = clicked;
+                });
             if let Some(failure) = &choice.failure {
                 ui.colored_label(ui.visuals().warn_fg_color, failure);
             }
-            if use_outside.clicked() {
-                answer = Some(0);
-            } else if keep.clicked() {
-                answer = Some(1);
-            } else if cancel.clicked() {
-                answer = Some(2);
-            }
+            ui.add_space(8.0);
+            cancel = ui.button("Cancel (don't start the game)").clicked();
         });
+        if cancel {
+            self.save_choice = None;
+            self.save_check = None;
+            self.pending_play = None;
+            self.pending_on_card = false;
+            self.play_asked = None;
+            return;
+        }
         let Some(answer) = answer else { return };
-        let roots = Snes9xSaveRoots::from_environment();
-        let result = match answer {
-            0 => roots
-                .and_then(|roots| use_outside_save(&choice.rom, &choice.key, &roots).map(|_| ())),
-            1 => roots.and_then(|roots| keep_emuwiz_save(&choice.rom, &choice.key, &roots)),
-            _ => {
-                self.save_choice = None;
-                self.save_check = None;
-                self.pending_play = None;
-                self.pending_on_card = false;
-                self.play_asked = None;
-                return;
-            }
-        };
-        match result {
-            Ok(()) => {
-                // The waiting Play goes on with this press and starts.
-                let (game, asked) = (choice.game_id, choice.asked);
-                self.save_choice = None;
-                self.save_check = Some(SaveCheck::Clear(game, asked));
+        match answer_beside(&choice.rom, &choice.key, &answer) {
+            Ok(_) => {
+                let (BesideAnswer::Use(name) | BesideAnswer::Keep(name)) = &answer;
+                choice.items.retain(|item| &item.name != name);
+                choice.failure = None;
+                choice.focused = false;
+                if choice.items.is_empty() {
+                    // Every save answered: the waiting Play goes on and starts.
+                    let (game, asked) = (choice.game_id, choice.asked);
+                    self.save_choice = None;
+                    self.save_check = Some(SaveCheck::Clear(game, asked));
+                }
                 context.request_repaint();
             }
             Err(failure) => {

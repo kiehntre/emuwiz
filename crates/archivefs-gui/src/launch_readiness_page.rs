@@ -78,7 +78,7 @@ mod rmg;
 mod sameboy;
 pub(crate) mod saturn_core;
 mod scummvm_profile;
-mod snes9x;
+pub(crate) mod snes9x;
 mod stella;
 pub(crate) mod vice;
 pub(crate) mod vita3k;
