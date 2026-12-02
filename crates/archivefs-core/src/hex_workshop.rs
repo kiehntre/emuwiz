@@ -7,5 +7,7 @@
 //! Originals are never written here. Work happens on in-memory copies, and
 //! what leaves the workshop is either a new file or a patch.
 
+pub mod checksums;
 pub mod document;
+pub mod input;
 pub mod patch_export;

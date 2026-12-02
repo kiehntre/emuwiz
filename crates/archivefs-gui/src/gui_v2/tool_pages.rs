@@ -39,6 +39,7 @@ pub(super) struct ToolPagesState {
     pub memory_cards: super::memory_cards::State,
     pub save_manager: Box<super::save_manager::State>,
     pub save_editor: super::save_editor::State,
+    pub hex_workshop: super::hex_workshop::State,
     pub game_recovery: super::game_recovery::State,
 }
 
@@ -65,6 +66,7 @@ impl ToolPagesState {
             memory_cards: Default::default(),
             save_manager: Default::default(),
             save_editor: Default::default(),
+            hex_workshop: Default::default(),
             game_recovery: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
@@ -182,6 +184,7 @@ impl App {
                 }
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
                 // Walked only when the person asks for the list.

@@ -276,6 +276,13 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::PatchPackagePreview.purpose(),
         safety: ToolSafety::LookingOnly,
     });
+    // Reads one file; edits stay in memory and leave only as new files.
+    cheats.tools.push(Tool {
+        route: Route::Tool(ToolPage::HexWorkshop),
+        title: ToolPage::HexWorkshop.title(),
+        purpose: ToolPage::HexWorkshop.purpose(),
+        safety: ToolSafety::LookingOnly,
+    });
     cheats.tools.push(Tool {
         route: Route::Tool(ToolPage::CheatExtras),
         title: ToolPage::CheatExtras.title(),
