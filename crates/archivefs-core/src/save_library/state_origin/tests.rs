@@ -182,9 +182,18 @@ fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_byte
     let all = [old.clone(), new.clone(), link, states.join("missing.state")];
     // Without fingerprints nothing is recorded.
     let bare = retroarch(None, None);
-    assert!(record_after_run(&records, &all, &bare, false, seconds(launched), 9).is_err());
+    assert!(record_after_run(&records, &all, &bare, None, false, seconds(launched), 9).is_err());
     assert_eq!(
-        record_after_run(&records, &all, &origin, true, seconds(launched), 9).unwrap(),
+        record_after_run(
+            &records,
+            &all,
+            &origin,
+            Some("aa11"),
+            true,
+            seconds(launched),
+            9
+        )
+        .unwrap(),
         1
     );
     assert_eq!(
@@ -244,6 +253,7 @@ fn a_kept_state_is_gated_by_its_record_and_try_restore_is_only_what_was_chosen()
         &records,
         std::slice::from_ref(&snapshot.manifest.original_save_path),
         &origin,
+        None,
         false,
         launched,
         9,
@@ -272,4 +282,108 @@ fn an_fs_uae_state_beside_disk_overlays_is_never_put_back_on_its_own() {
         gate_now(&records, &snapshot, true).compatibility,
         StateCompatibility::Incompatible(_)
     ));
+}
+
+#[test]
+fn a_retroarch_run_records_its_build_core_and_game_for_the_states_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let exe = dir.path().join("retroarch");
+    let core = dir.path().join("gambatte_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    let folder = dir.path().join("states");
+    fs::create_dir_all(folder.join("Gambatte")).unwrap();
+    let written = [
+        folder.join("Tetris.state"),
+        folder.join("Gambatte/Tetris.state3"),
+        folder.join("Gambatte/Tetris.state.auto"),
+    ];
+    for path in &written {
+        fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+    }
+    // Not this game's, or not a state.
+    fs::write(folder.join("Tetris 2.state"), b"x").unwrap();
+    fs::write(folder.join("Gambatte/Tetris.state1.png"), b"x").unwrap();
+    assert_eq!(
+        retroarch_states(&folder, Path::new("/roms/Game Boy/Tetris.gb")),
+        {
+            let mut w = written.to_vec();
+            w.sort();
+            w
+        }
+    );
+    let run = RetroArchRun {
+        executable: exe.clone(),
+        arguments: vec!["-L".into(), core.clone().into(), "/roms/Tetris.gb".into()],
+        content: PathBuf::from("/roms/Game Boy/Tetris.gb"),
+        game_key: Some("aa11".into()),
+        made_with_cheats: false,
+        launched_unix_seconds: seconds(SystemTime::now()) - 60,
+    };
+    assert_eq!(record_retroarch_run(&records, &run, &folder, 9).unwrap(), 3);
+    let sha = state_sha256(&written[1]).unwrap();
+    let record = record_for_snapshot_sha(&records, &sha);
+    assert_eq!(record.game_key.as_deref(), Some("aa11"));
+    assert!(!record.made_with_cheats);
+    assert_eq!(record.origin.core_path.as_deref(), Some(core.as_path()));
+    // No core named: nothing recorded.
+    let mut coreless = run.clone();
+    coreless.arguments = vec!["/roms/Tetris.gb".into()];
+    assert!(record_retroarch_run(&dir.path().join("other"), &coreless, &folder, 9).is_err());
+    assert!(!dir.path().join("other").exists());
+}
+
+fn record_for_snapshot_sha(root: &Path, sha: &str) -> StateOriginRecord {
+    record_for_sha(root, sha).expect("recorded")
+}
+
+#[test]
+fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
+    use crate::persistent_state_inventory::{
+        PersistentStateInventory, PersistentStateRoot, PersistentStateType,
+        inventory_persistent_state,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let seen = folder.join("Tetris.state1");
+    let unseen = folder.join("Tetris.state2");
+    fs::write(&seen, b"seen").unwrap();
+    fs::write(&unseen, b"unseen").unwrap();
+    let key = h('e');
+    record_after_run(
+        &records,
+        std::slice::from_ref(&seen),
+        &origin,
+        Some(&key),
+        false,
+        seconds(SystemTime::now()) - 60,
+        9,
+    )
+    .unwrap();
+    let mut inventory: PersistentStateInventory =
+        inventory_persistent_state(&[PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            &folder,
+            Some(PersistentStateType::SaveState),
+        )]);
+    attach_recorded_games(&records, &mut inventory);
+    let identity = |path: &Path| {
+        inventory
+            .records
+            .iter()
+            .find(|r| r.path == path)
+            .map(|r| r.game_identity.clone())
+            .unwrap()
+    };
+    let tied = identity(&seen);
+    assert_eq!(tied.len(), 1);
+    assert_eq!(tied[0].value.as_deref(), Some(key.as_str()));
+    assert!(
+        identity(&unseen).is_empty(),
+        "a file name is never evidence"
+    );
 }

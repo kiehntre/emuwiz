@@ -85,6 +85,21 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
 fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     // The same roots Cheat Finder's pre-cheat protection looks in.
     let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
+    // RetroArch's own save-state folder, as its settings say: numbered slots,
+    // automatic states and per-core folders inside it are found too.
+    let native = archivefs_core::emulator_environment::retroarch::ProfileRef {
+        profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+        scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+    };
+    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native)
+        && !roots.iter().any(|root| folder.starts_with(&root.path))
+    {
+        roots.push(PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            folder,
+            Some(PersistentStateType::SaveState),
+        ));
+    }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::Pcsx2,

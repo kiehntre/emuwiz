@@ -309,6 +309,7 @@ fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
             &dirs(&w).record_root,
             std::slice::from_ref(&state),
             &made,
+            None,
             false,
             now - 60,
             now,

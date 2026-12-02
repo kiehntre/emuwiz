@@ -80,6 +80,10 @@ pub struct StateOriginRecord {
     /// mistaken for clean progress. It does not change compatibility.
     #[serde(default)]
     pub made_with_cheats: bool,
+    /// The verified game key of the game EmuWiz launched for that run: the
+    /// evidence that ties this state to its game on the Saves page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_key: Option<String>,
 }
 
 /// A well-formed SHA-256, lower-cased; anything else counts as not recorded.
@@ -297,6 +301,7 @@ pub fn record_after_run(
     root: &Path,
     states: &[PathBuf],
     origin: &StateOrigin,
+    game_key: Option<&str>,
     made_with_cheats: bool,
     launched_unix_seconds: u64,
     now_unix_seconds: u64,
@@ -328,6 +333,7 @@ pub fn record_after_run(
                 recorded_unix_seconds: now_unix_seconds,
                 origin: origin.clone(),
                 made_with_cheats,
+                game_key: game_key.map(str::to_string),
             },
         )?;
         recorded += 1;
@@ -386,6 +392,172 @@ pub fn compatibility_of_path(
     match state_sha256(path) {
         Ok(state_sha) => compatibility_of_sha(root, &state_sha, now),
         Err(why) => StateCompatibility::Unknown(format!("it could not be read: {why}")),
+    }
+}
+
+/// What a RetroArch run EmuWiz launched needs, once it has ended, to record
+/// the states it wrote.
+#[derive(Clone, Debug)]
+pub struct RetroArchRun {
+    pub executable: PathBuf,
+    pub arguments: Vec<std::ffi::OsString>,
+    pub content: PathBuf,
+    /// The verified game key the launch was for.
+    pub game_key: Option<String>,
+    pub made_with_cheats: bool,
+    pub launched_unix_seconds: u64,
+}
+
+/// The states RetroArch keeps for `content` in `folder`: flat or one folder
+/// down (sorted by core or content folder), named `<stem>.state`,
+/// `.stateN` or `.state.auto`. Plain files only.
+pub fn retroarch_states(folder: &Path, content: &Path) -> Vec<PathBuf> {
+    let Some(stem) = content.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let named = |name: &str| {
+        name.strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix(".state"))
+            .is_some_and(|tail| {
+                tail.is_empty()
+                    || tail == ".auto"
+                    || (tail.len() <= 3 && tail.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(folder) {
+        folders.extend(
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path()),
+        );
+    }
+    for dir in folders {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.file_name().to_str().is_some_and(named) && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                found.push(e.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// After a RetroArch run EmuWiz launched has ended: records the build and
+/// core that ran (both hashed now) for each of this game's states in
+/// `state_folder` written during the run. A run whose core cannot be named
+/// or hashed records nothing, so its states stay Unknown.
+pub fn record_retroarch_run(
+    root: &Path,
+    run: &RetroArchRun,
+    state_folder: &Path,
+    now_unix_seconds: u64,
+) -> Result<usize, String> {
+    let core = run
+        .arguments
+        .iter()
+        .position(|argument| argument == "-L")
+        .and_then(|at| run.arguments.get(at + 1))
+        .map(PathBuf::from)
+        .ok_or("the run named no core")?;
+    let origin = as_installed_now(&StateOrigin {
+        emulator: StateEmulator::RetroArch,
+        emulator_version: None,
+        emulator_executable: Some(run.executable.clone()),
+        emulator_build_sha256: None,
+        core_path: Some(core),
+        core_sha256: None,
+        core_library_name: None,
+        core_version: None,
+    })
+    .ok_or("the RetroArch build or core could not be fingerprinted")?;
+    record_after_run(
+        root,
+        &retroarch_states(state_folder, &run.content),
+        &origin,
+        run.game_key.as_deref(),
+        run.made_with_cheats,
+        run.launched_unix_seconds,
+        now_unix_seconds,
+    )
+}
+
+/// The save-state folder RetroArch uses for `profile`, as its own settings
+/// say (the same discovery Play uses). Read only.
+pub fn retroarch_state_folder(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::HostReadOnlyFilesystem;
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, PathPurpose, discover_retroarch_environment,
+    };
+    let env = DiscoveryEnvironment::from_process_environment();
+    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env)
+        .map_err(|e| format!("{e:?}"))?;
+    let found = report
+        .profiles
+        .iter()
+        .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
+        .ok_or("the RetroArch settings Play used are unavailable")?;
+    let path = found
+        .paths
+        .iter()
+        .find(|p| p.purpose == PathPurpose::SaveStates)
+        .and_then(|p| p.resolved_path.as_ref())
+        .filter(|p| !p.lossy)
+        .ok_or("RetroArch's save-state folder is not known")?;
+    Ok(PathBuf::from(&path.display))
+}
+
+/// Ties each RetroArch save state in `inventory` to its game where EmuWiz
+/// recorded that game's launch writing exactly those bytes: the launch's
+/// verified loose-ROM key becomes the state's identity. A state with no such
+/// record keeps no identity (a file name is never evidence), and any state
+/// that already carries identity is left alone.
+pub fn attach_recorded_games(
+    root: &Path,
+    inventory: &mut crate::persistent_state_inventory::PersistentStateInventory,
+) {
+    use crate::game_identity::{
+        IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
+    };
+    use crate::persistent_state_inventory::PersistentStateType;
+    for record in &mut inventory.records {
+        if record.emulator != StateEmulator::RetroArch
+            || record.state_type != PersistentStateType::SaveState
+            || !record.game_identity.is_empty()
+        {
+            continue;
+        }
+        let Some(kept) = record
+            .sha256
+            .as_deref()
+            .and_then(|sha| record_for_sha(root, sha))
+        else {
+            continue;
+        };
+        let Some(key) = sha(&kept.game_key) else {
+            continue;
+        };
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Verified,
+            value: Some(key),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: "EmuWiz recorded this state being written while it ran this game".into(),
+            },
+            diagnostic: String::new(),
+        });
     }
 }
 

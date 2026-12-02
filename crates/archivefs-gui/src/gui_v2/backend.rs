@@ -1176,8 +1176,19 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             })
         }
         Command::PersistentStateInventory { roots, generation } => {
+            #[allow(unused_mut)]
+            let mut inventory =
+                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+            // States EmuWiz saw written while it ran a game are tied to it.
+            #[cfg(not(test))]
+            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
+                archivefs_core::save_library::state_origin::attach_recorded_games(
+                    &records,
+                    &mut inventory,
+                );
+            }
             Ok(Payload::PersistentStateInventory {
-                inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                inventory,
                 generation,
             })
         }
