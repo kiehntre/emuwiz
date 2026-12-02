@@ -173,9 +173,10 @@ fn refuse(line: &str, why: &str) -> String {
 }
 
 /// N64 GameShark: `80XXXXXX 00YY` writes byte YY at 0x80XXXXXX, `A0XXXXXX
-/// 00YY` the same byte through the uncached view. `81`/`A1` are 16-bit,
-/// `D0`-`D3` conditions, `F0`-`FF`/`EE`/`DE` boot or enabler codes,
-/// `5000` repeats: all refused here.
+/// 00YY` the same byte through the uncached view; `81XXXXXX YYYY`/`A1...`
+/// write the 16-bit YYYY big-endian at an even address. `D0`-`D3`
+/// conditions, `F0`-`FF`/`EE`/`DE` boot or enabler codes and `5000` repeats
+/// are refused.
 fn n64(p: &Published, lines: &[&str]) -> Result<Vec<CodeWrite>, String> {
     let mut out = Vec::new();
     for &line in lines {
@@ -266,10 +267,11 @@ fn n64(p: &Published, lines: &[&str]) -> Result<Vec<CodeWrite>, String> {
     Ok(out)
 }
 
-/// DS Action Replay: `2XXXXXXX 000000YY` writes byte YY at 0x0XXXXXXX.
+/// DS Action Replay: `0XXXXXXX`, `1XXXXXXX`, `2XXXXXXX` write 32-, 16- and
+/// 8-bit little-endian values at 0x0XXXXXXX (aligned, all inside main RAM).
 /// A final `D2000000 00000000` (end of code) is accepted after plain writes
-/// only. `0`/`1` (32/16-bit) are refused for width; conditions, pointers,
-/// loops and copies by the classifier's own reasons.
+/// only; conditions, pointers, loops and copies are refused with the
+/// classifier's own reasons.
 fn nds(p: &Published, lines: &[&str]) -> Result<Vec<CodeWrite>, String> {
     let mut out = Vec::new();
     for (i, &line) in lines.iter().enumerate() {
