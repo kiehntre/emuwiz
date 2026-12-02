@@ -12,6 +12,7 @@
 //! described.
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use crate::chd_redump::{
@@ -22,7 +23,7 @@ use crate::dat::audit::AuditVerdict;
 use crate::dat::index::DatIndex;
 use crate::dat::model::DatGameEntry;
 use crate::dat::sources::audit_run::AuditedFileHashes;
-use crate::identity_source::hashing::{FileFingerprint, HashRefusal, hash_file};
+use crate::identity_source::hashing::{FileFingerprint, HashRefusal, LocalHashes, hash_file};
 use crate::safe_read::TrustedRoots;
 
 /// What the identity says the match rests on: every track's SHA-1.
@@ -40,12 +41,25 @@ pub struct ChdTrackAudit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
+/// A CHD read completely: the `.chd` file's hashes and every track's.
+type Read = (LocalHashes, Vec<ObservedTrack>);
+
+/// Recent complete reads, so screening one disc against several Redump
+/// catalogues in a run decodes it once. A read is reused only for the same
+/// file object, size and change times; a save never reuses one.
+static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
+const RECENT_READS: usize = 8;
+
+/// Judge `path` against one catalogue. `reuse` allows a recent complete read
+/// of the same unchanged file (screening); a save passes `false` and always
+/// reads the disc afresh.
 pub fn audit_chd_tracks(
     path: &Path,
     trusted: &TrustedRoots,
     games: &[DatGameEntry],
     index: &DatIndex,
     cancel: &AtomicBool,
+    reuse: bool,
 ) -> Result<ChdTrackAudit, Cancelled> {
     let unread = |verdict| {
         Ok(ChdTrackAudit {
@@ -53,23 +67,49 @@ pub fn audit_chd_tracks(
             hashes: None,
         })
     };
-    let container = match hash_file(path, trusted, Some(cancel)) {
-        Ok(hashes) => hashes,
-        Err(HashRefusal::Cancelled) => return Err(Cancelled),
-        Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+    let recent = reuse
+        .then(|| FileFingerprint::observe(path))
+        .flatten()
+        .and_then(|now| {
+            let recent = RECENT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recent
+                .iter()
+                .find(|(hashes, _)| hashes.fingerprint == now)
+                .cloned()
+        });
+    let (container, observed) = match recent {
+        Some(read) => read,
+        None => {
+            let container = match hash_file(path, trusted, Some(cancel)) {
+                Ok(hashes) => hashes,
+                Err(HashRefusal::Cancelled) => return Err(Cancelled),
+                Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+            };
+            let observed = match verify_chd_file_with(path, &[], cancel, &mut |_| {}) {
+                Ok(report) => report
+                    .tracks
+                    .into_iter()
+                    .filter_map(|track| track.observed)
+                    .collect::<Vec<_>>(),
+                Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
+                Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+            };
+            if FileFingerprint::observe(path).as_ref() != Some(&container.fingerprint) {
+                return unread(AuditVerdict::NoUsableEvidence);
+            }
+            let mut recent = RECENT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recent.retain(|(hashes, _)| hashes.fingerprint.path != container.fingerprint.path);
+            if recent.len() == RECENT_READS {
+                recent.remove(0);
+            }
+            recent.push((container.clone(), observed.clone()));
+            (container, observed)
+        }
     };
-    let observed = match verify_chd_file_with(path, &[], cancel, &mut |_| {}) {
-        Ok(report) => report
-            .tracks
-            .into_iter()
-            .filter_map(|track| track.observed)
-            .collect::<Vec<_>>(),
-        Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
-        Err(_) => return unread(AuditVerdict::NoUsableEvidence),
-    };
-    if FileFingerprint::observe(path).as_ref() != Some(&container.fingerprint) {
-        return unread(AuditVerdict::NoUsableEvidence);
-    }
     let hashes = Some(AuditedFileHashes {
         fingerprint: Some(container.fingerprint.clone()),
         size_bytes: Some(container.fingerprint.size_bytes),

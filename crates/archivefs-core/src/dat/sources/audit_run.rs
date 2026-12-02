@@ -876,6 +876,9 @@ pub fn run_dat_audit_with_targets(
                 &catalogue_games,
                 &index,
                 cancel,
+                // Screening (a run-private hash cache) may reuse a recent read
+                // of the same unchanged disc; every other run reads it afresh.
+                matches!(cache_config, AuditCacheConfig::At(_)),
             )
             .map_err(|_| DatAuditError::Cancelled)?;
             let local_path = path.to_string_lossy().into_owned();
