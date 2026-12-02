@@ -248,6 +248,68 @@ const GAME_BOY_CART_RAM_AREA: Area = Area {
     labels: Basis::Source,
 };
 
+/// Stage A: a core whose work memory is reached through the CORE_RAM
+/// commands ([`super::core_ram`]). `range` is the part calibration proved.
+const fn ram_profile(
+    id: &'static str,
+    title: &'static str,
+    core_file: &'static str,
+    range: &'static [(u64, u64)],
+    areas: &'static [Area],
+    order: ByteOrder,
+) -> Profile {
+    Profile {
+        id,
+        title,
+        core_file,
+        core_options: &[],
+        support: Support::PartlyUsable,
+        find_refusal: None,
+        not_working_yet: false,
+        // Not probed: RetroArch reports the memory (rule R1).
+        discovery: DiscoveryPlan::SIXTY_FOUR_K,
+        required_map: range,
+        optional_map: &[],
+        checks: &[],
+        areas,
+        byte_order: (order, Basis::Source),
+        witness: None,
+        input_polling: InputPolling::Unknown,
+        capabilities: CapabilityRow {
+            read: Measured::SPIKE,
+            pause: Measured::NO,
+            frame_advance: Measured::NO,
+            paused_stable: Measured::NO,
+        },
+        notes: &[
+            "Work RAM only, as RetroArch reports it for the running game (RetroArch 1.21.0).",
+            "Values change one byte at a time, in plain cartridges only.",
+            "If RetroArch restarts the game or sets up its memory again at the very moment of a change, one byte may land in the restarted game. The session's saves are copies; yours are not touched.",
+        ],
+    }
+}
+
+const fn work_ram(start: u64, len: u64) -> Area {
+    Area {
+        start,
+        len,
+        name: "work RAM",
+        domain: MemoryDomain::SystemRam,
+        kind: MemoryKind::Ram,
+        bank: FIXED,
+        labels: Basis::Spike,
+    }
+}
+
+const MEGA_DRIVE_RANGE: &[(u64, u64)] = &[(0xFF_0000, 0x1_0000)];
+const MEGA_DRIVE_AREAS: &[Area] = &[work_ram(0xFF_0000, 0x1_0000)];
+const SNES_RANGE: &[(u64, u64)] = &[(0x7E_0000, 0x2_0000)];
+const SNES_AREAS: &[Area] = &[work_ram(0x7E_0000, 0x2_0000)];
+const PC_ENGINE_RANGE: &[(u64, u64)] = &[(0x1F_0000, 0x2000)];
+const PC_ENGINE_AREAS: &[Area] = &[work_ram(0x1F_0000, 0x2000)];
+const SEGA_8BIT_RANGE: &[(u64, u64)] = &[(0xC000, 0x2000)];
+const SEGA_8BIT_AREAS: &[Area] = &[work_ram(0xC000, 0x2000)];
+
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
     Profile {
@@ -555,6 +617,62 @@ pub const PROFILES: &[Profile] = &[
         },
         notes: &["Every memory read was refused: \"no memory map defined\"."],
     },
+    ram_profile(
+        "mega-drive-genesis-plus-gx",
+        "Mega Drive (Genesis Plus GX core)",
+        "genesis_plus_gx_libretro",
+        MEGA_DRIVE_RANGE,
+        MEGA_DRIVE_AREAS,
+        ByteOrder::Big,
+    ),
+    ram_profile(
+        "mega-drive-picodrive",
+        "Mega Drive (PicoDrive core)",
+        "picodrive_libretro",
+        MEGA_DRIVE_RANGE,
+        MEGA_DRIVE_AREAS,
+        ByteOrder::Big,
+    ),
+    ram_profile(
+        "snes-snes9x",
+        "Super Nintendo (Snes9x core)",
+        "snes9x_libretro",
+        SNES_RANGE,
+        SNES_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "pc-engine-mednafen-pce",
+        "PC Engine (Beetle PCE core)",
+        "mednafen_pce_libretro",
+        PC_ENGINE_RANGE,
+        PC_ENGINE_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "pc-engine-mednafen-pce-fast",
+        "PC Engine (Beetle PCE Fast core)",
+        "mednafen_pce_fast_libretro",
+        PC_ENGINE_RANGE,
+        PC_ENGINE_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "master-system-genesis-plus-gx",
+        "Master System (Genesis Plus GX core)",
+        "genesis_plus_gx_libretro",
+        SEGA_8BIT_RANGE,
+        SEGA_8BIT_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "game-gear-genesis-plus-gx",
+        "Game Gear (Genesis Plus GX core)",
+        "genesis_plus_gx_libretro",
+        SEGA_8BIT_RANGE,
+        SEGA_8BIT_AREAS,
+        ByteOrder::Little,
+    ),
 ];
 
 /// The profile with this id.
@@ -595,6 +713,38 @@ pub fn for_core(core: &Path) -> CoreProfiles {
         _ => CoreProfiles::Ambiguous(matches),
     }
 }
+
+/// [`for_core`], and where one core runs several machines that its games tell
+/// apart (Genesis Plus GX), the one this game is for: by its header, or
+/// without one by its file type. `head` is the start of the game file
+/// ([`GAME_HEAD`] bytes). A game that fits neither stays ambiguous, and the
+/// wrong machine is refused later (RetroArch reports another memory size).
+pub fn for_game(core: &Path, content: &Path, head: &[u8]) -> CoreProfiles {
+    let CoreProfiles::Ambiguous(list) = for_core(core) else {
+        return for_core(core);
+    };
+    let ext = content
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let region = (head.get(0x7FF0..0x7FF8) == Some(b"TMR SEGA")).then(|| head[0x7FFF] >> 4);
+    let id = match (head.get(0x100..0x104), region, ext.as_deref()) {
+        (Some(b"SEGA"), _, _) => "mega-drive-genesis-plus-gx",
+        (_, Some(3 | 4), _) => "master-system-genesis-plus-gx",
+        (_, Some(5..=7), _) => "game-gear-genesis-plus-gx",
+        (_, None, Some("sms")) => "master-system-genesis-plus-gx",
+        (_, None, Some("gg")) => "game-gear-genesis-plus-gx",
+        (_, None, Some("md" | "gen" | "smd")) => "mega-drive-genesis-plus-gx",
+        _ => return CoreProfiles::Ambiguous(list),
+    };
+    match list.iter().find(|p| p.id == id) {
+        Some(p) => CoreProfiles::One(p),
+        None => CoreProfiles::Ambiguous(list),
+    }
+}
+
+/// The bytes of a game file [`for_game`] and [`Profile::alternative_for`] need.
+pub const GAME_HEAD: u64 = 0x8000;
 
 impl Support {
     /// The status itself, in plain words.
@@ -820,7 +970,51 @@ mod tests {
                 ("game-boy-mgba", "not working yet"),
                 ("amiga-puae", "probe only"),
                 ("atari-st-hatari", "not supported"),
+                ("mega-drive-genesis-plus-gx", "partly usable"),
+                ("mega-drive-picodrive", "partly usable"),
+                ("snes-snes9x", "partly usable"),
+                ("pc-engine-mednafen-pce", "partly usable"),
+                ("pc-engine-mednafen-pce-fast", "partly usable"),
+                ("master-system-genesis-plus-gx", "partly usable"),
+                ("game-gear-genesis-plus-gx", "partly usable"),
             ]
+        );
+    }
+
+    #[test]
+    fn one_core_for_several_machines_is_chosen_by_the_game() {
+        let core = Path::new("/x/genesis_plus_gx_libretro.so");
+        let id = |name: &str, head: &[u8]| match for_game(core, Path::new(name), head) {
+            CoreProfiles::One(p) => p.id,
+            CoreProfiles::Ambiguous(_) => "ambiguous",
+            CoreProfiles::NoProfile => "none",
+        };
+        let mut md = vec![0u8; 0x8000];
+        md[0x100..0x104].copy_from_slice(b"SEGA");
+        let sms = |region: u8| {
+            let mut b = vec![0u8; 0x8000];
+            b[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+            b[0x7FFF] = region << 4;
+            b
+        };
+        // The header decides, whatever the file is called.
+        assert_eq!(id("a.gg", &md), "mega-drive-genesis-plus-gx");
+        assert_eq!(id("a.bin", &sms(4)), "master-system-genesis-plus-gx");
+        assert_eq!(id("a.sms", &sms(6)), "game-gear-genesis-plus-gx");
+        // Without one, the file type; without both, nothing is chosen.
+        assert_eq!(id("a.SMS", &[]), "master-system-genesis-plus-gx");
+        assert_eq!(id("a.gg", &[]), "game-gear-genesis-plus-gx");
+        assert_eq!(id("a.md", &[0; 0x200]), "mega-drive-genesis-plus-gx");
+        assert_eq!(id("a.bin", &[]), "ambiguous");
+        assert_eq!(id("a.sms", &sms(0)), "ambiguous");
+        // Other cores are as before: Fuse stays ambiguous, one is one.
+        assert!(matches!(
+            for_game(Path::new("fuse_libretro.so"), Path::new("a.sms"), &md),
+            CoreProfiles::Ambiguous(_)
+        ));
+        assert_eq!(
+            for_game(Path::new("snes9x_libretro.so"), Path::new("a.sfc"), &[]),
+            CoreProfiles::One(by_id("snes-snes9x").unwrap())
         );
     }
 
@@ -840,7 +1034,7 @@ mod tests {
             "Game Boy",
             "game_boy_advance",
             "spectrum-48k-fuse",
-            "/usr/lib/x86_64-linux-gnu/libretro/snes9x_libretro.so",
+            "/usr/lib/x86_64-linux-gnu/libretro/nestopia_libretro.so",
             "",
         ] {
             assert_eq!(find(name), CoreProfiles::NoProfile, "{name}");
