@@ -1678,6 +1678,19 @@ fn crc32(b: &[u8]) -> u32 {
     crc.finish()
 }
 
+/// Whether the inspector accepts `patch` as an IPS (`bps == false`) or BPS
+/// patch, with its reason when it does not. Lets a patch EmuWiz creates be
+/// held to exactly the rules EmuWiz inspects patches by.
+pub(crate) fn inspection_refusal(bps: bool, patch: &[u8]) -> Option<String> {
+    let (state, fields) = if bps {
+        parse_bps(patch)
+    } else {
+        parse_ips(patch)
+    };
+    (state != PatchInspectionState::Valid)
+        .then(|| fields.error.unwrap_or_else(|| "not a valid patch".into()))
+}
+
 #[cfg(test)]
 #[path = "standalone_patch/hostile_regression_tests.rs"]
 mod hostile_regression_tests;

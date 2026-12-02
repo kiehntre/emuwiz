@@ -21,9 +21,48 @@ fn a_byte_edit_gives_the_classic_ips_record() {
 }
 
 #[test]
-fn separate_edits_become_separate_records() {
-    let (ips, _) = both(b"abcdefghi", b"Xbcdefghy");
-    assert_eq!(ips, b"PATCH\0\0\0\0\x01X\0\0\x08\0\x01yEOF");
+fn distant_edits_become_separate_records() {
+    let (ips, _) = both(b"abcdefghijk", b"Xbcdefghijy");
+    assert_eq!(ips, b"PATCH\0\0\0\0\x01X\0\0\x0a\0\x01yEOF");
+}
+
+#[test]
+fn nearby_edits_share_one_record() {
+    let (ips, _) = both(b"abcdefghi", b"XbXdXfghi");
+    assert_eq!(ips, b"PATCH\0\0\0\0\x05XbXdXEOF");
+}
+
+/// Codex P2 on #620: every other byte changed gave one BPS action per
+/// byte, past `MAX_RECORDS`, so EmuWiz could not inspect its own export.
+#[test]
+fn every_other_byte_changed_stays_within_the_record_limit() {
+    let original = vec![0u8; 1_000_001];
+    let edited: Vec<u8> = (0..original.len()).map(|at| (at % 2) as u8).collect();
+    let (ips, bps) = both(&original, &edited);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("alt.ips", ips), ("alt.bps", bps)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let inspection = inspect_standalone_patch(&path).unwrap();
+        assert_eq!(inspection.state, PatchInspectionState::Valid, "{name}");
+    }
+}
+
+#[test]
+fn changes_too_scattered_for_any_inspectable_patch_are_refused() {
+    let gap = COALESCE_GAP + 1;
+    let original = vec![0u8; (MAX_RECORDS + 1) * gap];
+    let mut edited = original.clone();
+    for at in (0..edited.len()).step_by(gap) {
+        edited[at] = 1;
+    }
+    for kind in [PatchKind::Ips, PatchKind::Bps] {
+        assert_eq!(
+            create(kind, &original, &edited),
+            Err(PatchExportError::TooManyChanges),
+            "{kind:?}"
+        );
+    }
 }
 
 #[test]
