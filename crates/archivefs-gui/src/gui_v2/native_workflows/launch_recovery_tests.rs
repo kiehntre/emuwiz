@@ -419,3 +419,65 @@ fn changing_blue_details_selection_clears_dosbox_approval_before_returning_to_la
             .dosbox_approval_for_test(None)
     );
 }
+
+/// A remembered game plays straight from Game Details, so the choice must be
+/// forgettable there; forgetting brings the question back.
+#[test]
+fn game_details_forgets_a_remembered_launch_choice() {
+    use archivefs_core::launch::remembered_launch_system as remembered;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Forget Me (USA).chd");
+    std::fs::write(&path, [0u8; 512]).unwrap();
+    let context = egui::Context::default();
+    let mut workflows = NativeWorkflows::new(context.clone());
+    workflows.app = crate::tests::app_with_cheat_game(path.to_str().unwrap(), "Philips CD-i");
+    let mut details = |events: Vec<egui::Event>| {
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    workflows.show_readiness_summary(
+                        ui,
+                        1,
+                        &path,
+                        None,
+                        Default::default(),
+                        &mut Activity::default(),
+                    );
+                });
+            },
+        );
+        output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, FORGET_LAUNCH_CHOICE))
+    };
+    assert!(details(Vec::new()).is_none(), "nothing is remembered yet");
+
+    let store = remembered::default_remembered_launch_systems_path().unwrap();
+    let entry =
+        remembered::RememberedLaunchSystem::for_current_file(&path, "Philips CD-i").unwrap();
+    remembered::remember_launch_system_at(&store, &entry).unwrap();
+    details(Vec::new());
+    let forget = details(Vec::new()).expect("Game Details offers Forget");
+    for pressed in [true, false] {
+        details(vec![
+            egui::Event::PointerMoved(forget),
+            egui::Event::PointerButton {
+                pos: forget,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(remembered::remembered_launch_system_at(&store, &path), None);
+    assert!(details(Vec::new()).is_none());
+}

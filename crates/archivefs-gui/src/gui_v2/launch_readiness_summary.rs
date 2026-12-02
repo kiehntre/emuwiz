@@ -153,6 +153,19 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Bbc(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Bbc(snapshot) => {
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            if snapshot.launch_request().is_none() {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = "This BBC Micro game cannot start yet".into();
+                summary.explanation = snapshot.reason();
+                summary.identity = IdentitySummary::NeedsReview;
+                summary.primary_action = None;
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;
