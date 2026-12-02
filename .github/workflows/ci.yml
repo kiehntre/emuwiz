@@ -327,6 +327,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
+      - name: Ensure runner disk headroom
+        run: scripts/ci-disk.sh ensure 10
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
@@ -439,6 +441,9 @@ jobs:
             exit 1
           fi
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+      - name: Disk space after tests
+        if: always()
+        run: scripts/ci-disk.sh report
       - name: Keep the logs and resource record
         if: always()
         uses: actions/upload-artifact@v4
