@@ -307,7 +307,12 @@ impl fmt::Debug for Name {
     }
 }
 
-/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFF.
+/// The highest address of any supported machine.
+const MAX_ADDRESS: u32 = 0xff_ffff;
+
+/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFFFF
+/// (24 bits: Mega Drive, SNES and PC Engine). Where a value may be written is
+/// decided by the running machine, never here.
 pub fn parse_address(word: &str) -> Result<u32, String> {
     let digits = word
         .strip_prefix("0x")
@@ -315,8 +320,8 @@ pub fn parse_address(word: &str) -> Result<u32, String> {
         .or_else(|| word.strip_prefix('$'))
         .unwrap_or(word);
     match u32::from_str_radix(digits, 16) {
-        Ok(a) if a <= 0xffff => Ok(a),
-        Ok(_) => Err(format!("{word} is beyond 0xFFFF")),
+        Ok(a) if a <= MAX_ADDRESS => Ok(a),
+        Ok(_) => Err(format!("{word} is beyond 0xFFFFFF")),
         Err(_) => Err(format!("\"{word}\" is not a hexadecimal address")),
     }
 }
@@ -376,8 +381,9 @@ Commands (the game is paused whenever memory is read):
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
-Changing a value (Spectrum 48K, or an original Game Boy game on gambatte; game paused;
-checked before and after; Game Boy: single bytes at 0xc000-0xcfff only):
+Changing a value (Spectrum 48K; an original Game Boy game on gambatte; a plain Mega Drive,
+SNES, PC Engine, Master System or Game Gear cartridge; game paused; checked before and
+after; single bytes except on the Spectrum):
   set <address> <n> [u8|u16]   set a place to n once (address in hex)
   read <address> [u8|u16]      read a place again
   restore <address>            put back the value it had before this session
@@ -1020,6 +1026,16 @@ mod tests {
                 seen: Seen::Yes
             }
         );
+        for (word, address) in [
+            ("0xfffe24", 0xff_fe24),
+            ("$7e0010", 0x7e_0010),
+            ("1f0001", 0x1f_0001),
+        ] {
+            match one(&format!("restore {word}"), None) {
+                Command::RestoreOriginal { address: got } => assert_eq!(got, address),
+                other => panic!("{other:?}"),
+            }
+        }
         match one("save 85cc Lives  stay at 2", None) {
             Command::Save { address, name } => {
                 assert_eq!(address, 0x85cc);
@@ -1030,7 +1046,7 @@ mod tests {
         for bad in [
             "set 85cc 256",
             "set 85cc 70000 u16",
-            "set 10000 1",
+            "set 1000000 1",
             "set zz 1",
             "set 85cc 1 i32",
             "set 85cc",

@@ -117,8 +117,8 @@ pub struct Workshop {
     /// configuration and the library database; failing to read either
     /// refuses the export).
     library_roots: fn() -> Result<Vec<PathBuf>, String>,
-    /// W8: where RetroArch keeps cheat files and its own gambatte core.
-    retroarch: fn() -> Result<RetroArchTarget, String>,
+    /// W8: where RetroArch keeps cheat files and its own core.
+    retroarch: fn(&'static native_export::ExportRule) -> Result<RetroArchTarget, String>,
     /// W8.1: no running RetroArch could touch this cheat folder.
     retroarch_idle: fn(&Path) -> Result<(), String>,
     /// §9.3: the running core's fingerprint (SHA-256 hex), when known; a
@@ -219,14 +219,14 @@ fn ok(text: String, json: serde_json::Value) -> Result<Reply, String> {
 
 /// W8: a core file's SHA-256 (hex), read once, at most 64 MiB.
 fn file_sha(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("RetroArch's core could not be read: {e}"))?;
     if !meta.is_file() || meta.len() > 64 << 20 {
-        return Err("RetroArch's Gambatte core is not a plain file of a usable size".into());
+        return Err("RetroArch's core is not a plain file of a usable size".into());
     }
     std::fs::read(path)
         .map(|b| native_export::sha_hex(&b))
-        .map_err(|e| format!("RetroArch's Gambatte core could not be read: {e}"))
+        .map_err(|e| format!("RetroArch's core could not be read: {e}"))
 }
 
 /// A refusal: nothing was sent, the session goes on.
@@ -735,6 +735,29 @@ impl Workshop {
                 event,
                 &format!("{other:#06x} was changed with another size; restore it first"),
             );
+        }
+        // A fresh CORE_RAM session only holds once a checked change has
+        // arrived: make that change the same value, set once (paused), so a
+        // saved freeze works from the start (codex P2 on #598).
+        let needs = session.needs_first_write();
+        let paused = if needs { self.ready(session) } else { Ok(()) };
+        match prove_first(needs, paused, || {
+            self.write(
+                session,
+                address,
+                value,
+                WriteKind::SetOnce,
+                SessionState::Active,
+            )
+        }) {
+            Ok(Some(before)) => {
+                self.originals.entry(address).or_insert(Original {
+                    bytes: before,
+                    at: SystemTime::now(),
+                });
+            }
+            Ok(None) => {}
+            Err(why) => return refused(event, &why),
         }
         if let Err(r) = session.hold(address, value) {
             return refused(event, &r.0);
@@ -2139,19 +2162,19 @@ impl Workshop {
     /// applied.
     fn retroarch_cht(&mut self, step: ChtStep) -> Result<Reply, String> {
         const EV: &str = "retroarch_cht";
-        if self.profile_id != native_export::GAME_BOY_PROFILE {
+        let Some(rule) = native_export::rule_for(self.profile_id) else {
             return refused(
                 EV,
-                "RetroArch cheat files are made for original Game Boy games (gambatte) only, for now",
+                "RetroArch cheat files are made for original Game Boy, Mega Drive, SNES, PC Engine, \
+                 Master System and Game Gear games only, for now",
             );
-        }
-        let mut head = [0u8; 0x150];
-        let original = std::fs::File::open(&self.content)
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-            .is_ok()
-            && super::write::content_is_original_game_boy(&head);
-        if !original {
-            return refused(EV, "this game file is not an original Game Boy game");
+        };
+        if !rule.allows(&self.content) {
+            return refused(
+                EV,
+                "this game file is not a plain game of this machine (for the Game Boy: an \
+                 original Game Boy game)",
+            );
         }
         let (store, key) = match self.store() {
             Ok(s) => s,
@@ -2161,7 +2184,7 @@ impl Workshop {
             Ok(c) => c,
             Err(why) => return refused(EV, &why),
         };
-        let target = match (self.retroarch)() {
+        let target = match (self.retroarch)(rule) {
             Ok(t) => t,
             Err(why) => return refused(EV, &why),
         };
@@ -2171,7 +2194,7 @@ impl Workshop {
             None => {
                 return refused(
                     EV,
-                    "RetroArch's own Gambatte core was not found, so the cheats cannot be \
+                    "RetroArch's own core for this machine was not found, so the cheats cannot be \
                      checked against it",
                 );
             }
@@ -2561,6 +2584,21 @@ impl Workshop {
     }
 }
 
+/// Before holding in a fresh CORE_RAM session (`needs`): the same value set
+/// once, paused, so it is known that changes arrive. `Some` is the bytes found
+/// before that write; `None` when nothing had to be set.
+fn prove_first(
+    needs: bool,
+    paused: Result<(), String>,
+    set: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !needs {
+        return Ok(None);
+    }
+    paused?;
+    set().map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2569,7 +2607,7 @@ mod tests {
         Ok(Vec::new())
     }
 
-    fn no_retroarch() -> Result<RetroArchTarget, String> {
+    fn no_retroarch(_: &'static native_export::ExportRule) -> Result<RetroArchTarget, String> {
         Err("no RetroArch in this test".into())
     }
 
@@ -2606,6 +2644,32 @@ mod tests {
             freeze_consent: false,
             reverifying: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn a_fresh_ram_session_sets_a_freeze_once_before_holding_it() {
+        // Codex P2 on #598: a saved freeze in a fresh CORE_RAM session was
+        // always refused, because holding needs a proved change first.
+        let mut called = false;
+        let out = prove_first(true, Ok(()), || {
+            called = true;
+            Ok(vec![7])
+        });
+        assert_eq!(out, Ok(Some(vec![7])));
+        assert!(called, "the value is set once first");
+        // Already proved (or not a CORE_RAM session): nothing extra is sent.
+        assert_eq!(prove_first(false, Ok(()), || panic!("no write")), Ok(None));
+        // Not paused, or the write refused: no hold, and the reason is given.
+        assert_eq!(
+            prove_first(true, Err("pause the game first".into()), || panic!(
+                "no write"
+            )),
+            Err("pause the game first".into())
+        );
+        assert_eq!(
+            prove_first(true, Ok(()), || Err("refused".into())),
+            Err("refused".into())
+        );
     }
 
     fn frozen(value: Value) -> Frozen {
@@ -3271,7 +3335,7 @@ mod tests {
 
     static RA_TARGET: std::sync::Mutex<Option<RetroArchTarget>> = std::sync::Mutex::new(None);
 
-    fn test_retroarch() -> Result<RetroArchTarget, String> {
+    fn test_retroarch(_: &'static native_export::ExportRule) -> Result<RetroArchTarget, String> {
         RA_TARGET
             .lock()
             .unwrap()
@@ -3306,6 +3370,7 @@ mod tests {
         let root = d.path().join("ra-cheats");
         std::fs::create_dir_all(&root).unwrap();
         *RA_TARGET.lock().unwrap() = Some(RetroArchTarget {
+            rule: native_export::rule_for(native_export::GAME_BOY_PROFILE).unwrap(),
             cheat_root: root.clone(),
             core_file: Some(core),
         });

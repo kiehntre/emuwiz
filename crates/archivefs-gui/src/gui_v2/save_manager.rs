@@ -2,7 +2,8 @@
 //! machine, by game, with the library game it belongs to, and verified
 //! backups and exports.
 //!
-//! Originals are only read. Everything that looks at storage, even only to
+//! Originals are only read, except a memory card the person restores from its
+//! backup or undoes: that goes through the guarded restore. Everything that looks at storage, even only to
 //! tell where a file is kept, happens on a worker thread that can be given up
 //! on; this module owns the page state and its drawing. Nothing here needs the
 //! library database: the page hands its games over.
@@ -10,9 +11,13 @@
 use crate::ui::components::{
     ActionStyle, StatusTone, action_button, banner, card, format_size, status_badge, tab_row,
 };
+use archivefs_core::memory_card_inventory::restore_guard::{
+    ProcScanQuiescence, Ps2RestoreDiscovery, Ps2RestorePhase,
+};
 use archivefs_core::memory_card_manager::{
     CardHealth, CardPlatform,
     backup::{self as card_backup, CardBackup},
+    restore::{self, Places, RestorePreview},
 };
 use archivefs_core::save_library::{
     self as saves, EntryKind, GameSaves, SaveEntry, SaveLibrary, SearchRoots, StateEmulator,
@@ -25,6 +30,7 @@ use archivefs_core::save_library::{
     states,
     storage::{Guard, Storage},
 };
+use archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider;
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -45,9 +51,17 @@ pub(super) struct Folders {
     pub backups: PathBuf,
     pub exports: PathBuf,
     pub links: PathBuf,
+    pub journals: PathBuf,
 }
 
 impl Folders {
+    fn places(&self) -> Places {
+        Places {
+            backups: self.card_backups.clone(),
+            journals: self.journals.clone(),
+        }
+    }
+
     fn live() -> Result<Self, String> {
         let text = |error: archivefs_core::ArchiveFsError| error.to_string();
         Ok(Self {
@@ -55,6 +69,7 @@ impl Folders {
             backups: preserve::default_backup_root().map_err(text)?,
             exports: preserve::default_export_root().map_err(text)?,
             links: Links::default_path().map_err(text)?,
+            journals: Places::standard().map_err(text)?.journals,
         })
     }
 }
@@ -97,12 +112,23 @@ pub(super) enum Act {
     ExportOne(usize),
     ExportWhole(PathBuf),
     BackUpCard(PathBuf),
+    /// Put the card as it was in this backup back, as just shown.
+    Restore(Box<RestorePreview>),
+    /// Take back the change this journal records.
+    Undo(PathBuf),
+}
+
+/// What EmuWiz keeps: backups, and the changes made to cards.
+#[derive(Default)]
+struct Kept {
+    card_backups: Vec<CardBackup>,
+    backups: Vec<SaveBackup>,
+    changes: Ps2RestoreDiscovery,
 }
 
 struct Loaded {
     library: SaveLibrary,
-    card_backups: Vec<CardBackup>,
-    backups: Vec<SaveBackup>,
+    kept: Kept,
     links: Result<Links, String>,
     /// The links this page had when the file was read, if all were saved.
     links_turn: Option<u64>,
@@ -111,14 +137,16 @@ struct Loaded {
 
 struct Done {
     text: Result<String, String>,
-    card_backups: Vec<CardBackup>,
-    backups: Vec<SaveBackup>,
+    kept: Kept,
+    /// A card was changed, so the saves are looked for again.
+    changed: bool,
 }
 
 enum Outcome {
     Loaded(Box<Loaded>),
     Done(Done),
     Checked(PathBuf, String),
+    Preview(Result<Box<RestorePreview>, String>),
     Failed(String),
     OpenCard(Result<PathBuf, String>),
     Folder(Option<PathBuf>),
@@ -297,8 +325,13 @@ pub(super) struct State {
     /// Each has its own reader, so none can hold up the page or the others.
     disc_jobs: Vec<DiscJob>,
     checker: Option<DiscChecker>,
-    card_backups: Vec<CardBackup>,
-    backups: Vec<SaveBackup>,
+    kept: Kept,
+    /// Shown before a card is replaced, until it is or is not.
+    restoring: Option<Box<RestorePreview>>,
+    /// A card changed and its saves are to be read again.
+    look_again: bool,
+    /// Tells whether an emulator uses a card; the running system's if none.
+    emulators: Option<Arc<dyn QuiescenceProvider + Send + Sync>>,
     checks: HashMap<PathBuf, String>,
     selected: Option<String>,
     tab: Tab,
@@ -477,8 +510,8 @@ impl State {
         self.busy = None;
         self.message = Some((
             false,
-            "Stopped waiting for storage that does not answer. If a copy was being made, it may \
-             still be finished later; “Look again” shows what there is."
+            "Stopped waiting for storage that does not answer. If a copy or a restore was being made, it \
+             may still be finished later; “Look again” shows what there is."
                 .into(),
         ));
     }
@@ -502,11 +535,10 @@ impl State {
                 None => SearchRoots::live(guard.clone()),
             };
             let mut library = saves::load(&roots);
-            let (card_backups, backups) = backups_in(&folders, &guard, &mut library.skipped);
+            let kept = kept_in(&folders, &guard, &mut library.skipped);
             Outcome::Loaded(Box::new(Loaded {
                 library,
-                card_backups,
-                backups,
+                kept,
                 links: guard
                     .require_local_destination(&folders.links)
                     .and_then(|()| Links::load(&folders.links)),
@@ -517,6 +549,9 @@ impl State {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if self.job.is_none() && std::mem::take(&mut self.look_again) {
+            self.refresh(ctx);
+        }
         // Not drawn for a while: the person went to another page.
         let away = self
             .shown
@@ -610,8 +645,8 @@ impl State {
             Outcome::Loaded(loaded) => {
                 self.games = saves::by_game(&loaded.library);
                 self.library = Arc::new(loaded.library);
-                self.card_backups = loaded.card_backups;
-                self.backups = loaded.backups;
+                self.kept = loaded.kept;
+                self.restoring = None;
                 self.folders.get_or_insert(loaded.folders);
                 match loaded.links {
                     Ok(mut links) => {
@@ -652,8 +687,8 @@ impl State {
                 }
             }
             Outcome::Done(done) => {
-                self.card_backups = done.card_backups;
-                self.backups = done.backups;
+                self.kept = done.kept;
+                self.look_again = done.changed;
                 self.message = Some(match done.text {
                     Ok(text) => (true, text),
                     Err(text) => (false, text),
@@ -662,7 +697,10 @@ impl State {
             Outcome::Checked(location, text) => {
                 self.checks.insert(location, text);
             }
-            Outcome::Failed(why) => self.message = Some((false, why)),
+            Outcome::Preview(Ok(preview)) => self.restoring = Some(preview),
+            Outcome::Preview(Err(why)) | Outcome::Failed(why) => {
+                self.message = Some((false, why));
+            }
             Outcome::OpenCard(Ok(path)) => self.request = Some(Request::OpenCard(path)),
             Outcome::OpenCard(Err(why)) => self.message = Some((false, why)),
             Outcome::Folder(folder) => {
@@ -935,8 +973,12 @@ impl State {
         let busy = match &act {
             Act::BackUp(_) | Act::BackUpCard(_) => "Backing up and verifying…",
             Act::ExportOne(_) | Act::ExportWhole(_) => "Exporting and verifying…",
+            Act::Restore(_) => "Backing up the card, then restoring and verifying…",
+            Act::Undo(_) => "Undoing and verifying…",
         };
+        let emulators = self.emulators();
         self.start(ctx, busy, move || {
+            let mut changed = false;
             let text = match act {
                 Act::BackUp(indexes) => back_up(&library, &indexes, &titles, &folders, &guard),
                 Act::BackUpCard(path) => back_up_source(&library, &path, None, &folders, &guard)
@@ -948,14 +990,91 @@ impl State {
                         .map(|copy| format!("Copied and verified: {}", copy.display()))
                         .map_err(|error| format!("Nothing was exported: {error}"))
                 }
+                Act::Restore(preview) => {
+                    restore::restore_with(&preview, &folders.places(), &guard, &*emulators)
+                        .map(|done| {
+                            changed = true;
+                            let notice = done.notice.unwrap_or_default();
+                            let kept = if done.previous.is_some() {
+                                "The card as it was is kept as a backup; "
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "Restored and verified: {}. {kept}Undo is under “Card changes”. \
+                                 {notice}",
+                                done.card.display()
+                            )
+                        })
+                        .map_err(|error| format!("The restore did not finish: {error}"))
+                }
+                Act::Undo(journal) => {
+                    // What it undoes, for saying so; Undo reads the journal itself.
+                    let recorded =
+                        archivefs_core::memory_card_inventory::restore_guard::load_ps2_restore_journal(
+                            &journal,
+                        )
+                        .ok();
+                    restore::undo_with(&journal, &guard, &*emulators)
+                        .map(|()| {
+                            changed = true;
+                            undone_text(recorded.as_ref())
+                        })
+                        .map_err(|error| format!("Undo did not finish: {error}"))
+                }
             };
-            let (card_backups, backups) = backups_in(&folders, &guard, &mut Vec::new());
             Outcome::Done(Done {
                 text,
-                card_backups,
-                backups,
+                kept: kept_in(&folders, &guard, &mut Vec::new()),
+                changed,
             })
         });
+    }
+
+    fn emulators(&self) -> Arc<dyn QuiescenceProvider + Send + Sync> {
+        self.emulators
+            .clone()
+            .unwrap_or_else(|| Arc::new(ProcScanQuiescence::new()))
+    }
+
+    /// Looks at the backup and at the card it would replace; changes nothing.
+    fn preview_restore(
+        &mut self,
+        ctx: &egui::Context,
+        backup: &CardBackup,
+        place: Option<PathBuf>,
+    ) {
+        let record = backup.record_file();
+        let guard = self.guard.clone();
+        self.restoring = None;
+        self.start(ctx, "Looking at the backup and the card…", move || {
+            preview_at(&record, place.as_deref(), &guard)
+        });
+    }
+
+    /// The same, for a place the person chooses.
+    fn preview_restore_to(&mut self, ctx: &egui::Context, backup: &CardBackup) {
+        if self.job.is_some() {
+            return;
+        }
+        let record = backup.record_file();
+        let name = backup.source.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        let guard = self.guard.clone();
+        self.restoring = None;
+        self.start(ctx, "Choosing a place…", move || {
+            let place = rfd::FileDialog::new()
+                .set_title("Choose where the memory card goes")
+                .set_file_name(name)
+                .save_file();
+            match place {
+                Some(place) => preview_at(&record, Some(&place), &guard),
+                None => Outcome::Folder(None),
+            }
+        });
+        if let Some(job) = &mut self.job {
+            job.unhurried = true;
+        }
     }
 
     fn check_card_backup(&mut self, ctx: &egui::Context, backup: &CardBackup) {
@@ -1041,12 +1160,22 @@ impl State {
     }
 }
 
-/// EmuWiz's own backups, where those are on local storage.
-fn backups_in(
-    folders: &Folders,
-    guard: &Guard,
-    skipped: &mut Vec<saves::SkippedFolder>,
-) -> (Vec<CardBackup>, Vec<SaveBackup>) {
+fn preview_at(record: &Path, place: Option<&Path>, guard: &Guard) -> Outcome {
+    Outcome::Preview(
+        restore::preview(record, place, guard)
+            .map(Box::new)
+            .map_err(|error| {
+                format!(
+                    "This backup cannot be restored there now: {error}. “Restore to…” puts it \
+                     somewhere else."
+                )
+            }),
+    )
+}
+
+/// What EmuWiz keeps, where that is on local storage. A change that was
+/// interrupted is judged first; that never writes a card.
+fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFolder>) -> Kept {
     let mut local = |folder: &Path| {
         let place = guard.place(folder);
         let local = place.storage == Storage::Local;
@@ -1060,17 +1189,51 @@ fn backups_in(
         }
         local
     };
-    let cards = if local(&folders.card_backups) {
+    let card_backups = if local(&folders.card_backups) {
         card_backup::list_backups(&folders.card_backups)
     } else {
         Vec::new()
     };
-    let saves = if local(&folders.backups) {
+    let backups = if local(&folders.backups) {
         preserve::list_backups(&folders.backups)
     } else {
         Vec::new()
     };
-    (cards, saves)
+    let changes = if local(&folders.journals) {
+        let places = folders.places();
+        for change in restore::changes(&places).records {
+            if change.needs_recovery {
+                // What cannot be judged stays listed as it is.
+                let _ = restore::recover(&change.path, guard);
+            }
+        }
+        restore::changes(&places)
+    } else {
+        Ps2RestoreDiscovery::default()
+    };
+    Kept {
+        card_backups,
+        backups,
+        changes,
+    }
+}
+
+/// What an Undo did, as the question promised it: a card that was put where
+/// there was none is taken away again and its folder stays.
+fn undone_text(
+    recorded: Option<&archivefs_core::memory_card_inventory::restore_guard::Ps2RestoreJournal>,
+) -> String {
+    match recorded {
+        Some(recorded) if recorded.created => format!(
+            "Undone: the card at {} was taken away again; its folder stays.",
+            recorded.card_path.display()
+        ),
+        Some(recorded) => format!(
+            "Undone: {} is as it was before the restore.",
+            recorded.card_path.display()
+        ),
+        None => "Undone: the card is as it was before the restore.".into(),
+    }
 }
 
 /// `/path/to/file (Local)`.

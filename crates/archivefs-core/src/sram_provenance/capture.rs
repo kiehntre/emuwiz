@@ -365,7 +365,7 @@ impl Prepared {
                     continue;
                 }
                 current(&artifact)?;
-                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),artifact,explanation:"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks.".into()});
+                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),artifact,explanation:"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks.".into(),rewritten_since:false});
             }
             if origins.is_empty() {
                 return Err(

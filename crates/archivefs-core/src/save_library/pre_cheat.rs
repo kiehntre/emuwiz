@@ -163,11 +163,18 @@ fn location_among(
             "{} is not in a save folder EmuWiz knows, so it cannot be kept first",
             path.display()
         )),
-        [record] if !record.warnings.is_empty() => Err(format!(
-            "{} cannot be kept first: {}",
-            path.display(),
-            record.warnings.join("; ")
-        )),
+        // A save its own game wrote again since EmuWiz saw it (a cheat run
+        // does exactly that) is still that cartridge's save.
+        [record]
+            if !record.warnings.is_empty()
+                && !crate::sram_provenance::rewritten_by_its_own_game(record) =>
+        {
+            Err(format!(
+                "{} cannot be kept first: {}",
+                path.display(),
+                record.warnings.join("; ")
+            ))
+        }
         [record] => Ok(location_for(record, artifact_type)),
         _ => Err(format!(
             "{} is listed under more than one emulator profile, so EmuWiz cannot tell which it belongs to",

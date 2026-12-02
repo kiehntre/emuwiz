@@ -845,6 +845,7 @@ mod tests {
             session: session.into(),
             artifact: artifact.clone(),
             explanation: "isolated refreshed witness".into(),
+            rewritten_since: false,
             context: Context {
                 cartridge,
                 cartridge_identity,
@@ -1120,6 +1121,7 @@ mod tests {
             session: "synthetic observation".into(),
             artifact: artifact.clone(),
             explanation: "trusted-observation projection fixture only".into(),
+            rewritten_since: false,
             context: Context {
                 cartridge,
                 cartridge_identity: gold,

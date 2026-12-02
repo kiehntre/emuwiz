@@ -25,6 +25,27 @@ fn frame(
     )
 }
 
+/// Frames until the file's own checks, read on workers, have answered.
+fn until_checked(
+    context: &egui::Context,
+    workflows: &mut NativeWorkflows,
+    path: &Path,
+) -> egui::FullOutput {
+    for _ in 0..500 {
+        crate::emulator_setup::media_checks::poll(context);
+        workflows.launch_input_memo.forget();
+        let output = frame(context, workflows, path, Vec::new());
+        if !matches!(
+            workflows.launch_input(),
+            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        ) {
+            return output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the file's checks never answered");
+}
+
 fn text_center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
     match shape {
         egui::epaint::Shape::Text(text) if text.galley.text() == label => {
@@ -74,7 +95,7 @@ fn retry_current_bytes(repair: bool) {
         hasheous: HasheousState::Idle,
     };
     frame(&context, &mut workflows, &path, Vec::new());
-    let output = frame(&context, &mut workflows, &path, Vec::new());
+    let output = until_checked(&context, &mut workflows, &path);
     assert!(matches!(
         workflows.launch_input(),
         launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -193,10 +214,21 @@ fn cached_dual_cartridge(context: &egui::Context, path: &Path) -> NativeWorkflow
         report: Box::new(report),
         hasheous: HasheousState::Idle,
     };
+    // Nothing is offered until the file's own bytes have been checked, off
+    // this thread; then the plan appears by itself.
     assert!(matches!(
         workflows.launch_input(),
-        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
     ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(
+        workflows.launch_input(),
+        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+    ) {
+        assert!(std::time::Instant::now() < deadline, "never checked");
+        crate::emulator_setup::media_checks::poll(context);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     workflows
 }
 
@@ -370,6 +402,8 @@ fn blue_and_gold_dosbox_folder_review_is_reachable_without_release_identity() {
             launch_readiness_page::LaunchReadinessInput::DosBoxReview
         )
     {
+        crate::emulator_setup::media_checks::poll(&context);
+        workflows.launch_input_memo.forget();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(matches!(
@@ -418,4 +452,66 @@ fn changing_blue_details_selection_clears_dosbox_approval_before_returning_to_la
             .launch_standalone
             .dosbox_approval_for_test(None)
     );
+}
+
+/// A remembered game plays straight from Game Details, so the choice must be
+/// forgettable there; forgetting brings the question back.
+#[test]
+fn game_details_forgets_a_remembered_launch_choice() {
+    use archivefs_core::launch::remembered_launch_system as remembered;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Forget Me (USA).chd");
+    std::fs::write(&path, [0u8; 512]).unwrap();
+    let context = egui::Context::default();
+    let mut workflows = NativeWorkflows::new(context.clone());
+    workflows.app = crate::tests::app_with_cheat_game(path.to_str().unwrap(), "Philips CD-i");
+    let mut details = |events: Vec<egui::Event>| {
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    workflows.show_readiness_summary(
+                        ui,
+                        1,
+                        &path,
+                        None,
+                        Default::default(),
+                        &mut Activity::default(),
+                    );
+                });
+            },
+        );
+        output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, FORGET_LAUNCH_CHOICE))
+    };
+    assert!(details(Vec::new()).is_none(), "nothing is remembered yet");
+
+    let store = remembered::default_remembered_launch_systems_path().unwrap();
+    let entry =
+        remembered::RememberedLaunchSystem::for_current_file(&path, "Philips CD-i").unwrap();
+    remembered::remember_launch_system_at(&store, &entry).unwrap();
+    details(Vec::new());
+    let forget = details(Vec::new()).expect("Game Details offers Forget");
+    for pressed in [true, false] {
+        details(vec![
+            egui::Event::PointerMoved(forget),
+            egui::Event::PointerButton {
+                pos: forget,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(remembered::remembered_launch_system_at(&store, &path), None);
+    assert!(details(Vec::new()).is_none());
 }

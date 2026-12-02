@@ -120,6 +120,33 @@ pub struct SramOrigin {
     pub context: Context,
     pub artifact: Object,
     pub explanation: String,
+    /// Set only when everything about the witnessed session is still current
+    /// (configuration, cartridge, core, RetroArch, no conflicting claim) and
+    /// the one thing that changed is the save's bytes: the game was played
+    /// again. The file is still this cartridge's save; its new bytes are not
+    /// witnessed, so the state stays `NeedsReview`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewritten_since: bool,
+}
+
+/// The warning a record carries when its SRAM origin needs review.
+pub const ORIGIN_REVIEW_WARNING: &str = "SRAM origin needs review: ";
+
+/// A RetroArch save whose only doubt is that the witnessed cartridge's game
+/// wrote it again after the session EmuWiz saw (for example, a cheat run).
+/// Its snapshots can still be listed, kept and restored for that cartridge;
+/// it never becomes `Associated`.
+pub fn rewritten_by_its_own_game(
+    record: &crate::persistent_state_inventory::PersistentStateRecord,
+) -> bool {
+    record
+        .sram_origin
+        .as_ref()
+        .is_some_and(|origin| origin.state == OriginState::NeedsReview && origin.rewritten_since)
+        && record
+            .warnings
+            .iter()
+            .all(|warning| warning.starts_with(ORIGIN_REVIEW_WARNING))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {

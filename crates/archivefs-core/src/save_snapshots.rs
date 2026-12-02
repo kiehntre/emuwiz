@@ -15,6 +15,10 @@ pub mod history;
 /// Reading a kept file's bytes for viewing, verified.
 pub mod read;
 
+/// Backup and restore of the private copies games save into.
+pub mod destination;
+pub mod kept_copies;
+
 /// Guarded single-file restore and Undo: proves the emulator is closed and
 /// keeps the proof across the write.
 pub mod single_file_guard;
@@ -524,7 +528,17 @@ pub fn create_snapshot_checked(
     request: &SaveSnapshotRequest,
     still_consistent: &dyn Fn() -> bool,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
-    let source = validate_source(&request.location.path)?;
+    create_snapshot_from(&request.location.path, request, still_consistent)
+}
+
+/// [`create_snapshot_checked`] of `request.location`, with its files taken from
+/// `source`.
+fn create_snapshot_from(
+    source: &Path,
+    request: &SaveSnapshotRequest,
+    still_consistent: &dyn Fn() -> bool,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    let source = validate_source(source)?;
     match request.emulator_use {
         EmulatorUseStatus::Running => return Err(SaveSnapshotError::EmulatorRunning),
         EmulatorUseStatus::CardInUse => return Err(SaveSnapshotError::CardInUse),

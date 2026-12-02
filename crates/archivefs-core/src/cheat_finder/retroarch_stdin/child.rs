@@ -62,12 +62,14 @@
 //! config turns that off and the session also sends a second `QUIT`.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use super::registrations::ErrorLog;
 
 // The three stop notices (owner wording, 2026-11-23).
 /// Shown when the finder's RetroArch closed by itself or on `QUIT`.
@@ -271,27 +273,22 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Starts the bounded reader for the child's standard error. Never panics:
-/// a thread that cannot be created is returned as an error.
+/// Starts the live reader for the child's standard error ([`ErrorLog`]; what
+/// it keeps for diagnostics is bounded). Never panics: a thread that cannot
+/// be created, or a pipe that cannot be read live, is returned as an error.
 fn start_stderr_reader(
     stderr: std::process::ChildStderr,
-) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
+) -> std::io::Result<(ErrorLog, thread::JoinHandle<Vec<u8>>)> {
     #[cfg(test)]
     if FAIL_STDERR_READER.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("test: no thread could be created"));
     }
-    thread::Builder::new()
+    let log = ErrorLog::new(stderr.into(), STDERR_LIMIT)?;
+    let reader = log.clone();
+    let thread = thread::Builder::new()
         .name("cheat-finder-stderr".into())
-        .spawn(move || {
-            let mut stderr = stderr;
-            let mut kept = Vec::new();
-            let _ = (&mut stderr)
-                .take(STDERR_LIMIT as u64)
-                .read_to_end(&mut kept);
-            // Keep draining so the child never blocks on a full pipe.
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            kept
-        })
+        .spawn(move || reader.drain_to_end())?;
+    Ok((log, thread))
 }
 
 pub struct FinderChild {
@@ -299,6 +296,7 @@ pub struct FinderChild {
     sigterm_sent: bool,
     stopped: bool,
     stderr: Option<thread::JoinHandle<Vec<u8>>>,
+    log: Option<ErrorLog>,
 }
 
 impl FinderChild {
@@ -391,6 +389,7 @@ impl FinderChild {
             sigterm_sent: false,
             stopped: false,
             stderr: None,
+            log: None,
         };
         let (Some(stdin), Some(stdout), Some(stderr)) = (
             finder.child.stdin.take(),
@@ -403,7 +402,10 @@ impl FinderChild {
             )));
         };
         match start_stderr_reader(stderr) {
-            Ok(reader) => finder.stderr = Some(reader),
+            Ok((log, reader)) => {
+                finder.log = Some(log);
+                finder.stderr = Some(reader);
+            }
             Err(e) => {
                 drop((stdin, stdout));
                 return Err(
@@ -435,6 +437,11 @@ impl FinderChild {
     }
 
     /// Diagnostic only.
+    /// The child's log, read live.
+    pub(super) fn log(&self) -> Option<ErrorLog> {
+        self.log.clone()
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }

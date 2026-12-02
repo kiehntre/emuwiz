@@ -61,13 +61,17 @@ use super::backend::{RetroArchStdinBackend, StdinOptions};
 use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
 use super::link::Link;
+use super::live::{LiveCore, LiveProcess};
+use crate::cheat_finder::core_ram;
 use crate::cheat_finder::write::{
     ActiveEntry, Canary, MachineFact, Order, Refusal, SessionIdentity, SessionState, Span, Value,
     WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_game_boy_color,
     content_is_original_game_boy, may_hold, profile_canary, profile_content_header,
     profile_ram_fact, profile_system,
 };
-use crate::cheat_finder::write_op::{GateInputs, WriteOutcome, write_once};
+use crate::cheat_finder::write_op::{
+    GateInputs, RamProof, WriteOutcome, ram_write_once, write_once,
+};
 
 /// The only environment the child gets. Nothing is inherited. `HOME` and
 /// `DBUS_SESSION_BUS_ADDRESS` are not fields: they are always the session's
@@ -514,6 +518,11 @@ impl CoreIdentity {
 
     pub fn core_sha256(&self) -> [u8; 32] {
         self.core_sha256
+    }
+
+    /// The core file's device and inode.
+    pub fn core_dev_ino(&self) -> (u64, u64) {
+        (self.core_stamp.dev, self.core_stamp.ino)
     }
 
     pub fn options_sha256(&self) -> Option<[u8; 32]> {
@@ -1099,6 +1108,9 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         ("content_show_netplay", "\"false\"".into()),
         ("settings_show_network", "\"false\"".into()),
         ("stdin_cmd_enable", "\"true\"".into()),
+        // Stage A: memory registrations are INFO lines; a seed at warning
+        // level or above would hide them and every session would refuse.
+        ("frontend_log_level", "\"1\"".into()),
         // Always windowed, so the wizard window stays reachable (owner, G2).
         ("video_fullscreen", "\"false\"".into()),
         ("video_windowed_fullscreen", "\"false\"".into()),
@@ -1213,6 +1225,13 @@ pub fn generated_config(scratch: &Path, system: &Path) -> Result<String, String>
         .into_iter()
         .map(|(k, v)| format!("{k} = {v}\n"))
         .collect())
+}
+
+/// Stage A: RetroArch's log goes to standard error, where it is read live
+/// ([`super::registrations`]), and not to a file. With a file the lines that
+/// report memory would not be seen, and the session would be refused.
+fn with_live_log(generated: &str) -> String {
+    generated.replace("log_to_file = \"true\"\n", "log_to_file = \"false\"\n")
 }
 
 /// An input driver that reads the terminal takes stdin, which RetroArch
@@ -1410,6 +1429,10 @@ fn prepare_seeded(
     let mut generated =
         generated_config(&launch.scratch, &system).map_err(FinderStartError::Config)?;
     generated.push_str(&core_info_config(&core_info).map_err(FinderStartError::Config)?);
+    let live_log = launch.options.core_ram.is_some();
+    if live_log {
+        generated = with_live_log(&generated);
+    }
     let (text, kept) = compose_base_config(seed.as_deref(), &generated);
     let outcome = match outcome {
         SeedOutcome::Seeded { .. } => SeedOutcome::Seeded { lines: kept },
@@ -1429,6 +1452,9 @@ fn prepare_seeded(
             .map_err(|e| FinderStartError::Config(format!("{}: {e}", path.display())))?;
     }
     let mut args = launch.program_args.clone();
+    if live_log {
+        args.push(OsString::from("--verbose"));
+    }
     args.extend([
         OsString::from("--config"),
         config.clone().into_os_string(),
@@ -1486,6 +1512,17 @@ struct WriteBinding {
     /// machine, [`content_fixes_48k`]); Game Boy the session copy's
     /// cartridge header (W7; must always match).
     fact: MachineFact,
+    /// Stage A: set for a core reached through the CORE_RAM commands; the
+    /// canary and fact above are then empty and never used.
+    ram: Option<RamBinding>,
+}
+
+/// Stage A: what a CORE_RAM session is bound to besides the game.
+#[derive(Debug)]
+struct RamBinding {
+    live: LiveProcess,
+    /// A change has arrived and was read back.
+    proved: bool,
 }
 
 impl FinderSession {
@@ -1536,7 +1573,7 @@ impl FinderSession {
             super::link::BoundedPipe::new(stdin, super::link::BATCH_TIMEOUT),
             stdout,
         );
-        match RetroArchStdinBackend::connect(link, launch.options) {
+        match RetroArchStdinBackend::connect_with_log(link, launch.options, child.log()) {
             Ok(backend) => Ok(Self {
                 child,
                 bus: Some(bus),
@@ -1599,6 +1636,18 @@ impl FinderSession {
         if self.write_bound.is_some() {
             return Err("this session's writes are already bound".into());
         }
+        if let Some(binding) = core_ram::binding(profile_id) {
+            return match self.read_ram_binding(finder_session, binding) {
+                Ok(bound) => {
+                    self.write_bound = Some(bound);
+                    Ok(())
+                }
+                Err(why) => {
+                    self.write_lock.close(&why);
+                    Err(why)
+                }
+            };
+        }
         match self.read_binding(finder_session, profile_id) {
             Ok((identity, canary, fact)) => {
                 self.write_bound = Some(WriteBinding {
@@ -1606,6 +1655,7 @@ impl FinderSession {
                     canary,
                     profile_id: profile_id.to_string(),
                     fact,
+                    ram: None,
                 });
                 Ok(())
             }
@@ -1614,6 +1664,94 @@ impl FinderSession {
                 Err(why)
             }
         }
+    }
+
+    /// Stage A: binds a CORE_RAM session (read only). The memory was verified
+    /// when the session started (R1) and must be exactly the measured set;
+    /// the running program, the mapped core and the core file must be the
+    /// measured ones (M1); the game must be the session's own copy (system,
+    /// CRC of the file) and on the machine's positive list (N1).
+    fn read_ram_binding(
+        &mut self,
+        finder_session: &str,
+        binding: &'static core_ram::Binding,
+    ) -> Result<WriteBinding, String> {
+        match self.backend.ram_map() {
+            Some(map) if std::ptr::eq(map.binding(), binding) => {
+                if !map.exact() {
+                    return Err(
+                        "this game adds memory of its own (a save chip) that is not measured \
+                         yet, so it is searched but nothing is changed"
+                            .into(),
+                    );
+                }
+            }
+            _ => return Err("the game's memory was not verified".into()),
+        }
+        let core = self.core_identity.as_ref().map_err(String::clone)?;
+        let hex = |h: &[u8]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if hex(&core.core_sha256()) != binding.core_sha256 {
+            return Err(
+                "this version of the core is not the measured one, so nothing is changed".into(),
+            );
+        }
+        let live = LiveProcess::record(self.child.pid(), core.core_dev_ino())?;
+        if live.exe_sha256() != binding.exe_sha256 {
+            return Err(
+                "this version of RetroArch is not the measured one, so nothing is changed".into(),
+            );
+        }
+        let status = self
+            .backend
+            .content_status()
+            .map_err(|e| format!("the game's status could not be read: {e}"))?;
+        if status.system != binding.system {
+            return Err(format!(
+                "RetroArch reports system {:?}, not this profile's",
+                status.system
+            ));
+        }
+        let copy = self
+            .content_copy
+            .as_deref()
+            .ok_or("the session's game copy could not be read, so nothing is written")?;
+        let bytes = fs::read(copy)
+            .map_err(|e| format!("the session's game copy could not be read: {e}"))?;
+        let mut crc = flate2::Crc::new();
+        crc.update(&bytes);
+        if status.crc32 == 0 || status.crc32 != crc.sum() {
+            return Err("RetroArch's game is not the session's own copy".into());
+        }
+        if !binding.content.allows(copy, &bytes) {
+            return Err(
+                "this game file is not a plain cartridge of this machine, so it is searched but \
+                 nothing is changed"
+                    .into(),
+            );
+        }
+        Ok(WriteBinding {
+            identity: SessionIdentity {
+                session: finder_session.to_string(),
+                system: status.system,
+                basename: status.basename,
+                crc32: status.crc32,
+            },
+            canary: Canary {
+                address: 0,
+                bytes: Vec::new(),
+            },
+            profile_id: binding.profile_id.to_string(),
+            fact: MachineFact {
+                address: 0,
+                bytes: Vec::new(),
+                may_differ: false,
+                what: "verified memory",
+            },
+            ram: Some(RamBinding {
+                live,
+                proved: false,
+            }),
+        })
     }
 
     fn read_binding(
@@ -1625,6 +1763,18 @@ impl FinderSession {
         let Some((span, expected)) = profile_canary(profile_id) else {
             return Err("writing is not available for this machine and core".into());
         };
+        // F-gb-pin-binding: the measured hardware mode is a core option this
+        // session wrote; without that file there is no pin, so no write.
+        if profile_id == "game-boy-gambatte"
+            && !self
+                .core_identity
+                .as_ref()
+                .is_ok_and(|c| c.options_sha256().is_some())
+        {
+            return Err(
+                "the Game Boy hardware setting was not recorded, so nothing is written".into(),
+            );
+        }
         let status = self
             .backend
             .content_status()
@@ -1806,6 +1956,9 @@ impl FinderSession {
         let Some(bound) = self.write_bound.as_ref() else {
             return refuse("writing has not been bound to this game and machine");
         };
+        if bound.ram.is_some() {
+            return refuse("saved states are not available for this machine");
+        }
         let b = state_op::Bound {
             profile_id: &bound.profile_id,
             identity: &bound.identity,
@@ -1844,6 +1997,11 @@ impl FinderSession {
                 "writing has not been bound to this game and machine".into(),
             ));
         };
+        if bound.ram.is_some() {
+            return Err(StateFailure::Refused(
+                "saved states are not available for this machine".into(),
+            ));
+        }
         let b = state_op::Bound {
             profile_id: &bound.profile_id,
             identity: &bound.identity,
@@ -1862,13 +2020,28 @@ impl FinderSession {
         &self.held
     }
 
+    /// Stage A: a CORE_RAM session that has not yet seen a checked change
+    /// arrive. [`Self::hold`] refuses until one has; a caller freezing a value
+    /// sets it once first (codex P2 on #598).
+    pub fn needs_first_write(&self) -> bool {
+        self.write_bound
+            .as_ref()
+            .and_then(|b| b.ram.as_ref())
+            .is_some_and(|r| !r.proved)
+    }
+
     /// W3: start holding a value (written by the next [`Self::freeze_tick`]).
     /// At most four entries, none overlapping (D2, R2.5); only while writing
     /// is bound and the lock is open. Sends nothing.
     pub fn hold(&mut self, address: u32, value: Value) -> Result<(), Refusal> {
-        if self.write_bound.is_none() {
+        let Some(bound) = self.write_bound.as_ref() else {
             return Err(Refusal(
                 "writing has not been bound to this game and machine".into(),
+            ));
+        };
+        if bound.ram.as_ref().is_some_and(|r| !r.proved) {
+            return Err(Refusal(
+                "change a value once before holding one, so it is known that changes arrive".into(),
             ));
         }
         if let WriteLock::Closed { reason } = &self.write_lock {
@@ -1946,11 +2119,49 @@ impl FinderSession {
         pause_confirmed: bool,
         timeout: Duration,
     ) -> WriteOutcome {
-        let Some(bound) = self.write_bound.as_ref() else {
+        let Some(bound) = self.write_bound.as_mut() else {
             return WriteOutcome::Refused(Refusal(
                 "writing has not been bound to this game and machine".into(),
             ));
         };
+        if let Some(ram) = bound.ram.as_mut() {
+            let live_core = match &self.core_identity {
+                Ok(core) => Some(LiveCore {
+                    core,
+                    live: &ram.live,
+                }),
+                Err(_) => None,
+            };
+            let inputs = GateInputs {
+                session: &bound.identity.session,
+                state,
+                profile_id: &bound.profile_id,
+                core: live_core
+                    .as_ref()
+                    .map(|c| c as &dyn crate::cheat_finder::write::CoreCheck),
+                byte_order,
+                active,
+                pause_confirmed,
+            };
+            let Some((link, map, log)) = self.backend.ram_parts() else {
+                return WriteOutcome::Refused(Refusal("the game's memory was not verified".into()));
+            };
+            let out = ram_write_once(
+                link,
+                &mut self.write_lock,
+                &inputs,
+                request,
+                bound.identity.clone(),
+                RamProof {
+                    map,
+                    log,
+                    proved: ram.proved,
+                },
+                timeout,
+            );
+            ram.proved |= matches!(out, WriteOutcome::Written(_));
+            return out;
+        }
         let core = self
             .core_identity
             .as_ref()
