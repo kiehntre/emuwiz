@@ -315,8 +315,6 @@ remaining work is wiring, not reimplementation):
 - Direct ADF/HDF launch through FS-UAE (`3c07fd26`) and Amiberry
   (`04a7214a`); installed-folder WHDLoad launch. (Read-only HDF/RDB/ADF
   contents browsing is in Blue Game Details.)
-- Homebrew providers: a local offline catalogue (`7aad6911`) and GitHub
-  Releases listing (`7d88466b`); only a developer example calls them.
 - ZX Spectrum, Amstrad CPC and Atari ST POKE parsing; PCSX2 temporary-cheat
   readiness (`55e65ec9`); generic mod enable/order/disable plans.
 
@@ -344,7 +342,7 @@ inspection (`7dfa3a00`).
 contract); passing WHDLoad trainer options at launch (FS-UAE ignores them and
 Amiberry has no verified channel); IPF images (proprietary CAPS/SPS library;
 hash-only); downloading remote RomM manuals (no approved URL-opening design);
-homebrew artifact download (hand-off only, by design); managed shadPS4 download
+managed shadPS4 download
 and PS4 PKG input (manual install and extracted folders only, by design).
 
 **PPSSPP cheat Apply — bounded supported slice:** Blue can preview, explicitly
@@ -357,8 +355,8 @@ games are refused. See [the supported contract](docs/ppsspp-cheat-install.md).
 
 **Not yet implemented:** MAME cheat apply (core has preview only);
 a Wii U key-store check; NKit-to-ISO restore; DMS-to-ADF decompression; a
-WinUAE adapter; homebrew file matching, library import and providers beyond
-the two above (for example itch.io); EKA2L1 (N-Gage), ep128emu (Enterprise),
+WinUAE adapter; homebrew sources beyond the built-in list, Homebrew Hub and GitHub Releases
+(for example itch.io), and homebrew for systems other than NES and Game Boy, Color and Advance; EKA2L1 (N-Gage), ep128emu (Enterprise),
 Palm, Psion and Gamate emulator adapters.
 
 The shared `patch_manager` orchestration layer (platform filtering,

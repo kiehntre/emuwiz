@@ -93,12 +93,19 @@ pub mod game_firmware_adapters;
 /// already selected launch candidate. Explains; never decides or mutates.
 pub mod game_firmware_readiness;
 pub mod game_profile_planner;
+/// Which homebrew files may be downloaded, and downloading one.
+pub mod homebrew_acquire;
 /// Provider-neutral homebrew project, release and artifact metadata types.
 pub mod homebrew_artifact;
 /// Offline discovery from an explicitly supplied local metadata catalogue.
 pub mod homebrew_catalogue;
 /// GitHub Releases provider for already-known homebrew repositories.
 pub mod homebrew_github;
+/// Homebrew Hub catalogue provider.
+pub mod homebrew_hub;
+/// Importing downloaded homebrew into the library, and undoing it.
+pub mod homebrew_library;
+pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod identity_attention;
@@ -776,6 +783,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
@@ -804,6 +813,10 @@ pub mod wiiu_disc;
 /// launch and cheat/mod execution keep re-verifying from a fresh
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
+
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
 
 #[derive(Debug)]
 pub enum ArchiveFsError {

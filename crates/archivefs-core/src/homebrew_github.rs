@@ -346,6 +346,10 @@ pub struct GithubAssetDetails {
     pub updated_at_unix: Option<u64>,
 }
 
+fn unstated_is_a_copy() -> bool {
+    true
+}
+
 /// The repository facts needed for identity and software-licence evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRepositoryFacts {
@@ -353,6 +357,13 @@ pub struct GithubRepositoryFacts {
     pub full_name: String,
     pub html_url: String,
     pub spdx_id: Option<String>,
+    /// The repository has a licence file GitHub does not recognise: terms of
+    /// its own, which nobody has read.
+    #[serde(default)]
+    pub own_terms: bool,
+    /// A copy, or not stated.
+    #[serde(default = "unstated_is_a_copy")]
+    pub fork: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,17 +543,21 @@ impl<T: GithubTransport> GithubReleasesProvider<T> {
             .filter(|url| url.starts_with("https://github.com/"))
             .ok_or_else(|| malformed("has no github.com html_url"))?
             .to_string();
-        let spdx_id = value
-            .get("license")
+        let licence = value.get("license").filter(|license| !license.is_null());
+        let spdx_id = licence
             .and_then(|license| license.get("spdx_id"))
             .and_then(serde_json::Value::as_str)
             .filter(|spdx| !spdx.is_empty() && *spdx != "NOASSERTION")
             .map(str::to_string);
+        let own_terms = licence.is_some() && spdx_id.is_none();
         Ok(GithubRepositoryFacts {
             repository_id,
             full_name,
             html_url,
             spdx_id,
+            own_terms,
+            // Not knowing counts as a copy.
+            fork: value.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
         })
     }
 
