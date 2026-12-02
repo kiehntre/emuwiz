@@ -842,10 +842,8 @@ fn compose_retroarch(
     ) else {
         return Err(CheatLaunchBlockReason::FactsMissing);
     };
-    let content_basename = facts
-        .content_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
+    // The name RetroArch itself looks for, or the derivative is never loaded.
+    let content_basename = crate::patch_manager::retroarch_cheat_basename(&facts.content_path)
         .ok_or(CheatLaunchBlockReason::ContentPathInvalid)?;
 
     let derivative_inputs: Vec<CheatDerivativeInput<'_>> = inputs

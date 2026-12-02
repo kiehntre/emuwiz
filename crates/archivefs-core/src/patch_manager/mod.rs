@@ -389,7 +389,7 @@ pub use cheat_journey::{
 pub use cheat_launch_derivative::{
     CheatDerivativeEntryRecord, CheatDerivativeError, CheatDerivativeInput, CheatLaunchDerivative,
     CheatLaunchDerivativeKind, CheatSourceReference, MAX_LAUNCH_DERIVATIVE_ENTRIES,
-    is_safe_cheat_name_part, render_retroarch_selected_derivative,
+    is_safe_cheat_name_part, render_retroarch_selected_derivative, retroarch_cheat_basename,
 };
 pub use cheat_loadability::{
     CheatEnablementEvidence, CheatIdentityStrength, CheatInstalledFileCheck,

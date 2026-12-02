@@ -341,9 +341,8 @@ fn render_entry(rule: &ExportRule, i: usize, c: &SavedCheat) -> String {
 /// RetroArch's file name for this game: the content file's name without
 /// its extension, plus `.cht`. Refused when that name is not plain.
 pub fn cht_file_name(content: &Path) -> Result<String, String> {
-    let stem = content
-        .file_stem()
-        .and_then(OsStr::to_str)
+    // The name RetroArch itself looks for, or the file is never loaded.
+    let stem = crate::patch_manager::retroarch_cheat_basename(content)
         .ok_or("the game file's name cannot be used for a RetroArch cheat file")?;
     if stem.is_empty()
         || stem.trim() != stem

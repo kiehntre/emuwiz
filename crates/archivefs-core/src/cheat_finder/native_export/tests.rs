@@ -103,6 +103,24 @@ fn the_file_is_named_after_the_game_file_as_retroarch_looks_for_it() {
         cht_file_name(Path::new("/lib/gb/THE HUMANS.gb")).unwrap(),
         "THE HUMANS.cht"
     );
+    // Measured by CALIBURN on RetroArch 1.21.0 (2026-12-02): RetroArch
+    // removes the extension twice, so a dot in the game's name shortens
+    // the cheat file's name; a name with no other dot is unchanged.
+    for (game, cht) in [
+        ("Dr. Mario Jr. (USA).nds", "Dr. Mario Jr.cht"),
+        (
+            "New Super Mario Bros. (USA, Australia).nds",
+            "New Super Mario Bros.cht",
+        ),
+        ("sm64.v64", "sm64.cht"),
+        ("Tetris (World).gb", "Tetris (World).cht"),
+    ] {
+        assert_eq!(
+            cht_file_name(&Path::new("/lib").join(game)).unwrap(),
+            cht,
+            "{game}"
+        );
+    }
     assert!(cht_file_name(Path::new("/lib/gb/ odd.gb")).is_err());
     assert!(cht_file_name(Path::new("/lib/gb/odd\u{7}.gb")).is_err());
 }
@@ -477,7 +495,7 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
 /// with its fields intact.
 #[test]
 fn every_rendered_cheat_is_a_selectable_retroarch_memory_cheat() {
-    use crate::patch_manager::cht_document::{ChtInstallEntry, parse_cht_text, render_cht_file};
+    use crate::patch_manager::{ChtInstallEntry, parse_cht_text, render_cht_file};
     let text = render_cht(
         gb_rule(),
         &[
