@@ -281,14 +281,19 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     let mut w = world();
     let save = w.target.location.path.clone();
     fs::write(&save, b"before cheats").unwrap();
-    // A disc game's launch file, with no verified cartridge evidence: the
-    // key is the one Play with cheats derives from the same file.
-    let content = w.dir.path().join("Game (Disc 1).cue");
-    fs::write(&content, b"FILE \"Game (Disc 1).bin\" BINARY\n").unwrap();
-    let key = archivefs_core::save_library::pre_cheat::game_key_of_content(&content).unwrap();
+    // A disc or unverified game: no verified cartridge evidence, and its
+    // launch file is never read (here it does not even exist), so opening the
+    // Saves page reads no game content.
+    let stem = save.file_stem().unwrap().to_string_lossy().into_owned();
+    let game = archivefs_core::save_library::pre_cheat::CataloguedGame {
+        content: w.dir.path().join("library").join(format!("{stem}.cue")),
+        platform: Some("Game Boy".into()),
+        verified_sha256: None,
+    };
+    assert!(!game.content.exists());
     let backup = create_snapshot(&SaveSnapshotRequest {
         location: w.target.location.clone(),
-        game_identity: Some(format!("LooseRomSha256:{key}")),
+        game_identity: Some(format!("LooseRomSha256:{}", "e".repeat(64))),
         platform: Some("Game Boy".into()),
         storage_root: w.dir.path().join("snapshots"),
         available_space_bytes: Some(1 << 20),
@@ -300,12 +305,18 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     // The cheat run changed the save: it is no longer listed as the game's.
     fs::write(&save, b"after cheats").unwrap();
     let root = w.dir.path().join("snapshots");
-    let listed = super::super::save_snapshots::pre_cheat_backups(&root, &content, &[]);
+    let listed = super::super::save_snapshots::pre_cheat_backups(&root, &game, &[]);
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].storage_path, backup.storage_path);
+    assert_eq!(listed[0].0.storage_path, backup.storage_path);
+    // Shown, but as matched by file name only, never as verified.
+    assert_eq!(
+        listed[0].1,
+        archivefs_core::save_library::pre_cheat::BackupMatch::ByFileName
+    );
+    let listed: Vec<_> = listed.into_iter().map(|(s, _)| s).collect();
     // A live save that lists its own history hides the duplicate.
     assert!(
-        super::super::save_snapshots::pre_cheat_backups(&root, &content, &[w.target.clone()])
+        super::super::save_snapshots::pre_cheat_backups(&root, &game, &[w.target.clone()])
             .is_empty()
     );
     // Restored to the place it was kept from, with its owner unproved, then

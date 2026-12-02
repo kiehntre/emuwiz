@@ -442,3 +442,43 @@ fn a_backup_taken_before_cheats_stays_listed_by_its_game_after_the_save_changes(
     fs::write(&kept, b"tampered").unwrap();
     assert!(backups_for_game(&w.root, "abc").is_empty());
 }
+
+#[test]
+fn the_saves_page_finds_backups_without_reading_the_game_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    fs::write(&w.save, b"after cheats").unwrap();
+    // The game file cannot be read at all (as if on storage that must not be
+    // read in bulk): any attempt to read it would fail the lookup.
+    let library = w.dir.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    let content = library.join("game.gb");
+    fs::write(&content, vec![0u8; 4 << 20]).unwrap();
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o000)).unwrap();
+    let game = |verified: Option<&str>, name: &str, platform: &str| CataloguedGame {
+        content: library.join(name),
+        platform: Some(platform.into()),
+        verified_sha256: verified.map(str::to_string),
+    };
+    // Verified: the recorded cartridge key is the backup's key.
+    let found = backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, BackupMatch::Verified);
+    // No verified identity (disc, unverified): shown, matched by file name.
+    let found = backups_for_catalogued_game(&w.root, &game(None, "game.gb", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, BackupMatch::ByFileName);
+    // Missing file: still found from names alone.
+    let found = backups_for_catalogued_game(&w.root, &game(None, "game.cue", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    // Another game's names or another platform: nothing, and no reads.
+    assert!(backups_for_catalogued_game(&w.root, &game(None, "other.gb", "Game Boy")).is_empty());
+    assert!(backups_for_catalogued_game(&w.root, &game(None, "game.gb", "NES")).is_empty());
+    // A verified cartridge with another key is another game, whatever its
+    // name.
+    assert!(
+        backups_for_catalogued_game(&w.root, &game(Some("def"), "game.gb", "Game Boy")).is_empty()
+    );
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o600)).unwrap();
+}

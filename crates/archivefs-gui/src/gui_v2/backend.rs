@@ -258,9 +258,9 @@ pub(super) enum Command {
     SaveSnapshotHistory {
         root: std::path::PathBuf,
         targets: Vec<super::save_snapshots::SnapshotTarget>,
-        /// The file Play with cheats launches for this game, for its backups
-        /// taken before cheats.
-        game_content: Option<std::path::PathBuf>,
+        /// What the catalogue records about this game, for its backups taken
+        /// before cheats (no game file is read).
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
     CreateSaveSnapshot {

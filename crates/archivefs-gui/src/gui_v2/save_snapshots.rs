@@ -65,7 +65,10 @@ pub(super) struct SnapshotReport {
     pub(super) records: BTreeMap<PathBuf, RecordSnapshots>,
     pub(super) warnings: Vec<String>,
     /// This game's backups taken before cheats that no live save above lists.
-    pub(super) pre_cheat: Vec<archivefs_core::save_snapshots::SaveSnapshot>,
+    pub(super) pre_cheat: Vec<(
+        archivefs_core::save_snapshots::SaveSnapshot,
+        archivefs_core::save_library::pre_cheat::BackupMatch,
+    )>,
 }
 
 #[derive(Default)]
@@ -302,25 +305,46 @@ pub(super) fn create(
     })
 }
 
-/// The plain file Play with cheats launches for this game. Its backups'
-/// key is derived from it on the worker by the same function the launch
-/// used (`pre_cheat::game_key_of_content`), for verified, disc and
-/// unverified games alike.
-pub(super) fn pre_cheat_key(game: &Game) -> Option<std::path::PathBuf> {
-    Some(game.archive.absolute_path.clone())
+/// What the catalogue already records about this game, for finding its
+/// backups taken before cheats without reading the game file.
+pub(super) fn pre_cheat_key(
+    game: &Game,
+) -> Option<archivefs_core::save_library::pre_cheat::CataloguedGame> {
+    use archivefs_core::game_identity::IdentityKind;
+    let verified_sha256 = if game.inspection_incomplete {
+        None
+    } else {
+        game.archive
+            .identity_report
+            .as_ref()
+            .and_then(|report| {
+                report.evidence.iter().find(|e| {
+                    e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
+                })
+            })
+            .and_then(|e| e.value.clone())
+    };
+    Some(archivefs_core::save_library::pre_cheat::CataloguedGame {
+        content: game.archive.absolute_path.clone(),
+        platform: game.archive.platform.clone(),
+        verified_sha256,
+    })
 }
 
-/// Worker: the backups taken before cheats for the game launched from
-/// `content` that are not already listed under one of `targets` (a live save
-/// shows its own).
+/// Worker: the backups taken before cheats for `game` that are not already
+/// listed under one of `targets` (a live save shows its own). Reads no game
+/// file.
 pub(super) fn pre_cheat_backups(
     root: &std::path::Path,
-    content: &std::path::Path,
+    game: &archivefs_core::save_library::pre_cheat::CataloguedGame,
     targets: &[SnapshotTarget],
-) -> Vec<archivefs_core::save_snapshots::SaveSnapshot> {
-    archivefs_core::save_library::pre_cheat::backups_for_content(root, content)
+) -> Vec<(
+    archivefs_core::save_snapshots::SaveSnapshot,
+    archivefs_core::save_library::pre_cheat::BackupMatch,
+)> {
+    archivefs_core::save_library::pre_cheat::backups_for_catalogued_game(root, game)
         .into_iter()
-        .filter(|s| {
+        .filter(|(s, _)| {
             !targets
                 .iter()
                 .any(|t| t.location.path == s.manifest.original_save_path)
@@ -358,10 +382,11 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
     ui.add_space(theme::SPACE_XS);
     ui.label(egui::RichText::new("Backups taken before cheats").strong());
     ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
+    use archivefs_core::save_library::pre_cheat::BackupMatch;
     let busy = app.saves_states.snapshots.history_job.is_some()
         || app.saves_states.single_file.job.is_some();
     let mut chosen = None;
-    for snapshot in &backups {
+    for (snapshot, matched) in &backups {
         ui.push_id(&snapshot.storage_path, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
@@ -369,6 +394,17 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
                     format_unix_seconds(snapshot.manifest.snapshot_unix_seconds),
                     snapshot.manifest.original_save_path.display()
                 ));
+                match matched {
+                    BackupMatch::Verified => {
+                        ui.weak("Kept for this game");
+                    }
+                    BackupMatch::ByFileName => {
+                        ui.colored_label(
+                            theme::WARNING,
+                            "Matched by file name: not verified as this game's",
+                        );
+                    }
+                }
                 if ui
                     .add_enabled(!busy, egui::Button::new("Restore pre-cheat save…"))
                     .clicked()
@@ -392,7 +428,7 @@ pub(super) fn ensure_history(
     app: &mut App,
     game_id: i64,
     targets: Vec<SnapshotTarget>,
-    game_content: Option<std::path::PathBuf>,
+    game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
 ) {
     let generation = app.saves_states.generation;
     let panel = &mut app.saves_states.snapshots;

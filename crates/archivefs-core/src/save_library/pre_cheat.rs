@@ -212,71 +212,108 @@ pub fn is_pre_cheat(snapshot: &SaveSnapshot) -> bool {
 /// the save was this game's), never by the save file as it is now, so they
 /// stay listed after the cheat run changed it, and a save kept beside the
 /// game is listed too.
-/// The one game key pre-cheat backups are kept and listed under: the
-/// SHA-256 of the exact plain file Play with cheats launches. The same for a
-/// verified cartridge, a disc's launch file and an owner-approved unverified
-/// game, so a backup made at launch is always listed for its game. Reads the
-/// whole file.
+/// The key a pre-cheat backup is kept under: the SHA-256 of the exact plain
+/// file Play with cheats launches (verified cartridge, disc launch file or
+/// owner-approved unverified game alike). Read at launch only; the Saves page
+/// never calls this (see [`backups_for_catalogued_game`]).
 pub fn game_key_of_content(content: &Path) -> Result<String, String> {
     Ok(crate::cheat_finder::cheat_store::GameKey::of_file(content)?
         .sha_hex()
         .to_ascii_lowercase())
 }
 
-/// [`backups_for_game`] for the game launched from `content`. The file is
-/// read only when there is any backup taken before cheats to match, and its
-/// key is remembered while its size and modification time are unchanged.
-pub fn backups_for_content(root: &Path, content: &Path) -> Vec<SaveSnapshot> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Seen = (PathBuf, u64, Option<SystemTime>);
-    static KEYS: OnceLock<Mutex<HashMap<Seen, String>>> = OnceLock::new();
-    if !list_snapshots(root).snapshots.iter().any(is_pre_cheat) {
-        return Vec::new();
-    }
-    let Ok(metadata) = std::fs::metadata(content) else {
-        return Vec::new();
-    };
-    if !metadata.is_file() {
-        return Vec::new();
-    }
-    let seen = (
-        content.to_path_buf(),
-        metadata.len(),
-        metadata.modified().ok(),
-    );
-    let keys = KEYS.get_or_init(Default::default);
-    let known = keys.lock().ok().and_then(|k| k.get(&seen).cloned());
-    let key = match known {
-        Some(key) => key,
-        None => match game_key_of_content(content) {
-            Ok(key) => {
-                if let Ok(mut k) = keys.lock() {
-                    k.insert(seen, key.clone());
-                }
-                key
+/// How a backup taken before cheats was found for a catalogued game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupMatch {
+    /// The game's recorded, verified cartridge SHA-256 is the key the backup
+    /// was kept under.
+    Verified,
+    /// Only the names agree: the save is named after this game's file (as
+    /// RetroArch names saves) for the same platform. Not proved to be this
+    /// game's; shown as unverified, never hidden.
+    ByFileName,
+}
+
+/// What the catalogue already records about a game: enough to find its
+/// backups taken before cheats without reading the game file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CataloguedGame {
+    /// The file Play with cheats launches (only its name is used).
+    pub content: PathBuf,
+    pub platform: Option<String>,
+    /// The identity report's verified loose-ROM SHA-256, when there is one.
+    pub verified_sha256: Option<String>,
+}
+
+/// The backups taken before cheats that belong, or may belong, to `game`,
+/// newest first. Decided from recorded identity and each backup's own
+/// manifest only: the game file is never opened, so opening the Saves page
+/// reads no game content, local or remote.
+pub fn backups_for_catalogued_game(
+    root: &Path,
+    game: &CataloguedGame,
+) -> Vec<(SaveSnapshot, BackupMatch)> {
+    let stem = game.content.file_stem();
+    let mut found: Vec<(SaveSnapshot, BackupMatch)> = retroarch_pre_cheat_sram(root)
+        .into_iter()
+        .filter_map(|snapshot| {
+            let manifest = &snapshot.manifest;
+            let key = manifest
+                .game_identity
+                .as_deref()
+                .and_then(|g| g.strip_prefix("LooseRomSha256:"));
+            if key.is_some_and(|key| {
+                game.verified_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(key))
+            }) {
+                return Some((snapshot, BackupMatch::Verified));
             }
-            Err(_) => return Vec::new(),
-        },
-    };
-    backups_for_game(root, &key)
+            // A verified cartridge whose key differs is proved to be another
+            // game: never offered by name.
+            if game.verified_sha256.is_some() {
+                return None;
+            }
+            let same_platform = match (&manifest.platform, &game.platform) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            (same_platform && stem.is_some() && manifest.original_save_path.file_stem() == stem)
+                .then_some((snapshot, BackupMatch::ByFileName))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.0.manifest
+            .snapshot_unix_seconds
+            .cmp(&a.0.manifest.snapshot_unix_seconds)
+    });
+    found
+}
+
+/// Every verified RetroArch battery-save backup taken before cheats.
+fn retroarch_pre_cheat_sram(root: &Path) -> Vec<SaveSnapshot> {
+    list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            is_pre_cheat(snapshot)
+                && snapshot.manifest.artifact_type == SaveArtifactType::Sram
+                && snapshot.manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect()
 }
 
 pub fn backups_for_game(root: &Path, game_key: &str) -> Vec<SaveSnapshot> {
     let identity = format!("LooseRomSha256:{}", game_key.to_ascii_lowercase());
-    let mut found: Vec<SaveSnapshot> = list_snapshots(root)
-        .snapshots
+    let mut found: Vec<SaveSnapshot> = retroarch_pre_cheat_sram(root)
         .into_iter()
         .filter(|snapshot| {
-            let manifest = &snapshot.manifest;
-            is_pre_cheat(snapshot)
-                && manifest.artifact_type == SaveArtifactType::Sram
-                && manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
-                && manifest
-                    .game_identity
-                    .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(&identity))
-                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+            snapshot
+                .manifest
+                .game_identity
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(&identity))
         })
         .collect();
     found.sort_by(|a, b| {
