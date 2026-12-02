@@ -6,6 +6,24 @@ use crate::memory_card_manager::sha256_hex;
 use crate::standalone_patch::{apply_bps, apply_ips};
 use std::os::unix::fs::symlink;
 
+type ReadHook = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    /// Runs once right after the next file read on this thread.
+    static AFTER_READ: std::cell::RefCell<Option<ReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_read(path: &Path) {
+    if let Some(hook) = AFTER_READ.with(|hook| hook.borrow_mut().take()) {
+        hook(path);
+    }
+}
+
+fn after_next_read(hook: impl FnOnce(&Path) + 'static) {
+    AFTER_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
 fn fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("disc.iso");
@@ -378,4 +396,87 @@ fn checksums_stream_through_both_views() {
         document.checksums(false, &progress).unwrap(),
         super::super::checksums::of(&edited)
     );
+}
+
+#[test]
+fn a_change_during_the_last_read_is_refused_not_kept() {
+    let bytes = noise(7, 5000);
+    let (dir, path) = fixture(&bytes);
+    let document = SectionedDocument::open(&path, &TrustedRoots::none()).unwrap();
+    // The file changes while its only section is being read.
+    after_next_read(|path| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"late")
+            .unwrap();
+    });
+    let copy = dir.path().join("copy.bin");
+    assert_eq!(
+        document.save_copy(&copy, &Progress::new()),
+        Err(HexError::Changed(path.clone()))
+    );
+    assert!(!copy.exists());
+    let document = SectionedDocument::open(&path, &TrustedRoots::none()).unwrap();
+    after_next_read(|path| fs::write(path, b"x").unwrap());
+    assert!(matches!(
+        document.checksums(true, &Progress::new()),
+        Err(HexError::Changed(_))
+    ));
+}
+
+/// Bytes that run a hook when a given offset is read (and then fail).
+struct Tripwire {
+    bytes: Vec<u8>,
+    at: u64,
+    hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl ByteSource for Tripwire {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        if offset >= self.at
+            && let Some(hook) = self.hook.lock().unwrap().take()
+        {
+            hook();
+            return Err(HexError::Io("read failed".into()));
+        }
+        BytesSource(self.bytes.clone()).read_at(offset, buffer)
+    }
+}
+
+#[test]
+fn an_unfinished_copy_is_removed_but_a_file_put_in_its_place_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.iso");
+    let moved = dir.path().join("moved.iso");
+    let (hook_copy, hook_moved) = (copy.clone(), moved.clone());
+    let source = Tripwire {
+        bytes: noise(8, SCAN_BYTES + 10),
+        at: SCAN_BYTES as u64,
+        hook: std::sync::Mutex::new(Some(Box::new(move || {
+            // Someone moves the partial copy away and puts their own file
+            // at its name before the copy fails.
+            fs::rename(&hook_copy, &hook_moved).unwrap();
+            fs::write(&hook_copy, b"the user's own file").unwrap();
+        }))),
+    };
+    let document = SectionedDocument::from_source(Box::new(source)).unwrap();
+    assert!(document.save_copy(&copy, &Progress::new()).is_err());
+    assert_eq!(fs::read(&copy).unwrap(), b"the user's own file");
+
+    // Without interference the unfinished copy is removed as before.
+    let source = Tripwire {
+        bytes: noise(9, SCAN_BYTES + 10),
+        at: SCAN_BYTES as u64,
+        hook: std::sync::Mutex::new(Some(Box::new(|| {}))),
+    };
+    let document = SectionedDocument::from_source(Box::new(source)).unwrap();
+    let other = dir.path().join("other.iso");
+    assert!(document.save_copy(&other, &Progress::new()).is_err());
+    assert!(!other.exists());
 }

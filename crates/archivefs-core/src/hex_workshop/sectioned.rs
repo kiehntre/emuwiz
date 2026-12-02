@@ -25,10 +25,13 @@ use crate::safe_read::{TrustedRoots, open_bounded_read};
 use crate::save_editor::diff;
 use crate::standalone_patch::{self, MAX_DECLARED_OUTPUT_BYTES, read_var};
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -107,12 +110,8 @@ impl FileSource {
     }
 }
 
-impl ByteSource for FileSource {
-    fn len(&self) -> u64 {
-        self.stamp.len
-    }
-
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+impl FileSource {
+    fn unchanged(&self) -> Result<(), HexError> {
         let metadata = self
             .file
             .metadata()
@@ -120,9 +119,25 @@ impl ByteSource for FileSource {
         if Stamp::of(&metadata) != self.stamp {
             return Err(HexError::Changed(self.path.clone()));
         }
+        Ok(())
+    }
+}
+
+impl ByteSource for FileSource {
+    fn len(&self) -> u64 {
+        self.stamp.len
+    }
+
+    /// Refuses before reading if the file has changed, and refuses the
+    /// bytes read if it changed while they were being read.
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        self.unchanged()?;
         self.file
             .read_exact_at(buffer, offset)
-            .map_err(|error| io(&self.path, error))
+            .map_err(|error| io(&self.path, error))?;
+        #[cfg(test)]
+        tests::after_read(&self.path);
+        self.unchanged()
     }
 
     fn path(&self) -> Option<&Path> {
@@ -146,6 +161,86 @@ impl ByteSource for BytesSource {
             .ok_or(HexError::OutOfRange)?;
         buffer.copy_from_slice(bytes);
         Ok(())
+    }
+}
+
+/// A file this document created, with the folder it was created in held
+/// open, so an unfinished copy can be removed without touching anything
+/// that has since been put at the same name.
+struct NewFile {
+    directory: File,
+    name: CString,
+    file: File,
+    identity: (u64, u64),
+}
+
+impl NewFile {
+    fn create(path: &Path) -> Result<Self, HexError> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(HexError::Io(format!("{}: not a file name", path.display())));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(parent)
+            .map_err(|error| io(parent, error))?;
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| HexError::Io(format!("{}: not a file name", path.display())))?;
+        // SAFETY: `directory` is an open descriptor and `name` a valid C
+        // string for the duration of the call.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                HexError::DestinationExists(path.to_path_buf())
+            } else {
+                io(path, error)
+            });
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata().map_err(|error| io(path, error))?;
+        Ok(Self {
+            directory,
+            name,
+            file,
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    /// Removes the created file, but only while the name still leads to it.
+    fn remove(self) {
+        // SAFETY: zeroed `stat` is a valid out-parameter for fstatat.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid descriptor, C string and out-parameter.
+        let found = unsafe {
+            libc::fstatat(
+                self.directory.as_raw_fd(),
+                self.name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0;
+        if found && (stat.st_dev, stat.st_ino) == self.identity {
+            // SAFETY: valid descriptor and C string.
+            unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+        }
+    }
+
+    fn sync_directory(&self) {
+        let _ = self.directory.sync_all();
     }
 }
 
@@ -579,30 +674,19 @@ impl SectionedDocument {
     /// Writes the edited view to a new file at `destination`, which must not
     /// exist; an unfinished copy is removed again.
     pub fn save_copy(&self, destination: &Path, progress: &Progress) -> Result<(), HexError> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(destination)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    HexError::DestinationExists(destination.to_path_buf())
-                } else {
-                    io(destination, error)
-                }
-            })?;
-        let written = self.stream_into(&mut file, destination, progress);
-        let written = written.and_then(|()| file.sync_all().map_err(|e| io(destination, e)));
+        let mut created = NewFile::create(destination)?;
+        let written = self.stream_into(&mut created.file, destination, progress);
+        let written = written.and_then(|()| {
+            created
+                .file
+                .sync_all()
+                .map_err(|error| io(destination, error))
+        });
         if let Err(error) = written {
-            drop(file);
-            let _ = fs::remove_file(destination);
+            created.remove();
             return Err(error);
         }
-        if let Some(parent) = destination.parent()
-            && let Ok(directory) = File::open(parent)
-        {
-            let _ = directory.sync_all();
-        }
+        created.sync_directory();
         Ok(())
     }
 
