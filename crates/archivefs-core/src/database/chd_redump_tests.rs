@@ -207,12 +207,12 @@ fn a_chd_verified_track_by_track_identifies_its_system_but_never_lends_its_own_h
         .expect("saved");
     // Strong enough to give a game with no system its system.
     assert!(crate::dat::identity::identifies_system(&row));
-    outcome.platform = Some("psx".into());
+    outcome.platform = Some("PSX".into());
     let evidence = crate::platform::identity::PlatformIdentityEvidence::from_verified_dat(
         &outcome, &lib.chd, 1,
     )
     .expect("platform evidence");
-    assert_eq!(evidence.platform, "psx");
+    assert_eq!(evidence.platform, "PSX");
     // Lookup hashes are the catalogue's track 1, never the .chd file's.
     let summary = lib.summary().unwrap();
     let view = crate::game_identity_view::GameIdentityView::default()
