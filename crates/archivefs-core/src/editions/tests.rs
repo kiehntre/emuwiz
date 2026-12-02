@@ -2314,3 +2314,53 @@ fn discs_of_one_revision_are_parts_of_one_edition() {
         .collect();
     assert_eq!(parts.len(), 2, "each disc is its own part");
 }
+
+#[test]
+fn name_suggestions_do_not_split_a_same_serial_release() {
+    let games = [
+        with_serial(1, "PS2", "Some Game", &["SLES-50001"]),
+        with_serial(2, "PS2", "sg-backup", &["SLES-50001"]),
+    ];
+    let options = Options {
+        suggested: true,
+        ..Options::default()
+    };
+    let index = index_with(&games, &evidence(&[]), options);
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1, "grouped by serial with suggestions on too");
+    let files = works[0]
+        .editions
+        .iter()
+        .flat_map(|edition| &edition.files)
+        .count();
+    assert_eq!(files, 2);
+}
+
+#[test]
+fn different_checked_contents_with_one_serial_are_never_copies() {
+    let mut rev_a = verified(1, "PSX", "c", "Game (USA)");
+    rev_a.verified_serials = vec!["SLUS-00001".into()];
+    let mut rev_b = verified(2, "PSX", "c", "Game (USA) (Rev 1)");
+    rev_b.verified_serials = vec!["SLUS-00001".into()];
+    let mut copy_of_b = verified(3, "PSX", "c", "Game (USA) (Rev 1)");
+    copy_of_b.verified_serials = vec!["SLUS-00001".into()];
+    let index = index_with(
+        &[rev_a, rev_b, copy_of_b],
+        &evidence(&[]),
+        Options::default(),
+    );
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert_eq!(
+        works[0].editions.len(),
+        2,
+        "different checked contents stay apart"
+    );
+    let mut sizes: Vec<usize> = works[0]
+        .editions
+        .iter()
+        .map(|edition| edition.files.len())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, vec![1, 2], "identical checked contents are copies");
+}

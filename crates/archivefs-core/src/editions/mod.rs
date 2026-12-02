@@ -678,10 +678,12 @@ pub fn build_index(
             Err(reason) => unplaced.push((game, reason)),
         }
     }
+    // A serial read from the content is stronger than a name, and the name
+    // pass consumes the files it is given: group by serial first.
+    unplaced = place_same_serial(unplaced, &mut drafts);
     if options.suggested {
         unplaced = place_suggested(unplaced, evidence, &mut drafts);
     }
-    unplaced = place_same_serial(unplaced, &mut drafts);
     for (game, reason) in unplaced {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
         index.alone.insert(game.id, reason);
@@ -1212,8 +1214,9 @@ fn known_different(left: &GameInput, right: &GameInput) -> bool {
 
 /// Files that are still on their own, on one system, and read exactly one
 /// and the same serial from their own content: one release, its copies.
-/// Runs after every catalogue, arcade and name placement, so it never moves a
-/// file those placed. A file with several serials (a disc set, or evidence
+/// Runs after every catalogue and arcade placement, so it never moves a file
+/// those placed, and before name suggestions, which only see what is left.
+/// A file with several serials (a disc set, or evidence
 /// that disagrees) is left alone. Contents are not compared.
 fn place_same_serial<'a>(
     unplaced: Vec<(&'a GameInput, Alone)>,
@@ -1262,9 +1265,18 @@ fn place_same_serial<'a>(
                 .release_qualifiers
                 .iter()
                 .partition(|qualifier| qualifier.starts_with("DolphinDiscNumber="));
-            let edition = std::iter::once(&serial)
-                .chain(others)
-                .map(String::as_str)
+            // Files whose checked contents differ are never copies, whatever
+            // their serial says (as in `known_different`): checked hashes
+            // join the key, so only identical checked contents share it.
+            let checked: BTreeSet<String> = game
+                .verified
+                .iter()
+                .filter_map(|entry| entry.sha1.as_deref())
+                .map(|sha1| format!("sha1:{}", sha1.to_ascii_lowercase()))
+                .collect();
+            let edition = std::iter::once(serial.as_str())
+                .chain(others.into_iter().map(String::as_str))
+                .chain(checked.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("\u{0}");
             let part = std::iter::once(edition.as_str())
