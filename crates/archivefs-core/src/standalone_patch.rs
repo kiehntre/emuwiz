@@ -745,7 +745,7 @@ fn map_patch_recovery_error(error: PatchOutputRecoveryError) -> StandalonePatchE
     }
 }
 
-fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
     if base.len() as u64 > MAX_APPLY_BYTES || patch.len() > MAX_PATCH_BYTES {
         return Err(StandalonePatchError::TooLarge);
     }
@@ -1096,7 +1096,7 @@ fn find_xdelta3() -> Option<PathBuf> {
         })
 }
 
-fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     }

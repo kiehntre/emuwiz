@@ -780,6 +780,8 @@ pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
 /// IPS/BPS/UPS/VCDIFF/PPF patch files. No patch application is performed.
 pub mod standalone_patch;
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 
 pub mod emulator_environment;
 
