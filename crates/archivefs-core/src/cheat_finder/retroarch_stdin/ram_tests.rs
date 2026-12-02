@@ -556,7 +556,9 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
     // Once a change arrived, the same value may be written again.
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
-    // Wider values are never written.
+    // CALIBURN: 16-bit values are written now, as one aligned run; a value
+    // the map refuses (here: not aligned) still sends nothing and keeps the
+    // lock open.
     let core = Core(true);
     let inputs = GateInputs {
         session: "s",
@@ -569,7 +571,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
     };
     let request = WriteRequest {
         session: "s".into(),
-        address: 0x7E_0010,
+        address: 0x7E_0011,
         value: Value::U16 {
             value: 1,
             order: crate::cheat_finder::write::Order::Little,
@@ -598,6 +600,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
         Duration::from_secs(1),
     );
     assert!(matches!(out, WriteOutcome::Refused(_)), "{out:?}");
+    assert!(r.lock.is_open());
 }
 
 #[test]

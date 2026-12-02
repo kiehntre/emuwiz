@@ -546,3 +546,59 @@ fn only_plain_games_of_the_machine_may_change() {
     card[0x1FFF] = 0xDF;
     assert!(!pce("a.pce", &card));
 }
+
+/// CALIBURN: a 16- or 32-bit value is ONE aligned run of RetroArch offsets,
+/// sent in RetroArch's order; anything else is refused, never split.
+#[test]
+fn a_wide_value_is_one_aligned_run_or_refused() {
+    // Identity (SNES, NDS): same order.
+    let snes = map("snes-snes9x");
+    let w = snes.write_bytes(0x7E_0010, &[0x34, 0x12]).unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 10 34 12\n");
+    assert_eq!(w.machine_order(&[0x34, 0x12]).unwrap(), [0x34, 0x12]);
+    let nds = map("nintendo-ds-melonds");
+    let w = nds
+        .write_bytes(0x13_ABCC, &[0x9F, 0x86, 0x01, 0x00])
+        .unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 13abcc 9f 86 01 00\n");
+    // Swap32 (N64): a big-endian word is reversed on the wire, as measured
+    // (Super Mario 64 health 0x0880 at 0x33B21E).
+    let n64 = map("nintendo-64-parallel-n64");
+    let w = n64.write_bytes(0x33_B21E, &[0x08, 0x80]).unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 33b21c 80 08\n");
+    assert_eq!(w.machine_order(&[0x80, 0x08]).unwrap(), [0x08, 0x80]);
+    let w = n64
+        .write_bytes(0x33_B21C, &[0x01, 0x02, 0x03, 0x04])
+        .unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 33b21c 04 03 02 01\n");
+    assert_eq!(w.machine_order(&[4, 3, 2, 1]).unwrap(), [1, 2, 3, 4]);
+    // Swap16 (Mega Drive): a word is one reversed run, a long is not.
+    let md = map("mega-drive-genesis-plus-gx");
+    assert_eq!(
+        md.write_bytes(0xFF_0000, &[0x12, 0x34]).unwrap().line(),
+        "WRITE_CORE_RAM 0 34 12\n"
+    );
+    assert!(
+        md.write_bytes(0xFF_0000, &[1, 2, 3, 4]).is_err(),
+        "split run"
+    );
+    // Natural alignment, widths 1/2/4, inside the span.
+    assert!(snes.write_bytes(0x7E_0011, &[1, 2]).is_err());
+    assert!(nds.write_bytes(0x13_ABCE, &[1, 2, 3, 4]).is_err());
+    assert!(nds.write_bytes(0x13_ABCC, &[1, 2, 3]).is_err());
+    assert!(nds.write_bytes(0x13_ABCC, &[]).is_err());
+    assert!(nds.write_bytes(0x3F_FFFC, &[1, 2, 3, 4]).is_ok());
+    assert!(snes.write_bytes(0x7F_FFFE, &[1, 2]).is_ok());
+    assert!(snes.write_bytes(0x7F_FFFF, &[1]).is_ok());
+    // The batch reads every byte of the run and its two neighbours.
+    let w = nds.write_bytes(0x13_ABCC, &[1, 2, 3, 4]).unwrap();
+    let b = RamBatch::build(&nds, w).unwrap();
+    let at: Vec<u32> = b.reads().iter().map(|r| r.offset()).collect();
+    assert_eq!(
+        at,
+        [
+            0x13_ABCC, 0x13_ABCD, 0x13_ABCE, 0x13_ABCF, 0x13_ABCB, 0x13_ABD0
+        ]
+    );
+    check_batch_text(b.text(), &nds, &w).unwrap();
+}

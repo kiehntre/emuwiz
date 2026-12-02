@@ -261,6 +261,12 @@ pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str
             Some("its kind is not known".to_string())
         } else if c.stage != Stage::BehaviourVerified {
             Some("it is not verified here yet (try it, then answer)".to_string())
+        } else if !c.more.is_empty() {
+            Some(
+                "it makes several changes together; RetroArch's cheat file is not offered for \
+                 these yet"
+                    .to_string(),
+            )
         } else if c.ty != "u8" || c.value > 0xff {
             Some("it is not a single byte".to_string())
         } else if rule.cht_address(c.address).is_none() {

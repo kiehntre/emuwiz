@@ -26,6 +26,7 @@ fn cheat(name: &str) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 
@@ -852,4 +853,127 @@ fn the_store_opens_where_no_emuwiz_data_folder_exists_yet() {
     let link = d.path().join("link");
     std::os::unix::fs::symlink(&data, &link).unwrap();
     assert!(CheatStore::open(&link).is_err());
+}
+
+/// CALIBURN: a published code of several lines is ONE cheat of several
+/// changes; stored, listed, exported and imported whole.
+fn multi() -> SavedCheat {
+    let mut c = cheat("Lives and health");
+    c.profile = "nintendo-64-parallel-n64".into();
+    c.stage = Stage::Imported;
+    c.address = 0x33_B21D;
+    c.ty = "u8".into();
+    c.value = 0x63;
+    c.more = vec![
+        Op {
+            address: 0x33_B21E,
+            ty: "u16be".into(),
+            value: 0x0880,
+        },
+        Op {
+            address: 0x33_B220,
+            ty: "u32be".into(),
+            value: 0xDEAD_BEEF,
+        },
+    ];
+    c
+}
+
+#[test]
+fn a_cheat_of_several_changes_round_trips_and_old_files_keep_their_bytes() {
+    let c = multi();
+    let v = c.to_json();
+    assert_eq!(v["operations"].as_array().unwrap().len(), 2);
+    let back = SavedCheat::from_json(&v).unwrap();
+    assert_eq!(back, c);
+    assert_eq!(back.ops().len(), 3);
+    assert!(back.memory_label().starts_with("Sets 3 places together"));
+    // A one-change cheat has no "operations" field at all.
+    assert!(cheat("Lives").to_json().get("operations").is_none());
+    // Stored and listed again whole (saving needs a verified cheat).
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cheat-workshop")).unwrap();
+    let mut c = c;
+    c.stage = Stage::BehaviourVerified;
+    store.add(&key(), c.clone()).unwrap();
+    assert_eq!(store.list(&key()).unwrap()[0].more, c.more);
+}
+
+#[test]
+fn a_bad_change_refuses_the_whole_cheat() {
+    let base = multi().to_json();
+    let with = |f: &dyn Fn(&mut Json)| {
+        let mut v = base.clone();
+        f(&mut v);
+        SavedCheat::from_json(&v)
+    };
+    assert!(
+        with(&|v| v["operations"][0]["type"] = json!("u24")).is_err(),
+        "type"
+    );
+    assert!(
+        with(&|v| v["operations"][0]["value"] = json!(0x1_0000)).is_err(),
+        "fit"
+    );
+    assert!(
+        with(&|v| v["operations"][1]["address"] = json!(0x80_0000)).is_err(),
+        "range"
+    );
+    assert!(
+        with(&|v| v["operations"][1]["address"] = json!(0x7F_FFFE)).is_err(),
+        "last byte out"
+    );
+    assert!(
+        with(&|v| v["operations"][0]["address"] = json!(0x33_B21D)).is_err(),
+        "overlap"
+    );
+    assert!(
+        with(&|v| v["operations"] = json!([])).is_err(),
+        "empty list"
+    );
+    assert!(
+        with(&|v| v["operations"] = json!("x")).is_err(),
+        "not a list"
+    );
+    let too_many: Vec<Json> = (0..MAX_OPS as u64)
+        .map(|i| json!({"address": 0x10_0000 + 2 * i, "type": "u8", "value": 1}))
+        .collect();
+    assert!(
+        with(&|v| v["operations"] = json!(too_many.clone())).is_err(),
+        "too many"
+    );
+    assert_eq!(type_width("u32le"), Some(4));
+    assert_eq!(type_width("u24"), None);
+}
+
+#[test]
+fn an_export_holding_a_multi_change_cheat_imports_whole_and_tampering_breaks_it() {
+    let d = tempfile::tempdir().unwrap();
+    let k = key();
+    let text = export_text(&k, &[multi()]);
+    let theirs = CheatStore::open(&d.path().join("theirs")).unwrap();
+    let r = theirs.import(&k, text.as_bytes()).unwrap();
+    assert_eq!(r.added.len(), 1, "{:?}", r.refused);
+    let got = &theirs.list(&k).unwrap()[0];
+    assert_eq!(got.more, multi().more);
+    // Change one operation's value: the checksum no longer matches.
+    let tampered = text.replacen("3735928559", "3735928558", 1);
+    assert_ne!(tampered, text);
+    let other = CheatStore::open(&d.path().join("other")).unwrap();
+    assert!(
+        other
+            .import(&k, tampered.as_bytes())
+            .unwrap_err()
+            .contains("checksum")
+    );
+    // A change outside what the machine may write refuses the whole cheat.
+    let mut bad = multi();
+    bad.more[1].address = 0x7F_FFFC;
+    bad.more.push(Op {
+        address: 0x80_0000,
+        ty: "u8".into(),
+        value: 1,
+    });
+    let text = export_text(&k, &[bad]);
+    assert!(other.import(&k, text.as_bytes()).is_err());
 }

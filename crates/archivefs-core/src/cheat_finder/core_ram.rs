@@ -346,11 +346,18 @@ impl RamRead {
     }
 }
 
-/// A `WRITE_CORE_RAM` command: one byte inside the proved span.
+/// A `WRITE_CORE_RAM` command: one value of 1, 2 or 4 bytes inside the
+/// proved span, as ONE contiguous run of RetroArch offsets (never split).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamWrite {
+    /// The run's first RetroArch offset.
     offset: u32,
-    value: u8,
+    /// The bytes in RetroArch (wire) order, `len` of them.
+    wire: [u8; 4],
+    len: u8,
+    /// For each byte of the value in the machine's order, its position in
+    /// the run.
+    at: [u8; 4],
 }
 
 impl RamWrite {
@@ -358,12 +365,37 @@ impl RamWrite {
         self.offset
     }
 
-    pub fn value(&self) -> u8 {
-        self.value
+    pub fn len(&self) -> u32 {
+        u32::from(self.len)
+    }
+
+    /// Never true; a write has at least one byte.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes as RetroArch holds them, first offset first.
+    pub fn wire_bytes(&self) -> &[u8] {
+        &self.wire[..usize::from(self.len)]
+    }
+
+    /// Bytes read from the run (wire order) in the machine's order.
+    pub fn machine_order(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        (wire.len() == usize::from(self.len)).then(|| {
+            self.at[..usize::from(self.len)]
+                .iter()
+                .map(|&i| wire[usize::from(i)])
+                .collect()
+        })
     }
 
     pub fn line(&self) -> String {
-        format!("WRITE_CORE_RAM {:x} {:02x}\n", self.offset, self.value)
+        let bytes: String = self
+            .wire_bytes()
+            .iter()
+            .map(|b| format!(" {b:02x}"))
+            .collect();
+        format!("WRITE_CORE_RAM {:x}{bytes}\n", self.offset)
     }
 }
 
@@ -462,20 +494,74 @@ impl RamMap {
     /// One byte written at a machine address, inside the proved span, on
     /// exactly the measured memory.
     pub fn write(&self, address: u32, value: u8) -> Result<RamWrite, Refusal> {
+        self.write_bytes(address, &[value])
+    }
+
+    /// One value of 1, 2 or 4 bytes (given in the machine's order) at a
+    /// naturally aligned machine address: every byte inside the proved span,
+    /// and together ONE contiguous run of RetroArch offsets (Identity: same
+    /// order; Swap16 16-bit and Swap32 16/32-bit: reversed). Anything else
+    /// (unaligned, a run the layout splits) is refused, never split.
+    pub fn write_bytes(&self, address: u32, value: &[u8]) -> Result<RamWrite, Refusal> {
+        let n = value.len() as u32;
+        if !matches!(n, 1 | 2 | 4) {
+            return Err(Refusal("a value is 1, 2 or 4 bytes".into()));
+        }
+        if address % n != 0 {
+            return Err(Refusal(format!(
+                "a {}-bit value must start at a multiple of {n}",
+                n * 8
+            )));
+        }
         if !self.exact {
             return Err(Refusal(
                 "this game's memory is not exactly the measured one, so nothing is written".into(),
             ));
         }
-        if !self.binding.proved_span().contains(&Span::of(address, 1)) {
+        if !self.binding.proved_span().contains(&Span::of(address, n)) {
             return Err(Refusal(
                 "this address is not in the machine's writable memory".into(),
             ));
         }
-        match self.binding.wire(u64::from(address)) {
-            Some(offset) => Ok(RamWrite { offset, value }),
-            None => Err(Refusal("the address is not in the work memory".into())),
+        let mut wires = [0u32; 4];
+        for i in 0..n {
+            wires[i as usize] = self
+                .binding
+                .wire(u64::from(address) + u64::from(i))
+                .ok_or_else(|| Refusal("the address is not in the work memory".into()))?;
         }
+        let wires = &wires[..n as usize];
+        let first = *wires.iter().min().unwrap_or(&0);
+        let mut seen = [false; 4];
+        let mut at = [0u8; 4];
+        let mut wire = [0u8; 4];
+        for (i, &w) in wires.iter().enumerate() {
+            let pos = w - first;
+            if pos >= n || seen[pos as usize] {
+                return Err(Refusal(
+                    "this value is not one run in RetroArch's memory here, so it is not written"
+                        .into(),
+                ));
+            }
+            seen[pos as usize] = true;
+            at[i] = pos as u8;
+            wire[pos as usize] = value[i];
+        }
+        // The run keeps the value's order or reverses it exactly; any other
+        // shuffle (a Swap16 32-bit value) is refused, never sent.
+        let same = (0..n as usize).all(|i| usize::from(at[i]) == i);
+        let reversed = (0..n as usize).all(|i| usize::from(at[i]) == n as usize - 1 - i);
+        if !same && !reversed {
+            return Err(Refusal(
+                "this value is not one run in RetroArch's memory here, so it is not written".into(),
+            ));
+        }
+        Ok(RamWrite {
+            offset: first,
+            wire,
+            len: n as u8,
+            at,
+        })
     }
 }
 
@@ -542,7 +628,8 @@ pub fn check_batch_text(text: &str, map: &RamMap, write: &RamWrite) -> Result<()
 pub struct RamBatch {
     text: String,
     write: RamWrite,
-    /// The byte itself first, then each neighbour inside the proved part.
+    /// The run's bytes first (RetroArch order), then each neighbour inside
+    /// the proved part.
     reads: Vec<RamRead>,
 }
 
@@ -559,12 +646,18 @@ pub struct RamReplies {
 impl RamBatch {
     pub(crate) fn build(map: &RamMap, write: RamWrite) -> Result<Self, Refusal> {
         let last = map.binding.proved_len - 1;
-        let mut reads = vec![map.read(write.offset, 1)?];
+        // Every byte of the run first (in RetroArch order), then the
+        // neighbours just outside it.
+        let mut reads = Vec::with_capacity(write.len() as usize + 2);
+        for i in 0..write.len() {
+            reads.push(map.read(write.offset + i, 1)?);
+        }
         if write.offset > 0 {
             reads.push(map.read(write.offset - 1, 1)?);
         }
-        if write.offset < last {
-            reads.push(map.read(write.offset + 1, 1)?);
+        let end = write.offset + write.len() - 1;
+        if end < last {
+            reads.push(map.read(end + 1, 1)?);
         }
         let status = super::retroarch_stdin::protocol::Request::GetStatus.line();
         let around: String = reads.iter().map(RamRead::line).collect();

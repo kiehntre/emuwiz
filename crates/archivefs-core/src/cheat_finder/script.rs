@@ -157,6 +157,13 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
+    /// `code <words> [= <name>]`: a published code (N64 GameShark, DS
+    /// Action Replay) added as "imported, not verified here"; the words are
+    /// kept as typed and read in pairs, one pair per code line.
+    Code {
+        code: PathArg,
+        name: Option<Name>,
+    },
     /// W8 `retroarch-cht [write | update <file> <result>]`: this game's
     /// verified Game Boy freeze cheats as a RetroArch cheat file.
     RetroArchCht(ChtStep),
@@ -307,12 +314,11 @@ impl fmt::Debug for Name {
     }
 }
 
-/// The highest address of any supported machine.
-const MAX_ADDRESS: u32 = 0xff_ffff;
-
-/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFFFF
-/// (24 bits: Mega Drive, SNES and PC Engine). Where a value may be written is
-/// decided by the running machine, never here.
+/// `85cc`, `0x85cc`, `$85cc` or `8033B21D`: a hexadecimal address of up to
+/// 32 bits. Where a value may be read or written is decided by the running
+/// machine, never here; a published console address (N64 GameShark, DS
+/// Action Replay) is translated to the machine's own offset by
+/// `cheat_finder::published`.
 pub fn parse_address(word: &str) -> Result<u32, String> {
     let digits = word
         .strip_prefix("0x")
@@ -320,8 +326,10 @@ pub fn parse_address(word: &str) -> Result<u32, String> {
         .or_else(|| word.strip_prefix('$'))
         .unwrap_or(word);
     match u32::from_str_radix(digits, 16) {
-        Ok(a) if a <= MAX_ADDRESS => Ok(a),
-        Ok(_) => Err(format!("{word} is beyond 0xFFFFFF")),
+        Ok(a) => Ok(a),
+        Err(_) if digits.len() > 8 && digits.chars().all(|c| c.is_ascii_hexdigit()) => {
+            Err(format!("{word} is longer than 32 bits"))
+        }
         Err(_) => Err(format!("\"{word}\" is not a hexadecimal address")),
     }
 }
@@ -399,6 +407,10 @@ after; single bytes except on the Spectrum):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
+  code <code> [= <name>]       add a published code (N64 GameShark 8033B21D 0063, DS Action
+                               Replay 2213ABCD 00000063) as imported, not verified here;
+                               plain one-byte writes only. Addresses can also be typed as the
+                               console's own (set 8033B21D 99 is set 33b21d 99 on the N64).
   retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
                                cheat file for this game: verified freeze cheats only, all
                                turned off; never replaces a file
@@ -571,6 +583,7 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
         "rename" | "delete" | "export" | "import" => {
             return parse_library(word.as_str(), line).map(Some);
         }
+        "code" => return parse_code(line).map(Some),
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
@@ -752,6 +765,38 @@ fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
             }
         }
         _ => Command::Import(PathArg::new(&rest).map_err(usage_err)?),
+    })
+}
+
+/// `code <words> [= <name>]`: the code is the raw text before ` = `; its
+/// words must come in pairs (one code line each). The name is optional.
+fn parse_code(line: &str) -> Result<Command, ParseError> {
+    let usage_err = |problem: String| ParseError::Usage {
+        command: "code",
+        usage: "code <code> [= <name>]",
+        problem,
+    };
+    let t = line.trim_start();
+    let rest = t.find(char::is_whitespace).map_or("", |i| &t[i..]);
+    let (code, name) = match rest.split_once(" = ") {
+        Some((c, n)) => (c.trim(), Some(n.trim())),
+        None => (rest.trim(), None),
+    };
+    let words = code.split_whitespace().count();
+    if words == 0 || words % 2 != 0 {
+        return Err(usage_err(
+            "a code is pairs of hexadecimal words, such as 8033B21D 0063".into(),
+        ));
+    }
+    if code
+        .split_whitespace()
+        .any(|w| !w.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(usage_err("every word of a code is hexadecimal".into()));
+    }
+    Ok(Command::Code {
+        code: PathArg::new(code).map_err(usage_err)?,
+        name: name.map(Name::new).transpose().map_err(usage_err)?,
     })
 }
 
@@ -957,6 +1002,7 @@ mod tests {
             assert!(parse_line(bad, None).is_err(), "{bad}");
         }
         assert!(HELP.contains("import <file>") && HELP.contains("rename <n> <name>"));
+        assert!(HELP.contains("code <code> [= <name>]"));
     }
 
     #[test]
@@ -1046,7 +1092,7 @@ mod tests {
         for bad in [
             "set 85cc 256",
             "set 85cc 70000 u16",
-            "set 1000000 1",
+            "set 100000000 1",
             "set zz 1",
             "set 85cc 1 i32",
             "set 85cc",
@@ -1218,5 +1264,47 @@ mod w8_tests {
         assert!(one(&format!("retroarch-cht update {a}")).is_err());
         assert!(one(&format!("retroarch-cht update {a} xyz")).is_err());
         assert!(HELP.contains("retroarch-cht [write]"));
+    }
+
+    #[test]
+    fn published_addresses_and_codes_parse() {
+        match parse_line("set 8033B21D 99", None).unwrap().unwrap() {
+            Command::SetValue { address, .. } => assert_eq!(address, 0x8033_B21D),
+            other => panic!("{other:?}"),
+        }
+        match parse_line("read 0x0213abcd", None).unwrap().unwrap() {
+            Command::ReadAt { address, .. } => assert_eq!(address, 0x0213_ABCD),
+            other => panic!("{other:?}"),
+        }
+        match parse_line("code 8033B21D 0063 A033B21E 0008 = Lives 99", None)
+            .unwrap()
+            .unwrap()
+        {
+            Command::Code { code, name } => {
+                assert_eq!(code.as_str(), "8033B21D 0063 A033B21E 0008");
+                assert_eq!(name.unwrap().as_str(), "Lives 99");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_line("code 2213ABCD 00000063", None).unwrap().unwrap() {
+            Command::Code { code, name } => {
+                assert_eq!(code.as_str(), "2213ABCD 00000063");
+                assert!(name.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        for bad in ["code", "code 8033B21D", "code 8033B21D 00zz", "code = x"] {
+            assert!(
+                matches!(
+                    parse_line(bad, None),
+                    Err(ParseError::Usage {
+                        command: "code",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(parse_address("100000000").unwrap_err().contains("32 bits"));
     }
 }

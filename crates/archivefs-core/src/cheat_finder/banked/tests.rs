@@ -221,7 +221,10 @@ fn the_128k_roms_and_content_rules() {
     assert!(!content_fixes_128k(p, &z80(23, 0)), "v2 48K");
     assert!(content_fixes_128k(p, &z80(54, 4)));
     assert!(content_fixes_128k(Path::new("G.Z80"), &z80(55, 5)));
-    assert!(!content_fixes_128k(p, &z80(54, 3)), "v3 mode 3 is 48K + M.G.T.");
+    assert!(
+        !content_fixes_128k(p, &z80(54, 3)),
+        "v3 mode 3 is 48K + M.G.T."
+    );
     assert!(!content_fixes_128k(p, &z80(54, 12)), "+2");
     let mut v1 = z80(23, 3);
     v1[6] = 1;

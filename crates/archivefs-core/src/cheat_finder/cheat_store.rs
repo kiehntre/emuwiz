@@ -150,6 +150,24 @@ impl GameKey {
         })
     }
 
+    /// CALIBURN: a disc game keyed by its own identity
+    /// ([`super::disc_key`]), never by hashing the whole image. `crc32` is 0
+    /// (no whole-file CRC is read); `size` is the file's size.
+    pub fn of_disc(content: &Path, key: &super::disc_key::DiscKey) -> Result<Self, String> {
+        let size = std::fs::metadata(content)
+            .map_err(|e| format!("the game file could not be read: {e}"))?
+            .len();
+        Ok(Self {
+            sha256: key.sha256(),
+            crc32: 0,
+            size,
+            basename_hint: content
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        })
+    }
+
     pub fn sha_hex(&self) -> String {
         hex(&self.sha256)
     }
@@ -210,9 +228,47 @@ pub struct SavedCheat {
     /// first). Stored as `verified_on_cores` only when present, so older
     /// files keep their bytes.
     pub also_verified: Vec<CoreRecord>,
+    /// CALIBURN: the further changes of a cheat that makes several (a
+    /// multi-line published code), applied, verified, enabled, exported and
+    /// deleted together with the first (`address`/`ty`/`value`). Stored as
+    /// `operations` only when present, so other files keep their bytes.
+    pub more: Vec<Op>,
+}
+
+/// CALIBURN: one further change of a multi-change cheat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Op {
+    pub address: u32,
+    /// `u8`, `u16le`, `u16be`, `u32le` or `u32be`.
+    pub ty: String,
+    pub value: u32,
+}
+
+/// At most this many changes in one cheat (the first and `more`).
+pub const MAX_OPS: usize = 32;
+
+/// The width in bytes of a stored value type, if it is known.
+pub fn type_width(ty: &str) -> Option<u32> {
+    match ty {
+        "u8" => Some(1),
+        "u16le" | "u16be" => Some(2),
+        "u32le" | "u32be" => Some(4),
+        _ => None,
+    }
 }
 
 impl SavedCheat {
+    /// Every change this cheat makes, the first one first.
+    pub fn ops(&self) -> Vec<Op> {
+        let mut all = vec![Op {
+            address: self.address,
+            ty: self.ty.clone(),
+            value: self.value,
+        }];
+        all.extend(self.more.iter().cloned());
+        all
+    }
+
     /// §9.3 + W6: offered with the running core: the core it was recorded
     /// with (or a measured-compatible one), or a core THIS cheat was
     /// re-verified on here. Never another cheat's record.
@@ -240,6 +296,19 @@ impl SavedCheat {
     /// "Sets 0x85cc to 2" for stage 2; the name only becomes a behaviour
     /// label once the person confirmed it.
     pub fn memory_label(&self) -> String {
+        if !self.more.is_empty() {
+            let list: Vec<String> = self
+                .ops()
+                .iter()
+                .map(|o| format!("{:#06x} to {}", o.address, o.value))
+                .collect();
+            let verb = if self.kind == KIND_FREEZE {
+                "Holds"
+            } else {
+                "Sets"
+            };
+            return format!("{verb} {} places together: {}", list.len(), list.join(", "));
+        }
         if self.kind == KIND_FREEZE {
             format!("Holds {:#06x} at {}", self.address, self.value)
         } else {
@@ -266,6 +335,14 @@ impl SavedCheat {
         // Only when present, so files saved before W5 keep their bytes.
         if let Some(c) = &self.carried {
             v["carried_evidence"] = json!(c);
+        }
+        if !self.more.is_empty() {
+            v["operations"] = json!(
+                self.more
+                    .iter()
+                    .map(|o| json!({"address": o.address, "type": o.ty, "value": o.value}))
+                    .collect::<Vec<_>>()
+            );
         }
         if !self.also_verified.is_empty() {
             v["verified_on_cores"] = json!(
@@ -320,27 +397,57 @@ impl SavedCheat {
         };
         let ty = s("type")?;
         let value = n("value")?;
-        let max = match ty.as_str() {
-            "u8" => 0xff,
-            "u16le" => 0xffff,
-            _ => return Err(format!("cheat type {ty} is not known")),
-        };
-        if value > max {
-            return Err("a cheat value does not fit its type".into());
-        }
+        fits(&ty, value)?;
         let address = n("address")?;
         let profile = s("profile")?;
         // A RetroArch work-RAM cheat must lie where its machine may be
         // written; every other machine has 16-bit addresses.
-        let in_range = match core_ram::binding(&profile) {
-            Some(b) => {
-                let span = b.proved_span();
-                address >= u64::from(span.start) && address < span.end
+        let in_range = |address: u64, ty: &str| {
+            let width = u64::from(type_width(ty).unwrap_or(1));
+            match core_ram::binding(&profile) {
+                Some(b) => {
+                    let span = b.proved_span();
+                    address >= u64::from(span.start) && address.saturating_add(width) <= span.end
+                }
+                None => address.saturating_add(width) <= 0x1_0000,
             }
-            None => address <= 0xffff,
         };
-        if !in_range {
+        if !in_range(address, &ty) {
             return Err("a cheat address is out of range".into());
+        }
+        let more: Vec<Op> = match &v["operations"] {
+            Json::Null => Vec::new(),
+            Json::Array(rows) if !rows.is_empty() && rows.len() < MAX_OPS => rows
+                .iter()
+                .map(|r| {
+                    let (Some(a), Some(t), Some(val)) = (
+                        r["address"].as_u64(),
+                        r["type"].as_str(),
+                        r["value"].as_u64(),
+                    ) else {
+                        return Err("cheat field operations is not valid".to_string());
+                    };
+                    fits(t, val)?;
+                    if !in_range(a, t) {
+                        return Err("a cheat address is out of range".to_string());
+                    }
+                    Ok(Op {
+                        address: a as u32,
+                        ty: t.to_string(),
+                        value: val as u32,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            _ => return Err("cheat field operations is not valid".into()),
+        };
+        // No two changes of one cheat touch the same byte.
+        let mut spans: Vec<(u64, u64)> = std::iter::once((address, ty.as_str()))
+            .chain(more.iter().map(|o| (u64::from(o.address), o.ty.as_str())))
+            .map(|(a, t)| (a, a + u64::from(type_width(t).unwrap_or(1))))
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+            return Err("two changes of one cheat overlap".into());
         }
         let kind = s("kind")?;
         if kind != KIND_SET_ONCE && kind != KIND_FREEZE {
@@ -389,8 +496,23 @@ impl SavedCheat {
                     .collect::<Result<_, _>>()?,
                 _ => return Err("cheat field verified_on_cores is not valid".into()),
             },
+            more,
         })
     }
+}
+
+/// The value fits the stored type, and the type is known.
+fn fits(ty: &str, value: u64) -> Result<(), String> {
+    let max: u64 = match type_width(ty) {
+        Some(1) => 0xff,
+        Some(2) => 0xffff,
+        Some(4) => 0xffff_ffff,
+        _ => return Err(format!("cheat type {ty} is not known")),
+    };
+    if value > max {
+        return Err("a cheat value does not fit its type".into());
+    }
+    Ok(())
 }
 
 /// A name people can read: 1 to [`MAX_NAME_BYTES`] bytes, no control
@@ -608,6 +730,22 @@ pub fn default_export_dir(store_root: &Path) -> Result<PathBuf, String> {
 /// alias or bind mount of a game folder is refused too. Returns the file's
 /// path in the real folder. The file itself is created new later (never
 /// replaces anything, never follows a link).
+/// The export file text for `cheats` of this game, exactly as
+/// [`CheatStore::export`] writes it (checksummed). Used to bring cheats from
+/// another source (a published code) through the same import checks.
+pub fn export_text(key: &GameKey, cheats: &[SavedCheat]) -> String {
+    let mut v = json!({
+        "format": EXPORT_FORMAT,
+        "version": VERSION,
+        "game": key.to_json(),
+        "exported_at": now_secs(),
+        "cheats": cheats.iter().map(SavedCheat::to_json).collect::<Vec<_>>(),
+    });
+    let sum = sha_hex(canonical(&v).as_bytes());
+    v["checksum"] = json!(sum);
+    canonical(&v)
+}
+
 pub fn export_destination(
     path: &Path,
     default_dir: &Path,
@@ -1032,25 +1170,26 @@ impl CheatStore {
                     ));
                     continue;
                 }
-                let width = if c.ty == "u16le" { 2 } else { 1 };
-                if width > crate::cheat_finder::write::profile_max_width(&c.profile) {
-                    report.refused.push((
-                        c.name.clone(),
-                        "this machine changes single bytes only".into(),
-                    ));
-                    continue;
-                }
-                let in_range = crate::cheat_finder::write::write_allowlist(&c.profile)
-                    .iter()
-                    .any(|s| {
-                        s.start <= c.address
-                            && u64::from(c.address) + if c.ty == "u16le" { 2 } else { 1 } <= s.end
+                // Every change of the cheat, or none of it.
+                let max = crate::cheat_finder::write::profile_max_width(&c.profile);
+                let allow = crate::cheat_finder::write::write_allowlist(&c.profile);
+                let bad = c.ops().iter().find_map(|o| {
+                    let width = type_width(&o.ty).unwrap_or(u32::MAX);
+                    if width > max {
+                        return Some(if max == 1 {
+                            "this machine changes single bytes only".to_string()
+                        } else {
+                            "a value in it is wider than this machine changes".to_string()
+                        });
+                    }
+                    let inside = allow.iter().any(|s| {
+                        s.start <= o.address && u64::from(o.address) + u64::from(width) <= s.end
                     });
-                if !in_range {
-                    report.refused.push((
-                        c.name.clone(),
-                        format!("{:#06x} is not a place that may be changed", c.address),
-                    ));
+                    (!inside)
+                        .then(|| format!("{:#06x} is not a place that may be changed", o.address))
+                });
+                if let Some(why) = bad {
+                    report.refused.push((c.name.clone(), why));
                     continue;
                 }
                 if cheats.len() >= MAX_CHEATS {
