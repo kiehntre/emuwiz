@@ -427,6 +427,7 @@ pub(super) type ProtectSaves<'a> = dyn Fn(
         &archivefs_core::launch::RetroArchCommand,
         &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
         &str,
+        &[PathBuf],
     ) -> Result<(), String>
     + 'a;
 
@@ -494,7 +495,12 @@ pub(super) fn launch_selection_protected(
     // Before RetroArch starts with any cheat, the game's saves and states
     // are kept as pre-cheat snapshots; on failure nothing is started.
     if !selection.selections.is_empty() {
-        protect(request, &command, &facts, &probed.library_name).map_err(refuse)?;
+        let overrides: Vec<PathBuf> = selection
+            .effective_overrides
+            .iter()
+            .map(|finding| finding.path.clone())
+            .collect();
+        protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
     }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
@@ -525,6 +531,7 @@ fn protect_saves(
     command: &archivefs_core::launch::RetroArchCommand,
     facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
     core_library_name: &str,
+    overrides: &[PathBuf],
 ) -> Result<(), String> {
     let root = archivefs_core::save_snapshots::default_snapshot_root()
         .map_err(|e| protection_failed(e.to_string()))?;
@@ -533,6 +540,7 @@ fn protect_saves(
         command,
         facts,
         core_library_name,
+        overrides,
         &root,
         &archivefs_core::save_library::storage::Guard::default(),
         &archivefs_core::save_snapshots::history::default_closure_observer(),
@@ -558,6 +566,7 @@ pub(super) fn protect_saves_in(
     command: &archivefs_core::launch::RetroArchCommand,
     facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
     core_library_name: &str,
+    overrides: &[PathBuf],
     root: &Path,
     guard: &archivefs_core::save_library::storage::Guard,
     observer: &dyn archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider,
@@ -567,29 +576,33 @@ pub(super) fn protect_saves_in(
     ) -> Result<archivefs_core::save_snapshots::SaveLocation, String>,
 ) -> Result<(), String> {
     use archivefs_core::cheat_finder::play_protect;
-    let (Some(saves), Some(states)) = (&facts.real_save_directory, &facts.real_state_directory)
-    else {
+    let (Some(saves), Some(states), Some(config)) = (
+        &facts.real_save_directory,
+        &facts.real_state_directory,
+        &facts.real_config_path,
+    ) else {
         return Err(protection_failed(
             "RetroArch's save folders are not known".into(),
         ));
     };
-    let mut files = play_protect::save_files(
-        saves,
-        states,
-        core_library_name,
+    // Where this launch's saves really go, as RetroArch's own settings and
+    // overrides say: beside the game too, when they keep them there.
+    let mut files = Vec::new();
+    let mut beside_game = Vec::new();
+    for content in [
         &request.selected_content_path,
-    )
-    .map_err(protection_failed)?;
-    for f in play_protect::save_files(
-        saves,
-        states,
-        core_library_name,
         &command.selection.content_path,
-    )
-    .map_err(protection_failed)?
-    {
-        if !files.contains(&f) {
-            files.push(f);
+    ] {
+        let folders =
+            play_protect::effective_save_folders(config, overrides, saves, states, content)
+                .map_err(protection_failed)?;
+        beside_game.extend(folders.beside_game.clone());
+        for f in play_protect::save_files(&folders, core_library_name, content)
+            .map_err(protection_failed)?
+        {
+            if !files.contains(&f) {
+                files.push(f);
+            }
         }
     }
     // Both names together may match more than are backed up: refused, never
@@ -606,6 +619,28 @@ pub(super) fn protect_saves_in(
         archivefs_core::cheat_finder::cheat_store::GameKey::of_file(&request.selected_content_path)
             .map_err(protection_failed)?
             .sha_hex();
+    // A save kept beside the game is not in a save folder the Saves page
+    // inventories: it is named by its own place, and listed by its snapshot.
+    let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
+        locate(path, kind).or_else(|why| {
+            // Only a file no save folder lists; any other refusal stands.
+            if why.ends_with(archivefs_core::save_library::pre_cheat::NOT_LISTED)
+                && path
+                    .parent()
+                    .is_some_and(|p| beside_game.iter().any(|b| b == p))
+            {
+                Ok(archivefs_core::save_snapshots::SaveLocation {
+                    path: path.to_path_buf(),
+                    emulator: Some("RetroArch".into()),
+                    profile: None,
+                    artifact_type: kind,
+                    provenance: archivefs_core::save_snapshots::SaveProvenance::ConfiguredPath,
+                })
+            } else {
+                Err(why)
+            }
+        })
+    };
     play_protect::protect(
         &files,
         &sha,
@@ -613,7 +648,7 @@ pub(super) fn protect_saves_in(
         root,
         guard,
         observer,
-        locate,
+        &located,
     )
     .map(|_| ())
     .map_err(protection_failed)

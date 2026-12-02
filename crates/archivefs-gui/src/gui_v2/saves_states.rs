@@ -336,8 +336,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             .filter(|record| record_belongs_to_game(record, game))
             .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
             .collect();
-        super::save_snapshots::ensure_history(app, game.archive.id, targets);
+        let key = super::save_snapshots::pre_cheat_key(game);
+        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
         snapshot_overview(ui, &app.saves_states.snapshots);
+        super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
     }
     let Some(inventory) = app.saves_states.inventory.as_ref() else {

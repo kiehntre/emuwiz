@@ -1,6 +1,14 @@
 use super::*;
 use std::fs;
 
+fn folders(saves: &Path, states: &Path) -> play_protect::SaveFolders {
+    play_protect::SaveFolders {
+        saves: vec![saves.to_path_buf()],
+        states: vec![states.to_path_buf()],
+        beside_game: None,
+    }
+}
+
 fn locate_ok(path: &Path, kind: SaveArtifactType) -> Result<SaveLocation, String> {
     Ok(SaveLocation {
         path: path.to_path_buf(),
@@ -35,8 +43,7 @@ fn the_players_save_and_states_are_offered_only_through_chronos() {
     fs::write(core_states.join("red.state2.png"), b"thumbnail").unwrap();
 
     let all = start_choices(
-        &saves,
-        &states,
+        &folders(&saves, &states),
         "Gambatte",
         &game,
         &locate_ok,
@@ -73,8 +80,7 @@ fn the_players_save_and_states_are_offered_only_through_chronos() {
         }
     };
     let some = start_choices(
-        &saves,
-        &states,
+        &folders(&saves, &states),
         "Gambatte",
         &game,
         &gate,
@@ -106,8 +112,7 @@ fn the_players_save_and_states_are_offered_only_through_chronos() {
 
     // A game with nothing saved: only a new game.
     let none = start_choices(
-        &saves,
-        &states,
+        &folders(&saves, &states),
         "Gambatte",
         &base.join("roms/yellow.gb"),
         &locate_ok,
@@ -127,8 +132,7 @@ fn a_game_with_a_dot_in_its_name_still_offers_its_save() {
     fs::write(saves.join("Dr. Mario (World).state1"), b"state").unwrap();
     let game = base.join("Dr. Mario (World).gb");
     let got = start_choices(
-        &saves,
-        &saves,
+        &folders(&saves, &saves),
         "Gambatte",
         &game,
         &locate_ok,
@@ -155,8 +159,7 @@ fn a_state_is_offered_by_how_sure_chronos_is_that_it_fits() {
         _ => StateTrust::Incompatible("made by another core".into()),
     };
     let got = start_choices(
-        &states,
-        &states,
+        &folders(&states, &states),
         "Gambatte",
         &base.join("red.gb"),
         &locate_ok,
@@ -181,5 +184,49 @@ fn a_state_is_offered_by_how_sure_chronos_is_that_it_fits() {
     assert_eq!(
         state_trust_until_records(&states.join("red.state")),
         StateTrust::Unknown(UNKNOWN_STATE.into())
+    );
+}
+
+/// Codex P1 (#605): with `savefiles_in_content_dir` on, RetroArch keeps a
+/// loose cartridge's save beside the game; the Finder offers it too, from
+/// the same folders Play with cheats protects.
+#[test]
+fn a_save_kept_beside_the_game_is_offered() {
+    let d = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(d.path()).unwrap();
+    let (saves, states, roms) = (base.join("saves"), base.join("states"), base.join("roms"));
+    for p in [&saves, &states, &roms] {
+        fs::create_dir_all(p).unwrap();
+    }
+    let config = base.join("retroarch.cfg");
+    fs::write(&config, "savefiles_in_content_dir = \"true\"\n").unwrap();
+    let game = roms.join("ps.sms");
+    fs::write(roms.join("ps.srm"), b"save").unwrap();
+    let folders =
+        play_protect::effective_save_folders(&config, &[], &saves, &states, &game).unwrap();
+    let got = start_choices(
+        &folders,
+        "Genesis Plus GX",
+        &game,
+        &locate_ok,
+        &state_trust_until_records,
+    );
+    assert_eq!(
+        got.saves[0].progress,
+        FinderProgress::Save(vec![roms.join("ps.srm")])
+    );
+    // Setting off: not offered (RetroArch would not use it).
+    fs::write(&config, "savefiles_in_content_dir = \"false\"\n").unwrap();
+    let off = play_protect::effective_save_folders(&config, &[], &saves, &states, &game).unwrap();
+    assert!(
+        start_choices(
+            &off,
+            "Genesis Plus GX",
+            &game,
+            &locate_ok,
+            &state_trust_until_records
+        )
+        .saves
+        .is_empty()
     );
 }

@@ -167,9 +167,38 @@ pub(in crate::gui_v2) fn start_choices(
         .core
         .with_file_name(format!("{}.so", profile.core_file));
     let name = |core: &Path| folders.core_name(core).unwrap_or_default().to_string();
-    let mut choices = progress::start_choices(
+    // The same folders Play with cheats backs up: RetroArch's save folders,
+    // plus the game's own folder when a settings or override file keeps
+    // saves beside it (CHRONOS's effective_save_folders).
+    let refused = |why: String| StartChoices {
+        not_offered: vec![why],
+        ..StartChoices::default()
+    };
+    let environment = DiscoveryEnvironment::from_process_environment();
+    let home = environment.home.as_ref().map(std::path::PathBuf::from);
+    let overrides = archivefs_core::launch::retroarch_overrides::discover_retroarch_overrides(
+        &folders.config,
+        &name(&paths.core),
+        &paths.content,
+        home.as_deref(),
+    );
+    if let Some(why) = overrides.refusal() {
+        return refused(why);
+    }
+    let override_files: Vec<std::path::PathBuf> =
+        overrides.findings.iter().map(|f| f.path.clone()).collect();
+    let save_folders = match progress::player_save_folders(
+        &folders.config,
+        &override_files,
         &folders.saves,
         &folders.states,
+        &paths.content,
+    ) {
+        Ok(f) => f,
+        Err(why) => return refused(why),
+    };
+    let mut choices = progress::start_choices(
+        &save_folders,
         &name(&finder_core),
         &paths.content,
         &progress::chronos_gate,
@@ -178,8 +207,7 @@ pub(in crate::gui_v2) fn start_choices(
     let launched = name(&paths.core);
     if launched != name(&finder_core) && !launched.is_empty() {
         let other = progress::start_choices(
-            &folders.saves,
-            &folders.states,
+            &save_folders,
             &launched,
             &paths.content,
             &progress::chronos_gate,

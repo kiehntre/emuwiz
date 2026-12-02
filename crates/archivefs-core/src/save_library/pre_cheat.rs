@@ -146,6 +146,9 @@ pub fn location_for_path(
     location_among(&inventory, emulator, path, artifact_type)
 }
 
+/// The end of the refusal for a file that no save folder EmuWiz knows lists.
+pub const NOT_LISTED: &str = " is not in a save folder EmuWiz knows, so it cannot be kept first";
+
 fn location_among(
     inventory: &PersistentStateInventory,
     emulator: StateEmulator,
@@ -158,10 +161,7 @@ fn location_among(
         .filter(|record| record.emulator == emulator && record.path == path)
         .collect();
     match same.as_slice() {
-        [] => Err(format!(
-            "{} is not in a save folder EmuWiz knows, so it cannot be kept first",
-            path.display()
-        )),
+        [] => Err(format!("{}{NOT_LISTED}", path.display())),
         [record] if !record.warnings.is_empty() => Err(format!(
             "{} cannot be kept first: {}",
             path.display(),
@@ -204,6 +204,49 @@ fn state_location(
 /// A snapshot made by [`protect`].
 pub fn is_pre_cheat(snapshot: &SaveSnapshot) -> bool {
     snapshot.manifest.snapshot_id.starts_with(PREFIX)
+}
+
+/// The RetroArch save backups taken before cheats for the game with this
+/// verified loose-ROM key, newest first, each verified against its own
+/// manifest. They are found by the game recorded when each was taken (while
+/// the save was this game's), never by the save file as it is now, so they
+/// stay listed after the cheat run changed it, and a save kept beside the
+/// game is listed too.
+pub fn backups_for_game(root: &Path, game_key: &str) -> Vec<SaveSnapshot> {
+    let identity = format!("LooseRomSha256:{}", game_key.to_ascii_lowercase());
+    let mut found: Vec<SaveSnapshot> = list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            let manifest = &snapshot.manifest;
+            is_pre_cheat(snapshot)
+                && manifest.artifact_type == SaveArtifactType::Sram
+                && manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
+                && manifest
+                    .game_identity
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&identity))
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.manifest
+            .snapshot_unix_seconds
+            .cmp(&a.manifest.snapshot_unix_seconds)
+    });
+    found
+}
+
+/// Where a backup goes back to: exactly the place it was kept from.
+pub fn backup_location(snapshot: &SaveSnapshot) -> SaveLocation {
+    let manifest = &snapshot.manifest;
+    SaveLocation {
+        path: manifest.original_save_path.clone(),
+        emulator: manifest.emulator.clone(),
+        profile: manifest.emulator_profile.clone(),
+        artifact_type: manifest.artifact_type,
+        provenance: manifest.provenance,
+    }
 }
 
 /// Keeps the save at `location` before cheats are switched on. Storage that is

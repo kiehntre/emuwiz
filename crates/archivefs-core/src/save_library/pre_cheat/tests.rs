@@ -361,3 +361,61 @@ fn a_snapshot_from_another_profile_is_not_reused_and_a_new_one_is_made() {
         Protection::Made(_)
     ));
 }
+
+#[test]
+fn a_save_with_any_doubt_is_refused_and_an_unlisted_one_says_so() {
+    let w = world();
+    let folder = w.save.parent().unwrap();
+    let mut inventory =
+        crate::persistent_state_inventory::inventory_persistent_state(&[retroarch_root(
+            folder,
+            "retroarch-main",
+        )]);
+    let at = |inventory: &crate::persistent_state_inventory::PersistentStateInventory,
+              path: &Path| {
+        location_among(
+            inventory,
+            StateEmulator::RetroArch,
+            path,
+            SaveArtifactType::Sram,
+        )
+    };
+    assert_eq!(at(&inventory, &w.save).unwrap().path, w.save);
+    // Changed since EmuWiz saw it (for example by a cheat run): who wrote it
+    // is not proved, so it is not named as this game's save.
+    let i = inventory
+        .records
+        .iter()
+        .position(|r| r.path == w.save)
+        .unwrap();
+    inventory.records[i]
+        .warnings
+        .push("SRAM origin needs review: Save bytes differ from the captured artifact.".into());
+    assert!(at(&inventory, &w.save).is_err());
+    assert!(
+        at(&inventory, &folder.join("elsewhere.srm"))
+            .unwrap_err()
+            .ends_with(NOT_LISTED)
+    );
+}
+
+#[test]
+fn a_backup_taken_before_cheats_stays_listed_by_its_game_after_the_save_changes() {
+    let w = world();
+    protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    // The cheat run (or anything else) changes the live save afterwards.
+    fs::write(&w.save, b"after cheats").unwrap();
+    let listed = backups_for_game(&w.root, "ABC");
+    assert_eq!(listed.len(), 1, "found by the game it was kept for");
+    assert_eq!(listed[0].manifest.original_save_path, w.save);
+    assert_eq!(backup_location(&listed[0]), sram(&w));
+    // Never listed for another game.
+    assert!(backups_for_game(&w.root, "def").is_empty());
+    // A damaged backup is not offered.
+    let kept = listed[0]
+        .storage_path
+        .join("files")
+        .join(&listed[0].manifest.artifacts[0].relative_path);
+    fs::write(&kept, b"tampered").unwrap();
+    assert!(backups_for_game(&w.root, "abc").is_empty());
+}

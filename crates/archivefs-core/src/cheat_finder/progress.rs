@@ -91,15 +91,14 @@ fn ext(path: &Path, stem: &str) -> String {
 /// `.rtc` kept beside it; `.sav`/`.ldci` files are other emulators' and are
 /// not offered.
 pub fn start_choices(
-    save_dir: &Path,
-    state_dir: &Path,
+    folders: &play_protect::SaveFolders,
     core_library_name: &str,
     content: &Path,
     locate: &dyn Fn(&Path, SaveArtifactType) -> Result<SaveLocation, String>,
     state_trust: &dyn Fn(&Path) -> StateTrust,
 ) -> StartChoices {
     let mut out = StartChoices::default();
-    let files = match play_protect::save_files(save_dir, state_dir, core_library_name, content) {
+    let files = match play_protect::save_files(folders, core_library_name, content) {
         Ok(files) => files,
         Err(why) => {
             out.not_offered.push(why);
@@ -160,6 +159,18 @@ pub fn start_choices(
     out.saves.sort_by(newest_first);
     out.states.sort_by(newest_first);
     out
+}
+
+/// The player's save folders for `content`, exactly as Play with cheats
+/// backs them up (CHRONOS's [`play_protect::effective_save_folders`]).
+pub fn player_save_folders(
+    real_config: &Path,
+    overrides: &[PathBuf],
+    save_dir: &Path,
+    state_dir: &Path,
+    content: &Path,
+) -> Result<play_protect::SaveFolders, String> {
+    play_protect::effective_save_folders(real_config, overrides, save_dir, state_dir, content)
 }
 
 /// What the person chose, as the session takes it (`None`: a new game).

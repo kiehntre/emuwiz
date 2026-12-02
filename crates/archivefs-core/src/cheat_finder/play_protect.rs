@@ -65,6 +65,94 @@ fn is_save_name(name: &str, stem: &str) -> bool {
         })
 }
 
+/// Where RetroArch keeps a game's saves and states for one launch: its save
+/// and state folders, plus the game's own folder for each kind its settings
+/// keep beside the game (`savefiles_in_content_dir`,
+/// `savestates_in_content_dir`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFolders {
+    pub saves: Vec<PathBuf>,
+    pub states: Vec<PathBuf>,
+    /// The game's own folder, when either kind is kept beside it.
+    pub beside_game: Option<PathBuf>,
+}
+
+/// Whether any line of one RetroArch settings file turns on
+/// `savefiles_in_content_dir` or `savestates_in_content_dir` (`None`: the
+/// key is not set there). A file that includes others cannot be proved, nor
+/// one that cannot be read.
+pub fn content_dir_settings(path: &Path) -> Result<(Option<bool>, Option<bool>), String> {
+    use std::io::Read;
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let (mut saves, mut states) = (None, None);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#include") || line.starts_with("#reference") {
+            return Err(format!(
+                "{} includes other settings files, so where saves go cannot be proved",
+                path.display()
+            ));
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').to_ascii_lowercase();
+        let on = Some(!matches!(value.as_str(), "false" | "0"));
+        match key.trim() {
+            "savefiles_in_content_dir" => saves = Some(saves == Some(true) || on == Some(true)),
+            "savestates_in_content_dir" => states = Some(states == Some(true) || on == Some(true)),
+            _ => {}
+        }
+    }
+    Ok((saves, states))
+}
+
+/// The folders a launch's saves and states may go to: the save and state
+/// folders, plus the game's folder for a kind that `real_config` or any
+/// override file turns on beside the game. Deliberately a superset, never
+/// last-wins: Play with cheats runs with overrides off (only the main
+/// settings count), normal Play with them on, and searching one extra
+/// folder only ever matches this game's own file names. RetroArch's default
+/// keeps neither beside the game.
+pub fn effective_save_folders(
+    real_config: &Path,
+    overrides: &[PathBuf],
+    save_dir: &Path,
+    state_dir: &Path,
+    content: &Path,
+) -> Result<SaveFolders, String> {
+    let (mut saves_beside, mut states_beside) = (false, false);
+    for file in std::iter::once(real_config).chain(overrides.iter().map(PathBuf::as_path)) {
+        let (saves, states) = content_dir_settings(file)?;
+        saves_beside |= saves == Some(true);
+        states_beside |= states == Some(true);
+    }
+    let game_folder = content
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let mut folders = SaveFolders {
+        saves: vec![save_dir.to_path_buf()],
+        states: vec![state_dir.to_path_buf()],
+        beside_game: None,
+    };
+    if saves_beside || states_beside {
+        let folder = game_folder.ok_or("the game's folder is not known")?;
+        if saves_beside {
+            folders.saves.push(folder.clone());
+        }
+        if states_beside {
+            folders.states.push(folder.clone());
+        }
+        folders.beside_game = Some(folder);
+    }
+    Ok(folders)
+}
+
 /// The save and state files RetroArch keeps for `content` under these
 /// folders: flat, in a folder named after the core (`core_library_name`), or
 /// in one named after the content's folder. Sorted.
@@ -73,8 +161,7 @@ fn is_save_name(name: &str, stem: &str) -> bool {
 /// that exists but cannot be read, or more than [`MAX_FILES`] matches is an
 /// error, so a launch with cheats never goes ahead with a save left out.
 pub fn save_files(
-    save_dir: &Path,
-    state_dir: &Path,
+    folders: &SaveFolders,
     core_library_name: &str,
     content: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -86,7 +173,7 @@ pub fn save_files(
         .and_then(Path::file_name)
         .and_then(|n| n.to_str());
     let mut found = BTreeSet::new();
-    for base in [save_dir, state_dir] {
+    for base in folders.saves.iter().chain(&folders.states) {
         let mut dirs = vec![base.to_path_buf()];
         for sub in [Some(core_library_name), content_folder]
             .into_iter()
