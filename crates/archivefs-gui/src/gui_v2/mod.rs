@@ -957,6 +957,14 @@ impl App {
             });
             return;
         }
+        // So does adding or taking out a homebrew game.
+        if scan && self.tools.homebrew_browser.changing_library() {
+            self.notice = Some(Notice {
+                message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
+            });
+            return;
+        }
         // So does a Sources-page action on the embedded native app (Night Watch S06-04).
         if scan && self.native_catalogue_writer_busy() {
             self.notice = Some(Notice {
@@ -2897,6 +2905,11 @@ impl eframe::App for App {
             reload_library = true;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
+            reload_library = true;
+        }
+        // Whatever page is open, so a finished download reaches the library.
+        self.tools.homebrew_browser.poll();
+        if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
         }
         #[cfg(target_os = "linux")]

@@ -84,9 +84,7 @@ impl App {
                 super::host_diagnostics::show(ui, &mut self.tools.host_diagnostics)
             }
             ToolPage::NetplayPreview => super::netplay_preview::show(ui, &mut self.tools.netplay),
-            ToolPage::HomebrewBrowser => {
-                super::homebrew_browser::show(ui, &mut self.tools.homebrew_browser)
-            }
+            ToolPage::HomebrewBrowser => self.homebrew_page(ui),
             ToolPage::AlternativeProviders => super::alternative_provider_preview::show(
                 ui,
                 &mut self.tools.alternative_provider_preview,
@@ -121,7 +119,8 @@ impl App {
             }
             ToolPage::DatabaseStatus => {
                 use super::database_status_page::{Request, show};
-                let app_scan = self.load_job.is_some();
+                let app_scan =
+                    self.load_job.is_some() || self.tools.homebrew_browser.changing_library();
                 let state = &mut self.tools.database;
                 state.poll(ui.ctx());
                 // The app's own scan finished: show the new status.
