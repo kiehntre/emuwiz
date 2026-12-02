@@ -273,6 +273,39 @@ fn a_remembered_read_is_not_used_for_a_changed_file() {
 }
 
 #[test]
+fn a_remembered_read_is_not_used_when_this_run_may_not_read_the_file() {
+    use crate::dat::audit::AuditVerdict;
+    use crate::dat::chd_track_audit::audit_chd_tracks;
+    let lib = library(&game("Orbit (USA)", &TRACKS));
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    // A symlink inside the library, to the CHD beside it.
+    let link = lib.chd.with_file_name("Orbit link.chd");
+    std::os::unix::fs::symlink(&lib.chd, &link).unwrap();
+    let judge = |trusted: &TrustedRoots| {
+        audit_chd_tracks(
+            &link,
+            trusted,
+            &parsed.games,
+            &index,
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap()
+        .verdict
+    };
+    // A run that trusts the library follows it, and remembers the read.
+    let library_root = TrustedRoots::from_paths([lib.root.join("games")]);
+    assert!(matches!(judge(&library_root), AuditVerdict::Exact { .. }));
+    // A run that trusts nothing may not follow it: the remembered read is not
+    // an answer for it.
+    assert_eq!(judge(&TrustedRoots::none()), AuditVerdict::NoUsableEvidence);
+}
+
+#[test]
 fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
     let mut lib = library(&game("Orbit (USA)", &TRACKS));
     let dat = lib.root.join("redump.dat");

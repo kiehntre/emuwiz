@@ -24,7 +24,7 @@ use crate::dat::index::DatIndex;
 use crate::dat::model::DatGameEntry;
 use crate::dat::sources::audit_run::AuditedFileHashes;
 use crate::identity_source::hashing::{FileFingerprint, HashRefusal, LocalHashes, hash_file};
-use crate::safe_read::TrustedRoots;
+use crate::safe_read::{SafeFile, TrustedRoots, open_bounded_read};
 
 /// What the identity says the match rests on: every track's SHA-1.
 pub const TRACK_SHA1: &str = "track-sha1";
@@ -67,6 +67,15 @@ pub fn audit_chd_tracks(
             hashes: None,
         })
     };
+    // Every read, a remembered one too, goes through this run's read policy
+    // (which may refuse a symlink an earlier run was allowed to follow), and
+    // the handle it gives must be the object the hashes describe.
+    let open_as = |fingerprint: &FileFingerprint| {
+        open_bounded_read(path, trusted)
+            .ok()
+            .map(SafeFile::into_file)
+            .filter(|file| fingerprint.describes_open(file))
+    };
     let recent = reuse
         .then(|| FileFingerprint::observe(path))
         .flatten()
@@ -78,7 +87,8 @@ pub fn audit_chd_tracks(
                 .iter()
                 .find(|(hashes, _)| hashes.fingerprint == now)
                 .cloned()
-        });
+        })
+        .filter(|(hashes, _)| open_as(&hashes.fingerprint).is_some());
     let (container, observed) = match recent {
         Some(read) => read,
         None => {
@@ -90,12 +100,9 @@ pub fn audit_chd_tracks(
             // Decode from a handle that is the very object hashed above, so a
             // path that briefly led elsewhere cannot lend another file's
             // tracks to these hashes.
-            let Ok(file) = std::fs::File::open(path) else {
+            let Some(file) = open_as(&container.fingerprint) else {
                 return unread(AuditVerdict::NoUsableEvidence);
             };
-            if !container.fingerprint.describes_open(&file) {
-                return unread(AuditVerdict::NoUsableEvidence);
-            }
             let observed = match verify_open_chd_with(file, &[], cancel, &mut |_| {}) {
                 Ok(report) => report
                     .tracks
