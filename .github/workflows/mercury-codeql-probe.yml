@@ -1,0 +1,89 @@
+name: MERCURY CodeQL Rust probe
+
+# Experiment only (owner-approved 2026-12-02). Runs on pushes to mercury/codeql-probe-*
+# branches, never on main or PRs. Compares full Rust analysis with analysis excluding
+# test-only code on ONE pinned commit. No security results are uploaded: the job has
+# no security-events permission, uses the CodeQL CLI directly and prints counts only.
+
+on:
+  push:
+    branches: ["mercury/codeql-probe-*"]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 94faf58988e4298947599c4a21c66118643c4ca3
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.order }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ["full notest", "notest full"]
+    steps:
+      - name: Check out the pinned source commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: src
+          persist-credentials: false
+      - name: Check out probe scripts
+        uses: actions/checkout@v5
+        with:
+          path: probe
+          sparse-checkout: .github/mercury-probe
+          persist-credentials: false
+      - name: Fetch the CodeQL CLI (same bundle as code scanning)
+        id: init
+        uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+          source-root: src
+      - name: Prepare the test-excluded source copy
+        run: |
+          python3 probe/.github/mercury-probe/testonly.py src > removed.txt
+          cp -a src src-notest
+          (cd src-notest && xargs -d '\n' rm -f -- < ../removed.txt)
+          echo "test-only files removed: $(wc -l < removed.txt), lines: $(cd src && xargs -d '\n' cat -- < ../removed.txt | wc -l)"
+      - name: Run both variants
+        env:
+          CODEQL: ${{ steps.init.outputs.codeql-path }}
+          ORDER: ${{ matrix.order }}
+        run: |
+          set -euo pipefail
+          "$CODEQL" version | head -1
+          ram=$(( $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) - 2048 ))
+          echo "cpus=$(nproc) ram_for_codeql=${ram}MB"
+          stamp() { while IFS= read -r l; do printf '%(%s)T %s\n' -1 "$l"; done; }
+          for v in $ORDER; do
+            if [[ $v == full ]]; then root=src; opt=(); else root=src-notest; opt=(-O rust.cargo_cfg_overrides=-test); fi
+            t0=$(date +%s)
+            "$CODEQL" database create "db-$v" --language=rust --build-mode=none --source-root="$root" \
+              --threads=0 --ram="$ram" "${opt[@]}" 2>&1 | stamp > "create-$v.log"
+            t1=$(date +%s)
+            "$CODEQL" database analyze "db-$v" codeql/rust-queries:codeql-suites/rust-code-scanning.qls \
+              --format=sarif-latest --output="$v.sarif" --threads=0 --ram="$ram" 2>&1 | stamp > "analyze-$v.log"
+            t2=$(date +%s)
+            is=$(grep -m1 'Running TRAP import' "create-$v.log" | cut -d' ' -f1)
+            ie=$(grep -m1 'TRAP import complete' "create-$v.log" | cut -d' ' -f1)
+            prefix="${GITHUB_WORKSPACE#/}/$root/"
+            unzip -Z1 "db-$v/src.zip" | grep '\.rs$' | { grep "^$prefix" || true; } | sed "s#^$prefix##" | sort > "files-$v.txt"
+            files=$(wc -l < "files-$v.txt")
+            echo "RESULT $v: extract=$((is-t0))s import=$((ie-is))s finalize_rest=$((t1-ie))s analyze=$((t2-t1))s total=$((t2-t0))s rs_files_in_db=$files"
+            "$CODEQL" database print-baseline "db-$v" 2>/dev/null | grep -i -E 'lines|rust' | head -3 || true
+          done
+      - name: Check coverage of production files
+        run: |
+          set -euo pipefail
+          sort removed.txt > removed.sorted
+          comm -23 files-full.txt removed.sorted > expected.txt
+          echo "rs files: full=$(wc -l < files-full.txt) notest=$(wc -l < files-notest.txt) removed=$(wc -l < removed.sorted)"
+          echo "production files analysed in full but MISSING in notest: $(comm -23 expected.txt files-notest.txt | wc -l)"
+          echo "files analysed only in notest: $(comm -13 expected.txt files-notest.txt | wc -l)"
+      - name: Compare findings (counts only)
+        run: python3 probe/.github/mercury-probe/compare.py full.sarif notest.sarif removed.txt src
