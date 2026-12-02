@@ -1242,8 +1242,8 @@ fn a_card_is_restored_from_its_backup_and_undone_on_the_page() {
     // Shown only.
     assert_eq!(fs::read(&card).unwrap(), after);
 
-    let preview = scene.state.restoring.take().unwrap();
-    scene.state.act(&ctx, Act::Restore(preview));
+    // As the question's button does.
+    view::answer_restore(&mut scene.state, &ctx, Some(true));
     wait(&mut scene.state, &ctx);
     scene.state.poll(&ctx);
     wait(&mut scene.state, &ctx);
@@ -1273,8 +1273,59 @@ fn a_card_is_restored_from_its_backup_and_undone_on_the_page() {
     wait(&mut scene.state, &ctx);
     assert_eq!(fs::read(&card).unwrap(), after);
     assert_eq!(names(&scene), ["BASLUS-00999LATE"]);
+    let (good, said) = scene.state.message.clone().unwrap();
+    assert!(
+        good && said.contains(card.to_str().unwrap()) && said.contains("as it was before"),
+        "{said}"
+    );
     let text = draw(&mut scene, 1400.0);
     assert!(text.contains("undone"), "{text}");
+}
+
+#[test]
+fn the_question_waits_while_other_work_runs_and_cancel_writes_nothing() {
+    let (mut scene, card, _, after) = played_card();
+    let ctx = scene.ctx.clone();
+    let backup = scene.state.kept.card_backups[0].clone();
+    scene
+        .state
+        .preview_restore(&ctx, &backup, Some(card.clone()));
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.restoring.is_some());
+    // Other work is running: the answer does nothing and the question stays.
+    let hold = Arc::clone(&scene.state.hold);
+    let shut = held(&hold);
+    scene.state.refresh(&ctx);
+    assert!(scene.state.job.is_some());
+    view::answer_restore(&mut scene.state, &ctx, Some(true));
+    assert!(scene.state.restoring.is_some());
+    drop(shut);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&card).unwrap(), after);
+    assert!(scene.state.kept.changes.records.is_empty());
+    // Cancel closes it and writes nothing.
+    scene
+        .state
+        .preview_restore(&ctx, &backup, Some(card.clone()));
+    wait(&mut scene.state, &ctx);
+    view::answer_restore(&mut scene.state, &ctx, None);
+    assert!(scene.state.restoring.is_some());
+    view::answer_restore(&mut scene.state, &ctx, Some(false));
+    assert!(scene.state.restoring.is_none());
+    wait(&mut scene.state, &ctx);
+    assert_eq!(fs::read(&card).unwrap(), after);
+    assert!(scene.state.kept.changes.records.is_empty());
+}
+
+#[test]
+fn every_folder_that_will_be_made_is_named() {
+    let one = view::missing_folders(&[PathBuf::from("/m/a")]);
+    assert!(
+        one.contains("Its folder is missing too") && one.contains("/m/a"),
+        "{one}"
+    );
+    let two = view::missing_folders(&[PathBuf::from("/m/a"), PathBuf::from("/m/a/b")]);
+    assert!(two.contains("/m/a, /m/a/b"), "{two}");
 }
 
 #[test]
@@ -1336,9 +1387,8 @@ fn a_missing_card_and_its_folder_are_put_back_after_the_question_names_them() {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert!(!folder.exists());
-    let mut preview = scene.state.restoring.take().unwrap();
-    preview.confirm_folders();
-    scene.state.act(&ctx, Act::Restore(preview));
+    // As the question's button does: it names the folder, so it confirms it.
+    view::answer_restore(&mut scene.state, &ctx, Some(true));
     wait(&mut scene.state, &ctx);
     assert_eq!(fs::read(&card).unwrap(), before);
     let (good, text) = scene.state.message.clone().unwrap();
@@ -1347,4 +1397,9 @@ fn a_missing_card_and_its_folder_are_put_back_after_the_question_names_them() {
     scene.state.act(&ctx, Act::Undo(journal));
     wait(&mut scene.state, &ctx);
     assert!(!card.exists() && folder.is_dir());
+    let (good, said) = scene.state.message.clone().unwrap();
+    assert!(
+        good && said.contains("taken away again; its folder stays"),
+        "{said}"
+    );
 }

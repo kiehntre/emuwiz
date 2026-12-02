@@ -1008,12 +1008,20 @@ impl State {
                         })
                         .map_err(|error| format!("The restore did not finish: {error}"))
                 }
-                Act::Undo(journal) => restore::undo_with(&journal, &guard, &*emulators)
-                    .map(|()| {
-                        changed = true;
-                        "Undone: the place is as it was before the restore.".to_string()
-                    })
-                    .map_err(|error| format!("Undo did not finish: {error}")),
+                Act::Undo(journal) => {
+                    // What it undoes, for saying so; Undo reads the journal itself.
+                    let recorded =
+                        archivefs_core::memory_card_inventory::restore_guard::load_ps2_restore_journal(
+                            &journal,
+                        )
+                        .ok();
+                    restore::undo_with(&journal, &guard, &*emulators)
+                        .map(|()| {
+                            changed = true;
+                            undone_text(recorded.as_ref())
+                        })
+                        .map_err(|error| format!("Undo did not finish: {error}"))
+                }
             };
             Outcome::Done(Done {
                 text,
@@ -1207,6 +1215,24 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
         card_backups,
         backups,
         changes,
+    }
+}
+
+/// What an Undo did, as the question promised it: a card that was put where
+/// there was none is taken away again and its folder stays.
+fn undone_text(
+    recorded: Option<&archivefs_core::memory_card_inventory::restore_guard::Ps2RestoreJournal>,
+) -> String {
+    match recorded {
+        Some(recorded) if recorded.created => format!(
+            "Undone: the card at {} was taken away again; its folder stays.",
+            recorded.card_path.display()
+        ),
+        Some(recorded) => format!(
+            "Undone: {} is as it was before the restore.",
+            recorded.card_path.display()
+        ),
+        None => "Undone: the card is as it was before the restore.".into(),
     }
 }
 

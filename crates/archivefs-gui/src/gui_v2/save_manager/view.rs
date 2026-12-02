@@ -977,17 +977,7 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             }
         }
     });
-    match answer {
-        Some(true) => {
-            if let Some(mut preview) = state.restoring.take() {
-                // The question named them.
-                preview.confirm_folders();
-                state.act(ui.ctx(), Act::Restore(preview));
-            }
-        }
-        Some(false) => state.restoring = None,
-        None => {}
-    }
+    answer_restore(state, ui.ctx(), answer);
     if let Some(backup) = restore_card {
         state.preview_restore(ui.ctx(), &backup, None);
     }
@@ -999,6 +989,42 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     }
     if let Some(backup) = check_save {
         state.check_backup(ui.ctx(), &backup);
+    }
+}
+
+/// Acts on the answer to the restore question shown. Only that preview is
+/// used; while other work runs it stays open, as its button is disabled.
+pub(super) fn answer_restore(state: &mut State, ctx: &egui::Context, answer: Option<bool>) {
+    match answer {
+        Some(true) if state.job.is_none() => {
+            if let Some(mut preview) = state.restoring.take() {
+                // The question named them.
+                preview.confirm_folders();
+                state.act(ctx, Act::Restore(preview));
+            }
+        }
+        Some(false) => state.restoring = None,
+        _ => {}
+    }
+}
+
+/// Every folder that will be made, outermost first; the question names them all.
+pub(super) fn missing_folders(folders: &[PathBuf]) -> String {
+    let names: Vec<String> = folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    if names.len() == 1 {
+        format!(
+            "Its folder is missing too and will be created: {}. The drive it was on is connected.",
+            names[0]
+        )
+    } else {
+        format!(
+            "Its folders are missing too and will be created: {}. The drive they go on is \
+             connected.",
+            names.join(", ")
+        )
     }
 }
 
@@ -1024,14 +1050,10 @@ fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> 
             egui::Label::new(egui::RichText::new(preview.card.display().to_string()).monospace())
                 .wrap(),
         );
-        if let Some(folder) = preview.folders_to_make.last() {
+        if !preview.folders_to_make.is_empty() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!(
-                    "Its folder is missing too and will be created: {}. The drive it was on is \
-                     connected.",
-                    folder.display()
-                ),
+                missing_folders(&preview.folders_to_make),
             );
         }
         ui.label(format!(
