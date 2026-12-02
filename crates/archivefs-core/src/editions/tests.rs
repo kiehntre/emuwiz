@@ -2347,11 +2347,17 @@ fn same_serial_groups_take_session_choices_like_suggestions() {
     assert!(!WorkKind::Arcade.session_choice_only());
 }
 
+/// One case: a platform and its files, each a name and release qualifiers.
+type DiscSetCase = (
+    &'static str,
+    &'static [(&'static str, &'static [&'static str])],
+);
+
 #[test]
 fn disc_sets_are_never_grouped_by_serial() {
     // Each row: files with one serial that belong to a disc set, by a disc
     // tag in the name (with or without a side) or a header disc number.
-    let cases: [(&str, &[(&str, &[&str])]); 5] = [
+    let cases: [DiscSetCase; 5] = [
         (
             "Dreamcast",
             &[("Game (Disc 1)", &[]), ("Game (Disc 2)", &[])],
