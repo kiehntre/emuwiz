@@ -1272,7 +1272,25 @@ fn place_same_serial<'a>(
             alone: Alone::OnlyEdition,
         };
         for (game, _) in files {
-            let tokens = edition_tokens(&game.file_stem);
+            let mut tokens = edition_tokens(&game.file_stem);
+            // The disc header's number (0-based) is the disc, whatever the
+            // file is called: completeness is decided from it, so copies of
+            // disc 2 alone are never a whole release.
+            let header_discs: Vec<u32> = game
+                .release_qualifiers
+                .iter()
+                .filter_map(|qualifier| qualifier.strip_prefix("DolphinDiscNumber="))
+                .filter_map(|number| number.parse::<u32>().ok())
+                .collect();
+            if let [number] = header_discs.as_slice() {
+                let side = tokens.disc.as_ref().and_then(|disc| disc.side);
+                tokens.disc = Some(DiscToken {
+                    number: number.saturating_add(1),
+                    total: None,
+                    side,
+                    label: None,
+                });
+            }
             // One serial is shared by every revision of a release: only files
             // whose revision/region facts also agree are one edition, and a
             // disc number names a part of that edition, never another one.

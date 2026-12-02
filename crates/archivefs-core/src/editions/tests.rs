@@ -2365,3 +2365,39 @@ fn same_serial_groups_take_session_choices_like_suggestions() {
     assert!(!WorkKind::Catalogue.session_choice_only());
     assert!(!WorkKind::Arcade.session_choice_only());
 }
+
+#[test]
+fn copies_of_one_header_disc_without_disc_names_are_not_a_whole_release() {
+    // Disc 2 (header number 1) twice, named without "(Disc N)": disc 1 is
+    // missing, so the release is incomplete, not present.
+    let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GTOE8P"]);
+    copy_a.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
+    let mut copy_b = with_serial(2, "GameCube", "backup-b", &["GTOE8P"]);
+    copy_b.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
+    let index = index_with(&[copy_a, copy_b], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].editions.len(), 1);
+    let edition = &works[0].editions[0];
+    assert!(
+        edition
+            .files
+            .iter()
+            .all(|file| file.disc.as_ref().map(|disc| disc.number) == Some(2)),
+        "the header's 0-based disc number is shown 1-based"
+    );
+    assert_eq!(edition.playability, Playability::Incomplete);
+    assert!(!edition.duplicate_disc, "two copies of one part are copies");
+}
+
+#[test]
+fn both_header_discs_without_disc_names_are_a_whole_release() {
+    let mut disc1 = with_serial(1, "GameCube", "backup-a", &["GTOE8P"]);
+    disc1.release_qualifiers = vec!["DolphinDiscNumber=0".into()];
+    let mut disc2 = with_serial(2, "GameCube", "backup-b", &["GTOE8P"]);
+    disc2.release_qualifiers = vec!["DolphinDiscNumber=1".into()];
+    let index = index_with(&[disc1, disc2], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works[0].editions.len(), 1);
+    assert_eq!(works[0].editions[0].playability, Playability::Present);
+}
