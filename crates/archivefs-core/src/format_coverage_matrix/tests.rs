@@ -505,3 +505,124 @@ fn detector_assigned_shared_signature_rows_are_re_evaluated_not_reused() {
         Some("MegaDrive")
     );
 }
+
+/// Codex review on #608: a library scanned before the IPF `INFO` check and
+/// the Amiga `[BIOS]` firmware exclusion keeps rows from the older scanner
+/// (same scanner version, same size and time). A rescan must look at those
+/// files again rather than reuse the rows; other rows are still reused.
+#[test]
+fn rows_from_before_the_amiga_checks_are_looked_at_again() {
+    use crate::{ArchiveScanner, Config, PlatformProvenance, SCANNER_VERSION, ScanFingerprint};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Commodore - Amiga");
+    fs::create_dir_all(&root).unwrap();
+    // An IPF misfiled in an Atari ST folder whose header names the Amiga.
+    let misfiled = root.join("atarist").join("Turrican.ipf");
+    fs::create_dir_all(misfiled.parent().unwrap()).unwrap();
+    fs::write(&misfiled, crate::ipf_info::tests::ipf_naming(&[1])).unwrap();
+    // A catalogue firmware ZIP holding only a ROM chip.
+    let firmware = root.join("[BIOS] Kickstart v1.3 (1987)(Commodore)(A500).zip");
+    {
+        let mut zip = zip::ZipWriter::new(fs::File::create(&firmware).unwrap());
+        zip.start_file("kick13.rom", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&[0x11; 64]).unwrap();
+        zip.finish().unwrap();
+    }
+    // An ordinary game, for contrast.
+    let game = root.join("Gods.adf");
+    fs::write(&game, vec![0u8; 901_120]).unwrap();
+    let old_row = |path: &Path, kind: ArchiveKind, platform: &str, provenance| {
+        let metadata = fs::metadata(path).unwrap();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        ScanFingerprint {
+            relative_path: path.strip_prefix(&root).unwrap().to_path_buf(),
+            size_bytes: metadata.len(),
+            modified_time_ns: metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i128,
+            archive_kind: kind,
+            normalized_name: name.to_lowercase(),
+            display_name: name,
+            platform: Some(platform.into()),
+            platform_provenance: Some(provenance),
+            scanner_version: SCANNER_VERSION.into(),
+            parser_version: crate::ARCHIVE_PARSER_VERSION.into(),
+            cache_version: crate::SCAN_CACHE_VERSION,
+            ingestion: None,
+            non_archive_kind: None,
+        }
+    };
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![root.clone()],
+        mount_root: dir.path().join("mount"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let previous = [
+        (
+            1,
+            old_row(
+                &misfiled,
+                ArchiveKind::DirectGameImage,
+                "AtariST",
+                PlatformProvenance::FolderAlias,
+            ),
+        ),
+        (
+            1,
+            old_row(
+                &firmware,
+                ArchiveKind::Zip,
+                "Amiga",
+                PlatformProvenance::FolderAlias,
+            ),
+        ),
+        (
+            1,
+            old_row(
+                &game,
+                ArchiveKind::DirectGameImage,
+                "Amiga",
+                PlatformProvenance::FolderAlias,
+            ),
+        ),
+    ];
+    let discovery = ArchiveScanner::new(&config)
+        .scan_archives_with_cache(&previous)
+        .unwrap();
+    let found = |path: &Path| {
+        discovery
+            .archives
+            .iter()
+            .find(|archive| archive.path == path)
+    };
+    assert_eq!(
+        found(&misfiled).and_then(|a| a.identity.platform.as_deref()),
+        Some("Amiga"),
+        "the header now decides"
+    );
+    assert!(found(&firmware).is_none(), "firmware is no longer a game");
+    assert!(found(&game).is_some());
+    assert_eq!(
+        discovery.timings.reused, 1,
+        "only the ordinary game is reused"
+    );
+
+    // The row the new scanner writes for the IPF is reused next time.
+    let header_row = old_row(
+        &misfiled,
+        ArchiveKind::DirectGameImage,
+        "Amiga",
+        PlatformProvenance::HeaderIdentity,
+    );
+    let again = ArchiveScanner::new(&config)
+        .scan_archives_with_cache(&[(1, header_row)])
+        .unwrap();
+    assert_eq!(again.timings.reused, 1);
+}

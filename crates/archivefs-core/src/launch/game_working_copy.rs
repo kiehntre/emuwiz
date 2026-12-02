@@ -77,11 +77,14 @@ pub(super) fn is_loose_disk(platform_id: &str, content: &Path) -> bool {
 
 /// A loose file the emulator writes into that is kept by itself: VICE saves
 /// an EasyFlash cartridge into its `.crt` and a game's saves into its disks,
-/// PX68k writes to the hard-disk image.
+/// PX68k writes to the hard-disk image. A file taken out of an archive for
+/// this launch is not loose: its copy must name the archive it came from, or
+/// the game's Saves page and its automatic backups cannot find it.
 fn is_loose_single_file(platform_id: &str, content: &Path) -> bool {
-    is_loose_disk(platform_id, content)
-        || (platform_id == COMMODORE_64 && has_extension(content, "crt"))
-        || (platform_id == floppy_set_stage::X68000 && has_extension(content, "hdf"))
+    !crate::zip_cartridge_stage::is_staged_copy(content)
+        && (is_loose_disk(platform_id, content)
+            || (platform_id == COMMODORE_64 && has_extension(content, "crt"))
+            || (platform_id == floppy_set_stage::X68000 && has_extension(content, "hdf")))
 }
 
 /// Whether this launch runs from a persistent copy: a cartridge taken out of
@@ -120,7 +123,17 @@ pub(crate) fn redirect_for_launch(
     if !applies(platform_id, content) {
         return Ok(());
     }
-    let root = root()?;
+    redirect_for_launch_at(&root()?, platform_id, content, profile, arguments)
+}
+
+fn redirect_for_launch_at(
+    root: &Path,
+    platform_id: &str,
+    content: &Path,
+    profile: &ProfileRef,
+    arguments: &mut [OsString],
+) -> Result<(), String> {
+    let root = root.to_path_buf();
     if floppy_set_stage::formats(platform_id).is_some()
         && !is_loose_single_file(platform_id, content)
     {
@@ -1104,6 +1117,44 @@ mod tests {
             fs::read(play()).unwrap(),
             b"cartridge with a save in its flash"
         );
+    }
+
+    /// Codex review on #599: a cartridge taken out of a ZIP went the loose-file
+    /// way, so its copy did not name the ZIP and the game's Saves page and
+    /// automatic backups could not find it.
+    #[test]
+    fn a_zipped_c64_cartridge_copy_names_its_archive() {
+        let _serial = staging_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let source = zip(
+            dir.path(),
+            "Game.zip",
+            &[("Game.crt", &crt(b"C64 CARTRIDGE   "))],
+        );
+        let staged = stage_zip_cartridge_for_launch(&source, "Commodore 64").unwrap();
+        assert!(applies("Commodore 64", staged.path()));
+        assert!(!is_loose_single_file("Commodore 64", staged.path()));
+        let mut arguments = vec![staged.path().as_os_str().to_owned()];
+        let profile = ProfileRef {
+            profile_kind: crate::emulator_environment::retroarch::ProfileKind::Flatpak,
+            scope: crate::emulator_environment::retroarch::ProfileScope::User,
+        };
+        redirect_for_launch_at(
+            &root,
+            "Commodore 64",
+            staged.path(),
+            &profile,
+            &mut arguments,
+        )
+        .unwrap();
+        let copy = PathBuf::from(&arguments[0]);
+        assert!(copy.starts_with(&root), "{copy:?}");
+        assert_eq!(played_from(copy.parent().unwrap()), vec![source.clone()]);
+        // A loose .crt in the library is still kept by itself.
+        let loose = dir.path().join("Loose.crt");
+        fs::write(&loose, crt(b"C64 CARTRIDGE   ")).unwrap();
+        assert!(is_loose_single_file("Commodore 64", &loose));
     }
 
     #[test]

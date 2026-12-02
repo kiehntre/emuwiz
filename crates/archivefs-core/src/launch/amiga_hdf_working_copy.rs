@@ -52,15 +52,19 @@ const PARTIAL_PREFIX: &str = ".partial-";
 /// persistent working copies.
 pub const ROOT_OVERRIDE_ENV: &str = "EMUWIZ_AMIGA_HDF_WORKING_DIR";
 
-/// Minimum space left free after a copy. The reserve is the larger of this
-/// and 5% of the drive, so a nearly full system drive is never filled.
+/// Minimum space left free after a copy. The reserve is 5% of the drive, but
+/// never less than this or more than [`MAX_RESERVE_BYTES`], so a nearly full
+/// system drive is never filled.
 pub const MIN_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Uncapped, 5% of a 1.5 TiB drive refused a 1 MiB game with 70 GiB free.
+const MAX_RESERVE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 pub(crate) const KEEP_NOTE_NAME: &str = "README-KEEP.txt";
 const KEEP_NOTE: &str = "EmuWiz working copies.\n\nEach folder holds a private, writable copy of a game and the saves\nthe game wrote into it. This is not a cache: deleting it deletes those saves.\nThe original game files are never changed.\n";
 
 fn reserve_bytes(total: u64) -> u64 {
-    MIN_RESERVE_BYTES.max(total / 20)
+    (total / 20).clamp(MIN_RESERVE_BYTES, MAX_RESERVE_BYTES)
 }
 
 fn enough_space(available: u64, size: u64, reserve: u64) -> bool {
@@ -1398,15 +1402,18 @@ mod tests {
     }
 
     #[test]
-    fn space_check_keeps_a_reserve_of_2_gib_or_5_percent() {
+    fn space_check_keeps_5_percent_between_2_and_10_gib() {
         const GIB: u64 = 1024 * 1024 * 1024;
         // Small drive: the 2 GiB floor applies.
         assert!(enough_space(10 + 2 * GIB, 10, reserve_bytes(20 * GIB)));
         assert!(!enough_space(9 + 2 * GIB, 10, reserve_bytes(20 * GIB)));
-        // 1.5 TiB drive (like the owner's system drive): 5% (~77 GiB) applies.
+        // 100 GiB drive: 5% applies.
+        assert!(enough_space(6 * GIB, GIB, reserve_bytes(100 * GIB)));
+        assert!(!enough_space(6 * GIB - 1, GIB, reserve_bytes(100 * GIB)));
+        // 1.5 TiB drive: the 10 GiB cap applies, not 5% (~77 GiB).
         let total = 1536 * GIB;
-        assert!(!enough_space(70 * GIB, GIB, reserve_bytes(total)));
-        assert!(enough_space(total / 20 + GIB, GIB, reserve_bytes(total)));
+        assert!(enough_space(11 * GIB, GIB, reserve_bytes(total)));
+        assert!(!enough_space(11 * GIB - 1, GIB, reserve_bytes(total)));
         let full = reserve_bytes(u64::MAX);
         assert!(!enough_space(u64::MAX - 1, u64::MAX, full));
     }
@@ -1418,7 +1425,7 @@ mod tests {
         let src = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let path = original(src.path(), b"image");
-        TEST_DRIVE.set((60 * GIB, 1536 * GIB));
+        TEST_DRIVE.set((9 * GIB, 1536 * GIB));
         let error = working_copy_for(&path, data.path()).unwrap_err();
         assert!(error.contains("not enough free space"), "{error}");
         let chosen = tempfile::tempdir().unwrap();

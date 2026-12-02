@@ -63,11 +63,14 @@ struct Kept {
     /// Every file made for this game in RetroArch's folders, written here
     /// before the file is there.
     made: Vec<Made>,
-    /// The screen last set for a folder, from before `options` was kept.
+    /// The screen last set, from before `options` was kept: by the private
+    /// copy's folder, or by the options file it was set in.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     screens: BTreeMap<String, bool>,
-    /// The core options last set for a folder, by name: what is changed in
-    /// RetroArch afterwards is not set back.
+    /// The core options last set, by name, keyed by the options file they
+    /// were set in (one per RetroArch profile); kept before by the private
+    /// copy's folder alone. What is changed in RetroArch afterwards is not
+    /// set back.
     options: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -540,20 +543,23 @@ fn options(
     play: &Play,
 ) -> Result<(), String> {
     let mut kept = store.read()?;
-    let last = kept.options.get(copy).cloned().unwrap_or_default();
+    let target = core_folder.join(format!("{copy}.opt"));
+    let key = options_key(&mut kept, &target, copy);
+    let last = kept.options.get(&key).cloned().unwrap_or_default();
+    // Set already only in this profile's file, and only while it is there.
+    let there = std::fs::symlink_metadata(&target).is_ok();
     let mut set = Vec::new();
     let mut back = Vec::new();
     for (option, wanted) in wanted_options(core, play) {
         match (wanted, last.get(option)) {
-            (Some(wanted), was) if was != Some(&wanted) => set.push((option, wanted)),
+            (Some(wanted), was) if !there || was != Some(&wanted) => set.push((option, wanted)),
             (None, Some(was)) => back.push((option, was.clone())),
             _ => {}
         }
     }
     if set.is_empty() && back.is_empty() {
-        return Ok(());
+        return store.write(&mut kept);
     }
-    let target = core_folder.join(format!("{copy}.opt"));
     let recorded = kept.made.iter().any(|made| made.path == target);
     for (option, was) in &back {
         if recorded
@@ -567,7 +573,7 @@ fn options(
             replace(&target, with_line(&text, option, &line).as_bytes())
                 .map_err(|e| format!("{} could not be set back: {e}", about(option)))?;
         }
-        if let Some(set) = kept.options.get_mut(copy) {
+        if let Some(set) = kept.options.get_mut(&key) {
             set.remove(*option);
         }
     }
@@ -582,7 +588,6 @@ fn options(
                 about(first)
             ));
         }
-        let there = std::fs::symlink_metadata(&target).is_ok();
         match own_text(&target)? {
             // RetroArch reads this instead of the core's options, so it starts
             // as a copy of them.
@@ -608,12 +613,25 @@ fn options(
             // Not made here: the player's own.
             _ => {}
         }
-        let remembered = kept.options.entry(copy.to_string()).or_default();
+        let remembered = kept.options.entry(key).or_default();
         for (option, wanted) in set {
             remembered.insert(option.to_string(), wanted);
         }
     }
     store.write(&mut kept)
+}
+
+/// The options' key: their file. Options kept by the copy's folder alone move
+/// to this file, so they are still given back when no longer chosen.
+fn options_key(kept: &mut Kept, target: &Path, copy: &str) -> String {
+    let key = target.to_string_lossy().into_owned();
+    if let Some(was) = kept.options.remove(copy) {
+        let set = kept.options.entry(key.clone()).or_default();
+        for (option, value) in was {
+            set.entry(option).or_insert(value);
+        }
+    }
+    key
 }
 
 /// `text` with `option`'s line as `line`, added at the end if it had none.
@@ -763,6 +781,37 @@ mod tests {
             assert_eq!(screen(), "VICII");
             assert!(player.text("opt").unwrap().contains("vice_own = \"kept\""));
         }
+        player.unchanged(FULL);
+    }
+
+    #[test]
+    fn a_chosen_screen_is_set_in_every_profile_and_again_once_its_file_is_gone() {
+        let player = Player::new(FULL);
+        let screen = |file: &Path| value(&fs::read_to_string(file).unwrap(), SCREEN).unwrap();
+        player.choose("other", pick(Controls::Joystick, true));
+        player.launch("other").unwrap();
+        assert_eq!(screen(&player.file("opt")), "VDC");
+        // Deleted since: made again.
+        fs::remove_file(player.file("opt")).unwrap();
+        player.launch("other").unwrap();
+        assert_eq!(screen(&player.file("opt")), "VDC");
+        // Another profile, by RetroArch's own configuration folder.
+        let second = player.dir.path().join("second");
+        fs::create_dir_all(second.join("VICE x128")).unwrap();
+        fs::write(second.join("VICE x128/VICE x128.opt"), OPTIONS).unwrap();
+        let other = format!("{FULL}rgui_config_directory = \"{}\"\n", second.display());
+        fs::write(player.dir.path().join("retroarch.cfg"), &other).unwrap();
+        player.launch("other").unwrap();
+        let there = second.join(format!("VICE x128/{COPY}.opt"));
+        assert_eq!(screen(&there), "VDC");
+        // No longer chosen: each profile's file is given back in that profile.
+        player.choose("other", Choice::default());
+        player.launch("other").unwrap();
+        assert_eq!(screen(&there), "VICII");
+        assert_eq!(screen(&player.file("opt")), "VDC");
+        fs::write(player.dir.path().join("retroarch.cfg"), FULL).unwrap();
+        player.launch("other").unwrap();
+        assert_eq!(screen(&player.file("opt")), "VICII");
         player.unchanged(FULL);
     }
 
