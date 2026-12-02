@@ -99,7 +99,13 @@ pub fn start_choices(
     state_trust: &dyn Fn(&Path) -> StateTrust,
 ) -> StartChoices {
     let mut out = StartChoices::default();
-    let files = play_protect::save_files(save_dir, state_dir, core_library_name, content);
+    let files = match play_protect::save_files(save_dir, state_dir, core_library_name, content) {
+        Ok(files) => files,
+        Err(why) => {
+            out.not_offered.push(why);
+            return out;
+        }
+    };
     let stem = content
         .file_stem()
         .and_then(|s| s.to_str())

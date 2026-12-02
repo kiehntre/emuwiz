@@ -502,16 +502,25 @@ fn protect_saves(
         states,
         core_library_name,
         &request.selected_content_path,
-    );
+    )
+    .map_err(fail)?;
     for f in play_protect::save_files(
         saves,
         states,
         core_library_name,
         &command.selection.content_path,
-    ) {
+    )
+    .map_err(fail)?
+    {
         if !files.contains(&f) {
             files.push(f);
         }
+    }
+    if files.len() > play_protect::MAX_FILES {
+        return Err(fail(format!(
+            "more than {} saves and states match this game",
+            play_protect::MAX_FILES
+        )));
     }
     // The game's own verified identity: the cartridge file's SHA-256, as the
     // Saves page ties RetroArch saves to games.

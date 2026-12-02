@@ -67,15 +67,24 @@ fn is_save_name(name: &str, stem: &str) -> bool {
 
 /// The save and state files RetroArch keeps for `content` under these
 /// folders: flat, in a folder named after the core (`core_library_name`), or
-/// in one named after the content's folder. Plain files only, sorted.
+/// in one named after the content's folder. Sorted.
+///
+/// Fails closed, so a launch is never protected only in part: a matching
+/// name that is not a plain file (a symlink, a folder...), a save folder
+/// that exists but cannot be read, more than [`MAX_FILES`] matches, or a
+/// game name that is not valid UTF-8. A folder that does not exist simply
+/// holds no saves.
 pub fn save_files(
     save_dir: &Path,
     state_dir: &Path,
     core_library_name: &str,
     content: &Path,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     let Some(stem) = content.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
+        return Err(format!(
+            "the name of {} is not plain text, so its saves cannot be found safely",
+            content.display()
+        ));
     };
     let content_folder = content
         .parent()
@@ -93,22 +102,38 @@ pub fn save_files(
             }
         }
         for dir in dirs {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!("{} could not be read: {e}", dir.display()));
+                }
             };
-            for e in entries.flatten() {
+            for e in entries {
+                let e = e.map_err(|e| format!("{} could not be read: {e}", dir.display()))?;
                 let name = e.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if is_save_name(name, stem)
-                    && e.file_type().is_ok_and(|t| t.is_file())
-                    && found.len() < MAX_FILES
-                {
-                    found.insert(e.path());
+                if !is_save_name(name, stem) {
+                    continue;
+                }
+                // DirEntry::file_type does not follow a symlink.
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
+                    return Err(format!(
+                        "{} is a link or not a plain file, so it cannot be backed up safely",
+                        e.path().display()
+                    ));
+                }
+                found.insert(e.path());
+                if found.len() > MAX_FILES {
+                    return Err(format!(
+                        "more than {MAX_FILES} saves and states match this game, more than \
+                         EmuWiz backs up at once"
+                    ));
                 }
             }
         }
     }
-    found.into_iter().collect()
+    Ok(found.into_iter().collect())
 }
 
 /// The kind of save a file is, for its snapshot.
