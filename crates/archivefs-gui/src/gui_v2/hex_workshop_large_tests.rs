@@ -5,6 +5,9 @@ use super::*;
 use archivefs_core::hex_workshop::checksums;
 use std::fs;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const LENGTH: u64 = 3 * VIEW_BYTES as u64 + 100;
 
@@ -42,7 +45,8 @@ fn wait(scene: &mut Scene) {
     panic!("the worker did not finish");
 }
 
-fn visible(scene: &mut Scene) -> String {
+/// One frame of the page, and the text it drew.
+fn frame(ctx: &egui::Context, large: &mut Large) -> String {
     fn text(shape: &egui::epaint::Shape, output: &mut String) {
         match shape {
             egui::epaint::Shape::Text(text) => {
@@ -53,8 +57,7 @@ fn visible(scene: &mut Scene) -> String {
             _ => {}
         }
     }
-    let large = &mut scene.large;
-    let output = scene.ctx.run(
+    let output = ctx.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -71,6 +74,119 @@ fn visible(scene: &mut Scene) -> String {
         text(&clipped.shape, &mut all);
     }
     all
+}
+
+/// The page once the section on screen has been read.
+fn visible(scene: &mut Scene) -> String {
+    for _ in 0..1000 {
+        let shown = frame(&scene.ctx, &mut scene.large);
+        if scene.large.loading.is_none() && !shown.contains("Reading this section") {
+            return shown;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the section was never read");
+}
+
+/// Bytes that can be made to wait, like a file on slow storage.
+struct Slow {
+    bytes: Vec<u8>,
+    held: Arc<(Mutex<bool>, Condvar)>,
+    armed: Arc<AtomicBool>,
+}
+
+impl ByteSource for Slow {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        if self.armed.load(Ordering::SeqCst) {
+            let (lock, released) = &*self.held;
+            let mut held = lock.lock().unwrap();
+            while *held {
+                held = released.wait(held).unwrap();
+            }
+        }
+        let start = offset as usize;
+        buffer.copy_from_slice(&self.bytes[start..start + buffer.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_slow_read_never_holds_up_the_page() {
+    let mut bytes = vec![0; LENGTH as usize];
+    let second = VIEW_BYTES;
+    bytes[second + 3..second + 7].copy_from_slice(b"SLOW");
+    let held = Arc::new((Mutex::new(true), Condvar::new()));
+    let armed = Arc::new(AtomicBool::new(false));
+    let source = Slow {
+        bytes,
+        held: Arc::clone(&held),
+        armed: Arc::clone(&armed),
+    };
+    let document = SectionedDocument::from_source(Box::new(source)).unwrap();
+    // From here on every read waits until it is let go.
+    armed.store(true, Ordering::SeqCst);
+    let mut large = Large::new(Box::new(document), TrustedRoots::none());
+    let ctx = egui::Context::default();
+
+    let started = Instant::now();
+    let shown = frame(&ctx, &mut large);
+    assert!(shown.contains("Reading this section"), "{shown}");
+    assert!(shown.contains("Counting changes"), "{shown}");
+    // Moving on while the read waits answers at once too, and edits wait.
+    Actions {
+        move_to: Some(second as u64),
+        ..Actions::default()
+    }
+    .apply(&mut large, &ctx);
+    large.offset = "10".into();
+    large.bytes = "AA".into();
+    large.set(&ctx);
+    assert_eq!(
+        large.message,
+        Some((false, "Wait for the current work to finish.".into()))
+    );
+    assert!(frame(&ctx, &mut large).contains("Reading this section"));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the page waited for the read"
+    );
+
+    *held.0.lock().unwrap() = false;
+    held.1.notify_all();
+    let mut scene = Scene {
+        dir: tempfile::tempdir().unwrap(),
+        ctx,
+        path: PathBuf::new(),
+        large,
+    };
+    let shown = visible(&mut scene);
+    assert!(shown.contains("00010000  00 00 00 53 4C 4F 57"), "{shown}");
+    assert!(shown.contains("Unchanged"), "{shown}");
+
+    // A change reads its original bytes on the worker too.
+    *held.0.lock().unwrap() = true;
+    let started = Instant::now();
+    scene.large.offset = "10005".into();
+    scene.large.bytes = "41 42".into();
+    let ctx = scene.ctx.clone();
+    scene.large.set(&ctx);
+    let shown = frame(&ctx, &mut scene.large);
+    assert!(shown.contains("Reading the bytes to change"), "{shown}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the page waited for the read"
+    );
+    assert!(!scene.large.document.is_modified());
+    *held.0.lock().unwrap() = false;
+    held.1.notify_all();
+    wait(&mut scene);
+    let shown = visible(&mut scene);
+    assert!(shown.contains("00010000  00 00 00 53 4C 41 42"), "{shown}");
+    assert!(shown.contains("2 byte(s) changed in 1 place(s)"), "{shown}");
 }
 
 #[test]
@@ -104,14 +220,17 @@ fn a_change_is_shown_and_the_file_is_left_alone() {
     let mut scene = scene();
     scene.large.offset = "30005".into();
     scene.large.bytes = "41 42".into();
-    scene.large.set();
+    let ctx = scene.ctx.clone();
+    scene.large.set(&ctx);
+    wait(&mut scene);
     assert!(scene.large.unsaved());
     let shown = visible(&mut scene);
     assert!(shown.contains("2 byte(s) changed in 1 place(s)"), "{shown}");
     assert!(shown.contains("00030000  00 00 00 00 00 41 42"), "{shown}");
     let on_disk = fs::read(&scene.path).unwrap();
     assert_eq!(&on_disk[0x30005..0x30007], &[0, 0]);
-    scene.large.undo();
+    scene.large.undo(&ctx);
+    wait(&mut scene);
     assert!(!scene.large.unsaved());
 }
 
@@ -172,7 +291,8 @@ fn copies_patches_and_checksums_stream_through_the_file() {
     let ctx = scene.ctx.clone();
     scene.large.offset = "10".into();
     scene.large.bytes = "FF".into();
-    scene.large.set();
+    scene.large.set(&ctx);
+    wait(&mut scene);
     let copy = scene.dir.path().join("copy.bin");
     scene.large.write(&ctx, copy.clone(), None);
     wait(&mut scene);
@@ -224,14 +344,17 @@ fn nothing_changes_while_the_page_opens_another_file() {
     let mut scene = scene();
     scene.large.offset = "10".into();
     scene.large.bytes = "AA".into();
-    scene.large.set();
+    let ctx = scene.ctx.clone();
+    scene.large.set(&ctx);
+    wait(&mut scene);
     let edited = scene.large.revision;
     // The page is opening another file, which will replace this one.
     scene.large.blocked = true;
     scene.large.bytes = "BB".into();
-    scene.large.set();
-    scene.large.undo();
+    scene.large.set(&ctx);
+    scene.large.undo(&ctx);
     scene.large.revert();
+    assert!(!scene.large.busy());
     assert_eq!(scene.large.revision, edited);
     assert_eq!(scene.large.document.read(0x10, 1).unwrap(), [0xAA]);
     assert_eq!(
@@ -252,7 +375,8 @@ fn an_edit_after_comparing_marks_the_comparison_out_of_date() {
 
     scene.large.offset = "10".into();
     scene.large.bytes = "AA".into();
-    scene.large.set();
+    scene.large.set(&ctx);
+    wait(&mut scene);
     scene.large.go_to(0);
     assert_eq!(scene.large.next_difference(), None);
     let shown = visible(&mut scene);

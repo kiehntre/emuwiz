@@ -529,3 +529,64 @@ fn a_file_put_at_the_name_just_before_publishing_is_never_replaced() {
     );
     assert!(staging_leftovers(dir.path()).is_empty());
 }
+
+/// Counts reads, so a test can show a step reads nothing.
+struct Counted {
+    bytes: Vec<u8>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ByteSource for Counted {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BytesSource(self.bytes.clone()).read_at(offset, buffer)
+    }
+}
+
+#[test]
+fn edits_with_originals_read_ahead_read_nothing_and_match() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bytes = noise(31, 5 * PAGE_BYTES + 77);
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut ahead = SectionedDocument::from_source(Box::new(Counted {
+        bytes: bytes.clone(),
+        reads: std::sync::Arc::clone(&reads),
+    }))
+    .unwrap();
+    let mut direct = memory(bytes.clone());
+    let edits: [(u64, Vec<u8>); 3] = [
+        (PAGE_BYTES as u64 - 3, vec![0xAB; 10]),
+        (2 * PAGE_BYTES as u64 + 5, vec![1, 2, 3]),
+        (PAGE_BYTES as u64, vec![0xCD; PAGE_BYTES + 9]),
+    ];
+    for (offset, change) in &edits {
+        let originals = ahead.originals(*offset, change.len()).unwrap();
+        let before = reads.load(SeqCst);
+        ahead.set_bytes_with(*offset, change, &originals).unwrap();
+        assert_eq!(reads.load(SeqCst), before, "the edit read the file");
+        direct.set_bytes(*offset, change).unwrap();
+    }
+    let whole = |document: &SectionedDocument| {
+        let mut out = vec![0; bytes.len()];
+        document.fill_working(0, &mut out).unwrap();
+        out
+    };
+    assert_eq!(whole(&ahead), whole(&direct));
+    while let Some((offset, length)) = ahead.undo_span() {
+        let originals = ahead.originals(offset, length).unwrap();
+        let before = reads.load(SeqCst);
+        assert!(ahead.undo_with(&originals).unwrap());
+        assert_eq!(reads.load(SeqCst), before, "Undo read the file");
+        assert!(direct.undo().unwrap());
+        assert_eq!(whole(&ahead), whole(&direct));
+    }
+    assert!(!ahead.is_modified());
+    // Pages that were not read ahead are refused, not guessed.
+    let none = ahead.originals(0, 0).unwrap();
+    assert!(ahead.set_bytes_with(0, &[0xEE], &none).is_err());
+    assert!(!ahead.is_modified());
+}

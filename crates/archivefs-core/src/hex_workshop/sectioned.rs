@@ -418,6 +418,19 @@ struct Change {
     before: Vec<u8>,
 }
 
+/// Original pages read ahead for one change; see
+/// [`SectionedDocument::originals`].
+#[derive(Debug, Default)]
+pub struct Originals(BTreeMap<u64, Box<[u8]>>);
+
+impl Originals {
+    fn page(&self, page: u64) -> Result<&[u8], HexError> {
+        self.0.get(&page).map(|bytes| &bytes[..]).ok_or_else(|| {
+            HexError::Io("the original bytes for this change were not read first".into())
+        })
+    }
+}
+
 /// A file of any size, read in sections, with an in-memory overlay of edits.
 pub struct SectionedDocument {
     source: Box<dyn ByteSource>,
@@ -521,6 +534,33 @@ impl SectionedDocument {
         Ok(())
     }
 
+    /// The original pages under `length` bytes from `offset`, read ahead
+    /// (on a worker) so that [`Self::set_bytes_with`] and
+    /// [`Self::undo_with`] read nothing themselves.
+    pub fn originals(&self, offset: u64, length: usize) -> Result<Originals, HexError> {
+        if length > MAX_WINDOW_BYTES {
+            return Err(HexError::TooManyEdits);
+        }
+        let end = offset
+            .checked_add(length as u64)
+            .filter(|end| *end <= self.len())
+            .ok_or(HexError::OutOfRange)?;
+        let mut pages = BTreeMap::new();
+        if length > 0 {
+            for page in offset / PAGE_BYTES as u64..=(end - 1) / PAGE_BYTES as u64 {
+                pages.insert(page, self.original_page(page)?.into_boxed_slice());
+            }
+        }
+        Ok(Originals(pages))
+    }
+
+    /// Where the change Undo would take back is, for [`Self::originals`].
+    pub fn undo_span(&self) -> Option<(u64, usize)> {
+        self.history
+            .back()
+            .map(|change| (change.offset, change.before.len()))
+    }
+
     fn original_page(&self, page: u64) -> Result<Vec<u8>, HexError> {
         let start = page * PAGE_BYTES as u64;
         let mut bytes = vec![0; (self.len() - start).min(PAGE_BYTES as u64) as usize];
@@ -530,6 +570,18 @@ impl SectionedDocument {
 
     /// Overwrites bytes in the edited view. The size never changes.
     pub fn set_bytes(&mut self, offset: u64, bytes: &[u8]) -> Result<(), HexError> {
+        let originals = self.originals(offset, bytes.len())?;
+        self.set_bytes_with(offset, bytes, &originals)
+    }
+
+    /// [`Self::set_bytes`] with the original pages already read, so the
+    /// file is not touched.
+    pub fn set_bytes_with(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        originals: &Originals,
+    ) -> Result<(), HexError> {
         if bytes.len() > MAX_WINDOW_BYTES {
             return Err(HexError::TooManyEdits);
         }
@@ -539,11 +591,20 @@ impl SectionedDocument {
         if end > self.len() {
             return Err(HexError::OutOfRange);
         }
-        let before = self.read(offset, bytes.len())?;
+        let mut before = vec![0; bytes.len()];
+        for (index, byte) in before.iter_mut().enumerate() {
+            let at = offset + index as u64;
+            let page = at / PAGE_BYTES as u64;
+            let within = (at % PAGE_BYTES as u64) as usize;
+            *byte = match self.pages.get(&page) {
+                Some(edited) => edited[within],
+                None => originals.page(page)?[within],
+            };
+        }
         if before == bytes {
             return Ok(());
         }
-        self.write(offset, bytes, true)?;
+        self.write(offset, bytes, true, originals)?;
         self.history_bytes += before.len();
         self.history.push_back(Change { offset, before });
         while self.history_bytes > MAX_HISTORY_BYTES {
@@ -559,7 +620,13 @@ impl SectionedDocument {
     /// Writes into the overlay. Every page is read before anything changes,
     /// so a failed read leaves the document as it was; a page that ends up
     /// equal to the original is dropped.
-    fn write(&mut self, offset: u64, bytes: &[u8], bounded: bool) -> Result<(), HexError> {
+    fn write(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        bounded: bool,
+        originals: &Originals,
+    ) -> Result<(), HexError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -568,7 +635,7 @@ impl SectionedDocument {
         let last = (end - 1) / PAGE_BYTES as u64;
         let mut staged = Vec::new();
         for page in first..=last {
-            let original = self.original_page(page)?;
+            let original = originals.page(page)?.to_vec();
             let mut edited = match self.pages.get(&page) {
                 Some(current) => current.to_vec(),
                 None => original.clone(),
@@ -612,12 +679,22 @@ impl SectionedDocument {
 
     /// Takes back the most recent change; `false` when there is none.
     pub fn undo(&mut self) -> Result<bool, HexError> {
+        let Some((offset, length)) = self.undo_span() else {
+            return Ok(false);
+        };
+        let originals = self.originals(offset, length)?;
+        self.undo_with(&originals)
+    }
+
+    /// [`Self::undo`] with the original pages already read (see
+    /// [`Self::undo_span`]).
+    pub fn undo_with(&mut self, originals: &Originals) -> Result<bool, HexError> {
         let Some(change) = self.history.pop_back() else {
             return Ok(false);
         };
         // The state before the change was within the overlay bound, so
         // restoring it cannot exceed it.
-        if let Err(error) = self.write(change.offset, &change.before, false) {
+        if let Err(error) = self.write(change.offset, &change.before, false, originals) {
             self.history.push_back(change);
             return Err(error);
         }

@@ -11,8 +11,8 @@ use archivefs_core::hex_workshop::document::HexError;
 use archivefs_core::hex_workshop::input::parse_bytes;
 use archivefs_core::hex_workshop::patch_export::PatchKind;
 use archivefs_core::hex_workshop::sectioned::{
-    ByteSource, FileSource, MAX_LISTED_RANGES, MAX_OVERLAY_BYTES, Progress, SectionedDocument,
-    StreamDiff,
+    ByteSource, FileSource, MAX_LISTED_RANGES, MAX_OVERLAY_BYTES, Originals, Progress,
+    SectionedDocument, StreamDiff,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::save_editor::diff;
@@ -28,11 +28,20 @@ const IPS_LIMIT: u64 = 1 << 24;
 
 enum Done {
     Found(u64, Result<Option<u64>, HexError>),
-    Compared(PathBuf, Result<(Box<FileSource>, StreamDiff), HexError>),
+    Compared(PathBuf, Result<(Arc<FileSource>, StreamDiff), HexError>),
     /// Whether these are the original's, and the result.
     Summed(bool, Result<Checksums, HexError>),
     /// The revision that was written, and how it went.
     Wrote(u64, Result<String, String>),
+    /// The original bytes under a change, read ahead.
+    Prepared(Edit, Result<Originals, HexError>),
+}
+
+/// A change whose original bytes are read on the worker, then made in
+/// memory on the page's thread.
+enum Edit {
+    Set(u64, Vec<u8>),
+    Undo,
 }
 
 struct Job {
@@ -41,10 +50,13 @@ struct Job {
     what: &'static str,
 }
 
-/// The section on screen, read once per position and revision.
+/// What a section on screen was read for: its position, the edit revision
+/// and the comparison it shows.
+type Key = (u64, u64, u64);
+
+/// The section on screen, read on a worker once per [`Key`].
 struct View {
-    start: u64,
-    revision: u64,
+    key: Key,
     edited: Vec<u8>,
     /// Rows that differ from the original.
     changed: Vec<usize>,
@@ -52,9 +64,21 @@ struct View {
     other: Option<(Vec<u8>, Vec<usize>)>,
 }
 
+/// A section being read: what for, and where the result arrives.
+struct Loading {
+    key: Key,
+    done: Receiver<Result<Loaded, HexError>>,
+}
+
+struct Loaded {
+    view: View,
+    /// Worked out when the revision had none yet.
+    changes: Option<StreamDiff>,
+}
+
 struct Compared {
     path: PathBuf,
-    source: Box<FileSource>,
+    source: Arc<FileSource>,
     diff: StreamDiff,
     /// The revision the counts and places are for; an edit since makes
     /// them out of date until the person compares again.
@@ -70,7 +94,16 @@ pub(super) struct Large {
     blocked: bool,
     start: u64,
     view: Option<View>,
+    /// Sections are read off the page's thread, so slow storage never
+    /// holds the page up; one read at a time.
+    loading: Option<Loading>,
+    /// A read that failed, kept so it is not retried every frame.
+    load_error: Option<(Key, String)>,
     revision: u64,
+    /// Changes whenever a comparison starts or stops.
+    comparison: u64,
+    /// A change read ahead, made as soon as no reader holds the document.
+    pending: Option<(Edit, Originals)>,
     kept: Option<u64>,
     changes: Option<(u64, StreamDiff)>,
     offset: String,
@@ -96,7 +129,11 @@ impl Large {
             blocked: false,
             start: 0,
             view: None,
+            loading: None,
+            load_error: None,
             revision: 0,
+            comparison: 0,
+            pending: None,
             kept: None,
             changes: None,
             offset: String::new(),
@@ -112,7 +149,7 @@ impl Large {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.pending.is_some()
     }
 
     /// Changes not yet written out as a copy or a patch.
@@ -150,6 +187,7 @@ impl Large {
     }
 
     pub(super) fn poll(&mut self) {
+        self.make_pending();
         let Some(job) = &self.job else { return };
         let outcome = match job.done.try_recv() {
             Ok(outcome) => outcome,
@@ -181,7 +219,7 @@ impl Large {
                     diff,
                     revision: self.revision,
                 });
-                self.view = None;
+                self.comparison += 1;
             }
             Done::Summed(true, Ok(sums)) => self.original_sums = Some(sums),
             Done::Summed(false, Ok(sums)) => self.working_sums = Some(sums),
@@ -194,9 +232,41 @@ impl Large {
                     Err(why) => (false, why),
                 })
             }
+            Done::Prepared(edit, Ok(originals)) => {
+                self.pending = Some((edit, originals));
+                self.make_pending();
+            }
             Done::Found(_, Err(error))
             | Done::Compared(_, Err(error))
-            | Done::Summed(_, Err(error)) => self.message = Some((false, failed(&error))),
+            | Done::Summed(_, Err(error))
+            | Done::Prepared(_, Err(error)) => self.message = Some((false, failed(&error))),
+        }
+    }
+
+    /// Makes a change whose bytes were read ahead; it touches no file. A
+    /// section being read still holds the document, so it waits for that.
+    fn make_pending(&mut self) {
+        let Some((edit, originals)) = self.pending.take() else {
+            return;
+        };
+        let Some(document) = Arc::get_mut(&mut self.document) else {
+            self.pending = Some((edit, originals));
+            return;
+        };
+        match edit {
+            Edit::Set(offset, bytes) => match document.set_bytes_with(offset, &bytes, &originals) {
+                Ok(()) => {
+                    self.edited();
+                    self.go_to(offset);
+                    self.message = None;
+                }
+                Err(error) => self.message = Some((false, error.to_string())),
+            },
+            Edit::Undo => match document.undo_with(&originals) {
+                Ok(true) => self.edited(),
+                Ok(false) => {}
+                Err(error) => self.message = Some((false, error.to_string())),
+            },
         }
     }
 
@@ -217,69 +287,87 @@ impl Large {
     fn edited(&mut self) {
         self.revision += 1;
         self.working_sums = None;
-        self.view = None;
     }
 
-    /// The section on screen, read when it moved or the bytes changed.
-    fn view(&mut self) -> Result<&View, HexError> {
-        let stale = self
-            .view
+    fn key(&self) -> Key {
+        (self.start, self.revision, self.comparison)
+    }
+
+    /// The section on screen, once it has been read for where the page is
+    /// now and what it holds.
+    fn view(&self) -> Option<&View> {
+        self.view.as_ref().filter(|view| view.key == self.key())
+    }
+
+    /// The changed bytes of this revision, once worked out.
+    fn changes(&self) -> Option<&StreamDiff> {
+        self.changes
             .as_ref()
-            .is_none_or(|view| view.start != self.start || view.revision != self.revision);
-        if stale {
-            // Past this file's end (in a longer compared file) it has no bytes.
-            let (edited, original) = if self.start < self.document.len() {
-                (
-                    self.document.read(self.start, VIEW_BYTES)?,
-                    self.document.read_original(self.start, VIEW_BYTES)?,
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let changed = differing_rows(&edited, &original);
-            let other = match &self.compared {
-                Some(compared) => {
-                    let length = compared
-                        .source
-                        .len()
-                        .saturating_sub(self.start)
-                        .min(VIEW_BYTES as u64) as usize;
-                    let mut bytes = vec![0; length];
-                    compared.source.read_at(self.start, &mut bytes)?;
-                    let rows = differing_rows(&edited, &bytes);
-                    Some((bytes, rows))
-                }
-                None => None,
-            };
-            self.view = Some(View {
-                start: self.start,
-                revision: self.revision,
-                edited,
-                changed,
-                other,
-            });
-        }
-        Ok(self.view.as_ref().expect("just read"))
+            .filter(|(revision, _)| *revision == self.revision)
+            .map(|(_, changes)| changes)
     }
 
-    /// Worked out once per revision (only edited pages are read).
-    fn changes(&mut self) -> Result<StreamDiff, HexError> {
-        if self.changes.as_ref().map(|(revision, _)| *revision) != Some(self.revision) {
-            self.changes = Some((self.revision, self.document.changes()?));
+    /// Takes a finished read.
+    fn poll_view(&mut self) {
+        let Some(loading) = &self.loading else { return };
+        let result = match loading.done.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(HexError::Io("the reading stopped unexpectedly".into()))
+            }
+        };
+        let key = loading.key;
+        self.loading = None;
+        match result {
+            Ok(loaded) => {
+                if let Some(changes) = loaded.changes {
+                    self.changes = Some((key.1, changes));
+                }
+                self.view = Some(loaded.view);
+                self.load_error = None;
+            }
+            Err(error) => self.load_error = Some((key, error.to_string())),
         }
-        Ok(self.changes.as_ref().expect("just worked out").1.clone())
+    }
+
+    /// Starts reading the section on screen when it has moved or changed,
+    /// unless a read is already under way or this one has just failed.
+    fn request_view(&mut self, ctx: &egui::Context) {
+        let key = self.key();
+        if self.loading.is_some()
+            || (self.view().is_some() && self.changes().is_some())
+            || self.load_error.as_ref().is_some_and(|(at, _)| *at == key)
+        {
+            return;
+        }
+        let need_changes = self.changes().is_none();
+        let document = Arc::clone(&self.document);
+        let other = self.compared.as_ref().map(|c| Arc::clone(&c.source));
+        let (sender, done) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let loaded = load(&document, other.as_deref(), key, need_changes);
+            // Let go of the document first, so the page can edit it at once.
+            drop(document);
+            let _ = sender.send(loaded);
+            ctx.request_repaint();
+        });
+        self.loading = Some(Loading { key, done });
     }
 
     /// Whether bytes may be changed now; says why not otherwise.
     fn editable(&mut self) -> bool {
-        if self.blocked || self.job.is_some() {
+        if self.blocked || self.busy() || self.loading.is_some() {
             self.message = Some((false, "Wait for the current work to finish.".into()));
             return false;
         }
         true
     }
 
-    fn set(&mut self) {
+    /// Reads the bytes under the change on the worker; the change is made
+    /// when they arrive.
+    fn set(&mut self, ctx: &egui::Context) {
         if !self.editable() {
             return;
         }
@@ -293,32 +381,25 @@ impl Large {
             ));
             return;
         };
-        let Some(document) = Arc::get_mut(&mut self.document) else {
-            self.message = Some((false, "Wait for the current work to finish.".into()));
-            return;
-        };
-        match document.set_bytes(offset as u64, &bytes) {
-            Ok(()) => {
-                self.edited();
-                self.go_to(offset as u64);
-                self.message = None;
-            }
-            Err(error) => self.message = Some((false, error.to_string())),
-        }
+        let offset = offset as u64;
+        self.start_job(ctx, "Reading the bytes to change…", move |document, _| {
+            let originals = document.originals(offset, bytes.len());
+            Done::Prepared(Edit::Set(offset, bytes), originals)
+        });
     }
 
-    fn undo(&mut self) {
+    fn undo(&mut self, ctx: &egui::Context) {
         if !self.editable() {
             return;
         }
-        let Some(document) = Arc::get_mut(&mut self.document) else {
+        let Some((offset, length)) = self.document.undo_span() else {
             return;
         };
-        match document.undo() {
-            Ok(true) => self.edited(),
-            Ok(false) => {}
-            Err(error) => self.message = Some((false, error.to_string())),
-        }
+        self.start_job(
+            ctx,
+            "Reading the bytes to restore…",
+            move |document, _| Done::Prepared(Edit::Undo, document.originals(offset, length)),
+        );
     }
 
     fn revert(&mut self) {
@@ -355,7 +436,7 @@ impl Large {
         self.start_job(ctx, "Comparing…", move |document, progress| {
             let result = FileSource::open(&path, &trusted).and_then(|other| {
                 let diff = document.compare(&other, progress)?;
-                Ok((Box::new(other), diff))
+                Ok((Arc::new(other), diff))
             });
             Done::Compared(path, result)
         });
@@ -403,6 +484,50 @@ impl Large {
     }
 }
 
+/// Reads one section (and the revision's changes, when asked) on a worker.
+fn load(
+    document: &SectionedDocument,
+    other: Option<&FileSource>,
+    key: Key,
+    need_changes: bool,
+) -> Result<Loaded, HexError> {
+    let start = key.0;
+    // Past this file's end (in a longer compared file) it has no bytes.
+    let (edited, original) = if start < document.len() {
+        (
+            document.read(start, VIEW_BYTES)?,
+            document.read_original(start, VIEW_BYTES)?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let changed = differing_rows(&edited, &original);
+    let other = match other {
+        Some(source) => {
+            let length = source.len().saturating_sub(start).min(VIEW_BYTES as u64) as usize;
+            let mut bytes = vec![0; length];
+            source.read_at(start, &mut bytes)?;
+            let rows = differing_rows(&edited, &bytes);
+            Some((bytes, rows))
+        }
+        None => None,
+    };
+    let changes = if need_changes {
+        Some(document.changes()?)
+    } else {
+        None
+    };
+    Ok(Loaded {
+        view: View {
+            key,
+            edited,
+            changed,
+            other,
+        },
+        changes,
+    })
+}
+
 fn failed(error: &HexError) -> String {
     format!("Nothing was kept: {error}.")
 }
@@ -437,8 +562,10 @@ fn mib(bytes: u64) -> String {
 pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
     let ctx = ui.ctx().clone();
     large.poll();
+    large.poll_view();
     large.blocked = page_busy;
-    let idle = large.job.is_none() && !page_busy;
+    large.request_view(&ctx);
+    let idle = large.job.is_none() && large.loading.is_none() && !page_busy;
     if let Some(job) = &large.job {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -465,20 +592,18 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
     if let Some(note) = large.document.note() {
         banner(ui, "About this file", note, StatusTone::Warning);
     }
-    let changes = match large.changes() {
-        Ok(changes) => changes,
-        Err(error) => {
-            banner(
-                ui,
-                "Cannot show the file",
-                &error.to_string(),
-                StatusTone::Blocked,
-            );
-            return;
+    if let Some((_, why)) = &large.load_error {
+        banner(ui, "Cannot read here", why, StatusTone::Blocked);
+        if action_button(ui, "Try again", ActionStyle::Secondary, true).clicked() {
+            large.load_error = None;
         }
-    };
+    }
+    let changes = large.changes().cloned();
+    let differing = changes.as_ref().map(|c| c.differing);
     let length = large.document.len();
     let mut actions = Actions::default();
+    // Whether the section was drawn, so a pending scroll waits for it.
+    let mut drawn = false;
     card(ui, |ui| {
         if let Some(source) = large.document.source() {
             ui.strong(source.display().to_string());
@@ -490,9 +615,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                 StatusTone::Info,
             );
             status_badge(ui, "Large file: shown in sections", StatusTone::Info);
-            if changes.differing == 0 {
-                status_badge(ui, "Unchanged", StatusTone::Success);
-            } else {
+            if let Some(changes) = changes.as_ref().filter(|c| c.differing > 0) {
                 status_badge(
                     ui,
                     format!(
@@ -503,6 +626,10 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                     ),
                     StatusTone::Warning,
                 );
+            } else if differing.is_some() {
+                status_badge(ui, "Unchanged", StatusTone::Success);
+            } else {
+                status_badge(ui, "Counting changes…", StatusTone::Info);
             }
         });
         ui.label(format!(
@@ -521,7 +648,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
             if action_button(ui, "Checksums of the original", ActionStyle::Quiet, can).clicked() {
                 actions.sums = Some(true);
             }
-            let can = idle && changes.differing > 0 && large.working_sums.is_none();
+            let can = idle && differing.unwrap_or(0) > 0 && large.working_sums.is_none();
             if action_button(ui, "Checksums of the edited copy", ActionStyle::Quiet, can).clicked()
             {
                 actions.sums = Some(false);
@@ -544,7 +671,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
             if action_button(ui, "Undo", ActionStyle::Quiet, can_undo).clicked() {
                 actions.undo = true;
             }
-            let can_revert = idle && changes.differing > 0;
+            let can_revert = idle && large.document.is_modified();
             if action_button(ui, "Revert all", ActionStyle::Quiet, can_revert).clicked() {
                 actions.revert = true;
             }
@@ -591,7 +718,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
         let compared = large.compared.is_some();
         let scroll = large.scroll.then_some(0);
         match large.view() {
-            Ok(view) if !compared => {
+            Some(view) if !compared => {
                 ui.label("Changed rows are highlighted. The original file is never changed.");
                 super::hex_view::rows_from(
                     ui,
@@ -601,19 +728,21 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                     &view.changed,
                     scroll,
                 );
+                drawn = true;
             }
-            Ok(_) => {}
-            Err(error) => banner(
-                ui,
-                "Cannot read here",
-                &error.to_string(),
-                StatusTone::Blocked,
-            ),
+            Some(_) => {}
+            None if large.loading.is_some() => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading this section…");
+                });
+            }
+            None => {}
         }
     });
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let can_write = idle && changes.differing > 0;
+            let can_write = idle && differing.unwrap_or(0) > 0;
             let source = large.document.source();
             if action_button(ui, "Save a copy…", ActionStyle::Primary, can_write).clicked() {
                 actions.write = rfd::FileDialog::new()
@@ -687,9 +816,16 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                     actions.forget_comparison = true;
                 }
             });
-            if let Ok(view) = large.view()
+            if large.view().is_none() && large.loading.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading this section…");
+                });
+            }
+            if let Some(view) = large.view()
                 && let Some((other, rows)) = &view.other
             {
+                drawn = true;
                 ui.columns(2, |columns| {
                     columns[0].strong("This file");
                     super::hex_view::rows_from(
@@ -713,7 +849,9 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
             }
         });
     }
-    large.scroll = false;
+    if drawn {
+        large.scroll = false;
+    }
     actions.apply(large, &ctx);
 }
 
@@ -751,17 +889,17 @@ impl Actions {
             large.go_to(offset);
         }
         if self.set {
-            large.set();
+            large.set(ctx);
         }
         if self.undo {
-            large.undo();
+            large.undo(ctx);
         }
         if self.revert {
             large.revert();
         }
         if self.forget_comparison {
             large.compared = None;
-            large.view = None;
+            large.comparison += 1;
         }
         if let Some(text) = self.find {
             large.find(ctx, text);

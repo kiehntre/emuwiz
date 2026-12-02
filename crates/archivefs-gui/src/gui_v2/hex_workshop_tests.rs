@@ -237,7 +237,15 @@ fn a_file_over_the_memory_limit_opens_in_sections() {
     wait(&mut scene);
     assert!(scene.state.document.is_none());
     assert!(scene.state.large.is_some());
-    let shown = visible(&mut scene);
+    // The section is read on a worker; draw until it has arrived.
+    let mut shown = visible(&mut scene);
+    for _ in 0..1000 {
+        if !shown.contains("Reading this section") && !shown.contains("Counting changes") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        shown = visible(&mut scene);
+    }
     assert!(shown.contains("Large file: shown in sections"), "{shown}");
     assert!(shown.contains("00000000  53 45 47 41"), "{shown}");
     assert!(
