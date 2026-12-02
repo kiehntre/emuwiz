@@ -9,12 +9,13 @@
 //! transport-scoped and disabled by default, and must document its privacy
 //! implications. This module deliberately provides no proxy support.
 //!
-//! Reviewed production inventory (14 sites in 13 files):
+//! Reviewed production inventory (15 sites in 14 files):
 //! - `dat::updates::HttpsManagedDatTransport::new`
 //! - `emulator_download::HttpsEmulatorDownloadTransport::new`
 //! - `emulator_update::HttpsUpdateDownloader::download`
 //! - `emulator_update::OfficialMetadataProvider::default`
 //! - `homebrew_github::UreqGithubTransport::new`
+//! - `homebrew_hub::UreqHubTransport::new`
 //! - `identity_source::hasheous::client::UreqTransport::new`
 //! - `identity_source::managed_snapshot::HttpsManagedSourceTransport::default`
 //! - `identity_source::romm::client::UreqTransport::new`

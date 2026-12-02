@@ -1696,6 +1696,41 @@ fn a_changed_romm_mapping_does_not_invalidate_a_generic_plan() {
         .expect("a generic plan is not affected by a RomM mapping change");
 }
 
+/// Owner follow-up (audit shot 25): a destination that appears after the
+/// preview is named as such, not as a changed platform identity.
+#[test]
+fn a_destination_that_appears_after_preview_is_said_to_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    let source_file = source.join("Game.iso");
+    std::fs::write(&source_file, b"game").unwrap();
+    let db = db_with_assignment(dir.path(), &source_file, "PSP", "romm");
+    let plan = plan_from_live_db(
+        dir.path(),
+        &source_file,
+        &db,
+        OrganisationMode::MoveRealFile,
+        1,
+    );
+    let destination = plan.entries[0].destination_path.clone();
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"sneaky").unwrap();
+    let database = dir.path().join("test.db");
+    let error = revalidate_organisation_plan(&plan, &database, &|_| None).unwrap_err();
+    assert!(error.contains("now exists"), "{error}");
+    assert!(
+        error.contains(&destination.display().to_string()),
+        "{error}"
+    );
+    assert!(!error.contains("platform identity"), "{error}");
+    assert_eq!(
+        super::transaction::revalidate_organisation_plan_per_entry(&plan, &database, &|_| None),
+        Err(error),
+        "the per-entry check says the same"
+    );
+}
+
 #[test]
 fn a_changed_canonical_name_is_rejected_when_the_destination_changes() {
     let dir = tempfile::tempdir().unwrap();
