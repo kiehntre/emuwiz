@@ -30,8 +30,9 @@ pub enum Support {
     /// It showed the edited values of a save another release wrote; none of
     /// its own was tried.
     Loaded,
-    /// Not tried itself, but documented to keep the same save layout as a
-    /// release that was.
+    /// Compatible layout: not played itself, but its own saves were edited,
+    /// repaired, checked and undone automatically, and changed the same bytes
+    /// as the same edit on a release tested in the game.
     SameLayout,
     /// Nothing is known to differ, but it was never tried.
     Untested,
@@ -43,8 +44,8 @@ impl Support {
     pub fn label(self) -> &'static str {
         match self {
             Self::Verified => "tested",
-            Self::Loaded => "compatible, own saves not tested",
-            Self::SameLayout => "compatible, not tested",
+            Self::Loaded => "tested in the game with another release's save",
+            Self::SameLayout => "compatible layout, not tested in the game",
             Self::Untested => "not tested",
             Self::Unsupported => "not supported",
         }
@@ -204,6 +205,138 @@ impl Release {
     }
 }
 
+/// The markets a release was sold in, as far as the Save Editor reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Region {
+    Usa,
+    Europe,
+    Japan,
+}
+
+impl Region {
+    pub const ALL: [Region; 3] = [Region::Usa, Region::Europe, Region::Japan];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usa => "USA",
+            Self::Europe => "Europe",
+            Self::Japan => "Japan",
+        }
+    }
+}
+
+/// How well a game's saves from one region are supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// The best standing of the region's listed releases.
+    Listed(Support),
+    /// The game never came out there (in this form).
+    NotReleased,
+    /// It came out there, but EmuWiz lists no release of it.
+    NotListed,
+}
+
+impl Coverage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Listed(support) => support.label(),
+            Self::NotReleased => "not applicable (never released there)",
+            Self::NotListed => "not recognised",
+        }
+    }
+}
+
+/// Games that were never sold in a region, by format id. Data, so that a
+/// new game only adds a line.
+const NOT_RELEASED: &[(&str, Region)] = &[
+    // Europe got only the Game Boy Advance version.
+    ("snes-final-fantasy-vi", Region::Europe),
+];
+
+impl Support {
+    /// Lower is better.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Verified => 0,
+            Self::Loaded => 1,
+            Self::SameLayout => 2,
+            Self::Untested => 3,
+            Self::Unsupported => 4,
+        }
+    }
+}
+
+/// The regions a catalogue name gives in its first bracket of country names,
+/// for example `(USA, Europe)` or `(Germany)`.
+pub(super) fn regions_of(name: &str) -> Vec<Region> {
+    for group in name.split('(').skip(1) {
+        let Some((inside, _)) = group.split_once(')') else {
+            continue;
+        };
+        let mut regions = Vec::new();
+        let all_places = inside.split(',').map(str::trim).all(|place| {
+            let found: &[Region] = match place {
+                "USA" | "Canada" => &[Region::Usa],
+                "Europe" | "Germany" | "France" | "Spain" | "Italy" | "UK" | "Netherlands"
+                | "Sweden" | "Scandinavia" => &[Region::Europe],
+                "Japan" => &[Region::Japan],
+                "World" => &Region::ALL,
+                "Australia" | "Asia" | "Korea" | "Brazil" | "China" | "Taiwan" => &[],
+                _ => return false,
+            };
+            regions.extend_from_slice(found);
+            true
+        });
+        if all_places {
+            regions.sort();
+            regions.dedup();
+            return regions;
+        }
+    }
+    Vec::new()
+}
+
+impl Release {
+    /// Every region one of its ROMs was sold in.
+    pub fn regions(&self) -> Vec<Region> {
+        let mut regions: Vec<Region> = std::iter::once(self.catalogue)
+            .chain(self.also.iter().map(|(_, name)| *name))
+            .flat_map(regions_of)
+            .collect();
+        regions.sort();
+        regions.dedup();
+        regions
+    }
+}
+
+/// Per game, how its saves from each region are supported.
+pub fn coverage() -> Vec<(super::FormatInfo, Vec<(Region, Coverage)>)> {
+    FORMATS
+        .iter()
+        .map(|format| {
+            let id = format.info().id;
+            let regions = Region::ALL
+                .iter()
+                .map(|&region| {
+                    let best = format
+                        .releases()
+                        .iter()
+                        .filter(|release| release.regions().contains(&region))
+                        .map(|release| release.support)
+                        .min_by_key(|support| support.rank());
+                    let coverage = match best {
+                        Some(support) => Coverage::Listed(support),
+                        None if NOT_RELEASED.contains(&(id, region)) => Coverage::NotReleased,
+                        None => Coverage::NotListed,
+                    };
+                    (region, coverage)
+                })
+                .collect();
+            (format.info(), regions)
+        })
+        .collect()
+}
+
 /// How the release became known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -309,8 +442,9 @@ pub(super) fn standing(
             can_edit: true,
             values_known: true,
             text: format!(
-                "{}: it showed the edited values of another release's save, but no save of its \
-                 own was tested. Save an edited copy and try it in the game first.",
+                "{}: tested in the game: it showed the edited values of a save another release \
+                 wrote. No save of its own was tried. A backup is kept and the change can be \
+                 undone.",
                 release.name
             ),
         },
@@ -318,8 +452,10 @@ pub(super) fn standing(
             can_edit: true,
             values_known: true,
             text: format!(
-                "{}: not tried itself, but it keeps the same save as a release that was tested. \
-                 Save an edited copy and try it in the game first.",
+                "{}: compatible layout. Its own saves keep the same structure, offsets and \
+                 checksums as a release whose edits were seen in the game, and pass EmuWiz's \
+                 edit, repair and Undo checks, but no edit was watched in this release itself. \
+                 A backup is kept and the change can be undone.",
                 release.name
             ),
         },
