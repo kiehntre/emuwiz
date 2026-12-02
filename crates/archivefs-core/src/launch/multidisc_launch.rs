@@ -236,14 +236,19 @@ pub fn plan_multidisc_launch(
     })
 }
 
-fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {
     for disc in discs {
         let is_cue = disc
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+            });
         if is_cue {
-            crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(disc)
+            if let Some(reason) = crate::ingestion::disc_sheet::launch_withheld(disc) {
+                return Err(format!("{}: {reason}", disc.display()));
+            }
+            crate::ingestion::disc_sheet::inspect_listed_sheet(disc)
                 .map_err(|error| format!("{} is incomplete or unsafe ({error})", disc.display()))?;
         }
     }
@@ -257,13 +262,14 @@ fn capture_companions(discs: &[PathBuf]) -> Result<Vec<(PathBuf, CapturedFileIde
         let is_cue = disc
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+            });
         if !is_cue {
             continue;
         }
-        let companions = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(disc)
-            .map_err(|error| format!("{} is incomplete or unsafe ({error})", disc.display()))?
-            .companions;
+        let companions = crate::ingestion::disc_sheet::inspect_listed_sheet(disc)
+            .map_err(|error| format!("{} is incomplete or unsafe ({error})", disc.display()))?;
         for companion in companions {
             match capture_file_identity(&companion) {
                 Ok((metadata, identity)) if metadata.is_file() => {

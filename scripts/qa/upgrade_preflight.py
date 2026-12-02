@@ -44,7 +44,8 @@ def is_present(path: Path) -> bool:
     try:
         path.lstat()
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
+        # ValueError: a recorded path that cannot exist (it contains NUL).
         return False
     except OSError:
         return True
@@ -474,6 +475,79 @@ def superseded_folder_moves(records: list[tuple[Path, Any]]) -> dict[Path, tuple
     return replaced
 
 
+# Moves of games between library folders (Ouroboros): one directory per
+# transaction, <data>/transform-journals-v1/<32 hex>/{plan.json,log.jsonl}.
+TRANSFORM_JOURNALS = "transform-journals-v1"
+TRANSFORM_LOG_VERSION = 1
+TRANSFORM_HINT = ("with the EmuWiz installed now, open All tools > Move a game between library folders and choose "
+                  "\"Recover\", then upgrade")
+
+
+def transform_state(folder: Path) -> str:
+    """Settled, NotStarted, Open or Unreadable. Only reads; anything this
+    cannot establish as finished or never started is Open or Unreadable."""
+    log = folder / "log.jsonl"
+    try:
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return "Unreadable"
+        try:
+            if not stat.S_ISREG(log.lstat().st_mode):
+                return "Unreadable"
+        except FileNotFoundError:
+            # The log is made before anything can be changed.
+            return "NotStarted"
+        raw = log.read_bytes()
+    except OSError:
+        return "Unreadable"
+    state = "Open"
+    lines = raw.split(b"\n")
+    for index, line in enumerate(lines):
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+            event = record["event"]
+            if type(record["version"]) is not int or record["version"] != TRANSFORM_LOG_VERSION:
+                return "Unreadable"
+            kind = event["kind"]
+            if kind == "outcome":
+                if event["outcome"]["outcome"] not in {"complete", "compensated"}:
+                    return "Unreadable"
+                state = "Settled"
+        except (ValueError, KeyError, TypeError):
+            # Only a last line that was never finished is an ordinary crash.
+            if index != len(lines) - 1:
+                return "Unreadable"
+    return state
+
+
+def transform_report(data_root: Path) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    entries: list[dict[str, Any]] = []
+    blockers: list[str] = []
+    warnings: list[str] = []
+    root = data_root / TRANSFORM_JOURNALS
+    try:
+        children = sorted(root.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        if is_present(root):
+            blockers.append(f"{root} is not a folder of game-move records")
+        return entries, blockers, warnings
+    except OSError as error:
+        return entries, [f"game-move records cannot be read: {root} ({error})"], warnings
+    for folder in children:
+        if folder.name == "locks" or folder.name.endswith(".lock"):
+            continue
+        state = transform_state(folder) if re.fullmatch(r"[0-9a-f]{32}", folder.name) else "Unreadable"
+        entries.append({"path": str(folder), "kind": "game_move", "state": state, "recognized": state != "Unreadable"})
+        if state == "Open":
+            blockers.append(f"game move {folder} is unfinished: {TRANSFORM_HINT}")
+        elif state == "Unreadable":
+            blockers.append(f"game-move record {folder} cannot be read, so whether a move is unfinished is unknown")
+        elif state == "NotStarted":
+            warnings.append(f"game-move record {folder} was never started; nothing was changed by it")
+    return entries, blockers, warnings
+
+
 def transactions_report(data_root: Path) -> tuple[dict[str, Any], list[str], list[str]]:
     counts: dict[str, int] = {}
     entries = []
@@ -516,6 +590,12 @@ def transactions_report(data_root: Path) -> tuple[dict[str, Any], list[str], lis
         entries.append({"path": str(path), "state": state, "recognized": normalized != "unknownschema"})
         if normalized in ACTIONABLE_STATES or normalized == "unknownschema":
             blockers.append(f"resolve transaction/recovery journal before upgrade: {path}")
+    moves, move_blockers, move_warnings = transform_report(data_root)
+    for move in moves:
+        counts[move["state"]] = counts.get(move["state"], 0) + 1
+    entries.extend(moves)
+    blockers.extend(move_blockers)
+    warnings.extend(move_warnings)
     return {"files": entries, "state_counts": counts, "actionable_count": len(blockers)}, blockers, warnings
 
 
@@ -629,6 +709,7 @@ def backup_entries(config_root: Path, data_root: Path, discovered: dict[str, Any
         (config_root / "emulator_profiles.toml", "emulator bindings", "MUST_PRESERVE", "explicit emulator selections"),
         (data_root / "rename-transactions", "recovery journals", "MUST_PRESERVE", "transaction and rollback authority"),
         (data_root / "rename-transactions-sealed-v1", "sealed recovery journals", "MUST_PRESERVE", "sealed transaction and rollback authority; copy together with undo-seals.sqlite3"),
+        (data_root / TRANSFORM_JOURNALS, "game-move journals", "MUST_PRESERVE", "recovery and Undo authority for games moved between library folders, and the record of kept originals"),
         (data_root / "undo-seals.sqlite3", "Undo seals", "MUST_PRESERVE", "independent journal seals; copy with its -wal and -shm files and the sealed journal folder"),
         (data_root / "undo-seals.sqlite3-wal", "Undo seals", "MUST_PRESERVE", "seal store write-ahead log"),
         (data_root / "undo-seals.sqlite3-shm", "Undo seals", "MUST_PRESERVE", "seal store shared index"),
