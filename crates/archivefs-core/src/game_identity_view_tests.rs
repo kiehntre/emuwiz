@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::dat::library_identity_summary::{
-    DatCanonicalIdentity, DatHashEvidenceSummary, DatSetDependencySummary, DatSourceProvenance,
-    DatVerificationState,
+    ArchiveMemberProvenance, DatAuditCompleteness, DatCanonicalIdentity, DatHashEvidenceSummary,
+    DatSetDependencySummary, DatSourceProvenance, DatVerificationState, DurableDatEntryRef,
+    LibraryItemHashes, PersistedLibraryDatIdentity,
 };
 use crate::game_identity::{
     IdentityEvidence, IdentityImageFormat, IdentityPlatform, IdentityProvenance,
@@ -336,4 +337,128 @@ fn release_qualifiers_are_current_stable_and_skip_conflicts() {
         "conflicting regions are left out; order is fixed"
     );
     assert_eq!(view.verified_values(RELEASE_SERIAL_KINDS), vec!["GALE01"]);
+}
+
+fn row(
+    summary: &LibraryDatIdentitySummary,
+    entry_checksums: &[(&str, &str)],
+    member: Option<&str>,
+) -> PersistedLibraryDatIdentity {
+    PersistedLibraryDatIdentity {
+        verification_state: summary.verification_state.clone(),
+        source: summary.source.clone(),
+        canonical: summary.canonical.clone(),
+        hash_evidence: summary.hash_evidence.clone(),
+        ambiguous_candidates: Vec::new(),
+        candidate_provenance: Vec::new(),
+        matched_entries: vec![DurableDatEntryRef {
+            source_id: summary.source.source_id.clone(),
+            game_name: "Game".into(),
+            rom_name: Some("Game.pce".into()),
+            checksums: entry_checksums
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        }],
+        // The outer file's hashes (the archive's, for a member).
+        audited_hashes: LibraryItemHashes {
+            size_bytes: Some(219_241),
+            crc32: Some("81D3EB3C".into()),
+            md5: None,
+            sha1: Some("c0ffee".into()),
+            sha256: None,
+        },
+        audited_at: "2026-12-02T00:00:00Z".into(),
+        completeness: DatAuditCompleteness::Exhaustive,
+        archive_member: member.map(|name| ArchiveMemberProvenance {
+            member_name: name.into(),
+            member_index: 0,
+            archive_format: "zip".into(),
+            algorithm: "SHA-256".into(),
+        }),
+        disc_members: Vec::new(),
+        audit_file: None,
+    }
+}
+
+fn current() -> LibraryDatIdentitySummary {
+    let mut summary = dat(sha1_match(), DatProvenanceFreshness::Current, "Kept");
+    summary.hash_evidence.matched_value = Some("aa".into());
+    summary
+}
+
+#[test]
+fn a_current_match_records_its_matched_hash() {
+    let view = GameIdentityView::build(None, false, &[], &[current()]);
+    assert_eq!(
+        view.dat_matches[0].matched_hash,
+        Some(("sha1".to_string(), "aa".to_string()))
+    );
+}
+
+#[test]
+fn an_archive_member_looks_up_by_the_dat_entry_checksums_never_the_archive() {
+    let summary = current();
+    let saved = row(
+        &summary,
+        &[("CRC32", "4a3df3ca"), ("SHA-1", "beef")],
+        Some("Barunba (Japan).pce"),
+    );
+    let view =
+        GameIdentityView::build(None, false, &[], &[]).with_lookup_hashes(&[(summary, saved)]);
+    let lookup = view.lookup_hashes().expect("lookup hashes");
+    assert_eq!(lookup.value("crc32"), Some("4a3df3ca"));
+    assert_eq!(lookup.value("SHA-1"), Some("beef"));
+    assert_eq!(lookup.size_bytes, None, "never the archive's size");
+    assert_eq!(
+        lookup.scope,
+        LookupScope::ArchiveMember {
+            member_name: "Barunba (Japan).pce".into()
+        }
+    );
+}
+
+#[test]
+fn an_archive_member_without_entry_checksums_offers_nothing() {
+    let summary = current();
+    let saved = row(&summary, &[], Some("Barunba (Japan).pce"));
+    let view =
+        GameIdentityView::build(None, false, &[], &[]).with_lookup_hashes(&[(summary, saved)]);
+    assert_eq!(
+        view.lookup_hashes(),
+        None,
+        "the archive's own hashes are never offered"
+    );
+}
+
+#[test]
+fn a_whole_file_falls_back_to_its_audited_hashes() {
+    let summary = current();
+    let saved = row(&summary, &[], None);
+    let view =
+        GameIdentityView::build(None, false, &[], &[]).with_lookup_hashes(&[(summary, saved)]);
+    let lookup = view.lookup_hashes().expect("lookup hashes");
+    assert_eq!(lookup.scope, LookupScope::WholeFile);
+    assert_eq!(lookup.value("CRC32"), Some("81d3eb3c"));
+    assert_eq!(lookup.value("SHA-1"), Some("c0ffee"));
+    assert_eq!(lookup.value("MD5"), None);
+    assert_eq!(lookup.size_bytes, Some(219_241));
+}
+
+#[test]
+fn stale_unknown_or_probable_matches_give_no_lookup_hashes() {
+    for summary in [
+        dat(sha1_match(), DatProvenanceFreshness::Stale, "Stale"),
+        dat(sha1_match(), DatProvenanceFreshness::Unknown, "Unknown"),
+        dat(
+            DatVerificationState::Probable,
+            DatProvenanceFreshness::Current,
+            "Crc",
+        ),
+    ] {
+        let saved = row(&summary, &[("SHA-1", "beef")], None);
+        let view =
+            GameIdentityView::build(None, false, &[], &[]).with_lookup_hashes(&[(summary, saved)]);
+        assert_eq!(view.lookup_hashes(), None);
+    }
 }
