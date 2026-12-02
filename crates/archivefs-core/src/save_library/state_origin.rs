@@ -413,14 +413,14 @@ fn written_during(path: &Path, launched_unix_seconds: u64, now_unix_seconds: u64
         && modified.is_some_and(|m| m >= launched_unix_seconds && m <= now_unix_seconds)
 }
 
-/// The file at `path` (through links, as the loader opens it) was not
-/// modified or replaced at or after `since`.
+/// The file at `path` was not modified or replaced at or after `since`:
+/// neither the file the loader opens (through links) nor the path itself
+/// (a link re-pointed during the run changes its own ctime).
 fn unchanged_since(path: &Path, since: u64) -> bool {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).is_ok_and(|m| {
-        let before = |seconds: i64| u64::try_from(seconds).is_ok_and(|s| s < since);
-        before(m.mtime()) && before(m.ctime())
-    })
+    let before = |seconds: i64| u64::try_from(seconds).is_ok_and(|s| s < since);
+    fs::metadata(path).is_ok_and(|m| before(m.mtime()) && before(m.ctime()))
+        && fs::symlink_metadata(path).is_ok_and(|m| before(m.ctime()))
 }
 
 /// The record EmuWiz kept for the state with these bytes, if any.

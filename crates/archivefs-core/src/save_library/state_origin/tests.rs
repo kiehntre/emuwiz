@@ -408,6 +408,29 @@ fn a_retroarch_run_records_its_build_core_and_game_for_the_states_it_wrote() {
     coreless.arguments = vec!["/roms/Tetris.gb".into()];
     assert!(record_retroarch_run(&dir.path().join("other"), &coreless, &folder, now_s()).is_err());
     assert!(!dir.path().join("other").exists());
+    // RetroArch reached through a link re-pointed during the run, to a build
+    // installed earlier: the link itself changed, so nothing is recorded.
+    let older = dir.path().join("retroarch-older");
+    fs::copy(&exe, &older).unwrap();
+    let linked = dir.path().join("retroarch-link");
+    std::os::unix::fs::symlink(&exe, &linked).unwrap();
+    let mut through_link = run.clone();
+    through_link.executable = linked.clone();
+    through_link.launched_unix_seconds = seconds(SystemTime::now()) + 1;
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(&older, &linked).unwrap();
+    assert!(
+        record_retroarch_run(
+            &dir.path().join("fourth"),
+            &through_link,
+            &folder,
+            now_s() + 1
+        )
+        .unwrap_err()
+        .contains("changed during the run")
+    );
+    assert!(!dir.path().join("fourth").exists());
     // RetroArch replaced during the run: its hash at the end proves nothing
     // about the launch, so nothing is recorded.
     fs::write(&exe, b"retroarch build 2").unwrap();

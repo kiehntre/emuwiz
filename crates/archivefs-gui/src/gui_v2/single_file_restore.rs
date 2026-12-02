@@ -543,7 +543,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 }
                 match &preview.state {
                     Some(StateCompatibility::Verified) => {
-                        ui.label("Save state: EmuWiz recorded that this RetroArch build and core made it, so it will load.");
+                        ui.label("Save state: EmuWiz recorded it being made for this game with the RetroArch build and core EmuWiz last started this game with, and neither has changed since.");
                     }
                     Some(StateCompatibility::Unknown(reason)) => {
                         ui.colored_label(
