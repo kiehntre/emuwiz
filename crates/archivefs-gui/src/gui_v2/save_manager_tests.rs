@@ -1403,3 +1403,60 @@ fn a_missing_card_and_its_folder_are_put_back_after_the_question_names_them() {
         "{said}"
     );
 }
+
+fn ps2_game_with_serials(serials: &[&str], scan_finished: bool) -> super::super::library::Game {
+    use archivefs_core::game_identity::{
+        GameIdentityReport, IdentityConfidence, IdentityEvidence, IdentityImageFormat,
+        IdentityKind, IdentityPlatform, IdentityProvenance, IdentityStatus,
+    };
+    let mut archive = super::super::tests::archive(41, "Disposable PS2 Game", Some("PS2"));
+    archive.identity_report = Some(GameIdentityReport {
+        archive_path: archive.absolute_path.clone(),
+        platform: IdentityPlatform::PlayStation2,
+        format: IdentityImageFormat::Iso,
+        evidence: serials
+            .iter()
+            .map(|serial| IdentityEvidence {
+                kind: IdentityKind::Ps2Serial,
+                status: IdentityStatus::Verified,
+                value: Some((*serial).to_owned()),
+                confidence: IdentityConfidence::StructuredMetadata,
+                provenance: IdentityProvenance {
+                    archive_path: archive.absolute_path.clone(),
+                    member_path: None,
+                    member_index: None,
+                    method: "test".into(),
+                },
+                diagnostic: String::new(),
+            })
+            .collect(),
+        warnings: vec![],
+        bytes_read: 1,
+        archive_members_inspected: 0,
+        metadata_paths_inspected: 0,
+        nested_container_depth: 0,
+        complete: true,
+    });
+    let mut game = super::super::library::Game::from_archive(archive);
+    game.inspection_incomplete = !scan_finished;
+    game
+}
+
+#[test]
+fn a_verified_serial_from_a_finished_scan_is_offered_for_matching() {
+    let games = library_games(&[ps2_game_with_serials(&["SLES-50001"], true)]);
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].verified_codes, vec!["SLES-50001".to_string()]);
+}
+
+#[test]
+fn an_unfinished_scan_offers_no_serial() {
+    let games = library_games(&[ps2_game_with_serials(&["SLES-50001"], false)]);
+    assert!(games[0].verified_codes.is_empty());
+}
+
+#[test]
+fn two_different_verified_serials_offer_neither() {
+    let games = library_games(&[ps2_game_with_serials(&["SLES-50001", "SLUS-20001"], true)]);
+    assert!(games[0].verified_codes.is_empty());
+}
