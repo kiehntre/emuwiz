@@ -19,8 +19,6 @@ fn limits(games_per_pass: usize, per_set: usize) -> AutoPassLimits {
     }
 }
 
-type MakeBackup = dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>;
-
 fn real_backup(path: &Path) -> crate::Result<crate::VerifiedLibraryBackup> {
     crate::create_verified_library_backup(path, FIRST_RUN_BACKUP_PURPOSE)
 }
@@ -43,7 +41,7 @@ fn pass_backing_up(
     gate: &dyn Fn() -> Result<(), String>,
     busy: &(dyn Fn() -> bool + Sync),
     progress: &dyn Fn(AutoPassProgress),
-    make_backup: &MakeBackup,
+    make_backup: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
 ) -> AutoPassReport {
     f.sized();
     let registry = f.registry();
@@ -418,17 +416,25 @@ fn a_backup_that_cannot_be_made_holds_the_pass_before_anything_is_read_or_saved(
     );
 }
 
-/// Every row of `table`, as text, in a stable order.
+/// Every row of `table` (or of `table`'s `columns`), as text, in a stable
+/// order.
 fn table_dump(f: &Fixture, table: &str) -> Vec<String> {
+    table_columns(f, table, "*")
+}
+
+fn table_columns(f: &Fixture, table: &str, columns: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(&f.db).unwrap();
     let mut statement = conn
-        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT {columns} FROM {table} ORDER BY rowid"))
         .unwrap();
     let columns = statement.column_count();
     statement
         .query_map([], |row| {
             Ok((0..columns)
-                .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                .map(|i| match row.get::<_, rusqlite::types::Value>(i).unwrap() {
+                    rusqlite::types::Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                })
                 .collect::<Vec<_>>()
                 .join("|"))
         })
@@ -457,7 +463,16 @@ fn passes_keep_manual_choices_shared_identity_facts_and_game_files_exactly_as_th
         manual.iter().all(|row| row.contains("manual")),
         "{manual:?}"
     );
-    let games = table_dump(&f, "archives");
+    // What names and places each game. The pass may refresh the audit's own
+    // cached columns (health, identity report), exactly as a check someone
+    // asks for does; those are not choices and not the files.
+    const GAME: &str = "id, source_folder_id, relative_path, absolute_path_cached, \
+        file_name_cached, archive_kind, display_name, normalized_name, size_bytes, \
+        modified_time_unix_seconds, content_hash, archive_hash";
+    let games: Vec<Vec<String>> = GAME
+        .split(',')
+        .map(|column| table_columns(&f, "archives", column.trim()))
+        .collect();
     let facts = table_dump(&f, "verified_identity_facts");
     let files = game_files(&f);
     while pass(&f, limits(2, 1)).more_to_do() {}
@@ -466,7 +481,188 @@ fn passes_keep_manual_choices_shared_identity_facts_and_game_files_exactly_as_th
         "results were saved"
     );
     assert_eq!(table_dump(&f, "platform_assignments"), manual);
-    assert_eq!(table_dump(&f, "archives"), games);
+    for (column, before) in GAME.split(',').zip(&games) {
+        let column = column.trim();
+        let after = table_columns(&f, "archives", column);
+        if column == "size_bytes" {
+            // A size the library did not know may be filled with the size the
+            // check measured; a known size never changes.
+            let paths = table_columns(&f, "archives", "CAST(absolute_path_cached AS TEXT)");
+            for ((was, now), path) in before.iter().zip(&after).zip(&paths) {
+                if was == "Null" {
+                    let real = std::fs::metadata(path).map(|m| m.len()).ok();
+                    assert!(
+                        now == "Null"
+                            || Some(now.as_str())
+                                == real.map(|n| format!("Integer({n})")).as_deref(),
+                        "{path}: {now}"
+                    );
+                } else {
+                    assert_eq!(now, was, "{path}");
+                }
+            }
+            continue;
+        }
+        assert_eq!(&after, before, "archives.{column}");
+    }
     assert_eq!(table_dump(&f, "verified_identity_facts"), facts);
     assert_eq!(game_files(&f), files);
+}
+
+/// Backs up for real and counts how many copies were asked for.
+fn counting(
+    count: &std::cell::Cell<usize>,
+) -> impl Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup> + '_ {
+    move |path| {
+        count.set(count.get() + 1);
+        real_backup(path)
+    }
+}
+
+fn pass_counting(
+    f: &Fixture,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(AutoPassProgress),
+    count: &std::cell::Cell<usize>,
+) -> AutoPassReport {
+    pass_backing_up(
+        f,
+        limits(100, 2),
+        cancel,
+        &|| Ok(()),
+        &|| false,
+        progress,
+        &counting(count),
+    )
+}
+
+#[test]
+fn a_first_pass_stopped_after_its_backup_is_not_backed_up_again_when_it_restarts() {
+    let f = Fixture::legacy_library(6);
+    let made = std::cell::Cell::new(0);
+    let cancel = AtomicBool::new(false);
+    let sets = std::cell::Cell::new(0);
+    // Stopped (the person quit, other work began) during its second set.
+    let first = pass_counting(
+        &f,
+        &cancel,
+        &|p| match p {
+            AutoPassProgress::Run(ReauditProgress::SetStarted { .. }) => sets.set(sets.get() + 1),
+            AutoPassProgress::Run(ReauditProgress::Audit(_)) if sets.get() == 2 => {
+                cancel.store(true, Ordering::Relaxed)
+            }
+            _ => {}
+        },
+        &made,
+    );
+    assert_eq!(first.held, Some(AutoPassHeld::Cancelled));
+    let backup = first
+        .backup_taken
+        .clone()
+        .expect("backed up before its first set");
+    // A restart (a fresh pass, as after reopening EmuWiz) and every pass
+    // after it use that backup; none takes another.
+    let restarted = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+    assert!(restarted.backup_taken.is_none() && restarted.verified() == 4);
+    f.add(30, "new.tap", Some(&body(2)), Some("ZX Spectrum"));
+    let later = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+    assert!(later.backup_taken.is_none(), "{later:#?}");
+    assert_eq!(made.get(), 1);
+    assert_eq!(backups_beside(&f), vec![backup.backup_path.clone()]);
+    assert_eq!(recorded_first_run_backup(&f.db), Some(backup));
+}
+
+#[test]
+fn a_backup_that_was_never_recorded_is_kept_but_never_counts_and_nothing_is_saved_without_one() {
+    // As if EmuWiz stopped between making the copy and recording it.
+    let f = Fixture::legacy_library(2);
+    let stray = real_backup(&f.db).unwrap();
+    let legacy: Vec<serde_json::Value> = (1..=2).map(|id| f.facts(id)).collect();
+    // A record that is unreadable, or names a copy that is gone or changed
+    // size, does not count either.
+    let record = {
+        let mut name = f.db.as_os_str().to_os_string();
+        name.push(".auto-identify-backup.json");
+        PathBuf::from(name)
+    };
+    for bad in [
+        b"not json".to_vec(),
+        serde_json::to_vec(&crate::VerifiedLibraryBackup {
+            size_bytes: stray.size_bytes + 1,
+            ..stray.clone()
+        })
+        .unwrap(),
+        serde_json::to_vec(&crate::VerifiedLibraryBackup {
+            backup_path: f.dir.path().join("gone.backup"),
+            ..stray.clone()
+        })
+        .unwrap(),
+    ] {
+        std::fs::write(&record, bad).unwrap();
+        assert_eq!(recorded_first_run_backup(&f.db), None);
+    }
+    // A pass whose backup fails saves nothing, whatever is lying around.
+    let failed = pass_backing_up(
+        &f,
+        limits(100, 2),
+        &AtomicBool::new(false),
+        &|| Ok(()),
+        &|| false,
+        &|_| {},
+        &|_| Err(crate::ArchiveFsError::Database("disk full".into())),
+    );
+    assert!(matches!(failed.held, Some(AutoPassHeld::Backup(_))));
+    assert_eq!((1..=2).map(|id| f.facts(id)).collect::<Vec<_>>(), legacy);
+    // The next pass takes its own recorded backup before saving; the stray
+    // copy is kept (EmuWiz never deletes a backup): one extra at most.
+    let made = std::cell::Cell::new(0);
+    let next = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+    let own = next.backup_taken.clone().unwrap();
+    assert_ne!(own.backup_path, stray.backup_path);
+    assert_eq!((made.get(), next.verified()), (1, 2));
+    assert_eq!(backups_beside(&f).len(), 2);
+}
+
+#[test]
+fn a_record_that_cannot_be_written_makes_no_copy_on_any_retry() {
+    let f = Fixture::legacy_library(2);
+    let legacy: Vec<serde_json::Value> = (1..=2).map(|id| f.facts(id)).collect();
+    // The record's place is blocked (a folder in the way).
+    let mut claim = f.db.as_os_str().to_os_string();
+    claim.push(".auto-identify-backup.json.new");
+    std::fs::create_dir(PathBuf::from(claim)).unwrap();
+    let made = std::cell::Cell::new(0);
+    for _ in 0..3 {
+        let report = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+        match &report.held {
+            Some(AutoPassHeld::Backup(why)) => assert!(why.contains("none was made"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(made.get(), 0);
+    assert!(backups_beside(&f).is_empty());
+    assert_eq!((1..=2).map(|id| f.facts(id)).collect::<Vec<_>>(), legacy);
+}
+
+#[test]
+fn while_another_emuwiz_takes_the_backup_this_one_waits_and_takes_none() {
+    use std::os::unix::io::AsRawFd as _;
+    let f = Fixture::legacy_library(2);
+    let mut lock = f.db.as_os_str().to_os_string();
+    lock.push(".auto-identify-backup.lock");
+    let other = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(lock))
+        .unwrap();
+    // SAFETY: flock on a descriptor the test owns.
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let made = std::cell::Cell::new(0);
+    let waiting = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+    assert_eq!(waiting.held, Some(AutoPassHeld::Busy));
+    assert_eq!((made.get(), waiting.saved()), (0, 0));
+    drop(other);
+    let after = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
+    assert_eq!((made.get(), after.verified()), (1, 2));
 }

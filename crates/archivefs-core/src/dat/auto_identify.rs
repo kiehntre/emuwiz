@@ -154,8 +154,13 @@ fn left_out(plan: &ReauditPlan) -> usize {
         .count()
 }
 
-fn held(inputs: &AutoPassInputs<'_>, cancel: &AtomicBool) -> Option<AutoPassHeld> {
-    must_stop(inputs.busy, cancel).or_else(|| (inputs.gate)().err().map(AutoPassHeld::Gate))
+fn held(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    cancel: &AtomicBool,
+) -> Option<AutoPassHeld> {
+    must_stop(database_path, inputs.busy, cancel)
+        .or_else(|| (inputs.gate)().err().map(AutoPassHeld::Gate))
 }
 
 /// Runs one bounded background pass over `database_path`.
@@ -171,7 +176,7 @@ pub fn run_background_pass(
     progress: &dyn Fn(AutoPassProgress),
 ) -> Result<AutoPassReport, String> {
     let mut report = AutoPassReport::default();
-    if let Some(why) = held(inputs, cancel) {
+    if let Some(why) = held(database_path, inputs, cancel) {
         report.held = Some(why);
         return Ok(report);
     }
@@ -192,7 +197,7 @@ pub fn run_background_pass(
     match ensure_first_run_backup(database_path, inputs.make_backup) {
         Ok(taken) => report.backup_taken = taken,
         Err(why) => {
-            report.held = Some(AutoPassHeld::Backup(why));
+            report.held = Some(why);
             return Ok(report);
         }
     }
@@ -212,7 +217,7 @@ pub fn run_background_pass(
         }
     }
     if first.plan.games() > 0 {
-        if let Some(why) = held(inputs, cancel) {
+        if let Some(why) = held(database_path, inputs, cancel) {
             report.held = Some(why);
             return Ok(report);
         }
@@ -247,46 +252,99 @@ pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::Verified
 
 /// Makes sure one verified backup exists before anything is saved; takes it
 /// (and records it beside the library) only when none is recorded.
+///
+/// Restarts and interruptions: the record is written only after the copy is
+/// verified, so a pass interrupted before then saves nothing and the next one
+/// backs up first (a copy left by a crash at that moment is kept, never
+/// deleted, and counts as at most one extra copy). Once recorded, no later
+/// pass, restart or batch takes another while that copy is still there. The
+/// record's file is claimed before the copy is made, so a record that cannot
+/// be written never leaves a new copy behind on every retry, and an exclusive
+/// lock stops two EmuWiz processes each taking one at the same time.
 fn ensure_first_run_backup(
     database_path: &Path,
     make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
-) -> Result<Option<crate::VerifiedLibraryBackup>, String> {
+) -> Result<Option<crate::VerifiedLibraryBackup>, AutoPassHeld> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let refuse = |why: String| AutoPassHeld::Backup(why);
+    let mut lock_path = database_path.as_os_str().to_os_string();
+    lock_path.push(".auto-identify-backup.lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(std::path::PathBuf::from(lock_path))
+        .map_err(|error| refuse(format!("could not open the backup lock: {error}")))?;
+    // SAFETY: flock on a descriptor this function owns; released on close.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // Another EmuWiz is taking (or checking) the backup right now.
+        return Err(AutoPassHeld::Busy);
+    }
     if recorded_first_run_backup(database_path).is_some() {
         return Ok(None);
     }
-    let backup = make(database_path).map_err(|error| error.to_string())?;
     let record = backup_record_path(database_path);
     let mut temporary = record.as_os_str().to_os_string();
     temporary.push(".new");
     let temporary = std::path::PathBuf::from(temporary);
+    // Claim the record before the copy exists (only this process, under the
+    // lock, ever writes it).
+    let _ = std::fs::remove_file(&temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|error| {
+            refuse(format!(
+                "the backup could not be recorded beside the library ({error}), so none was made"
+            ))
+        })?;
+    let backup = match make(database_path) {
+        Ok(backup) => backup,
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(refuse(error.to_string()));
+        }
+    };
     let written = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = std::fs::remove_file(&temporary);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
         file.write_all(&serde_json::to_vec_pretty(&backup).map_err(std::io::Error::other)?)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &record)
+        std::fs::rename(&temporary, &record)?;
+        if let Some(parent) = record.parent()
+            && let Ok(directory) = std::fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+        Ok(())
     })();
     written.map_err(|error| {
-        format!(
+        let _ = std::fs::remove_file(&temporary);
+        refuse(format!(
             "the backup {} was made and verified, but could not be recorded ({error}); nothing was read or saved",
             backup.backup_path.display()
-        )
+        ))
     })?;
+    drop(lock);
     Ok(Some(backup))
 }
 
 /// Why a running set must stop now, if it must.
-fn must_stop(busy: &(dyn Fn() -> bool + Sync), cancel: &AtomicBool) -> Option<AutoPassHeld> {
+fn must_stop(
+    database_path: &Path,
+    busy: &(dyn Fn() -> bool + Sync),
+    cancel: &AtomicBool,
+) -> Option<AutoPassHeld> {
     if cancel.load(Ordering::Relaxed) {
         Some(AutoPassHeld::Cancelled)
-    } else if background_yield_requested() || busy() {
+    } else if background_yield_requested(database_path) || busy() {
         Some(AutoPassHeld::Busy)
     } else {
         None
@@ -313,7 +371,7 @@ fn guarded(
         if stop.load(Ordering::Relaxed) {
             return true;
         }
-        let Some(reason) = must_stop(busy, cancel) else {
+        let Some(reason) = must_stop(database_path, busy, cancel) else {
             return false;
         };
         if let Ok(mut why) = why.lock() {

@@ -1112,42 +1112,82 @@ pub enum ReauditProgress {
 struct RunLock {
     _file: File,
     background: bool,
+    path: PathBuf,
 }
 
-/// An automatic background run ([`run_reaudit_in_background`]) holds the
-/// run lock in this process.
-static BACKGROUND_HOLDING: AtomicBool = AtomicBool::new(false);
-/// A run someone asked for is waiting for that background run to let go.
-static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per library (by its run-lock path): whether an automatic background run
+/// ([`run_reaudit_in_background`]) of this process holds the run lock, and
+/// how many runs someone asked for are waiting for it to let go. Keyed by
+/// library so a re-check of one library never stops a background run of
+/// another, and one background run ending never clears another's flag.
+#[derive(Default)]
+struct YieldState {
+    background_holding: bool,
+    foreground_waiting: usize,
+}
+static YIELD: std::sync::Mutex<Option<HashMap<PathBuf, YieldState>>> = std::sync::Mutex::new(None);
 /// How long a run someone asked for waits for a background run to stop.
 const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a run someone asked for is waiting for the background run: the
-/// background run should stop at once (its current set is given up, so
+fn with_yield<T>(lock_path: &Path, f: impl FnOnce(&mut YieldState) -> T) -> T {
+    let mut all = YIELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = all.get_or_insert_with(HashMap::new);
+    let state = map.entry(lock_path.to_path_buf()).or_default();
+    let out = f(state);
+    if !state.background_holding && state.foreground_waiting == 0 {
+        map.remove(lock_path);
+    }
+    out
+}
+
+/// Whether a run someone asked for is waiting for this library's background
+/// run: that run should stop at once (its current set is given up, so
 /// nothing of it is saved) and try again later.
-pub fn background_yield_requested() -> bool {
-    FOREGROUND_WAITING.load(Ordering::Acquire) > 0
+pub fn background_yield_requested(database_path: &Path) -> bool {
+    RunLock::lock_path(database_path)
+        .is_ok_and(|path| with_yield(&path, |state| state.foreground_waiting > 0))
 }
 
 impl Drop for RunLock {
     fn drop(&mut self) {
         if self.background {
-            BACKGROUND_HOLDING.store(false, Ordering::Release);
+            with_yield(&self.path, |state| state.background_holding = false);
         }
     }
 }
 
 impl RunLock {
+    fn lock_path(database_path: &Path) -> Result<PathBuf, String> {
+        let mut name = database_path
+            .file_name()
+            .ok_or("The library database path has no file name.")?
+            .to_os_string();
+        name.push(".recheck.lock");
+        Ok(database_path.with_file_name(name))
+    }
+
     /// A background run never waits. A run someone asked for waits (at most
-    /// [`FOREGROUND_WAIT`]) only for a background run of this process, which
-    /// stops as soon as it sees [`background_yield_requested`]; any other
-    /// holder is refused at once, as before.
+    /// [`FOREGROUND_WAIT`]) only for a background run of this process on the
+    /// same library, which stops as soon as it sees
+    /// [`background_yield_requested`]; any other holder is refused at once,
+    /// as before.
     fn acquire_as(database_path: &Path, background: bool) -> Result<Self, String> {
         let first = Self::acquire(database_path, background);
-        if first.is_ok() || background || !BACKGROUND_HOLDING.load(Ordering::Acquire) {
+        if first.is_ok() || background {
             return first;
         }
-        FOREGROUND_WAITING.fetch_add(1, Ordering::AcqRel);
+        let path = Self::lock_path(database_path)?;
+        let waiting = with_yield(&path, |state| {
+            state.background_holding && {
+                state.foreground_waiting += 1;
+                true
+            }
+        });
+        if !waiting {
+            return first;
+        }
         let deadline = std::time::Instant::now() + FOREGROUND_WAIT;
         let result = loop {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1156,17 +1196,12 @@ impl RunLock {
                 break attempt;
             }
         };
-        FOREGROUND_WAITING.fetch_sub(1, Ordering::AcqRel);
+        with_yield(&path, |state| state.foreground_waiting -= 1);
         result
     }
 
     fn acquire(database_path: &Path, background: bool) -> Result<Self, String> {
-        let mut name = database_path
-            .file_name()
-            .ok_or("The library database path has no file name.")?
-            .to_os_string();
-        name.push(".recheck.lock");
-        let path = database_path.with_file_name(name);
+        let path = Self::lock_path(database_path)?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -1182,11 +1217,12 @@ impl RunLock {
             );
         }
         if background {
-            BACKGROUND_HOLDING.store(true, Ordering::Release);
+            with_yield(&path, |state| state.background_holding = true);
         }
         Ok(Self {
             _file: file,
             background,
+            path,
         })
     }
 }
