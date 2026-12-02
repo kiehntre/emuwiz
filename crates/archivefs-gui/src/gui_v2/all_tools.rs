@@ -236,7 +236,7 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         route: Route::Tool(ToolPage::HomebrewBrowser),
         title: ToolPage::HomebrewBrowser.title(),
         purpose: ToolPage::HomebrewBrowser.purpose(),
-        safety: ToolSafety::LookingOnly,
+        safety: ToolSafety::AsksFirst,
     });
     games.tools.push(Tool {
         route: Route::Tool(ToolPage::NetplayPreview),
@@ -274,6 +274,13 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         route: Route::Tool(ToolPage::PatchPackagePreview),
         title: ToolPage::PatchPackagePreview.title(),
         purpose: ToolPage::PatchPackagePreview.purpose(),
+        safety: ToolSafety::LookingOnly,
+    });
+    // Reads one file; edits stay in memory and leave only as new files.
+    cheats.tools.push(Tool {
+        route: Route::Tool(ToolPage::HexWorkshop),
+        title: ToolPage::HexWorkshop.title(),
+        purpose: ToolPage::HexWorkshop.purpose(),
         safety: ToolSafety::LookingOnly,
     });
     cheats.tools.push(Tool {
