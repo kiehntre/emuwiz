@@ -2174,7 +2174,13 @@ impl App {
     /// when the game is ready or not yet checked, otherwise the step that
     /// fixes the first problem), then Game details. Preservation-only media
     /// gets no readiness check and no Play, only Game details.
-    fn play_row(this: &mut Self, ui: &mut egui::Ui, game: &Game, width: f32, tight: bool) {
+    pub(super) fn play_row(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        width: f32,
+        tight: bool,
+    ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
         let details = if game.is_preservation_only() {

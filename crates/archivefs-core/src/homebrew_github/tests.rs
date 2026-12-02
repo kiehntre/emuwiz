@@ -107,6 +107,19 @@ fn provider(fake: &Fake, policy: GithubReleasePolicy) -> GithubReleasesProvider<
     GithubReleasesProvider::with_transport(fake, policy)
 }
 
+#[test]
+fn a_licence_github_does_not_recognise_is_the_developers_own_terms() {
+    let terms = |spdx| {
+        enumeration(&serving(spdx, Vec::new()), GithubReleasePolicy::default())
+            .unwrap()
+            .repository
+    };
+    assert!(!terms(None).own_terms && !terms(Some("MIT")).own_terms);
+    let other = terms(Some("NOASSERTION"));
+    assert!(other.own_terms && other.spdx_id.is_none());
+    assert!(other.fork, "an answer that does not say counts as a copy");
+}
+
 fn repo() -> GithubRepositoryRef {
     GithubRepositoryRef::parse("owner/demo").unwrap()
 }

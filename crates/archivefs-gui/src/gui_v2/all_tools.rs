@@ -236,7 +236,7 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         route: Route::Tool(ToolPage::HomebrewBrowser),
         title: ToolPage::HomebrewBrowser.title(),
         purpose: ToolPage::HomebrewBrowser.purpose(),
-        safety: ToolSafety::LookingOnly,
+        safety: ToolSafety::AsksFirst,
     });
     games.tools.push(Tool {
         route: Route::Tool(ToolPage::NetplayPreview),

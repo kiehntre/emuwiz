@@ -75,6 +75,32 @@ fn save(folders: &[Folder]) -> Result<(), String> {
     fs::rename(temp, path).map_err(|e| format!("Could not save artwork folders: {e}"))
 }
 
+/// Adds one of EmuWiz's own artwork folders, once. A folder the person turned
+/// off stays off.
+pub(super) fn register(path: &Path, rom_root: &Path) -> Result<(), String> {
+    let settings = self::path().ok_or("EmuWiz settings folder is unavailable")?;
+    // Unlike `configured`, a list that cannot be read is never replaced.
+    let mut folders = match fs::read(&settings) {
+        Ok(bytes) => {
+            serde_json::from_slice::<Settings>(&bytes)
+                .map_err(|e| format!("Your artwork folders could not be read: {e}"))?
+                .folders
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("Your artwork folders could not be read: {error}")),
+    };
+    if folders.iter().any(|folder| folder.path == path) {
+        return Ok(());
+    }
+    folders.push(Folder {
+        path: path.to_path_buf(),
+        layout: Layout::EsDe,
+        enabled: true,
+        rom_root: Some(rom_root.to_path_buf()),
+    });
+    save(&folders)
+}
+
 fn real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
         && fs::canonicalize(path).is_ok_and(|canonical| canonical == path)
