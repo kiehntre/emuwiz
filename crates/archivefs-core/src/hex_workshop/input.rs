@@ -13,7 +13,7 @@ pub fn parse_bytes(text: &str) -> Option<Vec<u8>> {
         digits.push_str(token);
     }
     if digits.is_empty()
-        || digits.len() % 2 != 0
+        || !digits.len().is_multiple_of(2)
         || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return None;
