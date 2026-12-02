@@ -324,6 +324,18 @@ fn launch_attention(
         },
         LaunchReadinessInput::DosBoxReview => ("DOSBox needs folder approval".into(), "Review and approve the local folder and start executable; this does not verify a game release.".into(), AttentionCategory::Launch, AttentionDestination::LaunchReadiness, Some("DOS".into())),
         LaunchReadinessInput::AtariSt(snapshot) => ("Atari ST launch needs attention".into(),snapshot.reason(),AttentionCategory::Launch,AttentionDestination::LaunchReadiness,None),
+        LaunchReadinessInput::Bbc(bbc) => {
+            if bbc.is_checking() || bbc.launch_request().is_some() {
+                return snapshot;
+            }
+            (
+                "BBC Micro launch needs attention".into(),
+                bbc.reason(),
+                AttentionCategory::Launch,
+                AttentionDestination::LaunchReadiness,
+                Some("BBC Micro".into()),
+            )
+        }
         LaunchReadinessInput::DiscFilesUnresolved(detail) => (
             "Disc files need attention".into(),
             detail.clone(),
