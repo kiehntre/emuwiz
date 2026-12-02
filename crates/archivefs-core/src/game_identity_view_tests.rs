@@ -319,3 +319,21 @@ fn an_unfinished_scan_does_not_suppress_the_cache() {
     let view = GameIdentityView::build(Some(&live), false, &facts, &[]);
     assert_eq!(view.verified_values(SERIALS), vec!["SLES-50001"]);
 }
+
+#[test]
+fn release_qualifiers_are_current_stable_and_skip_conflicts() {
+    let live = report(&[
+        verified(IdentityKind::DolphinGameId, "GALE01"),
+        verified(IdentityKind::DolphinRevision, "1"),
+        verified(IdentityKind::DolphinDiscNumber, "0"),
+        verified(IdentityKind::DolphinRegion, "NTSC-U"),
+        verified(IdentityKind::DolphinRegion, "PAL"),
+    ]);
+    let view = GameIdentityView::build(Some(&live), true, &[], &[]);
+    assert_eq!(
+        view.release_qualifiers(),
+        vec!["DolphinRevision=1", "DolphinDiscNumber=0"],
+        "conflicting regions are left out; order is fixed"
+    );
+    assert_eq!(view.verified_values(RELEASE_SERIAL_KINDS), vec!["GALE01"]);
+}
