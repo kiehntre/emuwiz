@@ -367,6 +367,18 @@ pub fn verify_open_chd_with(
     if facts.is_empty() {
         return Err(ChdRedumpError::MetadataUnavailable);
     }
+    // A CD's tracks are numbered 1, 2, 3... in order. Anything else (a
+    // repeated number above all) would let a later track hide behind an
+    // earlier one when tracks are matched by number.
+    if facts
+        .iter()
+        .zip(1_u32..)
+        .any(|(fact, number)| fact.track != number)
+    {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD's track numbers are not 1, 2, 3... in order".into(),
+        ));
+    }
 
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))

@@ -244,6 +244,36 @@ fn a_chd_whose_tracks_cannot_be_hashed_is_never_called_missing_from_the_catalogu
 }
 
 #[test]
+fn a_chd_with_a_repeated_track_number_is_never_verified() {
+    // The fixture with its audio track declared as a second track 1: the
+    // audio must not vanish and leave the data track to match a one-track
+    // catalogue entry.
+    let mut bytes = fs::read(fixture()).unwrap();
+    let at = bytes
+        .windows(7)
+        .position(|window| window == b"TRACK:2")
+        .unwrap();
+    assert_eq!(
+        bytes
+            .windows(7)
+            .filter(|window| *window == b"TRACK:2")
+            .count(),
+        1
+    );
+    bytes[at + 6] = b'1';
+    let folder = tempfile::tempdir().unwrap();
+    let repeated = folder.path().join("repeated-track.chd");
+    fs::write(&repeated, &bytes).unwrap();
+    for tracks in [&TRACKS[..1], &TRACKS[..]] {
+        let mut lib = library_with(&game("Orbit (USA)", tracks), &repeated);
+        assert_eq!(
+            lib.verdict(),
+            crate::dat::audit::AuditVerdict::NoUsableEvidence
+        );
+    }
+}
+
+#[test]
 fn a_remembered_read_is_not_used_for_a_changed_file() {
     use crate::dat::chd_track_audit::audit_chd_tracks;
     let lib = library(&game("Orbit (USA)", &TRACKS));
