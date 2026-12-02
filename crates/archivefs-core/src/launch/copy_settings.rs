@@ -152,9 +152,14 @@ impl Settings {
         Ok(value(&self.core_options(core)?, option))
     }
 
-    /// The core's options in use that start with `prefix`, without `option`,
-    /// a line each.
-    pub(super) fn options(&self, core: &str, prefix: &str, option: &str) -> Result<String, String> {
+    /// The core's options in use that start with `prefix`, without those in
+    /// `leaving_out`, a line each.
+    pub(super) fn options(
+        &self,
+        core: &str,
+        prefix: &str,
+        leaving_out: &[&str],
+    ) -> Result<String, String> {
         let text = self.core_options(core)?;
         Ok(text
             .strip_prefix('\u{feff}')
@@ -162,7 +167,7 @@ impl Settings {
             .lines()
             .filter(|line| {
                 line.split_once('=').is_some_and(|(name, _)| {
-                    name.trim().starts_with(prefix) && name.trim() != option
+                    name.trim().starts_with(prefix) && !leaving_out.contains(&name.trim())
                 })
             })
             .flat_map(|line| [line, "\n"])
