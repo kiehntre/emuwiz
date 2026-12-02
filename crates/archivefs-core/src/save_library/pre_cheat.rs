@@ -147,6 +147,9 @@ pub fn location_for_path(
     location_among(&inventory, emulator, path, artifact_type)
 }
 
+/// The end of the refusal for a file that no save folder EmuWiz knows lists.
+pub const NOT_LISTED: &str = " is not in a save folder EmuWiz knows, so it cannot be kept first";
+
 fn location_among(
     inventory: &PersistentStateInventory,
     emulator: StateEmulator,
@@ -159,10 +162,7 @@ fn location_among(
         .filter(|record| record.emulator == emulator && record.path == path)
         .collect();
     match same.as_slice() {
-        [] => Err(format!(
-            "{} is not in a save folder EmuWiz knows, so it cannot be kept first",
-            path.display()
-        )),
+        [] => Err(format!("{}{NOT_LISTED}", path.display())),
         // A save its own game wrote again since EmuWiz saw it (a cheat run
         // does exactly that) is still that cartridge's save.
         [record]

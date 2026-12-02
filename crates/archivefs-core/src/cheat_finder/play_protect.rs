@@ -77,9 +77,10 @@ pub struct SaveFolders {
     pub beside_game: Option<PathBuf>,
 }
 
-/// The explicit `savefiles_in_content_dir` and `savestates_in_content_dir`
-/// values in one RetroArch settings file (last one wins). A file that
-/// includes others cannot be proved, nor one that cannot be read.
+/// Whether any line of one RetroArch settings file turns on
+/// `savefiles_in_content_dir` or `savestates_in_content_dir` (`None`: the
+/// key is not set there). A file that includes others cannot be proved, nor
+/// one that cannot be read.
 pub fn content_dir_settings(path: &Path) -> Result<(Option<bool>, Option<bool>), String> {
     use std::io::Read;
     let mut text = String::new();
@@ -102,18 +103,21 @@ pub fn content_dir_settings(path: &Path) -> Result<(Option<bool>, Option<bool>),
         let value = value.trim().trim_matches('"').to_ascii_lowercase();
         let on = Some(!matches!(value.as_str(), "false" | "0"));
         match key.trim() {
-            "savefiles_in_content_dir" => saves = on,
-            "savestates_in_content_dir" => states = on,
+            "savefiles_in_content_dir" => saves = Some(saves == Some(true) || on == Some(true)),
+            "savestates_in_content_dir" => states = Some(states == Some(true) || on == Some(true)),
             _ => {}
         }
     }
     Ok((saves, states))
 }
 
-/// The folders a launch's saves and states really go to: `real_config` and
-/// then each override file in the order RetroArch applies them (core,
-/// content folder, game), last setting winning; RetroArch's default keeps
-/// neither beside the game.
+/// The folders a launch's saves and states may go to: the save and state
+/// folders, plus the game's folder for a kind that `real_config` or any
+/// override file turns on beside the game. Deliberately a superset, never
+/// last-wins: Play with cheats runs with overrides off (only the main
+/// settings count), normal Play with them on, and searching one extra
+/// folder only ever matches this game's own file names. RetroArch's default
+/// keeps neither beside the game.
 pub fn effective_save_folders(
     real_config: &Path,
     overrides: &[PathBuf],
@@ -124,8 +128,8 @@ pub fn effective_save_folders(
     let (mut saves_beside, mut states_beside) = (false, false);
     for file in std::iter::once(real_config).chain(overrides.iter().map(PathBuf::as_path)) {
         let (saves, states) = content_dir_settings(file)?;
-        saves_beside = saves.unwrap_or(saves_beside);
-        states_beside = states.unwrap_or(states_beside);
+        saves_beside |= saves == Some(true);
+        states_beside |= states == Some(true);
     }
     let game_folder = content
         .parent()
