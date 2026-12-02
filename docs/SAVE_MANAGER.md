@@ -117,6 +117,27 @@ of writing, and the result is read back.
 Known limits: folder cards, save states, DexDrive/VGS/`.vmp` cards and single saves are not
 restored; an emulator EmuWiz does not know is noticed only by its having the card open.
 
+## Before cheats
+
+`save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
+shared mechanism for this. The RetroArch cheat launch (Play with cheats) calls it through
+`cheat_finder::play_protect` before RetroArch starts: this game's saves and states in the
+launch's own save and state folders are kept first, and if that fails the game is not started
+with cheats (the page says why and offers Play without cheats). The Saves page shows and restores
+what it keeps. Cheat Finder's own search sessions run on a private copy and never touch real
+saves.
+
+- Each save is kept as an ordinary save snapshot whose id starts with `pre-cheat-`. The Saves
+  page marks it **Before cheats**, and its button reads **Restore pre-cheat save…**.
+- Storage that is remote, or has other storage mounted inside it, is refused before the save is
+  read. The emulator must be proved closed, under a kernel lease where possible. An unchanged
+  save reuses the newest verified pre-cheat snapshot instead of being copied again.
+- A restore goes through the reviewed single-file guard. The current save is backed up first,
+  the write is atomic and read back, and a receipt makes it undoable from the Saves page.
+- Nothing is restored automatically: progress made while playing, with or without cheats, stays
+  saved. Pre-cheat snapshots are never pruned automatically.
+- Save states are kept, but their restore is still refused by the guard.
+
 ## Licences
 
 myMCpp, PSMemoryManager and MemcardRex are GPL-3.0, so none of their code is used; EmuWiz can
