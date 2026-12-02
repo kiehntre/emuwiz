@@ -14,8 +14,12 @@
 //! - `WRITE_CORE_MEMORY <addr %x> <count %u>\n` or `... -1 <message>\n`
 //!   (parsed in [`crate::cheat_finder::write::parse_write`]; only a gated
 //!   write batch sends one, never a [`Request`]).
+//! - `READ_CORE_RAM <offset %x>` then ` %.2X` per byte or ` -1`, then `\n`
+//!   (Stage A; parsed in [`crate::cheat_finder::core_ram::parse_ram`]).
 //! - `VERSION` answers with the bare version number and `\n`.
 //! - `PAUSE_TOGGLE`, `FRAMEADVANCE` and `QUIT` do not answer.
+
+use crate::cheat_finder::core_ram::{RAM_PREFIX, RamRead};
 
 /// The largest address the protocol can carry (`unsigned int`).
 pub const MAX_ADDRESS: u64 = u32::MAX as u64;
@@ -38,6 +42,8 @@ pub enum Request {
         address: u32,
         len: u32,
     },
+    /// Stage A: a checked read; it cannot leave the verified memory.
+    ReadCoreRam(RamRead),
     PauseToggle,
     FrameAdvance,
     Quit,
@@ -57,6 +63,7 @@ impl Request {
             Self::ReadCoreMemory { address, len } => {
                 format!("READ_CORE_MEMORY {address:x} {len}\n")
             }
+            Self::ReadCoreRam(read) => read.line(),
             Self::PauseToggle => "PAUSE_TOGGLE\n".into(),
             Self::FrameAdvance => "FRAMEADVANCE\n".into(),
             Self::Quit => "QUIT\n".into(),
@@ -103,6 +110,7 @@ pub fn looks_like_reply(line: &str) -> bool {
         || line.starts_with(STATUS_PREFIX)
         || line.starts_with(WRITE_PREFIX)
         || line.starts_with(LOAD_PREFIX)
+        || line.starts_with(RAM_PREFIX)
 }
 
 /// W4: the reply to `LOAD_STATE_SLOT <n>`, which RetroArch writes without a

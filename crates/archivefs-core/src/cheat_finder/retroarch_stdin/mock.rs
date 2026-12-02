@@ -48,7 +48,48 @@ pub struct MockFaults {
     pub at_pause: Vec<(u32, u8)>,
 }
 
+/// Stage A: a core reached through the CORE_RAM commands. Like RetroArch
+/// 1.21.0: the memory is registered (and logged) on the first read and again
+/// on every reset, only the first byte of a command is looked up, and a write
+/// goes on for as long as there are tokens.
+#[derive(Debug, Clone, Default)]
+pub struct MockRam {
+    pub system: &'static str,
+    /// Regions as registered: name in the log, bytes.
+    pub regions: Vec<(&'static str, Vec<u8>)>,
+    /// Log lines written before anything is asked.
+    pub log_before: Vec<String>,
+    /// Replaces the registration lines.
+    pub log_instead: Option<Vec<String>>,
+    /// Log lines written right after the first reply.
+    pub log_after_first_reply: Vec<String>,
+    /// Register again (a reset) after this many `READ_CORE_RAM` commands.
+    pub reset_after_reads: Option<u64>,
+    /// Close standard error after this many `READ_CORE_RAM` commands.
+    pub close_log_after_reads: Option<u64>,
+    /// Refuse a read at exactly this offset.
+    pub refuse: Option<u32>,
+    /// A `GET_STATUS` system name after this many reads (another game).
+    pub other_game_after_reads: Option<u64>,
+    /// A byte the machine puts back after every write (never changes).
+    pub stuck: Option<u32>,
+}
+
+/// What a [`MockRam`] mock saw, shared with the test.
+#[derive(Debug, Default)]
+pub struct MockRamSeen {
+    pub writes: Vec<String>,
+    /// Bytes written or read outside every region: RetroArch's own memory.
+    pub overruns: u64,
+    pub memory: Vec<u8>,
+}
+
 pub struct MockRetroArch {
+    ram: Option<MockRam>,
+    ram_seen: std::sync::Arc<std::sync::Mutex<MockRamSeen>>,
+    ram_reads: u64,
+    registered: bool,
+    log: Option<PipeWriter>,
     /// `(start, bytes)` descriptors.
     descriptors: Vec<(u32, Vec<u8>)>,
     paused: bool,
@@ -66,6 +107,7 @@ pub struct MockRetroArch {
 pub struct MockHandle {
     pub stdin: PipeWriter,
     pub stdout: PipeReader,
+    pub stderr: Option<PipeReader>,
     /// Kept so the mock thread is not detached silently; tests may join it.
     #[allow(dead_code)]
     pub thread: thread::JoinHandle<u64>,
@@ -82,6 +124,11 @@ impl MockRetroArch {
             })
             .collect();
         Self {
+            ram: None,
+            ram_seen: Default::default(),
+            ram_reads: 0,
+            registered: false,
+            log: None,
             descriptors,
             paused: false,
             frames: 0,
@@ -101,7 +148,109 @@ impl MockRetroArch {
         self
     }
 
-    pub fn start(self) -> MockHandle {
+    pub fn with_ram(mut self, ram: MockRam) -> Self {
+        self.ram_seen.lock().unwrap().memory =
+            ram.regions.iter().flat_map(|(_, b)| b.clone()).collect();
+        self.ram = Some(ram);
+        self
+    }
+
+    pub fn ram_seen(&self) -> std::sync::Arc<std::sync::Mutex<MockRamSeen>> {
+        self.ram_seen.clone()
+    }
+
+    fn log_lines(&mut self, lines: &[String]) {
+        if let Some(log) = self.log.as_mut() {
+            for line in lines {
+                let _ = log.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    fn register(&mut self) {
+        let Some(ram) = self.ram.clone() else { return };
+        self.registered = true;
+        let mut start = 0;
+        let lines = ram.log_instead.unwrap_or_else(|| {
+            ram.regions
+                .iter()
+                .map(|(name, bytes)| {
+                    let line = format!(
+                        "[INFO] [RCHEEVOS]: Registered 0x{:04X} bytes of {name} at ${start:06X} (offset 0x000000)\n",
+                        bytes.len()
+                    );
+                    start += bytes.len();
+                    line
+                })
+                .collect()
+        });
+        self.log_lines(&lines);
+    }
+
+    fn ram_command(&mut self, line: &str) -> Option<String> {
+        let ram = self.ram.clone()?;
+        if let Some(rest) = line.strip_prefix("READ_CORE_RAM ") {
+            let (offset, n) = rest.split_once(' ')?;
+            let offset = u32::from_str_radix(offset, 16).ok()?;
+            let n: usize = n.parse().ok()?;
+            if !self.registered {
+                self.register();
+            }
+            self.ram_reads += 1;
+            let mut seen = self.ram_seen.lock().unwrap();
+            let total = seen.memory.len();
+            let reply = if offset as usize >= total || ram.refuse == Some(offset) {
+                format!("READ_CORE_RAM {offset:x} -1\n")
+            } else {
+                let mut out = format!("READ_CORE_RAM {offset:x}");
+                for i in 0..n {
+                    let at = offset as usize + i;
+                    let byte = seen.memory.get(at).copied();
+                    if byte.is_none() {
+                        seen.overruns += 1;
+                    }
+                    out.push_str(&format!(" {:02X}", byte.unwrap_or(0xEE)));
+                }
+                out.push('\n');
+                out
+            };
+            drop(seen);
+            if ram.reset_after_reads == Some(self.ram_reads) {
+                self.register();
+            }
+            if ram.close_log_after_reads == Some(self.ram_reads) {
+                self.log = None;
+            }
+            return Some(reply);
+        }
+        if let Some(rest) = line.strip_prefix("WRITE_CORE_RAM ") {
+            let mut seen = self.ram_seen.lock().unwrap();
+            seen.writes.push(line.to_string());
+            let mut tokens = rest.split(' ');
+            let offset = u32::from_str_radix(tokens.next()?, 16).ok()? as usize;
+            for (i, token) in tokens.enumerate() {
+                let value = u8::from_str_radix(token, 16).unwrap_or(0);
+                if ram.stuck == Some((offset + i) as u32) {
+                    continue;
+                }
+                match seen.memory.get_mut(offset + i) {
+                    Some(b) => *b = value,
+                    None => seen.overruns += 1,
+                }
+            }
+        }
+        None
+    }
+
+    pub fn start(mut self) -> MockHandle {
+        let stderr = self.ram.is_some().then(|| {
+            let (reader, writer) = std::io::pipe().unwrap();
+            self.log = Some(writer);
+            reader
+        });
+        if let Some(ram) = self.ram.clone() {
+            self.log_lines(&ram.log_before);
+        }
         let (cmd_reader, stdin) = std::io::pipe().unwrap();
         let (stdout, out_writer) = std::io::pipe().unwrap();
         // SAFETY: fcntl on a descriptor this test owns.
@@ -114,6 +263,7 @@ impl MockRetroArch {
         MockHandle {
             stdin,
             stdout,
+            stderr,
             thread,
         }
     }
@@ -195,7 +345,17 @@ impl MockRetroArch {
             return "GET_STATUS CONTENTLESS".into();
         }
         let state = if self.paused { "PAUSED" } else { "PLAYING" };
-        format!("GET_STATUS {state} zx_spectrum,frogger,crc32=5f827fbc\n")
+        let system = match &self.ram {
+            Some(r)
+                if r.other_game_after_reads
+                    .is_some_and(|n| self.ram_reads >= n) =>
+            {
+                "other"
+            }
+            Some(r) => r.system,
+            None => "zx_spectrum",
+        };
+        format!("GET_STATUS {state} {system},frogger,crc32=5f827fbc\n")
     }
 
     /// Returns the number of frames run.
@@ -226,7 +386,9 @@ impl MockRetroArch {
             while let Some(i) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
+                let first_ram = self.ram_reads == 0;
                 let reply = match line.as_str() {
+                    l if l.contains("_CORE_RAM ") => self.ram_command(l),
                     "GET_STATUS" => {
                         if self.faults.glue_noise {
                             let _ = out.write_all(b"[core] chatter without newline ");
@@ -269,6 +431,10 @@ impl MockRetroArch {
                 };
                 if let Some(reply) = reply {
                     let _ = out.write_all(reply.as_bytes());
+                }
+                if first_ram && self.ram_reads == 1 {
+                    let late = self.ram.as_ref().map(|r| r.log_after_first_reply.clone());
+                    self.log_lines(&late.unwrap_or_default());
                 }
             }
             let _ = out.flush();

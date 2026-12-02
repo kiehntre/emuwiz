@@ -383,6 +383,14 @@ impl EmulatorIdentity {
                     &["dolphin-emu", "dolphinemu", "dolphin_emu"],
                 ),
                 "rpcs3" => (&["rpcs3"], "net.rpcs3.RPCS3", &["rpcs3"]),
+                // PlayStation emulators EmuWiz does not configure, but which
+                // can keep a PS1 card in memory and write it back later.
+                "other playstation" => (
+                    &["mednafen", "mednaffe", "epsxe", "pcsxr", "pcsx-redux"],
+                    "com.github.AmatCoder.mednaffe",
+                    &["mednafen", "mednaffe", "epsxe", "pcsxr", "pcsx-redux"],
+                ),
+                "vice" => (&["x64", "x64sc", "xscpu64"], "net.sf.VICE", &["x64sc"]),
                 "ppsspp" => (
                     &["ppsspp", "ppssppsdl", "ppssppqt", "ppssppheadless"],
                     "org.ppsspp.PPSSPP",

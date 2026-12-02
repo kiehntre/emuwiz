@@ -69,6 +69,10 @@ use archivefs_memscan::{
 
 use super::link::{Link, MAX_LINE, Noise};
 use super::protocol::{ContentStatus, MAX_ADDRESS, MemoryReply, Request, Status};
+use super::registrations::{ErrorLog, Seen};
+use crate::cheat_finder::core_ram::{
+    Binding, Layout, MAX_READ, RETROARCH_VERSION, RamMap, RamRead,
+};
 
 /// A counter in game memory expected to move by one each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +209,8 @@ pub struct StdinOptions {
     pub input_polling: InputPolling,
     /// The core as the caller knows it (RetroArch does not report it here).
     pub core_label: String,
+    /// Stage A: this core's memory is reached through the CORE_RAM commands.
+    pub core_ram: Option<&'static Binding>,
 }
 
 impl StdinOptions {
@@ -218,6 +224,7 @@ impl StdinOptions {
             request_cap: REQUEST_CAP_STDIN,
             input_polling: InputPolling::Unknown,
             core_label: core_label.into(),
+            core_ram: None,
         }
     }
 }
@@ -233,6 +240,31 @@ struct FrameState {
     witness_base: Option<u64>,
 }
 
+/// Stage A: the verified memory and the log that would say it changed.
+#[derive(Debug)]
+struct Ram {
+    map: RamMap,
+    log: ErrorLog,
+}
+
+impl Ram {
+    /// The memory is still the one that was verified: no registration line
+    /// since, and the log can still be relied on.
+    fn check(&self) -> Result<(), String> {
+        same_memory(&self.log.barrier(), self.map.lines())
+    }
+}
+
+pub(crate) fn same_memory(seen: &Seen, lines: u64) -> Result<(), String> {
+    if let Some(why) = &seen.closed {
+        return Err(why.clone());
+    }
+    if seen.unreadable || seen.lines != lines {
+        return Err("the game's memory was set up again (a reset or another game)".into());
+    }
+    Ok(())
+}
+
 pub struct RetroArchStdinBackend {
     link: Link,
     options: StdinOptions,
@@ -244,6 +276,7 @@ pub struct RetroArchStdinBackend {
     frames: FrameState,
     witness: WitnessState,
     last_step: Option<StepVerdict>,
+    ram: Option<Ram>,
 }
 
 fn identity_of(status: &ContentStatus) -> ContentIdentity {
@@ -263,7 +296,28 @@ impl RetroArchStdinBackend {
         &mut self.link
     }
 
-    pub fn connect(mut link: Link, options: StdinOptions) -> Result<Self, BackendError> {
+    /// Stage A: the link with the verified memory and its log, for a write.
+    pub(crate) fn ram_parts(&mut self) -> Option<(&mut Link, &RamMap, &ErrorLog)> {
+        let ram = self.ram.as_ref()?;
+        Some((&mut self.link, &ram.map, &ram.log))
+    }
+
+    /// Stage A: the verified memory.
+    pub(crate) fn ram_map(&self) -> Option<&RamMap> {
+        self.ram.as_ref().map(|r| &r.map)
+    }
+
+    pub fn connect(link: Link, options: StdinOptions) -> Result<Self, BackendError> {
+        Self::connect_with_log(link, options, None)
+    }
+
+    /// [`Self::connect`] with RetroArch's live log, which a core that is
+    /// reached through the CORE_RAM commands needs ([`StdinOptions::core_ram`]).
+    pub fn connect_with_log(
+        mut link: Link,
+        options: StdinOptions,
+        log: Option<ErrorLog>,
+    ) -> Result<Self, BackendError> {
         if options.request_cap == 0 || options.discovery.step == 0 {
             return Err(BackendError::Refused(
                 "request size and discovery step must be at least 1".into(),
@@ -314,8 +368,12 @@ impl RetroArchStdinBackend {
             },
             witness: WitnessState::None,
             last_step: None,
+            ram: None,
         };
-        backend.discover()?;
+        match backend.options.core_ram {
+            Some(binding) => backend.verify_ram(binding, log)?,
+            None => backend.discover()?,
+        }
         if backend.segments.is_empty() {
             return Err(BackendError::Refused(
                 "no readable memory was found (the core may have no memory map)".into(),
@@ -519,11 +577,147 @@ impl RetroArchStdinBackend {
     }
 
     fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
+        if self.ram.is_some() {
+            return self.ram_read(address, len);
+        }
         let address = u32::try_from(address)
             .map_err(|_| BackendError::Refused(format!("{address:#x} is beyond 32 bits")))?;
         self.link
             .send(&[Request::ReadCoreMemory { address, len }])?;
         self.link.expect_memory(self.timeout(), address)
+    }
+
+    /// One checked read, on its own.
+    fn ram_exchange(&mut self, read: RamRead) -> Result<Option<Vec<u8>>, BackendError> {
+        self.link.send(&[Request::ReadCoreRam(read)])?;
+        self.link.expect_ram(self.timeout(), read)
+    }
+
+    /// Rule R1: the memory RetroArch itself reports for the running game.
+    /// No registration line before the first read; exactly one set at the
+    /// barrier after its reply; the first byte, the last work-memory byte and
+    /// the last registered byte answer, the byte after it is refused; and no
+    /// further line through all of that. Anything else refuses the session.
+    fn verify_ram(
+        &mut self,
+        binding: &'static Binding,
+        log: Option<ErrorLog>,
+    ) -> Result<(), BackendError> {
+        let no = |why: String| BackendError::Refused(why);
+        let log = log.ok_or_else(|| no("RetroArch's log is not read live".into()))?;
+        if self.report.frontend_version.as_deref() != Some(RETROARCH_VERSION) {
+            return Err(no(format!(
+                "this memory can only be read with RetroArch {RETROARCH_VERSION}; this one reports {}",
+                self.report
+                    .frontend_version
+                    .as_deref()
+                    .unwrap_or("no version")
+            )));
+        }
+        if self.report.system_label.as_deref() != Some(binding.system) {
+            return Err(no(format!(
+                "RetroArch reports system {:?}, not {:?}",
+                self.report.system_label.as_deref().unwrap_or(""),
+                binding.system
+            )));
+        }
+        let probe = |offset| RamRead::probe(offset).map_err(|r| no(r.0));
+        same_memory(&log.barrier(), 0).map_err(|why| {
+            no(format!(
+                "memory was registered before it was asked for: {why}"
+            ))
+        })?;
+        if self.ram_exchange(probe(0)?)?.is_none() {
+            return Err(no("the core gives RetroArch no work memory".into()));
+        }
+        let seen = log.barrier();
+        if let Some(why) = seen.closed {
+            return Err(no(why));
+        }
+        if seen.unreadable {
+            return Err(no("RetroArch's memory report could not be read".into()));
+        }
+        let map = RamMap::verify(binding, &seen.rows, seen.lines).map_err(|r| no(r.0))?;
+        for (offset, answers) in [
+            (binding.system_len - 1, true),
+            (map.total() - 1, true),
+            (map.total(), false),
+        ] {
+            if self.ram_exchange(probe(offset)?)?.is_some() != answers {
+                return Err(no(format!(
+                    "the memory does not end where RetroArch reported (offset {offset:#x})"
+                )));
+            }
+        }
+        let ram = Ram { map, log };
+        ram.check().map_err(no)?;
+        // Only what calibration proved is searched.
+        let (start, len) = (u64::from(binding.base), u64::from(binding.proved_len));
+        let mut region = Region::unknown(RegionId(0), start, len);
+        region.block_size = Some(len);
+        self.segments = vec![(start, len)];
+        self.regions = vec![region];
+        self.ram = Some(ram);
+        Ok(())
+    }
+
+    /// A read at machine addresses, from the verified memory only.
+    fn ram_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
+        let refused = |why: &str| BackendError::Refused(why.to_string());
+        let Some(ram) = self.ram.as_ref() else {
+            return Err(refused("the memory was not verified"));
+        };
+        let binding = ram.map.binding();
+        let moved = |why: String| BackendError::Protocol(why);
+        ram.check().map_err(moved)?;
+        let echoed = u32::try_from(address).map_err(|_| refused("beyond 32 bits"))?;
+        let Some(end) = self.segment_end(address) else {
+            return Ok(MemoryReply::Refused {
+                address: echoed,
+                message: "not in the work memory".into(),
+            });
+        };
+        let want = u64::from(len).min(end - address) as u32;
+        let first = echoed - binding.base;
+        // Whole 16-bit words where the bytes of a word are swapped.
+        let (from, to) = match binding.layout {
+            Layout::Identity => (first, first + want),
+            Layout::Swap16 => (first & !1, (first + want + 1) & !1),
+        };
+        let mut bytes = Vec::with_capacity((to - from) as usize);
+        let mut at = from;
+        while at < to {
+            let read = self
+                .ram
+                .as_ref()
+                .ok_or_else(|| refused("the memory was not verified"))?
+                .map
+                .read(at, (to - at).min(MAX_READ))
+                .map_err(|r| BackendError::Refused(r.0))?;
+            match self.ram_exchange(read)? {
+                Some(part) => bytes.extend(part),
+                None => {
+                    return Err(BackendError::Protocol(format!(
+                        "refused inside the verified memory at offset {at:#x}"
+                    )));
+                }
+            }
+            at += read.len();
+        }
+        if binding.layout == Layout::Swap16 {
+            for word in bytes.chunks_exact_mut(2) {
+                word.swap(0, 1);
+            }
+        }
+        let skip = (first - from) as usize;
+        let bytes = bytes[skip..skip + want as usize].to_vec();
+        if let Some(ram) = &self.ram {
+            ram.check().map_err(moved)?;
+        }
+        Ok(MemoryReply::Bytes {
+            address: echoed,
+            bytes,
+        })
     }
 
     fn mapped(&mut self, address: u64) -> Result<bool, BackendError> {

@@ -325,13 +325,15 @@ pub(in crate::launch_readiness_page) fn failure_detail(
         || receipt.handoff != HandoffOutcome::PassedToEmulator
         || !receipt.errors.is_empty())
     .then(|| {
-        format!(
-            "VICE trainer launch: preparation {:?}; handoff {:?}; cleanup {:?}; {}",
-            receipt.materialisation,
-            receipt.handoff,
-            receipt.cleanup,
-            receipt.errors.join("; ")
-        )
+        let what = if receipt.process.is_none() {
+            "VICE was not started with the trainer"
+        } else {
+            "VICE was started, but the trainer launch did not go as it should"
+        };
+        match receipt.errors.join("; ") {
+            none if none.is_empty() => format!("{what}."),
+            errors => format!("{what}: {errors}"),
+        }
     })
 }
 

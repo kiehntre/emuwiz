@@ -226,7 +226,8 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
         "game-boy-gambatte" => &GAMBATTE_WRAM0,
         #[cfg(test)]
         TEST_PROFILE => &FUSE_48K,
-        _ => &[],
+        // Stage A: the part of the work RAM that calibration proved.
+        id => super::core_ram::binding(id).map_or(&[], |b| &b.writable),
     }
 }
 
@@ -255,6 +256,8 @@ pub fn profile_may_savestate(profile_id: &str) -> bool {
 pub fn profile_max_width(profile_id: &str) -> u32 {
     match profile_id {
         "game-boy-gambatte" => 1,
+        // Stage A: one byte per command, so one byte per value.
+        id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
 }
@@ -265,6 +268,7 @@ pub fn profile_may_write(profile_id: &str) -> bool {
         return true;
     }
     matches!(profile_id, "spectrum-48k-fuse" | "game-boy-gambatte")
+        || super::core_ram::binding(profile_id).is_some()
 }
 
 /// Read-only bytes whose values prove the memory mapping (R0). Recorded at
@@ -414,7 +418,7 @@ pub fn profile_system(profile_id: &str) -> Option<&'static str> {
         "game-boy-gambatte" => Some("game_boy"),
         #[cfg(test)]
         TEST_PROFILE => Some("zx_spectrum"),
-        _ => None,
+        id => super::core_ram::binding(id).map(|b| b.system),
     }
 }
 
