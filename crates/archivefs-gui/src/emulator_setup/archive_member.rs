@@ -42,8 +42,9 @@ pub(crate) fn poll(context: &egui::Context) {
 pub(crate) fn shows_system(path: &Path, platform: &str) -> bool {
     use archivefs_core::archive_mount_stage as stage;
     // Only the formats and systems the route mounts are ever read.
-    if platform != archivefs_core::launch::unverified_media::ZX_PLATFORM
-        || !stage::is_archive_mount_request(path, platform)
+    if !stage::is_amiga_disk_zip(path, platform)
+        && (platform != archivefs_core::launch::unverified_media::ZX_PLATFORM
+            || !stage::is_archive_mount_request(path, platform))
     {
         return false;
     }
