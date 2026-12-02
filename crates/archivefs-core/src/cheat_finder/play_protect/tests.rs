@@ -151,7 +151,7 @@ fn no_save_yet_is_nothing_to_protect_and_a_running_emulator_or_remote_save_refus
     let srm = d.saves.join("Sonic.srm");
     fs::write(&srm, b"battery save").unwrap();
     let e = protect(
-        &[srm.clone()],
+        std::slice::from_ref(&srm),
         SHA,
         None,
         &d.backups,
@@ -168,7 +168,7 @@ fn no_save_yet_is_nothing_to_protect_and_a_running_emulator_or_remote_save_refus
         fixed: Some(Mounts::parse(table.as_bytes())),
     };
     let e = protect(
-        &[srm.clone()],
+        std::slice::from_ref(&srm),
         SHA,
         None,
         &d.backups,

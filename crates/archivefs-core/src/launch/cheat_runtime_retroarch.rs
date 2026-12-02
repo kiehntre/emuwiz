@@ -188,8 +188,7 @@ pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str
     let named = |key: &str| {
         seed.is_some_and(|seed| {
             seed.lines()
-                .filter(|l| config_key(l) == Some(key))
-                .last()
+                .rfind(|l| config_key(l) == Some(key))
                 .and_then(|l| l.split_once('='))
                 .is_some_and(|(_, v)| !v.trim().trim_matches('"').is_empty())
         })
@@ -217,8 +216,7 @@ pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str
 pub fn saves_settings_on_exit(seed: Option<&str>) -> bool {
     seed.is_none_or(|seed| {
         seed.lines()
-            .filter(|l| config_key(l) == Some("config_save_on_exit"))
-            .last()
+            .rfind(|l| config_key(l) == Some("config_save_on_exit"))
             .and_then(|l| l.split_once('='))
             .is_none_or(|(_, v)| {
                 !matches!(

@@ -968,7 +968,7 @@ fn only_a_cheat_seen_working_can_be_turned_on_and_a_file_saying_otherwise_is_ref
     assert!(!imported.enabled);
     assert!(other.set_enabled(&key(), &imported.id, true).is_err());
     // A file claiming an unverified cheat is on fails its check.
-    let mut v: Json = serde_json::from_str(&render(&key(), &[c.clone()])).unwrap();
+    let mut v: Json = serde_json::from_str(&render(&key(), std::slice::from_ref(&c))).unwrap();
     v.as_object_mut().unwrap().remove("checksum");
     v["cheats"][0]["stage"] = json!(1);
     v["cheats"][0]["enabled"] = json!(true);
