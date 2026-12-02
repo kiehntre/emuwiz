@@ -182,6 +182,34 @@ pub fn require_fsuae_caps_plugin(plugins_dir: &Path) -> Result<(), String> {
     })
 }
 
+/// RetroArch's system folders on this computer (where PUAE's `capsimg.so`
+/// lives), read only. Used as the source for installing FS-UAE's plugin.
+pub fn retroarch_system_folders() -> Vec<std::path::PathBuf> {
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, PathPurpose, discover_retroarch_environment,
+    };
+    let filesystem = crate::emulator_environment::HostReadOnlyFilesystem;
+    let environment = DiscoveryEnvironment::from_process_environment();
+    let Ok(report) = discover_retroarch_environment(&filesystem, &environment) else {
+        return Vec::new();
+    };
+    let mut folders = Vec::new();
+    for profile in &report.profiles {
+        for path in &profile.paths {
+            if path.purpose == PathPurpose::System
+                && let Some(resolved) = &path.resolved_path
+                && !resolved.lossy
+            {
+                let folder = std::path::PathBuf::from(&resolved.display);
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
+            }
+        }
+    }
+    folders
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

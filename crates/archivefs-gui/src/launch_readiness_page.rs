@@ -6142,6 +6142,21 @@ fn show_candidate(
         if let Some(context) = amiga_whdload {
             amiga_boot::show_configuration(ui, candidate, context);
         }
+        // FS-UAE for a zipped IPF set: install (or undo) its IPF plugin here.
+        if let Some(context) = amiga_whdload
+            && let LaunchTarget::Standalone {
+                adapter_id: "fsuae",
+                profile_id,
+                ..
+            } = &candidate.target
+            && let Some((_, _, request)) = context
+                .ipf_zip
+                .iter()
+                .find(|(_, profile, _)| profile == profile_id)
+        {
+            ui.add_space(6.0);
+            component_repair::show_fsuae_plugin_repair(ui, &request.plugins_dir);
+        }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::AmigaWHDLoad(request)) = typed_launch_request(
                 plan,
@@ -7329,6 +7344,7 @@ pub(crate) fn show_dolphin_profile_guidance(ui: &mut egui::Ui, input: &LaunchRea
 mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
+mod component_repair;
 
 #[cfg(test)]
 mod panel_intro_tests {
