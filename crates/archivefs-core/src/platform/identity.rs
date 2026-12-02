@@ -195,7 +195,9 @@ impl PlatformIdentityEvidence {
         let is_cue = local_path
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+            });
         if is_cue {
             let AuditVerdict::Exact { game_name, .. } = &entry.verdict else {
                 return None;
