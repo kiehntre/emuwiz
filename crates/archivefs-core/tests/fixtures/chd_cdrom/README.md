@@ -22,3 +22,6 @@ synthetic MODE1_RAW image: sector `i` has MSF `00:02:i`, mode 1, and user bytes
   two `.bin` files hash to CRC32 `bf087800` / `1f945bd7`, SHA-1
   `d4328d4793fcda7bec74fc60d1673c4ff690e911` /
   `f069e31530b95e014867af48b14ad8c7f6df0c4a`.
+- `cooked-mode1.chd`: `chdman createcd` of a one-track `MODE1/2048` CUE (16
+  sectors of `(i*7) % 251`). chdman records `TYPE:MODE1`, a cooked track with no
+  raw sectors, so Redump-style track verification must refuse it.

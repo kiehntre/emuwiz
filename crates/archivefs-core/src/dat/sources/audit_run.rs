@@ -858,6 +858,9 @@ pub fn run_dat_audit_with_targets(
     // `dat::chd_track_audit`). Other catalogues identify a CHD by its header
     // (step 3.5), never by these track hashes.
     let mut chd_known = std::collections::BTreeMap::new();
+    // Joined to the report only after the content and policy notes, which
+    // pair report entries with `known` evidence by position.
+    let mut chd_entries = Vec::new();
     if catalogue_ecosystem == Some(DatEcosystem::Redump) {
         let chds: Vec<&PathBuf> = scan
             .files
@@ -882,7 +885,7 @@ pub fn run_dat_audit_with_targets(
             )
             .map_err(|_| DatAuditError::Cancelled)?;
             let local_path = path.to_string_lossy().into_owned();
-            report.entries.push(AuditEntry {
+            chd_entries.push(AuditEntry {
                 local_path: local_path.clone(),
                 local_filename: file_name_of(path),
                 verdict: judged.verdict,
@@ -890,9 +893,6 @@ pub fn run_dat_audit_with_targets(
             if let Some(hashes) = judged.hashes {
                 chd_known.insert(local_path, hashes);
             }
-        }
-        if !chds.is_empty() {
-            report.summary = combined_summary(&report.entries);
         }
     }
     // `forcepacking="fileonly"` (see `DatPackingPolicy::FileOnly`): the
@@ -1037,6 +1037,10 @@ pub fn run_dat_audit_with_targets(
             &request.source_id,
         )
     });
+    if !chd_entries.is_empty() {
+        report.entries.extend(chd_entries);
+        report.summary = combined_summary(&report.entries);
+    }
 
     let outcome = DatAuditOutcome {
         source_id: request.source_id.clone(),

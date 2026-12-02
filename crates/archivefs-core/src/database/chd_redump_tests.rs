@@ -31,7 +31,13 @@ const TRACKS: [(&str, u64, &str, &str); 2] = [
 ];
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chd_cdrom/redump-two-track.chd")
+    fixture_named("redump-two-track.chd")
+}
+
+fn fixture_named(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chd_cdrom")
+        .join(name)
 }
 
 /// A catalogue entry with a sheet and the given tracks.
@@ -55,11 +61,15 @@ struct Library {
 }
 
 fn library(catalogue: &str) -> Library {
+    library_with(catalogue, &fixture())
+}
+
+fn library_with(catalogue: &str, chd_fixture: &Path) -> Library {
     let root = tempfile::tempdir().unwrap().keep();
     let games = root.join("games").join("psx");
     fs::create_dir_all(&games).unwrap();
     let chd = games.join("Orbit (USA).chd");
-    fs::copy(fixture(), &chd).unwrap();
+    fs::copy(chd_fixture, &chd).unwrap();
     fs::write(
         root.join("redump.dat"),
         format!(
@@ -84,6 +94,18 @@ fn library(catalogue: &str) -> Library {
 }
 
 impl Library {
+    /// The CHD's verdict in a fresh audit (which also saves the result).
+    fn verdict(&mut self) -> crate::dat::audit::AuditVerdict {
+        let chd = self.chd.clone();
+        self.audit()
+            .report
+            .entries
+            .into_iter()
+            .find(|e| Path::new(&e.local_path) == chd)
+            .expect("the CHD was audited")
+            .verdict
+    }
+
     fn audit(&mut self) -> crate::dat::sources::audit_run::DatAuditOutcome {
         let outcome = run_dat_audit_with_cache(
             &DatAuditRequest {
@@ -169,18 +191,90 @@ fn a_chd_whose_every_track_matches_redump_is_saved_verified_and_current() {
 
 #[test]
 fn a_chd_is_not_verified_when_one_track_differs_or_is_missing() {
+    use crate::dat::audit::AuditVerdict;
     let mut wrong = TRACKS;
     wrong[1].3 = "f069e31530b95e014867af48b14ad8c7f6df0c40";
     let mut lib = library(&game("Orbit (USA)", &wrong));
-    lib.audit();
+    assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
     assert!(!lib.summary().is_some_and(|s| s.is_verified()));
 
     // A catalogue disc with a third track the CHD does not have.
-    let mut three = TRACKS.to_vec();
-    three.push(("Orbit (USA) (Track 3).bin", 2352, "00000000", "cd"));
+    let mut three: Vec<(&str, u64, &str, &str)> = TRACKS.to_vec();
+    let sha1 = "cd".repeat(20);
+    three.push(("Orbit (USA) (Track 3).bin", 2352, "0badc0de", &sha1));
     let mut lib = library(&game("Orbit (USA)", &three));
-    lib.audit();
+    assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
     assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+
+    // Tracks listed with a CRC only are not judged by SHA-1, so not verified.
+    let crc_only: Vec<_> = TRACKS
+        .iter()
+        .map(|(name, size, crc, _)| format!(r#"<rom name="{name}" size="{size}" crc="{crc}"/>"#))
+        .collect();
+    let mut lib = library(&format!(
+        r#"<game name="Orbit (USA)"><rom name="Orbit (USA).cue" size="1" crc="00000000"/>{}</game>"#,
+        crc_only.concat()
+    ));
+    assert!(!matches!(
+        lib.verdict(),
+        AuditVerdict::Exact { .. } | AuditVerdict::ExactMultipleCandidates { .. }
+    ));
+}
+
+#[test]
+fn two_catalogue_discs_with_the_same_tracks_are_not_one_identity() {
+    let mut lib = library(&format!(
+        "{}{}",
+        game("Orbit (USA)", &TRACKS),
+        game("Orbit (USA) (Alt)", &TRACKS)
+    ));
+    assert!(matches!(
+        lib.verdict(),
+        crate::dat::audit::AuditVerdict::ExactMultipleCandidates { count: 2, .. }
+    ));
+    assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+}
+
+#[test]
+fn a_chd_whose_tracks_cannot_be_hashed_is_never_called_missing_from_the_catalogue() {
+    // A cooked MODE1/2048 track: the CHD has no raw sectors to hash.
+    let mut lib = library_with(
+        &game("Orbit (USA)", &TRACKS),
+        &fixture_named("cooked-mode1.chd"),
+    );
+    assert_eq!(
+        lib.verdict(),
+        crate::dat::audit::AuditVerdict::NoUsableEvidence
+    );
+}
+
+#[test]
+fn a_remembered_read_is_not_used_for_a_changed_file() {
+    use crate::dat::chd_track_audit::audit_chd_tracks;
+    let lib = library(&game("Orbit (USA)", &TRACKS));
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    let judge = || {
+        audit_chd_tracks(
+            &lib.chd,
+            &TrustedRoots::none(),
+            &parsed.games,
+            &index,
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap()
+        .verdict
+    };
+    assert!(matches!(
+        judge(),
+        crate::dat::audit::AuditVerdict::Exact { .. }
+    ));
+    fs::copy(fixture_named("cooked-mode1.chd"), &lib.chd).unwrap();
+    assert_eq!(judge(), crate::dat::audit::AuditVerdict::NoUsableEvidence);
 }
 
 #[test]

@@ -322,6 +322,21 @@ pub fn verify_chd_file_with(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ChdVerifyProgress),
 ) -> Result<ChdRedumpReport, ChdRedumpError> {
+    let file = File::open(path).map_err(|error| ChdRedumpError::Io(error.to_string()))?;
+    verify_open_chd_with(path, file, expected, cancel, progress)
+}
+
+/// [`verify_chd_file_with`] reading the sectors from `file`, already open (a
+/// caller that has checked the handle is the object it fingerprinted). The
+/// track list is read from `path`; a list from another file cannot make that
+/// file's sectors match.
+pub fn verify_open_chd_with(
+    path: &Path,
+    file: File,
+    expected: &[ExpectedTrack],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ChdVerifyProgress),
+) -> Result<ChdRedumpReport, ChdRedumpError> {
     let identity = observe_chd_identity_file(path)
         .map_err(|error| ChdRedumpError::Header(error.to_string()))?;
     let ChdMetadataOutcome::Observed(metadata) = identity.metadata else {
@@ -354,7 +369,6 @@ pub fn verify_chd_file_with(
         return Err(ChdRedumpError::MetadataUnavailable);
     }
 
-    let file = File::open(path).map_err(|error| ChdRedumpError::Io(error.to_string()))?;
     let mut chd = Chd::open(file, None)
         .map_err(|error| ChdRedumpError::LogicalReader(format!("{error:?}")))?;
     let Header::V5Header(header) = chd.header() else {
@@ -388,6 +402,12 @@ pub fn verify_chd_file_with(
             track.unsupported_reason = Some(format!(
                 "the CHD keeps track {} as {}, without the raw sectors Redump hashes",
                 fact.track, fact.track_type
+            ));
+        } else if fact.postgap.unwrap_or(0) > 0 {
+            // Where chdman keeps a postgap is not proven by a fixture here.
+            track.unsupported_reason = Some(format!(
+                "the CHD records a postgap after track {}",
+                fact.track
             ));
         } else if fact.pregap.unwrap_or(0) > 0 && !stored_pregap {
             track.unsupported_reason = Some(format!(

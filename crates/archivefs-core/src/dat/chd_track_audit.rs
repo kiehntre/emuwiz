@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::chd_redump::{
     ChdRedumpError, ExpectedTrack, ObservedTrack, SubchannelState, TrackHashes,
-    TrackVerificationStatus, compare_track_sets, verify_chd_file_with,
+    TrackVerificationStatus, compare_track_sets, verify_open_chd_with,
 };
 use crate::dat::audit::AuditVerdict;
 use crate::dat::index::DatIndex;
@@ -87,7 +87,16 @@ pub fn audit_chd_tracks(
                 Err(HashRefusal::Cancelled) => return Err(Cancelled),
                 Err(_) => return unread(AuditVerdict::NoUsableEvidence),
             };
-            let observed = match verify_chd_file_with(path, &[], cancel, &mut |_| {}) {
+            // Decode from a handle that is the very object hashed above, so a
+            // path that briefly led elsewhere cannot lend another file's
+            // tracks to these hashes.
+            let Ok(file) = std::fs::File::open(path) else {
+                return unread(AuditVerdict::NoUsableEvidence);
+            };
+            if !container.fingerprint.describes_open(&file) {
+                return unread(AuditVerdict::NoUsableEvidence);
+            }
+            let observed = match verify_open_chd_with(path, file, &[], cancel, &mut |_| {}) {
                 Ok(report) => report
                     .tracks
                     .into_iter()
@@ -149,7 +158,9 @@ fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -
         .filter_map(|at| games.get(*at))
         .filter(|game| {
             let expected = expected_tracks(game);
+            // Every track must be judged by SHA-1, as the identity says.
             !expected.is_empty()
+                && expected.iter().all(|track| track.hashes.sha1.is_some())
                 && compare_track_sets(&expected, observed)
                     .iter()
                     .all(|track| track.status == TrackVerificationStatus::Match)
