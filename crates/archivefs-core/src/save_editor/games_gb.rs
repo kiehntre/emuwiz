@@ -6,7 +6,7 @@
 
 use super::FormatInfo;
 use super::definition::*;
-use super::release::{Code, untested};
+use super::release::{Code, same_layout, tested, untested};
 
 // --- The Legend of Zelda: Oracle of Ages and Oracle of Seasons -------------
 
@@ -111,11 +111,8 @@ const HEARTS: Options = &[
 const ORACLE_NOTES: &str = "Hearts, rupees, bombs and seeds. Items, rings, dungeons and the \
                             story are not changed. The second copy the game keeps is updated too.";
 
-/// Every value, until it has been seen in the game.
+/// Hearts, energy and rupees were seen in both games (USA) after an edit.
 const ORACLE_UNSEEN: &[&str] = &[
-    "file*.max-health",
-    "file*.health",
-    "file*.rupees",
     "file*.ore",
     "file*.bombs",
     "file*.ember",
@@ -219,7 +216,7 @@ pub(super) static ORACLE_OF_AGES: Definition = Definition {
         ),
     ],
     releases: &[
-        untested(
+        tested(
             "usa",
             "USA and Australia",
             Code::GameBoy(0xA132),
@@ -320,7 +317,7 @@ pub(super) static ORACLE_OF_SEASONS: Definition = Definition {
         ),
     ],
     releases: &[
-        untested(
+        tested(
             "usa",
             "USA and Australia",
             Code::GameBoy(0xFE8F),
@@ -383,13 +380,16 @@ const fn awakening_slots(stride: usize) -> Slots {
     )
 }
 
+/// Hearts, energy and rupees were seen in both games after an edit.
+const AWAKENING_UNSEEN: &[&str] = &["file*.pieces"];
+
 const AWAKENING_NOTES: &str = "Hearts and rupees. Items, dungeons and the story are not changed. \
                                The game keeps no checksum, so a save is recognised by its markers \
                                and by values that make sense.";
 
 pub(super) static LINKS_AWAKENING: Definition = Definition {
     partly: (&[], ""),
-    unseen: &["*.*"],
+    unseen: AWAKENING_UNSEEN,
     info: FormatInfo {
         id: "gb-links-awakening",
         game: "The Legend of Zelda: Link's Awakening",
@@ -405,22 +405,22 @@ pub(super) static LINKS_AWAKENING: Definition = Definition {
     marker_is_proof: true,
     groups: AWAKENING_GROUPS,
     releases: &[
-        untested(
+        tested(
+            "usa-rev2",
+            "USA and Europe (Rev 2)",
+            Code::GameBoy(0x3AEE),
+            "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 2)",
+        ),
+        same_layout(
             "usa",
-            "USA and Europe",
+            "USA and Europe (Rev 0 and 1)",
             Code::GameBoy(0x47B7),
             "Legend of Zelda, The - Link's Awakening (USA, Europe)",
         )
-        .also(&[
-            (
-                Code::GameBoy(0x0DBB),
-                "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 1)",
-            ),
-            (
-                Code::GameBoy(0x3AEE),
-                "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 2)",
-            ),
-        ]),
+        .also(&[(
+            Code::GameBoy(0x0DBB),
+            "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 1)",
+        )]),
         untested(
             "other",
             "Canada, France and Germany",
@@ -442,7 +442,7 @@ pub(super) static LINKS_AWAKENING: Definition = Definition {
 
 pub(super) static LINKS_AWAKENING_DX: Definition = Definition {
     partly: (&[], ""),
-    unseen: &["*.*"],
+    unseen: AWAKENING_UNSEEN,
     info: FormatInfo {
         id: "gbc-links-awakening-dx",
         game: "The Legend of Zelda: Link's Awakening DX",
@@ -458,25 +458,25 @@ pub(super) static LINKS_AWAKENING_DX: Definition = Definition {
     marker_is_proof: true,
     groups: AWAKENING_GROUPS,
     releases: &[
-        untested(
+        tested(
             "usa",
             "USA and Europe",
             Code::GameBoy(0xE3FD),
             "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (SGB Enhanced) (GB \
              Compatible)",
+        ),
+        same_layout(
+            "usa-later",
+            "USA and Europe (Rev 1 and 2)",
+            Code::GameBoy(0x2735),
+            "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 1) (SGB Enhanced) \
+             (GB Compatible)",
         )
-        .also(&[
-            (
-                Code::GameBoy(0x2735),
-                "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 1) (SGB Enhanced) \
+        .also(&[(
+            Code::GameBoy(0x0135),
+            "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 2) (SGB Enhanced) \
                  (GB Compatible)",
-            ),
-            (
-                Code::GameBoy(0x0135),
-                "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 2) (SGB Enhanced) \
-                 (GB Compatible)",
-            ),
-        ]),
+        )]),
         untested(
             "other",
             "France and Germany",

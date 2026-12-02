@@ -615,7 +615,8 @@ fn aria_sane(view: &[u8], slot: &Slot) -> bool {
 
 pub(super) static ARIA_OF_SORROW: Definition = Definition {
     partly: (&[], ""),
-    unseen: &["*.*"],
+    // Gold and HP were seen in the game (USA) after an edit.
+    unseen: &["file*.mp"],
     info: FormatInfo {
         id: "gba-aria-of-sorrow",
         game: "Castlevania: Aria of Sorrow",
@@ -661,7 +662,7 @@ pub(super) static ARIA_OF_SORROW: Definition = Definition {
         ],
     )],
     releases: &[
-        untested(
+        tested(
             "usa",
             "USA",
             Code::Cart("A2CE", 0),

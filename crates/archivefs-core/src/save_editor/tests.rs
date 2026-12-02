@@ -2135,16 +2135,6 @@ fn an_oracle_save_refuses_what_the_game_could_not_have_written() {
 }
 
 #[test]
-fn the_oracle_games_are_only_shown_until_an_edit_was_seen() {
-    for save in [ages(), seasons()] {
-        for release in SaveDocument::open(save.clone()).unwrap().releases() {
-            let standing = opened_as(save.clone(), release.id);
-            assert!(!standing.can_edit && standing.values_known);
-        }
-    }
-}
-
-#[test]
 fn decimal_numbers_keep_their_digits() {
     let mut bytes = [0u8; 4];
     definition::bcd(2).set(&mut bytes, 1, 987);
@@ -2214,20 +2204,36 @@ fn stage2() -> Vec<(&'static definition::Definition, Vec<u8>)> {
     ]
 }
 
+/// A release may be edited once a save of it was tried in the game; the
+/// values no game showed after an edit stay marked.
 #[test]
-fn stage_2_saves_are_recognised_as_one_game_and_only_shown() {
+fn stage_2_saves_are_recognised_and_edited_only_where_tried() {
     for (game, save) in stage2() {
         let id = game.info().id;
         let document = SaveDocument::open(save.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(document.info().id, id);
         assert!(!document.fields().is_empty(), "{id}");
+        let mut tried = 0;
         for release in document.releases() {
             let standing = opened_as(save.clone(), release.id);
-            assert!(!standing.can_edit && standing.values_known, "{id}");
+            let editable = release.support != release::Support::Untested;
+            assert_eq!(standing.can_edit, editable, "{id}: {}", release.id);
+            assert!(standing.values_known, "{id}");
+            tried += usize::from(release.support == release::Support::Verified);
         }
-        for field in document.fields() {
-            assert!(document.gap(&field.id).is_some(), "{id}: {}", field.id);
-        }
+        assert!(tried > 0, "{id}");
+    }
+    let gap = |save: Vec<u8>, field: &str| SaveDocument::open(save).unwrap().gap(field).is_some();
+    for (save, seen, unseen) in [
+        (ages(), "file2.rupees", "file2.ember"),
+        (seasons(), "file1.max-health", "file1.ore"),
+        (kong(), "file2p1.ropey-rampage-1", "file2p1.ropey-rampage"),
+        (fantasy(), "file2.gil", "file2.0.mp"),
+        (aria(), "file2.gold", "file2.mp"),
+        (awakening(0x2000, 0x385), "file2.rupees", "file2.pieces"),
+    ] {
+        assert!(!gap(save.clone(), seen), "{seen}");
+        assert!(gap(save, unseen), "{unseen}");
     }
 }
 
@@ -2308,6 +2314,22 @@ fn final_fantasy_keeps_the_equipment_bonus_and_never_guesses_by_checksum() {
     assert_eq!(edited[0xA00 + 9..0xA00 + 13], [30, 0, 30, 0x40]);
     // One member only: the empty records and the guests are not offered.
     assert!(game.fields(&save).iter().all(|f| !f.id.contains(".1.")));
+    // A wounded member's HP is not given back by editing (the game showed
+    // HP 99 beside "Wounded" when it was).
+    let mut wounded = save.clone();
+    put(&mut wounded, 0xA00 + 9, &[0, 0]);
+    wounded[0xA00 + 0x14] = 0x80;
+    let fields = game.fields(&wounded);
+    let hp = fields.iter().find(|f| f.id == "file2.0.hp").unwrap();
+    assert_eq!(hp.kind, FieldKind::ReadOnly);
+    // Wounded with HP left is not something the game writes.
+    let mut both = save.clone();
+    both[0xA00 + 0x14] = 0x80;
+    let sum = both[0xA00..0xA00 + 0x9FE]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    put(&mut both, 0xA00 + 0x9FE, &sum.to_le_bytes());
+    assert!(matches!(game.probe(&both), Probe::Damaged { .. }));
     // A wrong checksum is not this game's, because nothing else names it.
     let mut broken = save.clone();
     broken[0xA00 + 0x300] = 1;

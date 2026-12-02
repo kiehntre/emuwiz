@@ -378,9 +378,54 @@ fn dkc_cleared<const AT: usize, const MAP: usize>(view: &mut [u8], base: usize) 
     dkc_rate(view, base);
 }
 
+const DKC_UNSEEN: &[&str] = &[
+    "file*.jungle-hijinxs",
+    "file*.ropey-rampage",
+    "file*.reptile-rumble",
+    "file*.coral-capers",
+    "file*.barrel-cannon-canyon",
+    "file*.very-gnawtys-lair",
+    "file*.winkys-walkway",
+    "file*.mine-cart-carnage",
+    "file*.bouncy-bonanza",
+    "file*.stop-go-station",
+    "file*.millstone-mayhem",
+    "file*.neckys-nuts",
+    "file*.vulture-culture",
+    "file*.tree-top-town",
+    "file*.forest-frenzy",
+    "file*.temple-tempest",
+    "file*.orang-utan-gang",
+    "file*.clam-city",
+    "file*.bumble-b-rumble",
+    "file*.snow-barrel-blast",
+    "file*.slipslide-ride",
+    "file*.ice-age-alley",
+    "file*.croctopus-chase",
+    "file*.torchlight-trouble",
+    "file*.rope-bridge-rumble",
+    "file*.really-gnawty-rampage",
+    "file*.oil-drum-alley",
+    "file*.trick-track-trek",
+    "file*.elevator-antics",
+    "file*.poison-pond",
+    "file*.mine-cart-madness",
+    "file*.blackout-basement",
+    "file*.boss-dumb-drum",
+    "file*.tanked-up-trouble",
+    "file*.manic-mincers",
+    "file*.misty-mine",
+    "file*.loppy-lights",
+    "file*.platform-perils",
+    "file*.neckys-revenge",
+    "file*.gang-plank-galleon",
+];
+
 pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
     partly: (&[], ""),
-    unseen: &["*.*"],
+    // A bonus room found was seen in the game (USA), with its completion
+    // count; clearing a level was not.
+    unseen: DKC_UNSEEN,
     info: FormatInfo {
         id: "snes-donkey-kong-country",
         game: "Donkey Kong Country",
@@ -805,7 +850,7 @@ pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
             ],
         ),
     ],
-    releases: &[untested(
+    releases: &[tested(
         "usa",
         "USA",
         Code::Snes(0xEF80),
@@ -853,8 +898,22 @@ fn ff6_sane(view: &[u8], slot: &Slot) -> bool {
                     && cap(0xB) <= 9999
                     && cap(0xF) <= 999
                     && U16.get(view, at + 9) <= cap(0xB)
+                    && (!ff6_wounded(view, at) || U16.get(view, at + 9) == 0)
                     && U16.get(view, at + 0xD) <= cap(0xF))
         })
+}
+
+/// Wounded (knocked out) is the top bit of the first status byte.
+fn ff6_wounded(view: &[u8], base: usize) -> bool {
+    view[base + 0x14] & 0x80 != 0
+}
+
+fn ff6_hp_limit(view: &[u8], base: usize) -> u64 {
+    if ff6_wounded(view, base) {
+        0
+    } else {
+        FF6_CAPACITY.get(view, base + 0xB)
+    }
 }
 
 fn ff6_within<const NOW: usize>(view: &mut [u8], base: usize) {
@@ -865,7 +924,8 @@ fn ff6_within<const NOW: usize>(view: &mut [u8], base: usize) {
 
 pub(super) static FINAL_FANTASY_VI: Definition = Definition {
     partly: (&[], ""),
-    unseen: &["*.*", "*.*.*"],
+    // Gil and HP capacity were seen in the game (USA) after an edit.
+    unseen: &["file*.*.hp", "file*.*.mp", "file*.*.max-mp"],
     info: FormatInfo {
         id: "snes-final-fantasy-vi",
         game: "Final Fantasy VI",
@@ -919,13 +979,8 @@ pub(super) static FINAL_FANTASY_VI: Definition = Definition {
                     Kind::Number(1, 9999),
                 )
                 .then(ff6_within::<9>),
-                item(
-                    "hp",
-                    "HP now",
-                    9,
-                    U16,
-                    Kind::Limited(0, |view, base| FF6_CAPACITY.get(view, base + 0xB)),
-                ),
+                // A wounded member has no HP until healed in the game.
+                item("hp", "HP now", 9, U16, Kind::Limited(1, ff6_hp_limit)),
                 item(
                     "max-mp",
                     "MP capacity",
@@ -944,7 +999,7 @@ pub(super) static FINAL_FANTASY_VI: Definition = Definition {
             ],
         },
     ],
-    releases: &[untested(
+    releases: &[tested(
         "usa",
         "USA (Final Fantasy III)",
         Code::Snes(0x5F32),
