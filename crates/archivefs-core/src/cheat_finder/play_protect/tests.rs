@@ -46,8 +46,7 @@ fn only_this_games_saves_and_states_are_found_flat_or_sorted() {
     ] {
         fs::write(&f, b"x").unwrap();
     }
-    std::os::unix::fs::symlink(d.saves.join("Sonic.srm"), d.saves.join("Sonic.rtc")).unwrap();
-    let got = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game);
+    let got = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).unwrap();
     assert_eq!(
         got,
         vec![
@@ -55,9 +54,39 @@ fn only_this_games_saves_and_states_are_found_flat_or_sorted() {
             d.states.join("Genesis Plus GX/Sonic.state.auto"),
             d.states.join("Genesis Plus GX/Sonic.state2"),
             d.states.join("Sonic.state"),
-        ],
-        "a link is never followed"
+        ]
     );
+}
+
+#[test]
+fn a_linked_or_unreadable_save_or_too_many_refuse_instead_of_leaving_one_out() {
+    let d = dirs();
+    let files = |d: &Dirs| save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game);
+    // Game.srm -> another file in the save folder: refused, never followed.
+    fs::write(d.saves.join("elsewhere.bin"), b"x").unwrap();
+    std::os::unix::fs::symlink(d.saves.join("elsewhere.bin"), d.saves.join("Sonic.srm")).unwrap();
+    let e = files(&d).unwrap_err();
+    assert!(e.contains("Sonic.srm") && e.contains("link"), "{e}");
+    fs::remove_file(d.saves.join("Sonic.srm")).unwrap();
+    // A folder named like a state is not a plain file either.
+    fs::create_dir(d.states.join("Sonic.state")).unwrap();
+    assert!(files(&d).unwrap_err().contains("not a plain file"));
+    fs::remove_dir(d.states.join("Sonic.state")).unwrap();
+    // More matches than are backed up: refused, not cut short.
+    for n in 0..=MAX_FILES {
+        let name = format!("Sonic.state{n}");
+        let dir = if n % 2 == 0 {
+            d.states.clone()
+        } else {
+            d.states.join("Genesis Plus GX")
+        };
+        if name.len() <= "Sonic.state".len() + 3 {
+            fs::write(dir.join(name), b"s").unwrap();
+        }
+    }
+    fs::write(d.states.join("Sonic.state.auto"), b"s").unwrap();
+    fs::write(d.states.join("Sonic.state"), b"s").unwrap();
+    assert!(files(&d).unwrap_err().contains("more than"));
 }
 
 /// No emulator running (a fake process table).
@@ -100,7 +129,7 @@ fn saves_and_states_become_pre_cheat_snapshots_and_an_unchanged_save_is_reused()
     let d = dirs();
     fs::write(d.saves.join("Sonic.srm"), b"battery save").unwrap();
     fs::write(d.states.join("Sonic.state"), b"a state").unwrap();
-    let files = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game);
+    let files = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).unwrap();
     let root = &d.backups;
     let p = |obs: &ProcScanQuiescence| {
         protect(
@@ -151,7 +180,7 @@ fn no_save_yet_is_nothing_to_protect_and_a_running_emulator_or_remote_save_refus
     let srm = d.saves.join("Sonic.srm");
     fs::write(&srm, b"battery save").unwrap();
     let e = protect(
-        &[srm.clone()],
+        std::slice::from_ref(&srm),
         SHA,
         None,
         &d.backups,
@@ -168,7 +197,7 @@ fn no_save_yet_is_nothing_to_protect_and_a_running_emulator_or_remote_save_refus
         fixed: Some(Mounts::parse(table.as_bytes())),
     };
     let e = protect(
-        &[srm.clone()],
+        std::slice::from_ref(&srm),
         SHA,
         None,
         &d.backups,

@@ -67,15 +67,19 @@ fn is_save_name(name: &str, stem: &str) -> bool {
 
 /// The save and state files RetroArch keeps for `content` under these
 /// folders: flat, in a folder named after the core (`core_library_name`), or
-/// in one named after the content's folder. Plain files only, sorted.
+/// in one named after the content's folder. Sorted.
+///
+/// Fails closed: a matching name that is a link or not a plain file, a folder
+/// that exists but cannot be read, or more than [`MAX_FILES`] matches is an
+/// error, so a launch with cheats never goes ahead with a save left out.
 pub fn save_files(
     save_dir: &Path,
     state_dir: &Path,
     core_library_name: &str,
     content: &Path,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     let Some(stem) = content.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
+        return Err(format!("{} has no usable file name", content.display()));
     };
     let content_folder = content
         .parent()
@@ -93,22 +97,37 @@ pub fn save_files(
             }
         }
         for dir in dirs {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{} could not be read: {e}", dir.display())),
             };
-            for e in entries.flatten() {
+            for entry in entries {
+                let e = entry.map_err(|e| format!("{} could not be read: {e}", dir.display()))?;
                 let name = e.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if is_save_name(name, stem)
-                    && e.file_type().is_ok_and(|t| t.is_file())
-                    && found.len() < MAX_FILES
-                {
-                    found.insert(e.path());
+                if !is_save_name(name, stem) {
+                    continue;
+                }
+                let kind = e
+                    .file_type()
+                    .map_err(|err| format!("{} could not be checked: {err}", e.path().display()))?;
+                if !kind.is_file() {
+                    return Err(format!(
+                        "{} is a link or not a plain file, so it cannot be backed up safely",
+                        e.path().display()
+                    ));
+                }
+                found.insert(e.path());
+                if found.len() > MAX_FILES {
+                    return Err(format!(
+                        "this game has more than {MAX_FILES} save and state files, more than EmuWiz backs up before cheats"
+                    ));
                 }
             }
         }
     }
-    found.into_iter().collect()
+    Ok(found.into_iter().collect())
 }
 
 /// The kind of save a file is, for its snapshot.

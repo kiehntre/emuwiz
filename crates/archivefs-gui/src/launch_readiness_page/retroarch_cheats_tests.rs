@@ -962,3 +962,22 @@ fn when_the_saves_cannot_be_kept_the_game_is_not_started_with_cheats() {
     assert!(!world.root.join("snapshots").exists());
     assert_eq!(fs::read(&save).unwrap(), b"hard mode, level 4");
 }
+
+#[test]
+fn a_linked_save_is_not_left_out_and_the_game_is_not_started_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let real = world.root.join("saves/other.bin");
+    fs::write(&real, b"hard mode, level 4").unwrap();
+    symlink(&real, world.root.join("saves/game.srm")).unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let closed = processes(&world, "proc-closed", "bash");
+    let error = launch_protecting(&world, &choice, &closed)
+        .err()
+        .expect("must be refused");
+    assert!(
+        error.contains(super::retroarch_cheats::PROTECTION_FAILED) && error.contains("link"),
+        "{error}"
+    );
+    assert!(!world.args().exists(), "RetroArch must not have started");
+    assert_eq!(fs::read(&real).unwrap(), b"hard mode, level 4");
+}

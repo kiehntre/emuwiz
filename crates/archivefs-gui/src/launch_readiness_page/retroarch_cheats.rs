@@ -544,16 +544,27 @@ pub(super) fn protect_saves_in(
         states,
         core_library_name,
         &request.selected_content_path,
-    );
+    )
+    .map_err(protection_failed)?;
     for f in play_protect::save_files(
         saves,
         states,
         core_library_name,
         &command.selection.content_path,
-    ) {
+    )
+    .map_err(protection_failed)?
+    {
         if !files.contains(&f) {
             files.push(f);
         }
+    }
+    // Both names together may match more than are backed up: refused, never
+    // cut short.
+    if files.len() > play_protect::MAX_FILES {
+        return Err(protection_failed(format!(
+            "this game has more than {} save and state files, more than EmuWiz backs up before cheats",
+            play_protect::MAX_FILES
+        )));
     }
     // The game's own verified identity: the cartridge file's SHA-256, as the
     // Saves page ties RetroArch saves to games.
