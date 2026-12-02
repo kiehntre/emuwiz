@@ -33,7 +33,9 @@
 //!   returned as verified, and both are listed in [`GameIdentityView::conflicts`].
 //!   Candidate, filename-only and other unverified evidence is never included.
 
-use crate::dat::library_identity_summary::{DatProvenanceFreshness, LibraryDatIdentitySummary};
+use crate::dat::library_identity_summary::{
+    DatProvenanceFreshness, LibraryDatIdentitySummary, PersistedLibraryDatIdentity,
+};
 use crate::game_identity::{GameIdentityReport, IdentityConfidence, IdentityKind, IdentityStatus};
 use crate::verified_identity_cache::{IdentityFactFreshness, PersistedIdentityFact};
 
@@ -70,6 +72,41 @@ pub struct ViewDatMatch {
     pub rom_name: Option<String>,
     pub region: Option<String>,
     pub revision: Option<String>,
+    /// The `(algorithm, value)` this match was made on, as the audit recorded
+    /// it. Lookup input only.
+    pub matched_hash: Option<(String, String)>,
+}
+
+/// What a set of lookup hashes describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupScope {
+    /// The whole file.
+    WholeFile,
+    /// One member inside an archive (the archive's own hashes differ).
+    ArchiveMember { member_name: String },
+}
+
+/// Hashes to look a game up by in another catalogue. Lookup input only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupHashes {
+    /// `(algorithm, lower-case hex)` pairs, e.g. `("SHA-1", "...")`.
+    pub checksums: Vec<(String, String)>,
+    /// The size these checksums describe: the whole file's audited size.
+    /// `None` for an archive member (the saved entry records no member size,
+    /// and the archive's own size is never offered).
+    pub size_bytes: Option<u64>,
+    pub scope: LookupScope,
+}
+
+impl LookupHashes {
+    /// The value for one algorithm (`"CRC32"`, `"MD5"`, `"SHA-1"`,
+    /// `"SHA-256"`), compared without case.
+    pub fn value(&self, algorithm: &str) -> Option<&str> {
+        self.checksums
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(algorithm))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Two verified values that disagree for one kind.
@@ -85,6 +122,9 @@ pub struct GameIdentityView {
     pub facts: Vec<ViewFact>,
     pub dat_matches: Vec<ViewDatMatch>,
     pub conflicts: Vec<ViewConflict>,
+    /// Hashes recorded by a current, verified DAT match, for lookups in other
+    /// catalogues (for example RomM by hash). See [`Self::lookup_hashes`].
+    lookup: Option<LookupHashes>,
 }
 
 impl GameIdentityView {
@@ -184,6 +224,11 @@ impl GameIdentityView {
                 rom_name: summary.canonical.canonical_rom_name.clone(),
                 region: summary.canonical.region.clone(),
                 revision: summary.canonical.revision.clone(),
+                matched_hash: summary
+                    .hash_evidence
+                    .matched_algorithm
+                    .clone()
+                    .zip(summary.hash_evidence.matched_value.clone()),
             })
             .collect();
 
@@ -191,6 +236,7 @@ impl GameIdentityView {
             facts,
             dat_matches,
             conflicts,
+            lookup: None,
         }
     }
 
@@ -208,6 +254,78 @@ impl GameIdentityView {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Attaches lookup hashes from the first saved DAT row whose summary is
+    /// a current, verified single match. Each pair is that row's summary and
+    /// the persisted row itself.
+    ///
+    /// The matched DAT entry's own checksums are used (they describe the
+    /// game, also when it sits inside an archive). The audited hashes are
+    /// used only for a whole file with no entry checksums: for an archive
+    /// member they are the archive's, not the game's, and are never offered.
+    /// A stale, unknown, probable or ambiguous match attaches nothing.
+    pub fn with_lookup_hashes(
+        mut self,
+        saved: &[(LibraryDatIdentitySummary, PersistedLibraryDatIdentity)],
+    ) -> Self {
+        self.lookup = saved.iter().find_map(|(summary, row)| {
+            if !summary.is_verified()
+                || summary.provenance_freshness != DatProvenanceFreshness::Current
+            {
+                return None;
+            }
+            let scope = match &row.archive_member {
+                Some(member) => LookupScope::ArchiveMember {
+                    member_name: member.member_name.clone(),
+                },
+                None => LookupScope::WholeFile,
+            };
+            let entry = match row.matched_entries.as_slice() {
+                [entry] if !entry.checksums.is_empty() => Some(entry.checksums.clone()),
+                _ => None,
+            };
+            let checksums = match (entry, &scope) {
+                (Some(checksums), _) => checksums,
+                (None, LookupScope::WholeFile) => {
+                    let audited = &row.audited_hashes;
+                    [
+                        ("CRC32", &audited.crc32),
+                        ("MD5", &audited.md5),
+                        ("SHA-1", &audited.sha1),
+                        ("SHA-256", &audited.sha256),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .as_deref()
+                            .map(|value| (name.to_string(), value.to_ascii_lowercase()))
+                    })
+                    .collect()
+                }
+                (None, LookupScope::ArchiveMember { .. }) => return None,
+            };
+            let size_bytes = match scope {
+                LookupScope::WholeFile => row.audited_hashes.size_bytes,
+                LookupScope::ArchiveMember { .. } => None,
+            };
+            (!checksums.is_empty()).then_some(LookupHashes {
+                checksums,
+                size_bytes,
+                scope,
+            })
+        });
+        self
+    }
+
+    /// Hashes to look this game up by in another catalogue (RomM by hash),
+    /// with what they describe.
+    ///
+    /// **Lookup input only.** They come from a current, verified DAT match;
+    /// they are never proof of identity, never an authorization, and nothing
+    /// may be written or launched because a lookup by them found something.
+    pub fn lookup_hashes(&self) -> Option<&LookupHashes> {
+        self.lookup.as_ref()
     }
 
     /// Reads the cached verified facts for one archive and builds the view.
