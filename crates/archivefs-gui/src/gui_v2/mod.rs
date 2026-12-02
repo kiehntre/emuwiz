@@ -51,6 +51,7 @@ mod hasheous_check;
 mod hdf_contents;
 mod hex_view;
 mod hex_workshop;
+mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_retroarch_cheats;
