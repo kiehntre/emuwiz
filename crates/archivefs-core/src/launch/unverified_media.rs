@@ -573,6 +573,7 @@ pub fn platform_media_key_of_open_file(
     if !platform_lists_extension(platform_id, extension)
         && !crate::archive_mount_stage::is_archive_mount_request(path, platform_id)
         && !crate::zip_cartridge_stage::is_computer_archive(path, platform_id)
+        && !super::beebjit::is_zipped_disc(path, platform_id)
     {
         return None;
     }

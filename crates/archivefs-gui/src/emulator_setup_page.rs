@@ -141,6 +141,7 @@ fn adapter_name(adapter_id: &str) -> &'static str {
         "melonds" => "melonDS",
         "desmume" => "DeSmuME",
         "hatari" => "Hatari",
+        "beebjit" => "beebjit",
         "mgba" => "mGBA",
         "mesen" => "Mesen 2",
         "snes9x" => "Snes9x",

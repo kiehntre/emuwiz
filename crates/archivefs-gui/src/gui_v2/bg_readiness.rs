@@ -41,7 +41,7 @@ pub(super) const MAX_CANDIDATES: usize = 24;
 /// (VICE), Wii U (Cemu), Atari ST (Hatari), NES (Mesen), PS4 (shadPS4): their
 /// own environment data in the snapshot. Dragon/CoCo cassette is NOT skipped:
 /// its check needs only the file path, so the worker runs it itself.
-const SELECTION_BOUND_PLATFORMS: [(&str, &str); 8] = [
+const SELECTION_BOUND_PLATFORMS: [(&str, &str); 9] = [
     ("Dreamcast", "Flycast GDI context"),
     ("Commodore 64", "VICE context"),
     ("WiiU", "Cemu context and inspection"),
@@ -49,6 +49,7 @@ const SELECTION_BOUND_PLATFORMS: [(&str, &str); 8] = [
     ("AtariST", "Hatari snapshot"),
     ("Atari ST", "Hatari snapshot"),
     ("NES", "Mesen snapshot"),
+    ("BBC Micro", "beebjit snapshot"),
     ("PS4", "shadPS4 snapshot"),
 ];
 
