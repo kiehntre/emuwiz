@@ -283,7 +283,7 @@ const fn ram_profile(
         },
         notes: &[
             "Work RAM only, as RetroArch reports it for the running game (RetroArch 1.21.0).",
-            "Values change one byte at a time, in plain cartridges only.",
+            "Values change as 8-, 16- or 32-bit numbers where the machine allows, in plain cartridges only.",
             "If RetroArch restarts the game or sets up its memory again at the very moment of a change, one byte may land in the restarted game. The session's saves are copies; yours are not touched.",
         ],
     }

@@ -91,16 +91,17 @@ pub enum Command {
     Quit,
     // ---- Phase 2 W2: the workshop (Fuse 48K only; every write passes the
     // session binding, the identity pre-check and the read-back). ----
-    /// `set <address> <value> [u8|u16]`: one set-once write, paused.
+    /// `set <address> <value> [u8|u16|u32]`: one set-once write, paused.
+    /// `width` is 1, 2 or 4 bytes.
     SetValue {
         address: u32,
-        value: u16,
-        wide: bool,
+        value: u32,
+        width: u8,
     },
-    /// `read <address> [u8|u16]`: read the value again (reads only).
+    /// `read <address> [u8|u16|u32]`: read the value again (reads only).
     ReadAt {
         address: u32,
-        wide: bool,
+        width: u8,
     },
     /// `restore <address>`: write back the value recorded before this
     /// session's first change there.
@@ -123,11 +124,11 @@ pub enum Command {
         name: Name,
     },
     // ---- Phase 2 W3: holding a value (best effort, while the game runs). ----
-    /// `freeze <address> <value> [u8|u16]`: hold a place at a value.
+    /// `freeze <address> <value> [u8|u16|u32]`: hold a place at a value.
     Freeze {
         address: u32,
-        value: u16,
-        wide: bool,
+        value: u32,
+        width: u8,
     },
     /// `unfreeze <address>|all`: stop holding (`None`: every place).
     Unfreeze {
@@ -624,21 +625,34 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         problem,
     };
     let address = |w: &str| parse_address(w).map_err(usage_err);
-    // The width: given, else the search's type (u16 for a u16 search).
-    let wide = |given: Option<&&str>| -> Result<bool, ParseError> {
+    // The width in bytes: given, else the search's type (u16/u32 for a
+    // u16/u32 search). Whether the machine changes that width is the
+    // gate's decision.
+    let width = |given: Option<&&str>| -> Result<u8, ParseError> {
         match given.map(|w| w.to_ascii_lowercase()) {
-            Some(w) if w == "u8" => Ok(false),
-            Some(w) if w == "u16" => Ok(true),
-            Some(w) => Err(usage_err(format!("{w}: only u8 or u16 can be changed"))),
-            None => Ok(matches!(ty, Some(ValueType::U16))),
+            Some(w) if w == "u8" => Ok(1),
+            Some(w) if w == "u16" => Ok(2),
+            Some(w) if w == "u32" => Ok(4),
+            Some(w) => Err(usage_err(format!(
+                "{w}: only u8, u16 or u32 can be changed"
+            ))),
+            None => Ok(match ty {
+                Some(ValueType::U16) => 2,
+                Some(ValueType::U32) => 4,
+                _ => 1,
+            }),
         }
     };
     Ok(match (word, rest) {
         (w @ ("set" | "freeze"), [a, n, more @ ..]) if more.len() <= 1 => {
-            let wide = wide(more.first())?;
-            let max = if wide { 0xffff } else { 0xff };
+            let width = width(more.first())?;
+            let max: u32 = match width {
+                1 => 0xff,
+                2 => 0xffff,
+                _ => u32::MAX,
+            };
             let value = match n.parse::<u32>() {
-                Ok(v) if v <= max => v as u16,
+                Ok(v) if v <= max => v,
                 _ => {
                     return Err(usage_err(format!(
                         "n must be a whole number from 0 to {max}"
@@ -650,13 +664,13 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
                 Command::SetValue {
                     address,
                     value,
-                    wide,
+                    width,
                 }
             } else {
                 Command::Freeze {
                     address,
                     value,
-                    wide,
+                    width,
                 }
             }
         }
@@ -666,7 +680,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         },
         ("read", [a, more @ ..]) if more.len() <= 1 => Command::ReadAt {
             address: address(a)?,
-            wide: wide(more.first())?,
+            width: width(more.first())?,
         },
         ("restore", [a]) => Command::RestoreOriginal {
             address: address(a)?,
@@ -1012,7 +1026,7 @@ mod tests {
             Command::SetValue {
                 address: 0x85cc,
                 value: 2,
-                wide: false
+                width: 1
             }
         );
         assert_eq!(
@@ -1020,7 +1034,7 @@ mod tests {
             Command::SetValue {
                 address: 0x8000,
                 value: 513,
-                wide: true
+                width: 2
             }
         );
         assert_eq!(
@@ -1028,16 +1042,35 @@ mod tests {
             Command::SetValue {
                 address: 0x5c78,
                 value: 7,
-                wide: true
+                width: 2
             }
         );
         assert_eq!(
             one("read 85cc", None),
             Command::ReadAt {
                 address: 0x85cc,
-                wide: false
+                width: 1
             }
         );
+        // CALIBURN: 32-bit values, typed or from a u32 search.
+        assert_eq!(
+            one("set 0213abcc 99999 u32", None),
+            Command::SetValue {
+                address: 0x0213_abcc,
+                value: 99_999,
+                width: 4
+            }
+        );
+        assert_eq!(
+            one("read 0208b360", Some(ValueType::U32)),
+            Command::ReadAt {
+                address: 0x0208_b360,
+                width: 4
+            }
+        );
+        assert!(parse_line("set 85cc 4294967296 u32", None).is_err());
+        assert!(parse_line("set 85cc 65536 u16", None).is_err());
+        assert!(parse_line("read 85cc u64", None).is_err());
         assert_eq!(
             one("restore 85CC", None),
             Command::RestoreOriginal { address: 0x85cc }
@@ -1121,7 +1154,7 @@ mod tests {
             Command::Freeze {
                 address: 0x85cc,
                 value: 7,
-                wide: false
+                width: 1
             }
         );
         assert_eq!(
@@ -1129,7 +1162,7 @@ mod tests {
             Command::Freeze {
                 address: 0x8000,
                 value: 513,
-                wide: true
+                width: 2
             }
         );
         assert!(parse_line("freeze 85cc 300 u8", None).is_err());

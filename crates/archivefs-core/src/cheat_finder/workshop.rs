@@ -458,10 +458,18 @@ impl Workshop {
         };
         let mut reply = self.run_translated(session, &cmd)?;
         if published::for_profile(self.profile_id).is_some() {
-            let at = if matches!(cmd, Command::Saved) {
+            // Replies about saved cheats name every change of each one.
+            let at = if matches!(
+                cmd,
+                Command::Saved | Command::Apply(_) | Command::ApplyPicked | Command::Reverify(_)
+            ) {
                 self.store()
                     .and_then(|(s, k)| s.list(&k))
-                    .map(|cs| cs.iter().map(|c| c.address).collect())
+                    .map(|cs| {
+                        cs.iter()
+                            .flat_map(|c| c.ops().into_iter().map(|o| o.address))
+                            .collect()
+                    })
                     .unwrap_or_default()
             } else {
                 shown_at
@@ -471,21 +479,34 @@ impl Workshop {
         Ok(reply)
     }
 
+    /// A typed value of `width` bytes in this machine's byte order.
+    fn typed(&self, value: u32, width: u8) -> Option<Value> {
+        let ty = match (width, self.order) {
+            (1, _) => "u8",
+            (2, Order::Little) => "u16le",
+            (2, Order::Big) => "u16be",
+            (4, Order::Little) => "u32le",
+            (4, Order::Big) => "u32be",
+            _ => return None,
+        };
+        stored_value(ty, value)
+    }
+
     fn translated(&self, cmd: Command) -> Command {
         let t = |a: u32| published::to_internal(self.profile_id, a);
         match cmd {
             Command::SetValue {
                 address,
                 value,
-                wide,
+                width,
             } => Command::SetValue {
                 address: t(address),
                 value,
-                wide,
+                width,
             },
-            Command::ReadAt { address, wide } => Command::ReadAt {
+            Command::ReadAt { address, width } => Command::ReadAt {
                 address: t(address),
-                wide,
+                width,
             },
             Command::RestoreOriginal { address } => Command::RestoreOriginal {
                 address: t(address),
@@ -501,11 +522,11 @@ impl Workshop {
             Command::Freeze {
                 address,
                 value,
-                wide,
+                width,
             } => Command::Freeze {
                 address: t(address),
                 value,
-                wide,
+                width,
             },
             Command::Unfreeze { address } => Command::Unfreeze {
                 address: address.map(t),
@@ -523,19 +544,12 @@ impl Workshop {
             Command::SetValue {
                 address,
                 value,
-                wide,
-            } => {
-                let v = if wide {
-                    Value::U16 {
-                        value,
-                        order: self.order,
-                    }
-                } else {
-                    Value::U8(value as u8)
-                };
-                self.set(session, address, v, "set")
-            }
-            Command::ReadAt { address, wide } => self.read(session, address, wide),
+                width,
+            } => match self.typed(value, width) {
+                Some(v) => self.set(session, address, v, "set"),
+                None => refused("set", "the value does not fit its width"),
+            },
+            Command::ReadAt { address, width } => self.read(session, address, width),
             Command::RestoreOriginal { address } => self.restore(session, address),
             Command::UndoWrite => self.undo_write(session),
             Command::Writes => Ok(self.writes()),
@@ -556,18 +570,11 @@ impl Workshop {
             Command::Freeze {
                 address,
                 value,
-                wide,
-            } => {
-                let v = if wide {
-                    Value::U16 {
-                        value,
-                        order: self.order,
-                    }
-                } else {
-                    Value::U8(value as u8)
-                };
-                self.freeze(session, address, v, "freeze")
-            }
+                width,
+            } => match self.typed(value, width) {
+                Some(v) => self.freeze(session, address, v, "freeze"),
+                None => refused("freeze", "the value does not fit its width"),
+            },
             Command::Unfreeze { address } => self.unfreeze(session, address),
             Command::SaveState => self.save_state(session),
             Command::RestoreState => self.restore_state(session),
@@ -735,9 +742,9 @@ impl Workshop {
         &mut self,
         session: &mut FinderSession,
         address: u32,
-        wide: bool,
+        width: u8,
     ) -> Result<Reply, String> {
-        let len = if wide { 2 } else { 1 };
+        let len = usize::from(width);
         match session.backend().read(u64::from(address), len) {
             Ok(r) if r.bytes.len() == len => {
                 let v = shown(self.order, &r.bytes);
@@ -3809,6 +3816,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0x33_B21D, "u8", 0x63), (0x33_B21E, "u16be", 0x0880)]
         );
+        // The saved list names every change by its GameShark address too.
+        let at: Vec<u32> = two.ops().iter().map(|o| o.address).collect();
+        let listed = relabel(&w.saved().unwrap().text, w.profile_id, &at);
+        assert!(
+            listed.contains("0x33b21e (GameShark 8033B21E) to 2176"),
+            "{listed}"
+        );
         let r = w.code("D033AFA1 0020 8033B21D 0063", None).unwrap();
         assert_eq!(r.json["written"], false);
         assert!(r.text.contains("condition"), "{}", r.text);
@@ -3829,7 +3843,7 @@ mod tests {
             match w.translated(Command::SetValue {
                 address: typed,
                 value: 99,
-                wide: false,
+                width: 1,
             }) {
                 Command::SetValue { address, .. } => assert_eq!(address, 0x33_B21D),
                 other => panic!("{other:?}"),
