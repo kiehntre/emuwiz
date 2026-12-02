@@ -191,9 +191,9 @@ pub fn download_mod_payload(
                 sha256: sha256.clone(),
                 provenance: ModDownloadProvenance {
                     provider: request.policy_input.provider.clone(),
-                    original_url: request.policy_input.payload_url.clone(),
-                    final_url,
-                    redirect_chain: redirects,
+                    original_url: without_secrets(&request.policy_input.payload_url),
+                    final_url: without_secrets(&final_url),
+                    redirect_chain: redirects.iter().map(|url| without_secrets(url)).collect(),
                     payload_hosts: hosts,
                     retrieved_at_unix_secs: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -213,6 +213,29 @@ pub fn download_mod_payload(
             let _ = fs::remove_file(&temporary);
             Err(error)
         }
+    }
+}
+
+/// An address fit to keep or show: a site may send a download to a temporary
+/// signed address, whose query is a credential.
+pub fn without_secrets(url: &str) -> String {
+    let Ok(mut url) = Url::parse(url) else {
+        return String::new();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    // Refused only for addresses that cannot hold them.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
+/// A library's error text, unless it may quote the address it was given.
+fn without_addresses(error: &str) -> String {
+    if error.contains("://") || error.contains('?') {
+        "the connection failed".into()
+    } else {
+        error.into()
     }
 }
 
@@ -510,7 +533,7 @@ where
             .map_err(|error| match error {
                 ureq::Error::Timeout(_) => ModDownloadFailure::Timeout,
                 ureq::Error::Tls(error) => ModDownloadFailure::Tls(error.to_string()),
-                other => ModDownloadFailure::Transport(other.to_string()),
+                other => ModDownloadFailure::Transport(without_addresses(&other.to_string())),
             })?;
         let content_length = response
             .headers()
@@ -630,6 +653,40 @@ mod tests {
             staging_root: root.join("stage"),
             cache_root: root.join("cache"),
         }
+    }
+
+    #[test]
+    fn temporary_addresses_are_stripped_from_provenance_and_errors() {
+        let kept = without_secrets("https://me:pw@files.example.test/a.nes?sig=x&jwt=y#z");
+        assert_eq!(kept, "https://files.example.test/a.nes");
+        assert_eq!(without_secrets("not an address?sig=x"), "");
+        for quoted in ["bad uri: https://h/a?sig=x", "bad uri: /a?sig=x"] {
+            assert!(!without_addresses(quoted).contains("sig"), "{quoted}");
+        }
+        assert_eq!(without_addresses("host not found"), "host not found");
+
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("stage")).unwrap();
+        let signed = "https://mods.example.test/b.zip?sig=NOT-A-REAL-ONE#z";
+        let reply = |status, location: Option<&str>| {
+            Ok(ModDownloadResponse {
+                status,
+                content_length: None,
+                location: location.map(str::to_owned),
+                body: Box::new(Cursor::new(b"payload".to_vec())),
+            })
+        };
+        let backend = FakeBackend(Mutex::new(VecDeque::from([
+            reply(302, Some(signed)),
+            reply(200, None),
+        ])));
+        let result = download_mod_payload(&request(root.path(), None), &backend).unwrap();
+        assert_eq!(
+            result.provenance.final_url,
+            "https://mods.example.test/b.zip"
+        );
+        assert_eq!(result.provenance.redirect_chain.len(), 1);
+        assert!(!format!("{:?}", result.provenance).contains("NOT-A-REAL"));
     }
 
     #[test]
