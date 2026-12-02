@@ -120,6 +120,10 @@ pub struct Workshop {
     /// person), with its id. Only an explicit Yes there, under the usual
     /// rules (a freeze must have been put back), verifies it.
     trying: BTreeMap<u32, String>,
+    /// CALIBURN: every place of the cheat being tried at a first address
+    /// (a multi-line code), so its confirmation counts the game's attempts
+    /// on any of them (Codex review of #633).
+    trying_places: BTreeMap<u32, Vec<u32>>,
     /// W5: the game library folders an export must stay out of (the scan
     /// configuration and the library database; failing to read either
     /// refuses the export).
@@ -497,6 +501,11 @@ fn take_back(
 
 /// The byte order 16- and 32-bit values use on this machine (Big for the
 /// N64 and Mega Drive); little-endian where the profile says nothing.
+/// Every place a saved cheat changes, first one first.
+fn places_of(c: &SavedCheat) -> Vec<u32> {
+    c.ops().iter().map(|o| o.address).collect()
+}
+
 fn machine_order(profile_id: &str) -> Option<Order> {
     super::profiles::by_id(profile_id).and_then(|p| Order::from_memscan(p.byte_order.0))
 }
@@ -649,6 +658,7 @@ impl Workshop {
             last_sample: None,
             state_unknown: false,
             trying: BTreeMap::new(),
+            trying_places: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
             retroarch: native_export::discover_target,
             retroarch_idle: super::running_guard::retroarch_idle,
@@ -1870,12 +1880,24 @@ impl Workshop {
         )
     }
 
+    /// How often the game tried to change what is held at `address`: for a
+    /// saved cheat being tried there, over every place it holds (a
+    /// multi-line code whose first place the game never touches is still
+    /// confirmed by the others); otherwise at that place only.
+    fn tried_at(&self, address: u32) -> u64 {
+        let one = |a: &u32| self.put_back.get(a).copied().unwrap_or(0);
+        match self.trying_places.get(&address) {
+            Some(places) if self.trying.contains_key(&address) => places.iter().map(one).sum(),
+            _ => one(&address),
+        }
+    }
+
     /// W3, design rev 3 §8: a freeze has its own question, "Did the value
     /// stay fixed when the game tried to change it?". Yes is taken only
     /// once the game did try: a tick found another value there and put the
     /// held one back. Only that Yes enables Save.
     fn record_freeze_seen(&mut self, address: u32, seen: Seen) -> Result<Reply, String> {
-        let tried = self.put_back.get(&address).copied().unwrap_or(0);
+        let tried = self.tried_at(address);
         if seen == Seen::Yes && tried == 0 {
             return refused(
                 "seen",
@@ -2139,6 +2161,7 @@ impl Workshop {
         if reply.json["written"] == true {
             if c.stage == Stage::Imported {
                 self.trying.insert(c.address, c.id.clone());
+                self.trying_places.insert(c.address, places_of(c));
                 self.reverifying.remove(&c.id);
                 let ask = if c.kind == KIND_FREEZE {
                     "Play on until the game would change it (lose a life, say), then answer \
@@ -2497,6 +2520,7 @@ impl Workshop {
         let mut reply = self.put_cheat(session, &c, "reverify")?;
         if reply.json["written"] == true {
             self.trying.insert(c.address, c.id.clone());
+            self.trying_places.insert(c.address, places_of(&c));
             self.reverifying.insert(c.id.clone());
             let ask = if c.kind == KIND_FREEZE {
                 "Play on until the game would change it (lose a life, say), then answer whether \
@@ -3394,6 +3418,7 @@ mod tests {
             last_sample: None,
             state_unknown: false,
             trying: BTreeMap::new(),
+            trying_places: BTreeMap::new(),
             library_roots: no_library,
             retroarch: no_retroarch,
             retroarch_idle: |_| Ok(()),
@@ -4261,6 +4286,51 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    /// Codex review of #633: a held multi-line code whose first place
+    /// stays constant while the game fights a later one is confirmed by
+    /// that later place; the game trying nowhere still refuses the yes.
+    #[test]
+    fn a_held_multi_line_cheat_is_confirmed_by_any_of_its_places() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        let c = SavedCheat {
+            id: SavedCheat::new_id().unwrap(),
+            name: "Two".into(),
+            stage: Stage::Imported,
+            evidence: String::new(),
+            profile: w.profile_id.into(),
+            region: String::new(),
+            address: 0x5000,
+            ty: "u8".into(),
+            value: 9,
+            kind: KIND_FREEZE.into(),
+            enabled: false,
+            core_sha256: String::new(),
+            saved_at: 0,
+            carried: None,
+            also_verified: Vec::new(),
+            more: vec![cheat_store::Op {
+                address: 0x5010,
+                ty: "u8".into(),
+                value: 3,
+            }],
+        };
+        w.trying.insert(c.address, c.id.clone());
+        w.trying_places.insert(c.address, places_of(&c));
+        // Nobody tried: no confirmation.
+        assert_eq!(w.tried_at(0x5000), 0);
+        let r = w.record_freeze_seen(0x5000, Seen::Yes).unwrap();
+        assert_eq!(r.json["written"], false, "{}", r.text);
+        // The game fights only the second place: counted for the cheat.
+        w.put_back.insert(0x5010, 3);
+        assert_eq!(w.tried_at(0x5000), 3);
+        // A place not being tried as a cheat counts only itself.
+        w.put_back.insert(0x6000, 1);
+        assert_eq!(w.tried_at(0x6000), 1);
+        w.trying.clear();
+        assert_eq!(w.tried_at(0x5000), 0, "no longer being tried");
     }
 
     #[test]
