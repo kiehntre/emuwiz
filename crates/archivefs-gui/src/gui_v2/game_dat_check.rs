@@ -363,7 +363,7 @@ impl State {
                     // A disc is more than the sheet that was read.
                     let disc = path
                         .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cue"));
+                        .is_some_and(|e| ["cue", "gdi"].iter().any(|d| e.eq_ignore_ascii_case(d)));
                     if !disc && session_read(&path).is_some() {
                         super::library::VERIFIED_THIS_SESSION
                     } else {

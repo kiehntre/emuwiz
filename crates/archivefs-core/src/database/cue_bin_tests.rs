@@ -189,8 +189,10 @@ fn a_playstation_cue_bin_disc_is_one_library_entry_and_other_platforms_are_uncha
     let entry = &lib.database.load_archives().unwrap()[0];
     assert_eq!(entry.platform.as_deref(), Some("PSX"));
 
-    let saturn = library("saturn", &[("Orbit (USA)", &game)], &[&game]);
-    assert!(saturn.rows().is_empty(), "{:?}", saturn.rows());
+    // A system whose loose sheets are not listed (disc_sheet_tests covers
+    // the ones that are).
+    let other = library("3do", &[("Orbit (USA)", &game)], &[&game]);
+    assert!(other.rows().is_empty(), "{:?}", other.rows());
 
     // An incomplete PlayStation sheet is not an entry, and its tracks never
     // are. (A sheet that becomes incomplete after it was catalogued keeps its
