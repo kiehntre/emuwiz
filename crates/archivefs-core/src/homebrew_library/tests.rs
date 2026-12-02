@@ -274,8 +274,11 @@ fn a_temporary_signed_address_is_never_kept_or_shown() {
         holds(&root, "files.example.test"),
         "the search reads the receipt"
     );
-    for secret in ["NOT-A-REAL", "sig=", "jwt="] {
-        assert!(!holds(&root, secret), "{secret}");
+    for (case, marker) in ["NOT-A-REAL", "sig=", "jwt="].into_iter().enumerate() {
+        assert!(
+            !holds(&root, marker),
+            "a signed-address marker was stored (case {case})"
+        );
     }
 }
 
