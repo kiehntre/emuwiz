@@ -2153,3 +2153,198 @@ fn decimal_numbers_keep_their_digits() {
     bytes[1] = 0xA0;
     assert!(!definition::bcd(2).digits(&bytes, 1));
 }
+
+// --- Donkey Kong Country, Final Fantasy VI, Aria of Sorrow, Link's Awakening -
+
+fn kong() -> Vec<u8> {
+    let mut save = vec![0u8; 0x800];
+    put(&mut save, 0x2A8 + 0xC, b"ARER");
+    save[0x2A8 + 0x2E] = 0x03; // cleared, one bonus room
+    save[0x2A8 + 0x16] = 2;
+    settle(&games_snes::DONKEY_KONG_COUNTRY, save)
+}
+
+fn fantasy() -> Vec<u8> {
+    let mut save = vec![0u8; 0x2000];
+    for who in 0..16usize {
+        save[0xA00 + who * 0x25] = 0xFF;
+    }
+    save[0xA00] = 0;
+    save[0xA00 + 8] = 4;
+    // 77 of capacity, with an equipment bonus in the top bits.
+    put(&mut save, 0xA00 + 9, &[40, 0, 77, 0x40, 10, 0, 29, 0]);
+    put(&mut save, 0xA00 + 0x260, &[0x88, 0x0E, 0]);
+    // The game finds a file by its checksum, so it is written here.
+    let sum = save[0xA00..0xA00 + 0x9FE]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    put(&mut save, 0xA00 + 0x9FE, &sum.to_le_bytes());
+    save
+}
+
+fn aria() -> Vec<u8> {
+    let mut save = vec![0u8; 0x8000];
+    put(&mut save, 0, b"CASTLEVANIA2-010");
+    let at = 0x8F8;
+    save[at + 0x2D] = 1;
+    save[at + 0x1AC] = 1;
+    put(&mut save, at + 0x2E, &[0x40, 1, 80, 0, 0x40, 1, 80, 0]);
+    save
+}
+
+fn awakening(size: usize, stride: usize) -> Vec<u8> {
+    let mut save = vec![0u8; size];
+    for file in 0..3 {
+        put(&mut save, file * stride + 0x100, &[1, 3, 5, 7, 9]);
+    }
+    put(&mut save, stride + 0x45F, &[24, 3]);
+    save
+}
+
+/// The definitions added in stage 2, with a save each.
+fn stage2() -> Vec<(&'static definition::Definition, Vec<u8>)> {
+    vec![
+        (&games_gb::ORACLE_OF_AGES, ages()),
+        (&games_gb::ORACLE_OF_SEASONS, seasons()),
+        (&games_snes::DONKEY_KONG_COUNTRY, kong()),
+        (&games_snes::FINAL_FANTASY_VI, fantasy()),
+        (&games_gba::ARIA_OF_SORROW, aria()),
+        (&games_gb::LINKS_AWAKENING, awakening(0x2000, 0x385)),
+        (&games_gb::LINKS_AWAKENING_DX, awakening(0x8000, 0x3AD)),
+    ]
+}
+
+#[test]
+fn stage_2_saves_are_recognised_as_one_game_and_only_shown() {
+    for (game, save) in stage2() {
+        let id = game.info().id;
+        let document = SaveDocument::open(save.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(document.info().id, id);
+        assert!(!document.fields().is_empty(), "{id}");
+        for release in document.releases() {
+            let standing = opened_as(save.clone(), release.id);
+            assert!(!standing.can_edit && standing.values_known, "{id}");
+        }
+        for field in document.fields() {
+            assert!(document.gap(&field.id).is_some(), "{id}: {}", field.id);
+        }
+    }
+}
+
+#[test]
+fn stage_2_fields_round_trip_at_their_limits_and_leave_a_valid_save() {
+    for (game, save) in stage2() {
+        for field in game.fields(&save) {
+            let values: Vec<Value> = match &field.kind {
+                FieldKind::Number { min, max } => vec![number(*min), number(*max)],
+                FieldKind::Choice(options) => options.iter().map(|o| number(o.0)).collect(),
+                FieldKind::Toggle => vec![Value::Toggle(true), Value::Toggle(false)],
+                _ => continue,
+            };
+            for value in values {
+                let mut edited = save.clone();
+                game.write(&mut edited, &field.id, &value).unwrap();
+                game.repair(&save, &mut edited);
+                let at = format!("{} {} {value:?}", game.info().id, field.id);
+                assert_eq!(game.probe(&edited), Probe::Valid, "{at}");
+                let fields = game.fields(&edited);
+                let again = fields.iter().find(|f| f.id == field.id).unwrap();
+                assert_eq!(again.value, value, "{at}");
+                let allowed = game.editable(&save);
+                for range in diff::ranges(&save, &edited) {
+                    assert!(
+                        allowed
+                            .iter()
+                            .any(|a| a.start <= range.start && range.end <= a.end),
+                        "{at}: {range:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn donkey_kong_keeps_the_completion_count_and_the_map_in_step() {
+    let game = &games_snes::DONKEY_KONG_COUNTRY;
+    let (save, at) = (kong(), 0x2A8usize);
+    let set = |id: &str, on: bool| {
+        let mut edited = save.clone();
+        game.write(&mut edited, &format!("file2p1.{id}"), &Value::Toggle(on))
+            .unwrap();
+        game.repair(&save, &mut edited);
+        assert_eq!(game.probe(&edited), Probe::Valid, "{id}");
+        edited
+    };
+    assert_eq!(set("ropey-rampage-1", true)[at + 0x16], 3);
+    // The boss's place on the map follows.
+    let boss = set("very-gnawtys-lair", true);
+    assert_eq!((boss[at + 0xF8], boss[at + 0x104]), (1, 1));
+    // A level taken back does not keep who cleared it.
+    let mut diddy = save.clone();
+    diddy[at + 0x2E] |= 0x80;
+    let diddy = settle(game, diddy);
+    let mut undone = diddy.clone();
+    game.write(&mut undone, "file2p1.jungle-hijinxs", &Value::Toggle(false))
+        .unwrap();
+    assert_eq!((undone[at + 0x2E], undone[at + 0x16]), (2, 1));
+    // A count the levels do not add up to is not a save the game wrote.
+    let mut wrong = save.clone();
+    wrong[at + 0x16] = 9;
+    assert!(matches!(
+        game.probe(&settle(game, wrong)),
+        Probe::Damaged { .. }
+    ));
+}
+
+#[test]
+fn final_fantasy_keeps_the_equipment_bonus_and_never_guesses_by_checksum() {
+    let game = &games_snes::FINAL_FANTASY_VI;
+    let save = fantasy();
+    let mut edited = save.clone();
+    game.write(&mut edited, "file2.0.max-hp", &number(30))
+        .unwrap();
+    // Capacity 30 with its bonus bits kept; HP now cannot stay above it.
+    assert_eq!(edited[0xA00 + 9..0xA00 + 13], [30, 0, 30, 0x40]);
+    // One member only: the empty records and the guests are not offered.
+    assert!(game.fields(&save).iter().all(|f| !f.id.contains(".1.")));
+    // A wrong checksum is not this game's, because nothing else names it.
+    let mut broken = save.clone();
+    broken[0xA00 + 0x300] = 1;
+    assert_eq!(game.probe(&broken), Probe::No);
+}
+
+#[test]
+fn saves_without_a_checksum_must_agree_with_themselves() {
+    let damaged = |game: &definition::Definition, mut save: Vec<u8>, at: usize, value: u8| {
+        save[at] = value;
+        matches!(game.probe(&save), Probe::Damaged { .. })
+    };
+    let game = &games_gba::ARIA_OF_SORROW;
+    assert!(damaged(game, aria(), 0x8F8 + 0x44, 5)); // gold, not its preview
+    assert!(damaged(game, aria(), 0x8F8 + 0x1AC, 2)); // level, not its preview
+    assert!(damaged(game, aria(), 0x8F8 + 0x2F, 9)); // more HP than capacity
+    let mut edited = aria();
+    game.write(&mut edited, "file2.gold", &number(777)).unwrap();
+    assert_eq!(edited[0x8F8 + 0x44..0x8F8 + 0x46], [9, 3]);
+    assert_eq!(edited[0x8F8 + 0x1B4..0x8F8 + 0x1B6], [9, 3]);
+    assert!(SaveDocument::open(vec![0u8; 0x8000]).is_err());
+
+    let (game, save) = (&games_gb::LINKS_AWAKENING, awakening(0x2000, 0x385));
+    assert!(damaged(game, save.clone(), 0x385 + 0x463, 0x0A)); // not a digit
+    assert!(damaged(game, save.clone(), 0x385 + 0x45F, 25)); // above the hearts
+    let mut edited = save.clone();
+    game.write(&mut edited, "file2.rupees", &number(345))
+        .unwrap();
+    assert_eq!(edited[0x385 + 0x462..0x385 + 0x464], [3, 0x45]);
+    game.write(&mut edited, "file2.hearts", &number(14))
+        .unwrap();
+    game.write(&mut edited, "file2.health", &number(112))
+        .unwrap();
+    game.write(&mut edited, "file2.hearts", &number(3)).unwrap();
+    assert_eq!(edited[0x385 + 0x45F], 24);
+    // One marker is missing: not this game.
+    let mut other = save;
+    other[0x100] = 9;
+    assert_eq!(game.probe(&other), Probe::No);
+}

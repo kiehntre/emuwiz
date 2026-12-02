@@ -325,3 +325,648 @@ pub(super) static CHRONO_TRIGGER: Definition = Definition {
         ),
     ],
 };
+
+// --- Donkey Kong Country ---------------------------------------------------
+
+const DKC_FILE: usize = 0x2A8;
+const DKC_PLAYER: usize = 0x154;
+
+/// Each file has room for two players; one that is used begins `ARER`.
+fn dkc_slots(view: &[u8]) -> Vec<Slot> {
+    (0..6)
+        .map(|n| (n / 2, n % 2))
+        .map(|(file, player)| (file, player, file * DKC_FILE + player * DKC_PLAYER))
+        .filter(|(_, _, at)| &view[at + 0xC..at + 0x10] == b"ARER")
+        .map(|(file, player, at)| {
+            let second = if player == 1 { ", player 2" } else { "" };
+            Slot {
+                key: format!("file{}p{}", file + 1, player + 1),
+                name: format!("File {}{second}", file + 1),
+                base: at,
+                range: at + 8..at + 0x11E,
+            }
+        })
+        .collect()
+}
+
+fn dkc_sums(view: &[u8], slot: &Slot) -> Vec<Sum> {
+    let words = view[slot.base + 0xC..slot.base + 0x11E].chunks_exact(2);
+    let (sum, mix) = words.fold((0u16, 0u16), |(sum, mix), word| {
+        let word = u16le(word, 0);
+        (sum.wrapping_add(word), mix ^ word)
+    });
+    let value = u32::from(sum) << 16 | u32::from(mix);
+    vec![Sum::new("checksum", slot.base + 8, &value.to_le_bytes())]
+}
+
+/// The game's own count of what was done: one for every bit of a level.
+fn dkc_rate_of(view: &[u8], base: usize) -> u64 {
+    let levels = &view[base + 0x17..base + 0xF8];
+    let bits = levels.iter().map(|byte| (byte & 0x7F).count_ones());
+    u64::from(bits.sum::<u32>())
+}
+
+fn dkc_sane(view: &[u8], slot: &Slot) -> bool {
+    view[slot.base + 0x10] <= 2 && u64::from(view[slot.base + 0x16]) == dkc_rate_of(view, slot.base)
+}
+
+fn dkc_rate(view: &mut [u8], base: usize) {
+    let rate = dkc_rate_of(view, base);
+    U8.set(view, base + 0x16, rate);
+}
+
+/// A level that is not cleared has no one who cleared it, and the game keeps
+/// some of them a second time on the map (`MAP` bytes on).
+fn dkc_cleared<const AT: usize, const MAP: usize>(view: &mut [u8], base: usize) {
+    let level = base + AT;
+    if view[level] & 1 == 0 {
+        view[level] &= 0x7F;
+    }
+    if MAP != 0 {
+        view[level + MAP] = view[level] & 0x81;
+    }
+    dkc_rate(view, base);
+}
+
+pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
+    partly: (&[], ""),
+    unseen: &["*.*"],
+    info: FormatInfo {
+        id: "snes-donkey-kong-country",
+        game: "Donkey Kong Country",
+        platform: "SNES",
+        notes: "Levels cleared and bonus rooms found, with the completion count. Lives and \
+                collected items are not changed.",
+    },
+    store: Store::Plain(0x800),
+    slots: dkc_slots,
+    sums: dkc_sums,
+    copies: no_copies,
+    sane: dkc_sane,
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: &[
+        group(
+            "Kongo Jungle",
+            &[
+                flag("jungle-hijinxs", "Jungle Hijinxs: cleared", 0x2E, 0)
+                    .then(dkc_cleared::<0x2E, 0>),
+                flag("jungle-hijinxs-1", "Jungle Hijinxs: bonus room 1", 0x2E, 1).then(dkc_rate),
+                flag("jungle-hijinxs-2", "Jungle Hijinxs: bonus room 2", 0x2E, 2).then(dkc_rate),
+                flag("ropey-rampage", "Ropey Rampage: cleared", 0x24, 0)
+                    .then(dkc_cleared::<0x24, 0>),
+                flag("ropey-rampage-1", "Ropey Rampage: bonus room 1", 0x24, 1).then(dkc_rate),
+                flag("ropey-rampage-2", "Ropey Rampage: bonus room 2", 0x24, 2).then(dkc_rate),
+                flag("reptile-rumble", "Reptile Rumble: cleared", 0x19, 0)
+                    .then(dkc_cleared::<0x19, 0>),
+                flag("reptile-rumble-1", "Reptile Rumble: bonus room 1", 0x19, 1).then(dkc_rate),
+                flag("reptile-rumble-2", "Reptile Rumble: bonus room 2", 0x19, 2).then(dkc_rate),
+                flag("reptile-rumble-3", "Reptile Rumble: bonus room 3", 0x19, 3).then(dkc_rate),
+                flag("coral-capers", "Coral Capers: cleared", 0xD7, 0).then(dkc_cleared::<0xD7, 0>),
+                flag(
+                    "barrel-cannon-canyon",
+                    "Barrel Cannon Canyon: cleared",
+                    0x2F,
+                    0,
+                )
+                .then(dkc_cleared::<0x2F, 0>),
+                flag(
+                    "barrel-cannon-canyon-1",
+                    "Barrel Cannon Canyon: bonus room 1",
+                    0x2F,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "barrel-cannon-canyon-2",
+                    "Barrel Cannon Canyon: bonus room 2",
+                    0x2F,
+                    2,
+                )
+                .then(dkc_rate),
+                flag("very-gnawtys-lair", "Very Gnawty's Lair: cleared", 0xF8, 0)
+                    .then(dkc_cleared::<0xF8, 0xC>),
+            ],
+        ),
+        group(
+            "Monkey Mines",
+            &[
+                flag("winkys-walkway", "Winky's Walkway: cleared", 0xF1, 0)
+                    .then(dkc_cleared::<0xF1, 0>),
+                flag("winkys-walkway-1", "Winky's Walkway: bonus room 1", 0xF1, 1).then(dkc_rate),
+                flag("mine-cart-carnage", "Mine Cart Carnage: cleared", 0x46, 0)
+                    .then(dkc_cleared::<0x46, 0>),
+                flag("bouncy-bonanza", "Bouncy Bonanza: cleared", 0x1F, 0)
+                    .then(dkc_cleared::<0x1F, 0>),
+                flag("bouncy-bonanza-1", "Bouncy Bonanza: bonus room 1", 0x1F, 1).then(dkc_rate),
+                flag("bouncy-bonanza-2", "Bouncy Bonanza: bonus room 2", 0x1F, 2).then(dkc_rate),
+                flag("stop-go-station", "Stop & Go Station: cleared", 0x49, 0)
+                    .then(dkc_cleared::<0x49, 0>),
+                flag(
+                    "stop-go-station-1",
+                    "Stop & Go Station: bonus room 1",
+                    0x49,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "stop-go-station-2",
+                    "Stop & Go Station: bonus room 2",
+                    0x49,
+                    2,
+                )
+                .then(dkc_rate),
+                flag("millstone-mayhem", "Millstone Mayhem: cleared", 0x5A, 0)
+                    .then(dkc_cleared::<0x5A, 0>),
+                flag(
+                    "millstone-mayhem-1",
+                    "Millstone Mayhem: bonus room 1",
+                    0x5A,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "millstone-mayhem-2",
+                    "Millstone Mayhem: bonus room 2",
+                    0x5A,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "millstone-mayhem-3",
+                    "Millstone Mayhem: bonus room 3",
+                    0x5A,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("neckys-nuts", "Necky's Nuts: cleared", 0xF9, 0)
+                    .then(dkc_cleared::<0xF9, 0xC>),
+            ],
+        ),
+        group(
+            "Vine Valley",
+            &[
+                flag("vulture-culture", "Vulture Culture: cleared", 0xBD, 0)
+                    .then(dkc_cleared::<0xBD, 0>),
+                flag(
+                    "vulture-culture-1",
+                    "Vulture Culture: bonus room 1",
+                    0xBD,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "vulture-culture-2",
+                    "Vulture Culture: bonus room 2",
+                    0xBD,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "vulture-culture-3",
+                    "Vulture Culture: bonus room 3",
+                    0xBD,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("tree-top-town", "Tree Top Town: cleared", 0xBC, 0)
+                    .then(dkc_cleared::<0xBC, 0>),
+                flag("tree-top-town-1", "Tree Top Town: bonus room 1", 0xBC, 1).then(dkc_rate),
+                flag("tree-top-town-2", "Tree Top Town: bonus room 2", 0xBC, 2).then(dkc_rate),
+                flag("forest-frenzy", "Forest Frenzy: cleared", 0xE8, 0)
+                    .then(dkc_cleared::<0xE8, 0>),
+                flag("forest-frenzy-1", "Forest Frenzy: bonus room 1", 0xE8, 1).then(dkc_rate),
+                flag("forest-frenzy-2", "Forest Frenzy: bonus room 2", 0xE8, 2).then(dkc_rate),
+                flag("temple-tempest", "Temple Tempest: cleared", 0x5B, 0)
+                    .then(dkc_cleared::<0x5B, 0>),
+                flag("temple-tempest-1", "Temple Tempest: bonus room 1", 0x5B, 1).then(dkc_rate),
+                flag("temple-tempest-2", "Temple Tempest: bonus room 2", 0x5B, 2).then(dkc_rate),
+                flag("orang-utan-gang", "Orang-utan Gang: cleared", 0x25, 0)
+                    .then(dkc_cleared::<0x25, 0>),
+                flag(
+                    "orang-utan-gang-1",
+                    "Orang-utan Gang: bonus room 1",
+                    0x25,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "orang-utan-gang-2",
+                    "Orang-utan Gang: bonus room 2",
+                    0x25,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "orang-utan-gang-3",
+                    "Orang-utan Gang: bonus room 3",
+                    0x25,
+                    3,
+                )
+                .then(dkc_rate),
+                flag(
+                    "orang-utan-gang-4",
+                    "Orang-utan Gang: bonus room 4",
+                    0x25,
+                    4,
+                )
+                .then(dkc_rate),
+                flag(
+                    "orang-utan-gang-5",
+                    "Orang-utan Gang: bonus room 5",
+                    0x25,
+                    5,
+                )
+                .then(dkc_rate),
+                flag("clam-city", "Clam City: cleared", 0xF6, 0).then(dkc_cleared::<0xF6, 0>),
+                flag("bumble-b-rumble", "Bumble B Rumble: cleared", 0xFD, 0)
+                    .then(dkc_cleared::<0xFD, 0x4>),
+            ],
+        ),
+        group(
+            "Gorilla Glacier",
+            &[
+                flag("snow-barrel-blast", "Snow Barrel Blast: cleared", 0x3C, 0)
+                    .then(dkc_cleared::<0x3C, 0>),
+                flag(
+                    "snow-barrel-blast-1",
+                    "Snow Barrel Blast: bonus room 1",
+                    0x3C,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "snow-barrel-blast-2",
+                    "Snow Barrel Blast: bonus room 2",
+                    0x3C,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "snow-barrel-blast-3",
+                    "Snow Barrel Blast: bonus room 3",
+                    0x3C,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("slipslide-ride", "Slipslide Ride: cleared", 0x85, 0)
+                    .then(dkc_cleared::<0x85, 0>),
+                flag("slipslide-ride-1", "Slipslide Ride: bonus room 1", 0x85, 1).then(dkc_rate),
+                flag("slipslide-ride-2", "Slipslide Ride: bonus room 2", 0x85, 2).then(dkc_rate),
+                flag("slipslide-ride-3", "Slipslide Ride: bonus room 3", 0x85, 3).then(dkc_rate),
+                flag("ice-age-alley", "Ice Age Alley: cleared", 0xBF, 0)
+                    .then(dkc_cleared::<0xBF, 0>),
+                flag("ice-age-alley-1", "Ice Age Alley: bonus room 1", 0xBF, 1).then(dkc_rate),
+                flag("ice-age-alley-2", "Ice Age Alley: bonus room 2", 0xBF, 2).then(dkc_rate),
+                flag("croctopus-chase", "Croctopus Chase: cleared", 0x56, 0)
+                    .then(dkc_cleared::<0x56, 0>),
+                flag("torchlight-trouble", "Torchlight Trouble: cleared", 0x2C, 0)
+                    .then(dkc_cleared::<0x2C, 0>),
+                flag(
+                    "torchlight-trouble-1",
+                    "Torchlight Trouble: bonus room 1",
+                    0x2C,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "torchlight-trouble-2",
+                    "Torchlight Trouble: bonus room 2",
+                    0x2C,
+                    2,
+                )
+                .then(dkc_rate),
+                flag("rope-bridge-rumble", "Rope Bridge Rumble: cleared", 0xE6, 0)
+                    .then(dkc_cleared::<0xE6, 0>),
+                flag(
+                    "rope-bridge-rumble-1",
+                    "Rope Bridge Rumble: bonus room 1",
+                    0xE6,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "rope-bridge-rumble-2",
+                    "Rope Bridge Rumble: bonus room 2",
+                    0xE6,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "really-gnawty-rampage",
+                    "Really Gnawty Rampage: cleared",
+                    0xFA,
+                    0,
+                )
+                .then(dkc_cleared::<0xFA, 0x6>),
+            ],
+        ),
+        group(
+            "Kremkroc Industries Inc.",
+            &[
+                flag("oil-drum-alley", "Oil Drum Alley: cleared", 0x58, 0)
+                    .then(dkc_cleared::<0x58, 0>),
+                flag("oil-drum-alley-1", "Oil Drum Alley: bonus room 1", 0x58, 1).then(dkc_rate),
+                flag("oil-drum-alley-2", "Oil Drum Alley: bonus room 2", 0x58, 2).then(dkc_rate),
+                flag("oil-drum-alley-3", "Oil Drum Alley: bonus room 3", 0x58, 3).then(dkc_rate),
+                flag("oil-drum-alley-4", "Oil Drum Alley: bonus room 4", 0x58, 4).then(dkc_rate),
+                flag("trick-track-trek", "Trick Track Trek: cleared", 0x47, 0)
+                    .then(dkc_cleared::<0x47, 0>),
+                flag(
+                    "trick-track-trek-1",
+                    "Trick Track Trek: bonus room 1",
+                    0x47,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "trick-track-trek-2",
+                    "Trick Track Trek: bonus room 2",
+                    0x47,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "trick-track-trek-3",
+                    "Trick Track Trek: bonus room 3",
+                    0x47,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("elevator-antics", "Elevator Antics: cleared", 0x30, 0)
+                    .then(dkc_cleared::<0x30, 0>),
+                flag(
+                    "elevator-antics-1",
+                    "Elevator Antics: bonus room 1",
+                    0x30,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "elevator-antics-2",
+                    "Elevator Antics: bonus room 2",
+                    0x30,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "elevator-antics-3",
+                    "Elevator Antics: bonus room 3",
+                    0x30,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("poison-pond", "Poison Pond: cleared", 0x3A, 0).then(dkc_cleared::<0x3A, 0>),
+                flag("mine-cart-madness", "Mine Cart Madness: cleared", 0x3F, 0)
+                    .then(dkc_cleared::<0x3F, 0>),
+                flag(
+                    "mine-cart-madness-1",
+                    "Mine Cart Madness: bonus room 1",
+                    0x3F,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "mine-cart-madness-2",
+                    "Mine Cart Madness: bonus room 2",
+                    0x3F,
+                    2,
+                )
+                .then(dkc_rate),
+                flag(
+                    "mine-cart-madness-3",
+                    "Mine Cart Madness: bonus room 3",
+                    0x3F,
+                    3,
+                )
+                .then(dkc_rate),
+                flag("blackout-basement", "Blackout Basement: cleared", 0x59, 0)
+                    .then(dkc_cleared::<0x59, 0>),
+                flag(
+                    "blackout-basement-1",
+                    "Blackout Basement: bonus room 1",
+                    0x59,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "blackout-basement-2",
+                    "Blackout Basement: bonus room 2",
+                    0x59,
+                    2,
+                )
+                .then(dkc_rate),
+                flag("boss-dumb-drum", "Boss Dumb Drum: cleared", 0xFB, 0)
+                    .then(dkc_cleared::<0xFB, 0x4>),
+            ],
+        ),
+        group(
+            "Chimp Caverns",
+            &[
+                flag("tanked-up-trouble", "Tanked Up Trouble: cleared", 0x48, 0)
+                    .then(dkc_cleared::<0x48, 0>),
+                flag(
+                    "tanked-up-trouble-1",
+                    "Tanked Up Trouble: bonus room 1",
+                    0x48,
+                    1,
+                )
+                .then(dkc_rate),
+                flag("manic-mincers", "Manic Mincers: cleared", 0x2A, 0)
+                    .then(dkc_cleared::<0x2A, 0>),
+                flag("manic-mincers-1", "Manic Mincers: bonus room 1", 0x2A, 1).then(dkc_rate),
+                flag("manic-mincers-2", "Manic Mincers: bonus room 2", 0x2A, 2).then(dkc_rate),
+                flag("misty-mine", "Misty Mine: cleared", 0x22, 0).then(dkc_cleared::<0x22, 0>),
+                flag("misty-mine-1", "Misty Mine: bonus room 1", 0x22, 1).then(dkc_rate),
+                flag("misty-mine-2", "Misty Mine: bonus room 2", 0x22, 2).then(dkc_rate),
+                flag("loppy-lights", "Loppy Lights: cleared", 0x4E, 0).then(dkc_cleared::<0x4E, 0>),
+                flag("loppy-lights-1", "Loppy Lights: bonus room 1", 0x4E, 1).then(dkc_rate),
+                flag("loppy-lights-2", "Loppy Lights: bonus room 2", 0x4E, 2).then(dkc_rate),
+                flag("platform-perils", "Platform Perils: cleared", 0x43, 0)
+                    .then(dkc_cleared::<0x43, 0>),
+                flag(
+                    "platform-perils-1",
+                    "Platform Perils: bonus room 1",
+                    0x43,
+                    1,
+                )
+                .then(dkc_rate),
+                flag(
+                    "platform-perils-2",
+                    "Platform Perils: bonus room 2",
+                    0x43,
+                    2,
+                )
+                .then(dkc_rate),
+                flag("neckys-revenge", "Necky's Revenge: cleared", 0xFC, 0)
+                    .then(dkc_cleared::<0xFC, 0x2>),
+            ],
+        ),
+        group(
+            "Gang-Plank Galleon",
+            &[
+                flag("gang-plank-galleon", "Gang-Plank Galleon: cleared", 0x76, 0)
+                    .then(dkc_cleared::<0x76, 0xA>),
+            ],
+        ),
+    ],
+    releases: &[untested(
+        "usa",
+        "USA",
+        Code::Snes(0xEF80),
+        "Donkey Kong Country (USA)",
+    )],
+};
+
+// --- Final Fantasy VI ------------------------------------------------------
+
+const FF6_FILE: usize = 0xA00;
+const FF6_CHARACTER: usize = 0x25;
+/// Fourteen party members; the two records after them are for guests.
+const FF6_PARTY: usize = 14;
+
+/// The file has no name in it, so a slot is one that was used (its checksum
+/// is not zero) and has a plausible party; the release says which game it is.
+fn ff6_slots(view: &[u8]) -> Vec<Slot> {
+    (0..3)
+        .map(|file| (file, file * FF6_FILE))
+        .filter(|(_, at)| u16le(view, at + 0x9FE) != 0 && ff6_party(view, *at) > 0)
+        .map(|(file, at)| Slot {
+            key: format!("file{}", file + 1),
+            name: format!("File {}", file + 1),
+            base: at,
+            range: at..at + FF6_FILE,
+        })
+        .collect()
+}
+
+fn ff6_there(view: &[u8], base: usize, who: usize) -> bool {
+    let at = base + who * FF6_CHARACTER;
+    view[at] != 0xFF && (1..=99).contains(&view[at + 8])
+}
+
+fn ff6_party(view: &[u8], base: usize) -> usize {
+    (0..FF6_PARTY)
+        .filter(|who| ff6_there(view, base, *who))
+        .count()
+}
+
+/// The top two bits of a capacity are an equipment bonus.
+const FF6_CAPACITY: Num = Num {
+    bytes: 2,
+    big: false,
+    shift: 0,
+    bits: 14,
+    bcd: false,
+};
+
+fn ff6_sane(view: &[u8], slot: &Slot) -> bool {
+    U24.get(view, slot.base + 0x260) <= 9_999_999
+        && U24.get(view, slot.base + 0x266) <= 9_999_999
+        && view[slot.base + 0x264] < 60
+        && view[slot.base + 0x265] < 60
+        && (0..FF6_PARTY).all(|who| {
+            let at = slot.base + who * FF6_CHARACTER;
+            let cap = |offset| FF6_CAPACITY.get(view, at + offset);
+            !ff6_there(view, slot.base, who)
+                || (view[at] < 64
+                    && cap(0xB) <= 9999
+                    && cap(0xF) <= 999
+                    && U16.get(view, at + 9) <= cap(0xB)
+                    && U16.get(view, at + 0xD) <= cap(0xF))
+        })
+}
+
+fn ff6_within<const NOW: usize>(view: &mut [u8], base: usize) {
+    let most = FF6_CAPACITY.get(view, base + NOW + 2);
+    let now = U16.get(view, base + NOW).min(most);
+    U16.set(view, base + NOW, now);
+}
+
+pub(super) static FINAL_FANTASY_VI: Definition = Definition {
+    partly: (&[], ""),
+    unseen: &["*.*", "*.*.*"],
+    info: FormatInfo {
+        id: "snes-final-fantasy-vi",
+        game: "Final Fantasy VI",
+        platform: "SNES",
+        notes: "Money, and the HP and MP of the party. Levels, equipment, items, magic and the \
+                story are not changed. The save does not name the game, so choose the release or \
+                the ROM carefully.",
+    },
+    store: Store::Plain(0x2000),
+    slots: ff6_slots,
+    sums: |view, slot| {
+        let bytes = &view[slot.base..slot.base + 0x9FE];
+        let sum = bytes
+            .iter()
+            .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+        vec![Sum::new("checksum", slot.base + 0x9FE, &sum.to_le_bytes())]
+    },
+    copies: no_copies,
+    sane: ff6_sane,
+    refuse: never_refused,
+    marker_is_proof: false,
+    groups: &[
+        group("Party", &[count("gil", "Gil", 0x260, U24, 9_999_999)]),
+        Group {
+            title: "",
+            entries: &[
+                "Member 1",
+                "Member 2",
+                "Member 3",
+                "Member 4",
+                "Member 5",
+                "Member 6",
+                "Member 7",
+                "Member 8",
+                "Member 9",
+                "Member 10",
+                "Member 11",
+                "Member 12",
+                "Member 13",
+                "Member 14",
+            ],
+            stride: FF6_CHARACTER,
+            present: |view, slot, who| ff6_there(view, slot.base, who),
+            items: &[
+                item(
+                    "max-hp",
+                    "HP capacity",
+                    0xB,
+                    FF6_CAPACITY,
+                    Kind::Number(1, 9999),
+                )
+                .then(ff6_within::<9>),
+                item(
+                    "hp",
+                    "HP now",
+                    9,
+                    U16,
+                    Kind::Limited(0, |view, base| FF6_CAPACITY.get(view, base + 0xB)),
+                ),
+                item(
+                    "max-mp",
+                    "MP capacity",
+                    0xF,
+                    FF6_CAPACITY,
+                    Kind::Number(0, 999),
+                )
+                .then(ff6_within::<0xD>),
+                item(
+                    "mp",
+                    "MP now",
+                    0xD,
+                    U16,
+                    Kind::Limited(0, |view, base| FF6_CAPACITY.get(view, base + 0xF)),
+                ),
+            ],
+        },
+    ],
+    releases: &[untested(
+        "usa",
+        "USA (Final Fantasy III)",
+        Code::Snes(0x5F32),
+        "Final Fantasy III (USA)",
+    )],
+};

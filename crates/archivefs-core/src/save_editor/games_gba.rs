@@ -595,3 +595,103 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
         ),
     ],
 };
+
+// --- Castlevania: Aria of Sorrow --------------------------------------------
+
+const ARIA_FILE: usize = 0x8F8;
+
+/// The file has no checksum. Each of the three places holds a file when its
+/// character has a level.
+fn aria_slots(view: &[u8]) -> Vec<Slot> {
+    if &view[..16] != b"CASTLEVANIA2-010" {
+        return Vec::new();
+    }
+    (0..3)
+        .map(|file| (file, file * ARIA_FILE))
+        .filter(|(_, at)| view[at + 0x2D] != 0)
+        .map(|(file, at)| Slot {
+            key: format!("file{}", file + 1),
+            name: format!("File {}", file + 1),
+            base: at,
+            range: at + 0x10..at + 0x10 + ARIA_FILE,
+        })
+        .collect()
+}
+
+/// Without a checksum these are what say that the bytes are a save.
+fn aria_sane(view: &[u8], slot: &Slot) -> bool {
+    let word = |offset: usize| U16.get(view, slot.base + offset);
+    let gold = U32.get(view, slot.base + 0x44);
+    (1..=99).contains(&view[slot.base + 0x2D])
+        && view[slot.base + 0x1AC] == view[slot.base + 0x2D]
+        && gold <= 999_999
+        && U32.get(view, slot.base + 0x1B4) == gold
+        && (1..=9999).contains(&word(0x32))
+        && word(0x34) <= 9999
+        && (1..=word(0x32)).contains(&word(0x2E))
+        && word(0x30) <= word(0x34)
+        && (0x36..=0x3C).step_by(2).all(|offset| word(offset) <= 999)
+}
+
+pub(super) static ARIA_OF_SORROW: Definition = Definition {
+    partly: (&[], ""),
+    unseen: &["*.*"],
+    info: FormatInfo {
+        id: "gba-aria-of-sorrow",
+        game: "Castlevania: Aria of Sorrow",
+        platform: "GBA",
+        notes: "Gold, and the HP and MP of the moment. Levels, souls, equipment and the map are \
+                not changed. The game keeps no checksum, so a save is recognised by its marker \
+                and by values that agree with each other.",
+    },
+    store: Store::Plain(0x8000),
+    slots: aria_slots,
+    sums: |_, _| Vec::new(),
+    copies: no_copies,
+    sane: aria_sane,
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: &[group(
+        "Soma",
+        &[
+            count("gold", "Gold", 0x44, U32, 999_999).then(|view, base| {
+                let gold = U32.get(view, base + 0x44);
+                U32.set(view, base + 0x1B4, gold);
+            }),
+            item(
+                "hp",
+                "HP now",
+                0x2E,
+                U16,
+                Kind::Limited(1, |view, base| U16.get(view, base + 0x32)),
+            ),
+            item(
+                "mp",
+                "MP now",
+                0x30,
+                U16,
+                Kind::Limited(0, |view, base| U16.get(view, base + 0x34)),
+            ),
+        ],
+    )],
+    releases: &[
+        untested(
+            "usa",
+            "USA",
+            Code::Cart("A2CE", 0),
+            "Castlevania - Aria of Sorrow (USA)",
+        ),
+        untested(
+            "europe",
+            "Europe",
+            Code::Cart("A2CP", 0),
+            "Castlevania - Aria of Sorrow (Europe) (En,Fr,De)",
+        ),
+        untested(
+            "japan",
+            "Japan",
+            Code::Cart("A2CJ", 0),
+            "Castlevania - Akatsuki no Minuet (Japan)",
+        ),
+    ],
+};

@@ -198,7 +198,7 @@ trait SaveFormat: Sync {
     }
 }
 
-static FORMATS: [&dyn SaveFormat; 20] = [
+static FORMATS: [&dyn SaveFormat; 25] = [
     &pokemon_gen1::Gen1,
     &pokemon_gen3::RUBY_SAPPHIRE,
     &pokemon_gen3::EMERALD,
@@ -213,9 +213,14 @@ static FORMATS: [&dyn SaveFormat; 20] = [
     &games_n64::MAJORAS_MASK,
     &games_snes::SUPER_METROID,
     &games_snes::CHRONO_TRIGGER,
+    &games_snes::DONKEY_KONG_COUNTRY,
+    &games_snes::FINAL_FANTASY_VI,
+    &games_gb::LINKS_AWAKENING,
+    &games_gb::LINKS_AWAKENING_DX,
     &games_gb::ORACLE_OF_AGES,
     &games_gb::ORACLE_OF_SEASONS,
     &games_gba::MINISH_CAP,
+    &games_gba::ARIA_OF_SORROW,
     &games_gba::ADVANCE_WARS,
     &games_gba::GOLDEN_SUN,
     &games_gba::GOLDEN_SUN_2,

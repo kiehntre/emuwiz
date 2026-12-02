@@ -359,3 +359,180 @@ pub(super) static ORACLE_OF_SEASONS: Definition = Definition {
         ),
     ],
 };
+
+// --- The Legend of Zelda: Link's Awakening, and DX --------------------------
+
+/// Three files, `STRIDE` apart; each begins with the same five bytes.
+fn awakening_slots<const STRIDE: usize>(view: &[u8]) -> Vec<Slot> {
+    let marked = |at: usize| view[at + 0x100..at + 0x105] == [1, 3, 5, 7, 9];
+    if !(0..3).all(|file| marked(file * STRIDE)) {
+        return Vec::new();
+    }
+    (0..3)
+        .map(|file| (file, file * STRIDE))
+        // An empty file has no hearts.
+        .filter(|(_, at)| view[at + 0x460] != 0)
+        .map(|(file, at)| Slot {
+            key: format!("file{}", file + 1),
+            name: format!("File {}", file + 1),
+            base: at,
+            range: at + 0x100..at + 0x100 + STRIDE,
+        })
+        .collect()
+}
+
+/// Two bytes of decimal digits, highest first.
+const AWAKENING_RUPEES: Num = Num {
+    big: true,
+    ..bcd(2)
+};
+
+/// Without a checksum these are what say that the bytes are a save.
+fn awakening_sane(view: &[u8], slot: &Slot) -> bool {
+    let byte = |offset: usize| u64::from(view[slot.base + offset]);
+    (1..=14).contains(&byte(0x460))
+        && byte(0x45F) <= byte(0x460) * 8
+        && byte(0x461) <= 3
+        && AWAKENING_RUPEES.digits(view, slot.base + 0x462)
+        && AWAKENING_RUPEES.get(view, slot.base + 0x462) <= 999
+}
+
+const AWAKENING_GROUPS: &[Group] = &[group(
+    "Link",
+    &[
+        item("hearts", "Hearts", 0x460, U8, Kind::Number(3, 14)).then(|view, base| {
+            let most = U8.get(view, base + 0x460) * 8;
+            let now = U8.get(view, base + 0x45F).min(most);
+            U8.set(view, base + 0x45F, now);
+        }),
+        item(
+            "health",
+            "Energy now (eighths of a heart)",
+            0x45F,
+            U8,
+            Kind::Limited(1, |view, base| U8.get(view, base + 0x460) * 8),
+        ),
+        count("pieces", "Heart pieces", 0x461, U8, 3),
+        count("rupees", "Rupees", 0x462, AWAKENING_RUPEES, 999),
+    ],
+)];
+
+const AWAKENING_NOTES: &str = "Hearts and rupees. Items, dungeons and the story are not changed. \
+                               The game keeps no checksum, so a save is recognised by its markers \
+                               and by values that make sense.";
+
+pub(super) static LINKS_AWAKENING: Definition = Definition {
+    partly: (&[], ""),
+    unseen: &["*.*"],
+    info: FormatInfo {
+        id: "gb-links-awakening",
+        game: "The Legend of Zelda: Link's Awakening",
+        platform: "Game Boy",
+        notes: AWAKENING_NOTES,
+    },
+    store: Store::Plain(0x2000),
+    slots: awakening_slots::<0x385>,
+    sums: |_, _| Vec::new(),
+    copies: no_copies,
+    sane: awakening_sane,
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: AWAKENING_GROUPS,
+    releases: &[
+        untested(
+            "usa",
+            "USA and Europe",
+            Code::GameBoy(0x47B7),
+            "Legend of Zelda, The - Link's Awakening (USA, Europe)",
+        )
+        .also(&[
+            (
+                Code::GameBoy(0x0DBB),
+                "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 1)",
+            ),
+            (
+                Code::GameBoy(0x3AEE),
+                "Legend of Zelda, The - Link's Awakening (USA, Europe) (Rev 2)",
+            ),
+        ]),
+        untested(
+            "other",
+            "Canada, France and Germany",
+            Code::GameBoy(0x2728),
+            "Legend of Zelda, The - Link's Awakening (Canada)",
+        )
+        .also(&[
+            (
+                Code::GameBoy(0x744C),
+                "Legend of Zelda, The - Link's Awakening (France)",
+            ),
+            (
+                Code::GameBoy(0x9A48),
+                "Legend of Zelda, The - Link's Awakening (Germany)",
+            ),
+        ]),
+    ],
+};
+
+pub(super) static LINKS_AWAKENING_DX: Definition = Definition {
+    partly: (&[], ""),
+    unseen: &["*.*"],
+    info: FormatInfo {
+        id: "gbc-links-awakening-dx",
+        game: "The Legend of Zelda: Link's Awakening DX",
+        platform: "Game Boy Color",
+        notes: AWAKENING_NOTES,
+    },
+    store: Store::Plain(0x8000),
+    slots: awakening_slots::<0x3AD>,
+    sums: |_, _| Vec::new(),
+    copies: no_copies,
+    sane: awakening_sane,
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: AWAKENING_GROUPS,
+    releases: &[
+        untested(
+            "usa",
+            "USA and Europe",
+            Code::GameBoy(0xE3FD),
+            "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (SGB Enhanced) (GB \
+             Compatible)",
+        )
+        .also(&[
+            (
+                Code::GameBoy(0x2735),
+                "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 1) (SGB Enhanced) \
+                 (GB Compatible)",
+            ),
+            (
+                Code::GameBoy(0x0135),
+                "Legend of Zelda, The - Link's Awakening DX (USA, Europe) (Rev 2) (SGB Enhanced) \
+                 (GB Compatible)",
+            ),
+        ]),
+        untested(
+            "other",
+            "France and Germany",
+            Code::GameBoy(0x1377),
+            "Legend of Zelda, The - Link's Awakening DX (France) (SGB Enhanced) (GB Compatible)",
+        )
+        .also(&[
+            (
+                Code::GameBoy(0x9836),
+                "Legend of Zelda, The - Link's Awakening DX (France) (Rev 1) (SGB Enhanced) (GB \
+                 Compatible)",
+            ),
+            (
+                Code::GameBoy(0x2D09),
+                "Legend of Zelda, The - Link's Awakening DX (Germany) (SGB Enhanced) (GB \
+                 Compatible)",
+            ),
+            (
+                Code::GameBoy(0x8ACE),
+                "Legend of Zelda, The - Link's Awakening DX (Germany) (Rev 1) (SGB Enhanced) (GB \
+                 Compatible)",
+            ),
+        ]),
+    ],
+};
