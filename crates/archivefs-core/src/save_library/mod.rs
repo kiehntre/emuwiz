@@ -36,8 +36,8 @@ pub mod catalogue;
 pub mod disc_check;
 pub(crate) mod path_text;
 pub mod pre_cheat;
-pub mod state_origin;
 pub mod preserve;
+pub mod state_origin;
 pub mod states;
 pub mod storage;
 #[cfg(test)]
