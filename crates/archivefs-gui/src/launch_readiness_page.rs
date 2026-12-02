@@ -129,6 +129,7 @@ use archivefs_core::ready_to_play::{
 };
 use eframe::egui;
 
+use crate::emulator_setup::media_checks;
 use crate::ui::{components as widgets, theme};
 
 /// Why launch identity is unknown, derived only from evidence already on
@@ -175,6 +176,9 @@ pub(crate) enum IdentityUnknownReason {
         recorded: &'static str,
         content: &'static str,
     },
+    /// The file could not be read to check it (why). Nothing is known about
+    /// it, so nothing is started; a recheck tries again.
+    FileNotChecked(&'static str),
 }
 
 impl IdentityUnknownReason {
@@ -201,7 +205,8 @@ impl IdentityUnknownReason {
             | Self::UnsupportedFormat(_)
             | Self::AmigaHardDisk
             | Self::AmigaIpf
-            | Self::NoLaunchRoute(_) => Some(self.banner_body()),
+            | Self::NoLaunchRoute(_)
+            | Self::FileNotChecked(_) => Some(self.banner_body()),
             _ => None,
         }
     }
@@ -237,6 +242,9 @@ impl IdentityUnknownReason {
             Self::MediaConflict { recorded, content } => format!(
                 "This game is recorded as {recorded}, but the file's own header says {content}. EmuWiz will not start it as {recorded}. Change the system on the identity screen."
             ),
+            Self::FileNotChecked(why) => format!(
+                "EmuWiz could not check this game's file: {why}. Press Retry readiness check to try again."
+            ),
         }
     }
 
@@ -253,6 +261,7 @@ impl IdentityUnknownReason {
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
+            Self::FileNotChecked(_) => "Could not check this game's file",
         }
     }
 
@@ -304,6 +313,7 @@ impl IdentityUnknownReason {
                  this unchanged file. Neither sets the game's system or identifies the game; \
                  choose the system permanently on the identity screen for that.".into()
             }
+            Self::FileNotChecked(_) => self.blocker_text(),
             Self::NoLaunchRoute(system) => format!(
                 "The file's own header says this is a {system} game. No installed emulator \
                  starts {system} games, and the header rules out every other system, so nothing \
@@ -1429,8 +1439,13 @@ impl AmigaWHDLoadLaunchState {
             archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
         }
         .to_string();
+        let promise = media_checks::promise(&path);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
+            if let Err(changed) = still_as_checked(promise.as_ref()) {
+                let _ = sender.send(Err(changed));
+                return;
+            }
             let plan = match request.profile.emulator {
                 archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
                     build_amiberry_whdload_command_plan(&request)
@@ -1521,6 +1536,14 @@ enum StandaloneLaunchStage {
     #[allow(dead_code)]
     Exited(StandaloneProcess),
     Failed(String),
+}
+
+/// On a launch's own worker: the file readiness knew is still that file.
+fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
+    match promise {
+        Some(promise) if !promise.kept() => Err(media_checks::CHANGED_SINCE_CHECKED.into()),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Default)]
@@ -1853,6 +1876,7 @@ impl StandaloneLaunchState {
     fn start(&mut self, request: StandaloneLaunchRequest) {
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
+        let promise = media_checks::promise(&path);
         if let Some(receiver) = scummvm_profile::start_with_profile(self, &request) {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
@@ -1868,24 +1892,18 @@ impl StandaloneLaunchState {
             let (melonds, roots) = (melonds.clone(), roots.clone());
             let runtime_roots = self.cheat_roots.clone().unwrap_or_default();
             thread::spawn(move || {
-                let result = melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots);
+                let result = still_as_checked(promise.as_ref()).and_then(|()| {
+                    melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
+                });
                 let _ = sender.send(result);
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
-        let plain_error = matches!(request, StandaloneLaunchRequest::OpenRct2(_));
-        // Atari800 refusals are already complete sentences for the user.
-        #[cfg(target_os = "linux")]
-        let plain_error = plain_error || matches!(request, StandaloneLaunchRequest::Atari800(_));
         thread::spawn(move || {
-            // OpenRCT2 already returns a readable sentence; Debug-formatting
-            // it would wrap it in quotes and escape them.
-            let result = if plain_error {
-                request.execute()
-            } else {
-                request.execute().map_err(|error| format!("{error:?}"))
-            };
+            // Each already says what went wrong: Debug-formatting that would
+            // wrap it in quotes and escape them.
+            let result = still_as_checked(promise.as_ref()).and_then(|()| request.execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2710,6 +2728,16 @@ impl RetroArchLaunchState {
                 .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3050,6 +3078,16 @@ impl DolphinLaunchState {
         )
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, DolphinLaunchStage::Failed { error })) => {
+                Some(dolphin_launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3199,6 +3237,21 @@ impl Pcsx2LaunchState {
                 Pcsx2LaunchStage::Starting { .. } | Pcsx2LaunchStage::Running { .. }
             ))
         )
+    }
+
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        // What is told then is what the cheats said.
+        #[cfg(target_os = "linux")]
+        if self.cheats.failure_detail().is_some() {
+            return None;
+        }
+        match &self.tracked {
+            Some((_, Pcsx2LaunchStage::Failed { error })) => {
+                Some(pcsx2_launch_error_message(error).0)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
@@ -3709,6 +3762,9 @@ pub(crate) enum RetroArchRequestRefusal {
     /// The RetroArch program this launch was checked with has gone or
     /// changed since; a recheck is due.
     ProgramChanged(PathBuf),
+    /// RetroArch's settings were found but no program to start, as after it
+    /// was uninstalled. Preflight always refuses this launch.
+    ProgramMissing,
     NotRetroArch,
     NotReady,
     MultiDisc,
@@ -3723,7 +3779,10 @@ impl RetroArchRequestRefusal {
     pub(crate) fn installation_problem(&self) -> bool {
         matches!(
             self,
-            Self::Installation(_) | Self::ProgramChanged(_) | Self::FlatpakProfile
+            Self::Installation(_)
+                | Self::ProgramChanged(_)
+                | Self::ProgramMissing
+                | Self::FlatpakProfile
         )
     }
 
@@ -3734,6 +3793,7 @@ impl RetroArchRequestRefusal {
                 "The RetroArch program {} has changed or is no longer available since this game was checked. EmuWiz is checking RetroArch again; nothing was started.",
                 path.display()
             ),
+            Self::ProgramMissing => "EmuWiz found RetroArch's settings but no RetroArch program to start. Install RetroArch, then choose Check installations again in Emulator Setup.".into(),
             Self::NotRetroArch => "This game launches with another emulator, not RetroArch.".into(),
             Self::NotReady => "This game's launch check has not found a ready RetroArch launch.".into(),
             Self::MultiDisc => {
@@ -3825,6 +3885,7 @@ fn retroarch_launch_request_unexplained(
             .exact_appimage_executable(*profile),
         ProfileKind::Flatpak => return Err(R::FlatpakProfile),
     };
+    let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
         selected_content_path: content_path.clone(),
         expected_platform_id: platform_id.clone(),
@@ -3897,8 +3958,11 @@ fn retroarch_launch_request_unexplained(
                         .map_err(|_| R::ProgramChanged(path))?,
                     )
                 }
-                // Retain the normal preflight's actionable missing/ambiguous
-                // refusal; it never chooses the first PATH executable.
+                // Nothing to start: Play is withheld, never offered as Ready
+                // for a press that preflight would refuse.
+                [] if no_verified_appimage => return Err(R::ProgramMissing),
+                // Retain the normal preflight's actionable ambiguous refusal;
+                // it never chooses the first PATH executable.
                 _ => None,
             }
         } else {
@@ -4068,7 +4132,10 @@ pub(crate) fn show_launch_readiness_panel(
         ),
         LaunchReadinessInput::EvidenceNotLoaded => {
             widgets::card(ui, |ui| {
-                ui.label("Load ROM Identity & Evidence first.");
+                ui.label(
+                    "EmuWiz is checking this game's file. Play stays off until it has finished.",
+                );
+                ui.label("If nothing is being checked: Load ROM Identity & Evidence first.");
             });
         }
         LaunchReadinessInput::RetroArchNotScanned => {

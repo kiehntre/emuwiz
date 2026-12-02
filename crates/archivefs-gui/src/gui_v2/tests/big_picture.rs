@@ -926,12 +926,23 @@ fn a_a_lands_on_a_focused_play_that_only_asks_the_launch_planner() {
     let mut app = opened(&context, 10);
     tap(&context, &mut app, SOUTH);
     assert_eq!(state(&app).step(), Step::Game(1));
+    // Nothing has been checked: A on its Play says so and goes nowhere.
     tap(&context, &mut app, SOUTH);
+    assert_eq!(state(&app).step(), Step::Game(1));
+    assert!(state(&app).notice_text().is_some());
+    tap(&context, &mut app, START);
     assert_eq!(state(&app).step(), Step::Launch(1));
     let strings = after_launch_page_loads(&context, &mut app);
     let play = state(&app)
         .play_button()
-        .expect("the Launch step offers Play");
+        .expect("the Launch step shows Play");
+    assert_ne!(focused(&context), Some(play), "off until the checks pass");
+    let workflows = app.native_workflows.as_mut().unwrap();
+    assert!(!workflows.play_offered(1));
+    workflows.offer_play_for_test = Some(1);
+    settle(&context, &mut app);
+    context.memory_mut(|m| m.request_focus(play));
+    settle(&context, &mut app);
     assert_eq!(focused(&context), Some(play), "{strings:?}");
     assert!(
         strings.iter().any(|s| s == "Play / Launch readiness"),
@@ -978,7 +989,22 @@ fn keyboard_reaches_launch_play_and_a_held_enter_never_runs_it() {
     let _ = frame_with_events(&context, &mut app, SIZE, key(egui::Key::Enter));
     assert_eq!(state(&app).step(), Step::Game(1));
     settle(&context, &mut app);
-    // Enter on the game's Play, then held: the first press opens Launch.
+    // Enter on the game's Play, not checked yet, goes nowhere. Held while
+    // Launch opens and its Play becomes available.
+    let _ = frame_with_events(
+        &context,
+        &mut app,
+        SIZE,
+        vec![key_event(egui::Key::Enter, true, false)],
+    );
+    assert_eq!(state(&app).step(), Step::Game(1));
+    let _ = frame_with_events(&context, &mut app, SIZE, key(egui::Key::L));
+    settle(&context, &mut app);
+    app.native_workflows.as_mut().unwrap().offer_play_for_test = Some(1);
+    settle(&context, &mut app);
+    let play = state(&app).play_button().expect("Play is drawn");
+    context.memory_mut(|m| m.request_focus(play));
+    settle(&context, &mut app);
     for _ in 0..4 {
         let _ = frame_with_events(
             &context,
@@ -988,7 +1014,6 @@ fn keyboard_reaches_launch_play_and_a_held_enter_never_runs_it() {
         );
     }
     assert_eq!(state(&app).step(), Step::Launch(1));
-    let play = state(&app).play_button().expect("Play is drawn");
     assert_eq!(focused(&context), Some(play));
     let pending = |app: &App| app.native_workflows.as_ref().unwrap().play_pending();
     assert_eq!(pending(&app), None, "a held Enter is not a press");

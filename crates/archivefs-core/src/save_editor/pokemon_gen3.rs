@@ -7,7 +7,7 @@
 //! save) is left as it is. All 14 section checksums must match with the
 //! section sizes of exactly one game.
 
-use super::release::{Code as Rom, Release, loaded, same_layout, tested, unsupported, untested};
+use super::release::{Code as Rom, Release, loaded, tested, unsupported, untested};
 use super::{
     Checksum, EditError, Field, FieldKind, FormatInfo, Probe, SaveFormat, Value, number, put,
     set_bit, u16le, u32le,
@@ -48,7 +48,7 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 5] = [
         (Rom::Cart("AXVI", 0), "Pokemon - Versione Rubino (Italy)"),
         (Rom::Cart("AXVS", 0), "Pokemon - Edicion Rubi (Spain)"),
     ]),
-    same_layout(
+    untested(
         "other",
         "Other US and European revisions, and Sapphire in other languages",
         Rom::Cart("AXVE", 1),
@@ -184,7 +184,7 @@ static FIRERED_LEAFGREEN_RELEASES: [Release; 5] = [
         ),
         (Rom::Cart("BPRS", 0), "Pokemon - Edicion Rojo Fuego (Spain)"),
     ]),
-    same_layout(
+    untested(
         "other",
         "USA, Europe Rev 1, and LeafGreen in other languages",
         Rom::Cart("BPRE", 1),

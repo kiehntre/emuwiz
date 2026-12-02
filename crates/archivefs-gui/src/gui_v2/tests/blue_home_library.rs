@@ -234,13 +234,13 @@ fn selecting_a_game_never_launches_and_play_is_the_only_way_to_the_check() {
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(has(&strings, crate::gui_v2::browse_play::SELECT_VS_PLAY));
     // The selection is still settling: no game file has been read for it,
-    // the card says so, and Play is not held back by the pending check.
+    // the card says so, and Play is held back.
     assert!(
         !evidence_for(&app, 1),
         "a fresh selection read the game file"
     );
-    assert!(has(&strings, PLAY_RUNS_THE_CHECK));
-    // Play opens the launch-readiness check, never a launch.
+    assert!(has(&strings, PLAY_WAITS_FOR_CHECKS));
+    // Until the checks pass, Play does nothing when clicked.
     let layout = frame(&context, &mut app, DESKTOP);
     let play = text_bounds(&layout, "Play")
         .into_iter()
@@ -248,17 +248,11 @@ fn selecting_a_game_never_launches_and_play_is_the_only_way_to_the_check() {
         .expect("Play")
         .center();
     click(&context, &mut app, DESKTOP, play);
-    assert_eq!(
-        app.router.current,
-        Route::Task {
-            section: Section::Launch,
-            game: 1
-        }
-    );
+    assert_eq!(app.router.current, Route::BrowsePlayGame(1));
 }
 
 use crate::gui_v2::browse_play::SELECTION_SETTLE_SECS;
-use crate::gui_v2::launch_readiness_summary::PLAY_RUNS_THE_CHECK;
+use crate::gui_v2::launch_readiness_summary::PLAY_WAITS_FOR_CHECKS;
 
 fn frame_at(context: &egui::Context, app: &mut App, size: [f32; 2], time: f64) -> Vec<String> {
     let output = context.run(
@@ -298,7 +292,7 @@ fn rapid_selection_reads_no_game_file_until_the_selection_settles() {
         // The selected game, its cover slot and Play are drawn at once.
         assert!(has(&strings, &format!("Blue Fixture {id:02}")));
         assert!(has(&strings, "Play"));
-        assert!(has(&strings, PLAY_RUNS_THE_CHECK));
+        assert!(has(&strings, PLAY_WAITS_FOR_CHECKS));
         time += SELECTION_SETTLE_SECS / 3.0;
         frame_at(&context, &mut app, DESKTOP, time);
         for earlier in 1..=id {
@@ -334,7 +328,7 @@ fn a_late_result_for_the_previous_game_is_never_shown_for_the_new_one() {
     // Game 1's answer (whatever it is) belongs to game 1 only.
     app.router.current = Route::BrowsePlayGame(2);
     let strings = frame_at(&context, &mut app, DESKTOP, 2.05);
-    assert!(has(&strings, PLAY_RUNS_THE_CHECK), "{strings:?}");
+    assert!(has(&strings, PLAY_WAITS_FOR_CHECKS), "{strings:?}");
     assert!(!evidence_for(&app, 2));
     frame_at(&context, &mut app, DESKTOP, 3.0);
     assert!(evidence_for(&app, 2));
@@ -387,14 +381,14 @@ fn a_game_on_storage_that_never_answers_does_not_freeze_the_library_or_block_pla
         .app
         .selected_evidence_ui
         .selected_evidence_generation;
-    // Still pending: Play stays usable and opens the Launch preflight.
+    // Still pending: Play is on screen and does nothing when clicked.
     assert!(has(&strings, "Play"));
     let pending = matches!(
         workflows.app.selected_evidence_ui.selected_evidence,
         crate::selected_evidence_page::SelectedEvidenceState::Loading { .. }
     );
     assert!(pending, "the hung file's check should still be waiting");
-    assert!(has(&strings, PLAY_RUNS_THE_CHECK), "{strings:?}");
+    assert!(has(&strings, PLAY_WAITS_FOR_CHECKS), "{strings:?}");
     let layout = frame(&context, &mut app, DESKTOP);
     let play = text_bounds(&layout, "Play")
         .into_iter()
@@ -402,13 +396,7 @@ fn a_game_on_storage_that_never_answers_does_not_freeze_the_library_or_block_pla
         .expect("Play")
         .center();
     click(&context, &mut app, DESKTOP, play);
-    assert_eq!(
-        app.router.current,
-        Route::Task {
-            section: Section::Launch,
-            game: 1
-        }
-    );
+    assert_eq!(app.router.current, Route::BrowsePlayGame(1));
     app.router.current = Route::BrowsePlayGame(1);
     // The clicks above advanced egui's own clock.
     time += 1.0;

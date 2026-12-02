@@ -27,6 +27,17 @@ fn settled(directory: &Path) -> (NativeWorkflows, PathBuf) {
             report: Box::new(report),
             hasheous: selected_evidence_page::HasheousState::Idle,
         };
+    // The file's own checks are read on workers: let them answer first.
+    for _ in 0..500 {
+        crate::emulator_setup::media_checks::poll(&egui::Context::default());
+        if !matches!(
+            workflows.build_launch_input(),
+            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     workflows.launch_input_memo.freeze(Instant::now());
     (workflows, path)
 }

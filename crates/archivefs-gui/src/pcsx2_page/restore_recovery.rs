@@ -411,6 +411,8 @@ mod restart_tests {
             file_count: 1,
             detail: None,
             history: vec![(Ps2RestorePhase::Published, 1)],
+            created: false,
+            card_storage: None,
         };
         let path = dir.path().join("ps2-psu-restore-synthetic.json");
         let body = serde_json::to_vec(&journal).unwrap();
@@ -505,6 +507,8 @@ mod restart_tests {
             file_count: 1,
             detail: None,
             history: vec![(Ps2RestorePhase::Staged, 1)],
+            created: false,
+            card_storage: None,
         };
         let stage = dir.path().join(".emuwiz-ps2-stage-synthetic.tmp");
         std::os::unix::fs::symlink(&stage, &stage).unwrap();

@@ -78,9 +78,9 @@ pub(super) static MINISH_CAP: Definition = Definition {
                 where you are.",
     },
     store: Store::Swapped8(0x2000),
-    slots: minish_slots,
-    sums: minish_sums,
-    copies: minish_copies,
+    slots: Slots::Custom(minish_slots),
+    sums: Sums::Custom(minish_sums),
+    copies: Copies::Custom(|_, slot| minish_copies(slot)),
     sane: |view, slot| {
         let (max, now) = (view[slot.base + 0x12B], view[slot.base + 0x12A]);
         max.is_multiple_of(8) && (8..=160).contains(&max) && now <= max
@@ -297,12 +297,12 @@ pub(super) static ADVANCE_WARS: Definition = Definition {
         notes: "Battle Maps coins and campaign points of the player's profile.",
     },
     store: Store::Plain(0x1_0000),
-    slots: aw_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(aw_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = aw_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 6, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: aw_refuse,
     marker_is_proof: true,
@@ -475,12 +475,12 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
         notes: SUN_NOTES,
     },
     store: Store::Plain(0x1_0000),
-    slots: sun1_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(sun1_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = sun_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: |view| sun_twice(&sun1_slots(view)),
     marker_is_proof: false,
@@ -538,12 +538,12 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
         notes: SUN_NOTES,
     },
     store: Store::Plain(0x1_0000),
-    slots: sun2_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(sun2_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = sun_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: |view| sun_twice(&sun2_slots(view)),
     marker_is_proof: false,
@@ -592,6 +592,165 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
             "Japan",
             Code::Cart("AGFJ", 0),
             "Ougon no Taiyou - Ushinawareshi Toki (Japan)",
+        ),
+    ],
+};
+
+// --- Castlevania: Aria of Sorrow --------------------------------------------
+
+/// Without a checksum these are what say that the bytes are a save.
+fn aria_sane(view: &[u8], slot: &Slot) -> bool {
+    let word = |offset: usize| U16.get(view, slot.base + offset);
+    let gold = U32.get(view, slot.base + 0x44);
+    (1..=99).contains(&view[slot.base + 0x2D])
+        && view[slot.base + 0x1AC] == view[slot.base + 0x2D]
+        && gold <= 999_999
+        && U32.get(view, slot.base + 0x1B4) == gold
+        && (1..=9999).contains(&word(0x32))
+        && word(0x34) <= 9999
+        && (1..=word(0x32)).contains(&word(0x2E))
+        && word(0x30) <= word(0x34)
+        && (0x36..=0x3C).step_by(2).all(|offset| word(offset) <= 999)
+}
+
+pub(super) static ARIA_OF_SORROW: Definition = Definition {
+    partly: (&[], ""),
+    // Gold and HP were seen in the game (USA and Europe) after an edit.
+    unseen: &["file*.mp"],
+    info: FormatInfo {
+        id: "gba-aria-of-sorrow",
+        game: "Castlevania: Aria of Sorrow",
+        platform: "GBA",
+        notes: "Gold, and the HP and MP of the moment. Levels, souls, equipment and the map are \
+                not changed. The game keeps no checksum, so a save is recognised by its marker \
+                and by values that agree with each other.",
+    },
+    store: Store::Plain(0x8000),
+    // No checksum: three files of 0x8F8 bytes after the game's name; a used one
+    // has a level.
+    slots: Slots::Rule(
+        SlotRule::files(3, 0x8F8, (0x10, 0x908))
+            .file_marker(0, b"CASTLEVANIA2-010")
+            .used(0x2D, U8),
+    ),
+    sums: Sums::None,
+    copies: Copies::None,
+    sane: aria_sane,
+    refuse: never_refused,
+    marker_is_proof: true,
+    groups: &[group(
+        "Soma",
+        &[
+            count("gold", "Gold", 0x44, U32, 999_999).then(|view, base| {
+                let gold = U32.get(view, base + 0x44);
+                U32.set(view, base + 0x1B4, gold);
+            }),
+            item(
+                "hp",
+                "HP now",
+                0x2E,
+                U16,
+                Kind::Limited(1, |view, base| U16.get(view, base + 0x32)),
+            ),
+            item(
+                "mp",
+                "MP now",
+                0x30,
+                U16,
+                Kind::Limited(0, |view, base| U16.get(view, base + 0x34)),
+            ),
+        ],
+    )],
+    releases: &[
+        tested(
+            "usa",
+            "USA",
+            Code::Cart("A2CE", 0),
+            "Castlevania - Aria of Sorrow (USA)",
+        ),
+        tested(
+            "europe",
+            "Europe",
+            Code::Cart("A2CP", 0),
+            "Castlevania - Aria of Sorrow (Europe) (En,Fr,De)",
+        ),
+        untested(
+            "japan",
+            "Japan",
+            Code::Cart("A2CJ", 0),
+            "Castlevania - Akatsuki no Minuet (Japan)",
+        ),
+    ],
+};
+
+// --- Wario Land 4 --------------------------------------------------------------
+
+/// Two slots 0x400 apart; a used one says "AutoSAVE" at 0x100. Each has a
+/// second area 0x200 later that the game may leave older.
+const WL4_SUMS: Sums = Sums::Rule(&[
+    SumRule {
+        name: "checksum",
+        at: SumAt::Slot(0x110),
+        over: (0x100, 0x2E0),
+        gap: (0x110, 0x118),
+        algorithm: Algorithm::Words32 {
+            start: u32::MAX,
+            invert: false,
+        },
+    },
+    SumRule {
+        name: "inverse checksum",
+        at: SumAt::Slot(0x114),
+        over: (0x100, 0x2E0),
+        gap: (0x110, 0x118),
+        algorithm: Algorithm::Words32 {
+            start: u32::MAX,
+            invert: true,
+        },
+    },
+]);
+
+pub(super) static WARIO_LAND_4: Definition = Definition {
+    partly: (&[], ""),
+    // Money was seen in the game after an edit.
+    unseen: &["file*.medals"],
+    info: FormatInfo {
+        id: "gba-wario-land-4",
+        game: "Wario Land 4",
+        platform: "Game Boy Advance",
+        notes: "Money and medals. Levels, treasures and the story are not changed.",
+    },
+    store: Store::Plain(0x8000),
+    slots: Slots::Rule(SlotRule::files(2, 0x400, (0x100, 0x2E0)).marker(0x100, b"AutoSAVE")),
+    sums: WL4_SUMS,
+    copies: Copies::Whole(0x200),
+    sane: |view, slot| {
+        U32.get(view, slot.base + 0x120) <= 99_999
+            && U16.get(view, slot.base + 0x11C) <= 999
+            && U8.get(view, slot.base + 0x118) <= 2
+    },
+    refuse: never_refused,
+    marker_is_proof: false,
+    groups: &[group(
+        "Wario",
+        &[
+            item("money", "Money (tens)", 0x120, U32, Kind::Number(0, 99_999)),
+            count("medals", "Medals", 0x11C, U16, 999),
+            item("difficulty", "Difficulty", 0x118, U8, Kind::Shown),
+        ],
+    )],
+    releases: &[
+        tested(
+            "usa",
+            "USA and Europe",
+            Code::Cart("AWAE", 0),
+            "Wario Land 4 (USA, Europe)",
+        ),
+        untested(
+            "japan",
+            "Japan (Wario Land Advance)",
+            Code::Cart("AWAJ", 0),
+            "Wario Land Advance - Youki no Otakara (Japan)",
         ),
     ],
 };

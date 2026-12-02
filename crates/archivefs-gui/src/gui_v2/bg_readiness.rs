@@ -476,18 +476,21 @@ pub(super) fn build_input(
     let member_path = |_: &ArchiveRecord| None;
     let is_scummvm_folder = |p: &Path| scummvm && p == archive.absolute_path;
     let loose_ref = |p: &Path| {
+        use crate::emulator_setup::media_checks::Checked;
         let kind =
             archivefs_core::ArchiveKind::from_storage(&archive.archive_kind).filter(|kind| {
                 !kind.is_mount_input()
                     && *kind != archivefs_core::ArchiveKind::ScummVmDirectory
                     && archive.last_verified_missing_at.is_none()
-            })?;
-        if p != archive.absolute_path
-            || !crate::emulator_setup::catalogued_content_shape_ok(kind, p)
-        {
-            return None;
+            });
+        let Some(kind) = kind.filter(|_| p == archive.absolute_path) else {
+            return Checked::Known(None);
+        };
+        if !crate::emulator_setup::catalogued_content_shape_ok(kind, p) {
+            return Checked::Known(None);
         }
-        archivefs_core::launch::launch_content_ref_for_unmounted(kind, p)
+        // Read directly: this thread never draws.
+        crate::emulator_setup::media_checks::loose_content(kind, p)
     };
     let platform_hint = |p: &Path| {
         (p == archive.absolute_path)
