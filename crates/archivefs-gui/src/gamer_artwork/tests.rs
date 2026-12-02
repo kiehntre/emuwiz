@@ -1821,3 +1821,68 @@ fn artwork_is_fitted_and_letterboxed_never_stretched_or_cropped() {
     // A degenerate size draws nothing rather than dividing by zero.
     assert_eq!(fit_within(box_size, egui::vec2(0.0, 0.0)), egui::Vec2::ZERO);
 }
+
+mod content_answers {
+    use super::*;
+    use archivefs_core::identity_source::hashing::FileFingerprint;
+
+    /// Asks for `path` and reports whether the finder ran.
+    fn ask(answers: &mut ContentAnswers, revision: u64, path: &Path, id: &str) -> (bool, String) {
+        let mut ran = false;
+        let found = answers.answer(
+            revision,
+            path.to_path_buf(),
+            FileFingerprint::observe(path),
+            || {
+                ran = true;
+                Some(record(id, None))
+            },
+        );
+        (
+            ran,
+            found
+                .map(|record| record.provider_game_id)
+                .unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn an_unchanged_file_is_answered_from_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.nes");
+        std::fs::write(&path, b"test").unwrap();
+        let mut answers = ContentAnswers::default();
+        assert_eq!(ask(&mut answers, 0, &path, "7"), (true, "7".into()));
+        assert_eq!(ask(&mut answers, 0, &path, "8"), (false, "7".into()));
+    }
+
+    #[test]
+    fn a_file_replaced_without_a_library_change_is_looked_up_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.nes");
+        std::fs::write(&path, b"test").unwrap();
+        let mut answers = ContentAnswers::default();
+        assert_eq!(ask(&mut answers, 0, &path, "7"), (true, "7".into()));
+
+        // Another game's file put in its place, by rename as a copy tool
+        // would: a new file object, same path, same library revision.
+        let replacement = dir.path().join("Other.nes");
+        std::fs::write(&replacement, b"other game").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            ask(&mut answers, 0, &path, "8"),
+            (true, "8".into()),
+            "the replaced file must not keep the old game's cover"
+        );
+    }
+
+    #[test]
+    fn a_library_change_forgets_every_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.nes");
+        std::fs::write(&path, b"test").unwrap();
+        let mut answers = ContentAnswers::default();
+        assert_eq!(ask(&mut answers, 0, &path, "7"), (true, "7".into()));
+        assert_eq!(ask(&mut answers, 1, &path, "8"), (true, "8".into()));
+    }
+}
