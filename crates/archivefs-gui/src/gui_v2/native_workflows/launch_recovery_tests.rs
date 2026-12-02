@@ -25,6 +25,27 @@ fn frame(
     )
 }
 
+/// Frames until the file's own checks, read on workers, have answered.
+fn until_checked(
+    context: &egui::Context,
+    workflows: &mut NativeWorkflows,
+    path: &Path,
+) -> egui::FullOutput {
+    for _ in 0..500 {
+        crate::emulator_setup::media_checks::poll(context);
+        workflows.launch_input_memo.forget();
+        let output = frame(context, workflows, path, Vec::new());
+        if !matches!(
+            workflows.launch_input(),
+            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        ) {
+            return output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the file's checks never answered");
+}
+
 fn text_center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
     match shape {
         egui::epaint::Shape::Text(text) if text.galley.text() == label => {
@@ -74,7 +95,7 @@ fn retry_current_bytes(repair: bool) {
         hasheous: HasheousState::Idle,
     };
     frame(&context, &mut workflows, &path, Vec::new());
-    let output = frame(&context, &mut workflows, &path, Vec::new());
+    let output = until_checked(&context, &mut workflows, &path);
     assert!(matches!(
         workflows.launch_input(),
         launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -381,6 +402,8 @@ fn blue_and_gold_dosbox_folder_review_is_reachable_without_release_identity() {
             launch_readiness_page::LaunchReadinessInput::DosBoxReview
         )
     {
+        crate::emulator_setup::media_checks::poll(&context);
+        workflows.launch_input_memo.forget();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(matches!(

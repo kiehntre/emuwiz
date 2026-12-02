@@ -327,3 +327,26 @@ fn full_unresolved_page_keeps_native_action_visible_at_1024_by_600() {
     assert!(rect.bottom() <= 600. && rect.right() <= 1024., "{rect:?}");
     assert!(!state.is_active());
 }
+
+/// Readiness held the old image; Play reads it again and starts nothing.
+#[test]
+fn an_image_replaced_after_readiness_is_refused_at_play() {
+    use crate::emulator_setup::media_checks::{self, tests as checks};
+    checks::while_drawing(|| {
+        let f = fixture();
+        let request = StandaloneLaunchRequest::AmiberryCd(ready(&f));
+        checks::until_known(|| media_checks::facts(&f.media));
+        checks::replace(&f.media);
+        let mut state = StandaloneLaunchState::default();
+        state.start(request);
+        for _ in 0..500 {
+            state.poll();
+            if let Some(refusal) = state.failure_detail() {
+                assert_eq!(refusal, media_checks::CHANGED_SINCE_CHECKED);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no answer");
+    });
+}

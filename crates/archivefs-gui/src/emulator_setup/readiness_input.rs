@@ -27,7 +27,8 @@ pub(crate) struct ReadinessSources<'a> {
         &'a dyn Fn(&Path, Option<&LoadedData>) -> archivefs_core::launch::EvidenceFreshness,
     pub(crate) member_path: &'a dyn Fn(&ArchiveRecord) -> Option<PathBuf>,
     pub(crate) is_scummvm_folder: &'a dyn Fn(&Path) -> bool,
-    pub(crate) loose_ref: &'a dyn Fn(&Path) -> Option<archivefs_core::launch::LaunchContentRef>,
+    pub(crate) loose_ref:
+        &'a dyn Fn(&Path) -> Checked<Option<archivefs_core::launch::LaunchContentRef>>,
     /// True only for a catalogued `arcade_set_directory` at exactly this path.
     pub(crate) is_arcade_set_directory: &'a dyn Fn(&Path) -> bool,
     /// The catalogue's platform for exactly this path. The saved-library
@@ -609,6 +610,16 @@ impl ReadinessSources<'_> {
         // Archive safety: only the transient, selection-bound preparation
         // state may provide an inner member. The bridge still refuses it
         // unless the record is genuinely mounted.
+        let loose = match focused {
+            Some(path) if focused_record.is_none() && !(self.is_scummvm_folder)(path) => {
+                match (self.loose_ref)(path) {
+                    Checked::Known(content) => content,
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
+            _ => None,
+        };
         let mut content = match focused_record {
             Some(record) => {
                 let member = (self.member_path)(record);
@@ -639,7 +650,7 @@ impl ReadinessSources<'_> {
             // row for this exact path is plain loose content, which core's
             // bridge would resolve to its own path; a vanished or replaced
             // file is still refused by launch preflight.
-            None if let Some(content) = focused.and_then(|path| (self.loose_ref)(path)) => content,
+            None if let Some(content) = loose => content,
             None => archivefs_core::launch::LaunchContentRef {
                 kind: None,
                 container: None,

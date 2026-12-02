@@ -537,10 +537,15 @@ pub fn canonical_identity_from_game_report(
 fn cue_bin_release_ok(cue: &Path) -> bool {
     type Fingerprint = crate::identity_source::hashing::FileFingerprint;
     type Key = (Vec<Option<Fingerprint>>, Option<std::time::SystemTime>);
-    thread_local! {
-        static ACCEPTED: std::cell::RefCell<std::collections::HashMap<PathBuf, (Vec<PathBuf>, Key)>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
+    type Accepted = std::collections::HashMap<PathBuf, (Vec<PathBuf>, Key)>;
+    // Shared between threads, and never locked while a disk is waited for.
+    static ACCEPTED: std::sync::LazyLock<std::sync::Mutex<Accepted>> =
+        std::sync::LazyLock::new(Default::default);
+    let accepted = || {
+        ACCEPTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
     let key_of = |files: &[PathBuf]| -> Key {
         (
             files
@@ -552,17 +557,16 @@ fn cue_bin_release_ok(cue: &Path) -> bool {
                 .and_then(|metadata| metadata.modified().ok()),
         )
     };
-    let reused = ACCEPTED.with(|cache| {
-        cache.borrow().get(cue).is_some_and(|(files, seen)| {
-            let now = key_of(files);
-            now.0.iter().all(Option::is_some) && &now == seen
-        })
+    let held = accepted().get(cue).cloned();
+    let reused = held.is_some_and(|(files, seen)| {
+        let now = key_of(&files);
+        now.0.iter().all(Option::is_some) && now == seen
     });
     if reused {
         return true;
     }
     let Ok(disc) = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue) else {
-        ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
+        accepted().remove(cue);
         return false;
     };
     let mut files = vec![cue.to_path_buf()];
@@ -573,16 +577,14 @@ fn cue_bin_release_ok(cue: &Path) -> bool {
     let key = key_of(&files);
     let confirmed = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue).is_ok();
     if !confirmed || key_of(&files) != key {
-        ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
+        accepted().remove(cue);
         return confirmed;
     }
-    ACCEPTED.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cue.to_path_buf(), (files, key));
-    });
+    let mut cache = accepted();
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(cue.to_path_buf(), (files, key));
     true
 }
 

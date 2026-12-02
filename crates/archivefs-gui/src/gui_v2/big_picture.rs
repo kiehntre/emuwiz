@@ -315,9 +315,9 @@ impl BigPicture {
 
     fn enter_step(&mut self, step: Step) {
         let launch = matches!(step, Step::Launch(_));
-        // The shelf has no current answer, so Play is offered as on the
-        // Library card; from the game, only where the game offered it. The
-        // Launch planner still decides either way.
+        // The shelf has no answer yet, so the Launch step shows Play and
+        // keeps it off until the checks pass; from the game, only where the
+        // game offered it. The Launch planner still decides either way.
         self.launch_play =
             launch && (self.step == Step::Browse || self.actions.contains(&GameAction::Play));
         self.launch_focus = launch;
@@ -399,7 +399,8 @@ fn game_actions(view: &CompactReadiness) -> Vec<GameAction> {
     if !view.pending {
         actions.extend(fix);
     }
-    if view.play_enabled {
+    // While nothing is known yet Play keeps its place, disabled.
+    if view.play_enabled || view.pending {
         actions.push(GameAction::Play);
     }
     if view.pending {
@@ -919,6 +920,7 @@ impl App {
             }
             Command::Launch => {
                 if state.actions.contains(&GameAction::Play) {
+                    state.notice = None;
                     state.enter_step(Step::Launch(id));
                 } else if let Some(reason) = state.play_refusal.clone() {
                     state.notice = Some(Notice::new(Tone::Warning, reason));
@@ -930,8 +932,8 @@ impl App {
     }
 
     /// X twice: the game card's own Play (`ReadinessAction::Play`), which
-    /// starts the planner's single safe request when there is one and
-    /// otherwise waits on, or refuses on, the Launch page. The Launch page is
+    /// starts the planner's single safe request when the checks have passed
+    /// and otherwise opens the Launch page without starting anything. The Launch page is
     /// shown either way, so a running game, a refusal or a needed choice is
     /// always on screen. A game Play is not offered for is refused here, with
     /// the reason Start gives.
@@ -994,13 +996,17 @@ impl App {
             state.play_waiting = false;
             state.notice = launch_play_notice(started(self), false);
         }
+        let offered = self
+            .native_workflows
+            .as_ref()
+            .is_some_and(|workflows| workflows.play_offered(id));
         let mut activated = false;
         ui.horizontal(|ui| {
             let button = egui::Button::new(RichText::new("Play").size(24.0).strong())
                 .min_size(egui::vec2(220.0, 72.0))
                 .fill(blue::PRIMARY_ACTION);
-            let response = ui.add(button);
-            if state.launch_focus {
+            let response = ui.add_enabled(offered, button);
+            if state.launch_focus && offered {
                 response.request_focus();
             }
             if response.has_focus() {
@@ -1011,7 +1017,8 @@ impl App {
                     egui::StrokeKind::Outside,
                 );
             }
-            activated = response.clicked()
+            activated = offered
+                && response.clicked()
                 && (response.clicked_by(egui::PointerButton::Primary)
                     || !ui.input(only_repeated_activation));
             #[cfg(test)]
@@ -1021,9 +1028,13 @@ impl App {
             ui.add_space(GAP);
             ui.add(
                 egui::Label::new(
-                    RichText::new(readiness::PLAY_RUNS_THE_CHECK)
-                        .size(20.0)
-                        .color(blue::BODY_TEXT),
+                    RichText::new(if offered {
+                        "Play starts this game. It is checked once more first."
+                    } else {
+                        "Play is available once the checks below pass."
+                    })
+                    .size(20.0)
+                    .color(blue::BODY_TEXT),
                 )
                 .wrap(),
             );
@@ -1051,7 +1062,10 @@ impl App {
         action: GameAction,
     ) -> Next {
         match action {
-            GameAction::Play => state.enter_step(Step::Launch(id)),
+            GameAction::Play => match state.play_refusal.clone() {
+                Some(reason) => state.notice = Some(Notice::new(Tone::Info, reason)),
+                None => state.enter_step(Step::Launch(id)),
+            },
             GameAction::Details => self.go(Route::Game(id)),
             GameAction::Fix(fix) => {
                 let route = self
@@ -1419,14 +1433,21 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (index, action) in state.actions.iter().enumerate() {
                         let focused = index == state.action;
-                        let mut button = egui::Button::new(
-                            RichText::new(action_label(*action)).size(24.0).strong(),
-                        )
-                        .min_size(egui::vec2(220.0, 72.0))
-                        .sense(egui::Sense::CLICK);
+                        let off = *action == GameAction::Play && state.play_refusal.is_some();
+                        let mut label = RichText::new(action_label(*action)).size(24.0).strong();
+                        if off {
+                            label = label.color(blue::SECONDARY_TEXT);
+                        }
+                        let mut button = egui::Button::new(label)
+                            .min_size(egui::vec2(220.0, 72.0))
+                            .sense(egui::Sense::CLICK);
                         button = if focused {
                             button
-                                .fill(blue::PRIMARY_ACTION)
+                                .fill(if off {
+                                    blue::CARD_SURFACE
+                                } else {
+                                    blue::PRIMARY_ACTION
+                                })
                                 .stroke(egui::Stroke::new(FOCUS_WIDTH, blue::ACCENT))
                         } else {
                             button.fill(blue::CARD_SURFACE)
@@ -1780,13 +1801,13 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_or_unchecked_game_offers_play_first() {
+    fn a_ready_game_offers_play_first_and_an_unchecked_one_keeps_its_place() {
         assert_eq!(
             game_actions(&view(true, None, false)),
             [GameAction::Play, GameAction::Details]
         );
         assert_eq!(
-            game_actions(&view(true, Some(ReadinessAction::ReviewIdentity), true)),
+            game_actions(&view(false, Some(ReadinessAction::ReviewIdentity), true)),
             [
                 GameAction::Play,
                 GameAction::Fix(ReadinessAction::ReviewIdentity),
