@@ -78,9 +78,9 @@ pub(super) static MINISH_CAP: Definition = Definition {
                 where you are.",
     },
     store: Store::Swapped8(0x2000),
-    slots: minish_slots,
-    sums: minish_sums,
-    copies: minish_copies,
+    slots: Slots::Custom(minish_slots),
+    sums: Sums::Custom(minish_sums),
+    copies: Copies::Custom(minish_copies),
     sane: |view, slot| {
         let (max, now) = (view[slot.base + 0x12B], view[slot.base + 0x12A]);
         max.is_multiple_of(8) && (8..=160).contains(&max) && now <= max
@@ -297,12 +297,12 @@ pub(super) static ADVANCE_WARS: Definition = Definition {
         notes: "Battle Maps coins and campaign points of the player's profile.",
     },
     store: Store::Plain(0x1_0000),
-    slots: aw_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(aw_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = aw_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 6, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: aw_refuse,
     marker_is_proof: true,
@@ -475,12 +475,12 @@ pub(super) static GOLDEN_SUN: Definition = Definition {
         notes: SUN_NOTES,
     },
     store: Store::Plain(0x1_0000),
-    slots: sun1_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(sun1_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = sun_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: |view| sun_twice(&sun1_slots(view)),
     marker_is_proof: false,
@@ -538,12 +538,12 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
         notes: SUN_NOTES,
     },
     store: Store::Plain(0x1_0000),
-    slots: sun2_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(sun2_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = sun_sum(&view[slot.range.clone()]);
         vec![Sum::new("checksum", slot.base + 8, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: |view| sun_twice(&sun2_slots(view)),
     marker_is_proof: false,
@@ -598,26 +598,6 @@ pub(super) static GOLDEN_SUN_2: Definition = Definition {
 
 // --- Castlevania: Aria of Sorrow --------------------------------------------
 
-const ARIA_FILE: usize = 0x8F8;
-
-/// The file has no checksum. Each of the three places holds a file when its
-/// character has a level.
-fn aria_slots(view: &[u8]) -> Vec<Slot> {
-    if &view[..16] != b"CASTLEVANIA2-010" {
-        return Vec::new();
-    }
-    (0..3)
-        .map(|file| (file, file * ARIA_FILE))
-        .filter(|(_, at)| view[at + 0x2D] != 0)
-        .map(|(file, at)| Slot {
-            key: format!("file{}", file + 1),
-            name: format!("File {}", file + 1),
-            base: at,
-            range: at + 0x10..at + 0x10 + ARIA_FILE,
-        })
-        .collect()
-}
-
 /// Without a checksum these are what say that the bytes are a save.
 fn aria_sane(view: &[u8], slot: &Slot) -> bool {
     let word = |offset: usize| U16.get(view, slot.base + offset);
@@ -645,9 +625,15 @@ pub(super) static ARIA_OF_SORROW: Definition = Definition {
                 and by values that agree with each other.",
     },
     store: Store::Plain(0x8000),
-    slots: aria_slots,
-    sums: |_, _| Vec::new(),
-    copies: no_copies,
+    // No checksum: three files of 0x8F8 bytes after the game's name; a used one
+    // has a level.
+    slots: Slots::Rule(
+        SlotRule::files(3, 0x8F8, (0x10, 0x908))
+            .file_marker(0, b"CASTLEVANIA2-010")
+            .used(0x2D, U8),
+    ),
+    sums: Sums::None,
+    copies: Copies::None,
     sane: aria_sane,
     refuse: never_refused,
     marker_is_proof: true,

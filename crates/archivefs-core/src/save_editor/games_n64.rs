@@ -158,9 +158,9 @@ pub(super) static SUPER_MARIO_64: Definition = Definition {
                 star total the game counts from these.",
     },
     store: Store::N64Eeprom,
-    slots: sm64_slots,
-    sums: sm64_sums,
-    copies: sm64_copies,
+    slots: Slots::Custom(sm64_slots),
+    sums: Sums::Custom(sm64_sums),
+    copies: Copies::Custom(sm64_copies),
     sane: any_values,
     refuse: never_refused,
     marker_is_proof: true,
@@ -251,14 +251,14 @@ pub(super) static MARIO_KART_64: Definition = Definition {
         notes: "The cups won in each class. Time trial records are checked but not edited.",
     },
     store: Store::N64Eeprom,
-    slots: mk64_slots,
-    sums: |view, _| vec![Sum::new("cups", 0x186, &mk64_cups(view))],
-    copies: |_| {
+    slots: Slots::Custom(mk64_slots),
+    sums: Sums::Custom(|view, _| vec![Sum::new("cups", 0x186, &mk64_cups(view))]),
+    copies: Copies::Custom(|_| {
         vec![Copy {
             from: 0x180..0x188,
             to: 0x1F8,
         }]
-    },
+    }),
     sane: any_values,
     refuse: never_refused,
     marker_is_proof: false,
@@ -373,12 +373,12 @@ pub(super) static BANJO_KAZOOIE: Definition = Definition {
                 were collected where is not changed.",
     },
     store: Store::N64Eeprom,
-    slots: banjo_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(banjo_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = rare_sum(&view[slot.base..slot.base + 0x74]);
         vec![Sum::new("checksum", slot.base + 0x74, &sum.to_be_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: any_values,
     refuse: banjo_twice,
     marker_is_proof: false,
@@ -686,14 +686,14 @@ pub(super) static OCARINA_OF_TIME: Definition = Definition {
                 only what fits where you are.",
     },
     store: Store::N64Sram,
-    slots: oot_slots,
-    sums: oot_sums,
-    copies: |slot| {
+    slots: Slots::Custom(oot_slots),
+    sums: Sums::Custom(oot_sums),
+    copies: Copies::Custom(|slot| {
         vec![Copy {
             from: slot.range.clone(),
             to: slot.range.start + OOT_COPY,
         }]
-    },
+    }),
     sane: |view, slot| hearts_ok(view, slot.base + 0x4E, slot.base + 0x50),
     refuse: never_refused,
     marker_is_proof: true,
@@ -1302,17 +1302,17 @@ pub(super) static MAJORAS_MASK: Definition = Definition {
                 another layout and are refused.",
     },
     store: Store::N64Flash,
-    slots: mm_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(mm_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = byte_sum(&view[slot.base..slot.base + 0x100A]);
         vec![Sum::new("checksum", slot.base + 0x100A, &sum.to_be_bytes())]
-    },
-    copies: |slot| {
+    }),
+    copies: Copies::Custom(|slot| {
         vec![Copy {
             from: slot.range.clone(),
             to: slot.range.start + MM_COPY,
         }]
-    },
+    }),
     sane: |view, slot| hearts_ok(view, slot.base + 0x34, slot.base + 0x36),
     refuse: mm_refuse,
     marker_is_proof: true,

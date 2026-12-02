@@ -4,49 +4,11 @@
 //! Field tables ported from game-tools-collection (see
 //! `docs/THIRD_PARTY_NOTICES.md`).
 
+use super::FormatInfo;
 use super::definition::*;
 use super::release::{Code, untested};
-use super::{FormatInfo, u16le};
 
 // --- The Legend of Zelda: Oracle of Ages and Oracle of Seasons -------------
-
-const ORACLE_FILE: usize = 0x550;
-/// A file is `ORACLE_FILE` bytes, checksum first, at this offset from the
-/// file's base; offsets below are relative to the base.
-const ORACLE_START: usize = 0x10;
-/// Where the second copy of the first file begins.
-const ORACLE_COPY: usize = 0x1000;
-
-fn oracle_slots(view: &[u8], marker: &[u8; 8]) -> Vec<Slot> {
-    (0..3)
-        .map(|file| (file, file * ORACLE_FILE))
-        .filter(|(_, at)| &view[at + 0x12..at + 0x1A] == marker)
-        .map(|(file, at)| Slot {
-            key: format!("file{}", file + 1),
-            name: format!("File {}", file + 1),
-            base: at,
-            range: at + ORACLE_START..at + ORACLE_START + ORACLE_FILE,
-        })
-        .collect()
-}
-
-fn oracle_sums(view: &[u8], slot: &Slot) -> Vec<Sum> {
-    let data = &view[slot.base + 0x12..slot.base + ORACLE_START + ORACLE_FILE];
-    let words = data.chunks_exact(2);
-    let sum = words.fold(0u16, |sum, word| sum.wrapping_add(u16le(word, 0)));
-    vec![Sum::new(
-        "checksum",
-        slot.base + ORACLE_START,
-        &sum.to_le_bytes(),
-    )]
-}
-
-fn oracle_copies(slot: &Slot) -> Vec<Copy> {
-    vec![Copy {
-        from: slot.range.clone(),
-        to: slot.base + ORACLE_COPY,
-    }]
-}
 
 /// Where each game keeps what `oracle_sane` and the limits look at.
 struct Oracle {
@@ -163,6 +125,19 @@ const ORACLE_UNSEEN: &[&str] = &[
     "file*.mystery",
 ];
 
+/// Three files of 0x550 bytes from 0x10, each begun by its checksum and the
+/// game's marker, and kept a second time 0xFF0 bytes later.
+const fn oracle_slots(marker: &'static [u8]) -> Slots {
+    Slots::Rule(SlotRule::files(3, 0x550, (0x10, 0x560)).marker(0x12, marker))
+}
+
+const ORACLE_SUMS: Sums = Sums::Rule(&[SumRule {
+    name: "checksum",
+    at: 0x10,
+    over: (0x12, 0x560),
+    algorithm: Algorithm::Words16,
+}]);
+
 pub(super) static ORACLE_OF_AGES: Definition = Definition {
     partly: (&[], ""),
     unseen: ORACLE_UNSEEN,
@@ -173,9 +148,9 @@ pub(super) static ORACLE_OF_AGES: Definition = Definition {
         notes: ORACLE_NOTES,
     },
     store: Store::Plain(0x2000),
-    slots: |view| oracle_slots(view, b"Z21216-0"),
-    sums: oracle_sums,
-    copies: oracle_copies,
+    slots: oracle_slots(b"Z21216-0"),
+    sums: ORACLE_SUMS,
+    copies: Copies::Whole(0xFF0),
     sane: |view, slot| oracle_sane(view, slot, &AGES),
     refuse: never_refused,
     marker_is_proof: true,
@@ -269,9 +244,9 @@ pub(super) static ORACLE_OF_SEASONS: Definition = Definition {
         notes: ORACLE_NOTES,
     },
     store: Store::Plain(0x2000),
-    slots: |view| oracle_slots(view, b"Z11216-0"),
-    sums: oracle_sums,
-    copies: oracle_copies,
+    slots: oracle_slots(b"Z11216-0"),
+    sums: ORACLE_SUMS,
+    copies: Copies::Whole(0xFF0),
     sane: |view, slot| {
         oracle_sane(view, slot, &SEASONS)
             && bcd(2).digits(view, slot.base + 0x107)
@@ -362,25 +337,6 @@ pub(super) static ORACLE_OF_SEASONS: Definition = Definition {
 
 // --- The Legend of Zelda: Link's Awakening, and DX --------------------------
 
-/// Three files, `STRIDE` apart; each begins with the same five bytes.
-fn awakening_slots<const STRIDE: usize>(view: &[u8]) -> Vec<Slot> {
-    let marked = |at: usize| view[at + 0x100..at + 0x105] == [1, 3, 5, 7, 9];
-    if !(0..3).all(|file| marked(file * STRIDE)) {
-        return Vec::new();
-    }
-    (0..3)
-        .map(|file| (file, file * STRIDE))
-        // An empty file has no hearts.
-        .filter(|(_, at)| view[at + 0x460] != 0)
-        .map(|(file, at)| Slot {
-            key: format!("file{}", file + 1),
-            name: format!("File {}", file + 1),
-            base: at,
-            range: at + 0x100..at + 0x100 + STRIDE,
-        })
-        .collect()
-}
-
 /// Two bytes of decimal digits, highest first.
 const AWAKENING_RUPEES: Num = Num {
     big: true,
@@ -417,6 +373,16 @@ const AWAKENING_GROUPS: &[Group] = &[group(
     ],
 )];
 
+/// Three files `stride` apart; every place begins with the same five bytes,
+/// and a used file has hearts.
+const fn awakening_slots(stride: usize) -> Slots {
+    Slots::Rule(
+        SlotRule::files(3, stride, (0x100, 0x100 + stride))
+            .every(0x100, &[1, 3, 5, 7, 9])
+            .used(0x460, U8),
+    )
+}
+
 const AWAKENING_NOTES: &str = "Hearts and rupees. Items, dungeons and the story are not changed. \
                                The game keeps no checksum, so a save is recognised by its markers \
                                and by values that make sense.";
@@ -431,9 +397,9 @@ pub(super) static LINKS_AWAKENING: Definition = Definition {
         notes: AWAKENING_NOTES,
     },
     store: Store::Plain(0x2000),
-    slots: awakening_slots::<0x385>,
-    sums: |_, _| Vec::new(),
-    copies: no_copies,
+    slots: awakening_slots(0x385),
+    sums: Sums::None,
+    copies: Copies::None,
     sane: awakening_sane,
     refuse: never_refused,
     marker_is_proof: true,
@@ -484,9 +450,9 @@ pub(super) static LINKS_AWAKENING_DX: Definition = Definition {
         notes: AWAKENING_NOTES,
     },
     store: Store::Plain(0x8000),
-    slots: awakening_slots::<0x3AD>,
-    sums: |_, _| Vec::new(),
-    copies: no_copies,
+    slots: awakening_slots(0x3AD),
+    sums: Sums::None,
+    copies: Copies::None,
     sane: awakening_sane,
     refuse: never_refused,
     marker_is_proof: true,

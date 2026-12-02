@@ -90,12 +90,12 @@ pub(super) static SUPER_METROID: Definition = Definition {
                 changed.",
     },
     store: Store::Plain(0x2000),
-    slots: metroid_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(metroid_slots),
+    sums: Sums::Custom(|view, slot| {
         let file = (slot.base - 0x10) / METROID_FILE;
         metroid_sum_places(view, file, slot.base)
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: metroid_sane,
     refuse: never_refused,
     marker_is_proof: true,
@@ -248,13 +248,13 @@ pub(super) static CHRONO_TRIGGER: Definition = Definition {
                 levels and story progress are not changed.",
     },
     store: Store::Plain(0x2000),
-    slots: chrono_slots,
-    sums: |view, slot| {
+    slots: Slots::Custom(chrono_slots),
+    sums: Sums::Custom(|view, slot| {
         let sum = chrono_sum(&view[slot.range.clone()]);
         let file = slot.base / CHRONO_FILE;
         vec![Sum::new("checksum", 0x1FF0 + 2 * file, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    }),
+    copies: Copies::None,
     sane: chrono_sane,
     refuse: never_refused,
     // Two bytes are too little to name a damaged file by.
@@ -349,16 +349,6 @@ fn dkc_slots(view: &[u8]) -> Vec<Slot> {
         .collect()
 }
 
-fn dkc_sums(view: &[u8], slot: &Slot) -> Vec<Sum> {
-    let words = view[slot.base + 0xC..slot.base + 0x11E].chunks_exact(2);
-    let (sum, mix) = words.fold((0u16, 0u16), |(sum, mix), word| {
-        let word = u16le(word, 0);
-        (sum.wrapping_add(word), mix ^ word)
-    });
-    let value = u32::from(sum) << 16 | u32::from(mix);
-    vec![Sum::new("checksum", slot.base + 8, &value.to_le_bytes())]
-}
-
 /// The game's own count of what was done: one for every bit of a level.
 fn dkc_rate_of(view: &[u8], base: usize) -> u64 {
     let levels = &view[base + 0x17..base + 0xF8];
@@ -399,9 +389,14 @@ pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
                 collected items are not changed.",
     },
     store: Store::Plain(0x800),
-    slots: dkc_slots,
-    sums: dkc_sums,
-    copies: no_copies,
+    slots: Slots::Custom(dkc_slots),
+    sums: Sums::Rule(&[SumRule {
+        name: "checksum",
+        at: 8,
+        over: (0xC, 0x11E),
+        algorithm: Algorithm::AddXor32,
+    }]),
+    copies: Copies::None,
     sane: dkc_sane,
     refuse: never_refused,
     marker_is_proof: true,
@@ -820,25 +815,9 @@ pub(super) static DONKEY_KONG_COUNTRY: Definition = Definition {
 
 // --- Final Fantasy VI ------------------------------------------------------
 
-const FF6_FILE: usize = 0xA00;
 const FF6_CHARACTER: usize = 0x25;
 /// Fourteen party members; the two records after them are for guests.
 const FF6_PARTY: usize = 14;
-
-/// The file has no name in it, so a slot is one that was used (its checksum
-/// is not zero) and has a plausible party; the release says which game it is.
-fn ff6_slots(view: &[u8]) -> Vec<Slot> {
-    (0..3)
-        .map(|file| (file, file * FF6_FILE))
-        .filter(|(_, at)| u16le(view, at + 0x9FE) != 0 && ff6_party(view, *at) > 0)
-        .map(|(file, at)| Slot {
-            key: format!("file{}", file + 1),
-            name: format!("File {}", file + 1),
-            base: at,
-            range: at..at + FF6_FILE,
-        })
-        .collect()
-}
 
 fn ff6_there(view: &[u8], base: usize, who: usize) -> bool {
     let at = base + who * FF6_CHARACTER;
@@ -861,7 +840,8 @@ const FF6_CAPACITY: Num = Num {
 };
 
 fn ff6_sane(view: &[u8], slot: &Slot) -> bool {
-    U24.get(view, slot.base + 0x260) <= 9_999_999
+    ff6_party(view, slot.base) > 0
+        && U24.get(view, slot.base + 0x260) <= 9_999_999
         && U24.get(view, slot.base + 0x266) <= 9_999_999
         && view[slot.base + 0x264] < 60
         && view[slot.base + 0x265] < 60
@@ -895,15 +875,16 @@ pub(super) static FINAL_FANTASY_VI: Definition = Definition {
                 the ROM carefully.",
     },
     store: Store::Plain(0x2000),
-    slots: ff6_slots,
-    sums: |view, slot| {
-        let bytes = &view[slot.base..slot.base + 0x9FE];
-        let sum = bytes
-            .iter()
-            .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
-        vec![Sum::new("checksum", slot.base + 0x9FE, &sum.to_le_bytes())]
-    },
-    copies: no_copies,
+    // The file has no name in it: a slot was used when its checksum is not
+    // zero, and the release says which game it is.
+    slots: Slots::Rule(SlotRule::files(3, 0xA00, (0, 0xA00)).used(0x9FE, U16)),
+    sums: Sums::Rule(&[SumRule {
+        name: "checksum",
+        at: 0x9FE,
+        over: (0, 0x9FE),
+        algorithm: Algorithm::Bytes16 { start: 0 },
+    }]),
+    copies: Copies::None,
     sane: ff6_sane,
     refuse: never_refused,
     marker_is_proof: false,

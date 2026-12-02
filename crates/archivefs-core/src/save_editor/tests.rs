@@ -995,7 +995,7 @@ fn checksums_match_what_the_games_wrote() {
         range: 0..0x78,
     };
     let sum = |save: &[u8]| {
-        (games_n64::BANJO_KAZOOIE.sums)(save, &slot)[0]
+        games_n64::BANJO_KAZOOIE.sums.of(save, &slot)[0]
             .expected
             .clone()
     };
@@ -2347,4 +2347,43 @@ fn saves_without_a_checksum_must_agree_with_themselves() {
     let mut other = save;
     other[0x100] = 9;
     assert_eq!(game.probe(&other), Probe::No);
+}
+
+// --- The shared rules of the definition engine -------------------------------
+
+#[test]
+fn the_shared_checksum_algorithms_give_known_values() {
+    use definition::Algorithm;
+    let bytes = [0x01, 0x02, 0xFF, 0xFF];
+    assert_eq!(Algorithm::Bytes16 { start: 0 }.of(&bytes), [0x01, 0x02]);
+    assert_eq!(Algorithm::Bytes16 { start: 1 }.of(&bytes), [0x02, 0x02]);
+    // 0x0201 + 0xFFFF wraps to 0x0200.
+    assert_eq!(Algorithm::Words16.of(&bytes), [0x00, 0x02]);
+    // Sum 0x0200 above, 0x0201 ^ 0xFFFF = 0xFDFE below.
+    assert_eq!(Algorithm::AddXor32.of(&bytes), [0xFE, 0xFD, 0x00, 0x02]);
+}
+
+#[test]
+fn a_slot_rule_finds_used_slots_only_where_every_marker_is() {
+    use definition::{SlotRule, U8};
+    let rule = SlotRule::files(3, 0x10, (0, 0x10))
+        .file_marker(0x30, b"OK")
+        .every(0, b"M")
+        .used(1, U8);
+    let mut view = vec![0u8; 0x40];
+    for base in [0, 0x10, 0x20] {
+        view[base] = b'M';
+    }
+    view[0x11] = 1;
+    put(&mut view, 0x30, b"OK");
+    let found = definition::Slots::Rule(rule).find(&view);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].key.as_str(), found[0].range.clone()),
+        ("file2", 0x10..0x20)
+    );
+    // One place without the marker: not this game at all.
+    view[0x20] = 0;
+    let rule = SlotRule::files(3, 0x10, (0, 0x10)).every(0, b"M");
+    assert!(definition::Slots::Rule(rule).find(&view).is_empty());
 }
