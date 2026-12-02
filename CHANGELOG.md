@@ -15,6 +15,12 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
+  descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
+  Game Boy Advance games, check them, add them to the library and play them.
+  - Downloads a small selection of games checked against their developer's own site, from the developer's
+    published releases. Every other game can be browsed and links to its official page.
+  - The network is used only when asked. A game taken out of the library is kept, not deleted.
 - A library scan now lists loose disc games of Sega Saturn, Sega CD and PC Engine CD (CUE sheets) and
   Dreamcast (GDI, and CUE that marks a GD-ROM's areas), not only PlayStation. A Dreamcast CUE is
   listed and can be checked but not played yet; when the same tracks are also a GDI, one of the

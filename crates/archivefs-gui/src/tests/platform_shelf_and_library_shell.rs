@@ -58,6 +58,25 @@ fn desktop_entry_startup_wm_class_matches_the_linux_app_id() {
 }
 
 #[test]
+fn the_network_library_never_logs_whole_addresses() {
+    use log::Log;
+    let at = |level, target| {
+        let metadata = log::Metadata::builder().level(level).target(target).build();
+        StderrLogger.enabled(&metadata)
+    };
+    // ureq writes an address in full only where trace is enabled for it.
+    let before = log::max_level();
+    log::set_max_level(log::LevelFilter::Trace);
+    let (ureq, proto, ours) = (
+        at(log::Level::Trace, "ureq::util"),
+        at(log::Level::Trace, "ureq_proto::client"),
+        at(log::Level::Trace, "archivefs_gui"),
+    );
+    log::set_max_level(before);
+    assert_eq!((ureq, proto, ours), (false, false, true));
+}
+
+#[test]
 fn log_level_prefers_emuwiz_over_the_legacy_variable() {
     use log::LevelFilter;
     assert_eq!(
