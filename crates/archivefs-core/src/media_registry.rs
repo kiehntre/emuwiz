@@ -713,13 +713,14 @@ pub fn requires_spectrum_structure(extension: &str) -> bool {
 /// The one list of extensions the Library scan stores only after a bounded
 /// structural check of the bytes (`crate::archive_kind_in_root`): a Wii U
 /// `.rpx` inside an extracted title, an Amiga `.hdf`/`.hdfx` RDB image, a
-/// PlayStation `.cue` whose sheet and tracks validate, and the Sinclair
+/// disc `.cue` or `.gdi` whose sheet and tracks validate, and the Sinclair
 /// formats above. The scanner reaches its structural branches only through
 /// this predicate, the fingerprint cache refuses to reuse a verdict for these
 /// extensions through it, and `crate::format_coverage_matrix` reads it, so a
 /// new gate cannot be added in one place and forgotten in the others.
 pub fn requires_structural_gate(extension: &str) -> bool {
-    matches!(extension, "rpx" | "hdf" | "hdfx" | "cue") || requires_spectrum_structure(extension)
+    matches!(extension, "rpx" | "hdf" | "hdfx" | "cue" | "gdi")
+        || requires_spectrum_structure(extension)
 }
 
 /// Storage kind for a recognised dispatch extension. Spectrum candidates still
@@ -748,10 +749,12 @@ pub fn is_corroboration_candidate(extension: &str) -> bool {
 /// Whether a filesystem-watcher event on a file with `extension` (lowercase,
 /// no dot) is worth a rescan: either the extension is recognised outright,
 /// or it is a corroboration candidate whose eventual kind depends on
-/// evidence a rescan re-evaluates. This is the single source of truth the
+/// evidence a rescan re-evaluates, or a disc sheet. This is the single source of truth the
 /// watcher consults - it must never maintain its own extension list.
 pub fn is_watch_relevant_extension(extension: &str) -> bool {
-    is_recognized_extension(extension) || is_corroboration_candidate(extension)
+    is_recognized_extension(extension)
+        || is_corroboration_candidate(extension)
+        || matches!(extension, "cue" | "gdi")
 }
 
 #[cfg(test)]
@@ -795,7 +798,7 @@ mod tests {
     #[test]
     fn structural_gates_are_the_documented_set_and_never_stored_on_extension_alone() {
         for extension in [
-            "rpx", "hdf", "hdfx", "cue", "z80", "sna", "szx", "trd", "scl",
+            "rpx", "hdf", "hdfx", "cue", "gdi", "z80", "sna", "szx", "trd", "scl",
         ] {
             assert!(requires_structural_gate(extension), ".{extension}");
         }
@@ -804,7 +807,7 @@ mod tests {
         }
         // Sinclair formats are also media rows (dispatch candidates); the other
         // gates are deliberately not, so a junk file is never stored by name.
-        for extension in ["rpx", "hdf", "hdfx", "cue"] {
+        for extension in ["rpx", "hdf", "hdfx", "cue", "gdi"] {
             assert_eq!(kind_for_extension(extension), None, ".{extension}");
         }
     }
@@ -813,6 +816,9 @@ mod tests {
     fn an_unrecognised_extension_is_neither_a_kind_nor_watch_relevant() {
         assert_eq!(kind_for_extension("nfo"), None);
         assert!(!is_watch_relevant_extension("nfo"));
+        for sheet in ["cue", "gdi"] {
+            assert!(is_watch_relevant_extension(sheet));
+        }
     }
 
     // --- Loose cartridge-ROM recognition (added for Library Organisation gap) ---

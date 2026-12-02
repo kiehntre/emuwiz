@@ -481,6 +481,23 @@ fn directory_content_is_rejected() {
     assert_eq!(error.kind, LaunchPreflightErrorKind::ContentNotRegularFile);
 }
 
+// --- a Dreamcast CUE is withheld whatever folder it is in -----------------------
+
+#[test]
+fn a_dreamcast_cue_is_rejected_before_anything_else_is_read() {
+    let ready = build_ready_fixture("dreamcast-cue");
+    let mut request = ready.request.clone();
+    request.selected_content_path = ready.fixture.write("content/game.cue", b"FILE");
+    request.expected_platform_id = "Dreamcast".into();
+    let error = preflight_retroarch_launch(&request, &HostReadOnlyFilesystem, &ready.fixture.env())
+        .unwrap_err();
+    assert_eq!(
+        error.kind,
+        LaunchPreflightErrorKind::CandidateContentUnsupported
+    );
+    assert!(error.detail.contains("not played yet"), "{}", error.detail);
+}
+
 // --- changed content identity rejected before spawn -----------------------------
 
 #[test]

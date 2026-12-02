@@ -102,6 +102,9 @@ mod amiga_adf_identity_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/disc_sheet_tests.rs"]
+pub(crate) mod disc_sheet_tests;
 mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
@@ -696,7 +699,8 @@ pub(crate) fn changed_disc_identities_in(
     let mut statement = connection
         .prepare(
             "SELECT archive_id, dat_source_id, facts_json FROM library_dat_identities \
-             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%'",
+             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%' \
+             OR facts_json LIKE '%.gdi\"%'",
         )
         .map_err(|error| db_error("failed to prepare disc identity query", error))?;
     let rows = statement
@@ -5449,6 +5453,28 @@ impl Database {
         tx.commit()
             .map_err(|error| db_error("failed to commit upsert_archive", error))?;
         Ok(outcome)
+    }
+
+    /// The disc sheets and ISOs of one source that are library rows, present
+    /// (`true`) or Missing.
+    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashMap<PathBuf, bool>> {
+        let failed = |error| db_error("failed to load listed disc paths", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path, last_verified_missing_at IS NULL FROM archives \
+                 WHERE source_folder_id = ?1 AND \
+                 lower(CAST(substr(relative_path, -4) AS TEXT)) IN ('.cue', '.gdi', '.iso')",
+            )
+            .map_err(failed)?;
+        statement
+            .query_map([folder.id], |row| {
+                let path = OsString::from_vec(row.get(0)?);
+                Ok((folder.path.join(path), row.get(1)?))
+            })
+            .map_err(failed)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
     }
 
     pub(crate) fn load_scan_fingerprints(
@@ -10849,6 +10875,7 @@ fn scan_and_persist_folders_transaction(
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_listed_discs(database.listed_disc_paths(folder)?)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,

@@ -400,6 +400,15 @@ pub fn preflight_retroarch_launch(
         ));
     }
 
+    if let Some(detail) =
+        crate::ingestion::disc_sheet::launch_refusal(content_path, &request.expected_platform_id)
+    {
+        return Err(preflight_error(
+            LaunchPreflightErrorKind::CandidateContentUnsupported,
+            detail,
+        ));
+    }
+
     // A prepared Saturn copy is removed or replaced as a whole, so saves must
     // not be kept beside it: the same check a game inside an archive passes.
     if request.expected_platform_id == crate::recovery::capability::SATURN
