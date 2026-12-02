@@ -18,7 +18,7 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 | Registered platforms | 89 |
 | PLATFORM × EXTENSION rows | 447 |
 | Strong claims | 108 |
-| Strong claims the plain scan does not store | 5 |
+| Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
 | Platforms claiming no extension | 1 |
 | Registered extensions no platform claims | 7 |
@@ -29,7 +29,6 @@ Strong claims the Library scanner knowingly does not persist. Each needs a reaso
 
 | Extension | Platform | Reason |
 |---|---|---|
-| `.gdi` | Dreamcast | a GD-ROM is a sheet plus track files; the explicit Discovery import validates every track as a companion (`ingestion::gdi`), the plain scan has no structural gate yet |
 | `.ecm` | PSX | ECM is a generic error-correction-stripped wrapper around any CD image, not a PlayStation format; it needs a wrapper inspector before any platform claim |
 | `.wad` | Wii | collides with DOOM-engine IWAD/PWAD files; needs the Wii WAD header check before a loose file is stored as a Wii title |
 | `.n-gage` | NGage | non-standard extension with no documented container; no inspector exists |
@@ -145,12 +144,12 @@ None.
 | Bandai WonderSwan Color | `.ws` | weak | stored (extension) | ROM cartridge | content | WonderSwan (probable) | - | WonderSwan | - | standalone (strongly known) | synthetic-validated |
 | Bandai WonderSwan Color | `.bin` | weak (shared) | stored (needs corroboration) | - | content | ambiguous | - | - | 3DO, AmigaCD32, AmstradGX4000, Atari 8-bit, Atari Jaguar, Atari Lynx, Atari2600, Atari5200, Atari7800, CasioLoopy, ColecoVision, Commodore 64, Commodore CDTV, Dreamcast, FM Towns, Game Boy, Game Boy Advance, Game Boy Color, GameGear, Intellivision, MasterSystem, MegaDrive, N64, NES, Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo64, Nintendo DS, PC Engine, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, SNES, Saturn, Sega 32X, Sega CD, Sega Pico, TurboGrafx-16, Vectrex, Videopac, Virtual Boy, Watara Supervision, WonderSwan | standalone (strongly known) | synthetic-validated |
 | Bandai WonderSwan Color | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, Xbox, Xbox360, ZX Spectrum | standalone (strongly known) | synthetic-validated |
-| BBC Micro | `.uef` | weak | stored (extension) | Cassette/tape image | content | ambiguous | - | - | Acorn Electron | none reviewed | none |
-| BBC Micro | `.ssd` | weak | stored (extension) | Computer disk image | - | ambiguous | - | - | Acorn Electron | none reviewed | none |
-| BBC Micro | `.dsd` | weak | stored (extension) | Computer disk image | - | unknown | - | - | - | none reviewed | none |
-| BBC Micro | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Electron, Amstrad CPC, Apple II, AtariST, Enterprise, MSX, MSX2, Macintosh, NEC PC-8801, NEC PC-9801, Oric, PC-98, Sharp X68000, ZX Spectrum | none reviewed | none |
-| BBC Micro | `.adf` | weak (shared) | stored (extension) | Amiga image | content | ambiguous | - | - | Acorn Archimedes, Acorn Electron, Amiga | none reviewed | none |
-| BBC Micro | `.adl` | weak | NOT STORED | - | - | ambiguous | - | - | Acorn Archimedes | none reviewed | none |
+| BBC Micro | `.uef` | weak | stored (extension) | Cassette/tape image | content | ambiguous | - | - | Acorn Electron | standalone (exact) | none |
+| BBC Micro | `.ssd` | weak | stored (extension) | Computer disk image | - | ambiguous | - | - | Acorn Electron | standalone (exact) | none |
+| BBC Micro | `.dsd` | weak | stored (extension) | Computer disk image | - | unknown | - | - | - | standalone (exact) | none |
+| BBC Micro | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Electron, Amstrad CPC, Apple II, AtariST, Enterprise, MSX, MSX2, Macintosh, NEC PC-8801, NEC PC-9801, Oric, PC-98, Sharp X68000, ZX Spectrum | standalone (exact) | none |
+| BBC Micro | `.adf` | weak (shared) | stored (extension) | Amiga image | content | ambiguous | - | - | Acorn Archimedes, Acorn Electron, Amiga | standalone (exact) | none |
+| BBC Micro | `.adl` | weak | NOT STORED | - | - | ambiguous | - | - | Acorn Archimedes | standalone (exact) | none |
 | Casio Loopy | `.bin` | weak (shared) | stored (needs corroboration) | - | content | ambiguous | - | - | 3DO, AmigaCD32, AmstradGX4000, Atari 8-bit, Atari Jaguar, Atari Lynx, Atari2600, Atari5200, Atari7800, ColecoVision, Commodore 64, Commodore CDTV, Dreamcast, FM Towns, Game Boy, Game Boy Advance, Game Boy Color, GameGear, Intellivision, MasterSystem, MegaDrive, N64, NES, Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo64, Nintendo DS, PC Engine, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, SNES, Saturn, Sega 32X, Sega CD, Sega Pico, TurboGrafx-16, Vectrex, Videopac, Virtual Boy, Watara Supervision, WonderSwan, WonderSwan Color | none reviewed | none |
 | ColecoVision | `.col` | strong | stored (extension) | ROM cartridge | content | ColecoVision (probable) | ColecoVision | - | - | standalone (strongly known) | none |
 | ColecoVision | `.rom` | weak (shared) | NOT STORED | - | content | ambiguous | - | - | Atari 8-bit, Atari Jaguar, Atari2600, Atari5200, Atari7800, Enterprise, GameGear, Intellivision, MSX, MSX2, MasterSystem, N64, NES, SNES, Thomson MO, Thomson TO, Vectrex | standalone (strongly known) | none |
@@ -393,7 +392,7 @@ None.
 | Sega 32X | `.md` | weak | stored (needs corroboration) | ROM cartridge | - | ambiguous | - | - | MegaDrive, Sega Pico | standalone (strongly known) | real-validated |
 | Sega 32X | `.smd` | weak | stored (extension) | ROM cartridge | - | MegaDrive (probable) | MegaDrive | MegaDrive | - | standalone (strongly known) | real-validated |
 | Sega 32X | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, PlayStation Vita, SNES, ScummVM, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | standalone (strongly known) | real-validated |
-| Sega Dreamcast | `.gdi` | strong | NOT STORED (deferred) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
+| Sega Dreamcast | `.gdi` | strong | stored (structural gate) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.cdi` | strong | stored (extension) | Disc image | content | Dreamcast (probable) | - | - | - | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.iso` | weak (shared) | stored (extension) | Disc image | content | ambiguous | - | - | 3DO, Amiga, AmigaCD32, Commodore CDTV, FM Towns, GameCube, Macintosh, Neo Geo CD, PC, PC Engine CD, PC-FX, PS2, PS3, PSP, PSX, Philips CD-i, Saturn, Sega CD, Wii, WiiU, Xbox, Xbox360 | standalone (exact) | synthetic-validated |
 | Sega Dreamcast | `.cue` | weak (shared) | stored (structural gate) | - | - | ambiguous | - | - | 3DO, AmigaCD32, Commodore CDTV, FM Towns, Neo Geo CD, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, Saturn, Sega CD | standalone (exact) | synthetic-validated |

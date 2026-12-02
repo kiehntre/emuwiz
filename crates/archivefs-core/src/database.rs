@@ -102,6 +102,9 @@ mod amiga_adf_identity_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/disc_sheet_tests.rs"]
+pub(crate) mod disc_sheet_tests;
 mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
@@ -696,7 +699,8 @@ pub(crate) fn changed_disc_identities_in(
     let mut statement = connection
         .prepare(
             "SELECT archive_id, dat_source_id, facts_json FROM library_dat_identities \
-             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%'",
+             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%' \
+             OR facts_json LIKE '%.gdi\"%'",
         )
         .map_err(|error| db_error("failed to prepare disc identity query", error))?;
     let rows = statement
@@ -5449,6 +5453,28 @@ impl Database {
         tx.commit()
             .map_err(|error| db_error("failed to commit upsert_archive", error))?;
         Ok(outcome)
+    }
+
+    /// The disc sheets and ISOs of one source that are library rows, present
+    /// (`true`) or Missing.
+    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashMap<PathBuf, bool>> {
+        let failed = |error| db_error("failed to load listed disc paths", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path, last_verified_missing_at IS NULL FROM archives \
+                 WHERE source_folder_id = ?1 AND \
+                 lower(CAST(substr(relative_path, -4) AS TEXT)) IN ('.cue', '.gdi', '.iso')",
+            )
+            .map_err(failed)?;
+        statement
+            .query_map([folder.id], |row| {
+                let path = OsString::from_vec(row.get(0)?);
+                Ok((folder.path.join(path), row.get(1)?))
+            })
+            .map_err(failed)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
     }
 
     pub(crate) fn load_scan_fingerprints(
@@ -10849,6 +10875,7 @@ fn scan_and_persist_folders_transaction(
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_listed_discs(database.listed_disc_paths(folder)?)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,
@@ -22022,6 +22049,79 @@ echo "$out"
         let summary = scan_and_persist(&mut database, &config, "initial").unwrap();
 
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
+    }
+
+    /// A scan records the one machine an IPF disk names, over a folder that
+    /// says otherwise but never over the person's own choice.
+    #[test]
+    fn an_ipf_disk_is_filed_under_the_one_machine_it_names() {
+        use crate::ipf_info::tests::ipf_naming;
+        let root = temp_dir("ingestion-ipf");
+        let source = root.join("disks");
+        write_archive_file(&source, "Amiga Game.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Chosen.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Both.ipf", &ipf_naming(&[1, 2]));
+        write_archive_file(&source, "Unmapped.ipf", &ipf_naming(&[9]));
+        write_archive_file(&source, "Damaged.ipf", b"CAPS");
+        write_archive_file(&source, "atarist/Misfiled.ipf", &ipf_naming(&[1]));
+        let database_path = root.join("library.sqlite3");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(&database_path).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let found = |database: &Database, name: &str| {
+            let row = database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.absolute_path.ends_with(name))
+                .unwrap();
+            (row.id, row.platform, row.platform_source)
+        };
+        let amiga = (Some("Amiga".into()), Some("header_identity".into()));
+        for name in ["Amiga Game.ipf", "atarist/Misfiled.ipf"] {
+            let (_, platform, source) = found(&database, name);
+            assert_eq!((platform, source), amiga, "{name}");
+        }
+        for name in ["Both.ipf", "Unmapped.ipf", "Damaged.ipf"] {
+            assert_eq!(found(&database, name).1, None, "{name}");
+        }
+        let chosen = found(&database, "Chosen.ipf").0;
+        database.set_manual_platform(chosen, "AtariST").unwrap();
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(found(&database, "Chosen.ipf").1.as_deref(), Some("AtariST"));
+    }
+
+    #[test]
+    fn kickstart_zips_in_an_amiga_folder_are_not_games() {
+        let root = temp_dir("ingestion-kickstart");
+        let source = root.join("Commodore - Amiga");
+        zip_fixture(&source, "[BIOS] Kickstart (v1.3).zip", "Kick.rom", b"rom");
+        zip_fixture(&source, "[BIOS] Really a game.zip", "Game.ipf", b"ipf");
+        zip_fixture(&source, "Kickstart story.zip", "Kick.rom", b"rom");
+        write_archive_file(&source, "[BIOS] Damaged.zip", b"not a zip");
+        let other = root.join("Sega - Master System");
+        zip_fixture(&other, "[BIOS] Console.zip", "Bios.rom", b"rom");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        for folder in [&source, &other] {
+            let config = config_for(folder, &root.join("mount"));
+            scan_and_persist(&mut database, &config, "initial").unwrap();
+        }
+        let mut names: Vec<String> = database
+            .load_archives()
+            .unwrap()
+            .iter()
+            .filter_map(|row| Some(row.absolute_path.file_name()?.to_str()?.to_string()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Kickstart story.zip",
+                "[BIOS] Console.zip",
+                "[BIOS] Damaged.zip",
+                "[BIOS] Really a game.zip"
+            ]
+        );
     }
 
     #[test]

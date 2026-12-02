@@ -8,11 +8,17 @@
 //!
 //! - **ext4**, read-write, with the jbd2 journal **in use** (no `norecovery`
 //!   or `noload`), write **barriers on** (`barrier`, so `fsync` reaches the
-//!   device), `data=ordered` or `data=journal`, and **`errors=remount-ro`**
-//!   (ext4 stops writing as soon as it detects damage to its own metadata,
-//!   instead of continuing over it).
+//!   device), `data=ordered` or `data=journal`, and **no filesystem error on
+//!   record**. With `errors=remount-ro` ext4 itself stops writing as soon as
+//!   it detects damage to its own metadata. With `errors=continue` (the
+//!   usual default) it logs the damage and goes on, so the engine watches
+//!   the driver's persistent error counter instead: it must be readable and
+//!   0 when the plan is made, it is bound into the plan, and it is compared
+//!   before every step. An error found between two checks is caught at the
+//!   next one, not prevented; what makes that recoverable is that nothing
+//!   here deletes an original.
 //!
-//! The option is a prerequisite, not a substitute: the engine still fsyncs
+//! These are prerequisites, not substitutes: the engine still fsyncs
 //! every file and directory explicitly, journals every step and re-verifies
 //! content. Under [`FsPolicy::TestScratch`] (selected only by a test-only
 //! `ScratchAuthority`, never by anything in a folder) `errors=continue` is
@@ -35,21 +41,26 @@ use std::path::{Path, PathBuf};
 /// device (an ext4 made or mounted without one).
 const NO_JOURNAL: &str = "emuwiz:no-jbd2-journal";
 
+/// Pseudo-option carrying the filesystem's own persistent error counter
+/// (`/sys/fs/ext4/<dev>/errors_count`). Being part of the recorded mount
+/// facts, it is bound into every plan and compared again before every step:
+/// an error ext4 reports during a move stops that move.
+const ERROR_COUNT: &str = "emuwiz:errors-count=";
+
 /// Which filesystem requirements apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FsPolicy {
-    /// Real libraries: every requirement, including `errors=remount-ro`.
+    /// Real libraries: `errors=remount-ro`, or `errors=continue` with the
+    /// drive's error counter watched.
     Production,
     /// Test builds only, on scratch roots a `ScratchAuthority` created: as
     /// Production, except that `errors=continue` is accepted (this host's
     /// test filesystems use it). Not power-loss evidence.
     TestScratch,
     /// Test builds only, on scratch roots a strict `ScratchAuthority`
-    /// created on disposable ext4 fixtures: exactly Production's
-    /// requirements, `errors=remount-ro` included. It exists so the full
-    /// production eligibility policy runs end to end under test while real
-    /// libraries (Production plans) stay unexecutable.
+    /// created on disposable ext4 fixtures: as Production, but
+    /// `errors=remount-ro` only.
     TestStrict,
 }
 
@@ -151,6 +162,12 @@ fn inspect_mount_table(path: &Path) -> Result<MountFacts, String> {
         });
         if !journalled {
             options.push(NO_JOURNAL.into());
+        }
+        if let Some(count) = std::fs::read_to_string(format!("/sys/fs/ext4/{name}/errors_count"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+        {
+            options.push(format!("{ERROR_COUNT}{count}"));
         }
         Some(options)
     })
@@ -272,15 +289,38 @@ pub fn supported(facts: &MountFacts, policy: FsPolicy) -> Result<Vec<String>, St
         None => return Err(format!("{at}: the ext4 data mode is unknown")),
     }
     let mut notes = Vec::new();
+    let errors_recorded = journal
+        .iter()
+        .find_map(|x| x.strip_prefix(ERROR_COUNT))
+        .and_then(|n| n.parse::<u64>().ok());
+    if policy != FsPolicy::TestScratch
+        && let Some(count) = errors_recorded.filter(|n| *n != 0)
+    {
+        return Err(format!(
+            "{at} has {count} filesystem error(s) recorded by ext4; check and repair the drive (e2fsck) first"
+        ));
+    }
     let errors = journal
         .iter()
         .chain(&facts.mount_options)
         .find_map(|x| x.strip_prefix("errors="));
     match (errors, policy) {
         (Some("remount-ro"), _) => {}
+        (Some("continue"), FsPolicy::Production) if errors_recorded == Some(0) => {
+            notes.push(format!(
+                "{at} uses errors=continue (ext4 keeps writing after it finds damage), so EmuWiz watches the drive's \
+                 own error count instead: none is recorded now, and one appearing during the move stops it with the \
+                 original kept"
+            ));
+        }
+        (Some("continue"), FsPolicy::Production) => {
+            return Err(format!(
+                "{at} uses errors=continue and its error count cannot be read, so drive health is unknown"
+            ));
+        }
         (Some("continue"), FsPolicy::TestScratch) => notes.push(format!(
             "{at} uses errors=continue: accepted for test scratch folders only (process-death evidence, not \
-             power-loss evidence); moving real games requires errors=remount-ro"
+             power-loss evidence); real games also need a watched, clean error count"
         )),
         (Some(other), _) => {
             return Err(format!(
@@ -445,7 +485,7 @@ mod tests {
                 "ext4",
                 &["rw"][..],
                 Some(&["barrier", "errors=continue", "data=ordered"][..]),
-                "errors=remount-ro",
+                "errors=continue",
             ),
             (
                 "ext4",
@@ -455,7 +495,7 @@ mod tests {
             ),
         ] {
             for policy in [Production, TestScratch, TestStrict] {
-                if why == "errors=remount-ro" && policy == TestScratch {
+                if why == "errors=continue" && policy == TestScratch {
                     continue;
                 }
                 let err = supported(&facts(fstype, mount, journal), policy).expect_err(why);
@@ -468,20 +508,30 @@ mod tests {
     }
 
     #[test]
-    fn errors_continue_is_accepted_only_for_test_scratch_and_said_so() {
-        let f = facts(
-            "ext4",
-            &["rw"],
-            Some(&["barrier", "errors=continue", "data=ordered"]),
-        );
-        let err = supported(&f, Production).unwrap_err();
-        assert!(err.contains("planning and preview still work"), "{err}");
-        assert_eq!(
-            supported(&f, TestStrict).unwrap_err(),
-            err,
-            "the strict test policy is Production's"
-        );
-        let notes = supported(&f, TestScratch).unwrap();
+    fn errors_continue_needs_a_watched_clean_drive_outside_scratch_tests() {
+        let with = |count: Option<&str>| {
+            let mut journal = vec!["barrier", "errors=continue", "data=ordered"];
+            journal.extend(count);
+            facts("ext4", &["rw"], Some(&journal))
+        };
+        // Unknown health, or a recorded error, is refused.
+        let unknown = supported(&with(None), Production).unwrap_err();
+        assert!(unknown.contains("health is unknown"), "{unknown}");
+        let damaged = supported(&with(Some("emuwiz:errors-count=2")), Production).unwrap_err();
+        assert!(damaged.contains("2 filesystem error"), "{damaged}");
+        let clean = with(Some("emuwiz:errors-count=0"));
+        let notes = supported(&clean, Production).unwrap();
+        assert!(notes[0].contains("watches the drive"), "{notes:?}");
+        // The counter is part of the facts every step compares.
+        assert_ne!(clean, with(Some("emuwiz:errors-count=1")));
+        // Recorded damage is refused under remount-ro too.
+        let mut strict: Vec<&str> = GOOD.to_vec();
+        strict.push("emuwiz:errors-count=1");
+        for policy in [Production, TestStrict] {
+            assert!(supported(&facts("ext4", &["rw"], Some(&strict)), policy).is_err());
+        }
+        assert!(supported(&clean, TestStrict).is_err());
+        let notes = supported(&with(None), TestScratch).unwrap();
         assert!(
             notes
                 .iter()

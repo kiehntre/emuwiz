@@ -12,10 +12,10 @@ use eframe::egui;
 
 mod diagnosis;
 mod flatpak_graphics;
-mod known_unplayable;
+pub(crate) mod known_unplayable;
 pub(crate) mod route_truth;
 mod vita3k_package;
-pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding};
+pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding, LaunchFailure};
 pub(crate) use flatpak_graphics::{host_flatpak_graphics, note_flatpak_graphics};
 pub(crate) use known_unplayable::note_known_unplayable;
 pub(crate) use vita3k_package::note_vita3k_package;
@@ -150,6 +150,19 @@ pub(crate) fn project(
         // its visible identity-unverified warning and a Play action).
         LaunchReadinessInput::AtariSt(snapshot) if snapshot.launch_request().is_some() => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
+            summary.details.extend(snapshot.details());
+            summary
+        }
+        LaunchReadinessInput::Bbc(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Bbc(snapshot) => {
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            if snapshot.launch_request().is_none() {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = "This BBC Micro game cannot start yet".into();
+                summary.explanation = snapshot.reason();
+                summary.identity = IdentitySummary::NeedsReview;
+                summary.primary_action = None;
+            }
             summary.details.extend(snapshot.details());
             summary
         }
@@ -386,7 +399,8 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
         | IdentityUnknownReason::UnsupportedFormat(_)
         | IdentityUnknownReason::AmigaHardDisk
         | IdentityUnknownReason::AmigaIpf
-        | IdentityUnknownReason::NoLaunchRoute(_)) => base(
+        | IdentityUnknownReason::NoLaunchRoute(_)
+        | IdentityUnknownReason::FileNotChecked(_)) => base(
             ReadinessPresentationState::Blocked,
             &match reason {
                 IdentityUnknownReason::NoIdentityCheck(system) => {
@@ -1249,9 +1263,9 @@ pub(crate) fn show(
     action
 }
 
-/// Shown while the Library's check has not reached a current answer.
-pub(crate) const PLAY_RUNS_THE_CHECK: &str =
-    "Play checks that this game can start, then starts it. Nothing starts unless the check passes.";
+/// Shown while the checks have not reached a current answer.
+pub(crate) const PLAY_WAITS_FOR_CHECKS: &str =
+    "EmuWiz is checking that this game can start. Play is available once the checks pass.";
 
 /// The Library's selected-game readiness, before it is drawn.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1263,13 +1277,13 @@ pub(crate) struct CompactReadiness {
     pub(crate) reason: String,
     /// Why Play is disabled, for its hover text.
     pub(crate) headline: String,
-    /// Play is offered. True when ready and while no current answer exists,
-    /// because the Launch preflight still decides; false only for a current
-    /// refusal.
+    /// Play is offered: for a current answer that says the game can start, or
+    /// where pressing Play is what runs the one check left, the whole-file one.
+    /// Never while a check is running. The launch itself checks again.
     pub(crate) play_enabled: bool,
     /// The step that fixes the first problem, if any.
     pub(crate) fix: Option<ReadinessAction>,
-    /// No current answer yet: Play stays primary and the fix is secondary.
+    /// No final answer yet.
     pub(crate) pending: bool,
     pub(crate) more_findings: usize,
 }
@@ -1292,9 +1306,9 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             badge: status_label(State::Checking),
             tone: State::Checking,
             spinner: true,
-            reason: PLAY_RUNS_THE_CHECK.into(),
+            reason: PLAY_WAITS_FOR_CHECKS.into(),
             headline: summary.headline.clone(),
-            play_enabled: true,
+            play_enabled: false,
             fix: None,
             pending: true,
             more_findings: 0,
@@ -1303,9 +1317,9 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             badge: status_label(State::Stale),
             tone: State::Stale,
             spinner: false,
-            reason: format!("{reason} {PLAY_RUNS_THE_CHECK}"),
+            reason,
             headline: summary.headline.clone(),
-            play_enabled: true,
+            play_enabled: false,
             fix,
             pending: true,
             more_findings,
@@ -1315,10 +1329,9 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             tone: State::Checking,
             spinner: false,
             headline: summary.headline.clone(),
-            reason: format!(
-                "The full identity check reads the whole file, so it runs when you press Play. \
-                 {PLAY_RUNS_THE_CHECK}"
-            ),
+            reason: "The full identity check reads the whole file, so it runs when you press \
+                     Play. Nothing starts unless the check passes."
+                .into(),
             play_enabled: true,
             fix,
             pending: true,
@@ -1349,6 +1362,21 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
     }
 }
 
+/// The same once that whole-file check is running: Play waits for it.
+pub(crate) fn compact_while_reading_whole_file(view: CompactReadiness) -> CompactReadiness {
+    if !view.pending || !view.play_enabled {
+        return view;
+    }
+    CompactReadiness {
+        badge: status_label(ReadinessPresentationState::Checking),
+        spinner: true,
+        reason: PLAY_WAITS_FOR_CHECKS.into(),
+        play_enabled: false,
+        fix: None,
+        ..view
+    }
+}
+
 /// What was clicked on the compact card.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CompactChoice {
@@ -1359,9 +1387,8 @@ pub(crate) enum CompactChoice {
 
 /// Compact readiness for the Library's selected-game panel: the status, the
 /// real reason, and one primary button. Play is primary when the game is
-/// ready or not yet checked (it opens the Launch preflight, which decides);
-/// for a current refusal the fix is primary and Play stays on screen,
-/// disabled, with the reason. `trailing` is one more secondary button, put
+/// ready; until then Play stays on screen, disabled, with the reason, and the
+/// fix, if any, is primary. `trailing` is one more secondary button, put
 /// on the same row when it fits. Returns what was clicked; never launches.
 pub(crate) fn show_compact(
     ui: &mut egui::Ui,
@@ -1411,7 +1438,7 @@ pub(crate) fn show_compact(
     }
     let gap = ui.spacing().item_spacing.x;
     let fill = crate::ui::theme::primary_action_fill(ui);
-    let fix_is_primary = view.fix.is_some() && !view.pending;
+    let fix_is_primary = view.fix.is_some() && !view.play_enabled;
     let count = 1 + usize::from(view.fix.is_some());
     let inline_trailing = trailing.is_some() && width >= 3.0 * 144.0 + gap * 2.0;
     let slots = count + usize::from(inline_trailing);
@@ -1549,14 +1576,18 @@ fn show_findings(ui: &mut egui::Ui, summary: &GameReadinessSummary) -> Option<Re
     action
 }
 
-fn show_attempt(ui: &mut egui::Ui, attempt: &Attempt) -> Option<ReadinessAction> {
+pub(crate) fn show_attempt(ui: &mut egui::Ui, attempt: &Attempt) -> Option<ReadinessAction> {
     ui.separator();
-    ui.label(egui::RichText::new(attempt.title()).strong());
+    ui.label(
+        egui::RichText::new(attempt.title())
+            .strong()
+            .color(crate::ui::theme::warning(ui)),
+    );
     ui.label(attempt.why());
     if let Some(hint) = attempt.hint() {
         ui.label(hint);
     }
-    ui.label("EmuWiz did not change your game files.");
+    ui.label(attempt.again());
     let fix = attempt.fix();
     let clicked = ui.button(action_label(fix)).clicked();
     crate::ui::components::technical_details(ui, "launch_attempt_details", |ui| {
@@ -1675,14 +1706,14 @@ fn source_label(source: SourceSummary) -> &'static str {
 mod diagnosis_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use archivefs_core::launch::{
         LaunchBlocker, LaunchContentRef, LaunchPlanSummary, LaunchWarning,
     };
     use std::path::PathBuf;
 
-    fn candidate(
+    pub(crate) fn candidate(
         readiness: LaunchReadiness,
         firmware: FirmwareReadiness,
         blockers: Vec<LaunchBlocker>,
@@ -1711,7 +1742,7 @@ mod tests {
         }
     }
 
-    fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
+    pub(crate) fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
         LaunchReadinessInput::Plan {
             plan: LaunchPlan {
                 platform_id: Some("PSX".into()),
@@ -2162,6 +2193,7 @@ mod tests {
             selection(P::NotDiscovered),
             R::Installation(SelectionIssue::Unreadable("not a regular file".into())),
             R::ProgramChanged("/usr/games/retroarch".into()),
+            R::ProgramMissing,
         ] {
             let mut summary = ready();
             assert_eq!(summary.status, ReadinessPresentationState::Ready);
@@ -2807,7 +2839,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_checking_card_keeps_play_open_to_the_launch_preflight() {
+    fn compact_checking_card_keeps_play_off_until_the_checks_pass() {
         let summary = project(
             &LaunchReadinessInput::EvidenceNotLoaded,
             ReadinessFreshness::Current,
@@ -2815,14 +2847,13 @@ mod tests {
         let (labels, play) = click_compact_button(&summary, "Play");
         assert!(labels.iter().any(|label| label.ends_with("Checking")));
         assert!(!labels.iter().any(|label| label.ends_with("Ready to play")));
-        assert!(labels.iter().any(|label| label == PLAY_RUNS_THE_CHECK));
-        // A pending check never disables Play: Play opens Launch, whose
-        // preflight still decides.
-        assert_eq!(play, Some(ReadinessAction::Play));
+        assert!(labels.iter().any(|label| label == PLAY_WAITS_FOR_CHECKS));
+        assert!(labels.iter().any(|label| label == "Play"), "still visible");
+        assert_eq!(play, None, "a click does nothing while checking");
     }
 
     #[test]
-    fn a_stale_result_keeps_play_and_offers_recheck_as_secondary() {
+    fn a_check_that_failed_keeps_play_off_and_offers_recheck() {
         let summary = project(
             &plan(vec![candidate(
                 LaunchReadiness::Ready,
@@ -2836,7 +2867,8 @@ mod tests {
         );
         let view = compact(&summary, false);
         assert!(view.pending);
-        assert!(view.play_enabled);
+        assert!(!view.play_enabled);
+        assert_eq!(view.fix, Some(ReadinessAction::RecheckReadiness));
         assert_ne!(view.badge, status_label(ReadinessPresentationState::Ready));
     }
 
@@ -2855,6 +2887,12 @@ mod tests {
         let deferred = compact(&summary, true);
         assert_eq!(deferred.badge, "Not fully checked");
         assert!(deferred.play_enabled && deferred.pending);
+        let running = compact_while_reading_whole_file(deferred.clone());
+        assert!(!running.play_enabled && running.pending && running.spinner);
+        assert_eq!(
+            running.badge,
+            status_label(ReadinessPresentationState::Checking)
+        );
         assert_eq!(deferred.fix, Some(ReadinessAction::VerifyIdentity));
         // Once the checksum has run, the same answer is a current refusal.
         let current = compact(&summary, false);

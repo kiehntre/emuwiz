@@ -671,8 +671,8 @@ fn library_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refuse
     );
     assert_eq!(
         blue.app.native_workflows.as_ref().unwrap().play_pending(),
-        Some(game),
-        "its checks had not run, so Play waits for them"
+        None,
+        "its checks had not run, so nothing is queued"
     );
     if refused {
         for _ in 0..60 {
@@ -689,6 +689,25 @@ fn library_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refuse
         );
         assert!(!record.join("args.txt").exists());
         return;
+    }
+    blue.wait_until(
+        |b| b.app.native_workflows.as_ref().unwrap().play_offered(game),
+        45,
+    );
+    assert!(
+        !record.join("args.txt").exists(),
+        "a press made before the checks passed never starts the game"
+    );
+    blue.app.router.current = Route::BrowsePlay;
+    blue.paint();
+    blue.app.focus_library_card_for_test(game);
+    blue.paint();
+    blue.paint();
+    for _ in 0..2 {
+        let shell = blue.app.pad_shell.as_mut().expect("the ordinary shell");
+        shell.inject(PadEvent::Pressed { device: 1, control });
+        shell.inject(PadEvent::Released { device: 1, control });
+        blue.paint();
     }
     blue.wait_until(|_| record.join("args.txt").exists(), 45);
     blue.guard_executables(root);
@@ -727,8 +746,8 @@ fn big_picture_unchecked(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, c
     let pending = |b: &Blue| b.app.native_workflows.as_ref().unwrap().play_pending();
     assert_eq!(
         pending(blue),
-        Some(game),
-        "the checks were still running, so Play waits for them: {:?}",
+        None,
+        "the checks were still running, so nothing is queued: {:?}",
         blue.last
     );
     if cancel {
@@ -754,6 +773,25 @@ fn big_picture_unchecked(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, c
         blue.guard_executables(root);
         return;
     }
+    blue.wait_until(
+        |b| b.app.native_workflows.as_ref().unwrap().play_offered(game),
+        45,
+    );
+    assert!(
+        !record.join("pid").exists(),
+        "a press made before the checks passed never starts the game"
+    );
+    blue.paint();
+    let play = blue
+        .app
+        .big_picture
+        .as_ref()
+        .unwrap()
+        .play_button()
+        .unwrap();
+    blue.context.memory_mut(|m| m.request_focus(play));
+    blue.paint();
+    press(blue, Button::South);
     blue.wait_until(|_| record.join("pid").exists(), 45);
     blue.guard_executables(root);
     blue.wait_until(
@@ -770,7 +808,7 @@ fn big_picture_unchecked(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, c
 }
 
 fn big_picture_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refused: bool) {
-    use crate::gui_v2::big_picture::Step;
+    use crate::gui_v2::big_picture::{Step, nav::Button};
     let record = root.join("launch-record");
     if refused {
         let core = format!("retroarch/cores/{}_libretro.so", core_stem(kind));
@@ -784,6 +822,22 @@ fn big_picture_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, re
     let step = |b: &Blue| b.app.big_picture.as_ref().map(|state| state.step());
     assert_eq!(step(blue), Some(Step::Launch(game)), "{:?}", blue.last);
     if refused {
+        // Nothing was queued before the checks answered: press Play now.
+        blue.wait_until(
+            |b| b.app.native_workflows.as_ref().unwrap().play_offered(game),
+            20,
+        );
+        blue.paint();
+        let play = blue
+            .app
+            .big_picture
+            .as_ref()
+            .unwrap()
+            .play_button()
+            .unwrap();
+        blue.context.memory_mut(|m| m.request_focus(play));
+        blue.paint();
+        press(blue, Button::South);
         blue.wait_until(
             |b| {
                 b.shown("not started")
@@ -798,6 +852,28 @@ fn big_picture_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, re
             "a refused game never reaches the emulator"
         );
     } else {
+        // X twice before the shelf's checks answered opens the Launch step
+        // with Play off; nothing starts until the checks pass and Play is
+        // pressed.
+        blue.wait_until(
+            |b| b.app.native_workflows.as_ref().unwrap().play_offered(game),
+            20,
+        );
+        assert!(
+            !record.join("pid").exists(),
+            "a press made before the checks passed never starts the game"
+        );
+        blue.paint();
+        let play = blue
+            .app
+            .big_picture
+            .as_ref()
+            .unwrap()
+            .play_button()
+            .unwrap();
+        blue.context.memory_mut(|m| m.request_focus(play));
+        blue.paint();
+        press(blue, Button::South);
         blue.wait_until(|_| record.join("pid").exists(), 20);
         // The session ends back on the shelf, which says the game closed (the
         // recording emulator exits at once, so it reads as a quick close).
@@ -852,11 +928,20 @@ fn big_picture_focused_play(blue: &mut Blue, root: &Path, rom: &Path, kind: &str
     blue.paint();
     let play = blue.app.big_picture.as_ref().unwrap().play_button();
     assert!(play.is_some(), "{:?}", blue.last);
-    assert_eq!(blue.context.memory(|m| m.focused()), play, "Play has focus");
     assert!(
         !record.join("pid").exists(),
         "opening the page starts nothing"
     );
+    // Play is off until the checks answer; then it takes focus. (With the
+    // core removed after the scan, the checks still say Ready: the launch's
+    // own final checks refuse it below.)
+    blue.wait_until(
+        |b| b.app.native_workflows.as_ref().unwrap().play_offered(game),
+        20,
+    );
+    blue.paint();
+    blue.paint();
+    assert_eq!(blue.context.memory(|m| m.focused()), play, "Play has focus");
     if !refused {
         // Down reaches the page's own controls; Up walks back to Play.
         let focused = |b: &Blue| b.context.memory(|m| m.focused());

@@ -6,7 +6,7 @@ thread_local! {
     pub(super) static INSPECTION_ERROR: std::cell::RefCell<Option<(PathBuf, i32)>> = const { std::cell::RefCell::new(None) };
 }
 
-fn inspect(path: &Path) -> Result<Option<(FileIdentity, String)>, String> {
+pub(super) fn inspect(path: &Path) -> Result<Option<(FileIdentity, String)>, String> {
     let fail = |error: std::io::Error| {
         format!(
             "Recovery evidence unavailable at {}: {error}",
@@ -104,6 +104,9 @@ pub(super) fn confirmed_absent(path: &Path) -> bool {
 pub(super) fn problem(journal: &Ps2RestoreJournal) -> Option<String> {
     if !journal.phase.needs_recovery() {
         return None;
+    }
+    if journal.created {
+        return create::problem(journal);
     }
     match inspect(&journal.card_path) {
         Err(detail) => return Some(detail),

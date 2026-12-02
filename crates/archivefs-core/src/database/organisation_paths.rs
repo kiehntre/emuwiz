@@ -11,6 +11,9 @@ use std::rc::Rc;
 
 #[path = "organisation_leftover.rs"]
 pub(crate) mod leftover;
+#[path = "organisation_paths_relocated.rs"]
+mod relocated;
+pub(crate) use relocated::Landed;
 
 const KEY: &str = "organisation_catalogue_v1";
 /// The entry key carrying a catalogue binding, for the transformation engine,
@@ -1668,6 +1671,29 @@ pub(crate) fn bound_database(value: &serde_json::Value) -> std::result::Result<P
     let b: Binding = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid catalogue binding: {e}"))?;
     Ok(b.database)
+}
+
+/// Where the library row a transformation bound (by its id, which survives
+/// every move and rename EmuWiz makes) says its file is now. `None` when the
+/// row is gone or recorded as missing. Read-only.
+pub(crate) fn bound_row_place(
+    value: &serde_json::Value,
+) -> std::result::Result<Option<PathBuf>, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let b: Binding = serde_json::from_value(value.clone())
+        .map_err(|e| format!("invalid catalogue binding: {e}"))?;
+    b.verify_storage()?;
+    let c = open_connection_with(&b.database, false).map_err(|e| e.to_string())?;
+    let path: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT absolute_path_cached FROM archives \
+             WHERE id=?1 AND last_verified_missing_at IS NULL",
+            [b.archive],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(path.map(|p| PathBuf::from(std::ffi::OsString::from_vec(p))))
 }
 
 /// Probe used by transformation compensation (it reads the catalogue and,

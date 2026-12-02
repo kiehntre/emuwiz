@@ -3,18 +3,12 @@
 use super::*;
 
 /// A `.gdi` descriptor is a few lines of text naming its tracks: a catalogue
-/// match on it alone proves nothing about the tracks. Saved library identity
-/// can only attach to a library entry, and the scan does not catalogue a
-/// loose `.gdi` (only a PlayStation `.cue` is, after its sheet and every
-/// track pass `ps1_cue_disc`). So no descriptor-only verified identity can
-/// be saved for one.
-///
-/// If GDI cataloguing is added, this fails on purpose: the audit must then
-/// judge the descriptor and every track together, as
-/// `audit_loose_cue_discs` does for a sheet, before any GDI row can be
-/// verified.
+/// match on it alone proves nothing about the tracks. The audit judges the
+/// descriptor and every track together (`audit_loose_cue_discs`), so a
+/// catalogue that knows only the descriptor never makes the disc verified.
+/// (`disc_sheet_tests` covers the whole-disc match and a wrong track.)
 #[test]
-fn a_loose_gdi_is_not_a_library_entry_so_no_descriptor_only_identity_can_be_saved() {
+fn a_descriptor_only_match_never_verifies_a_loose_gdi() {
     let root = tempfile::tempdir().unwrap();
     let games = root.path().join("games").join("dreamcast").join("orbit");
     fs::create_dir_all(&games).unwrap();
@@ -35,15 +29,47 @@ fn a_loose_gdi_is_not_a_library_entry_so_no_descriptor_only_identity_can_be_save
     };
     let mut database = Database::open_or_create(root.path().join("library.sqlite3")).unwrap();
     crate::scan_and_persist(&mut database, &config, "test").unwrap();
-    let rows: Vec<_> = database
-        .load_archives()
-        .unwrap()
-        .into_iter()
-        .map(|archive| archive.relative_path)
-        .collect();
-    assert!(
-        rows.is_empty(),
-        "a loose GDI release became library rows {rows:?}; whole-disc DAT verification \
-         for GDI must exist before that"
+    let rows = database.load_archives().unwrap();
+    assert_eq!(rows.len(), 1, "the descriptor is the entry: {rows:?}");
+    let sha1: String = {
+        use sha1::{Digest, Sha1};
+        Sha1::digest(fs::read(games.join("orbit.gdi")).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let dat = root.path().join("descriptors.dat");
+    fs::write(
+        &dat,
+        format!(
+            r#"<?xml version="1.0"?><datafile><header><name>D</name></header><game name="Orbit"><rom name="orbit.gdi" size="{}" sha1="{sha1}"/></game></datafile>"#,
+            fs::metadata(games.join("orbit.gdi")).unwrap().len()
+        ),
+    )
+    .unwrap();
+    let outcome = crate::dat::sources::audit_run::run_dat_audit_with_cache(
+        &crate::dat::sources::audit_run::DatAuditRequest {
+            source_id: "descriptors".into(),
+            source_display_name: "D".into(),
+            dat_path: dat,
+            dat_kind: crate::dat::sources::DatSourceKind::File,
+            scan_root: root.path().join("games"),
+            limits: crate::dat::limits::DatLimits::default(),
+            policy: None,
+            platform: None,
+        },
+        &crate::safe_read::TrustedRoots::none(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &|_| {},
+        crate::dat::sources::audit_cache::AuditCacheConfig::Disabled,
+    )
+    .unwrap();
+    database
+        .persist_library_dat_identities_from_audit(&outcome)
+        .unwrap();
+    assert_ne!(
+        database.library_dat_states().unwrap().get(&rows[0].id),
+        Some(&LibraryDatState::Verified)
     );
+    assert!(database.library_dat_exact_matches().unwrap().is_empty());
 }

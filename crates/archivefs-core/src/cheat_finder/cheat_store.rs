@@ -39,6 +39,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+use super::core_ram;
+
 pub const FORMAT: &str = "emuwiz-cheat-workshop";
 /// Design rev 3 §9.3 (owner 2026-11-28): shown, and nothing is written, when
 /// a saved cheat's core fingerprint is not the running core's.
@@ -327,7 +329,17 @@ impl SavedCheat {
             return Err("a cheat value does not fit its type".into());
         }
         let address = n("address")?;
-        if address > 0xffff {
+        let profile = s("profile")?;
+        // A RetroArch work-RAM cheat must lie where its machine may be
+        // written; every other machine has 16-bit addresses.
+        let in_range = match core_ram::binding(&profile) {
+            Some(b) => {
+                let span = b.proved_span();
+                address >= u64::from(span.start) && address < span.end
+            }
+            None => address <= 0xffff,
+        };
+        if !in_range {
             return Err("a cheat address is out of range".into());
         }
         let kind = s("kind")?;
@@ -342,7 +354,7 @@ impl SavedCheat {
             name,
             stage,
             evidence: s("evidence")?,
-            profile: s("profile")?,
+            profile,
             region: s("region")?,
             address: address as u32,
             ty,
