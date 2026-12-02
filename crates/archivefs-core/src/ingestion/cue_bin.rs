@@ -691,7 +691,7 @@ pub(crate) fn data_track_from_layout(layout: &CueLayout) -> Result<CueDataTrack,
     })
 }
 
-fn frame_bytes(mode: &CueTrackMode) -> u64 {
+pub(crate) fn frame_bytes(mode: &CueTrackMode) -> u64 {
     match mode {
         CueTrackMode::Data(CueDataTrackMode::Mode1_2048) => 2048,
         CueTrackMode::Data(CueDataTrackMode::Mode1_2352)

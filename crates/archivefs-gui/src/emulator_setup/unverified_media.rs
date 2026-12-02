@@ -271,6 +271,12 @@ fn resolve_for(
         Checked::Checking => return Outcome::Checking,
         Checked::Failed(reason) => return Outcome::NotChecked(reason),
     }
+    // A zipped BBC disc is read off the drawing thread first.
+    if super::archive_member::is_bbc_zip(path, platform)
+        && !super::archive_member::is_bbc_disc(path, platform)
+    {
+        return Outcome::NotApplicable;
+    }
     // The format must be one this system lists; otherwise nothing is offered.
     let identity = match media_checks::identity(path, platform) {
         Checked::Known(Some(identity)) => identity,
@@ -341,6 +347,7 @@ pub(crate) fn checked_trial_systems(
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
                 || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
                 || archivefs_core::zip_cartridge_stage::is_computer_archive(path, id)
+                || crate::emulator_setup::archive_member::is_bbc_disc(path, id)
         })
         .filter(|id| has_route(id))
         .filter(|id| match decided(media_checks::mounted(path, id)) {
@@ -1144,6 +1151,32 @@ mod tests {
         let renamed = ines(&dir, "Misfiled (USA).bin");
         assert_eq!(
             resolve(&renamed, "SNES", FOLDER, None, None, Some("SNES")),
+            Outcome::Contradicted {
+                recorded: "SNES",
+                content: "NES"
+            }
+        );
+    }
+
+    /// The choice itself is bound to path, size and time only. A replacement
+    /// that keeps all three and names another system is still refused.
+    #[test]
+    fn a_same_size_same_time_replacement_naming_another_system_is_refused() {
+        use archivefs_core::launch::remembered_launch_system::RememberedLaunchSystem;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "Game (USA).bin", &[0u8; 16 + 16 * 1024]);
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let remembered = RememberedLaunchSystem::for_current_file(&path, "SNES").unwrap();
+        ines(&dir, "Game (USA).bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(remembered.matches_unchanged(&path), "the known limit");
+        assert_eq!(
+            resolve(&path, "SNES", FOLDER, None, None, Some("SNES")),
             Outcome::Contradicted {
                 recorded: "SNES",
                 content: "NES"

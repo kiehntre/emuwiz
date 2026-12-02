@@ -70,6 +70,7 @@ pub(crate) use retroarch_stop::retroarch_test_request;
 #[cfg(target_os = "linux")]
 pub(crate) mod atari800;
 pub(crate) mod azahar;
+pub(crate) mod beebjit;
 pub(crate) mod hatari;
 pub(crate) mod launch_choice;
 pub(crate) mod openrct2;
@@ -343,6 +344,7 @@ const AMIGA_IPF_NOTE: &str = archivefs_core::amiga_game_readiness::IPF_NOTE;
 #[derive(Clone)]
 pub(crate) enum LaunchReadinessInput {
     AtariSt(crate::emulator_setup::hatari::Snapshot),
+    Bbc(crate::emulator_setup::beebjit::Snapshot),
     /// `SelectedEvidenceState` is not `Ready` for the focused archive yet.
     /// The planner is never called in this state.
     EvidenceNotLoaded,
@@ -430,6 +432,14 @@ pub(crate) fn ready_to_play_result(
             let plan = snapshot.plan();
             let mut evidence = ReadyToPlayEvidence::from_launch_plan(item_identity, &plan);
             evidence.identity = IdentityEvidenceState::Unknown;
+            return project_ready_to_play(&evidence);
+        }
+        LaunchReadinessInput::Bbc(snapshot) => {
+            let plan = snapshot.plan();
+            let mut evidence = ReadyToPlayEvidence::from_launch_plan(item_identity, &plan);
+            if !snapshot.is_verified() {
+                evidence.identity = IdentityEvidenceState::Unknown;
+            }
             return project_ready_to_play(&evidence);
         }
         LaunchReadinessInput::Plan { plan, .. } => {
@@ -619,6 +629,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Hatari(_)) => vec![hatari::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => vec![
@@ -640,6 +651,7 @@ impl TypedLaunchRequest {
                 | StandaloneLaunchRequest::SameBoy(_)
                 | StandaloneLaunchRequest::Hatari(_),
             ) => "Ready, identity not DAT-verified",
+            Self::Standalone(StandaloneLaunchRequest::Beebjit(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
                 | StandaloneLaunchRequest::Rmg(_)
@@ -947,6 +959,13 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             StandaloneLaunchRequest::Hatari(request),
         )));
     }
+    if let LaunchReadinessInput::Bbc(snapshot) = input
+        && let Some(request) = snapshot.launch_request()
+    {
+        return GamerPlayAction::Launch(Box::new(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Beebjit(request),
+        )));
+    }
     let LaunchReadinessInput::Plan {
         plan,
         retroarch,
@@ -976,6 +995,14 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             LaunchReadinessInput::AtariSt(snapshot) => {
                 GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, snapshot.reason())
             }
+            LaunchReadinessInput::Bbc(snapshot) => GamerBlocker::new(
+                if snapshot.is_checking() {
+                    GamerBlockerKind::CheckingGame
+                } else {
+                    GamerBlockerKind::NoSafeEmulator
+                },
+                snapshot.reason(),
+            ),
             LaunchReadinessInput::EvidenceNotLoaded => GamerBlocker::new(
                 GamerBlockerKind::CheckingGame,
                 "Identity evidence is still loading.",
@@ -1448,6 +1475,7 @@ pub(crate) enum StandaloneProcess {
     #[cfg(target_os = "linux")]
     Atari800(Box<archivefs_core::launch::atari800_setup::LaunchedAtari800>),
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
+    Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
@@ -1740,6 +1768,7 @@ impl StandaloneLaunchState {
                     #[cfg(target_os = "linux")]
                     StandaloneProcess::Atari800(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
+                    StandaloneProcess::Beebjit(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
                     StandaloneProcess::SameBoy(p) => p.poll().is_some(),
                     StandaloneProcess::Rmg(p) => p.poll().is_some(),
@@ -1818,6 +1847,9 @@ impl StandaloneLaunchState {
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Hatari(process)))) => {
                 process.exit_report().and_then(hatari::exit_failure)
             }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Beebjit(process)))) => {
+                process.exit_report().and_then(beebjit::exit_failure)
+            }
             #[cfg(target_os = "linux")]
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Atari800(launched)))) => {
                 atari800::exit_failure(launched)
@@ -1868,20 +1900,10 @@ impl StandaloneLaunchState {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
-        let plain_error = matches!(request, StandaloneLaunchRequest::OpenRct2(_));
-        // Atari800 refusals are already complete sentences for the user.
-        #[cfg(target_os = "linux")]
-        let plain_error = plain_error || matches!(request, StandaloneLaunchRequest::Atari800(_));
         thread::spawn(move || {
-            // OpenRCT2 already returns a readable sentence; Debug-formatting
-            // it would wrap it in quotes and escape them.
-            let result = still_as_checked(promise.as_ref()).and_then(|()| {
-                if plain_error {
-                    request.execute()
-                } else {
-                    request.execute().map_err(|error| format!("{error:?}"))
-                }
-            });
+            // Each already says what went wrong: Debug-formatting that would
+            // wrap it in quotes and escape them.
+            let result = still_as_checked(promise.as_ref()).and_then(|()| request.execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2018,6 +2040,7 @@ pub(crate) enum StandaloneLaunchRequest {
     #[cfg(target_os = "linux")]
     Atari800(atari800::Request),
     Hatari(hatari::Request),
+    Beebjit(beebjit::Request),
     Snes9x(snes9x::Request),
     SameBoy(sameboy::Request),
     Rmg(rmg::Request),
@@ -2076,6 +2099,7 @@ impl StandaloneLaunchRequest {
             #[cfg(target_os = "linux")]
             Self::Atari800(_) => "Atari800",
             Self::Hatari(_) => "Hatari",
+            Self::Beebjit(_) => "beebjit",
             Self::Snes9x(_) => "Snes9x",
             Self::SameBoy(_) => "SameBoy",
             Self::Rmg(_) => "RMG",
@@ -2112,6 +2136,7 @@ impl StandaloneLaunchRequest {
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.key(),
             Self::Hatari(r) => r.key(),
+            Self::Beebjit(r) => r.key(),
             Self::Snes9x(r) => r.key(),
             Self::SameBoy(r) => r.key(),
             Self::Rmg(r) => r.key(),
@@ -2159,6 +2184,7 @@ impl StandaloneLaunchRequest {
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.execute().map(StandaloneProcess::Atari800),
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
+            Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
             Self::SameBoy(r) => r.execute().map(StandaloneProcess::SameBoy),
             Self::Rmg(r) => r.execute().map(StandaloneProcess::Rmg),
@@ -2702,6 +2728,16 @@ impl RetroArchLaunchState {
                 .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3042,6 +3078,16 @@ impl DolphinLaunchState {
         )
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, DolphinLaunchStage::Failed { error })) => {
+                Some(dolphin_launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3191,6 +3237,21 @@ impl Pcsx2LaunchState {
                 Pcsx2LaunchStage::Starting { .. } | Pcsx2LaunchStage::Running { .. }
             ))
         )
+    }
+
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        // What is told then is what the cheats said.
+        #[cfg(target_os = "linux")]
+        if self.cheats.failure_detail().is_some() {
+            return None;
+        }
+        match &self.tracked {
+            Some((_, Pcsx2LaunchStage::Failed { error })) => {
+                Some(pcsx2_launch_error_message(error).0)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
@@ -4054,6 +4115,16 @@ pub(crate) fn show_launch_readiness_panel(
 
     match input {
         LaunchReadinessInput::AtariSt(snapshot) => snapshot.show(ui),
+        LaunchReadinessInput::Bbc(snapshot) => {
+            snapshot.show(ui);
+            if let Some(request) = snapshot.launch_request() {
+                show_standalone_launch_action(
+                    ui,
+                    standalone_launch_state,
+                    StandaloneLaunchRequest::Beebjit(request),
+                );
+            }
+        }
         LaunchReadinessInput::DosBoxReview => dosbox::show(
             ui,
             &CanonicalIdentityStatus::Unknown,
@@ -6293,6 +6364,13 @@ pub(crate) fn show_standalone_launch_action(
                     "Exited"
                 }
             }
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Beebjit(p))) => {
+                if p.exit_report().and_then(beebjit::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(p))) => {
                 if p.exit_report().and_then(snes9x::exit_failure).is_some() {
                     "Failed"
@@ -6378,6 +6456,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Hatari(p)))) => {
                 hatari::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Beebjit(p)))) => {
+                beebjit::show_running(ui, p);
+            }
             #[cfg(target_os = "linux")]
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Atari800(launched)))) => {
                 atari800::show_running(ui, launched);
@@ -6438,6 +6519,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Hatari(p) = process {
                     hatari::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Beebjit(p) = process {
+                    beebjit::show_exited(ui, p);
                 }
                 #[cfg(target_os = "linux")]
                 if let StandaloneProcess::Atari800(launched) = process {

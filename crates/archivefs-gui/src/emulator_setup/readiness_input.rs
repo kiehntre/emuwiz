@@ -508,17 +508,21 @@ impl ReadinessSources<'_> {
                     Outcome::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
                     Outcome::NotChecked(why) => return not_checked(why),
                     Outcome::NotApplicable if system_unknown => {
-                        let offered =
-                            match unverified_media::checked_trial_systems(path, None, &|system| {
-                                archivefs_core::launch::planning::retroarch_core_installed_for(
-                                    system,
-                                    retroarch_environment,
-                                )
-                            }) {
-                                Ok(systems) => !systems.is_empty(),
-                                Err(Outcome::NotChecked(why)) => return not_checked(why),
-                                Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
-                            };
+                        let offered = match unverified_media::checked_trial_systems(
+                            path,
+                            None,
+                            &|system| {
+                                crate::emulator_setup::beebjit::has_route(path, system)
+                                    || archivefs_core::launch::planning::retroarch_core_installed_for(
+                                        system,
+                                        retroarch_environment,
+                                    )
+                            },
+                        ) {
+                            Ok(systems) => !systems.is_empty(),
+                            Err(Outcome::NotChecked(why)) => return not_checked(why),
+                            Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                        };
                         let pico = archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM;
                         if offered {
                             lane_reason =
@@ -563,6 +567,24 @@ impl ReadinessSources<'_> {
                 Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
                 Checked::Failed(why) => return not_checked(why),
             }
+        }
+        // BBC Micro discs start in beebjit whenever the lane above settled the
+        // system: a verified match, the person's choice, or a one-time try.
+        // A folder name alone never reaches this (the Electron shares DFS).
+        if let Some(basis) = identity_unverified
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && resolved.platform_id == archivefs_core::launch::beebjit::PLATFORM_ID
+            && let Some(path) = focused
+            && archivefs_core::launch::beebjit::is_candidate_path(path)
+        {
+            return LaunchReadinessInput::Bbc(
+                crate::emulator_setup::beebjit::Controller::snapshot(
+                    &self.readiness.beebjit,
+                    path.into(),
+                    basis,
+                ),
+            );
         }
         match identity_status {
             archivefs_core::launch::CanonicalIdentityStatus::Unknown => {
@@ -2085,6 +2107,10 @@ pub(crate) fn identity_unknown_reason(
     // person to identity review for nothing (census 2026-11-10).
     if let Some(system) = hint.and_then(archivefs_core::canonical_platform_for_alias)
         && !extension.is_empty()
+        && !focused.is_some_and(|path| {
+            // A ZIP of one BBC disc is what beebjit's route starts.
+            crate::emulator_setup::archive_member::is_bbc_disc(path, system)
+        })
         && !archivefs_core::launch::unverified_media::platform_lists_extension(system, &extension)
         && !has_other_identity_route(system, &extension)
         && report.is_none_or(|r| r.format == IdentityImageFormat::Unsupported)

@@ -16,6 +16,8 @@ use crate::{
 pub(crate) struct EmulatorReadinessState {
     pub(crate) mesen: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::mesen::Controller>>,
     pub(crate) hatari: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::hatari::Controller>>,
+    pub(crate) beebjit:
+        std::sync::Arc<std::sync::Mutex<crate::emulator_setup::beebjit::Controller>>,
     pub(crate) flycast_gdi: crate::emulator_setup::flycast_gdi::Controller,
     pub(crate) vice: crate::launch_readiness_page::vice::Controller,
     pub(crate) xroar_cassette: crate::emulator_setup::xroar_cassette::Controller,
@@ -86,6 +88,7 @@ impl Default for EmulatorReadinessState {
             mesen: Default::default(),
             cemu: Default::default(),
             hatari: Default::default(),
+            beebjit: Default::default(),
             flycast_gdi: Default::default(),
             xroar_cassette: Default::default(),
             azahar_homebrew: Default::default(),

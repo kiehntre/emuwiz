@@ -1830,3 +1830,180 @@ fn progress_made_before_recovery_puts_the_move_back() {
     assert!(matches!(state, TxnState::Compensated { .. }), "{state:?}");
     set.assert_at_source("a save made before recovery");
 }
+
+// ---- from a normal library scan ------------------------------------------------
+
+/// A game found by a normal scan, never an entry made by the test: scan ->
+/// readiness -> move -> rescan -> Undo -> move -> free space -> rescan.
+fn scanned_journey(
+    cross: bool,
+    folder: &str,
+    entries: &[&str],
+    pick: &str,
+    files: &[(String, Vec<u8>)],
+) {
+    use crate::launch::evidence_bridge::launch_content_ref_for_unmounted;
+    let why = format!("{folder}/{pick} cross={cross}");
+    let mut fx = Fx::new(cross);
+    let (from, to) = (fx.root_a.join(folder), fx.root_b.join(folder));
+    for dir in [&from, &to] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (name, bytes) in files {
+        std::fs::write(from.join(name), bytes).unwrap();
+    }
+    let config = crate::Config {
+        configured_source_roots: Some(vec![fx.root_a.clone(), fx.root_b.clone()]),
+        source_folders: vec![fx.root_a.clone(), fx.root_b.clone()],
+        mount_root: fx.root_a.parent().unwrap().join("mount"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    // Every entry of the two folders, as (id, path, missing).
+    let rows = |fx: &mut Fx| {
+        crate::scan_and_persist(&mut fx.db, &config, "test").unwrap();
+        let mut rows: Vec<_> = fx
+            .db
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.absolute_path.parent().unwrap().ends_with(folder))
+            .map(|r| (r.id, r.absolute_path, r.last_verified_missing_at.is_some()))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let first = rows(&mut fx);
+    let mut listed: Vec<_> = first.iter().map(|r| r.1.clone()).collect();
+    listed.sort();
+    let mut expected: Vec<_> = entries.iter().map(|e| from.join(e)).collect();
+    expected.sort();
+    assert_eq!(listed, expected, "{why}: scanned entries");
+    let at = |dir: &Path| -> Vec<_> {
+        first
+            .iter()
+            .map(|(id, path, _)| (*id, dir.join(path.file_name().unwrap()), false))
+            .collect()
+    };
+    let whole = |here: &Path, gone: &Path, when: &str| {
+        for (name, bytes) in files {
+            assert_eq!(
+                read(&here.join(name)).as_ref(),
+                Some(bytes),
+                "{why} {when}: {name}"
+            );
+            assert!(
+                !exists(&gone.join(name)),
+                "{why} {when}: {name} left behind"
+            );
+        }
+        for entry in entries {
+            let sheet = here.join(entry);
+            let content =
+                launch_content_ref_for_unmounted(crate::ArchiveKind::DirectGameImage, &sheet)
+                    .unwrap();
+            let withheld = folder == "dreamcast" && entry.ends_with(".cue");
+            assert_eq!(
+                content.resolved_path,
+                (!withheld).then_some(sheet),
+                "{why} {when}: {}",
+                content.provenance
+            );
+        }
+    };
+    whole(&from, &to, "scanned");
+    let relocate = |fx: &Fx| {
+        let p = plan::plan_relocation_scratch_of(
+            &fx.db,
+            &[from.join(pick)],
+            &to,
+            Some(&fx.auth),
+            &RetroArchSaveLocations::default(),
+        );
+        assert!(p.blockers.is_empty(), "{why}: {:?}", p.blockers);
+        assert_eq!(p.files.len(), files.len(), "{why}: {:?}", p.files);
+        let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+        assert_eq!(
+            apply(&fx.ctx(), &plan, &digest).unwrap(),
+            TxnState::Complete,
+            "{why}"
+        );
+        plan
+    };
+    let plan = relocate(&fx);
+    whole(&to, &from, "moved");
+    assert_eq!(rows(&mut fx), at(&to), "{why}: rescan after the move");
+    let undo = plan_undo(&fx.ctx(), &plan.txn_id).unwrap();
+    assert_eq!(
+        apply_undo(&fx.ctx(), &undo, &plan_digest(&undo)).unwrap(),
+        TxnState::Complete,
+        "{why}"
+    );
+    whole(&from, &to, "undone");
+    assert_eq!(rows(&mut fx), at(&from), "{why}: rescan after Undo");
+    if !cross {
+        return;
+    }
+    let plan = relocate(&fx);
+    assert_eq!(rows(&mut fx), at(&to), "{why}: rescan before freeing space");
+    let release = plan_release(&fx.ctx(), &plan.txn_id).unwrap();
+    assert_eq!(
+        apply(&fx.ctx(), &release, &plan_digest(&release)).unwrap(),
+        TxnState::Complete,
+        "{why}"
+    );
+    assert!(retained(&fx.ctx()).iter().all(|r| r.txn_id != plan.txn_id));
+    assert!(undo_available(&fx.ctx(), &plan.txn_id).is_err(), "{why}");
+    whole(&to, &from, "freed");
+    assert_eq!(rows(&mut fx), at(&to), "{why}: rescan after freeing space");
+}
+
+fn scanned_journeys(cross: bool) {
+    use crate::database::disc_sheet_tests::discs;
+    for (folder, disc) in discs() {
+        let mut files = disc.files.clone();
+        files.push((
+            Path::new(disc.sheet)
+                .with_extension("srm")
+                .display()
+                .to_string(),
+            pattern(8192, 3),
+        ));
+        scanned_journey(cross, folder, &[disc.sheet], disc.sheet, &files);
+    }
+    // Two Saturn discs of one game and the playlist that names them.
+    let saturn = discs().remove(0).1;
+    let mut files = Vec::new();
+    for disc in ["1", "2"] {
+        for (name, bytes) in &saturn.files {
+            let renamed =
+                |text: &str| text.replace("Ring (USA)", &format!("Ring (USA) (Disc {disc})"));
+            let mut bytes = match name.ends_with(".cue") {
+                true => renamed(std::str::from_utf8(bytes).unwrap()).into_bytes(),
+                false => bytes.clone(),
+            };
+            if !name.ends_with(".cue") {
+                bytes[0] = disc.as_bytes()[0];
+            }
+            files.push((renamed(name), bytes));
+        }
+    }
+    let discs = ["Ring (USA) (Disc 1).cue", "Ring (USA) (Disc 2).cue"];
+    files.push((
+        "Ring (USA).m3u".into(),
+        format!("{}\n{}\n", discs[0], discs[1]).into_bytes(),
+    ));
+    scanned_journey(cross, "saturn", &discs, "Ring (USA).m3u", &files);
+}
+
+#[test]
+fn scanned_disc_games_move_and_undo_on_one_drive() {
+    scanned_journeys(false);
+}
+
+#[test]
+fn scanned_disc_games_move_undo_and_free_space_between_drives() {
+    if needs_cross() {
+        scanned_journeys(true);
+    }
+}

@@ -362,9 +362,10 @@ enum Next {
 /// The sentence the browser shows after an emulator session ends.
 fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
     match attempt {
-        Some(Attempt::CouldNotStart { technical, .. }) => {
-            Notice::new(Tone::Error, format!("{title} could not start. {technical}"))
-        }
+        Some(attempt @ Attempt::CouldNotStart { .. }) => Notice::new(
+            Tone::Error,
+            format!("{title} could not start. {}", attempt.why()),
+        ),
         Some(Attempt::EndedQuickly { seconds }) => Notice::new(
             Tone::Warning,
             format!(
