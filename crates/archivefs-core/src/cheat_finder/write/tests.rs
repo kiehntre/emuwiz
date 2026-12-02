@@ -261,8 +261,8 @@ fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
     assert_eq!(profile_max_width("spectrum-48k-fuse"), 2);
     // Wider only where a real game showed it through the gate.
     assert_eq!(profile_max_width("nintendo-64-parallel-n64"), 2);
+    assert_eq!(profile_max_width("nintendo-ds-melonds"), 4);
     for one in [
-        "nintendo-ds-melonds",
         "snes-snes9x",
         "mega-drive-genesis-plus-gx",
         "nintendo-ds-noods",

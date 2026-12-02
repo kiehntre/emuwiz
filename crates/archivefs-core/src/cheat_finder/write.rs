@@ -285,6 +285,7 @@ pub fn profile_may_savestate(profile_id: &str) -> bool {
 /// The widest value a profile may write, in bytes. Game Boy: single bytes
 /// only (owner 2026-11-28; its byte order is not measured).
 pub const MEASURED_N64_WIDTH: u32 = 2;
+pub const MEASURED_NDS_WIDTH: u32 = 4;
 
 pub fn profile_max_width(profile_id: &str) -> u32 {
     match profile_id {
@@ -295,6 +296,11 @@ pub fn profile_max_width(profile_id: &str) -> u32 {
         // n64-published-code). Every other RetroArch work-RAM row changes
         // one byte, as measured in Stage A.
         "nintendo-64-parallel-n64" => MEASURED_N64_WIDTH,
+        // Owner-approved DS extension (2026-12-02): 16- and 32-bit Action
+        // Replay writes, shown through this gate in New Super Mario Bros.
+        // (demo nds-wide-code). melonDS only; the other DS cores stay at a
+        // byte until shown.
+        "nintendo-ds-melonds" => MEASURED_NDS_WIDTH,
         id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
