@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use archivefs_memscan::BackendError;
 
+use crate::cheat_finder::core_ram::{RamBatch, RamRead, RamReplies, RamReply, parse_ram};
 use crate::cheat_finder::write::{Batch, BatchReplies, SentBatch, WriteReply, parse_write};
 
 /// Owner O1: the longest a write batch may take, its pipe write included.
@@ -458,6 +459,67 @@ impl Link {
         }
     }
 
+    /// Stage A: sends one checked [`RamBatch`] as one pipe write and takes
+    /// its replies (a write has none) in order within one `timeout`, capped
+    /// at [`BATCH_TIMEOUT`]. Any failure breaks the link. The batch is
+    /// consumed; the raw reply lines are added to `raw`. Only
+    /// [`crate::cheat_finder::write_op::ram_write_once`] calls this.
+    pub(crate) fn exchange_ram(
+        &mut self,
+        batch: RamBatch,
+        timeout: Duration,
+        raw: &mut Vec<String>,
+    ) -> Result<RamReplies, BackendError> {
+        if !self.bounded {
+            return Err(BackendError::Protocol(
+                "the command pipe is not bounded, so nothing is written".into(),
+            ));
+        }
+        self.check()?;
+        let deadline = Instant::now() + timeout.min(BATCH_TIMEOUT);
+        let sent = self
+            .writer
+            .write_all(batch.text().as_bytes())
+            .and_then(|()| self.writer.flush());
+        sent.map_err(|e| self.fail(BackendError::Transport(e.to_string())))?;
+        let status_before = self.batch_reply(deadline, parse_status, raw)?;
+        let before = self.ram_bytes(batch.reads(), deadline, raw)?;
+        let after = self.ram_bytes(batch.reads(), deadline, raw)?;
+        let status_after = self.batch_reply(deadline, parse_status, raw)?;
+        Ok(RamReplies {
+            status_before,
+            before,
+            after,
+            status_after,
+        })
+    }
+
+    fn ram_bytes(
+        &mut self,
+        reads: &[RamRead],
+        deadline: Instant,
+        raw: &mut Vec<String>,
+    ) -> Result<Vec<u8>, BackendError> {
+        let mut out = Vec::with_capacity(reads.len());
+        for read in reads {
+            match self.batch_reply(deadline, parse_ram, raw)? {
+                RamReply::Bytes { offset, bytes }
+                    if offset == read.offset() && bytes.len() == 1 =>
+                {
+                    out.push(bytes[0]);
+                }
+                other => {
+                    return Err(self.fail(BackendError::Protocol(format!(
+                        "asked for the byte at RAM offset {:#x}, the reply was {}",
+                        read.offset(),
+                        clip(&format!("{other:?}"))
+                    ))));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn exchange(
         &mut self,
         batch: &Batch,
@@ -534,6 +596,30 @@ impl Link {
         let mut versions = Vec::new();
         let status = self.expect(timeout, parse_status, |v| versions.push(v))?;
         Ok((status, versions))
+    }
+
+    /// The reply to one checked RAM read: its offset and, with bytes, exactly
+    /// its length. `None`: RetroArch refused it. Anything else breaks the link.
+    pub fn expect_ram(
+        &mut self,
+        timeout: Duration,
+        read: RamRead,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        let reply = self.expect(timeout, parse_ram, |_| {})?;
+        match reply {
+            RamReply::Bytes { offset, bytes }
+                if offset == read.offset() && bytes.len() as u64 == u64::from(read.len()) =>
+            {
+                Ok(Some(bytes))
+            }
+            RamReply::Refused { offset } if offset == read.offset() => Ok(None),
+            other => Err(self.fail(BackendError::Protocol(format!(
+                "asked for {} bytes at RAM offset {:#x}, the reply was {}",
+                read.len(),
+                read.offset(),
+                clip(&format!("{other:?}"))
+            )))),
+        }
     }
 
     /// A memory reply, which must answer `address`.

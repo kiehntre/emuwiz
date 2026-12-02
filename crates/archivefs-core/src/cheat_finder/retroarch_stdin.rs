@@ -9,6 +9,7 @@
 //!   (QUIT, then one SIGTERM to this child only; see there for the one case,
 //!   a sandbox launcher, where the kernel then SIGKILLs RetroArch).
 //! - [`bus`]: the session's own private D-Bus session bus (`dbus-daemon`).
+//! - [`registrations`]: RetroArch's log, read live (Stage A).
 //! - [`session`]: scratch config, exact environment, start and stop.
 //!
 //! No UDP or network port is used; no memory is written; no save state is
@@ -18,12 +19,16 @@ pub mod backend;
 pub mod bus;
 pub mod child;
 pub mod link;
+pub mod live;
 pub mod profiles;
 pub mod protocol;
+pub mod registrations;
 pub mod session;
 
 #[cfg(test)]
 mod mock;
+#[cfg(test)]
+mod ram_tests;
 #[cfg(test)]
 mod tests;
 

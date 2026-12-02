@@ -51,7 +51,7 @@ fn only_verified_game_boy_freezes_for_this_core_are_exported_and_set_once_says_w
         spectrum,
         other_core,
     ];
-    let chosen = choose(&all, core());
+    let chosen = choose(gb_rule(), &all, core());
     assert_eq!(chosen.included, vec![held]);
     let why: Vec<(&str, &str)> = chosen
         .left_out
@@ -62,11 +62,11 @@ fn only_verified_game_boy_freezes_for_this_core_are_exported_and_set_once_says_w
     assert!(SET_ONCE_REASON.contains("every frame") && SET_ONCE_REASON.contains("usable here"));
     assert!(why[1].1.contains("not verified"));
     assert!(why[2].1.contains("single byte"));
-    assert!(why[3].1.contains("fixed work RAM"));
-    assert!(why[4].1.contains("original Game Boy"));
+    assert!(why[3].1.contains("outside the work RAM"));
+    assert!(why[4].1.contains("another machine"));
     assert!(why[5].1.contains("different emulator version"));
     // No core known: nothing is exported.
-    assert!(choose(&all, None).included.is_empty());
+    assert!(choose(gb_rule(), &all, None).included.is_empty());
 }
 
 /// The measured format: handler 1, set to value, 8-bit, the address as an
@@ -75,7 +75,7 @@ fn only_verified_game_boy_freezes_for_this_core_are_exported_and_set_once_says_w
 fn the_file_holds_each_cheat_turned_off_at_its_measured_address() {
     let mut c = gb("Level \"time\" held", KIND_FREEZE, 0xcfe1, 2);
     c.enabled = true; // never carried into the file
-    let text = render_cht(&[c]);
+    let text = render_cht(gb_rule(), &[c]);
     let expect = [
         "cheats = 1",
         "",
@@ -93,7 +93,7 @@ fn the_file_holds_each_cheat_turned_off_at_its_measured_address() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(&lines[..expect.len()], &expect);
     assert!(!text.contains("enable = \"true\""));
-    assert_eq!(render_cht(&[]), "cheats = 0\n\n");
+    assert_eq!(render_cht(gb_rule(), &[]), "cheats = 0\n\n");
 }
 
 #[test]
@@ -110,6 +110,7 @@ fn target(d: &Path) -> RetroArchTarget {
     let root = d.join("cheats");
     std::fs::create_dir_all(&root).unwrap();
     RetroArchTarget {
+        rule: crate::cheat_finder::native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
         cheat_root: root,
         core_file: None,
     }
@@ -212,7 +213,7 @@ const OWN: &str = "# my cheats\r\ncheat0_code = \"010ACFE1\"\r\ncheat0_desc = \"
 #[test]
 fn an_update_keeps_every_byte_but_the_count_and_appends_new_cheats_turned_off() {
     let new = gb("Level time held", KIND_FREEZE, 0xcfe1, 2);
-    let (m, text) = merge(OWN.as_bytes(), std::slice::from_ref(&new)).unwrap();
+    let (m, text) = merge(gb_rule(), OWN.as_bytes(), std::slice::from_ref(&new)).unwrap();
     assert_eq!(m.kept, [("Code".into(), true), ("Mine".into(), true)]);
     assert_eq!(m.additions, [new]);
     assert_eq!(m.not_compared, 1);
@@ -228,7 +229,7 @@ fn an_update_keeps_every_byte_but_the_count_and_appends_new_cheats_turned_off() 
 fn a_file_retroarch_rewrote_is_recognised_and_added_to() {
     let held = gb("Level time held", KIND_FREEZE, 0xcfe1, 2);
     let more = gb("Tribesmen held", KIND_FREEZE, 0xc100, 9);
-    let (m, text) = merge(REWRITTEN.as_bytes(), &[held, more]).unwrap();
+    let (m, text) = merge(gb_rule(), REWRITTEN.as_bytes(), &[held, more]).unwrap();
     assert_eq!(m.kept, [("Level time held".into(), true)]);
     assert!(m.duplicates[0].1.contains("(on)"), "{:?}", m.duplicates);
     assert_eq!(m.additions.len(), 1);
@@ -247,7 +248,7 @@ fn duplicates_and_conflicts_are_found_and_stay_out() {
         at("New again", 0xc100, 9),
         at("New but other", 0xc100, 8),
     ];
-    let (m, _) = merge(REWRITTEN.as_bytes(), &wanted).unwrap();
+    let (m, _) = merge(gb_rule(), REWRITTEN.as_bytes(), &wanted).unwrap();
     let names = |l: &[Skipped]| l.iter().map(|(c, _)| c.name.clone()).collect::<Vec<_>>();
     assert_eq!(
         names(&m.conflicts),
@@ -257,6 +258,7 @@ fn duplicates_and_conflicts_are_found_and_stay_out() {
     assert_eq!(m.additions.len(), 1);
     // A wide, repeated cheat covers the places after it too (3 x 2 bytes).
     let (m, _) = merge(
+        gb_rule(),
         OWN.as_bytes(),
         &[at("Inside", 0xc025, 1), at("After", 0xc026, 1)],
     )
@@ -283,10 +285,10 @@ fn a_file_that_cannot_be_read_with_certainty_is_refused() {
         "#include \"other.cht\"\ncheats = 0\n",
         "\u{feff}cheats = 0\n",
     ] {
-        assert!(merge(bad.as_bytes(), &new).is_err(), "{bad:?}");
+        assert!(merge(gb_rule(), bad.as_bytes(), &new).is_err(), "{bad:?}");
     }
-    assert!(merge(b"cheats = 0\n\xff", &new).is_err());
-    assert!(merge(b"cheats = 0\n", &new).is_ok());
+    assert!(merge(gb_rule(), b"cheats = 0\n\xff", &new).is_err());
+    assert!(merge(gb_rule(), b"cheats = 0\n", &new).is_ok());
 }
 
 /// Through the installer: exact backup, replaced, and refused when the file
@@ -328,7 +330,7 @@ fn an_update_is_backed_up_and_refused_when_the_file_changed() {
 
 #[test]
 fn a_changed_file_is_described_by_what_changed() {
-    let wrote = render_cht(&[gb("Level time held", KIND_FREEZE, 0xcfe1, 2)]);
+    let wrote = render_cht(gb_rule(), &[gb("Level time held", KIND_FREEZE, 0xcfe1, 2)]);
     let off = REWRITTEN.replace("\"true\"", "\"false\"");
     let c = describe_change(wrote.as_bytes(), off.as_bytes());
     assert!(
@@ -339,7 +341,12 @@ fn a_changed_file_is_described_by_what_changed() {
     assert!(c.retroarch_like, "{c:?}");
     assert_eq!(c.lines, ["\"Level time held\" was turned on."]);
     // A cheat added by hand, a changed value, a removed cheat.
-    let (_, added) = merge(wrote.as_bytes(), &[gb("Mine", KIND_FREEZE, 0xc200, 1)]).unwrap();
+    let (_, added) = merge(
+        gb_rule(),
+        wrote.as_bytes(),
+        &[gb("Mine", KIND_FREEZE, 0xc200, 1)],
+    )
+    .unwrap();
     let c = describe_change(wrote.as_bytes(), added.as_bytes());
     assert!(!c.retroarch_like);
     assert_eq!(c.lines, ["\"Mine\" was added."]);
@@ -384,4 +391,80 @@ fn an_unsafe_destination_folder_fails_closed() {
     }
     assert!(!p.destination.exists());
     assert!(!d.path().join("x").exists());
+}
+
+fn gb_rule() -> &'static ExportRule {
+    rule_for(GAME_BOY_PROFILE).unwrap()
+}
+
+/// Stage A: every machine's folder and address, as measured with RetroArch.
+#[test]
+fn the_core_ram_machines_use_retroarchs_offsets() {
+    for (profile, folder, first, last) in [
+        (
+            "mega-drive-genesis-plus-gx",
+            "Genesis Plus GX",
+            (0xFF_0000, 1),
+            (0xFF_FFFF, 0xFFFE),
+        ),
+        (
+            "mega-drive-picodrive",
+            "PicoDrive",
+            (0xFF_0000, 1),
+            (0xFF_FFFF, 0xFFFE),
+        ),
+        (
+            "snes-snes9x",
+            "Snes9x",
+            (0x7E_0000, 0),
+            (0x7F_FFFF, 0x1_FFFF),
+        ),
+        (
+            "pc-engine-mednafen-pce",
+            "Beetle PCE",
+            (0x1F_0000, 0),
+            (0x1F_1FFF, 0x1FFF),
+        ),
+        (
+            "pc-engine-mednafen-pce-fast",
+            "Mednafen PCE Fast",
+            (0x1F_0000, 0),
+            (0x1F_1FFF, 0x1FFF),
+        ),
+        (
+            "master-system-genesis-plus-gx",
+            "Genesis Plus GX",
+            (0xC000, 0),
+            (0xDFFF, 0x1FFF),
+        ),
+        (
+            "game-gear-genesis-plus-gx",
+            "Genesis Plus GX",
+            (0xC000, 0),
+            (0xDFFF, 0x1FFF),
+        ),
+    ] {
+        let rule = rule_for(profile).unwrap();
+        assert_eq!(rule.folder, folder);
+        for (address, offset) in [first, last] {
+            assert_eq!(rule.cht_address(address), Some(offset), "{profile}");
+        }
+        for outside in [first.0 - 1, last.0 + 1, 0, u32::MAX] {
+            assert_eq!(rule.cht_address(outside), None, "{profile}");
+        }
+        let mut c = gb("Lives", KIND_FREEZE, first.0, 9);
+        c.profile = profile.into();
+        let text = render_cht(rule, std::slice::from_ref(&c));
+        assert!(text.contains(&format!("cheat0_address = \"{}\"", first.1)));
+        assert!(text.contains("cheat0_enable = \"false\""));
+        // Another machine's cheat never goes in.
+        let chosen = choose(gb_rule(), std::slice::from_ref(&c), None);
+        assert!(chosen.included.is_empty());
+    }
+    // One rule for each binding, and none without a measurement.
+    for b in core_ram::BINDINGS {
+        assert!(rule_for(b.profile_id).is_some());
+    }
+    assert_eq!(RULES.len(), core_ram::BINDINGS.len() + 1);
+    assert!(rule_for("spectrum-48k-fuse").is_none());
 }

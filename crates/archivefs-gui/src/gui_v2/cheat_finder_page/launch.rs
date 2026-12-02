@@ -22,8 +22,8 @@ use crate::gui_v2::App;
 use crate::gui_v2::native_workflows::NativeWorkflows;
 
 /// Bytes read from the start of the game file to decide whether another
-/// core suits it (the Game Boy header ends at 0x150).
-pub(in crate::gui_v2) const HEAD_BYTES: u64 = 0x150;
+/// core suits it, and which machine it is for.
+pub(in crate::gui_v2) const HEAD_BYTES: u64 = archivefs_core::cheat_finder::profiles::GAME_HEAD;
 
 impl App {
     /// The RetroArch program, core, game file and seed config this game's
