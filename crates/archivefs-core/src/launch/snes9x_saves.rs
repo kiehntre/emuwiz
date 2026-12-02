@@ -100,6 +100,8 @@ pub struct Snes9xSaveRoots {
     pub data_dir: PathBuf,
     /// The user's own config home (`$XDG_CONFIG_HOME` or `~/.config`).
     pub user_config_home: Option<PathBuf>,
+    /// The user's home (the unix port keeps `~/.snes9x`).
+    pub home: Option<PathBuf>,
 }
 
 impl Snes9xSaveRoots {
@@ -110,9 +112,13 @@ impl Snes9xSaveRoots {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         Ok(Self {
             data_dir,
             user_config_home,
+            home,
         })
     }
 }
@@ -778,6 +784,183 @@ pub fn export_save(
         .map_err(|error| format!("The save was not exported: {error:?}"))?;
     }
     Ok(export)
+}
+
+/// The value of `key` in `[section]` of a settings text, unquoted.
+fn setting(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if !current.eq_ignore_ascii_case(section) {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Where Snes9x started on its own reads this game's battery save and its
+/// state slots, from the person's own settings (never EmuWiz's private
+/// copy). Often the game's own folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneFolders {
+    pub battery: PathBuf,
+    pub states: PathBuf,
+}
+
+pub fn standalone_save_folders(
+    executable: &Path,
+    rom: &Path,
+    roots: &Snes9xSaveRoots,
+) -> Option<StandaloneFolders> {
+    let game_folder = rom.parent()?.to_path_buf();
+    let read = |path: &Path| read_user_config(path).unwrap_or_default();
+    let nonempty = |value: Option<String>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+    match Snes9xPort::of(executable) {
+        Snes9xPort::Gtk => {
+            let text = user_config_file(roots, "snes9x.conf")
+                .map(|path| read(&path))
+                .unwrap_or_default();
+            Some(StandaloneFolders {
+                battery: nonempty(setting(&text, "Files", "SRAMDirectory"))
+                    .unwrap_or_else(|| game_folder.clone()),
+                states: nonempty(setting(&text, "Files", "SaveStateDirectory"))
+                    .unwrap_or(game_folder),
+            })
+        }
+        Snes9xPort::Qt => {
+            let portable = executable
+                .parent()
+                .map(|dir| dir.join("snes9x-qt.conf"))
+                .filter(|path| path.exists());
+            let file = portable.or_else(|| user_config_file(roots, "snes9x-qt.conf"))?;
+            let config_folder = file.parent()?.to_path_buf();
+            let text = read(&file);
+            // qt EmuConfig / Snes9xController::doFolder.
+            let folder =
+                |kind: &str, sub: &str| match setting(&text, "Files", &format!("{kind}Location"))
+                    .as_deref()
+                {
+                    Some("ConfigDirectory") => config_folder.join(sub),
+                    Some("Custom") => nonempty(setting(&text, "Files", &format!("{kind}Folder")))
+                        .unwrap_or_else(|| game_folder.clone()),
+                    _ => game_folder.clone(),
+                };
+            Some(StandaloneFolders {
+                battery: folder("SRAM", "sram"),
+                states: folder("State", "state"),
+            })
+        }
+        Snes9xPort::Unix => {
+            let default = roots.home.as_ref()?.join(".snes9x");
+            let base = nonempty(setting(
+                &read(&default.join("snes9x.conf")),
+                "Unix",
+                "BaseDir",
+            ))
+            .unwrap_or(default);
+            Some(StandaloneFolders {
+                battery: base.join("sram"),
+                states: base.join("savestate"),
+            })
+        }
+    }
+}
+
+/// EmuWiz's saves of this game (battery save into `folders.battery`, state
+/// slots into `folders.states`), each under the exact name Snes9x looks
+/// for. Before anything is written every target is checked: if one already
+/// exists and `replace` is false, nothing is written and the first is named
+/// ([`ExportStopped::Exists`]). With `replace` each existing file is backed
+/// up first. The game's own folder needs `allow_game_folder`.
+///
+/// [`ExportStopped::Exists`]: super::standalone_save_export::ExportStopped::Exists
+pub fn export_saves_to(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    use super::standalone_save_export::{ExportStopped, SaveExport, export_save_to};
+    let save_dir = save_folder(game_key, roots);
+    let files: Vec<(OsString, &Path)> =
+        std::iter::once(named(rom, "srm").map(|n| (n, &*folders.battery)))
+            .chain(
+                STATE_SLOTS
+                    .map(|slot| named(rom, &format!("{slot:03}")).map(|n| (n, &*folders.states))),
+            )
+            .flatten()
+            .filter(|(name, _)| {
+                fs::symlink_metadata(save_dir.join(name)).is_ok_and(|meta| meta.is_file())
+            })
+            .collect();
+    if files.is_empty() {
+        return Err(ExportStopped::Refused(
+            "EmuWiz has no save for this game yet. Nothing was changed.".into(),
+        ));
+    }
+    let protected = [roots.data_dir.join("snes9x-saves")];
+    let backups = roots.data_dir.join("save-backups");
+    let request = |name: &OsString, folder: &Path, replace: bool| {
+        let source = save_dir.join(name);
+        (source, folder.to_path_buf(), name.clone(), replace)
+    };
+    // Every target is checked before the first is written.
+    let resolve = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    for (name, folder) in &files {
+        if protected
+            .iter()
+            .any(|root| resolve(folder).starts_with(resolve(root)))
+        {
+            return Err(ExportStopped::Refused(
+                "That folder is where EmuWiz keeps its own saves. Choose another folder.".into(),
+            ));
+        }
+        let same_game_folder = rom
+            .parent()
+            .is_some_and(|game| resolve(game) == resolve(folder));
+        if same_game_folder && !allow_game_folder {
+            return Err(ExportStopped::GameFolder(folder.to_path_buf()));
+        }
+        let target = folder.join(name);
+        if !replace && fs::symlink_metadata(&target).is_ok() {
+            return Err(ExportStopped::Exists(target));
+        }
+    }
+    let mut done = Vec::new();
+    for (name, folder) in &files {
+        let (source, folder, name, replace) = request(name, folder, replace);
+        done.push(export_save_to(&SaveExport {
+            source: &source,
+            folder: &folder,
+            file_name: &name,
+            game_folder: rom.parent(),
+            allow_game_folder,
+            protected: &protected,
+            replace,
+            backup_root: &backups,
+            emulator: "Snes9x",
+        })?);
+    }
+    Ok(done)
 }
 
 /// `(section, key)` of a settings line, sections compared without case.

@@ -21,6 +21,7 @@ impl Fixture {
         let roots = Snes9xSaveRoots {
             data_dir: root.join("data"),
             user_config_home: Some(root.join("user-config")),
+            home: Some(root.join("home")),
         };
         Self {
             _temp: temp,
@@ -527,4 +528,133 @@ fn a_linked_state_beside_the_game_is_not_followed() {
     std::os::unix::fs::symlink(&elsewhere, f.rom.parent().unwrap().join("Game (USA).002")).unwrap();
     assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
     assert!(use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).002").is_err());
+}
+
+#[test]
+fn snes9x_on_its_own_reads_saves_and_states_where_its_own_settings_say() {
+    let f = Fixture::new();
+    let games = f.rom.parent().unwrap().to_path_buf();
+    let folders = |exe: &str| standalone_save_folders(&f.exe(exe), &f.rom, &f.roots).unwrap();
+    assert_eq!(
+        folders("snes9x-gtk"),
+        StandaloneFolders {
+            battery: games.clone(),
+            states: games.clone()
+        },
+        "no settings: beside the game"
+    );
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        "[Files]\nSRAMDirectory = \"/saves/snes\"\nSaveStateDirectory=/states/snes\n",
+    )
+    .unwrap();
+    assert_eq!(
+        folders("snes9x-gtk"),
+        StandaloneFolders {
+            battery: "/saves/snes".into(),
+            states: "/states/snes".into()
+        }
+    );
+    let qt = f.root.join("user-config/snes9x/snes9x-qt.conf");
+    fs::write(
+        &qt,
+        "[Files]\nSRAMLocation=ConfigDirectory\nStateLocation=Custom\nStateFolder=/qt/state\n",
+    )
+    .unwrap();
+    assert_eq!(
+        folders("snes9x-qt"),
+        StandaloneFolders {
+            battery: f.root.join("user-config/snes9x/sram"),
+            states: "/qt/state".into()
+        }
+    );
+    assert_eq!(
+        folders("snes9x"),
+        StandaloneFolders {
+            battery: f.root.join("home/.snes9x/sram"),
+            states: f.root.join("home/.snes9x/savestate")
+        }
+    );
+}
+
+#[test]
+fn an_export_to_a_folder_asks_before_replacing_and_before_writing_beside_the_game() {
+    use crate::launch::standalone_save_export::{ExportDone, ExportStopped};
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    fs::write(inside.with_extension("002"), gz_state()).unwrap();
+    let chosen = f.root.join("chosen");
+    let one = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: chosen.join("states"),
+    };
+    let export = |folders: &StandaloneFolders, allow: bool, replace: bool| {
+        export_saves_to(&f.rom, "snes:abc", &f.roots, folders, allow, replace)
+    };
+    let done = export(&one, false, false).unwrap();
+    assert_eq!(
+        done,
+        [
+            ExportDone::Written(chosen.join("sram/Game (USA).srm")),
+            ExportDone::Written(chosen.join("states/Game (USA).002")),
+        ],
+        "exact Snes9x names, each in its own folder"
+    );
+
+    // Already there: nothing at all is written until Replace is chosen.
+    fs::write(chosen.join("sram/Game (USA).srm"), b"standalone progress").unwrap();
+    fs::remove_file(chosen.join("states/Game (USA).002")).unwrap();
+    assert_eq!(
+        export(&one, false, false),
+        Err(ExportStopped::Exists(chosen.join("sram/Game (USA).srm")))
+    );
+    assert_eq!(
+        fs::read(chosen.join("sram/Game (USA).srm")).unwrap(),
+        b"standalone progress"
+    );
+    assert!(fs::symlink_metadata(chosen.join("states/Game (USA).002")).is_err());
+    // Replace keeps the earlier file first.
+    let done = export(&one, false, true).unwrap();
+    let ExportDone::Replaced { backup, .. } = &done[0] else {
+        panic!("replaced")
+    };
+    assert!(
+        walk(backup)
+            .iter()
+            .any(|p| fs::read(p).unwrap() == b"standalone progress")
+    );
+    assert_eq!(fs::read(chosen.join("sram/Game (USA).srm")).unwrap(), b"v1");
+
+    // Beside the game only with permission, and still never silently.
+    let games = f.rom.parent().unwrap().to_path_buf();
+    let beside_game = StandaloneFolders {
+        battery: games.clone(),
+        states: games.clone(),
+    };
+    assert_eq!(
+        export(&beside_game, false, false),
+        Err(ExportStopped::GameFolder(games.clone()))
+    );
+    assert_eq!(
+        export(&beside_game, false, true),
+        Err(ExportStopped::GameFolder(games.clone())),
+        "Replace alone is not permission to write beside the game"
+    );
+    assert_eq!(
+        export(&beside_game, true, false),
+        Err(ExportStopped::Exists(beside.clone()))
+    );
+    assert_eq!(fs::read(&beside).unwrap(), b"v1");
+    assert!(fs::symlink_metadata(games.join("Game (USA).002")).is_err());
+    // EmuWiz's own save folder is never a destination.
+    let own = StandaloneFolders {
+        battery: inside.parent().unwrap().to_path_buf(),
+        states: inside.parent().unwrap().to_path_buf(),
+    };
+    for (allow, replace) in [(false, false), (true, true)] {
+        assert!(matches!(
+            export(&own, allow, replace),
+            Err(ExportStopped::Refused(_))
+        ));
+    }
 }
