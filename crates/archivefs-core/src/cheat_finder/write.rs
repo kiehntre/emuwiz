@@ -284,17 +284,18 @@ pub fn profile_may_savestate(profile_id: &str) -> bool {
 
 /// The widest value a profile may write, in bytes. Game Boy: single bytes
 /// only (owner 2026-11-28; its byte order is not measured).
+pub const MEASURED_N64_WIDTH: u32 = 2;
+
 pub fn profile_max_width(profile_id: &str) -> u32 {
     match profile_id {
         "game-boy-gambatte" => 1,
-        // CALIBURN: one aligned run per command, so up to 4 bytes, except
-        // where the layout splits a 32-bit value (Mega Drive's 16-bit swap).
-        id if super::core_ram::binding(id).is_some() => {
-            match super::core_ram::binding(id).map(|b| b.layout) {
-                Some(super::core_ram::Layout::Swap16) => 2,
-                _ => 4,
-            }
-        }
+        // CALIBURN: a wider value is one aligned run per command, allowed
+        // only where it was shown through this gate on a real game (review
+        // 2026-12-02): the N64, 16-bit (Super Mario 64 coins, demo
+        // n64-published-code). Every other RetroArch work-RAM row changes
+        // one byte, as measured in Stage A.
+        "nintendo-64-parallel-n64" => MEASURED_N64_WIDTH,
+        id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
 }

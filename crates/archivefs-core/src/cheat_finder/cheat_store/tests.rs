@@ -872,8 +872,8 @@ fn multi() -> SavedCheat {
         },
         Op {
             address: 0x33_B220,
-            ty: "u32be".into(),
-            value: 0xDEAD_BEEF,
+            ty: "u16be".into(),
+            value: 0xBEEF,
         },
     ];
     c
@@ -920,8 +920,9 @@ fn a_bad_change_refuses_the_whole_cheat() {
         "range"
     );
     assert!(
-        with(&|v| v["operations"][1]["address"] = json!(0x7F_FFFE)).is_err(),
-        "last byte out"
+        // A 16-bit value in the last two bytes of RDRAM fits exactly.
+        with(&|v| v["operations"][1]["address"] = json!(0x7F_FFFE)).is_ok(),
+        "fits"
     );
     assert!(
         with(&|v| v["operations"][0]["address"] = json!(0x33_B21D)).is_err(),
@@ -930,6 +931,11 @@ fn a_bad_change_refuses_the_whole_cheat() {
     assert!(
         with(&|v| v["operations"] = json!([])).is_err(),
         "empty list"
+    );
+    // A RetroArch work-RAM value is one aligned run.
+    assert!(
+        with(&|v| v["operations"][0]["address"] = json!(0x33_B21F)).is_err(),
+        "unaligned"
     );
     assert!(
         with(&|v| v["operations"] = json!("x")).is_err(),
@@ -957,7 +963,7 @@ fn an_export_holding_a_multi_change_cheat_imports_whole_and_tampering_breaks_it(
     let got = &theirs.list(&k).unwrap()[0];
     assert_eq!(got.more, multi().more);
     // Change one operation's value: the checksum no longer matches.
-    let tampered = text.replacen("3735928559", "3735928558", 1);
+    let tampered = text.replacen("48879", "48878", 1);
     assert_ne!(tampered, text);
     let other = CheatStore::open(&d.path().join("other")).unwrap();
     assert!(
@@ -976,4 +982,25 @@ fn an_export_holding_a_multi_change_cheat_imports_whole_and_tampering_breaks_it(
     });
     let text = export_text(&k, &[bad]);
     assert!(other.import(&k, text.as_bytes()).is_err());
+}
+
+/// Review 2026-12-02: a value wider than the machine was shown to change
+/// through the gate is refused on import, the whole cheat with it.
+#[test]
+fn an_import_wider_than_measured_is_refused_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = multi();
+    c.more[1].ty = "u32be".into();
+    c.more[1].value = 0xDEAD_BEEF;
+    let text = export_text(&key(), &[c]);
+    let store = CheatStore::open(&d.path().join("s")).unwrap();
+    // Refused whole: reported, nothing added.
+    match store.import(&key(), text.as_bytes()) {
+        Ok(r) => {
+            assert!(r.added.is_empty(), "{r:?}");
+            assert!(r.refused[0].1.contains("wider"), "{r:?}");
+        }
+        Err(e) => assert!(e.contains("nothing added") || e.contains("wider"), "{e}"),
+    }
+    assert!(store.list(&key()).unwrap().is_empty());
 }

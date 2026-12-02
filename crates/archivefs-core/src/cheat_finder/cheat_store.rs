@@ -405,9 +405,12 @@ impl SavedCheat {
         let in_range = |address: u64, ty: &str| {
             let width = u64::from(type_width(ty).unwrap_or(1));
             match core_ram::binding(&profile) {
+                // A RetroArch work-RAM value is one aligned run (CALIBURN).
                 Some(b) => {
                     let span = b.proved_span();
-                    address >= u64::from(span.start) && address.saturating_add(width) <= span.end
+                    address >= u64::from(span.start)
+                        && address.saturating_add(width) <= span.end
+                        && address % width == 0
                 }
                 None => address.saturating_add(width) <= 0x1_0000,
             }

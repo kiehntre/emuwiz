@@ -143,6 +143,8 @@ pub enum Command {
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
     Apply(Which),
+    /// `release <n>`: stop holding every value of saved cheat n, together.
+    Release(Which),
     // ---- Phase 2 W5: managing saved cheats. ----
     /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
     Rename {
@@ -158,12 +160,15 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
-    /// `code <words> [= <name>]`: a published code (N64 GameShark, DS
-    /// Action Replay) added as "imported, not verified here"; the words are
-    /// kept as typed and read in pairs, one pair per code line.
+    /// `code [once|hold] <words> [= <name>]`: a published code (N64
+    /// GameShark, DS Action Replay) added as "imported, not verified here";
+    /// the words are kept as typed and read in pairs, one pair per code
+    /// line. Held (rewritten continuously, as the cartridge does) unless
+    /// `once` is given.
     Code {
         code: PathArg,
         name: Option<Name>,
+        once: bool,
     },
     /// W8 `retroarch-cht [write | update <file> <result>]`: this game's
     /// verified Game Boy freeze cheats as a RetroArch cheat file.
@@ -408,10 +413,15 @@ after; single bytes except on the Spectrum):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
-  code <code> [= <name>]       add a published code (N64 GameShark 8033B21D 0063, DS Action
-                               Replay 2213ABCD 00000063) as imported, not verified here;
-                               plain one-byte writes only. Addresses can also be typed as the
-                               console's own (set 8033B21D 99 is set 33b21d 99 on the N64).
+  code [once] <code> [= <name>] add a published code (N64 GameShark 8033B21D 0063, DS Action
+                               Replay 2213ABCD 00000063; several lines are one cheat) as
+                               imported, not verified here; held while on, as the cartridge
+                               does, or set one time with once. Plain 8-, 16- and 32-bit
+                               writes only; a code with any other line is refused whole.
+                               Addresses can also be typed as the console's own (set
+                               8033B21D 99 is set 33b21d 99 on the N64).
+  release <n>                  stop holding every value of kept cheat n (they keep the
+                               values they have now; the game may change them again)
   retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
                                cheat file for this game: verified freeze cheats only, all
                                turned off; never replaces a file
@@ -424,8 +434,8 @@ Playing with kept cheats (this session only; nothing is applied by itself):
   apply-picked                 apply the chosen cheats now (game paused)
   reverify <n>                 try cheat n on this emulator version; answer seen, only yes
                                records it for this version, for that cheat only
-Holding a value (Spectrum 48K or original Game Boy; best effort, while the game runs):
-  freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
+Holding a value (where changing values is available; best effort, while the game runs):
+  freeze <address> <n> [u8|u16|u32] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
 A scratch state (Spectrum 48K only, game paused; this session only):
   save-state                   keep the game's state now (one; a new save replaces it)
@@ -578,7 +588,7 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
         }),
         "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
         | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state"
-        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" => {
+        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" | "release" => {
             return parse_workshop(word.as_str(), rest, ty).map(Some);
         }
         "rename" | "delete" | "export" | "import" => {
@@ -592,15 +602,16 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
 
 fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Command, ParseError> {
     let (command, usage): (&'static str, &'static str) = match word {
-        "set" => ("set", "set <address> <n> [u8|u16]"),
-        "read" => ("read", "read <address> [u8|u16]"),
+        "set" => ("set", "set <address> <n> [u8|u16|u32]"),
+        "read" => ("read", "read <address> [u8|u16|u32]"),
         "restore" => ("restore", "restore <address>"),
         "undo-write" => ("undo-write", "undo-write"),
         "writes" => ("writes", "writes"),
         "seen" => ("seen", "seen <address> yes|no|unsure"),
         "save" => ("save", "save <address> <name>"),
         "saved" => ("saved", "saved"),
-        "freeze" => ("freeze", "freeze <address> <n> [u8|u16]"),
+        "freeze" => ("freeze", "freeze <address> <n> [u8|u16|u32]"),
+        "release" => ("release", "release <n>"),
         "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
         "save-state" => ("save-state", "save-state"),
         "restore-state" | "load-state" => ("restore-state", "restore-state"),
@@ -704,6 +715,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
             name: Name::new(&name.join(" ")).map_err(usage_err)?,
         },
         ("apply", [n]) => Command::Apply(nth(n)?),
+        ("release", [n]) => Command::Release(nth(n)?),
         ("pick", [n]) => Command::Pick {
             which: nth(n)?,
             on: true,
@@ -787,11 +799,20 @@ fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
 fn parse_code(line: &str) -> Result<Command, ParseError> {
     let usage_err = |problem: String| ParseError::Usage {
         command: "code",
-        usage: "code <code> [= <name>]",
+        usage: "code [once|hold] <code> [= <name>]",
         problem,
     };
     let t = line.trim_start();
     let rest = t.find(char::is_whitespace).map_or("", |i| &t[i..]);
+    // Held by default, as a cartridge applies it; `once` sets it one time.
+    let (once, rest) = {
+        let r = rest.trim_start();
+        match r.split_once(char::is_whitespace) {
+            Some((w, after)) if w.eq_ignore_ascii_case("once") => (true, after),
+            Some((w, after)) if w.eq_ignore_ascii_case("hold") => (false, after),
+            _ => (false, rest),
+        }
+    };
     let (code, name) = match rest.split_once(" = ") {
         Some((c, n)) => (c.trim(), Some(n.trim())),
         None => (rest.trim(), None),
@@ -811,6 +832,7 @@ fn parse_code(line: &str) -> Result<Command, ParseError> {
     Ok(Command::Code {
         code: PathArg::new(code).map_err(usage_err)?,
         name: name.map(Name::new).transpose().map_err(usage_err)?,
+        once,
     })
 }
 
@@ -1016,7 +1038,8 @@ mod tests {
             assert!(parse_line(bad, None).is_err(), "{bad}");
         }
         assert!(HELP.contains("import <file>") && HELP.contains("rename <n> <name>"));
-        assert!(HELP.contains("code <code> [= <name>]"));
+        assert!(HELP.contains("code [once] <code> [= <name>]"));
+        assert!(HELP.contains("release <n>"));
     }
 
     #[test]
@@ -1079,6 +1102,7 @@ mod tests {
         assert_eq!(one("writes", None), Command::Writes);
         assert_eq!(one("saved", None), Command::Saved);
         assert_eq!(one("apply 2", None), Command::Apply(Which::N(2)));
+        assert_eq!(one("release 2", None), Command::Release(Which::N(2)));
         assert_eq!(
             one("pick 2", None),
             Command::Pick {
@@ -1313,19 +1337,35 @@ mod w8_tests {
             .unwrap()
             .unwrap()
         {
-            Command::Code { code, name } => {
+            Command::Code { code, name, once } => {
                 assert_eq!(code.as_str(), "8033B21D 0063 A033B21E 0008");
                 assert_eq!(name.unwrap().as_str(), "Lives 99");
+                assert!(!once, "held unless once is asked for");
             }
             other => panic!("{other:?}"),
         }
         match parse_line("code 2213ABCD 00000063", None).unwrap().unwrap() {
-            Command::Code { code, name } => {
+            Command::Code { code, name, once } => {
                 assert_eq!(code.as_str(), "2213ABCD 00000063");
                 assert!(name.is_none());
+                assert!(!once);
             }
             other => panic!("{other:?}"),
         }
+        for (line, want_once) in [
+            ("code once 2213ABCD 00000063", true),
+            ("code ONCE 2213ABCD 00000063 = x", true),
+            ("code hold 2213ABCD 00000063", false),
+        ] {
+            match parse_line(line, None).unwrap().unwrap() {
+                Command::Code { code, once, .. } => {
+                    assert_eq!(code.as_str(), "2213ABCD 00000063", "{line}");
+                    assert_eq!(once, want_once, "{line}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_line("code once", None).is_err());
         for bad in ["code", "code 8033B21D", "code 8033B21D 00zz", "code = x"] {
             assert!(
                 matches!(

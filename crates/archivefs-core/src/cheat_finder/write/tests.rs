@@ -259,6 +259,17 @@ fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
     assert!(profile_may_savestate("spectrum-48k-fuse"));
     assert_eq!(profile_max_width(GB), 1);
     assert_eq!(profile_max_width("spectrum-48k-fuse"), 2);
+    // Wider only where a real game showed it through the gate.
+    assert_eq!(profile_max_width("nintendo-64-parallel-n64"), 2);
+    for one in [
+        "nintendo-ds-melonds",
+        "snes-snes9x",
+        "mega-drive-genesis-plus-gx",
+        "nintendo-ds-noods",
+        "nintendo-ds-desmume2015",
+    ] {
+        assert_eq!(profile_max_width(one), 1, "{one}");
+    }
     assert_eq!(profile_system(GB), Some("game_boy"));
     let (span, logo) = profile_canary(GB).unwrap();
     assert_eq!((span.start, span.end, logo.len()), (0x104, 0x134, 48));

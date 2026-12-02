@@ -62,7 +62,7 @@ fn only_verified_game_boy_freezes_for_this_core_are_exported_and_set_once_says_w
     assert_eq!(why[0], ("More level time", SET_ONCE_REASON));
     assert!(SET_ONCE_REASON.contains("every frame") && SET_ONCE_REASON.contains("usable here"));
     assert!(why[1].1.contains("not verified"));
-    assert!(why[2].1.contains("single byte"));
+    assert!(why[2].1.contains("wider"), "{}", why[2].1);
     assert!(why[3].1.contains("outside the work RAM"));
     assert!(why[4].1.contains("another machine"));
     assert!(why[5].1.contains("different emulator version"));
@@ -465,12 +465,7 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
     // One rule for each binding whose cheat file offsets were measured, and
     // none without a measurement; the others are named here (CALIBURN rows
     // whose .cht offsets are not measured yet).
-    const EXPORT_NOT_MEASURED: &[&str] = &[
-        "nintendo-64-parallel-n64",
-        "nintendo-ds-melonds",
-        "nintendo-ds-noods",
-        "nintendo-ds-desmume2015",
-    ];
+    const EXPORT_NOT_MEASURED: &[&str] = &["nintendo-ds-noods", "nintendo-ds-desmume2015"];
     for b in core_ram::BINDINGS {
         assert_eq!(
             rule_for(b.profile_id).is_some(),
@@ -484,4 +479,93 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
         core_ram::BINDINGS.len() - EXPORT_NOT_MEASURED.len() + 1
     );
     assert!(rule_for("spectrum-48k-fuse").is_none());
+}
+
+/// CALIBURN: a cheat of several changes is one entry per change, named
+/// (1/n), from the gate's own run logic. The N64 (Swap32) places a 16-bit
+/// big-endian value as one little-endian entry at the run's lowest offset,
+/// as measured held in Super Mario 64 (cht-n64a); a value wider than the
+/// gate was shown to change is refused, never split.
+#[test]
+fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
+    use crate::cheat_finder::cheat_store::Op;
+    let mut n64 = gb("Lives and coins", KIND_FREEZE, 0x33_B21D, 9);
+    n64.profile = "nintendo-64-parallel-n64".into();
+    n64.more = vec![Op {
+        address: 0x33_B218,
+        ty: "u16be".into(),
+        value: 50,
+    }];
+    let rule = rule_for("nintendo-64-parallel-n64").unwrap();
+    assert_eq!(rule.folder, "ParaLLEl N64");
+    assert_eq!(
+        cht_writes(rule, &n64).unwrap(),
+        [
+            ChtWrite {
+                address: 0x33_B21E,
+                size: 3,
+                big_endian: false,
+                value: 9
+            },
+            // The measured entry: wire 0x33b21a, 16-bit, little-endian, 50.
+            ChtWrite {
+                address: 0x33_B21A,
+                size: 4,
+                big_endian: false,
+                value: 50
+            }
+        ]
+    );
+    // 32-bit: wider than the N64 gate was shown to change.
+    let mut wide = n64.clone();
+    wide.more[0] = Op {
+        address: 0x33_B21C,
+        ty: "u32be".into(),
+        value: 50,
+    };
+    assert!(cht_writes(rule, &wide).unwrap_err().contains("wider"));
+    // Machines that change single bytes refuse any wider value, measured
+    // entries or not.
+    let mut c = gb("Lives and power", KIND_FREEZE, 0x7E_0010, 9);
+    c.profile = "snes-snes9x".into();
+    c.more = vec![Op {
+        address: 0x7E_0012,
+        ty: "u16le".into(),
+        value: 0x1234,
+    }];
+    let snes = rule_for("snes-snes9x").unwrap();
+    assert!(place(snes, &c, true).unwrap_err().contains("wider"));
+    assert!(cht_writes(snes, &c).is_err());
+    let mut md = c.clone();
+    md.profile = "mega-drive-genesis-plus-gx".into();
+    md.address = 0xFF_0000;
+    md.more[0] = Op {
+        address: 0xFF_0002,
+        ty: "u16be".into(),
+        value: 0x1234,
+    };
+    let md_rule = rule_for("mega-drive-genesis-plus-gx").unwrap();
+    assert!(place(md_rule, &md, true).is_err());
+    // Unaligned: refused, never split.
+    n64.more[0].address = 0x33_B219;
+    assert!(cht_writes(rule, &n64).is_err());
+    // The file: one entry per change, named (1/2), (2/2), all off.
+    let mut ok = gb("Pair", KIND_FREEZE, 0x7E_0010, 9);
+    ok.profile = "snes-snes9x".into();
+    ok.more = vec![Op {
+        address: 0x7E_0011,
+        ty: "u8".into(),
+        value: 7,
+    }];
+    let text = render_cht(snes, &[ok.clone()]);
+    assert!(text.starts_with("cheats = 2\n"), "{text}");
+    assert!(text.contains("cheat0_desc = \"Pair (1/2)\""));
+    assert!(text.contains("cheat1_desc = \"Pair (2/2)\""));
+    assert!(text.contains("cheat1_address = \"17\""));
+    assert!(!text.contains("\"true\""), "every entry off");
+    // Adding to an existing file stays one-byte, one entry each.
+    let existing = render_cht(snes, &[]);
+    let (m, _) = merge(snes, existing.as_bytes(), &[ok]).unwrap();
+    assert!(m.additions.is_empty());
+    assert!(m.conflicts[0].1.contains("several changes"));
 }
