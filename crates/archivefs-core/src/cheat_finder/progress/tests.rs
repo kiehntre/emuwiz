@@ -111,6 +111,7 @@ fn the_players_save_and_states_are_offered_only_through_chronos() {
         "Gambatte",
         &base.join("roms/yellow.gb"),
         &locate_ok,
+        &state_trust_until_records,
     );
     assert!(none.saves.is_empty() && none.states.is_empty());
 }
