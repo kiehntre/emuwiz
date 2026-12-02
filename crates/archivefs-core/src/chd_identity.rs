@@ -200,9 +200,20 @@ pub fn observe_chd_identity_file(
     path: &std::path::Path,
 ) -> Result<ChdIdentityObservation, ChdHeaderError> {
     let mut file = File::open(path).map_err(ChdHeaderError::Io)?;
+    observe_chd_identity_open(&mut file)
+}
+
+/// [`observe_chd_identity_file`] for a file already open, so a caller that
+/// checked the handle reads that object's header and metadata, not whatever
+/// the path names now. Reads from the file's start.
+pub fn observe_chd_identity_open(
+    file: &mut File,
+) -> Result<ChdIdentityObservation, ChdHeaderError> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(ChdHeaderError::Io)?;
     let length = file.metadata().map_err(ChdHeaderError::Io)?.len();
-    let header = read_chd_v5_header(&mut file)?;
-    let metadata = read_chd_metadata_chain_reader(&mut file, length, header.meta_offset);
+    let header = read_chd_v5_header(file)?;
+    let metadata = read_chd_metadata_chain_reader(file, length, header.meta_offset);
     Ok(ChdIdentityObservation {
         version: 5,
         logical_bytes: header.logical_bytes,
