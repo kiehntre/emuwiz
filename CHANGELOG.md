@@ -69,7 +69,9 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   last and the archive or original floppy image is never written.
   - Loose C64 cartridges (`.crt`) and loose C128 disk images (`.d64`, `.g64`, `.d71`, `.d81`) are played
     the same way. A loose C64 `.g64` disk is too, and both are handed to VICE itself as a private copy; those
-    were tested without a real game. EmuWiz does not offer Play for a loose C64 `.d64`, `.d71` or `.d81` yet.
+    were tested without a real game. Loose C64 `.d64`, `.d71` and `.d81` disks are now offered too, through
+    RetroArch and VICE itself; the folder they are in (`c64`, `Commodore 64`, …) says they are C64 disks,
+    since the same files are used by the C128 and other Commodore machines.
     A loose X68000 hard-disk image (`.hdf`) is also played from a copy, though the Library does not list
     those yet. The disks of one game (`Disk 1`,
     `Side B`, `_s2`, and the like, in one folder) are all copied before it starts, and swapping uses those
@@ -94,6 +96,12 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
   - The Launch page of a loose C64 or C128 disk game asks once whether it is typed on or played with a
     joystick (and, on a C128, which screen it uses), and remembers it for that game alone. Trinity (C128)
     is known and set up by itself. RetroArch's own settings and any file you made there are not changed.
+  - Played with a joystick, which is how such a game starts until you choose otherwise, a controller's
+    left stick now moves the joystick as well as its D-pad, in eight equally wide directions, and a
+    stick resting slightly off-centre presses nothing. VICE otherwise used the stick as a mouse. This is
+    set for that game only, and left out where RetroArch's options put paddles or a mouse on the port,
+    or where RetroArch could keep it for every game. The joystick port (1 or 2) can be chosen per game.
+    Tested with RetroArch's settings and the keyboard; a real controller has not been tried yet.
   - Change disks only when the game asks for one: while it is still saving, a change can spoil the save
     and put the rest of it on the next private disk. EmuWiz cannot see when a game has finished writing,
     and waiting a while does not prove it has. In Trinity, leave the save disk in until the game says

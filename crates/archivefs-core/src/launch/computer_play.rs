@@ -5,6 +5,11 @@
 //! its own commands (pause, reset, quit), others the joystick's. Its Game Focus
 //! gives every key to the game, and then no key is the joystick any more. So it
 //! is turned on only for a game known to need it, or when the player says so.
+//!
+//! Every other game is played with a joystick. A C64 joystick has eight
+//! directions and no analogue, so a controller's left stick is made to work
+//! like its D-pad, which keeps working too, and the joystick port can be
+//! chosen for the game.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,9 +36,13 @@ pub const CHANGING_DISKS: &str = "Change disks only when the game asks for one. 
 pub enum Controls {
     /// Every key goes to the game.
     Keyboard,
-    /// RetroArch's own settings: a controller, or the keys that stand for one.
+    /// A controller, or the keys that stand for one: its D-pad and its left
+    /// stick both move the joystick.
     Joystick,
 }
+
+/// The C64's two joystick ports. VICE starts with port 2, which most games use.
+pub const PORTS: [u8; 2] = [1, 2];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +50,8 @@ pub struct Choice {
     pub controls: Option<Controls>,
     /// A C128's 80-column screen instead of its 40-column one.
     pub columns_80: Option<bool>,
+    /// The joystick port the controller is plugged into: 1 or 2.
+    pub port: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +63,24 @@ struct Kept {
     /// Every file made for this game in RetroArch's folders, written here
     /// before the file is there.
     made: Vec<Made>,
-    /// The screen last set for a folder: what is changed in RetroArch
-    /// afterwards is not set back.
+    /// The screen last set for a folder, from before `options` was kept.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     screens: BTreeMap<String, bool>,
+    /// The core options last set for a folder, by name: what is changed in
+    /// RetroArch afterwards is not set back.
+    options: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Kept {
+    /// A record from before `options` keeps its screens there.
+    fn settled(mut self) -> Self {
+        for (copy, columns_80) in std::mem::take(&mut self.screens) {
+            let set = self.options.entry(copy).or_default();
+            set.entry(SCREEN.to_string())
+                .or_insert_with(|| screen_name(columns_80).to_string());
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +119,7 @@ const VERIFIED: &[Verified] = &[Verified {
     choice: Choice {
         controls: Some(Controls::Keyboard),
         columns_80: Some(true),
+        port: None,
     },
     changing_disks: "Trinity: after saving or restoring, leave the save disk in until the game \
         says \"Insert Side 2 of the STORY disk\". Only then change back to Side B.",
@@ -124,6 +151,14 @@ impl Play {
     pub fn columns_80(&self) -> Option<bool> {
         let known = self.known.and_then(|(_, known)| known.columns_80);
         self.choice.columns_80.or(known)
+    }
+
+    pub fn port(&self) -> Option<u8> {
+        let known = self.known.and_then(|(_, known)| known.port);
+        self.choice
+            .port
+            .or(known)
+            .filter(|port| PORTS.contains(port))
     }
 }
 
@@ -160,6 +195,7 @@ impl Store {
     fn read(&self) -> Result<Kept, String> {
         match read(&self.file)? {
             Some(text) => serde_json::from_str(&text)
+                .map(Kept::settled)
                 .map_err(|e| format!("what was chosen for this game cannot be read: {e}")),
             None => Ok(Kept::default()),
         }
@@ -283,6 +319,26 @@ const SETTING: &str = "input_auto_game_focus";
 /// RetroArch's "detect": on for a core that takes the keyboard.
 const KEYBOARD: &str = "input_auto_game_focus = \"2\"\n";
 const SCREEN: &str = "vice_c128_video_output";
+const PORT: &str = "vice_joyport";
+/// What a joystick port is used for; "1" is a joystick. A mouse or paddles
+/// are analogue, and the stick is then left to them.
+const PORT_TYPE: &str = "vice_joyport_type";
+
+/// How far, from 0 to 1, the stick is pushed along one axis before that
+/// direction is pressed. RetroArch tests each axis by itself, so a diagonal is
+/// both axes past this. sin 22.5 degrees makes all eight directions equally
+/// wide (45 degrees each) at a full push; its own 0.5 leaves a diagonal only
+/// 30 degrees. It is also the dead zone: a stick resting off-centre (an Xbox
+/// stick drifts by under 0.1) presses nothing.
+pub const STICK_THRESHOLD: f32 = 0.383;
+
+/// RetroArch's settings for the controller of each of two players: the left
+/// stick works as the D-pad. "Forced", for VICE asks for the stick itself (to
+/// move a mouse), which turns the plain "left analog" mode off; the core then
+/// sees the stick as directions only.
+const STICK: &str = "input_player1_analog_dpad_mode = \"3\"\n\
+                     input_player2_analog_dpad_mode = \"3\"\n\
+                     input_axis_threshold = \"0.383000\"\n";
 
 /// The name RetroArch's folders have for a core this was tried with.
 fn core_name(library: &Path) -> Option<&'static str> {
@@ -319,12 +375,15 @@ pub(super) fn prepare(
     };
     let core_folder = settings.core_folder(core)?;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    keyboard(settings, &core_folder, copy, store, play)?;
-    screen(settings, core, &core_folder, copy, store, play)
+    controls(settings, core, &core_folder, copy, store, play)?;
+    options(settings, core, &core_folder, copy, store, play)
 }
 
-fn keyboard(
+/// Sets up the keys or the controller for the copy `copy`, in its own
+/// RetroArch settings file.
+fn controls(
     settings: &Settings,
+    core: &str,
     core_folder: &Path,
     copy: &str,
     store: &Store,
@@ -332,23 +391,36 @@ fn keyboard(
 ) -> Result<(), String> {
     let target = core_folder.join(format!("{copy}.cfg"));
     let mut kept = store.read()?;
-    let made = kept.made.iter().find(|made| made.path == target).cloned();
+    let mut made = kept.made.iter().find(|made| made.path == target).cloned();
     let was = made.as_ref().map(state).transpose()?;
-    let ours = was == Some(FileState::AsMade);
+    let mut ours = was == Some(FileState::AsMade);
     let forget = |kept: &mut Kept| {
         kept.made.retain(|made| made.path != target);
         store.write(kept)
     };
-    if play.controls() != Some(Controls::Keyboard) {
-        // Only what was made here, and is still that, is taken away.
-        return match (&made, was) {
-            (Some(made), Some(FileState::AsMade)) => {
-                take_away(made)?;
-                forget(&mut kept)
-            }
-            (Some(_), Some(FileState::Gone)) => forget(&mut kept),
-            _ => Ok(()),
-        };
+    // Only what was made here, and is still that, is taken away.
+    let take_back = |kept: &mut Kept, made: &Option<Made>| match (made, was) {
+        (Some(made), Some(FileState::AsMade)) => {
+            take_away(made)?;
+            forget(kept)
+        }
+        (Some(_), Some(FileState::Gone)) => forget(kept),
+        _ => Ok(()),
+    };
+    let keyboard = play.controls() == Some(Controls::Keyboard);
+    let wanted = if keyboard { KEYBOARD } else { STICK };
+    // Made for the other way of playing: taken away first.
+    if ours
+        && made
+            .as_ref()
+            .is_some_and(|made| made.sha256 != digest(wanted))
+    {
+        take_back(&mut kept, &made)?;
+        (made, ours) = (None, false);
+    }
+    if !keyboard {
+        return stick(settings, core, core_folder, store, kept, &target, ours)
+            .or_else(|()| take_back(&mut store.read()?, &made));
     }
     // Something else is there, and it is the player's.
     if !ours && std::fs::symlink_metadata(&target).is_ok() {
@@ -365,9 +437,8 @@ fn keyboard(
     // name it; otherwise it saves the override's value for every game.
     // Looked at for every launch, since the line can go.
     if settings.value(SETTING).is_none() {
-        if let Some(made) = made.as_ref().filter(|_| ours) {
-            take_away(made)?;
-            forget(&mut kept)?;
+        if ours {
+            take_back(&mut kept, &made)?;
         }
         return refuse(
             "RetroArch's settings file does not name \"Auto Enable 'Game Focus' Mode\" yet, and \
@@ -393,7 +464,74 @@ fn keyboard(
         .map_err(|e| format!("typing in this game could not be set up: {e}"))
 }
 
-fn screen(
+/// The left stick as the D-pad. Never a reason not to play: the D-pad works
+/// without it. `Err(())` is "not for this game": what was made here goes.
+#[allow(clippy::too_many_arguments)]
+fn stick(
+    settings: &Settings,
+    core: &str,
+    core_folder: &Path,
+    store: &Store,
+    mut kept: Kept,
+    target: &Path,
+    ours: bool,
+) -> Result<(), ()> {
+    // A mouse or paddles: the stick is theirs.
+    let port_type = settings.option(core, PORT_TYPE).map_err(|_| ())?;
+    if port_type.is_some_and(|kind| kind != "1") {
+        return Err(());
+    }
+    // Overrides must be read, and, as for the keyboard, every setting changed
+    // must be named in RetroArch's own, or it is kept for every game.
+    let named = STICK
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .all(|(name, _)| settings.value(name.trim()).is_some());
+    if !settings.on("auto_overrides_enable", true) || !named {
+        return Err(());
+    }
+    // Made here and still that; or something else is there (the player's,
+    // or what was made and changed since), which is left as it is.
+    if ours || std::fs::symlink_metadata(target).is_ok() {
+        return Ok(());
+    }
+    store.record(&mut kept, target, STICK).map_err(|_| ())?;
+    std::fs::create_dir_all(core_folder)
+        .map_err(|e| e.to_string())
+        .and_then(|()| create_whole(target, STICK.as_bytes()))
+        .and_then(|()| sync(core_folder))
+        .map_err(|_| ())
+}
+
+/// What a core option is called where it is said.
+fn about(option: &str) -> &'static str {
+    match option {
+        SCREEN => "the game's screen",
+        _ => "the joystick port",
+    }
+}
+
+/// The core's own value when nothing is chosen.
+fn own_default(option: &str) -> &'static str {
+    match option {
+        SCREEN => screen_name(false),
+        _ => "2",
+    }
+}
+
+/// The core options chosen for this game, by name; `None` is the core's own.
+fn wanted_options(core: &str, play: &Play) -> Vec<(&'static str, Option<String>)> {
+    let mut wanted = Vec::new();
+    if core == "VICE x128" {
+        wanted.push((SCREEN, play.columns_80().map(|on| screen_name(on).into())));
+    }
+    wanted.push((PORT, play.port().map(|port| port.to_string())));
+    wanted
+}
+
+/// Sets the chosen core options in the copy's own options file, and gives
+/// back the core's own for what is no longer chosen.
+fn options(
     settings: &Settings,
     core: &str,
     core_folder: &Path,
@@ -401,91 +539,104 @@ fn screen(
     store: &Store,
     play: &Play,
 ) -> Result<(), String> {
-    if core != "VICE x128" {
-        return Ok(());
-    }
     let mut kept = store.read()?;
-    let Some(wanted) = play.columns_80() else {
-        return take_back_screen(settings, core, core_folder, copy, store, kept);
-    };
-    if kept.screens.get(copy) == Some(&wanted) {
+    let last = kept.options.get(copy).cloned().unwrap_or_default();
+    let mut set = Vec::new();
+    let mut back = Vec::new();
+    for (option, wanted) in wanted_options(core, play) {
+        match (wanted, last.get(option)) {
+            (Some(wanted), was) if was != Some(&wanted) => set.push((option, wanted)),
+            (None, Some(was)) => back.push((option, was.clone())),
+            _ => {}
+        }
+    }
+    if set.is_empty() && back.is_empty() {
         return Ok(());
     }
-    if !settings.on("game_specific_options", true) {
-        return Err(
-            "the game's screen cannot be set: RetroArch is set not to load options for one \
-             folder. Turn on Settings > Configuration > \"Load Content-Specific Core Options \
-             Automatically\" and try again"
-                .into(),
-        );
-    }
-    let line = format!("{SCREEN} = \"{}\"\n", screen_name(wanted));
     let target = core_folder.join(format!("{copy}.opt"));
-    let fail = |e: String| format!("the game's screen could not be set: {e}");
     let recorded = kept.made.iter().any(|made| made.path == target);
-    let there = std::fs::symlink_metadata(&target).is_ok();
-    match own_text(&target)? {
-        // RetroArch reads this instead of the core's options, so it starts as
-        // a copy of them.
-        None if !there => {
-            let mut text = settings.options(core, "vice_", SCREEN)?;
-            text.push_str(&line);
-            store.record(&mut kept, &target, &text)?;
-            std::fs::create_dir_all(core_folder).map_err(|e| fail(e.to_string()))?;
-            create_whole(&target, text.as_bytes()).map_err(fail)?;
-            sync(core_folder).map_err(fail)?;
+    for (option, was) in &back {
+        if recorded
+            && let Some((text, _)) = own_text(&target)?
+            && value(&text, option).as_deref() == Some(was.as_str())
+        {
+            let own = settings
+                .option(core, option)?
+                .unwrap_or_else(|| own_default(option).into());
+            let line = format!("{option} = \"{own}\"\n");
+            replace(&target, with_line(&text, option, &line).as_bytes())
+                .map_err(|e| format!("{} could not be set back: {e}", about(option)))?;
         }
-        // RetroArch has rewritten it since, so it is known by its record.
-        Some((text, _)) if recorded && value(&text, SCREEN).is_some() => {
-            let changed = with_screen(&text, &line);
-            replace(&target, changed.as_bytes()).map_err(fail)?;
+        if let Some(set) = kept.options.get_mut(copy) {
+            set.remove(*option);
         }
-        // Not made here: the player's own.
-        _ => {}
     }
-    kept.screens.insert(copy.to_string(), wanted);
+    kept.options.retain(|_, set| !set.is_empty());
+    if let Some((first, _)) = set.first() {
+        let fail = |e: String| format!("{} could not be set: {e}", about(first));
+        if !settings.on("game_specific_options", true) {
+            return Err(format!(
+                "{} cannot be set: RetroArch is set not to load options for one folder. Turn on \
+                 Settings > Configuration > \"Load Content-Specific Core Options Automatically\" \
+                 and try again",
+                about(first)
+            ));
+        }
+        let there = std::fs::symlink_metadata(&target).is_ok();
+        match own_text(&target)? {
+            // RetroArch reads this instead of the core's options, so it starts
+            // as a copy of them.
+            None if !there => {
+                // Only what is set here is left out: the rest stays the core's own.
+                let mine: Vec<&str> = set.iter().map(|(option, _)| *option).collect();
+                let mut text = settings.options(core, "vice_", &mine)?;
+                for (option, wanted) in &set {
+                    text.push_str(&format!("{option} = \"{wanted}\"\n"));
+                }
+                store.record(&mut kept, &target, &text)?;
+                std::fs::create_dir_all(core_folder).map_err(|e| fail(e.to_string()))?;
+                create_whole(&target, text.as_bytes()).map_err(fail)?;
+                sync(core_folder).map_err(fail)?;
+            }
+            // RetroArch has rewritten it since, so it is known by its record.
+            Some((mut text, _)) if recorded && text.lines().any(|l| l.starts_with("vice_")) => {
+                for (option, wanted) in &set {
+                    text = with_line(&text, option, &format!("{option} = \"{wanted}\"\n"));
+                }
+                replace(&target, text.as_bytes()).map_err(fail)?;
+            }
+            // Not made here: the player's own.
+            _ => {}
+        }
+        let remembered = kept.options.entry(copy.to_string()).or_default();
+        for (option, wanted) in set {
+            remembered.insert(option.to_string(), wanted);
+        }
+    }
     store.write(&mut kept)
 }
 
-fn with_screen(text: &str, line: &str) -> String {
-    let is_screen = |text: &str| {
+/// `text` with `option`'s line as `line`, added at the end if it had none.
+fn with_line(text: &str, option: &str, line: &str) -> String {
+    let is_it = |text: &str| {
         text.split_once('=')
-            .is_some_and(|(name, _)| name.trim() == SCREEN)
+            .is_some_and(|(name, _)| name.trim() == option)
     };
-    text.lines()
-        .map(|other| match is_screen(other) {
-            true => line.to_string(),
+    let mut found = false;
+    let mut out: String = text
+        .lines()
+        .map(|other| match is_it(other) {
+            true => {
+                found = true;
+                line.to_string()
+            }
             false => format!("{other}\n"),
         })
-        .collect()
-}
-
-/// A screen that was chosen and no longer is: the core's own again. What the
-/// player set in RetroArch since stays.
-fn take_back_screen(
-    settings: &Settings,
-    core: &str,
-    core_folder: &Path,
-    copy: &str,
-    store: &Store,
-    mut kept: Kept,
-) -> Result<(), String> {
-    let Some(was) = kept.screens.remove(copy) else {
-        return Ok(());
-    };
-    let target = core_folder.join(format!("{copy}.opt"));
-    if kept.made.iter().any(|made| made.path == target)
-        && let Some((text, _)) = own_text(&target)?
-        && value(&text, SCREEN).as_deref() == Some(screen_name(was))
-    {
-        let own = settings
-            .option(core, SCREEN)?
-            .unwrap_or_else(|| screen_name(false).into());
-        let line = format!("{SCREEN} = \"{own}\"\n");
-        replace(&target, with_screen(&text, &line).as_bytes())
-            .map_err(|e| format!("the game's screen could not be set back: {e}"))?;
+        .collect();
+    if !found {
+        out.push_str(line);
     }
-    store.write(&mut kept)
+    out
 }
 
 fn screen_name(columns_80: bool) -> &'static str {
@@ -548,6 +699,7 @@ mod tests {
         Choice {
             controls: Some(controls),
             columns_80: Some(columns_80),
+            port: None,
         }
     }
 
@@ -711,5 +863,163 @@ mod tests {
         player.choose("other", pick(Controls::Keyboard, false));
         player.launch("other").unwrap();
         assert!(player.file("cfg").is_symlink() && !elsewhere.exists());
+    }
+
+    /// RetroArch's settings naming everything the stick changes.
+    const NAMED: &str = "input_auto_game_focus = \"0\"\ninput_game_focus_toggle = \"scroll_lock\"\n\
+        input_player1_analog_dpad_mode = \"0\"\ninput_player2_analog_dpad_mode = \"0\"\n\
+        input_axis_threshold = \"0.500000\"\n";
+
+    #[test]
+    fn a_joystick_game_gets_the_left_stick_as_its_d_pad_and_nothing_else() {
+        let player = Player::new(NAMED);
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), STICK);
+        // No copy of the core's options: the player's own stay in use.
+        assert!(player.text("opt").is_none());
+        // Both players' sticks, forced past VICE's own use of the stick.
+        for player_number in [1, 2] {
+            let name = format!("input_player{player_number}_analog_dpad_mode");
+            assert_eq!(value(STICK, &name).unwrap(), "3");
+        }
+        assert_eq!(
+            value(STICK, "input_axis_threshold").unwrap(),
+            format!("{STICK_THRESHOLD:.6}")
+        );
+        player.unchanged(NAMED);
+    }
+
+    #[test]
+    fn keyboard_and_joystick_each_take_the_others_file_away() {
+        let player = Player::new(NAMED);
+        // Controls alone: a chosen screen would rightly add the options file.
+        let pick = |controls| Choice {
+            controls: Some(controls),
+            ..Choice::default()
+        };
+        player.choose("other", pick(Controls::Joystick));
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), STICK);
+        player.choose("other", pick(Controls::Keyboard));
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), KEYBOARD);
+        player.choose("other", Choice::default());
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), STICK);
+        let made = player.store("other").play().unwrap().made;
+        assert_eq!(made, vec![(player.file("cfg"), FileState::AsMade)]);
+        // Changed in RetroArch since: the player's, and left.
+        fs::write(player.file("cfg"), "video_smooth = \"true\"\n").unwrap();
+        player.choose("other", pick(Controls::Keyboard));
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), "video_smooth = \"true\"\n");
+        player.unchanged(NAMED);
+    }
+
+    #[test]
+    fn the_stick_is_left_alone_where_it_is_analogue_or_would_stay_for_every_game() {
+        // Paddles or a mouse on the port: the stick is theirs.
+        let player = Player::new(NAMED);
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), STICK);
+        let paddles = format!("{OPTIONS}vice_joyport_type = \"3\"\n");
+        fs::write(
+            player.dir.path().join("config/VICE x128/VICE x128.opt"),
+            &paddles,
+        )
+        .unwrap();
+        player.launch("other").unwrap();
+        assert!(player.text("cfg").is_none());
+        // Never a reason not to play, chosen or not.
+        for settings in [
+            FULL.to_string(),
+            format!("{NAMED}auto_overrides_enable = \"false\"\n"),
+        ] {
+            let player = Player::new(&settings);
+            for choice in [Choice::default(), pick(Controls::Joystick, false)] {
+                player.choose("other", choice);
+                player.launch("other").unwrap();
+                assert!(player.text("cfg").is_none());
+            }
+            player.unchanged(&settings);
+        }
+    }
+
+    #[test]
+    fn a_chosen_port_is_set_for_the_game_and_given_back_after() {
+        let player = Player::new(NAMED);
+        let port = || value(&player.text("opt").unwrap(), PORT);
+        let with_port = |port| Choice {
+            port: Some(port),
+            ..Choice::default()
+        };
+        player.choose("other", with_port(1));
+        player.launch("other").unwrap();
+        let options = player.text("opt").unwrap();
+        assert!(options.contains("vice_autostart = \"enabled\""));
+        assert_eq!(port().unwrap(), "1");
+        // The screen was not chosen, so it is the core's own as it was.
+        assert_eq!(value(&options, SCREEN).unwrap(), "VICII");
+        player.choose("other", with_port(2));
+        player.launch("other").unwrap();
+        assert_eq!(port().unwrap(), "2");
+        // Taken back: the core's own, which VICE starts with as port 2.
+        player.choose("other", with_port(1));
+        player.launch("other").unwrap();
+        player.choose("other", Choice::default());
+        player.launch("other").unwrap();
+        assert_eq!(port().unwrap(), "2");
+        // Only ports 1 and 2 are ever set.
+        player.choose("other", with_port(3));
+        assert_eq!(player.store("other").play().unwrap().port(), None);
+        player.unchanged(NAMED);
+    }
+
+    #[test]
+    fn a_record_from_before_options_keeps_its_screen() {
+        let player = Player::new(FULL);
+        let store = player.store("other");
+        fs::create_dir_all(store.file.parent().unwrap()).unwrap();
+        let old = format!("{{\"game\":\"/games/Game.d64\",\"screens\":{{\"{COPY}\":true}}}}");
+        fs::write(&store.file, old).unwrap();
+        let kept = store.read().unwrap();
+        assert!(kept.screens.is_empty());
+        assert_eq!(kept.options[COPY][SCREEN], "VDC");
+    }
+
+    /// The eight directions a stick gives, by the angle it is pushed at.
+    fn directions(threshold: f32, push: f32, degrees: f32) -> (bool, bool) {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        (
+            (push * cos).abs() > threshold,
+            (push * sin).abs() > threshold,
+        )
+    }
+
+    #[test]
+    fn all_eight_directions_are_equally_wide_and_a_resting_stick_presses_nothing() {
+        // The width of a diagonal at a full push, in tenths of a degree.
+        let diagonal = |threshold: f32| {
+            (0..900)
+                .filter(|tenth| directions(threshold, 1.0, *tenth as f32 / 10.0) == (true, true))
+                .count()
+        };
+        assert!((diagonal(STICK_THRESHOLD) as i32 - 450).abs() <= 2);
+        // RetroArch's own 0.5 leaves a diagonal two-thirds as wide.
+        assert!((diagonal(0.5) as i32 - 300).abs() <= 2);
+        // A cardinal direction between two diagonals is as wide, 45 degrees.
+        let straight = (0..900)
+            .filter(|tenth| directions(STICK_THRESHOLD, 1.0, *tenth as f32 / 10.0) == (true, false))
+            .count();
+        assert!((straight as i32 - 225).abs() <= 2);
+        // An Xbox stick at rest drifts by under 0.1: nothing is pressed.
+        for degrees in (0..360).step_by(5) {
+            assert_eq!(
+                directions(STICK_THRESHOLD, 0.1, degrees as f32),
+                (false, false)
+            );
+        }
+        // A firm half push is already a direction.
+        assert_eq!(directions(STICK_THRESHOLD, 0.5, 0.0), (true, false));
     }
 }

@@ -2304,7 +2304,21 @@ fn d64_includes_both_c64_and_c128() {
     let candidates = platform_candidates_for_extension("d64");
     assert!(candidates.contains(&"Commodore 128"));
     assert!(candidates.contains(&"VIC-20"));
-    assert!(!candidates.contains(&"Commodore 64"));
+    assert!(candidates.contains(&"Commodore 64"));
+}
+
+/// A loose C64 disk is only weak evidence: the folder decides, never the
+/// extension alone, and the C128's 1571/1581 formats stay strong only there.
+#[test]
+fn c64_disk_formats_are_weak_evidence_only() {
+    let c64 = platform_by_id("Commodore 64").expect("C64 is registered");
+    for ext in ["d64", "d71", "d81"] {
+        assert!(c64.weak_extensions.contains(&ext), "{ext}");
+        assert!(!c64.strong_extensions.contains(&ext), "{ext}");
+    }
+    let c128 = platform_by_id("Commodore 128").expect("C128 is registered");
+    assert!(c128.strong_extensions.contains(&"d71"));
+    assert!(c128.strong_extensions.contains(&"d81"));
 }
 
 #[test]

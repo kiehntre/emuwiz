@@ -558,7 +558,7 @@ pub enum LaunchBlockerKind {
     /// The canonical identity does not target `Commodore 64` - the only
     /// platform this native VICE launch slice supports.
     VicePlatformMismatch,
-    /// The content is not a direct strong C64 `.t64`/`.g64`/`.d81ns`/`.crt` file.
+    /// The content is not a direct C64 `.t64`/`.g64`/`.d64`/`.d71`/`.d81`/`.d81ns`/`.crt` file.
     ViceContentFormatUnsupported,
     /// [`crate::patch_manager::resolve_vice_native_launch_binding`] itself
     /// refused to produce a launch binding for the candidate's profile.

@@ -135,12 +135,18 @@ pub(crate) fn redirect_for_launch(
             let started = redirect_loose_disks(&root, content, arguments, &names_in_history)?;
             let store = computer_play::Store::of(&root, content, &digest_of(content)?)?;
             let play = store.play()?;
-            // Nothing to set up or take back is nothing to fail at.
-            if play == computer_play::Play::default() {
-                return Ok(());
+            // Nothing chosen is the controller's left stick for the joystick,
+            // and that is never a reason not to play: the D-pad works anyway.
+            let chosen = play != computer_play::Play::default();
+            let settings = match super::copy_settings::Settings::of(profile) {
+                Ok(settings) => settings,
+                Err(_) if !chosen => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            match computer_play::prepare(&settings, arguments, &started, &store, &play) {
+                Err(_) if !chosen => Ok(()),
+                done => done,
             }
-            let settings = super::copy_settings::Settings::of(profile)?;
-            computer_play::prepare(&settings, arguments, &started, &store, &play)
         } else {
             redirect_loose_into(&root, content, arguments, &names_in_history)
         };
