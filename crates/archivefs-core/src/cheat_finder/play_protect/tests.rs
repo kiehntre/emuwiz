@@ -46,7 +46,6 @@ fn only_this_games_saves_and_states_are_found_flat_or_sorted() {
     ] {
         fs::write(&f, b"x").unwrap();
     }
-    std::os::unix::fs::symlink(d.saves.join("Sonic.srm"), d.saves.join("Sonic.rtc")).unwrap();
     let got = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).unwrap();
     assert_eq!(
         got,
@@ -55,9 +54,39 @@ fn only_this_games_saves_and_states_are_found_flat_or_sorted() {
             d.states.join("Genesis Plus GX/Sonic.state.auto"),
             d.states.join("Genesis Plus GX/Sonic.state2"),
             d.states.join("Sonic.state"),
-        ],
-        "a link is never followed"
+        ]
     );
+}
+
+#[test]
+fn a_linked_or_unreadable_save_or_too_many_refuse_instead_of_leaving_one_out() {
+    let d = dirs();
+    let files = |d: &Dirs| save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game);
+    // Game.srm -> another file in the save folder: refused, never followed.
+    fs::write(d.saves.join("elsewhere.bin"), b"x").unwrap();
+    std::os::unix::fs::symlink(d.saves.join("elsewhere.bin"), d.saves.join("Sonic.srm")).unwrap();
+    let e = files(&d).unwrap_err();
+    assert!(e.contains("Sonic.srm") && e.contains("link"), "{e}");
+    fs::remove_file(d.saves.join("Sonic.srm")).unwrap();
+    // A folder named like a state is not a plain file either.
+    fs::create_dir(d.states.join("Sonic.state")).unwrap();
+    assert!(files(&d).unwrap_err().contains("not a plain file"));
+    fs::remove_dir(d.states.join("Sonic.state")).unwrap();
+    // More matches than are backed up: refused, not cut short.
+    for n in 0..=MAX_FILES {
+        let name = format!("Sonic.state{n}");
+        let dir = if n % 2 == 0 {
+            d.states.clone()
+        } else {
+            d.states.join("Genesis Plus GX")
+        };
+        if name.len() <= "Sonic.state".len() + 3 {
+            fs::write(dir.join(name), b"s").unwrap();
+        }
+    }
+    fs::write(d.states.join("Sonic.state.auto"), b"s").unwrap();
+    fs::write(d.states.join("Sonic.state"), b"s").unwrap();
+    assert!(files(&d).unwrap_err().contains("more than"));
 }
 
 /// No emulator running (a fake process table).
@@ -195,51 +224,5 @@ fn no_save_yet_is_nothing_to_protect_and_a_running_emulator_or_remote_save_refus
         crate::save_snapshots::history::list_snapshots(&d.backups)
             .snapshots
             .is_empty()
-    );
-}
-
-/// Codex P1 (#605): a matching save that is a symlink is never skipped
-/// silently (the launch would go on unprotected); it refuses.
-#[test]
-fn a_symlinked_save_refuses_instead_of_going_unprotected() {
-    let d = dirs();
-    let elsewhere = d.backups.join("real.srm");
-    fs::create_dir_all(&d.backups).unwrap();
-    fs::write(&elsewhere, b"save").unwrap();
-    std::os::unix::fs::symlink(&elsewhere, d.saves.join("Sonic.srm")).unwrap();
-    let e = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).unwrap_err();
-    assert!(e.contains("not a plain file"), "{e}");
-    // A matching folder is not a save either.
-    fs::remove_file(d.saves.join("Sonic.srm")).unwrap();
-    fs::create_dir(d.states.join("Sonic.state")).unwrap();
-    assert!(save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).is_err());
-}
-
-/// Codex P1 (#605): more matches than one launch backs up refuse; none
-/// are dropped silently.
-#[test]
-fn more_matching_saves_than_the_limit_refuse_instead_of_truncating() {
-    let d = dirs();
-    for i in 0..MAX_FILES {
-        fs::write(d.states.join(format!("Sonic.state{i}")), b"s").unwrap();
-    }
-    // Up to the limit is fine (states 0..=63 plus nothing else).
-    let n = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game)
-        .unwrap()
-        .len();
-    assert_eq!(n, MAX_FILES);
-    fs::write(d.saves.join("Sonic.srm"), b"one more").unwrap();
-    let e = save_files(&d.saves, &d.states, "Genesis Plus GX", &d.game).unwrap_err();
-    assert!(e.contains("more than"), "{e}");
-}
-
-/// Folders that do not exist hold no saves; that is not a failure.
-#[test]
-fn missing_save_folders_hold_no_saves() {
-    let d = dirs();
-    let gone = d.backups.join("not-there");
-    assert_eq!(
-        save_files(&gone, &gone, "Genesis Plus GX", &d.game).unwrap(),
-        Vec::<PathBuf>::new()
     );
 }

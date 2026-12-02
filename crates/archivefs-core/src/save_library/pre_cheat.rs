@@ -17,8 +17,8 @@ use crate::persistent_state_inventory::{
 };
 use crate::save_library::storage::{Guard, Storage};
 use crate::save_snapshots::history::{
-    SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, create_snapshot_observed,
-    history_for_location, list_snapshots, nearest_existing_directory, restore_quiescence,
+    SnapshotFreshness, SnapshotHistoryEntry, create_snapshot_observed, history_for_location,
+    list_snapshots, nearest_existing_directory, restore_quiescence,
 };
 use crate::save_snapshots::single_file_guard::{
     GuardedRestore, GuardedUndo, restore_single_file_guarded, undo_single_file_guarded,
@@ -263,7 +263,8 @@ pub fn protect(
     Err("too many snapshots were made for this save in one second".into())
 }
 
-/// The newest pre-cheat snapshot of exactly this save that still verifies.
+/// The newest pre-cheat snapshot of exactly this save that still verifies and
+/// was made for the same emulator and profile.
 pub fn newest(
     root: &Path,
     location: &SaveLocation,
@@ -280,9 +281,10 @@ fn newest_entry(
     let listing = list_snapshots(root);
     history_for_location(&listing, location, game_identity)
         .into_iter()
-        .find(|entry| {
-            is_pre_cheat(&entry.snapshot) && entry.integrity == SnapshotIntegrity::Verified
-        })
+        // Verified, and made for this same emulator and profile: one the Saves
+        // page would offer to restore. An older profile's snapshot of the
+        // same file is never reused or offered.
+        .find(|entry| is_pre_cheat(&entry.snapshot) && entry.compatible())
 }
 
 /// The preview a restore of `entry` needs, observed now.
