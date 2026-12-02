@@ -141,6 +141,10 @@ pub struct Receipt {
     /// Where the file went when the person took the game out.
     #[serde(default)]
     pub removed_to: Option<PathBuf>,
+    /// Set while the file is being moved to `removed_to`; a stop part way is
+    /// finished or undone the next time the receipts are read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -160,11 +164,21 @@ pub struct Imported {
 
 /// Games EmuWiz downloaded that are still in the library folder.
 pub fn installed(paths: &HomebrewPaths) -> Result<Vec<Receipt>, String> {
-    Ok(load_receipts(paths)?
+    // An import or removal that is running settles its own receipts.
+    let receipts = match WRITER.try_lock() {
+        Ok(_writer) => load_reconciled(paths)?,
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let _writer = e.into_inner();
+            load_reconciled(paths)?
+        }
+        Err(std::sync::TryLockError::WouldBlock) => load_receipts(paths)?,
+    };
+    Ok(receipts
         .receipts
         .into_iter()
         .filter(|r| {
             r.removed_to.is_none()
+                && !r.removing
                 && fs::symlink_metadata(&r.path)
                     .is_ok_and(|m| m.file_type().is_file() && m.len() == r.size_bytes)
         })
@@ -184,7 +198,7 @@ pub fn import(
 ) -> Result<Imported, String> {
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let paths = paths.prepared()?;
-    let mut receipts = load_receipts(&paths)?;
+    let mut receipts = load_reconciled(&paths)?;
     let downloaded = download(approved, backend, &paths.downloads())?;
     let published = publish(&paths, &downloaded.path, approved, &details.title);
     // EmuWiz's own temporary copy; the library folder holds the game now.
@@ -215,6 +229,7 @@ pub fn import(
         description: details.description.clone(),
         released: details.released.clone(),
         removed_to: None,
+        removing: false,
     };
     // The record of an earlier copy that was taken out is kept.
     receipts
@@ -244,7 +259,7 @@ pub fn remove(
 ) -> Result<Receipt, String> {
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let paths = paths.prepared()?;
-    let mut receipts = load_receipts(&paths)?;
+    let mut receipts = load_reconciled(&paths)?;
     let mut done = receipts
         .receipts
         .iter()
@@ -264,9 +279,9 @@ pub fn remove(
     {
         return Err("The game's file is not where EmuWiz saved it.".into());
     }
-    if sha256(path)? != done.sha256 {
-        return Err("The file has changed since EmuWiz saved it, so it was left alone.".into());
-    }
+    // Only the file that was checked is moved: whatever else appears at
+    // the same name later is never moved away or deleted.
+    let checked = checked_file(path, &done.sha256)?;
     fs::create_dir_all(paths.removed()).map_err(|e| e.to_string())?;
     if fs::canonicalize(paths.removed()).ok() != Some(paths.removed()) {
         return Err("The removed-games folder is not a plain folder.".into());
@@ -278,27 +293,41 @@ pub fn remove(
                 .removed()
                 .join(format!("{}-{n}-{name}", &done.sha256[..12]))
         })
-        .find(|candidate| !candidate.exists())
+        .find(|candidate| {
+            fs::symlink_metadata(candidate).is_err()
+                && fs::symlink_metadata(leaving(candidate)).is_err()
+        })
         .ok_or("The removed-games folder is full.")?;
-    // Recorded first: a stop half way leaves a record of where the file goes.
+    // Recorded first, as pending: a stop part way is finished or undone the
+    // next time the receipts are read.
     let before = receipts.clone();
-    for receipt in &mut receipts.receipts {
-        if receipt.path == path && receipt.removed_to.is_none() {
-            receipt.removed_to = Some(kept.clone());
+    let set = |receipts: &mut Receipts, removing: bool| {
+        for receipt in &mut receipts.receipts {
+            if receipt.path == path && receipt.removed_to.as_ref().is_none_or(|to| *to == kept) {
+                receipt.removed_to = Some(kept.clone());
+                receipt.removing = removing;
+            }
+        }
+    };
+    set(&mut receipts, true);
+    save_receipts(&paths, &receipts)?;
+    match take_out(path, &kept, checked) {
+        Ok(()) => {}
+        Err(Interrupted::Undone(error)) => {
+            save_receipts(&paths, &before)?;
+            return Err(error);
+        }
+        Err(Interrupted::Kept(error)) => {
+            set(&mut receipts, false);
+            save_receipts(&paths, &receipts)?;
+            let _ = write_gamelists(&paths, &receipts);
+            return Err(error);
         }
     }
-    done.removed_to = Some(kept.clone());
+    step(Step::BeforeFinish);
+    set(&mut receipts, false);
     save_receipts(&paths, &receipts)?;
-    // Link then unlink: an existing file is never replaced.
-    let moved = fs::hard_link(path, &kept).and_then(|()| {
-        fs::remove_file(path).inspect_err(|_| {
-            let _ = fs::remove_file(&kept);
-        })
-    });
-    if let Err(error) = moved {
-        save_receipts(&paths, &before)?;
-        return Err(format!("Could not move the file: {error}"));
-    }
+    done.removed_to = Some(kept);
     let _ = write_gamelists(&paths, &receipts);
     // A folder the person took out of Sources is not put back.
     if listed.is_some() {
@@ -307,6 +336,212 @@ pub fn remove(
         })?;
     }
     Ok(done)
+}
+
+/// The file a directory entry names, by identity. A link to another place
+/// or a non-file is not one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl Identity {
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        metadata.file_type().is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        })
+    }
+    fn same_file(self, other: Option<Self>) -> bool {
+        other.is_some_and(|o| (o.device, o.inode) == (self.device, self.inode))
+    }
+}
+
+fn entry(path: &Path) -> Option<Identity> {
+    fs::symlink_metadata(path)
+        .ok()
+        .as_ref()
+        .and_then(Identity::of)
+}
+
+/// The name a file has while it leaves the library folder.
+fn leaving(kept: &Path) -> PathBuf {
+    let name = kept.file_name().unwrap_or_default().to_string_lossy();
+    kept.with_file_name(format!(".{name}.leaving"))
+}
+
+/// Hashes the file at `path` through one open handle, and makes sure the name
+/// pointed at that same file before and after.
+fn checked_file(path: &Path, expected: &str) -> Result<Identity, String> {
+    const CHANGED: &str = "The file has changed since EmuWiz saved it, so it was left alone.";
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let opened = file
+        .metadata()
+        .ok()
+        .as_ref()
+        .and_then(Identity::of)
+        .ok_or(CHANGED)?;
+    if entry(path) != Some(opened) {
+        return Err(CHANGED.into());
+    }
+    let hashed = sha256_of(&mut file)?;
+    let after = file.metadata().ok().as_ref().and_then(Identity::of);
+    if hashed != expected || after != Some(opened) || entry(path) != Some(opened) {
+        return Err(CHANGED.into());
+    }
+    Ok(opened)
+}
+
+enum Interrupted {
+    /// Nothing moved.
+    Undone(String),
+    /// The game moved to its kept place, but another file had appeared
+    /// at its name; that file was left where it was found.
+    Kept(String),
+}
+
+/// Moves the checked file to `kept`. No name is deleted unless the same file
+/// is known to remain under another name.
+fn take_out(path: &Path, kept: &Path, checked: Identity) -> Result<(), Interrupted> {
+    let changed = || {
+        Interrupted::Undone(
+            "The file changed while it was being moved, so it was left alone.".into(),
+        )
+    };
+    // Drops EmuWiz's extra name only while the original name still holds it.
+    let unlink_kept = || {
+        if let Some(found) = entry(kept)
+            && found.same_file(entry(path))
+        {
+            let _ = fs::remove_file(kept);
+        }
+    };
+    step(Step::BeforeLink);
+    fs::hard_link(path, kept)
+        .map_err(|e| Interrupted::Undone(format!("Could not move the file: {e}")))?;
+    if entry(kept) != Some(checked) {
+        unlink_kept();
+        return Err(changed());
+    }
+    step(Step::BeforeMove);
+    let aside = leaving(kept);
+    if let Err(error) = fs::rename(path, &aside) {
+        unlink_kept();
+        return Err(Interrupted::Undone(format!(
+            "Could not move the file: {error}"
+        )));
+    }
+    if entry(&aside) == Some(checked) && checked.same_file(entry(kept)) {
+        let _ = fs::remove_file(&aside);
+        return Ok(());
+    }
+    // Another file took the game's name just before it moved: it goes back.
+    let back = fs::hard_link(&aside, path).and_then(|()| {
+        if entry(&aside).is_some_and(|a| a.same_file(entry(path))) {
+            fs::remove_file(&aside)
+        } else {
+            Ok(())
+        }
+    });
+    Err(Interrupted::Kept(match back {
+        Ok(()) => format!(
+            "Another file appeared where the game was. It was left there, and the game was kept in {}.",
+            kept.display()
+        ),
+        Err(_) => format!(
+            "Another file appeared where the game was. The game was kept in {} and the other file in {}.",
+            kept.display(),
+            aside.display()
+        ),
+    }))
+}
+
+/// Finishes or undoes a removal that stopped part way. Returns whether any
+/// receipt changed. A state it cannot explain is left pending and untouched.
+fn reconcile(receipts: &mut Receipts) -> bool {
+    let mut changed = false;
+    for receipt in receipts.receipts.iter_mut().filter(|r| r.removing) {
+        let Some(kept) = receipt.removed_to.clone() else {
+            receipt.removing = false;
+            changed = true;
+            continue;
+        };
+        let aside = leaving(&kept);
+        let (game, saved, moving) = (entry(&receipt.path), entry(&kept), entry(&aside));
+        let settled = match (game, saved, moving) {
+            // Stopped before the file was linked: nothing moved.
+            (Some(_), None, None) => Some(false),
+            // Linked but not moved: drop the extra name.
+            (Some(game), Some(saved), None) if game.same_file(Some(saved)) => {
+                fs::remove_file(&kept).is_ok().then_some(false)
+            }
+            // Moved: drop the passing name.
+            (None, Some(saved), Some(moving)) if saved.same_file(Some(moving)) => {
+                fs::remove_file(&aside).is_ok().then_some(true)
+            }
+            (None, Some(_), None) => Some(true),
+            _ => None,
+        };
+        match settled {
+            Some(true) => receipt.removing = false,
+            Some(false) => {
+                receipt.removing = false;
+                receipt.removed_to = None;
+            }
+            None => continue,
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn load_reconciled(paths: &HomebrewPaths) -> Result<Receipts, String> {
+    let mut receipts = load_receipts(paths)?;
+    if reconcile(&mut receipts) {
+        save_receipts(paths, &receipts)?;
+        let _ = write_gamelists(paths, &receipts);
+    }
+    Ok(receipts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    BeforeLink,
+    BeforeMove,
+    BeforeFinish,
+}
+
+#[cfg(test)]
+type StepHook = Option<(Step, Box<dyn FnOnce()>)>;
+#[cfg(test)]
+thread_local! {
+    static AT_STEP: std::cell::RefCell<StepHook> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lets a test act between the steps of a removal.
+fn step(at: Step) {
+    #[cfg(test)]
+    {
+        let hook = AT_STEP.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.as_ref().is_some_and(|(s, _)| *s == at) {
+                h.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, run)) = hook {
+            run();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = at;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,8 +821,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn sha256(path: &Path) -> Result<String, String> {
+    sha256_of(&mut fs::File::open(path).map_err(|e| e.to_string())?)
+}
+
+fn sha256_of(file: &mut fs::File) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buffer = [0; 64 * 1024];
     loop {
         match file.read(&mut buffer).map_err(|e| e.to_string())? {

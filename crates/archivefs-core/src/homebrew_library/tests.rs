@@ -392,3 +392,83 @@ fn titles_become_plain_file_names() {
     }
     assert!(file_stem(&"é".repeat(400)).len() <= 82);
 }
+
+fn act_at(step: Step, run: impl FnOnce() + 'static) {
+    AT_STEP.with(|h| *h.borrow_mut() = Some((step, Box::new(run))));
+}
+
+fn kept_files(w: &World) -> Vec<(String, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(w.paths.removed())
+        .map(|dir| {
+            dir.flatten()
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    (name, fs::read(e.path()).unwrap())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_file_put_in_the_games_place_while_it_moves_is_never_deleted() {
+    for step in [Step::BeforeLink, Step::BeforeMove] {
+        let w = world(synthetic_media::nes_ines());
+        let path = w.import().unwrap().receipt.path;
+        let elsewhere = w._dir.path().join("elsewhere.nes");
+        let (from, to) = (path.clone(), elsewhere.clone());
+        act_at(step, move || {
+            fs::rename(&from, &to).unwrap();
+            fs::write(&from, b"someone else's file").unwrap();
+        });
+        let error = remove(&w.paths, &w.target, &path).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"someone else's file", "{step:?}");
+        assert_eq!(fs::read(&elsewhere).unwrap(), synthetic_media::nes_ines());
+        let kept = kept_files(&w);
+        match step {
+            Step::BeforeLink => {
+                assert!(kept.is_empty(), "{kept:?}");
+                assert!(error.contains("changed"), "{error}");
+            }
+            _ => {
+                assert_eq!(kept.len(), 1, "{kept:?}");
+                assert_eq!(kept[0].1, synthetic_media::nes_ines());
+                assert!(error.contains("Another file appeared"), "{error}");
+            }
+        }
+        let receipts = load_receipts(&w.paths.prepared().unwrap()).unwrap();
+        assert!(receipts.receipts.iter().all(|r| !r.removing), "{step:?}");
+    }
+}
+
+#[test]
+fn a_removal_stopped_part_way_is_settled_when_the_list_is_read() {
+    for step in [Step::BeforeLink, Step::BeforeMove, Step::BeforeFinish] {
+        let w = world(synthetic_media::nes_ines());
+        let path = w.import().unwrap().receipt.path;
+        act_at(step, || panic!("stopped"));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remove(&w.paths, &w.target, &path)
+        }));
+        assert!(stopped.is_err(), "{step:?}");
+        let listed = installed(&w.paths).unwrap();
+        let kept = kept_files(&w);
+        if step == Step::BeforeFinish {
+            assert!(listed.is_empty(), "{step:?}");
+            assert!(!path.exists());
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(kept[0].1, synthetic_media::nes_ines());
+            assert!(!kept[0].0.ends_with(".leaving"));
+        } else {
+            assert_eq!(listed.len(), 1, "{step:?}");
+            assert!(kept.is_empty(), "{step:?}: {kept:?}");
+            // The controls work again.
+            remove(&w.paths, &w.target, &path).unwrap();
+            assert_eq!(kept_files(&w).len(), 1);
+        }
+        let receipts = load_receipts(&w.paths.prepared().unwrap()).unwrap();
+        assert!(receipts.receipts.iter().all(|r| !r.removing), "{step:?}");
+    }
+}
