@@ -63,7 +63,7 @@ fn visible(scene: &mut Scene) -> String {
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, large));
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, large, false));
         },
     );
     let mut all = String::new();
@@ -217,4 +217,52 @@ fn rows_are_marked_where_the_sections_differ() {
     right[17] = 1;
     assert_eq!(differing_rows(&[0; 40], &right), vec![1]);
     assert_eq!(differing_rows(&[0; 40], &[0; 20]), vec![1, 2]);
+}
+
+#[test]
+fn nothing_changes_while_the_page_opens_another_file() {
+    let mut scene = scene();
+    scene.large.offset = "10".into();
+    scene.large.bytes = "AA".into();
+    scene.large.set();
+    let edited = scene.large.revision;
+    // The page is opening another file, which will replace this one.
+    scene.large.blocked = true;
+    scene.large.bytes = "BB".into();
+    scene.large.set();
+    scene.large.undo();
+    scene.large.revert();
+    assert_eq!(scene.large.revision, edited);
+    assert_eq!(scene.large.document.read(0x10, 1).unwrap(), [0xAA]);
+    assert_eq!(
+        scene.large.message,
+        Some((false, "Wait for the current work to finish.".into()))
+    );
+}
+
+#[test]
+fn an_edit_after_comparing_marks_the_comparison_out_of_date() {
+    let mut scene = scene();
+    let twin = scene.dir.path().join("twin.bin");
+    fs::copy(&scene.path, &twin).unwrap();
+    let ctx = scene.ctx.clone();
+    scene.large.compare_with(&ctx, twin.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("0 byte(s) differ"));
+
+    scene.large.offset = "10".into();
+    scene.large.bytes = "AA".into();
+    scene.large.set();
+    scene.large.go_to(0);
+    assert_eq!(scene.large.next_difference(), None);
+    let shown = visible(&mut scene);
+    assert!(shown.contains("out of date"), "{shown}");
+    assert!(!shown.contains("0 byte(s) differ"), "{shown}");
+
+    scene.large.compare_with(&ctx, twin);
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("1 byte(s) differ"));
+    scene.large.go_to(LENGTH - 1);
+    scene.large.go_to(0);
+    assert_eq!(scene.large.next_difference(), Some(0x10));
 }

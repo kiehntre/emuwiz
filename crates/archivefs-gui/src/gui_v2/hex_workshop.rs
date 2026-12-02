@@ -321,7 +321,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         state.open(&ctx, path);
     }
     if let Some(large) = state.large.as_mut() {
-        hex_workshop_large::show(ui, large);
+        hex_workshop_large::show(ui, large, state.job.is_some());
         return;
     }
     let (Some(changes), comparison) = (state.changes(), state.comparison()) else {

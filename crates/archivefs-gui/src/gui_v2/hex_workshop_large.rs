@@ -56,12 +56,18 @@ struct Compared {
     path: PathBuf,
     source: Box<FileSource>,
     diff: StreamDiff,
+    /// The revision the counts and places are for; an edit since makes
+    /// them out of date until the person compares again.
+    revision: u64,
 }
 
 pub(super) struct Large {
     document: Arc<SectionedDocument>,
     trusted: TrustedRoots,
     job: Option<Job>,
+    /// The page is busy elsewhere (opening another file, whose arrival
+    /// replaces this document), so nothing may be changed here.
+    blocked: bool,
     start: u64,
     view: Option<View>,
     revision: u64,
@@ -87,6 +93,7 @@ impl Large {
             document: Arc::from(document),
             trusted,
             job: None,
+            blocked: false,
             start: 0,
             view: None,
             revision: 0,
@@ -168,7 +175,12 @@ impl Large {
                 ))
             }
             Done::Compared(path, Ok((source, diff))) => {
-                self.compared = Some(Compared { path, source, diff });
+                self.compared = Some(Compared {
+                    path,
+                    source,
+                    diff,
+                    revision: self.revision,
+                });
                 self.view = None;
             }
             Done::Summed(true, Ok(sums)) => self.original_sums = Some(sums),
@@ -244,7 +256,19 @@ impl Large {
         Ok(self.changes.as_ref().expect("just worked out").1.clone())
     }
 
+    /// Whether bytes may be changed now; says why not otherwise.
+    fn editable(&mut self) -> bool {
+        if self.blocked || self.job.is_some() {
+            self.message = Some((false, "Wait for the current work to finish.".into()));
+            return false;
+        }
+        true
+    }
+
     fn set(&mut self) {
+        if !self.editable() {
+            return;
+        }
         let (Some(offset), Some(bytes)) = (diff::parse_hex(&self.offset), parse_bytes(&self.bytes))
         else {
             self.message = Some((
@@ -270,6 +294,9 @@ impl Large {
     }
 
     fn undo(&mut self) {
+        if !self.editable() {
+            return;
+        }
         let Some(document) = Arc::get_mut(&mut self.document) else {
             return;
         };
@@ -281,6 +308,9 @@ impl Large {
     }
 
     fn revert(&mut self) {
+        if !self.editable() {
+            return;
+        }
         if let Some(document) = Arc::get_mut(&mut self.document) {
             document.revert_all();
             self.edited();
@@ -345,7 +375,10 @@ impl Large {
 
     /// The next listed difference after the section's first row.
     fn next_difference(&self) -> Option<u64> {
-        let compared = self.compared.as_ref()?;
+        let compared = self
+            .compared
+            .as_ref()
+            .filter(|c| c.revision == self.revision)?;
         let after = self.start + diff::ROW as u64;
         compared
             .diff
@@ -385,10 +418,13 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-pub(super) fn show(ui: &mut egui::Ui, large: &mut Large) {
+/// `page_busy`: the page is doing other work (opening another file) that
+/// will replace this document, so editing is off until it is done.
+pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
     let ctx = ui.ctx().clone();
     large.poll();
-    let idle = large.job.is_none();
+    large.blocked = page_busy;
+    let idle = large.job.is_none() && !page_busy;
     if let Some(job) = &large.job {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -603,12 +639,23 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large) {
         card(ui, |ui| {
             if let Some(compared) = &large.compared {
                 let diff = &compared.diff;
-                ui.label(format!(
-                    "Compared with {} ({} bytes): {} byte(s) differ.",
-                    compared.path.display(),
-                    diff.right_len,
-                    diff.differing
-                ));
+                if compared.revision != large.revision {
+                    ui.label(format!(
+                        "Compared with {}. You changed bytes since then, so the count and Next \
+                         difference are out of date: compare again to update them.",
+                        compared.path.display()
+                    ));
+                    if action_button(ui, "Compare again", ActionStyle::Secondary, idle).clicked() {
+                        actions.compare = Some(compared.path.clone());
+                    }
+                } else {
+                    ui.label(format!(
+                        "Compared with {} ({} bytes): {} byte(s) differ.",
+                        compared.path.display(),
+                        diff.right_len,
+                        diff.differing
+                    ));
+                }
                 if diff.truncated {
                     ui.label(format!(
                         "Only the first {MAX_LISTED_RANGES} places are listed for Next difference."
