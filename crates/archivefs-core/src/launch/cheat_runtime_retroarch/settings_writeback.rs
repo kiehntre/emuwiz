@@ -24,6 +24,30 @@ use sha2::{Digest, Sha256};
 
 use super::super::cheat_launch_plan::RETROARCH_MANDATORY_KEYS;
 
+/// Never written back, whatever happened during play (owner, 2026-12-02:
+/// "Never persist temporary cheat settings, memory-access settings or EmuWiz
+/// launch overrides"). The launch's own keys are excluded as well.
+pub const NEVER_WRITTEN: &[&str] = &[
+    // Cheats.
+    "cheat_database_path",
+    "apply_cheats_after_load",
+    // Memory access and remote commands.
+    "stdin_cmd_enable",
+    "network_cmd_enable",
+    "network_cmd_port",
+    "network_remote_enable",
+    "network_remote_base_port",
+    // What EmuWiz sets for a launch.
+    "config_save_on_exit",
+    "savefile_directory",
+    "savestate_directory",
+    "system_directory",
+    "savestate_auto_load",
+    "auto_overrides_enable",
+    "libretro_directory",
+    "libretro_info_path",
+];
+
 /// Largest settings file handled (as for seeding).
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -136,6 +160,7 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
                 && real_keys.iter().any(|(rk, _)| rk == k)
                 && !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
+                && !NEVER_WRITTEN.contains(&k.as_str())
                 && !v.contains(root.as_ref())
                 && !v.contains('"')
                 && !v.contains('\n')

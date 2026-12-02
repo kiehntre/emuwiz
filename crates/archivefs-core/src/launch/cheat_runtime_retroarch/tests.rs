@@ -411,8 +411,10 @@ fn a_selected_cheat_launches_retroarch_with_a_prepared_scratch_config_and_cleans
         "user settings are inherited"
     );
     assert!(cfg.contains("input_player1_a = \"x\""));
-    assert!(cfg.contains("config_save_on_exit = \"false\""));
-    assert!(!cfg.contains("config_save_on_exit = \"true\""));
+    // Stage B: this person saves settings on exit, so the copy does too
+    // (what changed is written back after RetroArch exits); exactly once.
+    assert_eq!(cfg.matches("config_save_on_exit = ").count(), 1, "{cfg}");
+    assert!(cfg.contains("config_save_on_exit = \"true\""));
     assert!(
         !cfg.contains("/user/own/cheats"),
         "the user's cheat path is replaced"

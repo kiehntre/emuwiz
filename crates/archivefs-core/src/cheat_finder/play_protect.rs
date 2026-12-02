@@ -1,31 +1,27 @@
 //! Stage B (owner, 2026-12-02): before RetroArch starts with cheats, the
-//! game's existing saves and save states are backed up through Save
-//! Manager's own verified backups (`save_library::preserve`, CHRONOS), and
-//! each backup is checked again before the launch may go on. If any of that
+//! game's existing saves and save states are kept as pre-cheat snapshots
+//! (`save_library::pre_cheat`, CHRONOS: the shared save snapshots, verified,
+//! listed and restored with Undo on the Saves page). If any of that
 //! fails, the launch does not start with cheats; the page explains why and
 //! offers Play without cheats.
 //!
 //! - Only the files RetroArch would use for this game are backed up: in the
 //!   launch's own save and state folders (flat, or sorted by core or by
 //!   content folder), named after the launched file.
-//! - An unchanged save is not backed up again: the newest pre-cheat backup of
-//!   the same file with the same size and SHA-256, still intact, is reused.
+//! - An unchanged save is not kept again: the newest pre-cheat snapshot that
+//!   still verifies and matches the save is reused.
 //! - Nothing is restored automatically: progress made with cheats is kept.
-//!   Save Manager lists these backups ("Pre-cheat backup"), and restoring one
-//!   goes through Save Manager's restore with Undo.
 //! - A game with no save yet has nothing to protect; the launch goes on.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::save_library::preserve::{self, BackedUpFile, Describe, SaveBackup};
+use crate::persistent_state_inventory::StateEmulator;
+use crate::save_library::pre_cheat;
 use crate::save_library::storage::Guard;
-
-use super::play_cheats::file_sha256;
-
-/// Save Manager's label for these backups.
-pub const PRE_CHEAT_WHAT: &str = "Pre-cheat backup";
+use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
+use crate::save_snapshots::{SaveArtifactType, SaveLocation};
 
 /// The most save files one launch backs up (a game has a handful).
 pub const MAX_FILES: usize = 64;
@@ -33,26 +29,26 @@ pub const MAX_FILES: usize = 64;
 /// What was protected before a launch with cheats.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Protection {
-    /// New backups made now.
-    pub made: Vec<SaveBackup>,
-    /// Earlier pre-cheat backups of the same, unchanged files, re-checked.
-    pub reused: Vec<SaveBackup>,
+    /// Saves kept now.
+    pub made: usize,
+    /// Saves already kept, unchanged since (verified).
+    pub reused: usize,
 }
 
 impl Protection {
     /// One line for the page.
     pub fn summary(&self) -> String {
-        let n = self.made.len() + self.reused.len();
+        let n = self.made + self.reused;
         if n == 0 {
             return "No save for this game yet, so there was nothing to back up.".into();
         }
         format!(
             "Your save{} for this game {} backed up first ({} new, {} unchanged since the last \
-             backup). Restore it any time from Save Manager.",
+             backup). Restore it any time from the Saves page.",
             if n == 1 { "" } else { "s" },
             if n == 1 { "was" } else { "were" },
-            self.made.len(),
-            self.reused.len()
+            self.made,
+            self.reused
         )
     }
 }
@@ -115,67 +111,52 @@ pub fn save_files(
     found.into_iter().collect()
 }
 
-fn current(file: &Path) -> Result<BackedUpFile, String> {
-    let size = fs::symlink_metadata(file)
-        .map_err(|e| format!("{} could not be read: {e}", file.display()))?
-        .len();
-    Ok(BackedUpFile {
-        name: file.file_name().map(PathBuf::from).unwrap_or_default(),
-        size,
-        sha256: file_sha256(file)?,
-    })
+/// The kind of save a file is, for its snapshot.
+pub fn artifact_type(file: &Path) -> SaveArtifactType {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.contains(".state") {
+        SaveArtifactType::SaveState
+    } else {
+        SaveArtifactType::Sram
+    }
 }
 
-/// Backs up (or reuses an unchanged, intact backup of) every file, and checks
-/// each backup is intact. Any failure is an error naming the file: the
-/// launch must not start with cheats.
+/// Keeps every file (CHRONOS's pre-cheat snapshots on the shared save
+/// snapshots, listed and restored with Undo on the Saves page), reusing an
+/// unchanged one. `locate` gives the Saves page's own location for a file
+/// (production: `pre_cheat::location_for_path`). Any failure is an error naming the file: the launch must
+/// not start with cheats.
 pub fn protect(
     files: &[PathBuf],
-    title: &str,
-    emulator: &str,
-    backup_root: &Path,
-    save_folders: &[PathBuf],
+    game_sha256: &str,
+    platform: Option<String>,
+    root: &Path,
     guard: &Guard,
+    observer: &dyn QuiescenceProvider,
+    locate: &dyn Fn(&Path, SaveArtifactType) -> Result<SaveLocation, String>,
 ) -> Result<Protection, String> {
-    let earlier = if files.is_empty() {
-        Vec::new()
-    } else {
-        preserve::list_backups(backup_root)
-    };
+    let identity = format!("LooseRomSha256:{game_sha256}");
     let mut done = Protection::default();
     for file in files {
-        // Local storage only, checked before the file is read at all.
-        guard
-            .require_whole(file)
-            .map_err(|e| format!("{} could not be backed up: {e}", file.display()))?;
-        let now = current(file)?;
-        let same = earlier.iter().find(|b| {
-            b.source == *file && b.what == PRE_CHEAT_WHAT && !b.folder && b.files == [now.clone()]
-        });
-        if let Some(b) = same
-            && preserve::check_backup(b, guard).is_ok_and(|c| c.intact)
+        // The Saves page's own description of this save (CHRONOS:
+        // `pre_cheat::location_for_path`), so its Restore is offered there.
+        let location = locate(file, artifact_type(file))
+            .map_err(|why| format!("{} could not be backed up: {why}", file.display()))?;
+        match pre_cheat::protect(
+            StateEmulator::RetroArch,
+            &location,
+            &identity,
+            platform.clone(),
+            root,
+            guard,
+            observer,
+        )
+        .map_err(|why| format!("{} could not be backed up: {why}", file.display()))?
         {
-            done.reused.push(b.clone());
-            continue;
+            pre_cheat::Protection::NothingToProtect => {}
+            pre_cheat::Protection::Reused(_) => done.reused += 1,
+            pre_cheat::Protection::Made(_) => done.made += 1,
         }
-        let describe = Describe {
-            what: PRE_CHEAT_WHAT.into(),
-            emulator: emulator.into(),
-            product_code: None,
-            title: Some(title.into()),
-        };
-        let made = preserve::back_up(file, &describe, backup_root, save_folders, guard)
-            .map_err(|e| format!("{} could not be backed up: {e}", file.display()))?;
-        let check = preserve::check_backup(&made, guard)
-            .map_err(|e| format!("the backup of {} could not be checked: {e}", file.display()))?;
-        if !check.intact || made.files != [now] {
-            return Err(format!(
-                "the backup of {} did not match the save (it may have changed while it was \
-                 copied)",
-                file.display()
-            ));
-        }
-        done.made.push(made);
     }
     Ok(done)
 }

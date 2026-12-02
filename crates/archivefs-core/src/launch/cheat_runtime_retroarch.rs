@@ -177,6 +177,25 @@ fn config_key(line: &str) -> Option<&str> {
     trimmed.split_once('=').map(|(key, _)| key.trim())
 }
 
+/// Stage B: whether this person's RetroArch saves its settings on exit
+/// (`config_save_on_exit`, last value wins; RetroArch's default is on). When
+/// it does not, nothing changed during play is kept, as in normal Play.
+#[must_use]
+pub fn saves_settings_on_exit(seed: Option<&str>) -> bool {
+    seed.is_none_or(|seed| {
+        seed.lines()
+            .filter(|l| config_key(l) == Some("config_save_on_exit"))
+            .last()
+            .and_then(|l| l.split_once('='))
+            .is_none_or(|(_, v)| {
+                !matches!(
+                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+                    "false" | "0"
+                )
+            })
+    })
+}
+
 /// Builds the final scratch config: the user's real settings first (without
 /// the keys this launch owns, and without `#include`/`#reference` lines that
 /// could pull in a file that redefines them), then the planner's generated
@@ -748,18 +767,7 @@ pub fn launch_prepared_command(
     // in normal Play. The copy saves on exit when the person's own settings
     // do (RetroArch's default is on); what changed is written back after
     // RetroArch exits (see `settings_writeback`).
-    let saves_on_exit = seed_text.as_deref().is_none_or(|seed| {
-        seed.lines()
-            .filter(|l| config_key(l) == Some("config_save_on_exit"))
-            .last()
-            .and_then(|l| l.split_once('='))
-            .is_none_or(|(_, v)| {
-                !matches!(
-                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                    "false" | "0"
-                )
-            })
-    });
+    let saves_on_exit = saves_settings_on_exit(seed_text.as_deref());
     if saves_on_exit && let Some(settings) = &mut plan.retroarch {
         settings.base_config_contents = settings.base_config_contents.replace(
             "config_save_on_exit = \"false\"",

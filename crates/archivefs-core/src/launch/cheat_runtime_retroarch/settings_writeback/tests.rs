@@ -123,3 +123,50 @@ fn a_file_changed_meanwhile_wins_and_a_linked_file_is_never_written() {
     assert!(matches!(write_back(&c.w), Writeback::NotSaved(_)));
     assert_eq!(fs::read_to_string(&target).unwrap(), REAL);
 }
+
+#[test]
+fn cheat_memory_access_and_launch_settings_are_never_written_back() {
+    let c = case();
+    let mut launched = c.w.launched.clone();
+    launched.push_str("stdin_cmd_enable = \"false\"\nnetwork_cmd_enable = \"false\"\n");
+    let real = format!("{REAL}stdin_cmd_enable = \"false\"\nnetwork_cmd_enable = \"false\"\n");
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        launched: launched.clone(),
+        real_sha256: sha256(real.as_bytes()),
+        owned: Vec::new(),
+        ..c.w.clone()
+    };
+    fs::write(
+        &w.copy,
+        launched
+            .replace(
+                "stdin_cmd_enable = \"false\"",
+                "stdin_cmd_enable = \"true\"",
+            )
+            .replace(
+                "network_cmd_enable = \"false\"",
+                "network_cmd_enable = \"true\"",
+            )
+            .replace(
+                "config_save_on_exit = \"true\"",
+                "config_save_on_exit = \"false\"",
+            ),
+    )
+    .unwrap();
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
+}
+
+#[test]
+fn save_on_exit_follows_the_players_own_setting() {
+    use super::super::saves_settings_on_exit as on;
+    assert!(on(None), "RetroArch's default");
+    assert!(on(Some("video_driver = \"gl\"\n")));
+    assert!(on(Some("config_save_on_exit = \"true\"\n")));
+    assert!(!on(Some("config_save_on_exit = \"false\"\n")));
+    assert!(!on(Some(
+        "config_save_on_exit = \"true\"\nconfig_save_on_exit = false\n"
+    )));
+    assert!(on(Some("# config_save_on_exit = \"false\"\n")));
+}

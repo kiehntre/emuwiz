@@ -165,7 +165,7 @@ impl GameCheats {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak(
                             "Before Play starts with cheats, your saves for this game are backed \
-                             up (Save Manager, \"Pre-cheat backup\").",
+                             up first; restore them any time from the Saves page.",
                         );
                         if ui.small_button("Play without cheats").clicked() {
                             action = Some(CardAction::PlayWithoutCheats);

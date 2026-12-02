@@ -480,9 +480,10 @@ pub(super) fn launch_selection(
 pub(crate) const PROTECTION_FAILED: &str = "Your saves could not be backed up before playing with \
      cheats, so the game was not started with cheats: ";
 
-/// Backs up this game's saves and states (Save Manager's verified backups,
-/// labelled "Pre-cheat backup"), reusing an unchanged one. Nothing is
-/// restored afterwards: progress made with cheats is kept.
+/// Keeps this game's saves and states as pre-cheat snapshots (CHRONOS's
+/// shared save snapshots: verified, listed and restored with Undo on the
+/// Saves page), reusing an unchanged one. Nothing is restored afterwards:
+/// progress made with cheats is kept.
 fn protect_saves(
     request: &RetroArchLaunchRequest,
     command: &archivefs_core::launch::RetroArchCommand,
@@ -490,7 +491,7 @@ fn protect_saves(
     core_library_name: &str,
 ) -> Result<(), String> {
     use archivefs_core::cheat_finder::play_protect;
-    use archivefs_core::save_library::{preserve, storage::Guard};
+    use archivefs_core::save_library::storage::Guard;
     let fail = |why: String| format!("{PROTECTION_FAILED}{why}. You can play without cheats.");
     let (Some(saves), Some(states)) = (&facts.real_save_directory, &facts.real_state_directory)
     else {
@@ -512,18 +513,27 @@ fn protect_saves(
             files.push(f);
         }
     }
-    let root = preserve::default_backup_root().map_err(|e| fail(e.to_string()))?;
-    let title = request
-        .selected_content_path
-        .file_stem()
-        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    // The game's own verified identity: the cartridge file's SHA-256, as the
+    // Saves page ties RetroArch saves to games.
+    let sha =
+        archivefs_core::cheat_finder::play_cheats::file_sha256(&request.selected_content_path)
+            .map_err(fail)?;
+    let root =
+        archivefs_core::save_snapshots::default_snapshot_root().map_err(|e| fail(e.to_string()))?;
     play_protect::protect(
         &files,
-        &title,
-        &format!("RetroArch ({core_library_name})"),
+        &sha,
+        Some(request.expected_platform_id.clone()),
         &root,
-        &[saves.clone(), states.clone()],
         &Guard::default(),
+        &archivefs_core::save_snapshots::history::default_closure_observer(),
+        &|path, kind| {
+            archivefs_core::save_library::pre_cheat::location_for_path(
+                archivefs_core::persistent_state_inventory::StateEmulator::RetroArch,
+                path,
+                kind,
+            )
+        },
     )
     .map(|_| ())
     .map_err(fail)
