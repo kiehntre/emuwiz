@@ -206,19 +206,14 @@ fn a_chd_is_not_verified_when_one_track_differs_or_is_missing() {
     assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
     assert!(!lib.summary().is_some_and(|s| s.is_verified()));
 
-    // Tracks listed with a CRC only are not judged by SHA-1, so not verified.
-    let crc_only: Vec<_> = TRACKS
-        .iter()
-        .map(|(name, size, crc, _)| format!(r#"<rom name="{name}" size="{size}" crc="{crc}"/>"#))
-        .collect();
+    // Track 2 listed with a CRC only is not judged by SHA-1, so the disc is
+    // not verified, though its first track (with a SHA-1) matches.
+    let (name, size, crc, _) = TRACKS[1];
     let mut lib = library(&format!(
-        r#"<game name="Orbit (USA)"><rom name="Orbit (USA).cue" size="1" crc="00000000"/>{}</game>"#,
-        crc_only.concat()
+        r#"<game name="Orbit (USA)"><rom name="{}" size="{}" crc="{}" sha1="{}"/><rom name="{name}" size="{size}" crc="{crc}"/></game>"#,
+        TRACKS[0].0, TRACKS[0].1, TRACKS[0].2, TRACKS[0].3
     ));
-    assert!(!matches!(
-        lib.verdict(),
-        AuditVerdict::Exact { .. } | AuditVerdict::ExactMultipleCandidates { .. }
-    ));
+    assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
 }
 
 #[test]

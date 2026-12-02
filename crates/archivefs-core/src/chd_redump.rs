@@ -25,7 +25,7 @@ use sha1::digest::Digest;
 
 use crate::chd_identity::{
     CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, needs_specialist_optical_backend,
-    observe_chd_identity_file,
+    observe_chd_identity_open,
 };
 use crate::dat::model::DatChecksum;
 use crate::identity_source::hashing::Crc32;
@@ -326,10 +326,10 @@ pub fn verify_chd_file_with(
     verify_open_chd_with(path, file, expected, cancel, progress)
 }
 
-/// [`verify_chd_file_with`] reading the sectors from `file`, already open (a
-/// caller that has checked the handle is the object it fingerprinted). The
-/// track list is read from `path`; a list from another file cannot make that
-/// file's sectors match.
+/// [`verify_chd_file_with`] reading everything (track list and sectors) from
+/// `file`, already open: a caller that has checked the handle is the object
+/// it fingerprinted gets that object's tracks. `path` is only named in
+/// messages.
 pub fn verify_open_chd_with(
     path: &Path,
     file: File,
@@ -337,7 +337,8 @@ pub fn verify_open_chd_with(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ChdVerifyProgress),
 ) -> Result<ChdRedumpReport, ChdRedumpError> {
-    let identity = observe_chd_identity_file(path)
+    let mut file = file;
+    let identity = observe_chd_identity_open(&mut file)
         .map_err(|error| ChdRedumpError::Header(error.to_string()))?;
     let ChdMetadataOutcome::Observed(metadata) = identity.metadata else {
         return Err(ChdRedumpError::MetadataUnavailable);
@@ -369,6 +370,9 @@ pub fn verify_open_chd_with(
         return Err(ChdRedumpError::MetadataUnavailable);
     }
 
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| ChdRedumpError::Io(error.to_string()))?;
     let mut chd = Chd::open(file, None)
         .map_err(|error| ChdRedumpError::LogicalReader(format!("{error:?}")))?;
     let Header::V5Header(header) = chd.header() else {
