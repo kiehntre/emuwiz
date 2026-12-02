@@ -328,6 +328,51 @@ impl GameIdentityView {
         self.lookup.as_ref()
     }
 
+    /// The whole view for one catalogued archive, as Blue sees it, for
+    /// readers outside the GUI (CLI, background reports): the saved report
+    /// (ignored after an unfinished scan), cached facts judged against the
+    /// file now, and saved DAT matches judged by
+    /// [`crate::dat::current_dat_identity::current_dat_identities`] (the one
+    /// shared freshness rule), with lookup hashes attached.
+    pub fn load_with_lookup(
+        database: &crate::database::Database,
+        archive: &crate::database::PersistedArchive,
+        configured_sources: &std::collections::HashMap<
+            String,
+            crate::dat::configured_catalogues::ConfiguredCatalogue,
+        >,
+    ) -> crate::Result<Self> {
+        let live_current =
+            !crate::launch::evidence_freshness::EvidenceFreshness::from_stored_health(
+                &archive.last_known_health,
+            )
+            .is_incomplete();
+        let current_file = std::fs::metadata(&archive.absolute_path)
+            .ok()
+            .map(|metadata| crate::launch::process_spawn::CapturedFileIdentity::capture(&metadata));
+        let saved: Vec<(LibraryDatIdentitySummary, PersistedLibraryDatIdentity)> =
+            crate::dat::current_dat_identity::current_dat_identities(
+                database,
+                archive.id,
+                &archive.absolute_path,
+                configured_sources,
+            )?
+            .into_iter()
+            .filter_map(|current| current.summary.map(|summary| (summary, current.persisted)))
+            .collect();
+        let summaries: Vec<LibraryDatIdentitySummary> =
+            saved.iter().map(|(summary, _)| summary.clone()).collect();
+        Ok(Self::load(
+            database,
+            archive.id,
+            archive.identity_report.as_ref(),
+            live_current,
+            current_file.as_ref(),
+            &summaries,
+        )?
+        .with_lookup_hashes(&saved))
+    }
+
     /// Reads the cached verified facts for one archive and builds the view.
     ///
     /// `current_file` is the file's identity now, used only to decide cached
