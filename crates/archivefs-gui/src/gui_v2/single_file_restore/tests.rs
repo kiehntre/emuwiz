@@ -51,6 +51,7 @@ fn world() -> World {
             emulator: StateEmulator::RetroArch,
             game_identity: "LooseRomSha256:abc".into(),
             platform: "Game Boy".into(),
+            owner_unproven: false,
         },
         snapshot,
         dir,
@@ -273,4 +274,64 @@ fn an_orphan_receipt_does_not_hide_the_real_undo_and_a_forged_one_is_ignored() {
         .iter()
         .all(|receipt| !receipt.transaction_id.contains("forged"))
     );
+}
+
+#[test]
+fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
+    let mut w = world();
+    let save = w.target.location.path.clone();
+    fs::write(&save, b"before cheats").unwrap();
+    let backup = create_snapshot(&SaveSnapshotRequest {
+        location: w.target.location.clone(),
+        game_identity: Some("LooseRomSha256:abc".into()),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("pre-cheat-200-0".into()),
+        now_unix_seconds: Some(200),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    // The cheat run changed the save: it is no longer listed as the game's.
+    fs::write(&save, b"after cheats").unwrap();
+    let root = w.dir.path().join("snapshots");
+    let listed = super::super::save_snapshots::pre_cheat_backups(&root, "abc", &[]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].storage_path, backup.storage_path);
+    // A live save that lists its own history hides the duplicate.
+    assert!(
+        super::super::save_snapshots::pre_cheat_backups(&root, "abc", &[w.target.clone()])
+            .is_empty()
+    );
+    // Restored to the place it was kept from, with its owner unproved, then
+    // undone: the current file is backed up first and comes back.
+    let target = super::super::save_snapshots::backup_target(&listed[0]);
+    assert!(target.owner_unproven);
+    assert_eq!(target.location.path, save);
+    w.snapshot = listed[0].clone();
+    w.target = target;
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    let Outcome::Applied { result, .. } = run_with(
+        Job::Apply {
+            preview,
+            dirs: dirs(&w),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(&save).unwrap(), b"before cheats");
+    let found = undoable_receipt(&dirs(&w).receipt_root, &dirs(&w).backup_root, &save).unwrap();
+    let Outcome::Undone { result, .. } = run_with(
+        Job::Undo {
+            receipt: found,
+            target: Box::new(w.target.clone()),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(&save).unwrap(), b"after cheats");
 }

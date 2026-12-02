@@ -94,7 +94,6 @@ impl World {
             },
             artifact: object,
             explanation: "witness".into(),
-            rewritten_since: false,
         });
         Self {
             dir,

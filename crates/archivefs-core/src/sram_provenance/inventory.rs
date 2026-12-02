@@ -90,8 +90,6 @@ pub(super) fn project(
                 .push(format!("SRAM session {}: {reason}", receipt.session));
         }
         for mut origin in receipt.origins {
-            // Only this projection decides it; never a stored value.
-            origin.rewritten_since = false;
             let valid = (|| {
                 if origin.context != receipt.context
                     || origin.session != receipt.session
@@ -99,21 +97,12 @@ pub(super) fn project(
                 {
                     return Err("Inconsistent capture receipt".into());
                 }
-                context_current(&origin.context, scope)
+                context_current(&origin.context, scope)?;
+                current(&origin.artifact)
             })();
-            match valid {
-                Err(e) => {
-                    origin.state = OriginState::NeedsReview;
-                    origin.explanation = e;
-                }
-                Ok(()) => {
-                    if let Err(e) = current(&origin.artifact) {
-                        // Only the save's bytes changed since the session.
-                        origin.state = OriginState::NeedsReview;
-                        origin.explanation = e;
-                        origin.rewritten_since = true;
-                    }
-                }
+            if let Err(e) = valid {
+                origin.state = OriginState::NeedsReview;
+                origin.explanation = e;
             }
             by_path
                 .entry(origin.artifact.path.clone())
@@ -129,11 +118,9 @@ pub(super) fn project(
         let mut selected = origins
             .iter()
             .find(|o| o.state == OriginState::Associated)
-            .or_else(|| origins.iter().find(|o| o.rewritten_since))
             .unwrap_or(&origins[0])
             .clone();
         if conflict {
-            selected.rewritten_since = false;
             selected.state = OriginState::NeedsReview;
             selected.explanation =
                 "Conflicting cartridge/core/scope origin records; no automatic association.".into();
@@ -163,7 +150,6 @@ pub(super) fn project(
                         .is_some_and(|v| v != &selected.context.cartridge.sha256)
             });
         if kind_conflict || identity_conflict {
-            selected.rewritten_since = false;
             selected.state = OriginState::NeedsReview;
             selected.explanation="Conflicting inventory kind or cartridge identity metadata; no automatic association.".into();
         }
@@ -181,17 +167,10 @@ pub(super) fn project(
             if record.sha256.as_ref() != Some(&origin.artifact.sha256)
                 || record.size_bytes != origin.artifact.stamp.size
             {
-                // Changed since the witness, yet still the witnessed session's
-                // file under a current context: rewritten by its own game.
-                origin.rewritten_since =
-                    origin.state == OriginState::Associated || origin.rewritten_since;
                 origin.state = OriginState::NeedsReview;
                 origin.explanation = "Save bytes differ from the captured artifact.".into();
             }
-            // The kind was witnessed for this exact path in a session whose
-            // context is still current: true too when only its own game
-            // wrote it again (a `.srm` is otherwise Unknown).
-            if (origin.state == OriginState::Associated || origin.rewritten_since)
+            if origin.state == OriginState::Associated
                 && record.state_type == PersistentStateType::Unknown
             {
                 record.state_type = PersistentStateType::NativeSave;
@@ -200,11 +179,9 @@ pub(super) fn project(
                 );
             }
             if origin.state == OriginState::NeedsReview {
-                record.warnings.push(format!(
-                    "{}{}",
-                    super::ORIGIN_REVIEW_WARNING,
-                    origin.explanation
-                ));
+                record
+                    .warnings
+                    .push(format!("SRAM origin needs review: {}", origin.explanation));
             }
             record.sram_origin = Some(origin);
         }

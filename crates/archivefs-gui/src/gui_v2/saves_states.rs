@@ -336,8 +336,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             .filter(|record| record_belongs_to_game(record, game))
             .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
             .collect();
-        super::save_snapshots::ensure_history(app, game.archive.id, targets);
+        let key = super::save_snapshots::pre_cheat_key(game);
+        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
         snapshot_overview(ui, &app.saves_states.snapshots);
+        super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
     }
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
@@ -680,10 +682,7 @@ pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game
                     })
                     .filter_map(|e| e.value.as_deref()),
             );
-        // A save its own game wrote again (e.g. a cheat run) stays this
-        // cartridge's save: its kept snapshots must not disappear.
-        return (origin.state == archivefs_core::sram_provenance::OriginState::Associated
-            || archivefs_core::sram_provenance::rewritten_by_its_own_game(record))
+        return origin.state == archivefs_core::sram_provenance::OriginState::Associated
             && gold.kind == IdentityKind::LooseRomSha256
             && gold.status == IdentityStatus::Verified
             && gold.value.as_deref() == Some(digest)
@@ -1044,9 +1043,8 @@ mod tests {
                     profile: "Native/User".into(),
                 },
             },
-            artifact: object.clone(),
+            artifact: object,
             explanation: "witness".into(),
-            rewritten_since: false,
         });
         assert!(record_belongs_to_game(&record, &game));
         game.dat_exact_hashes = None;
@@ -1085,33 +1083,6 @@ mod tests {
         other.archive.absolute_path = "/games/two/Game.gb".into();
         assert!(!record_belongs_to_game(&record, &other));
         record.sram_origin.as_mut().unwrap().state = OriginState::NeedsReview;
-        assert!(!record_belongs_to_game(&record, &game));
-        // Its own game wrote it again (a cheat run): still this game's save,
-        // so its snapshots stay listed, kept and restorable here.
-        record.sram_origin.as_mut().unwrap().rewritten_since = true;
-        record.warnings = vec![format!(
-            "{}Save bytes differ from the captured artifact.",
-            archivefs_core::sram_provenance::ORIGIN_REVIEW_WARNING
-        )];
-        assert!(record_belongs_to_game(&record, &game));
-        let target = super::super::save_snapshots::snapshot_target(&record, &game).unwrap();
-        assert_eq!(
-            target.game_identity,
-            format!("LooseRomSha256:{}", object.sha256)
-        );
-        // The page relies on the projection keeping a rewritten `.srm` a
-        // save: one still classed Unknown is never joined or snapshotted.
-        record.path = "/saves/Game.srm".into();
-        record.state_type = PersistentStateType::Unknown;
-        assert!(!record_belongs_to_game(&record, &game));
-        assert!(super::super::save_snapshots::snapshot_target(&record, &game).is_err());
-        record.state_type = PersistentStateType::NativeSave;
-        assert!(record_belongs_to_game(&record, &game));
-        // Any other doubt keeps it apart.
-        record.warnings.push("another warning".into());
-        assert!(!record_belongs_to_game(&record, &game));
-        record.warnings.clear();
-        record.sram_origin.as_mut().unwrap().rewritten_since = false;
         assert!(!record_belongs_to_game(&record, &game));
         record.sram_origin.as_mut().unwrap().state = OriginState::Associated;
         record.state_type = PersistentStateType::SaveState;
