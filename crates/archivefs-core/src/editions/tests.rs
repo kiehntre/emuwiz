@@ -2247,6 +2247,9 @@ fn unplaced_files_with_the_same_verified_serial_are_one_release() {
     );
     assert!(index.alone_reason(3).is_some(), "a lone serial stays alone");
     assert_eq!(index.systems["PS2"].same_serial_groups, 1);
+    // No revision was read from either file: two versions, not copies.
+    assert!(works[0].revision_unverified);
+    assert_eq!(works[0].editions.len(), 2);
 }
 
 #[test]
@@ -2291,28 +2294,6 @@ fn one_serial_with_different_revisions_is_two_editions_of_one_release() {
         .collect();
     sizes.sort();
     assert_eq!(sizes, vec![1, 2], "only the same revision is a copy");
-}
-
-#[test]
-fn discs_of_one_revision_are_parts_of_one_edition() {
-    let mut disc1 = with_serial(1, "GameCube", "Game (Disc 1)", &["GTOE8P"]);
-    disc1.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
-    let mut disc2 = with_serial(2, "GameCube", "Game (Disc 2)", &["GTOE8P"]);
-    disc2.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
-    let index = index_with(&[disc1, disc2], &evidence(&[]), Options::default());
-    let works = same_serial_works(&index);
-    assert_eq!(works.len(), 1);
-    assert_eq!(
-        works[0].editions.len(),
-        1,
-        "both discs belong to one edition"
-    );
-    let parts: BTreeSet<&str> = works[0].editions[0]
-        .files
-        .iter()
-        .map(|file| file.part.as_str())
-        .collect();
-    assert_eq!(parts.len(), 2, "each disc is its own part");
 }
 
 #[test]
@@ -2367,37 +2348,109 @@ fn same_serial_groups_take_session_choices_like_suggestions() {
 }
 
 #[test]
-fn copies_of_one_header_disc_without_disc_names_are_not_a_whole_release() {
-    // Disc 2 (header number 1) twice, named without "(Disc N)": disc 1 is
-    // missing, so the release is incomplete, not present.
-    let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GTOE8P"]);
-    copy_a.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
-    let mut copy_b = with_serial(2, "GameCube", "backup-b", &["GTOE8P"]);
-    copy_b.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=1".into()];
+fn disc_sets_are_never_grouped_by_serial() {
+    // Each row: files with one serial that belong to a disc set, by a disc
+    // tag in the name (with or without a side) or a header disc number.
+    let cases: [(&str, &[(&str, &[&str])]); 5] = [
+        (
+            "Dreamcast",
+            &[("Game (Disc 1)", &[]), ("Game (Disc 2)", &[])],
+        ),
+        (
+            "Dreamcast",
+            &[
+                ("Game (Disc 1) (Side A)", &[]),
+                ("Game (Disc 1) (Side B)", &[]),
+            ],
+        ),
+        (
+            "GameCube",
+            &[
+                ("backup-a", &["DolphinDiscNumber=1"]),
+                ("backup-b", &["DolphinDiscNumber=1"]),
+            ],
+        ),
+        (
+            "GameCube",
+            &[("Game", &[]), ("Game (Disc 2)", &["DolphinDiscNumber=1"])],
+        ),
+        // Disc 1 (header 0) beside disc 2 of the same serial: the whole
+        // serial is a disc set, so disc 1 is not grouped either.
+        (
+            "GameCube",
+            &[
+                ("backup-a", &["DolphinDiscNumber=0"]),
+                ("backup-b", &["DolphinDiscNumber=0"]),
+                ("backup-c", &["DolphinDiscNumber=1"]),
+            ],
+        ),
+    ];
+    for (platform, files) in cases {
+        let games: Vec<GameInput> = files
+            .iter()
+            .enumerate()
+            .map(|(at, (name, qualifiers))| {
+                let mut game = with_serial(at as i64 + 1, platform, name, &["T-0001"]);
+                game.release_qualifiers = qualifiers.iter().map(|q| (*q).to_string()).collect();
+                game
+            })
+            .collect();
+        let index = index_with(&games, &evidence(&[]), Options::default());
+        assert!(
+            same_serial_works(&index).is_empty(),
+            "{platform} {files:?}: disc sets keep the existing rules"
+        );
+    }
+}
+
+#[test]
+fn single_disc_copies_with_one_serial_are_still_one_release() {
+    // Every GameCube/Wii header has a disc number: 0 for a single-disc game.
+    let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GALE01"]);
+    copy_a.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
+    let mut copy_b = with_serial(2, "GameCube", "Game", &["GALE01"]);
+    copy_b.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
     let index = index_with(&[copy_a, copy_b], &evidence(&[]), Options::default());
     let works = same_serial_works(&index);
     assert_eq!(works.len(), 1);
     assert_eq!(works[0].editions.len(), 1);
-    let edition = &works[0].editions[0];
-    assert!(
-        edition
-            .files
-            .iter()
-            .all(|file| file.disc.as_ref().map(|disc| disc.number) == Some(2)),
-        "the header's 0-based disc number is shown 1-based"
-    );
-    assert_eq!(edition.playability, Playability::Incomplete);
-    assert!(!edition.duplicate_disc, "two copies of one part are copies");
+    assert_eq!(works[0].editions[0].files.len(), 2);
+    assert_eq!(works[0].editions[0].playability, Playability::Present);
 }
 
 #[test]
-fn both_header_discs_without_disc_names_are_a_whole_release() {
-    let mut disc1 = with_serial(1, "GameCube", "backup-a", &["GTOE8P"]);
-    disc1.release_qualifiers = vec!["DolphinDiscNumber=0".into()];
-    let mut disc2 = with_serial(2, "GameCube", "backup-b", &["GTOE8P"]);
-    disc2.release_qualifiers = vec!["DolphinDiscNumber=1".into()];
-    let index = index_with(&[disc1, disc2], &evidence(&[]), Options::default());
+fn a_serial_alone_never_makes_two_revisions_one_version() {
+    // PS1 Rev 0 and Rev 1 often share a serial and no revision fact is read
+    // from the disc: each file stays its own choosable version, labelled.
+    let games = [
+        with_serial(1, "PSX", "Game (USA)", &["SLUS-00001"]),
+        with_serial(2, "PSX", "Game (USA) (Rev 1)", &["SLUS-00001"]),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
     let works = same_serial_works(&index);
-    assert_eq!(works[0].editions.len(), 1);
-    assert_eq!(works[0].editions[0].playability, Playability::Present);
+    assert_eq!(works.len(), 1);
+    assert!(works[0].revision_unverified);
+    assert_eq!(works[0].editions.len(), 2);
+    assert!(
+        works[0]
+            .editions
+            .iter()
+            .all(|edition| edition.files.len() == 1)
+    );
+    assert!(WorkKind::SameSerial.session_choice_only());
+}
+
+#[test]
+fn verified_revision_facts_make_copies_and_clear_the_label() {
+    for qualifier in ["DolphinRevision=0", "Pcsx2ExecutableCrc=1a2b3c4d"] {
+        let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GALE01"]);
+        copy_a.release_qualifiers = vec![qualifier.into()];
+        let mut copy_b = with_serial(2, "GameCube", "Game", &["GALE01"]);
+        copy_b.release_qualifiers = vec![qualifier.into()];
+        let index = index_with(&[copy_a, copy_b], &evidence(&[]), Options::default());
+        let works = same_serial_works(&index);
+        assert!(!works[0].revision_unverified, "{qualifier}");
+        assert_eq!(works[0].editions.len(), 1, "{qualifier}");
+        assert_eq!(works[0].editions[0].files.len(), 2, "{qualifier}");
+    }
 }

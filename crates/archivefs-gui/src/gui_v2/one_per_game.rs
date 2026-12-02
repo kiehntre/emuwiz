@@ -667,6 +667,13 @@ fn count(value: usize, one: &str, many: &str) -> String {
     )
 }
 
+/// What a present edition may claim about its discs. A same-serial group has
+/// no catalogue or disc count behind it, so it is playable but never called
+/// complete. Play is not refused for this.
+fn completeness_note(kind: WorkKind) -> Option<&'static str> {
+    (kind == WorkKind::SameSerial).then_some("Playable — disc completeness unknown")
+}
+
 /// The button on a game's card: how many versions there are.
 fn badge_text(work: &Work, expanded: bool) -> String {
     let (here, missing, unavailable) = (
@@ -686,6 +693,12 @@ fn badge_text(work: &Work, expanded: bool) -> String {
     if here > 0 && unavailable > 0 {
         what.push_str(&format!(", {} not available", thousands(unavailable)));
     }
+    // A same-serial group always says so, also when tied or chosen.
+    let serial = match (work.kind, work.revision_unverified) {
+        (WorkKind::SameSerial, true) => "Same serial — revision not verified · ",
+        (WorkKind::SameSerial, false) => "Same serial · ",
+        _ => "",
+    };
     let prefix = if work.is_tie() {
         "Tie · "
     } else if work.chosen.is_some() {
@@ -693,13 +706,16 @@ fn badge_text(work: &Work, expanded: bool) -> String {
     } else if work.kind == WorkKind::Suggested {
         "Suggested · "
     } else if work.kind == WorkKind::SameSerial {
-        "Same serial · "
+        ""
     } else if work.by_name() > 0 {
         "Some by name · "
     } else {
         ""
     };
-    format!("{prefix}{what} {}", if expanded { "–" } else { "+" })
+    format!(
+        "{prefix}{serial}{what} {}",
+        if expanded { "–" } else { "+" }
+    )
 }
 
 /// What tells one version apart, in a few words.
@@ -872,7 +888,7 @@ fn group_text(work: &Work, evidence: &Evidence) -> String {
                 "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
             )
         }
-        (WorkKind::SameSerial, _) => "One release: each file here reads the same serial from its own content. No catalogue lists it, and the contents were not compared.".into(),
+        (WorkKind::SameSerial, _) => "Same serial: each file here reads the same serial from its own content. A serial alone does not prove one revision, so a file whose revision was not read is shown as its own version. No catalogue lists these files, the contents were not compared, and other discs are not known. This grouping never makes cheats, save states or saves fit another file.".into(),
         _ if work
             .editions
             .iter()
@@ -1221,7 +1237,11 @@ impl App {
                         lines.push("Duplicate disc: two files claim the same disc".into());
                     }
                     match edition.playability {
-                        Playability::Present => {}
+                        Playability::Present => {
+                            if let Some(note) = completeness_note(work.kind) {
+                                lines.push(note.into());
+                            }
+                        }
                         Playability::Uncertain => {
                             lines.push("Files differ from what the installed MAME expects, or were not checked".into());
                         }

@@ -350,6 +350,10 @@ pub struct Work {
     pub election: Election,
     /// A choice the user made, by edition position.
     pub chosen: Option<usize>,
+    /// A same-serial group with a file whose revision was not read from its
+    /// content: a serial alone never proves one revision, so each such file
+    /// is its own version and the group says the revision is not verified.
+    pub revision_unverified: bool,
 }
 
 impl Work {
@@ -637,6 +641,8 @@ struct Draft<'a> {
     placed: Vec<Placed<'a>>,
     /// Why its only file is shown on its own, when nothing joins it.
     alone: Alone,
+    /// See [`Work::revision_unverified`].
+    revision_unverified: bool,
 }
 
 /// Systems whose names are never used to suggest a group.
@@ -798,6 +804,7 @@ fn place_arcade<'a>(
             }),
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
+            revision_unverified: false,
         });
     draft.placed.push(Placed {
         input: game,
@@ -901,6 +908,7 @@ fn place_verified<'a>(
             }),
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
+            revision_unverified: false,
         });
     draft.placed.push(Placed {
         input: game,
@@ -1155,6 +1163,7 @@ fn add_by_name<'a>(
         work_ref: None,
         placed: Vec::new(),
         alone: alone.unwrap_or(Alone::OnlyEdition),
+        revision_unverified: false,
     });
     let wanted = fold(&hint.tokens.edition_key);
     let same_edition: Vec<&Placed<'_>> = draft
@@ -1220,15 +1229,42 @@ fn known_different(left: &GameInput, right: &GameInput) -> bool {
     disjoint(sums(left), sums(right)) || disjoint(serials(left), serials(right))
 }
 
+/// Revision facts read from a file's own content: the GameCube/Wii header
+/// revision, or the PS2 executable checksum. A serial is not one.
+const REVISION_FACTS: [&str; 2] = ["DolphinRevision=", "Pcsx2ExecutableCrc="];
+
+fn has_verified_revision(game: &GameInput) -> bool {
+    game.release_qualifiers.iter().any(|qualifier| {
+        REVISION_FACTS
+            .iter()
+            .any(|prefix| qualifier.starts_with(prefix))
+    })
+}
+
+/// A file that names a disc ("(Disc 2)", "Side B") or whose header is a
+/// later disc (GameCube/Wii disc number 1 or more; every single-disc game,
+/// and a set's first disc, has 0) belongs to a disc set.
+fn is_multi_disc(game: &GameInput) -> bool {
+    edition_tokens(&game.file_stem).disc.is_some()
+        || game.release_qualifiers.iter().any(|qualifier| {
+            qualifier
+                .strip_prefix("DolphinDiscNumber=")
+                .is_some_and(|number| number.trim() != "0")
+        })
+}
+
 /// Files that are still on their own, have no catalogue check, are on one
 /// system and read exactly one and the same serial from their own content:
-/// one release. Editions are the serial plus the file's own revision and
-/// region facts; a disc number is a part. Runs after every catalogue and
+/// one release. Only single-disc files: a disc tag in the name or a disc
+/// number in the header leaves the file to the existing rules. Editions are
+/// the serial plus the file's own revision and region facts. Runs after every catalogue and
 /// arcade placement, so it never moves a file those placed, and before name
 /// suggestions, which only see what is left. A checked file, or one with
 /// several serials (a disc set, or evidence that disagrees), is left alone.
 /// Contents are not compared. Choices here hold only for the session
-/// ([`WorkKind::session_choice_only`]).
+/// ([`WorkKind::session_choice_only`]). A same-serial group only arranges
+/// what Editions shows: it is never evidence that cheats, save states or a
+/// save editor fit another file of the group.
 fn place_same_serial<'a>(
     unplaced: Vec<(&'a GameInput, Alone)>,
     drafts: &mut BTreeMap<String, Draft<'a>>,
@@ -1256,7 +1292,9 @@ fn place_same_serial<'a>(
         }
     }
     for ((platform, serial), mut files) in by_serial {
-        if files.len() < 2 {
+        // Single-disc releases only: when any file of the serial is part of
+        // a disc set, the whole serial keeps the existing rules.
+        if files.len() < 2 || files.iter().any(|(game, _)| is_multi_disc(game)) {
             left.extend(files);
             continue;
         }
@@ -1270,42 +1308,28 @@ fn place_same_serial<'a>(
             work_ref: None,
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
+            revision_unverified: false,
         };
         for (game, _) in files {
-            let mut tokens = edition_tokens(&game.file_stem);
-            // The disc header's number (0-based) is the disc, whatever the
-            // file is called: completeness is decided from it, so copies of
-            // disc 2 alone are never a whole release.
-            let header_discs: Vec<u32> = game
-                .release_qualifiers
-                .iter()
-                .filter_map(|qualifier| qualifier.strip_prefix("DolphinDiscNumber="))
-                .filter_map(|number| number.parse::<u32>().ok())
-                .collect();
-            if let [number] = header_discs.as_slice() {
-                let side = tokens.disc.as_ref().and_then(|disc| disc.side);
-                tokens.disc = Some(DiscToken {
-                    number: number.saturating_add(1),
-                    total: None,
-                    side,
-                    label: None,
-                });
-            }
-            // One serial is shared by every revision of a release: only files
-            // whose revision/region facts also agree are one edition, and a
-            // disc number names a part of that edition, never another one.
-            let (discs, others): (Vec<&String>, Vec<&String>) = game
-                .release_qualifiers
-                .iter()
-                .partition(|qualifier| qualifier.starts_with("DolphinDiscNumber="));
+            let tokens = edition_tokens(&game.file_stem);
+            // One serial is shared by every revision of a release, so a
+            // serial alone never makes two files one version. Files whose
+            // revision was read from their content are one edition when those
+            // facts agree; a file without one is its own version, still
+            // choosable, and the group says its revision is not verified.
+            // Every file here is a single disc, so the edition is its one part.
+            let own = if has_verified_revision(game) {
+                None
+            } else {
+                draft.revision_unverified = true;
+                Some(format!("file:{}", game.id))
+            };
             let edition = std::iter::once(serial.as_str())
-                .chain(others.into_iter().map(String::as_str))
+                .chain(game.release_qualifiers.iter().map(String::as_str))
+                .chain(own.as_deref())
                 .collect::<Vec<_>>()
                 .join("\u{0}");
-            let part = std::iter::once(edition.as_str())
-                .chain(discs.into_iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("\u{0}");
+            let part = edition.clone();
             draft.placed.push(Placed {
                 input: game,
                 edition,
@@ -1380,6 +1404,7 @@ fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
             ruled_out_by,
         },
         chosen: None,
+        revision_unverified: draft.revision_unverified,
     }
 }
 
