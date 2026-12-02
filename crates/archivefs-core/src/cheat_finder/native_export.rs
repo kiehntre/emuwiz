@@ -145,6 +145,23 @@ pub const RULES: &[ExportRule] = &[
         "gamegear",
         "retroarch-genesis-plus-gx",
     ),
+    // CALIBURN 2026-12-02, RetroArch 1.21.0: entries measured held in Super
+    // Mario 64 (runs cht-n64a/b: 16- and 32-bit, both byte orders) and New
+    // Super Mario Bros. (cht-nds*: byte and 32-bit).
+    rule(
+        "nintendo-64-parallel-n64",
+        "ParaLLEl N64",
+        "parallel_n64",
+        "n64",
+        "retroarch-parallel-n64",
+    ),
+    rule(
+        "nintendo-ds-melonds",
+        "melonDS",
+        "melonds",
+        "nds",
+        "retroarch-melonds",
+    ),
 ];
 
 /// The export rule of a profile; `None`: its cheats are not exported.
@@ -247,9 +264,100 @@ pub struct Chosen {
     pub left_out: Vec<(SavedCheat, String)>,
 }
 
+/// One RetroArch handler-1 entry ("set to value", written every frame
+/// while on): RetroArch's offset, its size code (3/4/5 = 8/16/32-bit), its
+/// byte order and the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChtWrite {
+    pub address: u32,
+    pub size: u8,
+    pub big_endian: bool,
+    pub value: u32,
+}
+
+/// CALIBURN: the handler-1 entries of saved cheat `c`, one per change, or
+/// why it cannot be written. A one-byte change is exactly what it always
+/// was. A 16- or 32-bit change is placed by the gate's own run logic
+/// ([`core_ram::RamMap::write_bytes`] over the binding's measured rows): one
+/// aligned run of RetroArch offsets, in the value's order or exactly
+/// reversed, so RetroArch writes the same bytes the finder verified (on the
+/// N64, a big-endian 16-bit value becomes a little-endian entry at the
+/// swapped offset). A run that is not one plain run is refused, never split.
+pub fn cht_writes(rule: &ExportRule, c: &SavedCheat) -> Result<Vec<ChtWrite>, String> {
+    place(rule, c, WIDE_MEASURED.contains(&rule.profile))
+}
+
+/// Machines where RetroArch's own 16- and 32-bit handler-1 entries were
+/// measured to write the bytes the finder verified (RetroArch 1.21.0). A
+/// wider value is offered for no other machine.
+pub const WIDE_MEASURED: &[&str] = &["nintendo-64-parallel-n64", "nintendo-ds-melonds"];
+
+fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrite>, String> {
+    let max = super::write::profile_max_width(rule.profile);
+    let map = core_ram::binding(rule.profile)
+        .map(|b| core_ram::RamMap::verify(b, b.rows, b.rows.len() as u64));
+    let mut out = Vec::new();
+    for o in c.ops() {
+        let value = super::workshop::stored_value(&o.ty, o.value)
+            .ok_or_else(|| format!("its type {} is not known", o.ty))?;
+        let width = value.width();
+        if width > max {
+            return Err("a value in it is wider than this machine changes".into());
+        }
+        if width == 1 {
+            let address = rule
+                .cht_address(o.address)
+                .ok_or("its place is outside the work RAM that can be changed")?;
+            out.push(ChtWrite {
+                address,
+                size: 3,
+                big_endian: false,
+                value: o.value,
+            });
+            continue;
+        }
+        if !wide_ok {
+            return Err(
+                "RetroArch's cheat file is not measured yet for values wider than a byte on \
+                 this machine"
+                    .into(),
+            );
+        }
+        // Every byte must be writable, as for a one-byte change.
+        if (0..width).any(|i| rule.cht_address(o.address + i).is_none()) {
+            return Err("its place is outside the work RAM that can be changed".into());
+        }
+        let map = match &map {
+            Some(Ok(m)) => m,
+            _ => return Err("a value wider than a byte is not offered for this machine".into()),
+        };
+        let run = map
+            .write_bytes(o.address, &value.bytes())
+            .map_err(|r| r.0)?;
+        let n = width as usize;
+        let wire = run.wire_bytes();
+        let little = &o.value.to_le_bytes()[..n];
+        let big = &o.value.to_be_bytes()[4 - n..];
+        let big_endian = if wire == little {
+            false
+        } else if wire == big {
+            true
+        } else {
+            return Err("its bytes are not one plain run in RetroArch's memory".into());
+        };
+        out.push(ChtWrite {
+            address: run.offset(),
+            size: if n == 2 { 4 } else { 5 },
+            big_endian,
+            value: o.value,
+        });
+    }
+    Ok(out)
+}
+
 /// Picks the cheats a RetroArch file may hold: this machine's, verified
-/// freeze, one byte in writable work RAM, verified for RetroArch's own core
-/// (`target_core`, its SHA-256). Order is kept.
+/// freeze, every change in writable work RAM ([`cht_writes`]), verified for
+/// RetroArch's own core (`target_core`, its SHA-256). Order is kept.
 pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str>) -> Chosen {
     let mut chosen = Chosen::default();
     for c in cheats {
@@ -261,10 +369,8 @@ pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str
             Some("its kind is not known".to_string())
         } else if c.stage != Stage::BehaviourVerified {
             Some("it is not verified here yet (try it, then answer)".to_string())
-        } else if c.ty != "u8" || c.value > 0xff {
-            Some("it is not a single byte".to_string())
-        } else if rule.cht_address(c.address).is_none() {
-            Some("its place is outside the work RAM that can be changed".to_string())
+        } else if let Err(why) = cht_writes(rule, c) {
+            Some(why)
         } else if !c.verified_for(target_core) {
             Some(
                 "it was verified on a different emulator version than RetroArch's own core"
@@ -281,12 +387,29 @@ pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str
     chosen
 }
 
-/// The `.cht` text: handler 1, set to value, one byte, every cheat turned
-/// off.
+/// The `.cht` text: handler 1, set to value, every entry turned off. A
+/// cheat of several changes is one entry per change, named `name (1/2)`,
+/// ...; they are meant to be turned on and off together. Only chosen
+/// cheats are rendered ([`choose`]), so every one has its entries.
 pub fn render_cht(rule: &ExportRule, cheats: &[SavedCheat]) -> String {
-    let mut out = format!("cheats = {}\n\n", cheats.len());
-    for (i, c) in cheats.iter().enumerate() {
-        out.push_str(&render_entry(rule, i, c));
+    let entries: Vec<(String, ChtWrite)> = cheats
+        .iter()
+        .flat_map(|c| {
+            let writes = cht_writes(rule, c).unwrap_or_default();
+            let n = writes.len();
+            writes.into_iter().enumerate().map(move |(i, w)| {
+                let name = if n == 1 {
+                    description(c)
+                } else {
+                    format!("{} ({}/{n})", description(c), i + 1)
+                };
+                (name, w)
+            })
+        })
+        .collect();
+    let mut out = format!("cheats = {}\n\n", entries.len());
+    for (i, (name, w)) in entries.iter().enumerate() {
+        out.push_str(&entry_text(i, name, w));
         out.push('\n');
     }
     out
@@ -300,23 +423,32 @@ fn description(c: &SavedCheat) -> String {
         .collect()
 }
 
-/// One cheat's lines at index `i`, turned off.
+/// One single-byte cheat's lines at index `i`, turned off (the update path
+/// adds only these).
 fn render_entry(rule: &ExportRule, i: usize, c: &SavedCheat) -> String {
+    let w = ChtWrite {
+        // Chosen cheats have one; a cheat without is off and out of reach.
+        address: rule.cht_address(c.address).unwrap_or(u32::MAX),
+        size: 3,
+        big_endian: false,
+        value: c.value,
+    };
+    entry_text(i, &description(c), &w)
+}
+
+/// One entry's lines at index `i`, turned off.
+fn entry_text(i: usize, name: &str, w: &ChtWrite) -> String {
     let rows: [(&str, String); 20] = [
-        ("desc", description(c)),
+        ("desc", name.to_string()),
         ("code", String::new()),
         ("enable", "false".into()),
         ("handler", "1".into()),
-        ("memory_search_size", "3".into()),
+        ("memory_search_size", w.size.to_string()),
         ("cheat_type", "1".into()),
-        ("value", c.value.to_string()),
-        (
-            "address",
-            // Chosen cheats have one; a cheat without is off and out of reach.
-            rule.cht_address(c.address).unwrap_or(u32::MAX).to_string(),
-        ),
+        ("value", w.value.to_string()),
+        ("address", w.address.to_string()),
         ("address_bit_position", "0".into()),
-        ("big_endian", "false".into()),
+        ("big_endian", w.big_endian.to_string()),
         ("repeat_count", "1".into()),
         ("repeat_add_to_value", "0".into()),
         ("repeat_add_to_address", "1".into()),
@@ -593,6 +725,17 @@ pub fn merge(
             .count(),
     };
     'wanted: for c in wanted {
+        // Adding to a file the person already has is for one-byte cheats
+        // (one entry each, compared one to one); others go into a new file.
+        if !matches!(cht_writes(rule, c).as_deref(), Ok([w]) if w.size == 3) {
+            m.conflicts.push((
+                c.clone(),
+                "it makes several changes or a wider change; it can go into a new cheat file, \
+                 not added to one already there"
+                    .to_string(),
+            ));
+            continue 'wanted;
+        }
         let name = fold(&description(c));
         let mut clash = None;
         for e in &doc.entries {

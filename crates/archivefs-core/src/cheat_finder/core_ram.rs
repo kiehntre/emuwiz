@@ -30,10 +30,10 @@
 use super::retroarch_stdin::protocol::Parsed;
 use super::write::{Refusal, Span};
 
-/// Largest system RAM any binding has (SNES, 128 KiB).
-pub const MAX_SYSTEM_RAM: u32 = 0x2_0000;
+/// Largest system RAM any binding has (Nintendo 64, 8 MiB of RDRAM).
+pub const MAX_SYSTEM_RAM: u32 = 0x80_0000;
 /// Largest total (system RAM and save RAM) that is probed.
-pub const MAX_TOTAL: u32 = 0x10_0000;
+pub const MAX_TOTAL: u32 = 0x100_0000;
 /// Largest single read. RetroArch's reply buffer is `40 + 3n`, and the reply
 /// line must fit the link's line limit; this is far below both.
 pub const MAX_READ: u32 = 0x4000;
@@ -47,6 +47,10 @@ pub enum Layout {
     Identity,
     /// The two bytes of each 16-bit word are swapped (Mega Drive).
     Swap16,
+    /// The four bytes of each 32-bit word are reversed (Nintendo 64 RDRAM
+    /// in parallel_n64: measured, CALIBURN 2026-12-02, Super Mario 64's code
+    /// at its entry point equals the ROM only under `offset ^ 3`).
+    Swap32,
 }
 
 /// What RetroArch called a region when it registered it.
@@ -120,6 +124,8 @@ pub enum ContentRule {
     PcEngine,
     MasterSystem,
     GameGear,
+    Nintendo64,
+    NintendoDs,
 }
 
 /// The RetroArch version all bindings were measured on. The log and reply
@@ -133,10 +139,22 @@ const PICODRIVE: &str = "7ae16ad3744f22e81b9bc57cf45e1ec336656aab4897412855ce4a4
 const SNES9X: &str = "9d3106f176219204e13e354980b6d58913738326827aa0a6f591e0e6abfdd14c";
 const MEDNAFEN_PCE: &str = "aa8577cb8daf6c4646f763e4ff4689dfd5c88e272628df920db2a4718877d094";
 const MEDNAFEN_PCE_FAST: &str = "a5675476f0ee2223d59ace6ef851a8ae2e588ea56c8a81a9716f45b716a44547";
+// CALIBURN 2026-12-02 (ledger caliburn/FINDINGS.md, real games): the
+// distro's mupen64plus_next is a link to this file, so it is one row.
+const PARALLEL_N64: &str = "500680aacf4b5ee00b6c6846b9f7da7be00c57b95460b609b88bcdb52e9a9bef";
+const MELONDS: &str = "769708f23993cf5c514f8b76331a4c84dafdf9455be25612cd056033dfadd554";
+const NOODS: &str = "608eecf1c2df44b5fb4ac2eade7eaf24ea6bf0a020cc1be7b4f9cf9f9ed696a4";
+const DESMUME2015: &str = "84803c79a42d4c83a8a43de09f04857a8417ac90862ad4ff0bf89f84d750b2e1";
 
 /// Every binding: the seven native rows of the 2026-12-01 calibration
-/// (stage-a-evidence/rev3/r4.jsonl). Flatpak rows are not here: EmuWiz's
-/// finder does not start Flatpak, and its writes need their own validation.
+/// (stage-a-evidence/rev3/r4.jsonl), then CALIBURN's rows measured on real
+/// games (2026-12-02, ledger caliburn/FINDINGS.md: registration set, a byte
+/// written, read back and restored, and a counter the game kept counting on
+/// from the written value). Flatpak rows are not here: EmuWiz's finder does
+/// not start Flatpak, and its writes need their own validation.
+///
+/// Nintendo 64 and Nintendo DS addresses are RetroAchievements' (RDRAM
+/// offset; main RAM offset, the console's 0x0200_0000 + address).
 pub const BINDINGS: &[Binding] = &[
     Binding {
         profile_id: "mega-drive-genesis-plus-gx",
@@ -229,7 +247,43 @@ pub const BINDINGS: &[Binding] = &[
         core_sha256: GENESIS_PLUS_GX,
         content: ContentRule::GameGear,
     },
+    Binding {
+        profile_id: "nintendo-64-parallel-n64",
+        system: "nintendo_64",
+        base: 0,
+        system_len: 0x80_0000,
+        proved_len: 0x80_0000,
+        writable: [span(0, 0x80_0000)],
+        layout: Layout::Swap32,
+        rows: &[system(0x80_0000), save(0x4_8800, 0x80_0000)],
+        exe_sha256: EXE,
+        core_sha256: PARALLEL_N64,
+        content: ContentRule::Nintendo64,
+    },
+    nds("nintendo-ds-melonds", MELONDS),
+    nds("nintendo-ds-noods", NOODS),
+    nds("nintendo-ds-desmume2015", DESMUME2015),
 ];
+
+const NDS_ROWS: &[Row] = &[system(0x40_0000)];
+
+/// Nintendo DS: 4 MiB of main RAM and nothing else registered, measured
+/// identical on all three cores (New Super Mario Bros.).
+const fn nds(profile_id: &'static str, core_sha256: &'static str) -> Binding {
+    Binding {
+        profile_id,
+        system: "nds",
+        base: 0,
+        system_len: 0x40_0000,
+        proved_len: 0x40_0000,
+        writable: [span(0, 0x40_0000)],
+        layout: Layout::Identity,
+        rows: NDS_ROWS,
+        exe_sha256: EXE,
+        core_sha256,
+        content: ContentRule::NintendoDs,
+    }
+}
 
 /// The binding of a profile that uses the CORE_RAM commands.
 pub fn binding(profile_id: &str) -> Option<&'static Binding> {
@@ -252,6 +306,7 @@ impl Binding {
         Some(match self.layout {
             Layout::Identity => offset,
             Layout::Swap16 => offset ^ 1,
+            Layout::Swap32 => offset ^ 3,
         })
     }
 }
@@ -291,11 +346,18 @@ impl RamRead {
     }
 }
 
-/// A `WRITE_CORE_RAM` command: one byte inside the proved span.
+/// A `WRITE_CORE_RAM` command: one value of 1, 2 or 4 bytes inside the
+/// proved span, as ONE contiguous run of RetroArch offsets (never split).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamWrite {
+    /// The run's first RetroArch offset.
     offset: u32,
-    value: u8,
+    /// The bytes in RetroArch (wire) order, `len` of them.
+    wire: [u8; 4],
+    len: u8,
+    /// For each byte of the value in the machine's order, its position in
+    /// the run.
+    at: [u8; 4],
 }
 
 impl RamWrite {
@@ -303,12 +365,37 @@ impl RamWrite {
         self.offset
     }
 
-    pub fn value(&self) -> u8 {
-        self.value
+    pub fn len(&self) -> u32 {
+        u32::from(self.len)
+    }
+
+    /// Never true; a write has at least one byte.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes as RetroArch holds them, first offset first.
+    pub fn wire_bytes(&self) -> &[u8] {
+        &self.wire[..usize::from(self.len)]
+    }
+
+    /// Bytes read from the run (wire order) in the machine's order.
+    pub fn machine_order(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        (wire.len() == usize::from(self.len)).then(|| {
+            self.at[..usize::from(self.len)]
+                .iter()
+                .map(|&i| wire[usize::from(i)])
+                .collect()
+        })
     }
 
     pub fn line(&self) -> String {
-        format!("WRITE_CORE_RAM {:x} {:02x}\n", self.offset, self.value)
+        let bytes: String = self
+            .wire_bytes()
+            .iter()
+            .map(|b| format!(" {b:02x}"))
+            .collect();
+        format!("WRITE_CORE_RAM {:x}{bytes}\n", self.offset)
     }
 }
 
@@ -407,20 +494,74 @@ impl RamMap {
     /// One byte written at a machine address, inside the proved span, on
     /// exactly the measured memory.
     pub fn write(&self, address: u32, value: u8) -> Result<RamWrite, Refusal> {
+        self.write_bytes(address, &[value])
+    }
+
+    /// One value of 1, 2 or 4 bytes (given in the machine's order) at a
+    /// naturally aligned machine address: every byte inside the proved span,
+    /// and together ONE contiguous run of RetroArch offsets (Identity: same
+    /// order; Swap16 16-bit and Swap32 16/32-bit: reversed). Anything else
+    /// (unaligned, a run the layout splits) is refused, never split.
+    pub fn write_bytes(&self, address: u32, value: &[u8]) -> Result<RamWrite, Refusal> {
+        let n = value.len() as u32;
+        if !matches!(n, 1 | 2 | 4) {
+            return Err(Refusal("a value is 1, 2 or 4 bytes".into()));
+        }
+        if !address.is_multiple_of(n) {
+            return Err(Refusal(format!(
+                "a {}-bit value must start at a multiple of {n}",
+                n * 8
+            )));
+        }
         if !self.exact {
             return Err(Refusal(
                 "this game's memory is not exactly the measured one, so nothing is written".into(),
             ));
         }
-        if !self.binding.proved_span().contains(&Span::of(address, 1)) {
+        if !self.binding.proved_span().contains(&Span::of(address, n)) {
             return Err(Refusal(
                 "this address is not in the machine's writable memory".into(),
             ));
         }
-        match self.binding.wire(u64::from(address)) {
-            Some(offset) => Ok(RamWrite { offset, value }),
-            None => Err(Refusal("the address is not in the work memory".into())),
+        let mut wires = [0u32; 4];
+        for i in 0..n {
+            wires[i as usize] = self
+                .binding
+                .wire(u64::from(address) + u64::from(i))
+                .ok_or_else(|| Refusal("the address is not in the work memory".into()))?;
         }
+        let wires = &wires[..n as usize];
+        let first = *wires.iter().min().unwrap_or(&0);
+        let mut seen = [false; 4];
+        let mut at = [0u8; 4];
+        let mut wire = [0u8; 4];
+        for (i, &w) in wires.iter().enumerate() {
+            let pos = w - first;
+            if pos >= n || seen[pos as usize] {
+                return Err(Refusal(
+                    "this value is not one run in RetroArch's memory here, so it is not written"
+                        .into(),
+                ));
+            }
+            seen[pos as usize] = true;
+            at[i] = pos as u8;
+            wire[pos as usize] = value[i];
+        }
+        // The run keeps the value's order or reverses it exactly; any other
+        // shuffle (a Swap16 32-bit value) is refused, never sent.
+        let same = (0..n as usize).all(|i| usize::from(at[i]) == i);
+        let reversed = (0..n as usize).all(|i| usize::from(at[i]) == n as usize - 1 - i);
+        if !same && !reversed {
+            return Err(Refusal(
+                "this value is not one run in RetroArch's memory here, so it is not written".into(),
+            ));
+        }
+        Ok(RamWrite {
+            offset: first,
+            wire,
+            len: n as u8,
+            at,
+        })
     }
 }
 
@@ -487,7 +628,8 @@ pub fn check_batch_text(text: &str, map: &RamMap, write: &RamWrite) -> Result<()
 pub struct RamBatch {
     text: String,
     write: RamWrite,
-    /// The byte itself first, then each neighbour inside the proved part.
+    /// The run's bytes first (RetroArch order), then each neighbour inside
+    /// the proved part.
     reads: Vec<RamRead>,
 }
 
@@ -504,12 +646,18 @@ pub struct RamReplies {
 impl RamBatch {
     pub(crate) fn build(map: &RamMap, write: RamWrite) -> Result<Self, Refusal> {
         let last = map.binding.proved_len - 1;
-        let mut reads = vec![map.read(write.offset, 1)?];
+        // Every byte of the run first (in RetroArch order), then the
+        // neighbours just outside it.
+        let mut reads = Vec::with_capacity(write.len() as usize + 2);
+        for i in 0..write.len() {
+            reads.push(map.read(write.offset + i, 1)?);
+        }
         if write.offset > 0 {
             reads.push(map.read(write.offset - 1, 1)?);
         }
-        if write.offset < last {
-            reads.push(map.read(write.offset + 1, 1)?);
+        let end = write.offset + write.len() - 1;
+        if end < last {
+            reads.push(map.read(end + 1, 1)?);
         }
         let status = super::retroarch_stdin::protocol::Request::GetStatus.line();
         let around: String = reads.iter().map(RamRead::line).collect();
@@ -645,8 +793,49 @@ impl ContentRule {
             Self::PcEngine => is_plain_hucard(name, bytes),
             Self::MasterSystem => sega_8bit_region(bytes).is_some_and(|r| matches!(r, 3 | 4)),
             Self::GameGear => sega_8bit_region(bytes).is_some_and(|r| matches!(r, 5..=7)),
+            Self::Nintendo64 => is_n64(bytes),
+            Self::NintendoDs => is_plain_nds(bytes),
         }
     }
+}
+
+/// A Nintendo 64 cartridge image in any of its three byte orders (`.z64`
+/// big-endian, `.v64` 16-bit swapped, `.n64` 32-bit swapped): the header's
+/// first word, and a size of whole 1 MiB steps up to the 64 MiB cartridge
+/// space. A 64DD disk is not one.
+pub fn is_n64(bytes: &[u8]) -> bool {
+    const FIRST: [[u8; 4]; 3] = [
+        [0x80, 0x37, 0x12, 0x40],
+        [0x37, 0x80, 0x40, 0x12],
+        [0x40, 0x12, 0x37, 0x80],
+    ];
+    (0x10_0000..=0x400_0000).contains(&bytes.len())
+        && bytes.len().is_multiple_of(0x10_0000)
+        && FIRST.iter().any(|f| bytes[..4] == f[..])
+}
+
+/// A Nintendo DS cartridge image: the header's logo checksum (0xCF56, the
+/// same in every licensed game) and the header checksum over its first
+/// 0x15E bytes (CRC-16/MODBUS) both agree; at most the 512 MiB card size.
+/// A DSi-only or a damaged header is searched, never changed.
+pub fn is_plain_nds(bytes: &[u8]) -> bool {
+    if !(0x200..=0x2000_0000).contains(&bytes.len()) {
+        return false;
+    }
+    let mut crc: u16 = 0xFFFF;
+    for &b in &bytes[..0x15E] {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let logo = u16::from_le_bytes([bytes[0x15C], bytes[0x15D]]);
+    let header = u16::from_le_bytes([bytes[0x15E], bytes[0x15F]]);
+    logo == 0xCF56 && header == crc && bytes[0x12] == 0
 }
 
 /// Exactly one of the two plain console names at 0x100 (not 32X, Pico, CD or

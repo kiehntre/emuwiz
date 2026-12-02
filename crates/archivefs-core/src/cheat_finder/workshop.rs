@@ -24,13 +24,14 @@ use super::cheat_store::{
 use super::finder::Reply;
 use super::kept_log;
 use super::native_export::{self, Existing, RetroArchTarget};
+use super::published;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
 use super::retroarch_stdin::session::FinderSession;
 use super::script::{ChtStep, Command, Name, Seen, Which, fingerprint_hex};
 use super::state_op::{self, MIN_DIFFERING, RamMap, SlotFile, StateFailure};
 use super::write::{
-    Order, SessionState, Value, WriteKind, WriteRequest, profile_may_savestate, profile_may_write,
-    write_allowlist,
+    Order, SessionState, Value, ValueType, WriteKind, WriteRequest, profile_may_savestate,
+    profile_may_write, write_allowlist,
 };
 use super::write_op::WriteOutcome;
 
@@ -75,6 +76,12 @@ struct Frozen {
 /// The session's workshop state.
 pub struct Workshop {
     profile_id: &'static str,
+    /// The machine's byte order for 16- and 32-bit values (little-endian
+    /// for showing values where the profile does not say).
+    order: Order,
+    /// The profile states its byte order; without it no value wider than a
+    /// byte is written (review 2026-12-02).
+    order_known: bool,
     session_id: String,
     /// `Ok`: writes are bound to this game and machine; `Err`: why not.
     available: Result<(), String>,
@@ -191,13 +198,12 @@ struct SavedState {
     at: Instant,
 }
 
-fn value_of(bytes: &[u8]) -> Option<Value> {
-    match bytes {
-        [b] => Some(Value::U8(*b)),
-        [lo, hi] => Some(Value::U16 {
-            value: u16::from_le_bytes([*lo, *hi]),
-            order: Order::Little,
-        }),
+/// Memory bytes as a value of their width, in the machine's byte order.
+fn value_of(order: Order, bytes: &[u8]) -> Option<Value> {
+    match bytes.len() {
+        1 => Value::from_bytes(ValueType::U8, bytes),
+        2 => Value::from_bytes(ValueType::U16(order), bytes),
+        4 => Value::from_bytes(ValueType::U32(order), bytes),
         _ => None,
     }
 }
@@ -206,11 +212,370 @@ fn number(v: &Value) -> u32 {
     match v {
         Value::U8(b) => u32::from(*b),
         Value::U16 { value, .. } => u32::from(*value),
+        Value::U32 { value, .. } => *value,
     }
 }
 
-fn shown(bytes: &[u8]) -> String {
-    value_of(bytes).map_or_else(|| format!("{bytes:02x?}"), |v| number(&v).to_string())
+/// Cuts `text` to at most `max` bytes on a character boundary.
+fn truncate_at_char(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+}
+
+fn shown(order: Order, bytes: &[u8]) -> String {
+    value_of(order, bytes).map_or_else(|| format!("{bytes:02x?}"), |v| number(&v).to_string())
+}
+
+/// What [`run_cheat`] needs from a live session: the workshop's own
+/// checked writes (a trait, so the order of writes and take-back is tested
+/// without RetroArch).
+trait CheatSteps {
+    /// The game is paused and values may be changed now.
+    fn ready(&mut self) -> Result<(), String>;
+    /// Whether the game is paused now.
+    fn paused(&mut self) -> Result<bool, String>;
+    fn pause(&mut self) -> Result<(), String>;
+    fn resume(&mut self) -> Result<(), String>;
+    fn read(&mut self, address: u32, width: usize) -> Option<Vec<u8>>;
+    /// One checked set (or, with `freeze`, a held value); `written` in the
+    /// reply's JSON says whether it was made.
+    fn put(
+        &mut self,
+        address: u32,
+        value: Value,
+        freeze: bool,
+        event: &str,
+    ) -> Result<Reply, String>;
+    /// Undo of the last set.
+    fn undo_last(&mut self) -> Result<Reply, String>;
+    /// Stop holding `address`, when it is held.
+    fn release(&mut self, address: u32) -> Result<(), String>;
+    /// Why changing values stopped, when it has.
+    fn stopped(&self) -> Option<String>;
+    fn order(&self) -> Order;
+}
+
+/// The live session behind [`CheatSteps`]: the workshop's usual checked
+/// writes, nothing else.
+struct Live<'a> {
+    w: &'a mut Workshop,
+    s: &'a mut FinderSession,
+}
+
+impl CheatSteps for Live<'_> {
+    fn ready(&mut self) -> Result<(), String> {
+        self.w.ready(self.s)
+    }
+    fn paused(&mut self) -> Result<bool, String> {
+        self.s.backend().is_paused().map_err(|e| e.to_string())
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        self.s.backend().pause().map_err(|e| e.to_string())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        self.s.backend().resume().map_err(|e| e.to_string())
+    }
+    fn read(&mut self, address: u32, width: usize) -> Option<Vec<u8>> {
+        match self.s.backend().read(u64::from(address), width) {
+            Ok(r) if r.bytes.len() == width => Some(r.bytes),
+            _ => None,
+        }
+    }
+    fn put(
+        &mut self,
+        address: u32,
+        value: Value,
+        freeze: bool,
+        event: &str,
+    ) -> Result<Reply, String> {
+        if freeze {
+            self.w.freeze(self.s, address, value, event)
+        } else {
+            self.w.set(self.s, address, value, event)
+        }
+    }
+    fn undo_last(&mut self) -> Result<Reply, String> {
+        self.w.undo_write(self.s)
+    }
+    fn release(&mut self, address: u32) -> Result<(), String> {
+        if self.w.frozen.contains_key(&address) {
+            self.w.unfreeze(self.s, Some(address))?;
+        }
+        Ok(())
+    }
+    fn stopped(&self) -> Option<String> {
+        self.w.stopped.clone()
+    }
+    fn order(&self) -> Order {
+        self.w.order
+    }
+}
+
+/// Applies a cheat of several changes during play as well as paused: a
+/// running game is paused for the moment it takes ([`run_cheat`], all or
+/// nothing), then resumed, whether the cheat was applied or refused. A game
+/// the player paused stays paused. If it cannot be paused, nothing is
+/// written.
+fn run_cheat_in_play(
+    steps: &mut impl CheatSteps,
+    name: &str,
+    first: u32,
+    values: &[(u32, Value)],
+    freeze: bool,
+    event: &str,
+) -> Result<Reply, String> {
+    let was_paused = match steps.paused() {
+        Ok(p) => p,
+        Err(e) => {
+            return refused(event, &format!("the game's state could not be read ({e})"));
+        }
+    };
+    if !was_paused {
+        let confirmed = steps.pause().and_then(|()| steps.paused());
+        if confirmed != Ok(true) {
+            // Never leave a game paused that the player left running.
+            let _ = steps.resume();
+            return refused(
+                event,
+                "the game could not be paused for the moment the cheat needs, so nothing was \
+                 changed",
+            );
+        }
+    }
+    let result = run_cheat(steps, name, first, values, freeze, event);
+    if was_paused {
+        return result;
+    }
+    let resumed = steps.resume();
+    match (result, resumed) {
+        (Ok(mut r), Ok(())) => {
+            r.json["paused_for_cheat"] = json!(true);
+            Ok(r)
+        }
+        (Ok(mut r), Err(e)) => {
+            r.text = format!(
+                "{} The game stayed paused ({e}); press Play to go on.",
+                r.text
+            );
+            r.json["paused_for_cheat"] = json!(true);
+            r.json["resumed"] = json!(false);
+            Ok(r)
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Writes the planned `values` of cheat `name` in order, the game paused.
+/// What each place holds just before is read first; if a change fails, the
+/// places are put back to those values, newest first (the failed change
+/// too: its first write may have landed), through the same checked writes:
+/// a set by Undo, a held place by releasing it and setting the earlier
+/// value. After a failure that stopped changing values nothing more is
+/// written, and the reply says the changes stay in this session's scratch
+/// game until it closes.
+fn run_cheat(
+    steps: &mut impl CheatSteps,
+    name: &str,
+    first: u32,
+    values: &[(u32, Value)],
+    freeze: bool,
+    event: &str,
+) -> Result<Reply, String> {
+    if let Err(why) = steps.ready() {
+        return refused(event, &why);
+    }
+    let mut before = Vec::with_capacity(values.len());
+    for (address, v) in values {
+        match steps.read(*address, v.width() as usize) {
+            Some(b) => before.push(b),
+            None => {
+                return refused(
+                    event,
+                    &format!("{address:#06x} could not be read first, so nothing was changed"),
+                );
+            }
+        }
+    }
+    let mut done: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (i, (address, value)) in values.iter().enumerate() {
+        let r = steps.put(*address, *value, freeze, event)?;
+        if r.json["written"] == true {
+            done.push((*address, before[i].clone()));
+            continue;
+        }
+        let stopped = r.json.get("stopped").cloned();
+        let back = take_back(steps, freeze, &done, (*address, before[i].clone()));
+        let text = format!(
+            "\"{name}\" was not applied: change {} of {} ({address:#06x}) failed: {} {}",
+            i + 1,
+            values.len(),
+            r.text,
+            match &back {
+                Ok(0) => "Nothing had been changed.".to_string(),
+                Ok(n) => format!(
+                    "{n} place{} put back to the value{} before this cheat, read back.",
+                    if *n == 1 { " was" } else { "s were" },
+                    if *n == 1 { "" } else { "s" }
+                ),
+                Err(why) => format!(
+                    "The changes already made could not all be put back ({why}). They stay \
+                     in this session's game, a scratch copy, until it closes; your real saves \
+                     are not touched."
+                ),
+            }
+        );
+        let mut j = json!({"event": event, "written": false,
+                           "refused": format!("change {} of {} failed", i + 1, values.len()),
+                           "put_back": back.is_ok()});
+        if let Some(s) = stopped {
+            j["stopped"] = s;
+        }
+        return ok(text, j);
+    }
+    let list: Vec<String> = values
+        .iter()
+        .map(|(a, v)| format!("{a:#06x} to {}", number(v)))
+        .collect();
+    ok(
+        format!(
+            "{} {} places together, each read back: {}. The answer is for the whole cheat \
+             (seen {first:#06x} yes|no).",
+            if freeze { "Holding" } else { "Set" },
+            values.len(),
+            list.join(", ")
+        ),
+        json!({"event": event, "written": true, "held": freeze,
+               "address": format!("{first:#06x}"), "changes": values.len()}),
+    )
+}
+
+/// The take-back of [`run_cheat`]: the failed change first, then each made
+/// one, newest first. The number of places put back, or why not.
+fn take_back(
+    steps: &mut impl CheatSteps,
+    freeze: bool,
+    done: &[(u32, Vec<u8>)],
+    failed: (u32, Vec<u8>),
+) -> Result<usize, String> {
+    let mut put = 0;
+    let failed = [failed];
+    for (n, (a, before)) in failed.iter().chain(done.iter().rev()).enumerate() {
+        let is_failed = n == 0;
+        if let Some(why) = steps.stopped() {
+            return Err(format!("changing values stopped: {why}"));
+        }
+        if freeze {
+            steps.release(*a)?;
+        }
+        let now = steps
+            .read(*a, before.len())
+            .ok_or_else(|| format!("{a:#06x} could not be read"))?;
+        // Undo keeps its own order: every set made is undone. A held place
+        // or the failed change is left alone if it holds its earlier value.
+        if now == *before && (freeze || is_failed) {
+            continue;
+        }
+        let r = if !freeze && !is_failed {
+            steps.undo_last()?
+        } else {
+            let v = value_of(steps.order(), before)
+                .ok_or_else(|| format!("{a:#06x}: the earlier value has an odd size"))?;
+            steps.put(*a, v, false, "take-back")?
+        };
+        if r.json["written"] != true {
+            return Err(r.text);
+        }
+        put += 1;
+    }
+    Ok(put)
+}
+
+/// The byte order 16- and 32-bit values use on this machine (Big for the
+/// N64 and Mega Drive); little-endian where the profile says nothing.
+fn machine_order(profile_id: &str) -> Option<Order> {
+    super::profiles::by_id(profile_id).and_then(|p| Order::from_memscan(p.byte_order.0))
+}
+
+/// The stored type of a value, in this machine's byte order.
+fn type_of(value: &Value) -> &'static str {
+    match value {
+        Value::U8(_) => "u8",
+        Value::U16 {
+            order: Order::Little,
+            ..
+        } => "u16le",
+        Value::U16 {
+            order: Order::Big, ..
+        } => "u16be",
+        Value::U32 {
+            order: Order::Little,
+            ..
+        } => "u32le",
+        Value::U32 {
+            order: Order::Big, ..
+        } => "u32be",
+    }
+}
+
+/// A stored type and value as a value to write; `None` for an unknown type.
+pub(super) fn stored_value(ty: &str, value: u32) -> Option<Value> {
+    Some(match ty {
+        "u8" => Value::U8(u8::try_from(value).ok()?),
+        "u16le" | "u16be" => Value::U16 {
+            value: u16::try_from(value).ok()?,
+            order: if ty == "u16be" {
+                Order::Big
+            } else {
+                Order::Little
+            },
+        },
+        "u32le" | "u32be" => Value::U32 {
+            value,
+            order: if ty == "u32be" {
+                Order::Big
+            } else {
+                Order::Little
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// Adds the published console address after each whole `0x...` mention of
+/// one of `at` (`0x33b21d` -> `0x33b21d (GameShark 8033B21D)`).
+fn relabel(text: &str, profile_id: &str, at: &[u32]) -> String {
+    let mut out = text.to_string();
+    let mut done = BTreeSet::new();
+    for &a in at {
+        if !done.insert(a) {
+            continue;
+        }
+        let plain = format!("{a:#06x}");
+        let labelled = published::label(profile_id, a);
+        if labelled == plain {
+            continue;
+        }
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&plain) {
+            let end = i + plain.len();
+            let whole = !rest[end..].starts_with(|c: char| c.is_ascii_hexdigit())
+                && !rest[..i].ends_with(|c: char| c.is_ascii_alphanumeric());
+            next.push_str(&rest[..end]);
+            if whole && !rest[end..].starts_with(" (") {
+                next.push_str(&labelled[plain.len()..]);
+            }
+            rest = &rest[end..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
 }
 
 fn ok(text: String, json: serde_json::Value) -> Result<Reply, String> {
@@ -261,6 +626,8 @@ impl Workshop {
         };
         Self {
             profile_id,
+            order: machine_order(profile_id).unwrap_or(Order::Little),
+            order_known: machine_order(profile_id).is_some(),
             session_id,
             available,
             originals: BTreeMap::new(),
@@ -322,10 +689,12 @@ impl Workshop {
                 | Command::Save { .. }
                 | Command::Saved
                 | Command::Apply(_)
+                | Command::Release(_)
                 | Command::Rename { .. }
                 | Command::Delete(_)
                 | Command::Export { .. }
                 | Command::Import(_)
+                | Command::Code { .. }
                 | Command::RetroArchCht(_)
                 | Command::Pick { .. }
                 | Command::AllowFreezes
@@ -339,23 +708,126 @@ impl Workshop {
     }
 
     pub fn run(&mut self, session: &mut FinderSession, cmd: &Command) -> Result<Reply, String> {
+        // Published console addresses (8033B21D on the N64) become the
+        // machine's own offsets here, at the edge; everything after works in
+        // offsets, and replies name both.
+        let cmd = self.translated(*cmd);
+        let shown_at = match cmd {
+            Command::SetValue { address, .. }
+            | Command::ReadAt { address, .. }
+            | Command::RestoreOriginal { address }
+            | Command::Seen { address, .. }
+            | Command::Save { address, .. }
+            | Command::Freeze { address, .. }
+            | Command::Unfreeze {
+                address: Some(address),
+            } => vec![address],
+            _ => Vec::new(),
+        };
+        let mut reply = self.run_translated(session, &cmd)?;
+        if published::for_profile(self.profile_id).is_some() {
+            // Replies about saved cheats name every change of each one.
+            let at = if matches!(
+                cmd,
+                Command::Saved
+                    | Command::Apply(_)
+                    | Command::Release(_)
+                    | Command::ApplyPicked
+                    | Command::Reverify(_)
+            ) {
+                self.store()
+                    .and_then(|(s, k)| s.list(&k))
+                    .map(|cs| {
+                        cs.iter()
+                            .flat_map(|c| c.ops().into_iter().map(|o| o.address))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                shown_at
+            };
+            reply.text = relabel(&reply.text, self.profile_id, &at);
+        }
+        Ok(reply)
+    }
+
+    /// A typed value of `width` bytes in this machine's byte order.
+    fn typed(&self, value: u32, width: u8) -> Option<Value> {
+        if width > 1 && !self.order_known {
+            return None;
+        }
+        let ty = match (width, self.order) {
+            (1, _) => "u8",
+            (2, Order::Little) => "u16le",
+            (2, Order::Big) => "u16be",
+            (4, Order::Little) => "u32le",
+            (4, Order::Big) => "u32be",
+            _ => return None,
+        };
+        stored_value(ty, value)
+    }
+
+    fn translated(&self, cmd: Command) -> Command {
+        let t = |a: u32| published::to_internal(self.profile_id, a);
+        match cmd {
+            Command::SetValue {
+                address,
+                value,
+                width,
+            } => Command::SetValue {
+                address: t(address),
+                value,
+                width,
+            },
+            Command::ReadAt { address, width } => Command::ReadAt {
+                address: t(address),
+                width,
+            },
+            Command::RestoreOriginal { address } => Command::RestoreOriginal {
+                address: t(address),
+            },
+            Command::Seen { address, seen } => Command::Seen {
+                address: t(address),
+                seen,
+            },
+            Command::Save { address, name } => Command::Save {
+                address: t(address),
+                name,
+            },
+            Command::Freeze {
+                address,
+                value,
+                width,
+            } => Command::Freeze {
+                address: t(address),
+                value,
+                width,
+            },
+            Command::Unfreeze { address } => Command::Unfreeze {
+                address: address.map(t),
+            },
+            other => other,
+        }
+    }
+
+    fn run_translated(
+        &mut self,
+        session: &mut FinderSession,
+        cmd: &Command,
+    ) -> Result<Reply, String> {
         match *cmd {
             Command::SetValue {
                 address,
                 value,
-                wide,
-            } => {
-                let v = if wide {
-                    Value::U16 {
-                        value,
-                        order: Order::Little,
-                    }
-                } else {
-                    Value::U8(value as u8)
-                };
-                self.set(session, address, v, "set")
-            }
-            Command::ReadAt { address, wide } => self.read(session, address, wide),
+                width,
+            } => match self.typed(value, width) {
+                Some(v) => self.set(session, address, v, "set"),
+                None => refused(
+                    "set",
+                    "the value does not fit its width, or this machine's byte order is not known",
+                ),
+            },
+            Command::ReadAt { address, width } => self.read(session, address, width),
             Command::RestoreOriginal { address } => self.restore(session, address),
             Command::UndoWrite => self.undo_write(session),
             Command::Writes => Ok(self.writes()),
@@ -363,10 +835,12 @@ impl Workshop {
             Command::Save { address, name } => self.save(session, address, name),
             Command::Saved => self.saved(),
             Command::Apply(n) => self.apply(session, n),
+            Command::Release(n) => self.release(session, n),
             Command::Rename { which, name } => self.rename(which, name),
             Command::Delete(n) => self.delete(n),
             Command::Export { which, path } => self.export(which, path.as_path()),
             Command::Import(path) => self.import(path.as_path()),
+            Command::Code { code, name, once } => self.code(code.as_str(), name, once),
             Command::Pick { which, on } => self.pick(which, on),
             Command::RetroArchCht(step) => self.retroarch_cht(step),
             Command::AllowFreezes => self.allow_freezes(),
@@ -375,18 +849,14 @@ impl Workshop {
             Command::Freeze {
                 address,
                 value,
-                wide,
-            } => {
-                let v = if wide {
-                    Value::U16 {
-                        value,
-                        order: Order::Little,
-                    }
-                } else {
-                    Value::U8(value as u8)
-                };
-                self.freeze(session, address, v, "freeze")
-            }
+                width,
+            } => match self.typed(value, width) {
+                Some(v) => self.freeze(session, address, v, "freeze"),
+                None => refused(
+                    "freeze",
+                    "the value does not fit its width, or this machine's byte order is not known",
+                ),
+            },
             Command::Unfreeze { address } => self.unfreeze(session, address),
             Command::SaveState => self.save_state(session),
             Command::RestoreState => self.restore_state(session),
@@ -414,10 +884,13 @@ impl Workshop {
     /// A place may be changed only where no other recorded original
     /// overlaps it with another start or width.
     fn overlap(&self, address: u32, width: u32) -> Option<u32> {
+        // In u64: a place at the very top of the address range never wraps.
+        let (address64, width64) = (u64::from(address), u64::from(width));
         self.originals.iter().find_map(|(&a, o)| {
-            let end = a + o.bytes.len() as u32;
-            let same = a == address && o.bytes.len() as u32 == width;
-            (!same && a < address + width && address < end).then_some(a)
+            let start = u64::from(a);
+            let end = start + o.bytes.len() as u64;
+            let same = a == address && o.bytes.len() as u64 == width64;
+            (!same && start < address64 + width64 && address64 < end).then_some(a)
         })
     }
 
@@ -435,7 +908,7 @@ impl Workshop {
             value,
             kind,
         };
-        let out = session.write_once(&req, state, Some(Order::Little), &[], true, BATCH_TIMEOUT);
+        let out = session.write_once(&req, state, Some(self.order), &[], true, BATCH_TIMEOUT);
         self.outcome(address, value, kind, out)
     }
 
@@ -535,11 +1008,11 @@ impl Workshop {
                     format!(
                         "Set {address:#06x} to {n}, read back {n} (it was {}; original {}). \
                          Resume the game: did it change?",
-                        shown(&before),
-                        shown(&original)
+                        shown(self.order, &before),
+                        shown(self.order, &original)
                     ),
                     json!({"event": event, "written": true, "address": format!("{address:#06x}"),
-                           "value": n, "before": shown(&before), "original": shown(&original)}),
+                           "value": n, "before": shown(self.order, &before), "original": shown(self.order, &original)}),
                 )
             }
             Err(why) if self.stopped.is_some() => ok(
@@ -554,12 +1027,12 @@ impl Workshop {
         &mut self,
         session: &mut FinderSession,
         address: u32,
-        wide: bool,
+        width: u8,
     ) -> Result<Reply, String> {
-        let len = if wide { 2 } else { 1 };
+        let len = usize::from(width);
         match session.backend().read(u64::from(address), len) {
             Ok(r) if r.bytes.len() == len => {
-                let v = shown(&r.bytes);
+                let v = shown(self.order, &r.bytes);
                 ok(
                     format!("{address:#06x} holds {v}."),
                     json!({"event": "read", "address": format!("{address:#06x}"), "value": v}),
@@ -583,7 +1056,7 @@ impl Workshop {
         if let Some(why) = self.held_here(address, original.bytes.len() as u32) {
             return refused("restore", &why);
         }
-        let Some(value) = value_of(&original.bytes) else {
+        let Some(value) = value_of(self.order, &original.bytes) else {
             return refused("restore", "the original has an unusual size");
         };
         match self.write(
@@ -605,10 +1078,10 @@ impl Workshop {
                 ok(
                     format!(
                         "Restored {address:#06x} to its original {} (recorded {when}), read back.",
-                        shown(&original.bytes)
+                        shown(self.order, &original.bytes)
                     ),
                     json!({"event": "restore", "written": true,
-                           "address": format!("{address:#06x}"), "value": shown(&original.bytes)}),
+                           "address": format!("{address:#06x}"), "value": shown(self.order, &original.bytes)}),
                 )
             }
             Err(why) if self.stopped.is_some() => ok(
@@ -629,7 +1102,7 @@ impl Workshop {
         if let Some(why) = self.held_here(last.address, last.before.len() as u32) {
             return refused("undo-write", &why);
         }
-        let Some(value) = value_of(&last.before) else {
+        let Some(value) = value_of(self.order, &last.before) else {
             return refused("undo-write", "the earlier value has an unusual size");
         };
         match self.write(
@@ -645,10 +1118,10 @@ impl Workshop {
                 ok(
                     format!(
                         "Took back the change at {a:#06x}: it holds {} again, read back.",
-                        shown(&last.before)
+                        shown(self.order, &last.before)
                     ),
                     json!({"event": "undo-write", "written": true,
-                           "address": format!("{a:#06x}"), "value": shown(&last.before)}),
+                           "address": format!("{a:#06x}"), "value": shown(self.order, &last.before)}),
                 )
             }
             Err(why) if self.stopped.is_some() => ok(
@@ -675,7 +1148,7 @@ impl Workshop {
                 .is_some_and(|o| o.bytes == last.before);
         // A set value is kept only if it is what the place holds now; a
         // freeze or the game may have written it since.
-        let holds = value_of(&last.before).map(|v| (number(&v), v.width()));
+        let holds = value_of(self.order, &last.before).map(|v| (number(&v), v.width()));
         match earlier.map(|d| d.value) {
             Some(v) if holds == Some((number(&v), v.width())) => {
                 self.last_set.insert(a, v);
@@ -794,12 +1267,12 @@ impl Workshop {
                  effort: EmuWiz writes it again up to 20 times a second while the game runs, \
                  and the game can still change it in between. Play on: lose a life, say, and \
                  see whether it stays. Unfreeze stops it.",
-                shown(was),
-                shown(&original)
+                shown(self.order, was),
+                shown(self.order, &original)
             ),
             json!({"event": event, "written": true, "held": true,
                    "address": format!("{address:#06x}"), "value": n,
-                   "original": shown(&original)}),
+                   "original": shown(self.order, &original)}),
         )
     }
 
@@ -830,12 +1303,12 @@ impl Workshop {
         session.release(address);
         let width = f.value.width() as usize;
         let now = match session.backend().read(u64::from(address), width) {
-            Ok(r) if r.bytes.len() == width => shown(&r.bytes),
+            Ok(r) if r.bytes.len() == width => shown(self.order, &r.bytes),
             _ => "?".into(),
         };
         let original = self
             .original_bytes(address)
-            .map_or("?".into(), |b| shown(&b));
+            .map_or("?".into(), |b| shown(self.order, &b));
         ok(
             format!(
                 "Stopped holding {address:#06x} (held {} s; put back {} times after the game \
@@ -1324,7 +1797,7 @@ impl Workshop {
             .originals
             .iter()
             .map(|(a, o)| {
-                json!({"address": format!("{a:#06x}"), "original": shown(&o.bytes),
+                json!({"address": format!("{a:#06x}"), "original": shown(self.order, &o.bytes),
                        "set": self.last_set.get(a).map(number),
                        "held": self.frozen.contains_key(a)})
             })
@@ -1342,11 +1815,14 @@ impl Workshop {
                     match self.frozen.get(a) {
                         Some(f) => format!(
                             "{a:#06x}: original {}, held at {now} ({} s, put back {} times)",
-                            shown(&o.bytes),
+                            shown(self.order, &o.bytes),
                             f.since.elapsed().as_secs(),
                             f.corrected
                         ),
-                        None => format!("{a:#06x}: original {}, now set to {now}", shown(&o.bytes)),
+                        None => format!(
+                            "{a:#06x}: original {}, now set to {now}",
+                            shown(self.order, &o.bytes)
+                        ),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1436,7 +1912,18 @@ impl Workshop {
     fn store(&mut self) -> Result<(CheatStore, GameKey), String> {
         let root = self.store_root.clone()?;
         if self.key.is_none() {
-            self.key = Some(GameKey::of_file(&self.content)?);
+            // A disc is keyed by its own identity (serial, game ID), read
+            // within a small budget; anything else by its whole file.
+            let disc = super::core_ram::binding(self.profile_id)
+                .map(|b| b.system)
+                .filter(|s| super::disc_key::platform_hint(s).is_some());
+            self.key = Some(match disc {
+                Some(system) => GameKey::of_disc(
+                    &self.content,
+                    &super::disc_key::identify(&self.content, system)?,
+                )?,
+                None => GameKey::of_file(&self.content)?,
+            });
         }
         let store = CheatStore::open(&root)?;
         Ok((store, self.key.clone().unwrap_or_else(|| unreachable!())))
@@ -1534,7 +2021,7 @@ impl Workshop {
             profile: self.profile_id.to_string(),
             region: Self::region(address, self.profile_id),
             address,
-            ty: if value.width() == 2 { "u16le" } else { "u8" }.into(),
+            ty: type_of(&value).into(),
             value: n,
             kind: kind.into(),
             enabled: false,
@@ -1542,6 +2029,7 @@ impl Workshop {
             saved_at: cheat_store::now_secs(),
             carried: None,
             also_verified: Vec::new(),
+            more: Vec::new(),
         };
         let label = cheat.memory_label();
         // W3 nit (owner 2026-11-27): a freeze says what was confirmed for it.
@@ -1647,18 +2135,7 @@ impl Workshop {
                        "refused": cheat_store::NOT_OFFERED}),
             );
         }
-        let value = match c.ty.as_str() {
-            "u16le" => Value::U16 {
-                value: c.value as u16,
-                order: Order::Little,
-            },
-            _ => Value::U8(c.value as u8),
-        };
-        let mut reply = if c.kind == KIND_FREEZE {
-            self.freeze(session, c.address, value, "apply")?
-        } else {
-            self.set(session, c.address, value, "apply")?
-        };
+        let mut reply = self.put_cheat(session, c, "apply")?;
         if reply.json["written"] == true {
             if c.stage == Stage::Imported {
                 self.trying.insert(c.address, c.id.clone());
@@ -1681,6 +2158,55 @@ impl Workshop {
             reply.json["name"] = json!(c.name);
         }
         Ok(reply)
+    }
+
+    /// `release <n>`: stops holding every value of saved cheat n together.
+    fn release(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+        let (_, _, c) = match self.one_saved("release", which) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let mut reply = self.release_cheat(session, &c)?;
+        reply.json["name"] = json!(c.name);
+        Ok(reply)
+    }
+
+    /// CALIBURN: releases every held value of `c` together (the shared
+    /// engine's release-all for one cheat; live controls call this). Each
+    /// value stays as it is now, and the game may change it again.
+    pub(crate) fn release_cheat(
+        &mut self,
+        session: &mut FinderSession,
+        c: &SavedCheat,
+    ) -> Result<Reply, String> {
+        let held: Vec<u32> = c
+            .ops()
+            .iter()
+            .map(|o| o.address)
+            .filter(|a| self.frozen.contains_key(a))
+            .collect();
+        if held.is_empty() {
+            return refused("release", &format!("\"{}\" is not being held", c.name));
+        }
+        let mut now = Vec::new();
+        for &a in &held {
+            let r = self.unfreeze(session, Some(a))?;
+            now.push(format!(
+                "{a:#06x} {}",
+                r.json["value"].as_str().unwrap_or("?")
+            ));
+        }
+        ok(
+            format!(
+                "Stopped holding \"{}\" ({} place{}): now {}. The game may change them again; \
+                 apply holds them again.",
+                c.name,
+                held.len(),
+                if held.len() == 1 { "" } else { "s" },
+                now.join(", ")
+            ),
+            json!({"event": "release", "released": held.len()}),
+        )
     }
 
     /// §9.3: recorded with the running core, or one measured compatible,
@@ -1727,14 +2253,129 @@ impl Workshop {
         Ok(())
     }
 
-    fn value_for(c: &SavedCheat) -> Value {
-        match c.ty.as_str() {
-            "u16le" => Value::U16 {
-                value: c.value as u16,
-                order: Order::Little,
-            },
-            _ => Value::U8(c.value as u8),
+    /// CALIBURN: applies every change of saved cheat `c`, or none. One
+    /// change: the usual set or freeze. Several ([`Self::plan_cheat`]): all
+    /// are checked first, so a cheat that cannot be applied whole writes
+    /// nothing; then [`run_cheat`] writes them in order through the same gate
+    /// and, if one fails, puts back what was changed, newest first.
+    pub(crate) fn put_cheat(
+        &mut self,
+        session: &mut FinderSession,
+        c: &SavedCheat,
+        event: &str,
+    ) -> Result<Reply, String> {
+        if c.ops().len() == 1 {
+            let value = Self::value_for(c);
+            return if c.kind == KIND_FREEZE {
+                self.freeze(session, c.address, value, event)
+            } else {
+                self.set(session, c.address, value, event)
+            };
         }
+        let values = match self.plan_cheat(c, event) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let freeze = c.kind == KIND_FREEZE;
+        let mut live = Live {
+            w: self,
+            s: session,
+        };
+        run_cheat_in_play(&mut live, &c.name, c.address, &values, freeze, event)
+    }
+
+    /// Every check a cheat of several changes must pass before anything is
+    /// written: known type, this machine's byte order (known), width the
+    /// machine was shown to change, aligned, writable memory, not held by
+    /// another, no size clash, and for a freeze the hold limit. The values,
+    /// or the refusal.
+    fn plan_cheat(
+        &self,
+        c: &SavedCheat,
+        event: &str,
+    ) -> Result<Vec<(u32, Value)>, Result<Reply, String>> {
+        let ops = c.ops();
+        let mut values = Vec::with_capacity(ops.len());
+        for o in &ops {
+            let Some(v) = stored_value(&o.ty, o.value) else {
+                return Err(refused(
+                    event,
+                    &format!("{:#06x}: type {} is not known", o.address, o.ty),
+                ));
+            };
+            if v.width() > 1 && !self.order_known {
+                return Err(refused(event, "this machine's byte order is not known"));
+            }
+            if o.address % v.width() != 0 {
+                return Err(refused(
+                    event,
+                    &format!(
+                        "{:#06x}: a wider value must be at an aligned place",
+                        o.address
+                    ),
+                ));
+            }
+            if let Value::U16 { order, .. } | Value::U32 { order, .. } = v
+                && order != self.order
+            {
+                return Err(refused(
+                    event,
+                    "a value in it uses another byte order than this machine",
+                ));
+            }
+            if v.width() > super::write::profile_max_width(self.profile_id) {
+                return Err(refused(
+                    event,
+                    "a value in it is wider than this machine changes",
+                ));
+            }
+            if !write_allowlist(self.profile_id)
+                .iter()
+                .any(|r| r.contains(&super::write::Span::of(o.address, v.width())))
+            {
+                return Err(refused(
+                    event,
+                    &format!("{:#06x} is not a place that may be changed", o.address),
+                ));
+            }
+            if let Some(why) = self.held_here(o.address, v.width()) {
+                return Err(refused(event, &why));
+            }
+            if let Some(other) = self.overlap(o.address, v.width()) {
+                return Err(refused(
+                    event,
+                    &format!("{other:#06x} was changed with another size; restore it first"),
+                ));
+            }
+            values.push((o.address, v));
+        }
+        if c.kind == KIND_FREEZE {
+            let most = super::write::MAX_ACTIVE_ENTRIES;
+            if self.frozen.len() + values.len() > most {
+                return Err(refused(
+                    event,
+                    &format!(
+                        "it holds {} places together and {} are held already; at most {most} \
+                         can be held at once",
+                        values.len(),
+                        self.frozen.len()
+                    ),
+                ));
+            }
+        }
+        Ok(values)
+    }
+
+    /// Every change of `c` is held now at the cheat's value.
+    fn all_held(&self, c: &SavedCheat) -> bool {
+        c.ops().iter().all(|o| {
+            self.frozen.contains_key(&o.address)
+                && self.last_set.get(&o.address).map(number) == Some(o.value)
+        })
+    }
+
+    fn value_for(c: &SavedCheat) -> Value {
+        stored_value(&c.ty, c.value).unwrap_or(Value::U8(c.value as u8))
     }
 
     /// W6: choose (or not) verified cheat `n` for this session.
@@ -1808,18 +2449,11 @@ impl Workshop {
                 lines.push(format!("Not applied: \"{}\": {why}.", c.name));
                 continue;
             }
-            let value = Self::value_for(c);
-            let reply = if c.kind == KIND_FREEZE {
-                if self.frozen.contains_key(&c.address)
-                    && self.last_set.get(&c.address).map(number) == Some(c.value)
-                {
-                    lines.push(format!("Already held: \"{}\".", c.name));
-                    continue;
-                }
-                self.freeze(session, c.address, value, "apply-picked")?
-            } else {
-                self.set(session, c.address, value, "apply-picked")?
-            };
+            if c.kind == KIND_FREEZE && self.all_held(c) {
+                lines.push(format!("Already held: \"{}\".", c.name));
+                continue;
+            }
+            let reply = self.put_cheat(session, c, "apply-picked")?;
             if reply.json["written"] == true {
                 written = true;
                 applied.push(json!(c.name));
@@ -1860,12 +2494,7 @@ impl Workshop {
         if let Err(why) = self.may_reverify(&c) {
             return refused("reverify", &why);
         }
-        let value = Self::value_for(&c);
-        let mut reply = if c.kind == KIND_FREEZE {
-            self.freeze(session, c.address, value, "reverify")?
-        } else {
-            self.set(session, c.address, value, "reverify")?
-        };
+        let mut reply = self.put_cheat(session, &c, "reverify")?;
         if reply.json["written"] == true {
             self.trying.insert(c.address, c.id.clone());
             self.reverifying.insert(c.id.clone());
@@ -1959,8 +2588,11 @@ impl Workshop {
             self.trying.remove(&address);
             return refused("seen", "the imported cheat is no longer saved");
         };
-        // The value there must still be the cheat's own.
-        if self.last_set.get(&address).map(number) != Some(c.value) {
+        // The values there must still be the cheat's own, every one of them.
+        if c.ops()
+            .iter()
+            .any(|o| self.last_set.get(&o.address).map(number) != Some(o.value))
+        {
             self.trying.remove(&address);
             return refused("seen", "the value there is no longer the imported cheat's");
         }
@@ -2469,6 +3101,131 @@ impl Workshop {
     }
 
     /// W5: imports a cheat file for this game; nothing is applied.
+    /// A published code (N64 GameShark, DS Action Replay), classified by
+    /// [`published::code_writes`]: each plain one-byte write becomes a
+    /// set-once cheat at stage 1, "imported, not verified here", through the
+    /// same import checks as a file. Nothing is applied.
+    fn code(&mut self, code: &str, name: Option<Name>, once: bool) -> Result<Reply, String> {
+        let words: Vec<&str> = code.split_whitespace().collect();
+        let lines: Vec<String> = words.chunks(2).map(|p| p.join(" ")).collect();
+        let writes = match published::code_writes(self.profile_id, &lines.join("\n")) {
+            Ok(w) => w,
+            Err(why) => return refused("code", &format!("the code was not added: {why}")),
+        };
+        let format = published::for_profile(self.profile_id).map_or("published", |p| p.format);
+        let base = name.map_or_else(
+            || format!("{format} {}", lines[0]),
+            |n| n.as_str().to_string(),
+        );
+        let (store, key) = match self.store() {
+            Ok(s) => s,
+            Err(why) => return refused("code", &why),
+        };
+        // One cheat holding every line of the code, applied and verified as
+        // a whole.
+        let mut name = base;
+        while cheat_store::check_name(&name).is_err() && !name.is_empty() {
+            name.pop();
+        }
+        let first = &writes[0];
+        let mut evidence = format!(
+            "From a {format} code of {} line{} ({}); not tried here.",
+            writes.len(),
+            if writes.len() == 1 { "" } else { "s" },
+            writes
+                .iter()
+                .map(|w| w.line.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        truncate_at_char(&mut evidence, cheat_store::MAX_EVIDENCE_BYTES);
+        let mut carried = format!(
+            "published {format} code: {}",
+            writes
+                .iter()
+                .map(|w| w.line.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        truncate_at_char(&mut carried, 512);
+        let cheats = vec![SavedCheat {
+            id: match SavedCheat::new_id() {
+                Ok(id) => id,
+                Err(why) => return refused("code", &why),
+            },
+            name,
+            stage: Stage::Imported,
+            evidence,
+            profile: self.profile_id.to_string(),
+            region: Self::region(first.offset, self.profile_id),
+            address: first.offset,
+            ty: first.ty.into(),
+            value: first.value,
+            // Held by default: a cartridge rewrites its codes continuously.
+            kind: if once { KIND_SET_ONCE } else { KIND_FREEZE }.into(),
+            enabled: false,
+            core_sha256: self.running_core.clone().unwrap_or_default(),
+            saved_at: cheat_store::now_secs(),
+            carried: Some(carried),
+            also_verified: Vec::new(),
+            more: writes[1..]
+                .iter()
+                .map(|w| cheat_store::Op {
+                    address: w.offset,
+                    ty: w.ty.into(),
+                    value: w.value,
+                })
+                .collect(),
+        }];
+        let text = cheat_store::export_text(&key, &cheats);
+        let report = match store.import(&key, text.as_bytes()) {
+            Ok(r) => r,
+            Err(why) => return refused("code", &why),
+        };
+        self.show_added();
+        let mut out = vec![if report.added.is_empty() {
+            "The code was not added.".to_string()
+        } else {
+            format!(
+                "Added the {format} code as one cheat of {} change{} that {}, \"imported, not \
+                 verified here\"; nothing was applied.",
+                writes.len(),
+                if writes.len() == 1 { "" } else { "s" },
+                if once {
+                    "sets its values once"
+                } else {
+                    "holds its values while it is on (as the cartridge does; code once ... sets \
+                     them one time instead)"
+                }
+            )
+        }];
+        for w in &writes {
+            out.push(format!(
+                "  {} -> sets {} to {} ({}-bit)",
+                w.line,
+                published::label(self.profile_id, w.offset),
+                w.value,
+                w.width() * 8
+            ));
+        }
+        for (name, why) in &report.refused {
+            out.push(format!("Not added: \"{name}\": {why}."));
+        }
+        if !report.added.is_empty() {
+            out.push(
+                "Try it with apply <n> (see saved), then answer whether it worked; only a yes \
+                 verifies it."
+                    .into(),
+            );
+        }
+        ok(
+            out.join("\n"),
+            json!({"event": "code", "added": report.added, "refused":
+                   report.refused.iter().map(|(n, w)| json!({"name": n, "why": w}))
+                       .collect::<Vec<_>>()}),
+        )
+    }
+
     fn import(&mut self, path: &Path) -> Result<Reply, String> {
         let text = match cheat_store::read_import_file(path) {
             Ok(t) => t,
@@ -2556,7 +3313,7 @@ impl Workshop {
             .map(|(a, o)| (*a, o.clone()))
             .collect();
         for (address, o) in &originals {
-            let Some(value) = value_of(&o.bytes) else {
+            let Some(value) = value_of(self.order, &o.bytes) else {
                 continue;
             };
             match self.write(
@@ -2614,6 +3371,8 @@ mod tests {
     fn idle() -> Workshop {
         Workshop {
             profile_id: "spectrum-48k-fuse",
+            order: Order::Little,
+            order_known: true,
             session_id: "session-0123456789abcdef".into(),
             available: Ok(()),
             originals: BTreeMap::new(),
@@ -3313,6 +4072,413 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_published_code_is_added_as_an_imported_candidate_at_its_offset() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = Workshop {
+            profile_id: "nintendo-64-parallel-n64",
+            ..with_store(d.path())
+        };
+        let code = Name::new("Lives 99").unwrap();
+        let r = w.code("8033B21D 0063", Some(code), true).unwrap();
+        assert_eq!(r.json["added"].as_array().unwrap().len(), 1, "{r:?}");
+        assert!(
+            r.text.contains("0x33b21d (GameShark 8033B21D)"),
+            "{}",
+            r.text
+        );
+        let (store, key) = w.store().unwrap();
+        let saved = store.list(&key).unwrap();
+        let c = &saved[0];
+        assert_eq!((c.address, c.value, c.ty.as_str()), (0x33_B21D, 0x63, "u8"));
+        assert_eq!(
+            (c.stage, c.enabled, c.kind.as_str()),
+            (Stage::Imported, false, KIND_SET_ONCE)
+        );
+        assert_eq!(c.name, "Lives 99");
+        // Two lines, 8- and 16-bit: ONE cheat holding both, in the
+        // machine's byte order; a code with a condition is refused whole.
+        let r = w.code("8033B21D 0063 A133B21E 0880", None, false).unwrap();
+        assert_eq!(r.json["added"].as_array().unwrap().len(), 1, "{r:?}");
+        assert!(
+            r.text.contains("one cheat of 2 changes that holds"),
+            "{}",
+            r.text
+        );
+        let saved = store.list(&key).unwrap();
+        let two = saved
+            .iter()
+            .find(|c| c.name == "GameShark 8033B21D 0063")
+            .unwrap();
+        assert_eq!(
+            two.ops()
+                .iter()
+                .map(|o| (o.address, o.ty.as_str(), o.value))
+                .collect::<Vec<_>>(),
+            [(0x33_B21D, "u8", 0x63), (0x33_B21E, "u16be", 0x0880)]
+        );
+        // Held by default, as the cartridge applies it.
+        assert_eq!(two.kind, KIND_FREEZE);
+        // The saved list names every change by its GameShark address too.
+        let at: Vec<u32> = two.ops().iter().map(|o| o.address).collect();
+        let listed = relabel(&w.saved().unwrap().text, w.profile_id, &at);
+        assert!(
+            listed.contains("0x33b21e (GameShark 8033B21E) to 2176"),
+            "{listed}"
+        );
+        let r = w.code("D033AFA1 0020 8033B21D 0063", None, false).unwrap();
+        assert_eq!(r.json["written"], false);
+        assert!(r.text.contains("condition"), "{}", r.text);
+        assert_eq!(store.list(&key).unwrap().len(), 2);
+        // Another machine has no code format.
+        let mut zx = with_store(&d.path().join("zx"));
+        let r = zx.code("8033B21D 0063", None, false).unwrap();
+        assert_eq!(r.json["written"], false);
+    }
+
+    /// A session for [`run_cheat`]: memory, a log of every step, and what
+    /// goes wrong (a change refused before sending, one whose first write
+    /// lands and then fails, or changing values stopping).
+    struct Steps {
+        memory: Vec<u8>,
+        log: Vec<String>,
+        undo: Vec<(u32, Vec<u8>)>,
+        held: BTreeSet<u32>,
+        refuse_at: Option<u32>,
+        land_then_fail_at: Option<u32>,
+        stop_at: Option<u32>,
+        stopped: Option<String>,
+        paused: bool,
+        cannot_pause: bool,
+    }
+
+    impl Steps {
+        fn new() -> Self {
+            Self {
+                memory: (0..64u8).collect(),
+                log: Vec::new(),
+                undo: Vec::new(),
+                held: BTreeSet::new(),
+                refuse_at: None,
+                land_then_fail_at: None,
+                stop_at: None,
+                stopped: None,
+                paused: true,
+                cannot_pause: false,
+            }
+        }
+        fn bytes(&self, a: u32, n: usize) -> Vec<u8> {
+            self.memory[a as usize..a as usize + n].to_vec()
+        }
+    }
+
+    impl CheatSteps for Steps {
+        fn ready(&mut self) -> Result<(), String> {
+            if self.paused {
+                Ok(())
+            } else {
+                Err("pause the game first".into())
+            }
+        }
+        fn paused(&mut self) -> Result<bool, String> {
+            Ok(self.paused)
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            self.log.push("pause".into());
+            if self.cannot_pause {
+                return Err("no reply".into());
+            }
+            self.paused = true;
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), String> {
+            self.log.push("resume".into());
+            self.paused = false;
+            Ok(())
+        }
+        fn read(&mut self, a: u32, n: usize) -> Option<Vec<u8>> {
+            Some(self.bytes(a, n))
+        }
+        fn put(&mut self, a: u32, v: Value, freeze: bool, event: &str) -> Result<Reply, String> {
+            self.log.push(format!("{event} {a}"));
+            let b = v.bytes();
+            if self.refuse_at == Some(a) && event != "take-back" {
+                return refused(event, "refused before sending");
+            }
+            let was = self.bytes(a, b.len());
+            self.memory[a as usize..a as usize + b.len()].copy_from_slice(&b);
+            if self.stop_at == Some(a) {
+                self.stopped = Some("the read-back did not match".into());
+                let mut r = refused(event, "stopped")?;
+                r.json["stopped"] = json!(true);
+                return Ok(r);
+            }
+            if self.land_then_fail_at == Some(a) && event != "take-back" {
+                return refused(event, "the hold failed after its first write");
+            }
+            if freeze {
+                self.held.insert(a);
+            } else if event != "take-back" {
+                self.undo.push((a, was));
+            }
+            ok("ok".into(), json!({"written": true}))
+        }
+        fn undo_last(&mut self) -> Result<Reply, String> {
+            let (a, was) = self.undo.pop().ok_or("nothing to undo")?;
+            self.log.push(format!("undo {a}"));
+            self.memory[a as usize..a as usize + was.len()].copy_from_slice(&was);
+            ok("ok".into(), json!({"written": true}))
+        }
+        fn release(&mut self, a: u32) -> Result<(), String> {
+            if self.held.remove(&a) {
+                self.log.push(format!("release {a}"));
+            }
+            Ok(())
+        }
+        fn stopped(&self) -> Option<String> {
+            self.stopped.clone()
+        }
+        fn order(&self) -> Order {
+            Order::Big
+        }
+    }
+
+    fn three() -> Vec<(u32, Value)> {
+        vec![
+            (4, Value::U8(0xAA)),
+            (
+                8,
+                Value::U16 {
+                    value: 0xBBCC,
+                    order: Order::Big,
+                },
+            ),
+            (
+                12,
+                Value::U32 {
+                    value: 0xDDEE_FF11,
+                    order: Order::Big,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_cheat_of_several_changes_is_all_or_nothing() {
+        // All made, in order, each value whole.
+        let mut s = Steps::new();
+        let r = run_cheat(&mut s, "c", 4, &three(), false, "apply").unwrap();
+        assert_eq!(r.json["written"], true, "{}", r.text);
+        assert_eq!(s.log, ["apply 4", "apply 8", "apply 12"]);
+        assert_eq!(s.bytes(8, 2), [0xBB, 0xCC]);
+        assert_eq!(s.bytes(12, 4), [0xDD, 0xEE, 0xFF, 0x11]);
+        // Not paused: nothing is read or written.
+        let mut s = Steps::new();
+        s.paused = false;
+        let r = run_cheat(&mut s, "c", 4, &three(), true, "apply").unwrap();
+        assert_eq!(r.json["written"], false);
+        assert!(s.log.is_empty());
+    }
+
+    #[test]
+    fn during_play_the_game_is_paused_for_the_cheat_and_resumed() {
+        // Running: paused, applied whole, resumed.
+        let mut s = Steps::new();
+        s.paused = false;
+        let r = run_cheat_in_play(&mut s, "c", 4, &three(), true, "apply").unwrap();
+        assert_eq!(r.json["written"], true, "{}", r.text);
+        assert_eq!(s.log, ["pause", "apply 4", "apply 8", "apply 12", "resume"]);
+        assert!(!s.paused, "running again");
+        // Running and failing partway: put back, then resumed.
+        let mut s = Steps::new();
+        let start = s.memory.clone();
+        s.paused = false;
+        s.refuse_at = Some(12);
+        let r = run_cheat_in_play(&mut s, "c", 4, &three(), false, "apply").unwrap();
+        assert_eq!(
+            (r.json["written"].clone(), r.json["put_back"].clone()),
+            (json!(false), json!(true))
+        );
+        assert_eq!(s.log.last().map(String::as_str), Some("resume"));
+        assert_eq!(s.memory, start);
+        assert!(!s.paused);
+        // Paused by the player: stays paused, no pause or resume sent.
+        let mut s = Steps::new();
+        run_cheat_in_play(&mut s, "c", 4, &three(), true, "apply").unwrap();
+        assert!(!s.log.iter().any(|l| l == "pause" || l == "resume"));
+        assert!(s.paused);
+        // Cannot pause: nothing written, the game left running.
+        let mut s = Steps::new();
+        s.paused = false;
+        s.cannot_pause = true;
+        let start = s.memory.clone();
+        let r = run_cheat_in_play(&mut s, "c", 4, &three(), true, "apply").unwrap();
+        assert_eq!(r.json["written"], false);
+        assert!(r.text.contains("could not be paused"), "{}", r.text);
+        assert_eq!(s.log, ["pause", "resume"]);
+        assert_eq!(s.memory, start);
+        assert!(!s.paused);
+    }
+
+    #[test]
+    fn a_set_refused_partway_puts_back_the_made_ones_newest_first() {
+        let mut s = Steps::new();
+        let start = s.memory.clone();
+        s.refuse_at = Some(12);
+        let r = run_cheat(&mut s, "c", 4, &three(), false, "apply").unwrap();
+        assert_eq!(r.json["written"], false);
+        assert_eq!(r.json["put_back"], true);
+        assert!(r.text.contains("2 places were put back"), "{}", r.text);
+        assert_eq!(
+            s.log,
+            ["apply 4", "apply 8", "apply 12", "undo 8", "undo 4"]
+        );
+        assert_eq!(s.memory, start, "every byte as before the cheat");
+    }
+
+    #[test]
+    fn a_hold_that_fails_after_landing_is_put_back_too_and_to_the_value_before_the_cheat() {
+        let mut s = Steps::new();
+        // Changed earlier in the session: the cheat's "before" is this, not
+        // the session's first original.
+        s.memory[8] = 0x77;
+        let start = s.memory.clone();
+        s.land_then_fail_at = Some(12);
+        let r = run_cheat(&mut s, "c", 4, &three(), true, "apply").unwrap();
+        assert_eq!(r.json["put_back"], true, "{}", r.text);
+        // The failed change first (its first write landed), then 8, then 4.
+        assert_eq!(
+            s.log,
+            [
+                "apply 4",
+                "apply 8",
+                "apply 12",
+                "take-back 12",
+                "release 8",
+                "take-back 8",
+                "release 4",
+                "take-back 4"
+            ]
+        );
+        assert!(s.held.is_empty());
+        assert_eq!(s.memory, start);
+    }
+
+    #[test]
+    fn after_a_stop_nothing_more_is_written_and_the_reply_says_where_the_changes_stay() {
+        let mut s = Steps::new();
+        s.stop_at = Some(8);
+        let r = run_cheat(&mut s, "c", 4, &three(), false, "apply").unwrap();
+        assert_eq!(r.json["written"], false);
+        assert_eq!(r.json["put_back"], false);
+        assert_eq!(s.log, ["apply 4", "apply 8"], "nothing after the stop");
+        assert!(
+            r.text.contains("scratch copy, until it closes"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("Stop puts back"), "{}", r.text);
+    }
+
+    #[test]
+    fn every_change_is_checked_before_any_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let w = Workshop {
+            profile_id: "nintendo-64-parallel-n64",
+            order: Order::Big,
+            order_known: true,
+            ..with_store(d.path())
+        };
+        let mut c = SavedCheat {
+            id: SavedCheat::new_id().unwrap(),
+            name: "two".into(),
+            stage: Stage::Imported,
+            evidence: String::new(),
+            profile: "nintendo-64-parallel-n64".into(),
+            region: String::new(),
+            address: 0x33_B21D,
+            ty: "u8".into(),
+            value: 99,
+            kind: KIND_SET_ONCE.into(),
+            enabled: false,
+            core_sha256: String::new(),
+            saved_at: 0,
+            carried: None,
+            also_verified: Vec::new(),
+            more: vec![cheat_store::Op {
+                address: 0x33_B218,
+                ty: "u16be".into(),
+                value: 50,
+            }],
+        };
+        assert_eq!(w.plan_cheat(&c, "apply").unwrap().len(), 2);
+        // Each bad second change refuses the whole cheat before any write.
+        for (address, ty, why) in [
+            (0x33_B219, "u16be", "aligned"),
+            (0x33_B218, "u32be", "wider"),
+            (0x33_B218, "u16le", "byte order"),
+            (0x80_0000, "u8", "may be changed"),
+        ] {
+            c.more[0].address = address;
+            c.more[0].ty = ty.into();
+            let Err(r) = w.plan_cheat(&c, "apply") else {
+                panic!("{address:#x} {ty}")
+            };
+            let r = r.unwrap();
+            assert_eq!(r.json["written"], false);
+            assert!(r.text.contains(why), "{why}: {}", r.text);
+        }
+        // Unknown byte order: nothing wider than a byte.
+        let w = Workshop {
+            order_known: false,
+            ..w
+        };
+        c.more[0] = cheat_store::Op {
+            address: 0x33_B218,
+            ty: "u16be".into(),
+            value: 50,
+        };
+        assert!(w.plan_cheat(&c, "apply").is_err());
+        assert!(w.typed(50, 2).is_none() && w.typed(50, 1).is_some());
+    }
+
+    #[test]
+    fn typed_console_addresses_reach_the_same_offset_and_replies_name_both() {
+        let w = Workshop {
+            profile_id: "nintendo-64-parallel-n64",
+            ..idle()
+        };
+        for typed in [0x8033_B21D, 0xA033_B21D, 0x33_B21D] {
+            match w.translated(Command::SetValue {
+                address: typed,
+                value: 99,
+                width: 1,
+            }) {
+                Command::SetValue { address, .. } => assert_eq!(address, 0x33_B21D),
+                other => panic!("{other:?}"),
+            }
+        }
+        match w.translated(Command::Unfreeze { address: None }) {
+            Command::Unfreeze { address } => assert_eq!(address, None),
+            other => panic!("{other:?}"),
+        }
+        let p = "nintendo-64-parallel-n64";
+        assert_eq!(
+            relabel(
+                "Set 0x33b21d to 99 (it was 4); 0x33b21d0 and x0x33b21d stay.",
+                p,
+                &[0x33_B21D]
+            ),
+            "Set 0x33b21d (GameShark 8033B21D) to 99 (it was 4); 0x33b21d0 and x0x33b21d stay."
+        );
+        assert_eq!(
+            relabel("0x33b21d (GameShark 8033B21D)", p, &[0x33_B21D, 0x33_B21D]),
+            "0x33b21d (GameShark 8033B21D)",
+            "never twice"
+        );
+        assert_eq!(relabel("0x85cc", "spectrum-48k-fuse", &[0x85cc]), "0x85cc");
+    }
+
     fn cheat_for(name: &str, kind: &str) -> SavedCheat {
         SavedCheat {
             id: SavedCheat::new_id().unwrap(),
@@ -3330,6 +4496,7 @@ mod tests {
             saved_at: 1,
             carried: None,
             also_verified: Vec::new(),
+            more: Vec::new(),
         }
     }
 
