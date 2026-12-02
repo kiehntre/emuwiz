@@ -11,7 +11,10 @@
 //! which is also its folder name, so no record format changes and older
 //! EmuWiz versions still list it as a snapshot.
 
-use crate::persistent_state_inventory::StateEmulator;
+use crate::persistent_state_inventory::{
+    PersistentStateInventory, PersistentStateRecord, PersistentStateRoot, StateEmulator,
+    StateInstallation, StatePathOrigin,
+};
 use crate::save_library::storage::{Guard, Storage};
 use crate::save_snapshots::history::{
     SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, create_snapshot_observed,
@@ -24,9 +27,10 @@ use crate::save_snapshots::tree_restore::safety::{
     FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider,
 };
 use crate::save_snapshots::{
-    EmulatorUseStatus, SaveLocation, SaveRestoreApplyOptions, SaveRestoreError,
-    SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
-    SaveTargetBinding, build_single_file_restore_preflight, default_single_file_restore_roots,
+    EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
+    SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveSnapshotError,
+    SaveSnapshotRequest, SaveTargetBinding, build_single_file_restore_preflight,
+    default_single_file_restore_roots,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +54,150 @@ impl Protection {
             Self::NothingToProtect => None,
             Self::Reused(snapshot) | Self::Made(snapshot) => Some(snapshot),
         }
+    }
+}
+
+/// Where a live save is, as the Saves page names it: the emulator, and the
+/// profile it belongs to (the selected installation, else the slot's
+/// profile). A snapshot made with another name for the same file is shown as
+/// "different emulator setup" and is not restored, so callers use this.
+pub fn location_for(
+    record: &PersistentStateRecord,
+    artifact_type: SaveArtifactType,
+) -> SaveLocation {
+    SaveLocation {
+        path: record.path.clone(),
+        emulator: Some(record.emulator.as_str().to_string()),
+        profile: record
+            .selected_installation
+            .as_ref()
+            .map(|installation| installation.installation_id.clone())
+            .or_else(|| record.slot_profile_account.clone()),
+        artifact_type,
+        provenance: match record.source_path_origin {
+            StatePathOrigin::Configured | StatePathOrigin::ExplicitCustom => {
+                SaveProvenance::ConfiguredPath
+            }
+            StatePathOrigin::Native | StatePathOrigin::Flatpak | StatePathOrigin::Portable => {
+                SaveProvenance::EmulatorProfile
+            }
+        },
+    }
+}
+
+/// The emulator save folders EmuWiz remembers, as the Saves page lists them:
+/// one root per remembered emulator profile, keyed by that profile's id.
+pub fn remembered_state_roots() -> Vec<PersistentStateRoot> {
+    crate::patch_manager::load_remembered_emulator_profiles_default()
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|profile| {
+            let emulator = match profile.adapter.as_str() {
+                "retroarch" => StateEmulator::RetroArch,
+                "duckstation" => StateEmulator::DuckStation,
+                "pcsx2" => StateEmulator::Pcsx2,
+                "rpcs3" => StateEmulator::Rpcs3,
+                "ppsspp" => StateEmulator::Ppsspp,
+                "dolphin" => StateEmulator::Dolphin,
+                "flycast" => StateEmulator::Flycast,
+                "mame" => StateEmulator::Mame,
+                "hatari" => StateEmulator::Hatari,
+                "fs-uae" | "fsuae" => StateEmulator::FsUae,
+                "xemu" => StateEmulator::Xemu,
+                "xenia" => StateEmulator::Xenia,
+                "cemu" => StateEmulator::Cemu,
+                "vita3k" => StateEmulator::Vita3k,
+                _ => StateEmulator::Unknown,
+            };
+            (emulator != StateEmulator::Unknown).then(|| {
+                let mut root = PersistentStateRoot::configured(emulator, profile.root, None);
+                root.installation = Some(StateInstallation {
+                    installation_id: profile.profile_id,
+                    executable: None,
+                    version: None,
+                    profile: None,
+                    firmware_context: None,
+                    selected: true,
+                });
+                root
+            })
+        })
+        .collect()
+}
+
+/// The Saves page's location for the save file at `path`, found through the
+/// same remembered roots and SRAM-origin inventory the page uses. Refused when
+/// no record or more than one is that file, or the record has warnings.
+///
+/// Save states are not listed by the Saves page (every state carries the
+/// inventory's version warning, and numbered `.stateN` files are not
+/// inventoried), so a state is named by the remembered root that contains it.
+pub fn location_for_path(
+    emulator: StateEmulator,
+    path: &Path,
+    artifact_type: SaveArtifactType,
+) -> Result<SaveLocation, String> {
+    let roots = remembered_state_roots();
+    if artifact_type == SaveArtifactType::SaveState {
+        return Ok(state_location(&roots, emulator, path));
+    }
+    let inventory = crate::sram_provenance::inventory_with_sram_origins(&roots);
+    location_among(&inventory, emulator, path, artifact_type)
+}
+
+fn location_among(
+    inventory: &PersistentStateInventory,
+    emulator: StateEmulator,
+    path: &Path,
+    artifact_type: SaveArtifactType,
+) -> Result<SaveLocation, String> {
+    let same: Vec<_> = inventory
+        .records
+        .iter()
+        .filter(|record| record.emulator == emulator && record.path == path)
+        .collect();
+    match same.as_slice() {
+        [] => Err(format!(
+            "{} is not in a save folder EmuWiz knows, so it cannot be kept first",
+            path.display()
+        )),
+        [record] if !record.warnings.is_empty() => Err(format!(
+            "{} cannot be kept first: {}",
+            path.display(),
+            record.warnings.join("; ")
+        )),
+        [record] => Ok(location_for(record, artifact_type)),
+        _ => Err(format!(
+            "{} is listed under more than one emulator profile, so EmuWiz cannot tell which it belongs to",
+            path.display()
+        )),
+    }
+}
+
+/// A save state's location: the innermost remembered root of this emulator
+/// that contains it gives the profile.
+fn state_location(
+    roots: &[PersistentStateRoot],
+    emulator: StateEmulator,
+    path: &Path,
+) -> SaveLocation {
+    let root = roots
+        .iter()
+        .filter(|root| root.emulator == emulator && path.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count());
+    SaveLocation {
+        path: path.to_path_buf(),
+        emulator: Some(emulator.as_str().to_string()),
+        profile: root
+            .and_then(|root| root.installation.as_ref())
+            .map(|installation| installation.installation_id.clone()),
+        artifact_type: SaveArtifactType::SaveState,
+        provenance: if root.is_some() {
+            SaveProvenance::ConfiguredPath
+        } else {
+            SaveProvenance::EmulatorProfile
+        },
     }
 }
 
