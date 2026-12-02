@@ -24,7 +24,7 @@ const NAME_BYTES: usize = 8;
 const MONEY_MAX: u32 = 999_999;
 const COINS_MAX: u16 = 9_999;
 
-static RUBY_SAPPHIRE_RELEASES: [Release; 5] = [
+static RUBY_SAPPHIRE_RELEASES: [Release; 6] = [
     tested(
         "usa",
         "Ruby, USA, Europe (Rev 0)",
@@ -48,6 +48,14 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 5] = [
         (Rom::Cart("AXVI", 0), "Pokemon - Versione Rubino (Italy)"),
         (Rom::Cart("AXVS", 0), "Pokemon - Edicion Rubi (Spain)"),
     ]),
+    tested(
+        "usa-rev2",
+        "Ruby, USA, Europe (Rev 2)",
+        Rom::Cart("AXVE", 2),
+        "Pokemon - Ruby Version (USA, Europe) (Rev 2)",
+    ),
+    // Each release's own in-game save, edited like the tested releases':
+    // the same bytes changed, checksums repaired, Undo exact.
     same_layout(
         "other",
         "Other US and European revisions, and Sapphire in other languages",
@@ -55,10 +63,6 @@ static RUBY_SAPPHIRE_RELEASES: [Release; 5] = [
         "Pokemon - Ruby Version (USA, Europe) (Rev 1)",
     )
     .also(&[
-        (
-            Rom::Cart("AXVE", 2),
-            "Pokemon - Ruby Version (USA, Europe) (Rev 2)",
-        ),
         (
             Rom::Cart("AXPE", 1),
             "Pokemon - Sapphire Version (USA, Europe) (Rev 1)",
@@ -154,7 +158,7 @@ static EMERALD_RELEASES: [Release; 4] = [
     ),
 ];
 
-static FIRERED_LEAFGREEN_RELEASES: [Release; 5] = [
+static FIRERED_LEAFGREEN_RELEASES: [Release; 6] = [
     tested(
         "usa",
         "FireRed, USA, Europe (Rev 0)",
@@ -184,17 +188,21 @@ static FIRERED_LEAFGREEN_RELEASES: [Release; 5] = [
         ),
         (Rom::Cart("BPRS", 0), "Pokemon - Edicion Rojo Fuego (Spain)"),
     ]),
-    same_layout(
-        "other",
-        "USA, Europe Rev 1, and LeafGreen in other languages",
+    tested(
+        "usa-rev1",
+        "FireRed, USA, Europe (Rev 1)",
         Rom::Cart("BPRE", 1),
         "Pokemon - FireRed Version (USA, Europe) (Rev 1)",
+    ),
+    // Each release's own in-game save, edited like the tested releases':
+    // the same bytes changed, checksums repaired, Undo exact.
+    same_layout(
+        "other",
+        "LeafGreen: USA, Europe Rev 1, and other languages",
+        Rom::Cart("BPGE", 1),
+        "Pokemon - LeafGreen Version (USA, Europe) (Rev 1)",
     )
     .also(&[
-        (
-            Rom::Cart("BPGE", 1),
-            "Pokemon - LeafGreen Version (USA, Europe) (Rev 1)",
-        ),
         (
             Rom::Cart("BPGD", 0),
             "Pokemon - Blattgruene Edition (Germany)",

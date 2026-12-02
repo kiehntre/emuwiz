@@ -579,12 +579,12 @@ pub(super) fn protect_saves_in(
             play_protect::MAX_FILES
         )));
     }
-    // The game's own verified identity: the cartridge file's SHA-256, as the
-    // Saves page ties RetroArch saves to games.
-    let sha =
-        archivefs_core::cheat_finder::cheat_store::GameKey::of_file(&request.selected_content_path)
-            .map_err(protection_failed)?
-            .sha_hex();
+    // The one key backups are kept and listed under (the Saves page derives
+    // it the same way from the same file).
+    let sha = archivefs_core::save_library::pre_cheat::game_key_of_content(
+        &request.selected_content_path,
+    )
+    .map_err(protection_failed)?;
     // A save kept beside the game is not in a save folder the Saves page
     // inventories: it is named by its own place, and listed by its snapshot.
     let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {

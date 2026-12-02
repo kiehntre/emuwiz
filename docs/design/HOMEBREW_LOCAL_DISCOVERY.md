@@ -1,4 +1,32 @@
-# Homebrew Discovery Phase 1
+# Homebrew Discovery
+
+Blue's Homebrew page combines this local catalogue, the Homebrew Hub list
+(`homebrew_hub`) and GitHub Releases lookups. Phase 1 below describes the local
+catalogue format, which is unchanged. `homebrew_acquire::decide` is the only way
+to obtain an `ApprovedDownload`, and `homebrew_library` fetches, checks, records
+and adds the file.
+
+A download is for the person's own use; EmuWiz hosts and redistributes nothing,
+so redistribution permission is not required. What is required is independent
+evidence that the developer offers the game (owner decisions, 1 December 2026).
+
+Homebrew Hub is for discovery. Anyone may add an entry there, so its links and
+licence notes never establish permission and its copies are never fetched. EmuWiz
+downloads only games in `homebrew_trusted`, a short list checked by hand against
+the developer's own page. The file must be in a published release of exactly that
+repository: same numeric id, name and licence as when checked, and not a fork. A
+public repository, or one that is not a fork, proves nothing by itself.
+
+Everything else links to its official page and can be browsed normally:
+commercial games, modifications, uncertain offers, a repository the person types,
+and anything a catalogue file says. Nothing signs in, pays or works around a
+protection. Receipts
+keep the source and final address, page, evidence, size and SHA-256. An approved
+file must have a valid NES, Game Boy or Game Boy Advance header before it is
+added. Files live in `<data>/homebrew/games/<system>`; taking one out moves it to
+`<data>/homebrew/removed`.
+
+## Phase 1: the local catalogue
 
 `homebrew_catalogue::LocalCatalogueProvider` reads an explicitly selected local
 JSON file, validates the entire catalogue, and keeps an immutable snapshot.
@@ -16,7 +44,7 @@ scripts/cargo-iso --low-debug run -p archivefs-core --example homebrew_discover 
 
 The output includes full records, build variants, rights and observations as JSON.
 There is no default catalogue, remote URL loading, account, refresh, download,
-installation, identity resolution, DAT matching or GUI change. Acquisition URLs
+installation, identity resolution or DAT matching in this module. Acquisition URLs
 remain future, explicit handoffs subject to the existing acquisition policy.
 
 ## Catalogue contract
@@ -102,8 +130,8 @@ assertion**, never permission for EmuWiz to download, install, distribute or
 republish anything. Loading accepts such a value so the claim and its evidence
 can be reviewed, and returns it unchanged; nothing in this module acts on it,
 and it has no acquisition path. The existing download and acquisition policies
-remain authoritative. Any future acquisition feature must apply them to the
-artifact and must not read local-catalogue rights as authority.
+remain authoritative. `homebrew_acquire` never downloads on the
+word of a local catalogue file.
 
 ## Display text and platform claims
 

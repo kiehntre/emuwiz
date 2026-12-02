@@ -25,7 +25,14 @@ fn frame(
     )
 }
 
-/// Frames until the file's own checks, read on workers, have answered.
+/// The first frame drawn after the file's own checks, read on workers, have
+/// answered.
+///
+/// The answer is read before the frame is drawn, never after: `launch_input`
+/// builds afresh, so an answer arriving while a frame is drawn would make a
+/// later read disagree with what that frame showed (main 4e77de55, run
+/// 46844155451). An answer never goes back to checking, so a frame drawn
+/// after it is answered shows it.
 fn until_checked(
     context: &egui::Context,
     workflows: &mut NativeWorkflows,
@@ -34,11 +41,13 @@ fn until_checked(
     for _ in 0..500 {
         crate::emulator_setup::media_checks::poll(context);
         workflows.launch_input_memo.forget();
-        let output = frame(context, workflows, path, Vec::new());
-        if !matches!(
+        let answered = !matches!(
             workflows.launch_input(),
             launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
-        ) {
+        );
+        workflows.launch_input_memo.forget();
+        let output = frame(context, workflows, path, Vec::new());
+        if answered {
             return output;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

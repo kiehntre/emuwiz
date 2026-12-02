@@ -1010,11 +1010,12 @@ fn a_save_kept_beside_the_game_is_backed_up_before_play_with_cheats() {
     );
     assert_eq!(fs::read(&beside).unwrap(), b"hard mode, level 4");
     // Reachable afterwards: listed under the game it was kept for.
-    let key = archivefs_core::cheat_finder::cheat_store::GameKey::of_file(
+    // Kept under the launch's key, and found by the Saves page from the
+    // catalogue's names alone.
+    let key = archivefs_core::save_library::pre_cheat::game_key_of_content(
         &world.request.selected_content_path,
     )
-    .unwrap()
-    .sha_hex();
+    .unwrap();
     let backups = archivefs_core::save_library::pre_cheat::backups_for_game(
         &world.root.join("snapshots"),
         &key,
