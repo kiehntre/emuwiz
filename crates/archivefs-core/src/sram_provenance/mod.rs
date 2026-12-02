@@ -31,7 +31,7 @@ mod capture;
 mod inventory;
 mod protocol;
 mod store;
-pub(crate) use capture::prepare;
+pub(crate) use capture::{prepare, prepare_attested};
 pub use inventory::inventory_with_sram_origins;
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 fn diagnostic(reason: String) {
@@ -120,6 +120,27 @@ pub struct SramOrigin {
     pub context: Context,
     pub artifact: Object,
     pub explanation: String,
+    /// Written during an observed Play with cheats session (shown; it does
+    /// not change ownership).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_with_cheats: bool,
+}
+
+/// What a Play with cheats launch states about itself, so that its observed
+/// run can be witnessed like a plain Play. Passed beside the command (never
+/// in it), and checked, not trusted: see `capture`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatRunAttestation {
+    /// The `--config` file the launch passes: EmuWiz's composed settings.
+    pub composed_config: PathBuf,
+    /// The approved launch folder that config was generated in.
+    pub launch_root: PathBuf,
+    /// The verified cartridge SHA-256 of the game being launched.
+    pub game_sha256: String,
+    /// The exact pre-cheat snapshots holding this game's saves just before
+    /// the run (`play_protect::Protection::snapshot_ids`); empty when the
+    /// game had no save yet.
+    pub pre_cheat_snapshots: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {
