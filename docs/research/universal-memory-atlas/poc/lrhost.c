@@ -10,9 +10,11 @@
 #include <unistd.h>
 #include <ctype.h>
 static FILE *O; static const char *SDIR; static struct retro_memory_map M; static struct retro_memory_descriptor *MD; static char **MA;
-static int nmaps,hw=-1,fmt,achv=-1,nvars; static unsigned pad; static struct{char*k,*v;}V[4096];
+static int nmaps,hw=-1,fmt,achv=-1,nvars; static unsigned pad; static struct{char*k,*v;int o;}V[4096];
 static void logcb(enum retro_log_level l,const char*f,...){va_list a;va_start(a,f);vfprintf(stderr,f,a);va_end(a);}
-static void addv(const char*k,const char*v){if(k&&v&&nvars<4096){V[nvars].k=strdup(k);V[nvars++].v=strdup(v);}}
+/* o=1: a command-line override; it wins over any default the core registers, before or after. */
+static void addo(const char*k,const char*v,int o){if(k&&v&&nvars<4096){V[nvars].k=strdup(k);V[nvars].v=strdup(v);V[nvars++].o=o;}}
+static void addv(const char*k,const char*v){addo(k,v,0);}
 static void legacy(const struct retro_variable*v){for(;v&&v->key;v++){const char*s=v->value?strchr(v->value,';'):0;if(!s)continue;s++;while(*s==' ')s++;char*d=strdup(s);char*b=strchr(d,'|');if(b)*b=0;addv(v->key,d);}}
 static void v1(const struct retro_core_option_definition*d){for(;d&&d->key;d++)addv(d->key,d->default_value?d->default_value:d->values[0].value);}
 static void v2(const struct retro_core_options_v2*o){if(o)for(const struct retro_core_option_v2_definition*d=o->definitions;d&&d->key;d++)addv(d->key,d->default_value?d->default_value:d->values[0].value);}
@@ -27,7 +29,7 @@ static bool env(unsigned c,void*d){switch(c){
  case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:v1(((struct retro_core_options_intl*)d)->us);return true;
  case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:v2(d);return true;
  case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:v2(((struct retro_core_options_v2_intl*)d)->us);return true;
- case RETRO_ENVIRONMENT_GET_VARIABLE:{struct retro_variable*v=d;v->value=0;for(int i=0;i<nvars;i++)if(v->key&&!strcmp(V[i].k,v->key)){v->value=V[i].v;return true;}return false;}
+ case RETRO_ENVIRONMENT_GET_VARIABLE:{struct retro_variable*v=d;v->value=0;for(int o=1;o>=0;o--)for(int i=0;i<nvars;i++)if(V[i].o==o&&v->key&&!strcmp(V[i].k,v->key)){v->value=V[i].v;return true;}return false;}
  case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:*(bool*)d=false;return true;
  case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:{const struct retro_memory_map*m=d;nmaps++;free(MD);free(MA);MD=calloc(m->num_descriptors+1,sizeof*MD);MA=calloc(m->num_descriptors+1,sizeof*MA);
    for(unsigned i=0;i<m->num_descriptors;i++){MD[i]=m->descriptors[i];MA[i]=MD[i].addrspace?strdup(MD[i].addrspace):0;}M.num_descriptors=m->num_descriptors;return true;}
@@ -54,7 +56,7 @@ F(retro_set_environment)F(retro_set_video_refresh)F(retro_set_audio_sample)F(ret
  struct retro_system_info si={0};p_retro_get_system_info(&si);
  fprintf(O,"{\"ok\":true,\"stage\":\"info\",\"name\":");js(si.library_name);fprintf(O,",\"version\":");js(si.library_version);fprintf(O,",\"ext\":");js(si.valid_extensions);fprintf(O,",\"fullpath\":%d}\n",si.need_fullpath);
  p_retro_set_environment(env);
- for(int i=4;i<c;i++){char*e=strchr(v[i],'=');if(e){*e=0;addv(v[i],e+1);}}
+ for(int i=4;i<c;i++){char*e=strchr(v[i],'=');if(e){*e=0;addo(v[i],e+1,1);}}
  p_retro_init();p_retro_set_video_refresh(vid);p_retro_set_audio_sample(as);p_retro_set_audio_sample_batch(ab);p_retro_set_input_poll(ip);p_retro_set_input_state(is);fprintf(O,"{\"ok\":true,\"stage\":\"init\"}\n");
  bool ok;if(c>3&&strcmp(v[3],"-")){FILE*f=fopen(v[3],"rb");if(!f){fprintf(O,"{\"ok\":false,\"stage\":\"open\"}\n");return 4;}fseek(f,0,2);long z=ftell(f);rewind(f);void*b=malloc(z?z:1);if(fread(b,1,z,f)!=(size_t)z)return 4;fclose(f);
   struct retro_game_info g={v[3],si.need_fullpath?0:b,si.need_fullpath?0:(size_t)z,0};ok=p_retro_load_game(&g);}else ok=p_retro_load_game(0);
