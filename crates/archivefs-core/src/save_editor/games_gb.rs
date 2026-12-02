@@ -794,14 +794,9 @@ pub(super) static WARIO_LAND_3: Definition = Definition {
     },
     store: Store::Plain(0x8000),
     slots: Slots::Rule(SlotRule::files(1, 0x800, (0x380, 0x3F0)).marker(0x380, b"war3")),
-    // The second copy's checksum once it is alike again.
-    sums: Sums::Custom(|view, _| {
-        let mut sums = vec![wl3_sum(view, 0, 0x791)];
-        if view[0xB80..0xBF0] == view[0x380..0x3F0] {
-            sums.push(wl3_sum(view, 0x800, 0x793));
-        }
-        sums
-    }),
+    // The second copy keeps its own checksum, over its own bytes; every save
+    // the game wrote that was tried keeps both right.
+    sums: Sums::Custom(|view, _| vec![wl3_sum(view, 0, 0x791), wl3_sum(view, 0x800, 0x793)]),
     copies: Copies::Whole(0x800),
     sane: |view, _| {
         bcd_be(2).digits(view, 0x388)
@@ -957,7 +952,7 @@ pub(super) static POKEMON_GOLD_SILVER: Definition = Definition {
         platform: "Game Boy Color",
         notes: JOHTO_NOTES,
     },
-    store: Store::Plain(0x8000),
+    store: Store::Trailed(0x8000, GB_CLOCK),
     slots: johto_slots(&GOLD_SILVER),
     sums: Sums::Rule(&GOLD_SILVER_SUMS),
     copies: Copies::None,
@@ -1020,7 +1015,7 @@ pub(super) static POKEMON_CRYSTAL: Definition = Definition {
         platform: "Game Boy Color",
         notes: JOHTO_NOTES,
     },
-    store: Store::Plain(0x8000),
+    store: Store::Trailed(0x8000, GB_CLOCK),
     slots: johto_slots(&CRYSTAL),
     sums: Sums::Rule(&CRYSTAL_SUMS),
     copies: Copies::None,

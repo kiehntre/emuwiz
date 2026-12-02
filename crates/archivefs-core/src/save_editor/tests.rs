@@ -1615,9 +1615,9 @@ fn the_older_formats_share_their_layout_between_releases_and_refuse_others() {
             &["usa", "germany", "france", "loaded", "other"],
             &["japan", "yellow"],
         ),
-        (ruby(), &["usa", "germany", "loaded", "other"], &["japan"]),
+        (ruby(), &["usa", "germany", "loaded"], &["japan", "other"]),
         (emerald(), &["usa", "france", "loaded"], &["japan"]),
-        (firered(), &["usa", "france", "loaded", "other"], &["japan"]),
+        (firered(), &["usa", "france", "loaded"], &["japan", "other"]),
         (
             zelda(true),
             &["usa", "europe", "germany", "france", "canada"],
@@ -2699,4 +2699,131 @@ fn a_japanese_pokemon_save_is_not_read_as_crystal() {
         SaveDocument::open(fantasy_advance()).unwrap().info().id,
         "gba-final-fantasy-vi-advance"
     );
+}
+
+/// A save whose second copy is older than the main save: an edit leaves the
+/// copy alone, keeps both checksums right, and is not refused even when it
+/// makes the two alike again.
+#[test]
+fn wario_land_3_and_4_leave_an_older_copy_alone() {
+    let mut save = wl3();
+    put(&mut save, 0xB88, &[0x00, 0x05]);
+    let sum = save[0xB84..0xBF0]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    put(&mut save, 0x793, &sum.to_be_bytes());
+    let game = &games_gb::WARIO_LAND_3;
+    assert_eq!(game.probe(&save), Probe::Valid);
+    let mut edited = save.clone();
+    game.write(&mut edited, "file1.coins", &number(7)).unwrap();
+    game.repair(&save, &mut edited);
+    assert_eq!(game.probe(&edited), Probe::Valid);
+    assert_eq!(edited[0x800..0x1000], save[0x800..0x1000]);
+    // The edit that makes the main save the copy's twin is still allowed.
+    let mut document = open(save.clone()).unwrap();
+    document.set("file1.coins", &number(5)).unwrap();
+
+    let mut save = wl4();
+    put(&mut save, 0x320, &100u32.to_le_bytes());
+    let save = settle(&games_gba::WARIO_LAND_4, save);
+    let copy = save[0x300..0x4E0].to_vec();
+    let game = &games_gba::WARIO_LAND_4;
+    let mut edited = save.clone();
+    game.write(&mut edited, "file1.money", &number(4321))
+        .unwrap();
+    game.repair(&save, &mut edited);
+    assert_eq!(game.probe(&edited), Probe::Valid);
+    assert_eq!(edited[0x300..0x4E0], copy[..]);
+}
+
+#[test]
+fn wario_land_ii_picks_the_newest_section_that_the_game_would_load() {
+    let game = &games_gb::WARIO_LAND_II;
+    let coins = |save: &[u8]| {
+        let fields = game.fields(save);
+        fields
+            .iter()
+            .find(|f| f.id == "save.stage-coins")
+            .unwrap()
+            .value
+            .clone()
+    };
+    let edit = |save: &[u8], value: u64| {
+        let mut edited = save.to_vec();
+        game.write(&mut edited, "save.stage-coins", &number(value))
+            .unwrap();
+        game.repair(save, &mut edited);
+        assert_eq!(game.probe(&edited), Probe::Valid);
+        let mut settled = edited.clone();
+        wl2_settle(&mut settled);
+        assert_eq!(settled, edited, "every checksum the game reads is right");
+        edited
+    };
+    // A mirror that is newer than its kin is the save, and only it changes.
+    let mut save = wl2();
+    save[0xE00 + 7] = 9;
+    wl2_settle(&mut save);
+    assert_eq!(coins(&save), number(12));
+    let edited = edit(&save, 77);
+    assert_eq!(edited[0x400..0xE00], save[0x400..0xE00]);
+    // A count of FFFFFFFF is not a save: its mirror is read, and the section
+    // itself, no longer alike, is left alone.
+    let mut save = wl2();
+    save[0x604..0x608].fill(0xFF);
+    wl2_settle(&mut save);
+    assert_eq!(coins(&save), number(45));
+    let edited = edit(&save, 77);
+    assert_eq!(edited[0x600..0x800], save[0x600..0x800]);
+    assert_eq!(edited[0xC13], 0x77);
+    // Mirrors never written stay so.
+    let mut save = wl2();
+    save[0xC00..0x1000].fill(0);
+    wl2_settle(&mut save);
+    let edited = edit(&save, 77);
+    assert_eq!(edited[0xC00..0x1000], save[0xC00..0x1000]);
+    // A second edit in a row behaves as the first.
+    let once = edit(&wl2(), 300);
+    let twice = edit(&once, 301);
+    assert_eq!(twice[0x600..0x800], twice[0xC00..0xE00]);
+    assert_eq!(coins(&twice), number(301));
+}
+
+/// Emulators that keep the cartridge clock after the save (VBA, mGBA and
+/// others): the game's bytes are edited and the clock is kept byte for byte.
+#[test]
+fn a_pokemon_save_with_the_clock_after_it_keeps_the_clock() {
+    for (save, id) in [
+        (gold(), "gbc-pokemon-gold-silver"),
+        (crystal(), "gbc-pokemon-crystal"),
+    ] {
+        for extra in [0x2C, 0x30] {
+            let clock: Vec<u8> = (0..extra).map(|n| (n * 7 + 3) as u8).collect();
+            let mut file = save.clone();
+            file.extend_from_slice(&clock);
+            let mut document = open(file.clone()).unwrap();
+            assert_eq!(document.info().id, id);
+            document.set("file1.money", &number(123_456)).unwrap();
+            let edited = document.finished().unwrap().to_vec();
+            assert_eq!(edited.len(), file.len(), "{id} {extra:#x}");
+            assert_eq!(edited[0x8000..], clock[..], "{id} {extra:#x}");
+            assert_eq!(
+                edited[..0x8000],
+                {
+                    let mut plain = open(save.clone()).unwrap();
+                    plain.set("file1.money", &number(123_456)).unwrap();
+                    plain.finished().unwrap().to_vec()
+                }[..]
+            );
+            // The clock is not the editor's to change.
+            let mut document = open(file).unwrap();
+            assert!(
+                document.set_byte(0x8000 + 4, 0xAB).is_err(),
+                "{id} {extra:#x}"
+            );
+        }
+        // Data of a length no emulator is known to write is not guessed at.
+        let mut file = save.clone();
+        file.extend_from_slice(&[0; 0x10]);
+        assert!(SaveDocument::open(file).is_err(), "{id}");
+    }
 }

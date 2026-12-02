@@ -44,7 +44,7 @@ impl Support {
     pub fn label(self) -> &'static str {
         match self {
             Self::Verified => "tested",
-            Self::Loaded => "compatible, own saves not tested",
+            Self::Loaded => "tested in the game with another release's save",
             Self::SameLayout => "compatible layout, not tested in the game",
             Self::Untested => "not tested",
             Self::Unsupported => "not supported",
@@ -442,8 +442,9 @@ pub(super) fn standing(
             can_edit: true,
             values_known: true,
             text: format!(
-                "{}: it showed the edited values of another release's save, but no save of its \
-                 own was tested. Save an edited copy and try it in the game first.",
+                "{}: tested in the game: it showed the edited values of a save another release \
+                 wrote. No save of its own was tried. A backup is kept and the change can be \
+                 undone.",
                 release.name
             ),
         },

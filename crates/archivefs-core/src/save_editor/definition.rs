@@ -17,6 +17,9 @@ use std::ops::Range;
 pub(super) enum Store {
     /// The whole file, of exactly this size.
     Plain(usize),
+    /// The game's bytes, then possibly data an emulator keeps after them (one
+    /// of these lengths, such as a cartridge clock), which is left as it is.
+    Trailed(usize, &'static [usize]),
     /// Groups of eight bytes stored back to front (GBA EEPROM).
     Swapped8(usize),
     /// Nintendo 64 EEPROM: its own file, or the start of RetroArch's `.srm`.
@@ -26,6 +29,11 @@ pub(super) enum Store {
     /// Nintendo 64 flash memory, in either byte order.
     N64Flash,
 }
+
+/// The cartridge clock (MBC3) that VBA, VBA-M, mGBA, BGB and SameBoy add after
+/// the save: ten 32-bit registers, then the time as 32 or 64 bits. Gambatte and
+/// RetroArch's cores keep the clock in a file of its own.
+pub(super) const GB_CLOCK: &[usize] = &[0x2C, 0x30];
 
 /// RetroArch's combined Nintendo 64 save.
 const N64_SRM: usize = 0x4_8800;
@@ -108,6 +116,16 @@ impl Store {
         };
         match self {
             Self::Plain(size) => plain(size, Order::AsIs),
+            Self::Trailed(size, after) => {
+                if file_len != size && !after.iter().any(|extra| file_len == size + extra) {
+                    return Vec::new();
+                }
+                vec![Place {
+                    start: 0,
+                    len: size,
+                    order: Order::AsIs,
+                }]
+            }
             Self::Swapped8(size) => plain(size, Order::Swap8),
             Self::N64Eeprom => n64(&[0x200, 0x800], 0, 0x800, &[Order::AsIs]),
             Self::N64Sram => n64(&[0x8000], 0x2_0800, 0x8000, &[Order::AsIs, Order::Swap4]),
@@ -853,8 +871,9 @@ impl SaveFormat for Definition {
                 for copy in copies {
                     view.copy_within(copy.from, copy.to);
                 }
-                // A copy whose checksum is kept apart (in a table) gets it
-                // now that its bytes are the slot's again.
+                // Checksums a custom rule takes from the copies (as Wario
+                // Land II's mirrors do) are put again now that they are the
+                // slot's bytes again.
                 for sum in self.sums.of(&view, slot) {
                     put(&mut view, sum.at, &sum.expected);
                 }
