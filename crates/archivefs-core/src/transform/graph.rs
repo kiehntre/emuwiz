@@ -16,9 +16,9 @@
 //! - Analyses report cycles, ambiguous ownership (a member claimed by more
 //!   than one set), duplicate references and missing components.
 //!
-//! Not modelled in this slice (reported as unknown in previews, never as
-//! "no dependency"): saves, patch provenance, per-game emulator
-//! configuration and external launcher/playlist references.
+//! Not in this graph: saves RetroArch keeps by file name (the planner looks
+//! for them, `plan`), patch provenance, per-game emulator configuration and
+//! external launcher/playlist references (previews say so).
 //!
 //! [`Unknown`]: Verification::Unknown
 
@@ -320,7 +320,7 @@ pub fn build_directory(dir: &Path) -> Result<MediaGraph, String> {
     Ok(graph)
 }
 
-/// Whether a single file may be relocated on its own, and why not.
+/// Whether these files may be relocated together, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub blockers: Vec<String>,
@@ -331,30 +331,36 @@ pub struct Verdict {
     pub unknowns: usize,
 }
 
-/// Filesystem-only verdict for relocating `source` alone. Re-run at apply.
-pub fn relocation_verdict(source: &Path) -> Verdict {
+/// The names a sheet that is not a complete set still refers to, or `None`
+/// when its text cannot be read, is not plain text or names nothing (then
+/// what it needs is unknown).
+fn mentioned(descriptor: &Path) -> Option<Vec<String>> {
+    use crate::dat::rom_organisation::disc_sets;
+    let kind = disc_sets::sheet_kind(descriptor)?;
+    let names = disc_sets::read_references(descriptor, kind).ok()?;
+    let unreadable = |n: &String| n.contains(['\0', char::REPLACEMENT_CHARACTER]);
+    (!names.is_empty() && !names.iter().any(unreadable)).then_some(names)
+}
+
+/// Filesystem-only verdict for relocating exactly `moving` (all in one
+/// folder) together: everything one of them names or is named by must be
+/// among them. Re-run at apply.
+pub fn relocation_verdict(moving: &[&Path]) -> Verdict {
     let mut blockers = Vec::new();
     let mut notes = Vec::new();
-    let Some(dir) = source.parent() else {
-        return Verdict {
-            blockers: vec!["the file has no folder".into()],
-            notes,
-            digest: String::new(),
-            edges: 0,
-            unknowns: 0,
-        };
+    let refuse = |why: String| Verdict {
+        blockers: vec![why],
+        notes: Vec::new(),
+        digest: String::new(),
+        edges: 0,
+        unknowns: 0,
+    };
+    let Some(dir) = moving.first().and_then(|p| p.parent()) else {
+        return refuse("the file has no folder".into());
     };
     let graph = match build_directory(dir) {
         Ok(g) => g,
-        Err(why) => {
-            return Verdict {
-                blockers: vec![why],
-                notes,
-                digest: String::new(),
-                edges: 0,
-                unknowns: 0,
-            };
-        }
+        Err(why) => return refuse(why),
     };
     let name = |i: usize| {
         graph.nodes[i]
@@ -363,45 +369,78 @@ pub fn relocation_verdict(source: &Path) -> Verdict {
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     };
-    if is_descriptor(source) {
-        blockers.push(
-            "this file is a set descriptor (CUE/GDI/M3U); its tracks or discs depend on it, and moving it alone would break the set"
-                .into(),
-        );
-    }
-    if let Some(node) = graph.lookup(source) {
-        for e in graph.inbound(node) {
+    let moves = |i: usize| {
+        graph.nodes[i]
+            .path
+            .as_deref()
+            .is_some_and(|p| moving.contains(&p))
+    };
+    let cycles = graph.cycles();
+    let ambiguous = graph.ambiguous_owners();
+    for source in moving {
+        let shown = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(node) = graph.lookup(source) else {
+            if is_descriptor(source) {
+                blockers.push(format!(
+                    "{shown} is a set descriptor (CUE/GDI/M3U) whose files could not be established"
+                ));
+            }
+            continue;
+        };
+        for e in graph.inbound(node).filter(|e| !moves(e.from)) {
             blockers.push(format!(
-                "this file is named by {}; it must move with that set",
+                "{shown} is named by {}; it must move with that set",
                 name(e.from)
             ));
         }
-        for e in graph.outbound(node) {
+        for e in graph.outbound(node).filter(|e| !moves(e.to)) {
             blockers.push(format!(
-                "this file names {}; it must move with it",
+                "{shown} is a set descriptor that names {}; it must move with it",
                 name(e.to)
             ));
         }
-        for (owner, members) in graph
-            .ambiguous_owners()
-            .into_iter()
-            .filter(|(m, _)| *m == node)
-        {
-            let _ = owner;
+        for (_, owners) in ambiguous.iter().filter(|(m, _)| *m == node) {
             blockers.push(format!(
-                "this file is claimed by {} sets; ownership is ambiguous",
-                members.len()
+                "{shown} is claimed by {} sets; ownership is ambiguous",
+                owners.len()
             ));
         }
-        if graph.cycles().iter().any(|c| c.contains(&node)) {
-            blockers.push("this file is part of a descriptor cycle".into());
+        if cycles.iter().any(|c| c.contains(&node)) {
+            blockers.push(format!("{shown} is part of a descriptor cycle"));
         }
     }
     for (d, why) in &graph.unknowns {
-        blockers.push(format!(
-            "{} could not be read ({why}); whether it uses this file is unknown, so the move is refused",
-            name(*d)
-        ));
+        // An incomplete sheet (a missing track, say) whose own text names
+        // none of these files has nothing to do with them. One that cannot
+        // be read, or that names one of them, blocks.
+        let unrelated = !moves(*d)
+            && graph.nodes[*d]
+                .path
+                .as_deref()
+                .and_then(mentioned)
+                .is_some_and(|names| {
+                    !names.iter().any(|n| {
+                        let leaf = n.rsplit(['/', '\\']).next().unwrap_or(n);
+                        moving.iter().any(|m| {
+                            m.file_name()
+                                .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(leaf))
+                        })
+                    })
+                });
+        if unrelated {
+            notes.push(format!(
+                "{} is not a complete set ({why}), but it names none of these files",
+                name(*d)
+            ));
+        } else {
+            blockers.push(format!(
+                "{} could not be read ({why}); whether it uses this file is unknown, so the move is refused",
+                name(*d)
+            ));
+        }
     }
     if !graph.duplicate_references.is_empty() {
         notes.push(format!(
@@ -409,11 +448,6 @@ pub fn relocation_verdict(source: &Path) -> Verdict {
             graph.duplicate_references.len()
         ));
     }
-    notes.push(
-        "saves, patch provenance, per-game emulator settings and launcher playlists are not modelled; \
-         any of them that name this file by path will need updating separately"
-            .into(),
-    );
     Verdict {
         blockers,
         notes,

@@ -21,157 +21,260 @@ pub(crate) fn plain_absolute(path: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// (steps, point of no return, retained original) of a relocation.
+/// One file of a plan, as the step sequence sees it.
+#[derive(Clone)]
+pub(crate) struct Moving {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    /// Whether the library has a row to move with it.
+    pub bound: bool,
+    /// Release plans: whether this file's kept original is removed.
+    pub released: bool,
+}
+
+pub(crate) fn moving(plan: &Plan) -> Vec<Moving> {
+    plan.members()
+        .map(|m| Moving {
+            source: m.source_path.clone(),
+            destination: m.destination_path.clone(),
+            bound: m.catalogue_binding.is_some(),
+            released: m.published_identity.is_some(),
+        })
+        .collect()
+}
+
+/// The private file name of member `index` in a staging, retention or
+/// discard folder.
+fn payload(index: usize) -> String {
+    match index {
+        0 => "payload".into(),
+        i => format!("payload-{i}"),
+    }
+}
+
+/// The folder every member leaves and the folder every member enters.
+fn folders(members: &[Moving]) -> Result<(PathBuf, PathBuf), String> {
+    let lead = members.first().ok_or("the plan has no file")?;
+    Ok((
+        lead.source
+            .parent()
+            .ok_or("the source has no folder")?
+            .to_path_buf(),
+        lead.destination
+            .parent()
+            .ok_or("the destination has no folder")?
+            .to_path_buf(),
+    ))
+}
+
+fn commits(members: &[Moving], reverse: bool) -> impl Iterator<Item = Step> + '_ {
+    members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.bound)
+        .map(move |(member, _)| Step::CommitCatalogue { reverse, member })
+}
+
+/// Every step, the point of no return, and where each original is kept.
+type Steps = (Vec<Step>, usize, Vec<Option<PathBuf>>);
+
+/// (steps, point of no return, retained originals by member) of a
+/// relocation. Every copy is verified and published before the first
+/// catalogue commit, and every commit happens before the first original is
+/// retired, so on two drives the library never names a missing file.
 pub(crate) fn forward(
     strategy: Strategy,
-    source: &Path,
-    destination: &Path,
+    members: &[Moving],
     sroot: &Path,
     droot: &Path,
     txn_id: &str,
-) -> Result<(Vec<Step>, usize, Option<PathBuf>), String> {
-    let source_parent = source.parent().ok_or("the source has no folder")?;
-    let destination_dir = destination
-        .parent()
-        .ok_or("the destination has no folder")?;
+) -> Result<Steps, String> {
+    let (source_parent, destination_dir) = folders(members)?;
+    let mut steps = vec![Step::CheckPreconditions];
     Ok(match strategy {
-        Strategy::AtomicRename => (
-            vec![
-                Step::CheckPreconditions,
-                Step::Rename {
-                    from: source.into(),
-                    to: destination.into(),
-                    roots: vec![sroot.into(), droot.into()],
-                    expect: Expect::Original,
-                },
-                Step::CommitCatalogue { reverse: false },
-                Step::FinalVerify,
-            ],
-            2,
-            None,
-        ),
+        Strategy::AtomicRename => {
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: m.source.clone(),
+                to: m.destination.clone(),
+                roots: vec![sroot.into(), droot.into()],
+                expect: Expect::Original,
+                member,
+            }));
+            steps.extend(commits(members, false));
+            let pnr = steps.len() - 1;
+            steps.push(Step::FinalVerify);
+            (steps, pnr, vec![None; members.len()])
+        }
         Strategy::CopyVerifyRetire => {
             let staging = destination_dir.join(format!(".emuwiz-transform-{txn_id}"));
-            let staged = staging.join("payload");
             let retired_dir = source_parent.join(format!(".emuwiz-retired-{txn_id}"));
-            let retired = retired_dir.join("payload");
-            (
-                vec![
-                    Step::CheckPreconditions,
-                    Step::CreatePrivateDir {
-                        dir: staging.clone(),
-                        root: droot.into(),
-                    },
-                    Step::CreatePrivateDir {
-                        dir: retired_dir,
-                        root: sroot.into(),
-                    },
-                    Step::CopyToStaging {
-                        staged: staged.clone(),
-                    },
-                    Step::VerifyStaged {
-                        staged: staged.clone(),
-                    },
-                    Step::Rename {
-                        from: staged,
-                        to: destination.into(),
-                        roots: vec![droot.into()],
-                        expect: Expect::Staged,
-                    },
-                    Step::CommitCatalogue { reverse: false },
-                    Step::Rename {
-                        from: source.into(),
-                        to: retired.clone(),
-                        roots: vec![sroot.into()],
-                        expect: Expect::Original,
-                    },
-                    Step::RemovePrivateDir {
-                        dir: staging,
-                        root: droot.into(),
-                    },
-                    Step::FinalVerify,
-                ],
-                7,
-                Some(retired),
-            )
+            let retired: Vec<PathBuf> = (0..members.len())
+                .map(|i| retired_dir.join(payload(i)))
+                .collect();
+            steps.push(Step::CreatePrivateDir {
+                dir: staging.clone(),
+                root: droot.into(),
+            });
+            steps.push(Step::CreatePrivateDir {
+                dir: retired_dir,
+                root: sroot.into(),
+            });
+            for member in 0..members.len() {
+                let staged = staging.join(payload(member));
+                steps.push(Step::CopyToStaging {
+                    staged: staged.clone(),
+                    member,
+                });
+                steps.push(Step::VerifyStaged { staged, member });
+            }
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: staging.join(payload(member)),
+                to: m.destination.clone(),
+                roots: vec![droot.into()],
+                expect: Expect::Staged,
+                member,
+            }));
+            steps.extend(commits(members, false));
+            let pnr = steps.len();
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: m.source.clone(),
+                to: retired[member].clone(),
+                roots: vec![sroot.into()],
+                expect: Expect::Original,
+                member,
+            }));
+            steps.push(Step::RemovePrivateDir {
+                dir: staging,
+                root: droot.into(),
+            });
+            steps.push(Step::FinalVerify);
+            (steps, pnr, retired.into_iter().map(Some).collect())
         }
     })
 }
 
 /// (steps, point of no return) of the Undo of a relocation; `retired` is
-/// the relocation's retained original.
+/// the relocation's retained original of each member.
 pub(crate) fn undo(
     strategy: Strategy,
-    source: &Path,
-    destination: &Path,
-    retired: Option<&Path>,
+    members: &[Moving],
+    retired: &[Option<PathBuf>],
     sroot: &Path,
     droot: &Path,
     undo_id: &str,
 ) -> Result<(Vec<Step>, usize), String> {
+    let (_, dest_parent) = folders(members)?;
+    let mut steps = vec![Step::CheckPreconditions];
     Ok(match strategy {
-        Strategy::AtomicRename => (
-            vec![
-                Step::CheckPreconditions,
-                Step::Rename {
-                    from: destination.into(),
-                    to: source.into(),
-                    roots: vec![sroot.into(), droot.into()],
-                    expect: Expect::Published,
-                },
-                Step::CommitCatalogue { reverse: true },
-                Step::FinalVerify,
-            ],
-            2,
-        ),
+        Strategy::AtomicRename => {
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: m.destination.clone(),
+                to: m.source.clone(),
+                roots: vec![sroot.into(), droot.into()],
+                expect: Expect::Published,
+                member,
+            }));
+            steps.extend(commits(members, true));
+            let pnr = steps.len() - 1;
+            steps.push(Step::FinalVerify);
+            (steps, pnr)
+        }
         Strategy::CopyVerifyRetire => {
-            let retired = retired.ok_or("the relocation recorded no retained original")?;
-            let retired_dir = retired
+            let retired: Vec<&PathBuf> = retired
+                .iter()
+                .map(|r| {
+                    r.as_ref()
+                        .ok_or("the relocation recorded no retained original")
+                })
+                .collect::<Result<_, _>>()?;
+            if retired.len() != members.len() {
+                return Err("the relocation recorded too few retained originals".into());
+            }
+            let retired_dir = retired[0]
                 .parent()
                 .ok_or("invalid retained path")?
                 .to_path_buf();
-            let dest_parent = destination.parent().ok_or("invalid destination")?;
             let private = dest_parent.join(format!(".emuwiz-transform-{undo_id}"));
-            let duplicate = private.join("payload");
-            (
-                vec![
-                    Step::CheckPreconditions,
-                    Step::Rename {
-                        from: retired.into(),
-                        to: source.into(),
-                        roots: vec![sroot.into()],
-                        expect: Expect::Original,
-                    },
-                    Step::CommitCatalogue { reverse: true },
-                    Step::CreatePrivateDir {
-                        dir: private.clone(),
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: retired[member].clone(),
+                to: m.source.clone(),
+                roots: vec![sroot.into()],
+                expect: Expect::Original,
+                member,
+            }));
+            steps.extend(commits(members, true));
+            steps.push(Step::CreatePrivateDir {
+                dir: private.clone(),
+                root: droot.into(),
+            });
+            steps.extend(members.iter().enumerate().map(|(member, m)| Step::Rename {
+                from: m.destination.clone(),
+                to: private.join(payload(member)),
+                roots: vec![droot.into()],
+                expect: Expect::Published,
+                member,
+            }));
+            let pnr = steps.len();
+            steps.extend(
+                members
+                    .iter()
+                    .enumerate()
+                    .map(|(member, m)| Step::DiscardDuplicate {
+                        path: private.join(payload(member)),
+                        keeper: m.source.clone(),
                         root: droot.into(),
-                    },
-                    Step::Rename {
-                        from: destination.into(),
-                        to: duplicate.clone(),
-                        roots: vec![droot.into()],
-                        expect: Expect::Published,
-                    },
-                    Step::DiscardDuplicate {
-                        path: duplicate,
-                        keeper: source.into(),
-                        root: droot.into(),
-                    },
-                    Step::RemovePrivateDir {
-                        dir: private,
-                        root: droot.into(),
-                    },
-                    Step::RemovePrivateDir {
-                        dir: retired_dir,
-                        root: sroot.into(),
-                    },
-                    Step::FinalVerify,
-                ],
-                5,
-            )
+                        member,
+                    }),
+            );
+            steps.push(Step::RemovePrivateDir {
+                dir: private,
+                root: droot.into(),
+            });
+            steps.push(Step::RemovePrivateDir {
+                dir: retired_dir,
+                root: sroot.into(),
+            });
+            steps.push(Step::FinalVerify);
+            (steps, pnr)
         }
     })
+}
+
+/// (steps, point of no return) of removing the originals a move kept.
+pub(crate) fn release(
+    members: &[Moving],
+    retired: &[Option<PathBuf>],
+    sroot: &Path,
+) -> Result<(Vec<Step>, usize), String> {
+    let mut steps = vec![Step::CheckPreconditions];
+    let pnr = steps.len();
+    for (member, m) in members.iter().enumerate().filter(|(_, m)| m.released) {
+        let path = retired
+            .get(member)
+            .and_then(Option::as_ref)
+            .ok_or("the move kept no original")?;
+        steps.push(Step::DiscardDuplicate {
+            path: path.clone(),
+            keeper: m.destination.clone(),
+            root: sroot.into(),
+            member,
+        });
+    }
+    if steps.len() == pnr {
+        return Err("there is no original to remove".into());
+    }
+    if members.iter().all(|m| m.released) {
+        let dir = retired[0]
+            .as_ref()
+            .and_then(|p| p.parent())
+            .ok_or("the move kept no original")?;
+        steps.push(Step::RemovePrivateDir {
+            dir: dir.into(),
+            root: sroot.into(),
+        });
+    }
+    steps.push(Step::FinalVerify);
+    Ok((steps, pnr))
 }
 
 /// Refuses a plan whose shape is not exactly what its own identity fields
@@ -185,7 +288,7 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), String> {
     };
     let ids_ok = super::journal::valid_txn_id(&plan.txn_id)
         && match &plan.kind {
-            PlanKind::Undo { of_txn, .. } => {
+            PlanKind::Undo { of_txn, .. } | PlanKind::Release { of_txn, .. } => {
                 super::journal::valid_txn_id(of_txn) && of_txn != &plan.txn_id
             }
             PlanKind::Relocate => true,
@@ -194,35 +297,66 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), String> {
         return refuse("a transaction id is malformed");
     }
     let (sroot, droot) = (&plan.source_root.path, &plan.destination_root.path);
-    for (path, root) in [(&plan.source_path, sroot), (&plan.destination_path, droot)] {
-        if !plain_absolute(path) || !plain_absolute(root) {
-            return refuse("a path is not a plain absolute path");
+    let members = moving(plan);
+    let parents = folders(&members)?;
+    for (i, m) in members.iter().enumerate() {
+        for (path, root) in [(&m.source, sroot), (&m.destination, droot)] {
+            if !plain_absolute(path) || !plain_absolute(root) {
+                return refuse("a path is not a plain absolute path");
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                return refuse("a game path lies outside its library root");
+            };
+            if rel.components().count() < 1 || path.file_name().is_none() {
+                return refuse("a game path names no file in its root");
+            }
         }
-        let Ok(rel) = path.strip_prefix(root) else {
-            return refuse("a game path lies outside its library root");
-        };
-        if rel.components().count() < 1 || path.file_name().is_none() {
-            return refuse("a game path names no file in its root");
+        // A released game may have been moved or renamed since, even back to
+        // where it was; nothing is renamed by a release.
+        if matches!(plan.kind, PlanKind::Release { .. }) {
+            if members[..i].iter().any(|o| {
+                o.source == m.source || (o.released && m.released && o.destination == m.destination)
+            }) || m.source.parent() != Some(parents.0.as_path())
+            {
+                return refuse("it names one file twice, or files of different folders");
+            }
+            continue;
+        }
+        if m.source == m.destination {
+            return refuse("the source and destination are the same");
+        }
+        if m.source.parent() != Some(parents.0.as_path())
+            || m.destination.parent() != Some(parents.1.as_path())
+            || m.source.file_name() != m.destination.file_name()
+        {
+            return refuse("its files do not all move between the same two folders, unrenamed");
+        }
+        if members[..i].iter().any(|other| other.source == m.source) {
+            return refuse("it names one file twice");
         }
     }
-    if plan.source_path == plan.destination_path {
-        return refuse("the source and destination are the same");
-    }
-    let (sp, dp) = (&plan.source_path, &plan.destination_path);
     let (steps, pnr, retired) = match &plan.kind {
-        PlanKind::Relocate => forward(plan.strategy, sp, dp, sroot, droot, &plan.txn_id)?,
+        PlanKind::Relocate => forward(plan.strategy, &members, sroot, droot, &plan.txn_id)?,
         PlanKind::Undo { of_txn, .. } => {
-            // The retained original is exactly where that relocation put it.
-            let retired = forward(plan.strategy, sp, dp, sroot, droot, of_txn)?.2;
+            // The retained originals are exactly where that relocation put
+            // them.
+            let retired = forward(plan.strategy, &members, sroot, droot, of_txn)?.2;
             let (s, p) = undo(
                 plan.strategy,
-                sp,
-                dp,
-                retired.as_deref(),
+                &members,
+                &retired,
                 sroot,
                 droot,
                 &plan.txn_id,
             )?;
+            (s, p, retired)
+        }
+        PlanKind::Release { of_txn, .. } => {
+            if plan.strategy != Strategy::CopyVerifyRetire {
+                return refuse("only a move between drives keeps originals");
+            }
+            let retired = forward(plan.strategy, &members, sroot, droot, of_txn)?.2;
+            let (s, p) = release(&members, &retired, sroot)?;
             (s, p, retired)
         }
     };
@@ -232,7 +366,7 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), String> {
     if plan.point_of_no_return != pnr {
         return refuse("its point of no return differs");
     }
-    if plan.retired_path != retired {
+    if plan.members().map(|m| m.retired_path.cloned()).ne(retired) {
         return refuse("its retained-original path differs");
     }
     Ok(())
