@@ -403,25 +403,37 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
     library
         .games
         .iter()
-        .map(|game| GameInput {
-            id: game.archive.id,
-            file_stem: game
-                .archive
-                .absolute_path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: game.archive.absolute_path.clone(),
-            platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
-            missing: game.not_here().is_some(),
-            unavailable: game.unavailable(),
-            size: game.archive.size_bytes,
-            virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
-            verified: sources
-                .verified
-                .get(&game.archive.id)
-                .cloned()
-                .unwrap_or_default(),
+        .map(|game| {
+            use archivefs_core::game_identity_view::{GameIdentityView, RELEASE_SERIAL_KINDS};
+            // Finished-scan report only: the same rule as Save Manager.
+            let view = GameIdentityView::build(
+                game.archive.identity_report.as_ref(),
+                !game.inspection_incomplete,
+                &[],
+                &[],
+            );
+            GameInput {
+                id: game.archive.id,
+                file_stem: game
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: game.archive.absolute_path.clone(),
+                platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
+                missing: game.not_here().is_some(),
+                unavailable: game.unavailable(),
+                size: game.archive.size_bytes,
+                virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
+                verified: sources
+                    .verified
+                    .get(&game.archive.id)
+                    .cloned()
+                    .unwrap_or_default(),
+                verified_serials: view.verified_values(RELEASE_SERIAL_KINDS),
+                release_qualifiers: view.release_qualifiers(),
+            }
         })
         .collect()
 }
@@ -551,7 +563,7 @@ fn build(
 fn apply_session(index: &mut EditionIndex, session: &HashSet<i64>) {
     for game in session {
         if let Some(at) = index.work_index(*game)
-            && index.works[at].kind == WorkKind::Suggested
+            && index.works[at].kind.session_choice_only()
         {
             // A version whose files went missing is never the one shown.
             let work = &index.works[at];
@@ -680,6 +692,8 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         "Chosen · "
     } else if work.kind == WorkKind::Suggested {
         "Suggested · "
+    } else if work.kind == WorkKind::SameSerial {
+        "Same serial · "
     } else if work.by_name() > 0 {
         "Some by name · "
     } else {
@@ -817,6 +831,9 @@ fn evidence_text(evidence: FileEvidence) -> &'static str {
     match evidence {
         FileEvidence::Verified => "Verified against its catalogue",
         FileEvidence::ArcadeSet => "Arcade set audit (contents not verified)",
+        FileEvidence::SameSerial => {
+            "Same serial read from the file itself as another file (contents not compared)"
+        }
         FileEvidence::SuggestedName => "Grouped by name only",
         FileEvidence::SuspectedCopy => "Same name as another file (contents not compared)",
         FileEvidence::SameNameAndSize => {
@@ -855,6 +872,7 @@ fn group_text(work: &Work, evidence: &Evidence) -> String {
                 "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
             )
         }
+        (WorkKind::SameSerial, _) => "One release: each file here reads the same serial from its own content. No catalogue lists it, and the contents were not compared.".into(),
         _ if work
             .editions
             .iter()
@@ -1232,7 +1250,7 @@ impl App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let can = match work.kind {
-                            WorkKind::Suggested => Ok(()),
+                            kind if kind.session_choice_only() => Ok(()),
                             _ => preferences::pin_for(work, at).map(|_| ()),
                         };
                         if edition.playability != Playability::Unavailable
@@ -1245,8 +1263,8 @@ impl App {
                             );
                             let button = match can {
                                 Err(why) => button.on_disabled_hover_text(why),
-                                Ok(()) if work.kind == WorkKind::Suggested => button
-                                    .on_hover_text("Until you close EmuWiz: suggested groups are not saved"),
+                                Ok(()) if work.kind.session_choice_only() => button
+                                    .on_hover_text("Until you close EmuWiz: this group's choice is not saved"),
                                 Ok(()) => button,
                             };
                             if button.clicked() {
@@ -1316,7 +1334,7 @@ impl App {
                 Ok((work, edition)) => {
                     self.one_per_game.change_pin(work, Some(edition), ui.ctx());
                 }
-                Err(_) if work.kind == WorkKind::Suggested => {
+                Err(_) if work.kind.session_choice_only() => {
                     let game = work.editions[at].first_game();
                     self.one_per_game
                         .change_session(work_at, Some(game), ui.ctx());
