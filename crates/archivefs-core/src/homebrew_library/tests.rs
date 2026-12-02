@@ -320,6 +320,19 @@ fn a_changed_game_is_left_alone() {
 }
 
 #[test]
+fn a_game_folder_swapped_for_a_link_is_left_alone() {
+    let w = world(synthetic_media::nes_ines());
+    let path = w.import().unwrap().receipt.path;
+    let folder = path.parent().unwrap().to_path_buf();
+    let elsewhere = w._dir.path().join("elsewhere");
+    fs::rename(&folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    assert!(remove(&w.paths, &w.target, &path).is_err());
+    let outside = elsewhere.join(path.file_name().unwrap());
+    assert_eq!(fs::read(outside).unwrap(), synthetic_media::nes_ines());
+}
+
+#[test]
 fn a_missing_picture_does_not_stop_the_game() {
     let mut w = world(synthetic_media::nes_ines());
     w.site.0.retain(|url, _| !url.ends_with(".png"));

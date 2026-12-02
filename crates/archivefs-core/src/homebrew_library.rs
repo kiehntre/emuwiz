@@ -256,7 +256,10 @@ pub fn remove(
     if listed == Some(false) {
         return Err("Your Homebrew game folder is turned off in Sources. Turn it on first.".into());
     }
+    // As at import: no folder on the way may be a link to somewhere else.
+    let folder = path.parent().unwrap_or(path);
     if !path.starts_with(paths.games())
+        || fs::canonicalize(folder).ok().as_deref() != Some(folder)
         || !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
     {
         return Err("The game's file is not where EmuWiz saved it.".into());
@@ -265,6 +268,9 @@ pub fn remove(
         return Err("The file has changed since EmuWiz saved it, so it was left alone.".into());
     }
     fs::create_dir_all(paths.removed()).map_err(|e| e.to_string())?;
+    if fs::canonicalize(paths.removed()).ok() != Some(paths.removed()) {
+        return Err("The removed-games folder is not a plain folder.".into());
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let kept = (0..1000)
         .map(|n| {
