@@ -63,6 +63,11 @@ pub struct RommVerifiedContent {
     /// The database's `data_version` when `paths` and the catalogues were
     /// read.
     data_version: i64,
+    /// The DAT sources configuration and every catalogue file read so far,
+    /// as they were when read. Catalogues live outside the database, so a
+    /// catalogue disabled, replaced or added changes this, not
+    /// `data_version`.
+    catalogue_stamp: Vec<FileStamp>,
     /// Counts the times the library changed under this matcher.
     revision: u64,
 }
@@ -101,25 +106,50 @@ impl RommVerifiedContent {
             catalogues: HashMap::new(),
             catalogues_read: HashSet::new(),
             data_version,
+            catalogue_stamp: Vec::new(),
             revision: 0,
+        })
+        .map(|mut content| {
+            content.catalogue_stamp = content.catalogue_stamp_now();
+            content
         })
     }
 
-    /// Notices a library changed since the last call (a game verified,
-    /// rescanned, added or removed) and rereads what was read from it. The
-    /// number returned changes exactly when that happened, so a holder of
-    /// earlier answers knows to forget them.
+    /// Notices a library or catalogue change since the last call (a game
+    /// verified, rescanned, added or removed; a catalogue enabled, disabled
+    /// or replaced) and rereads what was read from it. The number returned
+    /// changes exactly when that happened, so a holder of earlier answers
+    /// knows to forget them.
     pub fn revision(&mut self) -> crate::Result<u64> {
         let now = self.database.data_version()?;
-        if now != self.data_version {
+        let catalogue_stamp = self.catalogue_stamp_now();
+        if now != self.data_version || catalogue_stamp != self.catalogue_stamp {
             self.paths = self.database.archive_path_lookup()?;
-            // A changed library often comes with changed catalogues.
             self.catalogues.clear();
             self.catalogues_read.clear();
             self.data_version = now;
+            self.catalogue_stamp = self.catalogue_stamp_now();
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(self.revision)
+    }
+
+    /// The configuration file and the catalogue files read so far, as they
+    /// are now.
+    fn catalogue_stamp_now(&self) -> Vec<FileStamp> {
+        let mut paths: Vec<&Path> = self
+            .dat_sources_config
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        paths.extend(
+            self.catalogues
+                .values()
+                .map(|catalogue| catalogue.path.as_path()),
+        );
+        paths.sort_unstable();
+        paths.dedup();
+        paths.into_iter().map(FileStamp::of).collect()
     }
 
     /// Looks one library file up by its verified content.
@@ -175,6 +205,24 @@ impl RommVerifiedContent {
                 .extend(load_configured_catalogues_among(config, Some(&unread)));
         }
         self.catalogues_read.extend(unread);
+        self.catalogue_stamp = self.catalogue_stamp_now();
+    }
+}
+
+/// A file as it stands: its path, and its identity, size and modification
+/// time when it exists. Any replacement or rewrite changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    seen: Option<crate::identity_source::hashing::FileFingerprint>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            seen: crate::identity_source::hashing::FileFingerprint::observe(path),
+        }
     }
 }
 

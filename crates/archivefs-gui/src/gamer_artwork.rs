@@ -1142,14 +1142,8 @@ pub(crate) struct RommCoverSource {
     /// this game was verified to have. `None` when the library database could
     /// not be opened.
     content: Option<archivefs_core::identity_source::romm::verified_content::RommVerifiedContent>,
-    /// Content answers already worked out, so a row asks once per library
-    /// state. Forgotten whenever the library changes (a game verified,
-    /// rescanned or added), so a game browsed before it was verified gets its
-    /// cover once it is.
-    by_content:
-        HashMap<PathBuf, Option<archivefs_core::identity_source::model::ExternalIdentityRecord>>,
-    /// The library revision `by_content` was worked out at.
-    by_content_revision: u64,
+    /// Content answers already worked out.
+    by_content: ContentAnswers,
     artwork: archivefs_core::identity_source::artwork::ArtworkCache,
     /// Validated lazily and at most once. A failure here degrades the list to
     /// cache-only rather than disabling it: covers already on disk still draw.
@@ -1213,6 +1207,48 @@ fn normalized_selected_path(path: &Path) -> PathBuf {
     normalized
 }
 
+type FileSeen = Option<archivefs_core::identity_source::hashing::FileFingerprint>;
+type CoverRecord = archivefs_core::identity_source::model::ExternalIdentityRecord;
+
+/// Content answers already worked out, each with the file as it was then, so
+/// a row asks once per library and file state. Forgotten whenever the
+/// library or a catalogue changes (a game verified, rescanned or added), and
+/// never reused for a file replaced or rewritten since.
+#[derive(Default)]
+struct ContentAnswers {
+    revision: u64,
+    answers: HashMap<PathBuf, (FileSeen, Option<CoverRecord>)>,
+}
+
+impl ContentAnswers {
+    /// The remembered answer for `path` at this library `revision` and with
+    /// the file as `file` sees it, or else `find`'s, remembered.
+    fn answer(
+        &mut self,
+        revision: u64,
+        path: PathBuf,
+        file: FileSeen,
+        find: impl FnOnce() -> Option<CoverRecord>,
+    ) -> Option<CoverRecord> {
+        if revision != self.revision {
+            self.answers.clear();
+            self.revision = revision;
+        }
+        if let Some((seen, known)) = self.answers.get(&path)
+            && *seen == file
+        {
+            return known.clone();
+        }
+        let record = find();
+        self.answers.insert(path, (file, record.clone()));
+        record
+    }
+
+    fn clear(&mut self) {
+        self.answers.clear();
+    }
+}
+
 impl RommCoverSource {
     /// RomM's record for this exact file, or else the single RomM game
     /// holding this verified game's content. Duplicates in RomM supply
@@ -1227,19 +1263,15 @@ impl RommCoverSource {
         }
         let content = self.content.as_mut()?;
         let revision = content.revision().ok()?;
-        if revision != self.by_content_revision {
-            self.by_content.clear();
-            self.by_content_revision = revision;
-        }
-        if let Some(known) = self.by_content.get(&key) {
-            return known.clone();
-        }
-        let record = content
-            .find(local_path)
-            .ok()
-            .and_then(|found| found.single_record().cloned());
-        self.by_content.insert(key, record.clone());
-        record
+        // The answer belongs to the file as it was: a file replaced or
+        // rewritten without a library change is looked up again.
+        let file = archivefs_core::identity_source::hashing::FileFingerprint::observe(local_path);
+        self.by_content.answer(revision, key, file, || {
+            content
+                .find(local_path)
+                .ok()
+                .and_then(|found| found.single_record().cloned())
+        })
     }
 
     fn delivery(&mut self, generation: u64, local_path: &Path) -> Option<MediaDeliveryUpdate> {
@@ -1311,8 +1343,7 @@ impl RommCoverSource {
             server_id,
             by_path: index_by_path(&cache),
             content: crate::game_metadata::open_verified_content(&cache),
-            by_content: HashMap::new(),
-            by_content_revision: 0,
+            by_content: ContentAnswers::default(),
             artwork: ArtworkCache::new(&identity_root, IdentityProvider::Romm),
             source: None,
             transport: archivefs_core::identity_source::romm::client::UreqTransport::new(),

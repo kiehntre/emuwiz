@@ -132,6 +132,11 @@ impl Fixture {
 /// Configures the NES catalogue as read, without touching the real
 /// configuration.
 fn configure(content: &mut RommVerifiedContent) {
+    configure_at(content, Path::new("/dats/nes.dat"));
+}
+
+/// As [`configure`], with the catalogue file at `dat`.
+fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
     content.catalogues.insert(
         SOURCE.into(),
         ConfiguredCatalogue {
@@ -141,13 +146,14 @@ fn configure(content: &mut RommVerifiedContent) {
             },
             source_id: SOURCE.into(),
             display_name: "NES".into(),
-            path: "/dats/nes.dat".into(),
+            path: dat.to_path_buf(),
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
         },
     );
     content.catalogues_read.insert(SOURCE.into());
+    content.catalogue_stamp = content.catalogue_stamp_now();
 }
 
 struct Matcher {
@@ -324,4 +330,63 @@ fn a_game_added_after_the_matcher_opened_is_in_the_library_once_it_changed() {
         RommContentLookup::NotVerified,
         "now in the library, not yet verified"
     );
+}
+
+#[test]
+fn a_catalogue_replaced_after_it_was_read_is_read_again() {
+    let (path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], false);
+    let dat = matcher.fixture.root.join("nes.dat");
+    std::fs::write(&dat, b"<datafile/>").unwrap();
+    configure_at(&mut matcher.content, &dat);
+    assert!(
+        matcher
+            .content
+            .find(&path)
+            .unwrap()
+            .single_record()
+            .is_some()
+    );
+    let before = matcher.content.revision().unwrap();
+
+    // A new release of the DAT, written to a new file and renamed in.
+    let replacement = matcher.fixture.root.join("nes.dat.new");
+    std::fs::write(&replacement, b"<datafile><header/></datafile>").unwrap();
+    std::fs::rename(&replacement, &dat).unwrap();
+    assert_ne!(
+        matcher.content.revision().unwrap(),
+        before,
+        "a replaced catalogue is a change"
+    );
+    // Nothing configures it again here, so the old reading is gone and the
+    // game no longer counts as verified against it.
+    assert_eq!(
+        matcher.content.find(&path).unwrap(),
+        RommContentLookup::NotVerified
+    );
+}
+
+#[test]
+fn a_changed_catalogue_configuration_is_a_change() {
+    let mut fixture = Fixture::new();
+    let (path, id) = fixture.game("Game.nes", b"test");
+    fixture.verify(&path, id);
+    let config = fixture.root.join("dat_sources.toml");
+    std::fs::write(&config, b"# no sources\n").unwrap();
+    let database_path = fixture.root.join("library.sqlite3");
+    let mut content = RommVerifiedContent::open(
+        &database_path,
+        Some(config.clone()),
+        vec![romm(7, "nes", SHA1_TEST)],
+    )
+    .unwrap();
+    let before = content.revision().unwrap();
+    assert_eq!(
+        content.revision().unwrap(),
+        before,
+        "unchanged while nothing changed"
+    );
+
+    // A catalogue disabled or enabled rewrites the configuration.
+    std::fs::write(&config, b"# a source was disabled\n").unwrap();
+    assert_ne!(content.revision().unwrap(), before);
 }
