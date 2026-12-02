@@ -468,3 +468,31 @@ fn a_state_is_named_by_the_innermost_root_that_holds_it() {
     );
     assert_eq!(loose.profile, None);
 }
+
+#[test]
+fn a_snapshot_from_another_profile_is_not_reused_and_a_new_one_is_made() {
+    let w = world();
+    let observer = closed(&w);
+    let mut old = sram(&w);
+    old.profile = Some("old-profile".into());
+    let Protection::Made(first) = protect_now(&w, &old, &observer).unwrap() else {
+        panic!("first protection")
+    };
+    // Same file, same bytes, but the remembered profile changed.
+    let now = sram(&w);
+    let second = protect_now(&w, &now, &observer).unwrap();
+    let Protection::Made(second) = second else {
+        panic!("reused a snapshot from another profile: {second:?}")
+    };
+    assert_ne!(second, first);
+    let entry = newest(&w.root, &now, GAME).unwrap();
+    assert_eq!(entry.snapshot, second);
+    assert!(entry.compatible());
+    // Another emulator name: not reused either.
+    let mut other = sram(&w);
+    other.emulator = Some("Other".into());
+    assert!(matches!(
+        protect_now(&w, &other, &observer).unwrap(),
+        Protection::Made(_)
+    ));
+}
