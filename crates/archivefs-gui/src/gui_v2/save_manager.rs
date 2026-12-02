@@ -1382,7 +1382,8 @@ fn export_one(
 
 /// The library's PS1 and PS2 games, as the association needs them.
 fn library_games(games: &[super::library::Game]) -> Vec<LibraryGame> {
-    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    use archivefs_core::game_identity::IdentityKind;
+    use archivefs_core::game_identity_view::GameIdentityView;
     games
         .iter()
         .filter_map(|game| {
@@ -1393,21 +1394,16 @@ fn library_games(games: &[super::library::Game]) -> Vec<LibraryGame> {
                 "PS2" => CardPlatform::PlayStation2,
                 _ => return None,
             };
-            let verified_codes = game
-                .archive
-                .identity_report
-                .iter()
-                // A report an unfinished scan left behind is history.
-                .filter(|_| !game.inspection_incomplete)
-                .flat_map(|report| report.evidence.iter())
-                .filter(|evidence| {
-                    matches!(
-                        evidence.kind,
-                        IdentityKind::Ps1Serial | IdentityKind::Ps2Serial
-                    ) && evidence.status == IdentityStatus::Verified
-                })
-                .filter_map(|evidence| evidence.value.clone())
-                .collect();
+            // The shared identity view: a report an unfinished scan left
+            // behind is history, and two different verified serials are a
+            // conflict, so neither is offered.
+            let verified_codes = GameIdentityView::build(
+                game.archive.identity_report.as_ref(),
+                !game.inspection_incomplete,
+                &[],
+                &[],
+            )
+            .verified_values(&[IdentityKind::Ps1Serial, IdentityKind::Ps2Serial]);
             Some(LibraryGame {
                 id: game.archive.id,
                 title: game.title.clone(),

@@ -745,7 +745,7 @@ fn map_patch_recovery_error(error: PatchOutputRecoveryError) -> StandalonePatchE
     }
 }
 
-fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
     if base.len() as u64 > MAX_APPLY_BYTES || patch.len() > MAX_PATCH_BYTES {
         return Err(StandalonePatchError::TooLarge);
     }
@@ -1096,7 +1096,7 @@ fn find_xdelta3() -> Option<PathBuf> {
         })
 }
 
-fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     }
@@ -1676,6 +1676,19 @@ fn crc32(b: &[u8]) -> u32 {
     let mut crc = crate::identity_source::hashing::Crc32::new();
     crc.update(b);
     crc.finish()
+}
+
+/// Whether the inspector accepts `patch` as an IPS (`bps == false`) or BPS
+/// patch, with its reason when it does not. Lets a patch EmuWiz creates be
+/// held to exactly the rules EmuWiz inspects patches by.
+pub(crate) fn inspection_refusal(bps: bool, patch: &[u8]) -> Option<String> {
+    let (state, fields) = if bps {
+        parse_bps(patch)
+    } else {
+        parse_ips(patch)
+    };
+    (state != PatchInspectionState::Valid)
+        .then(|| fields.error.unwrap_or_else(|| "not a valid patch".into()))
 }
 
 #[cfg(test)]

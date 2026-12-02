@@ -775,6 +775,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
@@ -803,6 +805,10 @@ pub mod wiiu_disc;
 /// launch and cheat/mod execution keep re-verifying from a fresh
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
+
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
 
 #[derive(Debug)]
 pub enum ArchiveFsError {

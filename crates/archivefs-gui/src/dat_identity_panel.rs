@@ -434,7 +434,24 @@ pub(crate) fn catalogue_name_check(
             .trim()
             .to_ascii_lowercase()
     };
-    if stem(current) == stem(catalogue_name) {
+    let extension = |name: &str| {
+        name.rsplit_once('.')
+            .map(|(_, extension)| extension.trim().to_ascii_lowercase())
+    };
+    // A container whose catalogue entry names one of its parts (a CHD whose
+    // Redump entry is "Title (Track 1).bin") is named after the DAT game,
+    // not after that part. Only then compare the file with the game name, as
+    // a whole name: a game name has no extension of its own.
+    let named_after_game = || {
+        extension(current) != extension(catalogue_name)
+            && summary
+                .canonical
+                .canonical_dat_name
+                .as_deref()
+                .map(|game| game.trim().to_ascii_lowercase())
+                .is_some_and(|game| !game.is_empty() && game == stem(current))
+    };
+    if stem(current) == stem(catalogue_name) || named_after_game() {
         CatalogueNameCheck::Matches
     } else {
         CatalogueNameCheck::Differs {
@@ -1366,6 +1383,33 @@ mod tests {
             catalogue_name_check(Some("sonic1.bin"), &s),
             CatalogueNameCheck::Differs {
                 catalogue_name: "Sonic The Hedgehog (USA, Europe).md".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_chd_named_after_its_redump_game_matches_its_track_entry() {
+        let mut s = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "track-sha1".into(),
+        });
+        s.canonical.canonical_dat_name = Some("Dr. Mario (Japan)".into());
+        s.canonical.canonical_rom_name = Some("Dr. Mario (Japan) (Track 1).bin".into());
+        assert_eq!(
+            catalogue_name_check(Some("Dr. Mario (Japan).chd"), &s),
+            CatalogueNameCheck::Matches
+        );
+        // A different container name still differs, and reports the entry.
+        assert_eq!(
+            catalogue_name_check(Some("drmario.chd"), &s),
+            CatalogueNameCheck::Differs {
+                catalogue_name: "Dr. Mario (Japan) (Track 1).bin".into(),
+            }
+        );
+        // Same extension as the entry: only the entry name counts.
+        assert_eq!(
+            catalogue_name_check(Some("Dr. Mario (Japan).bin"), &s),
+            CatalogueNameCheck::Differs {
+                catalogue_name: "Dr. Mario (Japan) (Track 1).bin".into(),
             }
         );
     }
