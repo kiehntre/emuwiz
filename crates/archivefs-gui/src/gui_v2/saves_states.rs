@@ -83,44 +83,8 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
 
 #[cfg(not(test))]
 fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
-    let mut roots = archivefs_core::patch_manager::load_remembered_emulator_profiles_default()
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|profile| {
-            let emulator = match profile.adapter.as_str() {
-                "retroarch" => StateEmulator::RetroArch,
-                "duckstation" => StateEmulator::DuckStation,
-                "pcsx2" => StateEmulator::Pcsx2,
-                "rpcs3" => StateEmulator::Rpcs3,
-                "ppsspp" => StateEmulator::Ppsspp,
-                "dolphin" => StateEmulator::Dolphin,
-                "flycast" => StateEmulator::Flycast,
-                "mame" => StateEmulator::Mame,
-                "hatari" => StateEmulator::Hatari,
-                "fs-uae" => StateEmulator::FsUae,
-                "xemu" => StateEmulator::Xemu,
-                "xenia" => StateEmulator::Xenia,
-                "cemu" => StateEmulator::Cemu,
-                "vita3k" => StateEmulator::Vita3k,
-                _ => StateEmulator::Unknown,
-            };
-            (emulator != StateEmulator::Unknown).then(|| {
-                let mut root = PersistentStateRoot::configured(emulator, profile.root, None);
-                root.installation = Some(
-                    archivefs_core::persistent_state_inventory::StateInstallation {
-                        installation_id: profile.profile_id,
-                        executable: None,
-                        version: None,
-                        profile: None,
-                        firmware_context: None,
-                        selected: true,
-                    },
-                );
-                root
-            })
-        })
-        .collect::<Vec<_>>();
+    // The same roots Cheat Finder's pre-cheat protection looks in.
+    let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::Pcsx2,

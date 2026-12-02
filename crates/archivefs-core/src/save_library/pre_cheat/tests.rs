@@ -246,3 +246,90 @@ fn a_save_state_is_kept_but_its_restore_is_refused_by_the_guard() {
         Some(SaveRestoreRefusal::SaveStateRestoreNotSupported.to_string())
     );
 }
+
+fn retroarch_root(
+    folder: &Path,
+    id: &str,
+) -> crate::persistent_state_inventory::PersistentStateRoot {
+    // As the SRAM-origin inventory adds RetroArch's saves folder.
+    let mut root = crate::persistent_state_inventory::PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder,
+        Some(crate::persistent_state_inventory::PersistentStateType::NativeSave),
+    );
+    root.installation = Some(crate::persistent_state_inventory::StateInstallation {
+        installation_id: id.into(),
+        executable: None,
+        version: None,
+        profile: None,
+        firmware_context: None,
+        selected: true,
+    });
+    root
+}
+
+fn among(
+    roots: &[crate::persistent_state_inventory::PersistentStateRoot],
+    path: &Path,
+) -> Result<SaveLocation, String> {
+    let inventory = crate::persistent_state_inventory::inventory_persistent_state(roots);
+    location_among(
+        &inventory,
+        StateEmulator::RetroArch,
+        path,
+        SaveArtifactType::Sram,
+    )
+}
+
+#[test]
+fn a_save_file_is_named_as_the_saves_page_names_it() {
+    let w = world();
+    let folder = w.save.parent().unwrap();
+    let found = among(&[retroarch_root(folder, "retroarch-main")], &w.save).unwrap();
+    assert_eq!(found.path, w.save);
+    assert_eq!(found.emulator.as_deref(), Some("RetroArch"));
+    assert_eq!(found.profile.as_deref(), Some("retroarch-main"));
+    assert_eq!(found.provenance, SaveProvenance::ConfiguredPath);
+    // A snapshot made with it is restorable from the page: no setup conflict.
+    protect_now(&w, &found, &closed(&w)).unwrap();
+    let entry = newest(&w.root, &found, GAME).unwrap();
+    assert!(entry.compatible(), "{:?}", entry.compatibility_conflicts);
+}
+
+#[test]
+fn a_file_outside_known_folders_or_under_two_profiles_is_refused() {
+    let w = world();
+    let folder = w.save.parent().unwrap();
+    let elsewhere = w.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let unknown = among(&[retroarch_root(&elsewhere, "a")], &w.save).unwrap_err();
+    assert!(
+        unknown.contains("not in a save folder EmuWiz knows"),
+        "{unknown}"
+    );
+    let twice = among(
+        &[retroarch_root(folder, "a"), retroarch_root(folder, "b")],
+        &w.save,
+    );
+    assert!(twice.unwrap_err().contains("more than one"));
+}
+
+#[test]
+fn a_state_is_named_by_the_innermost_root_that_holds_it() {
+    let w = world();
+    let folder = w.save.parent().unwrap();
+    let state = folder.join("states/game.state1");
+    let roots = [
+        retroarch_root(folder.parent().unwrap(), "outer"),
+        retroarch_root(folder, "inner"),
+    ];
+    let found = state_location(&roots, StateEmulator::RetroArch, &state);
+    assert_eq!(found.profile.as_deref(), Some("inner"));
+    assert_eq!(found.artifact_type, SaveArtifactType::SaveState);
+    let loose = state_location(
+        &roots,
+        StateEmulator::RetroArch,
+        Path::new("/other/x.state"),
+    );
+    assert_eq!(loose.profile, None);
+}
