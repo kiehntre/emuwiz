@@ -243,33 +243,54 @@ fn a_chd_whose_tracks_cannot_be_hashed_is_never_called_missing_from_the_catalogu
     );
 }
 
-#[test]
-fn a_chd_with_a_repeated_track_number_is_never_verified() {
-    // The fixture with its audio track declared as a second track 1: the
-    // audio must not vanish and leave the data track to match a one-track
-    // catalogue entry.
+/// The fixture with one stretch of bytes replaced (by one of the same
+/// length); `nth` picks which occurrence.
+fn fixture_with(from: &[u8], to: &[u8], nth: usize, folder: &Path) -> PathBuf {
+    assert_eq!(from.len(), to.len());
     let mut bytes = fs::read(fixture()).unwrap();
-    let at = bytes
-        .windows(7)
-        .position(|window| window == b"TRACK:2")
-        .unwrap();
-    assert_eq!(
-        bytes
-            .windows(7)
-            .filter(|window| *window == b"TRACK:2")
-            .count(),
-        1
-    );
-    bytes[at + 6] = b'1';
+    let at: Vec<usize> = bytes
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, window)| *window == from)
+        .map(|(at, _)| at)
+        .collect();
+    let at = at[nth];
+    bytes[at..at + to.len()].copy_from_slice(to);
+    let path = folder.join(format!("changed-{nth}-{}.chd", String::from_utf8_lossy(to)));
+    fs::write(&path, &bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_chd_whose_track_list_could_lose_a_track_is_never_verified() {
+    // Each change could make the audio track drop out of the list and leave
+    // the data track to match a one-track catalogue entry. Every one must
+    // leave the disc unverified, against one- and two-track entries alike.
     let folder = tempfile::tempdir().unwrap();
-    let repeated = folder.path().join("repeated-track.chd");
-    fs::write(&repeated, &bytes).unwrap();
-    for tracks in [&TRACKS[..1], &TRACKS[..]] {
-        let mut lib = library_with(&game("Orbit (USA)", tracks), &repeated);
-        assert_eq!(
-            lib.verdict(),
-            crate::dat::audit::AuditVerdict::NoUsableEvidence
-        );
+    let changed = [
+        // A repeated track number.
+        fixture_with(b"TRACK:2", b"TRACK:1", 0, folder.path()),
+        // A track entry whose number is not a number.
+        fixture_with(b"TRACK:2", b"TRACK:x", 0, folder.path()),
+        // A track entry with a garbled optional number.
+        fixture_with(b"PREGAP:10", b"PREGAP:1x", 0, folder.path()),
+        // A track with no frames.
+        fixture_with(b"FRAMES:20", b"FRAMES:00", 0, folder.path()),
+        // The second track's entry under a tag nothing reads: only the
+        // frame count shows the track is missing.
+        fixture_with(b"CHT2", b"CHTX", 1, folder.path()),
+    ];
+    for chd in &changed {
+        for tracks in [&TRACKS[..1], &TRACKS[..]] {
+            let mut lib = library_with(&game("Orbit (USA)", tracks), chd);
+            assert_eq!(
+                lib.verdict(),
+                crate::dat::audit::AuditVerdict::NoUsableEvidence,
+                "{} against {} track(s)",
+                chd.display(),
+                tracks.len()
+            );
+        }
     }
 }
 

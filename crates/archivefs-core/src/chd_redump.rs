@@ -24,8 +24,8 @@ use sha1::Sha1;
 use sha1::digest::Digest;
 
 use crate::chd_identity::{
-    CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, needs_specialist_optical_backend,
-    observe_chd_identity_open,
+    CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, ChdMetadataTagKind,
+    needs_specialist_optical_backend, observe_chd_identity_open,
 };
 use crate::dat::model::DatChecksum;
 use crate::identity_source::hashing::Crc32;
@@ -356,16 +356,39 @@ pub fn verify_open_chd_with(
     {
         return Err(ChdRedumpError::SpecialistBackendRequired);
     }
-    let facts: Vec<&CdromTrackFact> = metadata
-        .entries
-        .iter()
-        .filter_map(|entry| match &entry.fact {
-            ChdMetadataFact::CdromTrack(track) => Some(track),
-            _ => None,
-        })
-        .collect();
+    // No track may drop out of the list unseen: every entry that declares a
+    // disc track must be a CD track read in full. (A frame count check below
+    // backs this up: every frame in the CHD must belong to a listed track.)
+    let mut facts: Vec<&CdromTrackFact> = Vec::new();
+    for entry in &metadata.entries {
+        match (&entry.kind, &entry.fact) {
+            (
+                ChdMetadataTagKind::CdromTrack | ChdMetadataTagKind::CdromTrack2,
+                ChdMetadataFact::CdromTrack(track),
+            ) => facts.push(track),
+            (
+                ChdMetadataTagKind::CdromOld
+                | ChdMetadataTagKind::CdromTrack
+                | ChdMetadataTagKind::CdromTrack2
+                | ChdMetadataTagKind::GdromOld
+                | ChdMetadataTagKind::GdromTrack
+                | ChdMetadataTagKind::Dvd,
+                _,
+            ) => {
+                return Err(ChdRedumpError::LogicalReader(
+                    "a track entry in the CHD could not be read".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
     if facts.is_empty() {
         return Err(ChdRedumpError::MetadataUnavailable);
+    }
+    if facts.iter().any(|fact| fact.frames == 0) {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD lists a track with no frames".into(),
+        ));
     }
     // A CD's tracks are numbered 1, 2, 3... in order. Anything else (a
     // repeated number above all) would let a later track hide behind an
@@ -436,6 +459,11 @@ pub fn verify_open_chd_with(
         let hashed = track.unsupported_reason.is_none();
         plan.push((track, start, frames, hashed));
         start += frames.next_multiple_of(CD_TRACK_PADDING_FRAMES);
+    }
+    if start != total_units {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD holds frames that belong to no listed track".into(),
+        ));
     }
     let frames_total: u64 = plan
         .iter()
