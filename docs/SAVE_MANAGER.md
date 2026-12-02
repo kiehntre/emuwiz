@@ -122,7 +122,8 @@ restored; an emulator EmuWiz does not know is noticed only by its having the car
 `save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
 shared mechanism for this. The RetroArch cheat launch (Play with cheats) calls it through
 `cheat_finder::play_protect` before RetroArch starts: this game's saves and states in the
-launch's own save and state folders are kept first, and if that fails the game is not started
+launch's own save and state folders are kept first (and in the game's own folder when any
+RetroArch settings file keeps saves or states beside the game), and if that fails the game is not started
 with cheats (the page says why and offers Play without cheats). The Saves page shows and restores
 what it keeps. Cheat Finder's own search sessions run on a private copy and never touch real
 saves.
@@ -136,7 +137,34 @@ saves.
   the write is atomic and read back, and a receipt makes it undoable from the Saves page.
 - Nothing is restored automatically: progress made while playing, with or without cheats, stays
   saved. Pre-cheat snapshots are never pruned automatically.
-- Save states are kept, but their restore is still refused by the guard.
+- Save states are restored only through the compatibility levels below.
+- A RetroArch save the same game wrote again after the session EmuWiz watched (a cheat run does
+  this) stays tied to that game, so its pre-cheat snapshot stays listed and restorable. Its new
+  bytes are never treated as witnessed.
+
+## Save states
+
+A save state is restored by the same single-file guard as a save (preview, verified backup of
+the current state, atomic write, receipt, Undo), but first EmuWiz says how sure it is that the
+state will load. It never certifies a state it cannot check.
+
+| Level | When | What the page offers |
+|---|---|---|
+| Verified | EmuWiz recorded this exact state (by SHA-256) being written during a run it launched, and the same RetroArch build and core file are installed now | **Confirm restore** |
+| Unknown | No record (a state made before EmuWiz recorded runs, or outside EmuWiz), or RetroArch or the core has been updated since | **Try restore**, with a warning; the current state is backed up first and Undo puts it back |
+| Known incompatible | Recorded with another emulator or another core, or an FS-UAE state with files beside it that would also need restoring | Not written; the reason is shown and the state is kept |
+
+- **Recording.** When a RetroArch run EmuWiz launched ends (Play, or Play with cheats), the
+  build, the core file, the game's verified key and whether cheats were on are recorded for
+  each of that game's states written during the run, in `<data>/state-origins/<sha256>.json`.
+  Hashing happens off the screen thread; a recording failure never affects the launch.
+- **Discovery.** The Saves page also looks in RetroArch's own save-state folder as its settings
+  name it, including per-core folders, numbered slots (`.state1`…) and automatic states
+  (`.state.auto`).
+- **Game association.** A state is tied to a game only through such a record. A file name is
+  never evidence: an unrecorded state is listed without a game.
+- Not covered yet: states RetroArch keeps beside the game, Snes9x and FS-UAE folder-level
+  restore.
 
 ## Licences
 
