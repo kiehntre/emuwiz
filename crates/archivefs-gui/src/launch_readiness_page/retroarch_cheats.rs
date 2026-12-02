@@ -335,6 +335,17 @@ pub(super) fn launch(
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
 ) -> Result<RetroArchCheatLaunch, String> {
+    launch_protected(request, choice, probe, environment, &protect_saves)
+}
+
+/// [`launch`] with the save protection given (tests).
+pub(super) fn launch_protected(
+    request: &RetroArchLaunchRequest,
+    choice: &Choice,
+    probe: &dyn ProbeLauncher,
+    environment: &DiscoveryEnvironment,
+    protect: &ProtectSaves<'_>,
+) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     if !choice.matches(request) {
         return Err(refuse(
@@ -346,7 +357,7 @@ pub(super) fn launch(
     }
     let selections = choice.selections().map_err(refuse)?;
     let candidates = choice.rows.iter().map(|r| r.candidate.clone()).collect();
-    launch_selection(
+    launch_selection_protected(
         request,
         RetroArchCheatSelection {
             candidates,
@@ -360,6 +371,7 @@ pub(super) fn launch(
         },
         probe,
         environment,
+        protect,
     )
 }
 
@@ -367,9 +379,29 @@ pub(super) fn launch(
 /// projections. Callers own format-specific compatibility and evidence checks.
 pub(super) fn launch_selection(
     request: &RetroArchLaunchRequest,
+    selection: RetroArchCheatSelection,
+    probe: &dyn ProbeLauncher,
+    environment: &DiscoveryEnvironment,
+) -> Result<RetroArchCheatLaunch, String> {
+    launch_selection_protected(request, selection, probe, environment, &protect_saves)
+}
+
+/// What keeps a game's saves before it starts with cheats: production uses
+/// [`protect_saves`]; tests give their own snapshot folder and process table.
+pub(super) type ProtectSaves<'a> = dyn Fn(
+        &RetroArchLaunchRequest,
+        &archivefs_core::launch::RetroArchCommand,
+        &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+        &str,
+    ) -> Result<(), String>
+    + 'a;
+
+pub(super) fn launch_selection_protected(
+    request: &RetroArchLaunchRequest,
     mut selection: RetroArchCheatSelection,
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
+    protect: &ProtectSaves<'_>,
 ) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let filesystem = HostReadOnlyFilesystem;
@@ -425,6 +457,11 @@ pub(super) fn launch_selection(
         return Err(refuse(why));
     }
     selection.effective_overrides = overrides.findings;
+    // Before RetroArch starts with any cheat, the game's saves and states
+    // are kept as pre-cheat snapshots; on failure nothing is started.
+    if !selection.selections.is_empty() {
+        protect(request, &command, &facts, &probed.library_name).map_err(refuse)?;
+    }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
         .ensure_unchanged()
@@ -440,6 +477,112 @@ pub(super) fn launch_selection(
         &launch_id(),
     )
     .map_err(|e| refuse(describe(e)))
+}
+
+pub(crate) const PROTECTION_FAILED: &str = "Your saves could not be backed up before playing with \
+     cheats, so the game was not started with cheats: ";
+
+/// Keeps this game's saves and states as pre-cheat snapshots (CHRONOS's
+/// shared save snapshots: verified, listed and restored with Undo on the
+/// Saves page), reusing an unchanged one. Nothing is restored afterwards:
+/// progress made with cheats is kept.
+fn protect_saves(
+    request: &RetroArchLaunchRequest,
+    command: &archivefs_core::launch::RetroArchCommand,
+    facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+    core_library_name: &str,
+) -> Result<(), String> {
+    let root = archivefs_core::save_snapshots::default_snapshot_root()
+        .map_err(|e| protection_failed(e.to_string()))?;
+    protect_saves_in(
+        request,
+        command,
+        facts,
+        core_library_name,
+        &root,
+        &archivefs_core::save_library::storage::Guard::default(),
+        &archivefs_core::save_snapshots::history::default_closure_observer(),
+        &|path, kind| {
+            archivefs_core::save_library::pre_cheat::location_for_path(
+                archivefs_core::persistent_state_inventory::StateEmulator::RetroArch,
+                path,
+                kind,
+            )
+        },
+    )
+}
+
+fn protection_failed(why: String) -> String {
+    format!("{PROTECTION_FAILED}{why}. You can play without cheats.")
+}
+
+/// [`protect_saves`] with its snapshot folder, storage guard, process table
+/// and save locations given.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn protect_saves_in(
+    request: &RetroArchLaunchRequest,
+    command: &archivefs_core::launch::RetroArchCommand,
+    facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+    core_library_name: &str,
+    root: &Path,
+    guard: &archivefs_core::save_library::storage::Guard,
+    observer: &dyn archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider,
+    locate: &dyn Fn(
+        &Path,
+        archivefs_core::save_snapshots::SaveArtifactType,
+    ) -> Result<archivefs_core::save_snapshots::SaveLocation, String>,
+) -> Result<(), String> {
+    use archivefs_core::cheat_finder::play_protect;
+    let (Some(saves), Some(states)) = (&facts.real_save_directory, &facts.real_state_directory)
+    else {
+        return Err(protection_failed(
+            "RetroArch's save folders are not known".into(),
+        ));
+    };
+    let mut files = play_protect::save_files(
+        saves,
+        states,
+        core_library_name,
+        &request.selected_content_path,
+    )
+    .map_err(protection_failed)?;
+    for f in play_protect::save_files(
+        saves,
+        states,
+        core_library_name,
+        &command.selection.content_path,
+    )
+    .map_err(protection_failed)?
+    {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
+    // Both names together may match more than are backed up: refused, never
+    // cut short.
+    if files.len() > play_protect::MAX_FILES {
+        return Err(protection_failed(format!(
+            "this game has more than {} save and state files, more than EmuWiz backs up before cheats",
+            play_protect::MAX_FILES
+        )));
+    }
+    // The game's own verified identity: the cartridge file's SHA-256, as the
+    // Saves page ties RetroArch saves to games.
+    let sha =
+        archivefs_core::cheat_finder::cheat_store::GameKey::of_file(&request.selected_content_path)
+            .map_err(protection_failed)?
+            .sha_hex();
+    play_protect::protect(
+        &files,
+        &sha,
+        Some(request.expected_platform_id.clone()),
+        root,
+        guard,
+        observer,
+        locate,
+    )
+    .map(|_| ())
+    .map_err(protection_failed)
 }
 
 /// The exact content file, core `library_name`, settings file and overlay
