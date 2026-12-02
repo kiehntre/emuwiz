@@ -23,6 +23,15 @@ impl Drop for OperationLock {
     }
 }
 
+impl OperationLock {
+    /// Whether the locked folder is this one (device and inode).
+    pub(super) fn is(&self, folder: (u64, u64)) -> bool {
+        self.directory
+            .metadata()
+            .is_ok_and(|now| (now.dev(), now.ino()) == folder)
+    }
+}
+
 pub(super) fn lock(card: &Path) -> Result<OperationLock, Ps2PsuRestoreError> {
     let parent = card
         .parent()
