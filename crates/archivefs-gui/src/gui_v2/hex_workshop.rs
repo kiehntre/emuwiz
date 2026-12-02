@@ -1,17 +1,20 @@
 //! Blue page: the Hex Workshop (Project HEXDEX).
 //!
-//! Opens any file up to 64 MiB, shows its bytes and checksums, and lets the
-//! person change bytes on a copy in memory, compare with another file, and
-//! export the result as a new file or as an IPS or BPS patch. The original is
-//! only read. All file work happens on a worker thread through
+//! Opens any file, shows its bytes and checksums, and lets the person change
+//! bytes on a copy in memory, compare with another file, and export the
+//! result as a new file or as an IPS or BPS patch. Files over 64 MiB are
+//! shown in sections by [`super::hex_workshop_large`]. The original is only
+//! read. All file work happens on a worker thread through
 //! `archivefs_core::hex_workshop`; this module owns only the page.
 
+use super::hex_workshop_large::{self, Large};
 use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, card, status_badge};
 use archivefs_core::Config;
 use archivefs_core::hex_workshop::checksums::{self, Checksums};
-use archivefs_core::hex_workshop::document::{HexDocument, MAX_DOCUMENT_BYTES};
+use archivefs_core::hex_workshop::document::{HexDocument, HexError, MAX_DOCUMENT_BYTES};
 use archivefs_core::hex_workshop::input::parse_bytes;
 use archivefs_core::hex_workshop::patch_export::PatchKind;
+use archivefs_core::hex_workshop::sectioned::SectionedDocument;
 use archivefs_core::hex_workshop::summary::{DiffSummary, MAX_MARKED_ROWS, summarise};
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::save_editor::diff;
@@ -22,6 +25,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 enum Outcome {
     Opened(Result<(Box<HexDocument>, Checksums), String>),
+    /// A file too large to copy into memory, opened in sections.
+    OpenedLarge(Result<(Box<SectionedDocument>, TrustedRoots), String>),
     Compared(PathBuf, Result<Vec<u8>, String>),
     /// The revision that was written, and how it went.
     Wrote(u64, Result<String, String>),
@@ -31,6 +36,8 @@ enum Outcome {
 #[derive(Default)]
 pub(super) struct State {
     document: Option<Box<HexDocument>>,
+    /// A file over [`MAX_DOCUMENT_BYTES`], shown in sections instead.
+    large: Option<Box<Large>>,
     /// Checksums of the original, worked out when it was opened.
     original_sums: Option<Checksums>,
     /// Checksums of the edited copy, when asked for; cleared by an edit.
@@ -98,6 +105,7 @@ impl State {
         self.busy = None;
         match outcome {
             Outcome::Opened(Ok((document, sums))) => {
+                self.large = None;
                 self.document = Some(document);
                 self.original_sums = Some(sums);
                 self.compared = None;
@@ -106,7 +114,17 @@ impl State {
                 self.scroll_to = Some(0);
                 self.message = None;
             }
-            Outcome::Opened(Err(why)) => self.message = Some((false, why)),
+            Outcome::Opened(Err(why)) | Outcome::OpenedLarge(Err(why)) => {
+                self.message = Some((false, why))
+            }
+            Outcome::OpenedLarge(Ok((document, trusted))) => {
+                self.document = None;
+                self.original_sums = None;
+                self.working_sums = None;
+                self.compared = None;
+                self.large = Some(Box::new(Large::new(document, trusted)));
+                self.message = None;
+            }
             Outcome::Compared(path, Ok(bytes)) => {
                 self.compared = Some((path, bytes));
                 self.comparison = None;
@@ -129,14 +147,21 @@ impl State {
         let trusted = self.trusted.clone();
         self.start(ctx, "Reading the file…", move || {
             let trusted = trusted.unwrap_or_else(configured_roots);
-            Outcome::Opened(
-                HexDocument::open(&path, &trusted)
-                    .map(|document| {
-                        let sums = checksums::of(document.original());
-                        (Box::new(document), sums)
-                    })
-                    .map_err(|error| error.to_string()),
-            )
+            match HexDocument::open(&path, &trusted) {
+                Err(HexError::TooLarge(_)) => Outcome::OpenedLarge(
+                    SectionedDocument::open(&path, &trusted)
+                        .map(|document| (Box::new(document), trusted))
+                        .map_err(|error| error.to_string()),
+                ),
+                opened => Outcome::Opened(
+                    opened
+                        .map(|document| {
+                            let sums = checksums::of(document.original());
+                            (Box::new(document), sums)
+                        })
+                        .map_err(|error| error.to_string()),
+                ),
+            }
         });
     }
 
@@ -209,6 +234,9 @@ impl State {
 
     /// Changes not yet written out as a copy or a patch.
     fn unsaved(&self) -> bool {
+        if let Some(large) = &self.large {
+            return large.unsaved();
+        }
         self.modified() && self.kept != Some(self.revision)
     }
 
@@ -254,7 +282,7 @@ fn suggested_name(document: &HexDocument, suffix: &str) -> String {
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let ctx = ui.ctx().clone();
     state.poll();
-    let idle = state.job.is_none();
+    let idle = state.job.is_none() && !state.large.as_ref().is_some_and(|large| large.busy());
     let mut open = None;
     let mut compare = None;
     ui.horizontal_wrapped(|ui| {
@@ -279,17 +307,22 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             banner(ui, "Not done", text, StatusTone::Blocked);
         }
     }
-    if state.document.is_none() {
+    if state.document.is_none() && state.large.is_none() {
         card(ui, |ui| {
             ui.label(format!(
-                "Open a ROM, a save or any other file up to {} MiB. EmuWiz only reads it: changes \
-                 are made on a copy in memory and leave as a new file or as a patch.",
+                "Open a ROM, a save, a disc image or any other file. EmuWiz only reads it: \
+                 changes are made on a copy in memory and leave as a new file or as a patch. \
+                 Files over {} MiB are shown a section at a time.",
                 MAX_DOCUMENT_BYTES / (1024 * 1024)
             ));
         });
     }
     if let Some(path) = open {
         state.open(&ctx, path);
+    }
+    if let Some(large) = state.large.as_mut() {
+        hex_workshop_large::show(ui, large);
+        return;
     }
     let (Some(changes), comparison) = (state.changes(), state.comparison()) else {
         return;
@@ -472,7 +505,7 @@ impl Actions {
     }
 }
 
-fn sums_grid(ui: &mut egui::Ui, id: &str, title: &str, sums: &Checksums) {
+pub(super) fn sums_grid(ui: &mut egui::Ui, id: &str, title: &str, sums: &Checksums) {
     ui.strong(title);
     egui::Grid::new(id).num_columns(2).show(ui, |ui| {
         for (name, value) in [

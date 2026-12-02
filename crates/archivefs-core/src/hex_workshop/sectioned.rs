@@ -14,6 +14,7 @@
 //! workshop's encoder; past [`MAX_DOCUMENT_BYTES`] only BPS is built, and it
 //! is proved by decoding it again against both files in one streamed pass.
 
+use super::checksums::{Checksums, Summer};
 use super::document::{HexError, MAX_DOCUMENT_BYTES, open_refusal};
 use super::patch_export::{
     self, BPS_SOURCE_READ, BPS_TARGET_READ, IPS_LIMIT, PatchExportError, PatchKind,
@@ -48,7 +49,7 @@ pub const MAX_LISTED_RANGES: usize = 4096;
 const SCAN_BYTES: usize = 4 << 20;
 
 /// Somewhere bytes are read from, a window at a time.
-pub trait ByteSource: Send {
+pub trait ByteSource: Send + Sync {
     fn len(&self) -> u64;
 
     fn is_empty(&self) -> bool {
@@ -550,6 +551,29 @@ impl SectionedDocument {
         summary.add(common..total);
         progress.step(total, total)?;
         Ok(summary)
+    }
+
+    /// CRC32, MD5, SHA-1 and SHA-256 of the edited view, or of the original
+    /// when `original` is set, in one streamed pass.
+    pub fn checksums(&self, original: bool, progress: &Progress) -> Result<Checksums, HexError> {
+        let total = self.len();
+        let mut summer = Summer::new();
+        let mut buffer = vec![0; SCAN_BYTES];
+        let mut at = 0;
+        while at < total {
+            progress.step(at, total)?;
+            let length = (total - at).min(SCAN_BYTES as u64) as usize;
+            let section = &mut buffer[..length];
+            if original {
+                self.source.read_at(at, section)?;
+            } else {
+                self.fill_working(at, section)?;
+            }
+            summer.update(section);
+            at += length as u64;
+        }
+        progress.step(total, total)?;
+        Ok(summer.finish())
     }
 
     /// Writes the edited view to a new file at `destination`, which must not

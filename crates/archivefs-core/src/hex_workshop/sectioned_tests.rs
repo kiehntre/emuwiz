@@ -361,3 +361,21 @@ fn a_file_past_the_in_memory_limit_exports_bps_and_explains_ips() {
     let original_sha = sha256_hex(&vec![0; length as usize]);
     assert_eq!(sha256_hex(&fs::read(&path).unwrap()), original_sha);
 }
+
+#[test]
+fn checksums_stream_through_both_views() {
+    let original = noise(6, SCAN_BYTES + 777);
+    let mut document = memory(original.clone());
+    document.set_bytes(SCAN_BYTES as u64, b"sum").unwrap();
+    let mut edited = original.clone();
+    edited[SCAN_BYTES..SCAN_BYTES + 3].copy_from_slice(b"sum");
+    let progress = Progress::new();
+    assert_eq!(
+        document.checksums(true, &progress).unwrap(),
+        super::super::checksums::of(&original)
+    );
+    assert_eq!(
+        document.checksums(false, &progress).unwrap(),
+        super::super::checksums::of(&edited)
+    );
+}

@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::os::unix::fs::FileExt;
 
 struct Scene {
     dir: tempfile::TempDir,
@@ -222,4 +223,33 @@ fn differences_are_worked_out_once_per_change() {
     scene.state.edited();
     let reverted = scene.state.comparison().unwrap();
     assert_eq!((reverted.bytes, reverted.places), (3, 1));
+}
+
+#[test]
+fn a_file_over_the_memory_limit_opens_in_sections() {
+    let mut scene = scene();
+    let big = scene.dir.path().join("disc.iso");
+    let file = fs::File::create(&big).unwrap();
+    file.set_len(MAX_DOCUMENT_BYTES + 4096).unwrap(); // sparse
+    file.write_all_at(b"SEGA SEGAKATANA", 0).unwrap();
+    let ctx = scene.ctx.clone();
+    scene.state.open(&ctx, big);
+    wait(&mut scene);
+    assert!(scene.state.document.is_none());
+    assert!(scene.state.large.is_some());
+    let shown = visible(&mut scene);
+    assert!(shown.contains("Large file: shown in sections"), "{shown}");
+    assert!(shown.contains("00000000  53 45 47 41"), "{shown}");
+    assert!(
+        shown.contains("BPS patches cover files up to 4 GiB"),
+        "{shown}"
+    );
+    assert!(!shown.contains("414fa339"), "{shown}");
+
+    // A small file afterwards goes back to the in-memory view.
+    let (ctx, small) = (scene.ctx.clone(), scene.file.clone());
+    scene.state.open(&ctx, small);
+    wait(&mut scene);
+    assert!(scene.state.large.is_none());
+    assert!(visible(&mut scene).contains("414fa339"));
 }
