@@ -54,14 +54,6 @@ pub(crate) enum Checked<T> {
 }
 
 impl<T> Checked<T> {
-    #[cfg(test)]
-    pub(crate) fn known(self) -> Option<T> {
-        match self {
-            Checked::Known(value) => Some(value),
-            Checked::Checking | Checked::Failed(_) => None,
-        }
-    }
-
     pub(crate) fn map<U>(self, with: impl FnOnce(T) -> Checked<U>) -> Checked<U> {
         match self {
             Checked::Known(value) => with(value),
@@ -102,10 +94,11 @@ impl Question {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
     System(MediaSystemEvidence),
-    Identity(Option<ResolvedIdentity>),
+    // Boxed: these two are far larger than the other answers.
+    Identity(Option<Box<ResolvedIdentity>>),
     Fits(Option<bool>),
     Unplayable(Option<KnownUnplayable>),
-    Content(Option<LaunchContentRef>),
+    Content(Option<Box<LaunchContentRef>>),
     Facts(Option<Facts>),
 }
 
@@ -211,7 +204,7 @@ pub(crate) fn identity(path: &Path, platform: &str) -> Checked<Option<ResolvedId
         Question::Identity,
         None,
         |answer| match answer {
-            Answer::Identity(identity) => Some(identity),
+            Answer::Identity(identity) => Some(identity.map(|identity| *identity)),
             _ => None,
         },
     )
@@ -266,7 +259,7 @@ pub(crate) fn loose_content(kind: ArchiveKind, path: &Path) -> Checked<Option<La
         return Checked::Known(launch_content_ref_for_unmounted(kind, path));
     }
     about(path, "", Question::Cue, None, |answer| match answer {
-        Answer::Content(content) => Some(content),
+        Answer::Content(content) => Some(content.map(|content| *content)),
         _ => None,
     })
 }
@@ -382,7 +375,9 @@ fn lookup(stamp: Stamp, platform: &str, question: Question) -> Checked<Answer> {
 fn read_again(path: &Path, platform: &str, question: Question) -> Answer {
     match question {
         Question::System => Answer::System(media_system_evidence(path, platform)),
-        Question::Identity => Answer::Identity(platform_media_identity_fresh(path, platform)),
+        Question::Identity => {
+            Answer::Identity(platform_media_identity_fresh(path, platform).map(Box::new))
+        }
         _ => read(path, platform, question),
     }
 }
@@ -390,16 +385,17 @@ fn read_again(path: &Path, platform: &str, question: Question) -> Answer {
 fn read(path: &Path, platform: &str, question: Question) -> Answer {
     match question {
         Question::System => Answer::System(media_system_evidence_cached(path, platform)),
-        Question::Identity => Answer::Identity(platform_media_identity(path, platform)),
+        Question::Identity => {
+            Answer::Identity(platform_media_identity(path, platform).map(Box::new))
+        }
         Question::Mounted => Answer::Fits(stage::mounted_member_fits(path, platform)),
         Question::Cartridge => Answer::Fits(zip_cartridge_stage::zip_cartridge_member_fits(
             path, platform,
         )),
         Question::Unplayable => Answer::Unplayable(known_unplayable::inspect(path)),
-        Question::Cue => Answer::Content(launch_content_ref_for_unmounted(
-            ArchiveKind::DirectGameImage,
-            path,
-        )),
+        Question::Cue => Answer::Content(
+            launch_content_ref_for_unmounted(ArchiveKind::DirectGameImage, path).map(Box::new),
+        ),
         Question::Facts => Answer::Facts(Facts::read(path)),
     }
 }
