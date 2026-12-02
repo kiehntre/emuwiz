@@ -47,6 +47,8 @@ pub(super) struct SavesStatesState {
     pub(super) snapshots: super::save_snapshots::SnapshotPanelState,
     pub(super) card_restore: super::card_restore::CardRestoreState,
     pub(super) single_file: super::single_file_restore::State,
+    pub(super) kept: Box<super::kept_copies::State>,
+    pub(super) play: Box<super::computer_play::State>,
     pub(super) compatibility: super::save_compatibility::Panel,
 }
 
@@ -335,6 +337,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
         });
         ui.add_space(theme::SPACE_SM);
+        super::kept_copies::show(app, ui, game);
     }
 
     let Some(inventory) = app.saves_states.inventory.as_ref() else {

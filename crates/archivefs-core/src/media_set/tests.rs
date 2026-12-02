@@ -1152,3 +1152,37 @@ fn a_manifest_of_medium_ids_does_not_invent_unknown_positions() {
     assert!(has(&s[0], ConflictKind::UnknownOrdinal));
     assert!(!media_swap_plan(&s[0], None).blockers.is_empty());
 }
+
+#[test]
+fn lettered_disks_and_short_sides_are_read_for_floppies_only() {
+    let floppy = |name| filename_evidence(name, Some(MediaFamily::Floppy));
+    for (name, number) in [("Ys (Disk A)", 1), ("Ys (Disk B) [a]", 2), ("Ys Disk C", 3)] {
+        let e = floppy(name);
+        assert_eq!(e.ordinal.map(|o| o.number), Some(number), "{name}");
+    }
+    for (name, side) in [("Columns_s1", 1), ("Columns-s2", 2), ("Columns_d1s2", 2)] {
+        let e = floppy(name);
+        assert_eq!(e.side.map(|s| s.number), Some(side), "{name}");
+        assert_eq!(e.title.as_deref(), Some("columns"), "{name}");
+    }
+    for name in [
+        "Disk A Day",
+        "Disk A-Go-Go",
+        "Giana s1",
+        "Game_s3",
+        "Game_s1 Deluxe",
+        "Boss1",
+        "Disk Z",
+    ] {
+        let e = floppy(name);
+        assert!(e.ordinal.is_none() && e.side.is_none(), "{name}");
+    }
+    // Discs, tapes and names of no known family read as they did.
+    for family in [None, Some(MediaFamily::Optical), Some(MediaFamily::Tape)] {
+        for name in ["Ys (Disk A)", "Columns_s1", "Columns_d1s2"] {
+            let e = filename_evidence(name, family);
+            assert!(e.side.is_none(), "{name}");
+            assert!(name != "Ys (Disk A)" || e.ordinal.is_none());
+        }
+    }
+}

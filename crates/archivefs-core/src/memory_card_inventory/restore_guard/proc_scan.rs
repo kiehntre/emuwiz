@@ -383,6 +383,7 @@ impl EmulatorIdentity {
                     &["dolphin-emu", "dolphinemu", "dolphin_emu"],
                 ),
                 "rpcs3" => (&["rpcs3"], "net.rpcs3.RPCS3", &["rpcs3"]),
+                "vice" => (&["x64", "x64sc", "xscpu64"], "net.sf.VICE", &["x64sc"]),
                 "ppsspp" => (
                     &["ppsspp", "ppssppsdl", "ppssppqt", "ppssppheadless"],
                     "org.ppsspp.PPSSPP",

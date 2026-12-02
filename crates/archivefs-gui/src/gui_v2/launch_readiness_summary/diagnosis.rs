@@ -338,6 +338,8 @@ pub(crate) enum Attempt {
     /// The launch plan was accepted but the emulator could not be started.
     CouldNotStart {
         cause: StartFailure,
+        /// What the launch itself said, in words; empty when it said nothing.
+        reason: String,
         technical: String,
     },
     /// The emulator started and closed again almost at once.
@@ -369,6 +371,143 @@ pub(crate) fn classify_start_failure(technical: &str) -> StartFailure {
     }
 }
 
+/// What went wrong with a launch, as its emulator's launch state tells it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LaunchFailure {
+    pub reason: String,
+    pub technical: String,
+}
+
+impl LaunchFailure {
+    /// `technical` is what the launch state keeps: a sentence, or a rendered
+    /// error with the sentence in it. `message` says it in general.
+    pub(crate) fn new(message: Option<&str>, technical: String) -> Self {
+        let said = said_in(&technical);
+        let reason = match (message, said) {
+            (Some(message), Some(said)) if !message.contains(said.as_str()) => {
+                format!("{message} {said}")
+            }
+            (Some(message), _) => message.to_string(),
+            (None, said) => said.unwrap_or_default(),
+        };
+        Self { reason, technical }
+    }
+}
+
+/// A letters-only name such as `ContentNotFound`: how errors name their kind.
+fn kind_name(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_uppercase())
+        && word.chars().all(|c| c.is_ascii_alphanumeric())
+        && word.chars().skip(1).any(|c| c.is_ascii_uppercase())
+        && word.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// Where a rendered error, `Name(…)` or `Name { … }`, starts in `text`.
+fn rendered_at(text: &str) -> Option<usize> {
+    let mut start = None;
+    let mut before = ' ';
+    for (at, c) in text.char_indices() {
+        match (start, c) {
+            (Some(_), c) if c.is_ascii_alphanumeric() => {}
+            (Some(from), '(') if is_tuple(text, at) => return Some(from),
+            (Some(from), ' ') if text[at..].starts_with(" { ") => return Some(from),
+            (_, c) if c.is_ascii_uppercase() && !before.is_ascii_alphanumeric() => {
+                start = Some(at);
+            }
+            _ => start = None,
+        }
+        before = c;
+    }
+    None
+}
+
+/// Whether what is bracketed from `open` is a rendered error's, and not part of
+/// a file name such as `Game(USA).crt`.
+fn is_tuple(text: &str, open: usize) -> bool {
+    let inside = &text[open + 1..];
+    let mut depth = 1;
+    let end = inside.char_indices().find_map(|(at, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(at)
+    });
+    let Some(end) = end else {
+        return true;
+    };
+    let mut after = inside[end + 1..].chars();
+    match after.next() {
+        Some('.') => after.next().is_none_or(char::is_whitespace),
+        after => after.is_none_or(|c| !c.is_alphanumeric()),
+    }
+}
+
+/// What a launch's own error says, without the rendered error around it: those
+/// stay in Technical details. `None` when it holds no words.
+fn said_in(technical: &str) -> Option<String> {
+    // Rendered text is quoted: what it says is inside.
+    if technical.starts_with('"') {
+        return said_in(&unquoted(technical)?);
+    }
+    let said = match rendered_at(technical) {
+        None => technical.to_string(),
+        Some(at) => {
+            let before = technical[..at].trim_end_matches([' ', ':', '(']);
+            let before = before.trim_end_matches("Technical detail").trim_end();
+            let before = before.trim_end_matches('.');
+            let words = quoted_in(&technical[at..]);
+            match (before.is_empty(), words) {
+                (true, words) => words?,
+                (false, Some(words)) => format!("{before}: {words}"),
+                (false, None) => format!("{before}."),
+            }
+        }
+    };
+    // A name before ": " or alone in brackets is the error's kind, not words.
+    let mut said: String = said
+        .split(": ")
+        .filter(|part| !kind_name(part.trim()))
+        .collect::<Vec<_>>()
+        .join(": ");
+    if let Some((before, kind)) = said.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        && kind_name(kind.split(':').next().unwrap_or(kind))
+    {
+        said = before.to_string();
+    }
+    let said = said.trim();
+    // Still a rendered error within: say nothing rather than that.
+    (!said.is_empty() && rendered_at(said).is_none()).then(|| said.to_string())
+}
+
+/// The words in a rendered error: `Preflight(Error { detail: "…" })`.
+fn quoted_in(rendered: &str) -> Option<String> {
+    ["detail: \"", "error: \"", "message: \"", "(\""]
+        .iter()
+        .find_map(|key| rendered.find(key).map(|at| at + key.len() - 1))
+        .and_then(|at| unquoted(&rendered[at..]))
+}
+
+/// The text quoted at the start of `quoted`.
+fn unquoted(quoted: &str) -> Option<String> {
+    let text = quoted.strip_prefix('"')?;
+    let mut said = String::new();
+    let mut letters = text.chars();
+    loop {
+        match letters.next()? {
+            '"' => break,
+            '\\' => match letters.next()? {
+                'n' | 't' | 'r' => said.push(' '),
+                'u' => return None,
+                other => said.push(other),
+            },
+            other => said.push(other),
+        }
+    }
+    (!said.is_empty()).then_some(said)
+}
+
 impl Attempt {
     pub(crate) fn title(&self) -> &'static str {
         match self {
@@ -378,8 +517,9 @@ impl Attempt {
     }
 
     /// What EmuWiz actually knows, with no cause implied.
-    pub(crate) fn why(&self) -> &'static str {
+    pub(crate) fn why(&self) -> &str {
         match self {
+            Self::CouldNotStart { reason, .. } if !reason.is_empty() => reason,
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
@@ -405,6 +545,16 @@ impl Attempt {
                 "The error text suggests EmuWiz's final pre-launch check declined to start it. This is a hint, not a confirmed diagnosis.",
             ),
             StartFailure::Other => None,
+        }
+    }
+
+    /// Whether it can be tried again, and when.
+    pub(crate) fn again(&self) -> &'static str {
+        match self {
+            Self::CouldNotStart { .. } => {
+                "EmuWiz did not change your game files. It is safe to try again once this is put right."
+            }
+            Self::EndedQuickly { .. } => "EmuWiz did not change your game files.",
         }
     }
 
@@ -444,17 +594,18 @@ impl AttemptTracker {
         self.last = None;
     }
 
-    pub(crate) fn finished(&mut self, game: Option<i64>, failure: Option<String>) {
+    pub(crate) fn finished(&mut self, game: Option<i64>, failure: Option<LaunchFailure>) {
         let elapsed = self.started.take().map(|at| at.elapsed());
         let Some(game) = game else {
             return;
         };
         self.last = match (failure, elapsed) {
-            (Some(technical), _) => Some((
+            (Some(failure), _) => Some((
                 game,
                 Attempt::CouldNotStart {
-                    cause: classify_start_failure(&technical),
-                    technical,
+                    cause: classify_start_failure(&failure.technical),
+                    reason: failure.reason,
+                    technical: failure.technical,
                 },
             )),
             (None, Some(elapsed)) if elapsed < QUICK_EXIT => Some((

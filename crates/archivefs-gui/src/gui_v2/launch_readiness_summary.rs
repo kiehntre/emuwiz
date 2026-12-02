@@ -15,7 +15,7 @@ mod flatpak_graphics;
 mod known_unplayable;
 pub(crate) mod route_truth;
 mod vita3k_package;
-pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding};
+pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding, LaunchFailure};
 pub(crate) use flatpak_graphics::{host_flatpak_graphics, note_flatpak_graphics};
 pub(crate) use known_unplayable::note_known_unplayable;
 pub(crate) use vita3k_package::note_vita3k_package;
@@ -1562,14 +1562,18 @@ fn show_findings(ui: &mut egui::Ui, summary: &GameReadinessSummary) -> Option<Re
     action
 }
 
-fn show_attempt(ui: &mut egui::Ui, attempt: &Attempt) -> Option<ReadinessAction> {
+pub(crate) fn show_attempt(ui: &mut egui::Ui, attempt: &Attempt) -> Option<ReadinessAction> {
     ui.separator();
-    ui.label(egui::RichText::new(attempt.title()).strong());
+    ui.label(
+        egui::RichText::new(attempt.title())
+            .strong()
+            .color(crate::ui::theme::warning(ui)),
+    );
     ui.label(attempt.why());
     if let Some(hint) = attempt.hint() {
         ui.label(hint);
     }
-    ui.label("EmuWiz did not change your game files.");
+    ui.label(attempt.again());
     let fix = attempt.fix();
     let clicked = ui.button(action_label(fix)).clicked();
     crate::ui::components::technical_details(ui, "launch_attempt_details", |ui| {
