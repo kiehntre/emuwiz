@@ -164,14 +164,12 @@ pub struct Imported {
 
 /// Games EmuWiz downloaded that are still in the library folder.
 pub fn installed(paths: &HomebrewPaths) -> Result<Vec<Receipt>, String> {
-    // An import or removal that is running settles its own receipts.
-    let receipts = match WRITER.try_lock() {
-        Ok(_writer) => load_reconciled(paths)?,
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            let _writer = e.into_inner();
-            load_reconciled(paths)?
-        }
-        Err(std::sync::TryLockError::WouldBlock) => load_receipts(paths)?,
+    // Waits for a running import or removal, so a removal that stopped part
+    // way is always settled first. The browser reads the list only when it
+    // opens and after its own job has finished.
+    let receipts = {
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        load_reconciled(paths)?
     };
     Ok(receipts
         .receipts
@@ -324,7 +322,7 @@ pub fn remove(
             return Err(error);
         }
     }
-    step(Step::BeforeFinish);
+    step(Before::Finish);
     set(&mut receipts, false);
     save_receipts(&paths, &receipts)?;
     done.removed_to = Some(kept);
@@ -422,14 +420,14 @@ fn take_out(path: &Path, kept: &Path, checked: Identity) -> Result<(), Interrupt
             let _ = fs::remove_file(kept);
         }
     };
-    step(Step::BeforeLink);
+    step(Before::Link);
     fs::hard_link(path, kept)
         .map_err(|e| Interrupted::Undone(format!("Could not move the file: {e}")))?;
     if entry(kept) != Some(checked) {
         unlink_kept();
         return Err(changed());
     }
-    step(Step::BeforeMove);
+    step(Before::Move);
     let aside = leaving(kept);
     if let Err(error) = fs::rename(path, &aside) {
         unlink_kept();
@@ -511,21 +509,21 @@ fn load_reconciled(paths: &HomebrewPaths) -> Result<Receipts, String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    BeforeLink,
-    BeforeMove,
-    BeforeFinish,
+enum Before {
+    Link,
+    Move,
+    Finish,
 }
 
 #[cfg(test)]
-type StepHook = Option<(Step, Box<dyn FnOnce()>)>;
+type StepHook = Option<(Before, Box<dyn FnOnce()>)>;
 #[cfg(test)]
 thread_local! {
     static AT_STEP: std::cell::RefCell<StepHook> = const { std::cell::RefCell::new(None) };
 }
 
 /// Lets a test act between the steps of a removal.
-fn step(at: Step) {
+fn step(at: Before) {
     #[cfg(test)]
     {
         let hook = AT_STEP.with(|h| {

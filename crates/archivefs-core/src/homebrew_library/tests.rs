@@ -393,7 +393,7 @@ fn titles_become_plain_file_names() {
     assert!(file_stem(&"é".repeat(400)).len() <= 82);
 }
 
-fn act_at(step: Step, run: impl FnOnce() + 'static) {
+fn act_at(step: Before, run: impl FnOnce() + 'static) {
     AT_STEP.with(|h| *h.borrow_mut() = Some((step, Box::new(run))));
 }
 
@@ -414,7 +414,7 @@ fn kept_files(w: &World) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn a_file_put_in_the_games_place_while_it_moves_is_never_deleted() {
-    for step in [Step::BeforeLink, Step::BeforeMove] {
+    for step in [Before::Link, Before::Move] {
         let w = world(synthetic_media::nes_ines());
         let path = w.import().unwrap().receipt.path;
         let elsewhere = w._dir.path().join("elsewhere.nes");
@@ -428,7 +428,7 @@ fn a_file_put_in_the_games_place_while_it_moves_is_never_deleted() {
         assert_eq!(fs::read(&elsewhere).unwrap(), synthetic_media::nes_ines());
         let kept = kept_files(&w);
         match step {
-            Step::BeforeLink => {
+            Before::Link => {
                 assert!(kept.is_empty(), "{kept:?}");
                 assert!(error.contains("changed"), "{error}");
             }
@@ -445,7 +445,7 @@ fn a_file_put_in_the_games_place_while_it_moves_is_never_deleted() {
 
 #[test]
 fn a_removal_stopped_part_way_is_settled_when_the_list_is_read() {
-    for step in [Step::BeforeLink, Step::BeforeMove, Step::BeforeFinish] {
+    for step in [Before::Link, Before::Move, Before::Finish] {
         let w = world(synthetic_media::nes_ines());
         let path = w.import().unwrap().receipt.path;
         act_at(step, || panic!("stopped"));
@@ -455,7 +455,7 @@ fn a_removal_stopped_part_way_is_settled_when_the_list_is_read() {
         assert!(stopped.is_err(), "{step:?}");
         let listed = installed(&w.paths).unwrap();
         let kept = kept_files(&w);
-        if step == Step::BeforeFinish {
+        if step == Before::Finish {
             assert!(listed.is_empty(), "{step:?}");
             assert!(!path.exists());
             assert_eq!(kept.len(), 1, "{kept:?}");
