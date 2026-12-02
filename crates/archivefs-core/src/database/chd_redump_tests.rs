@@ -190,6 +190,53 @@ fn a_chd_whose_every_track_matches_redump_is_saved_verified_and_current() {
 }
 
 #[test]
+fn a_chd_verified_track_by_track_identifies_its_system_but_never_lends_its_own_hashes() {
+    let mut lib = library(&game("Orbit (USA)", &TRACKS));
+    let mut outcome = lib.audit();
+    let archive = lib
+        .database
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.absolute_path == lib.chd)
+        .unwrap();
+    let row = lib
+        .database
+        .library_dat_identity_for_item(archive.id, SOURCE)
+        .unwrap()
+        .expect("saved");
+    // Strong enough to give a game with no system its system.
+    assert!(crate::dat::identity::identifies_system(&row));
+    outcome.platform = Some("psx".into());
+    let evidence = crate::platform::identity::PlatformIdentityEvidence::from_verified_dat(
+        &outcome, &lib.chd, 1,
+    )
+    .expect("platform evidence");
+    assert_eq!(evidence.platform, "psx");
+    // Lookup hashes are the catalogue's track 1, never the .chd file's.
+    let summary = lib.summary().unwrap();
+    let view = crate::game_identity_view::GameIdentityView::default()
+        .with_lookup_hashes(&[(summary, row.clone())]);
+    let lookup = view.lookup_hashes().expect("lookup hashes");
+    assert_eq!(lookup.value("SHA-1"), Some(TRACKS[0].3));
+    assert_eq!(lookup.size_bytes, None);
+    let container = [
+        row.audited_hashes.sha1.clone(),
+        row.audited_hashes.md5.clone(),
+        row.audited_hashes.crc32.clone(),
+    ];
+    assert!(container.iter().all(Option::is_some));
+    for value in container.into_iter().flatten() {
+        assert!(
+            lookup
+                .checksums
+                .iter()
+                .all(|(_, v)| *v != value.to_ascii_lowercase())
+        );
+    }
+}
+
+#[test]
 fn a_chd_is_not_verified_when_one_track_differs_or_is_missing() {
     use crate::dat::audit::AuditVerdict;
     let mut wrong = TRACKS;

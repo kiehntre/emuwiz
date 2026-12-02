@@ -275,6 +275,11 @@ impl GameIdentityView {
             {
                 return None;
             }
+            // A CHD matched track by track: the catalogue entry's checksums
+            // describe its first track, never the `.chd` file, so the file's
+            // own hashes and size are never offered with them.
+            let by_track = summary.hash_evidence.matched_algorithm.as_deref()
+                == Some(crate::dat::chd_track_audit::TRACK_SHA1);
             let scope = match &row.archive_member {
                 Some(member) => LookupScope::ArchiveMember {
                     member_name: member.member_name.clone(),
@@ -287,6 +292,7 @@ impl GameIdentityView {
             };
             let checksums = match (entry, &scope) {
                 (Some(checksums), _) => checksums,
+                (None, _) if by_track => return None,
                 (None, LookupScope::WholeFile) => {
                     let audited = &row.audited_hashes;
                     [
@@ -306,6 +312,7 @@ impl GameIdentityView {
                 (None, LookupScope::ArchiveMember { .. }) => return None,
             };
             let size_bytes = match scope {
+                LookupScope::WholeFile if by_track => None,
                 LookupScope::WholeFile => row.audited_hashes.size_bytes,
                 LookupScope::ArchiveMember { .. } => None,
             };

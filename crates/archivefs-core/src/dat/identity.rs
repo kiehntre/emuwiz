@@ -424,11 +424,15 @@ pub fn negative_dat_result_applies(
 /// game's system: every matched file confirmed by SHA-256 or SHA-1. MD5
 /// alone (for any file of the match) is not; CRC32 never reaches an exact
 /// label. Labels are the audit's own (`"SHA-1"`, `"SHA-256/SHA-1"`, ...).
+/// A CHD disc matched on every track's SHA-1 (`"track-sha1"`, a label of its
+/// own, never combined with others) is as strong: its tracks are the files
+/// the catalogue lists.
 pub fn identifies_by_strong_hash(algorithm: &str) -> bool {
-    !algorithm.is_empty()
-        && algorithm
-            .split('/')
-            .all(|part| matches!(part, "SHA-256" | "SHA-1"))
+    algorithm == super::chd_track_audit::TRACK_SHA1
+        || (!algorithm.is_empty()
+            && algorithm
+                .split('/')
+                .all(|part| matches!(part, "SHA-256" | "SHA-1")))
 }
 
 /// Why a result was not saved for a game ([`dat_result_platform_refusal`]).
