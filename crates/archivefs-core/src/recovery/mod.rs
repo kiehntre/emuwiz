@@ -20,6 +20,7 @@
 
 pub mod bulk;
 pub mod capability;
+pub mod component_install;
 pub mod cue_sheet;
 pub mod diagnose;
 pub mod disc_zip;
