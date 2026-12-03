@@ -925,6 +925,7 @@ pub fn launch_prepared_command(
                     .collect(),
                 launch_root: launch_root.clone(),
                 backup_dir: data.join("retroarch-settings-backups"),
+                home: std::env::var_os("HOME").map(PathBuf::from),
             }),
         _ => None,
     };

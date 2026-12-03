@@ -29,6 +29,7 @@ config_save_on_exit = \"true\"\n"
             owned: vec!["cheat_database_path".into(), "config_save_on_exit".into()],
             launch_root: root,
             backup_dir: d.path().join("backups"),
+            home: Some(d.path().join("home")),
         },
         _d: d,
     }
@@ -183,4 +184,105 @@ fn global_core_options_stay_the_players_own() {
     assert_eq!(beside(Some("video_driver = \"gl\"\n"), real), want);
     assert_eq!(beside(Some("core_options_path = \"\"\n"), real), want);
     assert!(beside(Some("core_options_path = \"/x/all.opt\"\n"), real).is_empty());
+}
+
+/// Gambatte gate 3bf4796a (2026-12-03): RetroArch 1.21 rewrites the whole copy
+/// on exit: keys sorted, comments and EmuWiz's marker gone, paths under HOME
+/// as `~/…`, playlist paths moved to the copy's folder, `log_verbosity` from
+/// `--verbose`. Only the person's genuine change reaches their file.
+#[test]
+fn a_real_retroarch_rewrite_writes_back_only_the_genuine_change() {
+    let c = case();
+    let home = c.w.home.clone().unwrap();
+    let shaders = home.join("shaders");
+    let real = format!(
+        "{REAL}video_shader_dir = \"{}\"\ncontent_history_path = \"{}\"\nlog_verbosity = \"false\"\n",
+        shaders.display(),
+        home.join("history.lpl").display()
+    );
+    fs::write(&c.w.real, &real).unwrap();
+    let launched = format!(
+        "{real}# --- generated ---\ncheat_database_path = \"{}\"\nconfig_save_on_exit = \"true\"\n",
+        c.w.launch_root.join("cheats").display()
+    );
+    let w = SettingsWriteback {
+        launched,
+        real_sha256: sha256(real.as_bytes()),
+        ..c.w.clone()
+    };
+    // Sorted, no comments, `~/` for HOME, history moved to the copy's folder,
+    // verbose logging on, and one real change: the audio volume.
+    let rewritten = format!(
+        "audio_volume = \"-6.000000\"\ncheat_database_path = \"{}\"\nconfig_save_on_exit = \"true\"\n\
+content_history_path = \"{}\"\ninput_player1_a = \"x\"\nlog_verbosity = \"true\"\n\
+video_fullscreen = \"false\"\nvideo_shader_dir = \"~/shaders\"\n",
+        w.launch_root.join("cheats").display(),
+        w.launch_root.join("profile/content_history.lpl").display()
+    );
+    fs::write(&w.copy, &rewritten).unwrap();
+    assert_eq!(
+        changed(&w, &rewritten, &real),
+        vec![("audio_volume".to_string(), "-6.000000".to_string())]
+    );
+    let Writeback::Saved { keys, .. } = write_back(&w) else {
+        panic!("the volume change is saved")
+    };
+    assert_eq!(keys, vec!["audio_volume".to_string()]);
+    let now = fs::read_to_string(&w.real).unwrap();
+    assert!(now.contains("audio_volume = \"-6.000000\""), "{now}");
+    for kept in [
+        format!("video_shader_dir = \"{}\"", shaders.display()),
+        format!(
+            "content_history_path = \"{}\"",
+            home.join("history.lpl").display()
+        ),
+        "log_verbosity = \"false\"".to_string(),
+        "cheat_database_path = \"/home/p/cheats\"".to_string(),
+    ] {
+        assert!(now.contains(&kept), "{kept} kept in {now}");
+    }
+    assert!(!now.contains(&*w.launch_root.to_string_lossy()), "{now}");
+}
+
+#[test]
+fn a_home_path_is_the_same_folder_however_it_is_spelled() {
+    let home = Path::new("/h/u");
+    assert_eq!(expanded("~/ra/saves", Some(home)), "/h/u/ra/saves");
+    assert_eq!(expanded("~", Some(home)), "/h/u");
+    assert_eq!(expanded("~other/x", Some(home)), "~other/x");
+    assert_eq!(expanded("~/x", None), "~/x");
+    assert_eq!(expanded("/abs", Some(home)), "/abs");
+}
+
+/// Owner 2026-12-03 (Option B): temporary cheat settings never reach the
+/// person's own file, even when their file has the key and play changed it,
+/// and even when the launch did not list the key as its own.
+#[test]
+fn no_cheat_setting_ever_reaches_the_players_file() {
+    let c = case();
+    let keys = [
+        "cheat_database_path",
+        "apply_cheats_after_load",
+        "apply_cheats_after_toggle",
+        "auto_overrides_enable",
+    ];
+    let mut real = REAL.replace("cheat_database_path = \"/home/p/cheats\"\n", "");
+    for k in keys {
+        real.push_str(&format!("{k} = \"false\"\n"));
+    }
+    fs::write(&c.w.real, &real).unwrap();
+    let w = SettingsWriteback {
+        launched: real.clone(),
+        real_sha256: sha256(real.as_bytes()),
+        owned: Vec::new(),
+        ..c.w.clone()
+    };
+    let mut now = real.clone();
+    for k in keys {
+        now = now.replace(&format!("{k} = \"false\""), &format!("{k} = \"true\""));
+    }
+    fs::write(&w.copy, &now).unwrap();
+    assert_eq!(changed(&w, &now, &real), Vec::new());
+    assert_eq!(write_back(&w), Writeback::NothingChanged);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
 }

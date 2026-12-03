@@ -31,14 +31,17 @@ pub const NEVER_WRITTEN: &[&str] = &[
     // Cheats.
     "cheat_database_path",
     "apply_cheats_after_load",
+    "apply_cheats_after_toggle",
     // Memory access and remote commands.
     "stdin_cmd_enable",
     "network_cmd_enable",
     "network_cmd_port",
     "network_remote_enable",
     "network_remote_base_port",
-    // What EmuWiz sets for a launch.
+    // What EmuWiz sets for a launch ("--verbose" diagnostics rewrite
+    // log_verbosity into the copy on exit).
     "config_save_on_exit",
+    "log_verbosity",
     "savefile_directory",
     "savestate_directory",
     "system_directory",
@@ -68,6 +71,20 @@ pub struct SettingsWriteback {
     pub launch_root: PathBuf,
     /// Where the backup of the person's file goes.
     pub backup_dir: PathBuf,
+    /// The launch's home folder: RetroArch saves paths under it as `~/…`,
+    /// which names the same folder and is not a change.
+    pub home: Option<PathBuf>,
+}
+
+/// A value with a leading `~/` (or a bare `~`) spelled out against `home`.
+fn expanded(value: &str, home: Option<&Path>) -> String {
+    match (home, value.strip_prefix('~')) {
+        (Some(h), Some("")) => h.to_string_lossy().into_owned(),
+        (Some(h), Some(rest)) if rest.starts_with('/') => {
+            format!("{}{rest}", h.to_string_lossy().trim_end_matches('/'))
+        }
+        _ => value.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,15 +170,17 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
     let before = values(&w.launched);
     let real_keys = values(real);
     let root = w.launch_root.to_string_lossy();
+    let same = |a: &str, b: &str| expanded(a, w.home.as_deref()) == expanded(b, w.home.as_deref());
     values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
-            before.iter().any(|(bk, bv)| bk == k && bv != v)
-                && real_keys.iter().any(|(rk, _)| rk == k)
+            before.iter().any(|(bk, bv)| bk == k && !same(bv, v))
+                && real_keys.iter().any(|(rk, rv)| rk == k && !same(rv, v))
                 && !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
                 && !NEVER_WRITTEN.contains(&k.as_str())
                 && !v.contains(root.as_ref())
+                && !expanded(v, w.home.as_deref()).contains(root.as_ref())
                 && !v.contains('"')
                 && !v.contains('\n')
         })
