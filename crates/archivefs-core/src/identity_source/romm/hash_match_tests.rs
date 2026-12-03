@@ -249,3 +249,20 @@ fn shared_lookup_hashes_of_a_zipped_game_find_its_romm_record() {
     };
     assert_eq!(index.find(&crc_only, None), RommHashMatch::None);
 }
+
+#[test]
+fn owned_keys_find_the_same_record_and_nothing_in_a_different_slice() {
+    let records = vec![
+        rom(1, "nes", &[("sha1_hash", OTHER_SHA1)], 10),
+        rom(2, "nes", &[("sha1_hash", SHA1)], 10),
+    ];
+    let keys = RommHashKeys::of(&records);
+    let RommHashMatch::One(hit) = keys.find(&records, &sha1_only(), None) else {
+        panic!("expected one match");
+    };
+    assert_eq!(hit.record.provider_game_id, "2");
+
+    // Keys built for another slice must never index into this one.
+    let shorter = &records[..1];
+    assert_eq!(keys.find(shorter, &sha1_only(), None), RommHashMatch::None);
+}

@@ -1615,9 +1615,17 @@ fn the_older_formats_share_their_layout_between_releases_and_refuse_others() {
             &["usa", "germany", "france", "loaded", "other"],
             &["japan", "yellow"],
         ),
-        (ruby(), &["usa", "germany", "loaded"], &["japan", "other"]),
+        (
+            ruby(),
+            &["usa", "germany", "loaded", "usa-rev2", "other"],
+            &["japan"],
+        ),
         (emerald(), &["usa", "france", "loaded"], &["japan"]),
-        (firered(), &["usa", "france", "loaded"], &["japan", "other"]),
+        (
+            firered(),
+            &["usa", "france", "loaded", "usa-rev1", "other"],
+            &["japan"],
+        ),
         (
             zelda(true),
             &["usa", "europe", "germany", "france", "canada"],

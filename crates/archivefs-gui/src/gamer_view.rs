@@ -1537,6 +1537,12 @@ fn show_game_information_provenance(
                         .unwrap_or("Unknown provider")
                 ));
                 ui.label("Read from the locally cached catalogue - not fetched while browsing.");
+                if found.matched_by == crate::game_metadata::RommRecordMatch::VerifiedContent {
+                    ui.label(
+                        "Matched by this game's verified content: RomM keeps it under \
+                         another name or folder.",
+                    );
+                }
             });
         }
         Some(GameMetadataResult::NotFound) => {
@@ -2224,6 +2230,7 @@ mod game_metadata_enrichment_tests {
         GameMetadataResult::Found(Box::new(crate::game_metadata::GameMetadataFound {
             metadata,
             howlongtobeat: None,
+            matched_by: crate::game_metadata::RommRecordMatch::FilePath,
         }))
     }
 
@@ -2361,6 +2368,7 @@ mod game_metadata_enrichment_tests {
                     completionist_seconds: Some(12 * 60 * 60),
                 },
             ),
+            matched_by: crate::game_metadata::RommRecordMatch::FilePath,
         }));
         let ctx = egui::Context::default();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
