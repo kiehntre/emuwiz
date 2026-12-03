@@ -80,6 +80,7 @@ fn install(app: &mut App, view: ViewPreferences) {
             sources,
             Some(Arc::new(evidence())),
             view.options(),
+            view.across_systems,
             path,
             &app.one_per_game.session.clone(),
             &AtomicBool::new(false),
@@ -110,6 +111,7 @@ const ON: ViewPreferences = ViewPreferences {
     enabled: true,
     suggested: false,
     prefer_english_translations: false,
+    across_systems: false,
 };
 
 fn rows(app: &mut App, context: &egui::Context) -> Vec<i64> {
@@ -811,4 +813,95 @@ fn same_serial_wording_never_claims_a_revision_or_completeness() {
         Some("Playable — disc completeness unknown")
     );
     assert_eq!(completeness_note(WorkKind::Catalogue), None);
+}
+
+/// Grouping across systems: off by default; once on, a confirmed group shows
+/// one row, on its preferred system, and its other systems follow it when
+/// opened. Nothing is grouped without a confirmation.
+#[test]
+fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
+    use archivefs_core::editions::systems::{self as core_systems, NewGroup, RommFile, RommMatch};
+    assert!(!ViewPreferences::default().across_systems, "off by default");
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let settings = folder.path().join("p.json");
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    let mut lib = library();
+    let mut games: Vec<_> = lib.games.iter().map(|game| game.archive.clone()).collect();
+    games.push(archive(7, "Zed (USA)", Some("Mega Drive")));
+    let sources = lib.edition_sources.take();
+    let mut lib = Library::new(games);
+    lib.edition_sources = sources;
+    app.library = Arc::new(lib);
+    app.loaded = true;
+    app.router.current = Route::BrowsePlay;
+    app.one_per_game.settings = Some(Ok(settings.clone()));
+    let across = ViewPreferences {
+        across_systems: true,
+        ..ON
+    };
+    install(&mut app, across);
+    // RomM's evidence, as its import would give it: one IGDB id for both.
+    let romm: HashMap<i64, RommFile> = [1, 7]
+        .into_iter()
+        .map(|id| {
+            let file = RommFile {
+                igdb: Some("9".into()),
+                matched: RommMatch::HashConfirmed,
+                conflict: false,
+                title: None,
+                release_year: None,
+            };
+            (id, file)
+        })
+        .collect();
+    let built = app.one_per_game.built.as_mut().unwrap();
+    let mut current = built.systems.clone().expect("worked out when on");
+    current.romm = Arc::new(romm);
+    let view = core_systems::build(
+        &built.index,
+        &current.files,
+        &current.romm,
+        &Default::default(),
+    );
+    assert_eq!(view.suggestions.len(), 1);
+    assert!(view.groups.is_empty());
+    current.view = Arc::new(view);
+    built.systems = Some(current.clone());
+    app.one_per_game.version += 1;
+    let mut ids = rows(&mut app, &context);
+    ids.sort();
+    assert_eq!(ids, [1, 4, 5, 6, 7], "a suggestion changes no rows");
+
+    let group = NewGroup::from_suggestion(
+        &current.view.suggestions[0],
+        &built_index(&app),
+        &current.files,
+        &current.romm,
+    );
+    app.one_per_game.change_systems(
+        super::systems::Change::Confirm(vec![group], false),
+        &context,
+    );
+    settle(&mut app);
+    let ids = rows(&mut app, &context);
+    assert!(!ids.contains(&7), "one row for the game: {ids:?}");
+    assert!(ids.contains(&1));
+    press(&context, &mut app, "2 systems · 3 versions +");
+    let ids = rows(&mut app, &context);
+    assert!(ids.contains(&7) && ids.contains(&2), "{ids:?}");
+    let layout = frame(&context, &mut app, SIZE);
+    assert!(
+        text_pos(&layout, "Also on Mega Drive").is_some(),
+        "{:?}",
+        text(&layout)
+    );
+    // Saved beside the version choices, and only there.
+    let saved = preferences::load_at(&settings).unwrap();
+    assert_eq!(saved.systems.groups.len(), 1);
+}
+
+fn built_index(app: &App) -> EditionIndex {
+    EditionIndex::clone(&app.one_per_game.built.as_ref().unwrap().index)
 }
