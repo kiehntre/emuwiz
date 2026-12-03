@@ -489,3 +489,40 @@ fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
         "the old snapshot is unchanged, the state is not"
     );
 }
+
+#[test]
+fn a_catalogue_missing_when_first_read_is_read_again_once_restored() {
+    let (path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], false);
+    let dat = matcher.fixture.root.join("nes.dat");
+    let config = matcher.fixture.root.join("dat_sources.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[sources]]\nid = \"{SOURCE}\"\ndisplay_name = \"NES\"\npath = \"{}\"\nkind = \"file\"\nenabled = true\nplatform = \"NES\"\nhealth_state = \"valid\"\n",
+            dat.display()
+        ),
+    )
+    .unwrap();
+    matcher.content.dat_sources_config = Some(config);
+    matcher.content.catalogue_stamp = matcher.content.catalogue_stamp_now();
+
+    // The DAT is not there on the first lookup, so nothing loads.
+    assert_eq!(
+        matcher.content.find(&path).unwrap(),
+        RommContentLookup::NotVerified
+    );
+    let before = matcher.content.revision().unwrap();
+    assert_eq!(
+        matcher.content.revision().unwrap(),
+        before,
+        "unchanged while the DAT stays missing"
+    );
+
+    // Restoring it, with nothing else changed, is a change.
+    std::fs::write(&dat, b"<datafile/>").unwrap();
+    assert_ne!(
+        matcher.content.revision().unwrap(),
+        before,
+        "a restored catalogue is read again"
+    );
+}
