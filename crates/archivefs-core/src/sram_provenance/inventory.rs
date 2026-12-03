@@ -6,26 +6,60 @@ use crate::persistent_state_inventory::{
 };
 use std::collections::BTreeMap;
 
+/// RetroArch's own save folder as the Native/User profile names it, which the
+/// Saves page lists even when no RetroArch profile is remembered. The
+/// configured folder is found whichever cores are installed (Codex on #626:
+/// without a Gambatte core it went unlisted and pre-cheat protection refused
+/// every save); only origin associations need the observation scope.
+pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
+    native_save_root_for(&native_user_scope())
+}
+
+fn native_user_scope() -> Result<Scope, String> {
+    discover_scope(native_user_profile())
+}
+
+fn native_user_profile() -> ProfileRef {
+    ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    }
+}
+
+fn native_save_root_for(scope: &Result<Scope, String>) -> Option<PersistentStateRoot> {
+    let saves = match scope {
+        Ok(s) => s.saves.clone(),
+        Err(_) => discover_save_root(native_user_profile()).ok()?,
+    };
+    Some(PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        saves,
+        Some(PersistentStateType::NativeSave),
+    ))
+}
+
+/// `roots` plus RetroArch's discovered save folder, unless a RetroArch root
+/// already names that folder: the same list the Saves page reads.
+pub fn with_native_save_root(
+    roots: &[PersistentStateRoot],
+    discovered: Option<PersistentStateRoot>,
+) -> Vec<PersistentStateRoot> {
+    let mut roots = roots.to_vec();
+    if let Some(found) = discovered
+        && !roots
+            .iter()
+            .any(|r| r.path == found.path && r.emulator == StateEmulator::RetroArch)
+    {
+        roots.push(found);
+    }
+    roots
+}
+
 /// The ordinary inventory stays provider-neutral. This projection adds a
 /// separate, sealed, per-artifact origin fact and never fills game_identity.
 pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentStateInventory {
-    let profile = ProfileRef {
-        profile_kind: ProfileKind::Native,
-        scope: ProfileScope::User,
-    };
-    let scope = discover_scope(profile);
-    let mut roots = roots.to_vec();
-    if let Ok(s) = &scope
-        && !roots
-            .iter()
-            .any(|r| r.path == s.saves && r.emulator == StateEmulator::RetroArch)
-    {
-        roots.push(PersistentStateRoot::configured(
-            StateEmulator::RetroArch,
-            s.saves.clone(),
-            Some(PersistentStateType::NativeSave),
-        ));
-    }
+    let scope = native_user_scope();
+    let roots = with_native_save_root(roots, native_save_root_for(&scope));
     let mut result = inventory::inventory_persistent_state(&roots);
     if let Ok(d) = DIAGNOSTIC.lock()
         && let Some(reason) = d.as_ref()

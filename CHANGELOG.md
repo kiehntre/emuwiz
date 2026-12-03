@@ -15,6 +15,12 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Amstrad CPC disk games (`.dsk`) play from private copies in RetroArch's Caprice32 (cap32) core. What a
+  game saves to its disks is kept with its private copy, for that game alone, and backed up with it; the
+  original disks are never written to. Without this, Caprice32 keeps every game's disk changes by disk name
+  in one folder, where games whose disks are named alike would take each other's saves. A game is not
+  started with another core, or where RetroArch's settings could keep the copy's save folder for every
+  game; it says why.
 - Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
   descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
   Game Boy Advance games, check them, add them to the library and play them.

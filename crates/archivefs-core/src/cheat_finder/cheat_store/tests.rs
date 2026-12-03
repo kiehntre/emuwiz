@@ -13,6 +13,7 @@ fn cheat(name: &str) -> SavedCheat {
     SavedCheat {
         id: SavedCheat::new_id().unwrap(),
         name: name.into(),
+        description: String::new(),
         stage: Stage::BehaviourVerified,
         evidence: "Set 0x85cc to 2, read back 2; you said the game changed".into(),
         profile: "spectrum-48k-fuse".into(),
@@ -340,6 +341,7 @@ fn rename_keeps_identity_stage_and_evidence() {
         got[0],
         SavedCheat {
             name: "Infinite lives".into(),
+            description: String::new(),
             ..c.clone()
         }
     );
@@ -853,6 +855,233 @@ fn the_store_opens_where_no_emuwiz_data_folder_exists_yet() {
     let link = d.path().join("link");
     std::os::unix::fs::symlink(&data, &link).unwrap();
     assert!(CheatStore::open(&link).is_err());
+}
+
+// ---- Stage B: the permanent cheat library ----
+
+fn sonic_key() -> GameKey {
+    GameKey {
+        sha256: [9; 32],
+        crc32: 0x1234_5678,
+        size: 524_288,
+        basename_hint: "Sonic.md".into(),
+    }
+}
+
+#[test]
+fn a_description_is_kept_and_an_older_file_without_one_still_reads() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cw")).unwrap();
+    let plain = cheat("Lives");
+    store.add(&key(), plain.clone()).unwrap();
+    // Without a description the file has no description field at all.
+    let text = fs::read_to_string(store.game_path(&key())).unwrap();
+    assert!(
+        !text.contains("description"),
+        "older files keep their bytes"
+    );
+    let edit = Edit {
+        description: Some("Infinite lives.\nTurn off before the last level.".into()),
+        ..Edit::default()
+    };
+    store.edit(&key(), &plain.id, &edit).unwrap();
+    let got = &store.list(&key()).unwrap()[0];
+    assert_eq!(got.description, edit.description.clone().unwrap());
+    // Naming and describing never change what the cheat does or its proof.
+    assert_eq!(got.stage, Stage::BehaviourVerified);
+    assert_eq!(got.evidence, plain.evidence);
+    for bad in ["x".repeat(MAX_DESCRIPTION_BYTES + 1), "tab\there".into()] {
+        let e = Edit {
+            description: Some(bad),
+            ..Edit::default()
+        };
+        assert!(store.edit(&key(), &plain.id, &e).is_err());
+    }
+}
+
+#[test]
+fn a_new_value_or_kind_is_a_changed_cheat_that_is_off_until_seen_again() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cw")).unwrap();
+    let mut c = cheat("Lives");
+    c.also_verified.push(CoreRecord {
+        core_sha256: "a".repeat(64),
+        evidence: "seen".into(),
+        at: 1,
+    });
+    store.add(&key(), c.clone()).unwrap();
+    store.set_enabled(&key(), &c.id, true).unwrap();
+    assert!(store.list(&key()).unwrap()[0].enabled);
+    store
+        .edit(
+            &key(),
+            &c.id,
+            &Edit {
+                value: Some(9),
+                kind: Some(KIND_FREEZE.into()),
+                name: Some("Lives held at 9".into()),
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+    let got = &store.list(&key()).unwrap()[0];
+    assert_eq!((got.value, got.kind.as_str()), (9, KIND_FREEZE));
+    assert_eq!(got.name, "Lives held at 9");
+    assert_eq!(got.stage, Stage::Imported);
+    assert!(got.edited());
+    assert_eq!(got.stage_words(), "changed, not verified yet");
+    assert!(
+        got.evidence.contains("Sets 0x85cc to 2"),
+        "{}",
+        got.evidence
+    );
+    assert!(!got.enabled, "a changed cheat is turned off");
+    assert!(
+        got.also_verified.is_empty(),
+        "old re-verifications were for the old value"
+    );
+    // It cannot be turned on until it is verified again.
+    let e = store.set_enabled(&key(), &c.id, true).unwrap_err();
+    assert!(e.contains("before turning it on"), "{e}");
+    // Trying it and answering Yes verifies it again (the existing route).
+    store
+        .verify(&key(), &c.id, "Held 0x85cc at 9; you saw it stay")
+        .unwrap();
+    store.set_enabled(&key(), &c.id, true).unwrap();
+    // A value that does not fit and an unknown kind are refused, unchanged.
+    for e in [
+        Edit {
+            value: Some(256),
+            ..Edit::default()
+        },
+        Edit {
+            kind: Some("poke".into()),
+            ..Edit::default()
+        },
+    ] {
+        assert!(store.edit(&key(), &c.id, &e).is_err());
+    }
+    assert_eq!(store.list(&key()).unwrap()[0].value, 9);
+}
+
+#[test]
+fn only_a_cheat_seen_working_can_be_turned_on_and_a_file_saying_otherwise_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cw")).unwrap();
+    let c = cheat("Lives");
+    store.add(&key(), c.clone()).unwrap();
+    let (text, _) = store.export(&key(), &[]).unwrap();
+    let other = CheatStore::open(&d.path().join("cw2")).unwrap();
+    other.import(&key(), text.as_bytes()).unwrap();
+    let imported = &other.list(&key()).unwrap()[0];
+    assert!(!imported.enabled);
+    assert!(other.set_enabled(&key(), &imported.id, true).is_err());
+    // A file claiming an unverified cheat is on fails its check.
+    let mut v: Json = serde_json::from_str(&render(&key(), std::slice::from_ref(&c))).unwrap();
+    v.as_object_mut().unwrap().remove("checksum");
+    v["cheats"][0]["stage"] = json!(1);
+    v["cheats"][0]["enabled"] = json!(true);
+    assert!(SavedCheat::from_json(&v["cheats"][0]).is_err());
+    // Turning off is always possible.
+    store.set_enabled(&key(), &c.id, true).unwrap();
+    store.set_enabled(&key(), &c.id, false).unwrap();
+    assert!(!store.list(&key()).unwrap()[0].enabled);
+}
+
+#[test]
+fn a_backup_restored_here_keeps_proof_and_choices_and_never_overwrites() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cw")).unwrap();
+    let lives = cheat("Lives");
+    let mut clock = cheat("Clock");
+    clock.profile = "mega-drive-genesis-plus-gx".into();
+    clock.address = 0xfffe24;
+    store.add(&key(), lives.clone()).unwrap();
+    store.add(&sonic_key(), clock.clone()).unwrap();
+    store.set_enabled(&key(), &lives.id, true).unwrap();
+    let (text, games, cheats) = store.export_collection().unwrap();
+    assert_eq!((games, cheats), (2, 2));
+
+    // Lost: one game's cheats deleted, the other's renamed since.
+    store.delete(&sonic_key(), &clock.id).unwrap();
+    store.rename(&key(), &lives.id, "Lives (mine)").unwrap();
+    let r = store.import_collection(text.as_bytes()).unwrap();
+    assert!(r.sealed);
+    assert_eq!((r.games, r.added, r.skipped), (2, 1, 0));
+    assert_eq!(
+        r.refused.len(),
+        1,
+        "same id, other content: refused, not overwritten"
+    );
+    assert_eq!(names(&store), vec!["Lives (mine)"]);
+    let back = &store.list(&sonic_key()).unwrap()[0];
+    assert_eq!(back, &clock, "restored exactly, proof included");
+    // Restoring again changes nothing.
+    let again = store.import_collection(text.as_bytes()).unwrap();
+    assert_eq!(again.added, 0);
+}
+
+#[test]
+fn a_backup_from_elsewhere_comes_in_as_imported_off_and_unverified() {
+    let d = tempfile::tempdir().unwrap();
+    let mine = CheatStore::open(&d.path().join("a")).unwrap();
+    let theirs = CheatStore::open(&d.path().join("b")).unwrap();
+    let c = cheat("Lives");
+    theirs.add(&key(), c.clone()).unwrap();
+    theirs.set_enabled(&key(), &c.id, true).unwrap();
+    let (text, _, _) = theirs.export_collection().unwrap();
+    let r = mine.import_collection(text.as_bytes()).unwrap();
+    assert!(!r.sealed, "another store's seal does not verify here");
+    assert_eq!(r.added, 1);
+    let got = &mine.list(&key()).unwrap()[0];
+    assert_eq!(got.stage, Stage::Imported);
+    assert!(!got.enabled);
+    assert!(got.carried.is_some());
+}
+
+#[test]
+fn a_changed_damaged_or_foreign_backup_is_refused_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cw")).unwrap();
+    store.add(&key(), cheat("Lives")).unwrap();
+    let (text, _, _) = store.export_collection().unwrap();
+    let fresh = CheatStore::open(&d.path().join("fresh")).unwrap();
+    // Changed after sealing (checksum recomputed, seal not): not sealed,
+    // so treated as an import, never as a trusted restore.
+    let mut v: Json = serde_json::from_str(&text).unwrap();
+    v.as_object_mut().unwrap().remove("checksum");
+    v["games"][0]["cheats"][0]["value"] = json!(99);
+    let sum = sha_hex(canonical(&v).as_bytes());
+    v["checksum"] = json!(sum);
+    let forged = canonical(&v);
+    let r = store.import_collection(forged.as_bytes()).unwrap();
+    assert!(!r.sealed);
+    // Damaged: nothing changes anywhere.
+    let mut bad = text.clone().into_bytes();
+    let i = bad.len() / 2;
+    bad[i] ^= 1;
+    assert!(fresh.import_collection(&bad).is_err());
+    assert!(fresh.all_games().unwrap().is_empty());
+    // A per-game export is not a backup.
+    let (one, _) = store.export(&key(), &[]).unwrap();
+    assert!(fresh.import_collection(one.as_bytes()).is_err());
+}
+
+#[test]
+fn a_game_file_that_fails_its_checks_stops_the_backup() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("cw");
+    let store = CheatStore::open(&root).unwrap();
+    store.add(&key(), cheat("Lives")).unwrap();
+    let p = store.game_path(&key());
+    let mut t = fs::read(&p).unwrap();
+    let i = t.len() - 3;
+    t[i] ^= 1;
+    fs::write(&p, t).unwrap();
+    assert!(
+        store.export_collection().is_err(),
+        "never a backup that silently drops a game"
+    );
 }
 
 /// CALIBURN: a published code of several lines is ONE cheat of several

@@ -5241,11 +5241,18 @@ fn a_copy_prepared_as_another_system_is_not_reused_for_saturn() {
 /// A prepared CD32 copy for other modules' tests: what keeps it, its store and
 /// its launch file.
 pub(crate) fn prepared_copy_for_tests() -> (impl Sized, PreparedMediaStore, PathBuf) {
+    let (lab, store, launch, _zip) = prepared_copy_with_source_for_tests();
+    (lab, store, launch)
+}
+
+/// [`prepared_copy_for_tests`] with the ZIP the copy was prepared from.
+pub(crate) fn prepared_copy_with_source_for_tests()
+-> (impl Sized, PreparedMediaStore, PathBuf, PathBuf) {
     let lab = Lab::new();
     let zip = lab.standard_zip();
     let launch = lab.prepare(&zip).unwrap().summary.launch_path;
     let store = lab.store.clone();
-    (lab, store, launch)
+    (lab, store, launch, zip)
 }
 
 /// A prepared Saturn ZIP on a filesystem that, like a FUSE mount, has no

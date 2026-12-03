@@ -245,7 +245,11 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
         assert!(profile_ram_fact(id).is_none(), "{id}");
     }
     assert!(write_allowlist("spectrum-128k-fuse").is_empty());
-    assert_eq!(write_allowlist("game-boy-gambatte").len(), 1);
+    // Work RAM bank 0 and (original Game Boy, measured map only) bank 1.
+    assert_eq!(
+        write_allowlist("game-boy-gambatte"),
+        [Span::of(0xC000, 0x1000), Span::of(0xD000, 0x1000)]
+    );
 }
 
 /// W7 (owner 2026-11-28): the original Game Boy on gambatte writes single
@@ -288,11 +292,12 @@ fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
         ..gate(&lock, &[], true)
     };
     let set = |a: u32, v: Value| g.check(&request(a, v, WriteKind::SetOnce));
-    assert!(set(0xc000, Value::U8(1)).is_ok());
-    assert!(set(0xcfff, Value::U8(1)).is_ok());
-    for a in [
-        0xbfff, 0xd000, 0xdfff, 0xa000, 0xe000, 0xfe00, 0xff80, 0x0134,
-    ] {
+    // Banks 0 and 1 of work RAM (bank 1 fixed on the original Game Boy;
+    // the session adds the map condition, game_boy_wram1_mapped).
+    for a in [0xc000, 0xcfff, 0xd000, 0xdfff] {
+        assert!(set(a, Value::U8(1)).is_ok(), "{a:#x}");
+    }
+    for a in [0xbfff, 0xa000, 0xe000, 0xfe00, 0xff80, 0x0134] {
         let why = set(a, Value::U8(1)).unwrap_err().0;
         assert!(
             why.contains("not in the machine's writable memory"),
@@ -315,6 +320,55 @@ fn game_boy_writes_single_bytes_in_fixed_wram_only_and_has_no_states() {
         spectrum
             .check(&request(0x5c78, wide, WriteKind::SetOnce))
             .is_ok()
+    );
+}
+
+/// CALIBURN (owner 2026-12-03): Game Boy work RAM bank 1 is written only
+/// when the map is the measured one; otherwise bank 0 alone, as before.
+#[test]
+fn game_boy_bank_1_is_written_only_with_the_measured_map() {
+    const GB: &str = "game-boy-gambatte";
+    // Measured (Gambatte v0.5.0, Pokemon Red with #689): ROM, VRAM, cart
+    // RAM window, then bank 0 and bank 1 as their own descriptors.
+    let measured = [
+        (0x0000, 0x4000),
+        (0x4000, 0x4000),
+        (0x8000, 0x2000),
+        (0xA000, 0x2000),
+        (0xC000, 0x1000),
+        (0xD000, 0x1000),
+    ];
+    assert!(game_boy_wram1_mapped(&measured));
+    // Uncertain maps: work RAM as one descriptor, bank 1 missing, moved or
+    // of another size.
+    for uncertain in [
+        vec![(0x0000, 0xA000), (0xC000, 0x2000)],
+        vec![(0xC000, 0x1000)],
+        vec![(0xC000, 0x1000), (0xD000, 0x800)],
+        vec![(0xC000, 0x1000), (0xD000, 0x2000)],
+        vec![],
+    ] {
+        assert!(!game_boy_wram1_mapped(&uncertain), "{uncertain:x?}");
+    }
+    let one = |a: u32| Span::of(a, 1);
+    // With the measured map nothing is refused here.
+    for a in [0xc000, 0xd000, 0xdfff] {
+        assert_eq!(game_boy_wram1_refusal(GB, true, &one(a)), None);
+    }
+    // Without it, bank 1 is refused and bank 0 keeps working.
+    assert_eq!(game_boy_wram1_refusal(GB, false, &one(0xcfff)), None);
+    for a in [0xd000, 0xd347, 0xdfff] {
+        assert!(
+            game_boy_wram1_refusal(GB, false, &one(a)).is_some(),
+            "{a:#x}"
+        );
+    }
+    // A value reaching into bank 1 from bank 0 counts as touching it.
+    assert!(game_boy_wram1_refusal(GB, false, &Span::of(0xcfff, 2)).is_some());
+    // Other machines are not affected by this rule.
+    assert_eq!(
+        game_boy_wram1_refusal("spectrum-48k-fuse", false, &one(0xd000)),
+        None
     );
 }
 

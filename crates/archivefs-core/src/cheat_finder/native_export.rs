@@ -164,6 +164,11 @@ pub const RULES: &[ExportRule] = &[
     ),
 ];
 
+/// Stage B: some machine's cheats can be used with this RetroArch core.
+pub fn has_rule_for_core(core_stem: &str) -> bool {
+    RULES.iter().any(|r| r.core_stem == core_stem)
+}
+
 /// The export rule of a profile; `None`: its cheats are not exported.
 pub fn rule_for(profile: &str) -> Option<&'static ExportRule> {
     RULES.iter().find(|r| r.profile == profile)
@@ -175,7 +180,12 @@ impl ExportRule {
         let inside = write_allowlist(self.profile)
             .iter()
             .any(|s| s.start <= address && u64::from(address) < s.end);
-        if !inside {
+        // An exported cheat runs in normal play, where the finder's Game Boy
+        // checks (hardware pin, measured map) are not made: work RAM bank 1
+        // stays a finder-only place.
+        let bank1 = self.profile == "game-boy-gambatte"
+            && super::write::GAME_BOY_WRAM1.contains(&super::write::Span::of(address, 1));
+        if !inside || bank1 {
             return None;
         }
         match core_ram::binding(self.profile) {
@@ -480,9 +490,8 @@ fn entry_text(i: usize, name: &str, w: &ChtWrite) -> String {
 /// RetroArch's file name for this game: the content file's name without
 /// its extension, plus `.cht`. Refused when that name is not plain.
 pub fn cht_file_name(content: &Path) -> Result<String, String> {
-    let stem = content
-        .file_stem()
-        .and_then(OsStr::to_str)
+    // The name RetroArch itself looks for, or the file is never loaded.
+    let stem = crate::patch_manager::retroarch_cheat_basename(content)
         .ok_or("the game file's name cannot be used for a RetroArch cheat file")?;
     if stem.is_empty()
         || stem.trim() != stem

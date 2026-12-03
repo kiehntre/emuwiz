@@ -524,14 +524,13 @@ fn real_saves_are_passthrough_and_real_config_is_protected() {
 }
 
 #[test]
-fn retroarch_plan_disables_save_on_exit_and_uses_a_scratch_profile() {
+fn retroarch_plan_keeps_the_players_own_settings_and_sets_only_cheat_keys() {
     let plan = plan_cheat_launch(&base_request(vec![select("lives")]));
     let settings = plan.retroarch.as_ref().unwrap();
     let root = facts().launch_root.unwrap();
     let text = &settings.base_config_contents;
     for line in [
         "config_save_on_exit = \"false\"",
-        "auto_overrides_enable = \"false\"",
         "apply_cheats_after_load = \"true\"",
     ] {
         assert!(text.contains(line), "{line}");
@@ -544,20 +543,28 @@ fn retroarch_plan_disables_save_on_exit_and_uses_a_scratch_profile() {
                 settings.base_config_path.to_string_lossy().into_owned()
             ]
     );
-    // Auxiliary writable state is redirected into scratch.
+    // Stage B (owner, 2026-12-02): ordinary Play with cheats keeps the
+    // person's overrides, per-game core options, remaps, history and the
+    // rest; the generated lines never mention them, so the person's own
+    // values (copied from their settings file) apply.
     for key in [
+        "auto_overrides_enable",
+        "game_specific_options",
         "core_options_path",
         "rgui_config_directory",
+        "input_remapping_directory",
+        "content_history_path",
+        "playlist_directory",
         "cache_directory",
         "log_dir",
+        "video_fullscreen",
+        "video_shader_enable",
     ] {
-        let line = text
-            .lines()
-            .find(|line| line.starts_with(key))
-            .unwrap_or_else(|| panic!("{key}"));
         assert!(
-            line.contains(&root.to_string_lossy().into_owned()),
-            "{line}"
+            !text
+                .lines()
+                .any(|line| line.starts_with(&format!("{key} "))),
+            "{key} must stay the person's own"
         );
     }
     assert!(!text.contains("retroarch.cfg"));

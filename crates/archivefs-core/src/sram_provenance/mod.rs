@@ -30,10 +30,36 @@ use std::{
 mod capture;
 mod inventory;
 mod protocol;
+mod settings_check;
 mod store;
 pub(crate) use capture::prepare_attested;
-pub use inventory::inventory_with_sram_origins;
+pub(crate) use capture::{not_observed, observation_supported};
+pub use inventory::{
+    discovered_native_save_root, inventory_with_sram_origins, with_native_save_root,
+};
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// How a Play with cheats session that could not be observed is explained:
+/// the game still plays, but its saves are not recorded as made with cheats.
+pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
+/// Owner 2026-12-03: how a Play with cheats session whose emulator or system
+/// has no cheat-save tracking yet is explained. Neutral information, never a
+/// problem; the session plays normally.
+pub const CHEAT_TRACKING_UNSUPPORTED: &str = "Play with cheats: saves are not tracked for this emulator or system yet, so saves from this session are not marked as made with cheats, nor as made without them.";
+
+/// What a Play with cheats launch knows about recording its saves as made
+/// with cheats (owner 2026-12-03: three outcomes). Only `Verified` ever lets a
+/// save be recorded; neither of the others marks a save verified or
+/// cheat-free, and neither stops the game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheatTracking {
+    /// The session is observed: its saves are recorded as made with cheats.
+    Verified,
+    /// Tracking does not exist yet for this emulator or system. Information.
+    Unsupported(String),
+    /// Tracking applies and was attempted but could not be verified. The
+    /// text starts with [`CHEAT_TRACKING_UNVERIFIED`] and needs attention.
+    Failed(String),
+}
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {
         *d = Some(reason);
@@ -301,30 +327,68 @@ fn catalogue_root() -> Result<PathBuf, String> {
         .map(|p| p.join("snapshots/sram-origins-v1"))
         .map_err(|e| e.to_string())
 }
-fn discover_scope(
+/// The selected RetroArch profile's own explicit save folder, whichever
+/// cores are installed. Listing saves needs only this; SRAM observation
+/// needs more (see [`discover_scope`]).
+pub(crate) fn discover_save_root(
     profile: crate::emulator_environment::retroarch::ProfileRef,
-) -> Result<Scope, String> {
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::DiscoveryEnvironment;
+    discover_save_root_in(&DiscoveryEnvironment::from_process_environment(), profile)
+}
+fn discover_save_root_in(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<PathBuf, String> {
+    let p = selected_profile(env, profile)?;
+    let saves = explicit_saves(&p)?;
+    open_directory(&saves, false)?;
+    check_components(&saves)?;
+    fs::canonicalize(&saves).map_err(|e| e.to_string())
+}
+fn selected_profile(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<crate::emulator_environment::retroarch::RetroArchProfile, String> {
     use crate::emulator_environment::{HostReadOnlyFilesystem, retroarch::*};
-    let env = DiscoveryEnvironment::from_process_environment();
-    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env)
+    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, env)
         .map_err(|e| format!("{e:?}"))?;
-    let p = report
+    report
         .profiles
-        .iter()
+        .into_iter()
         .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
-        .ok_or("Selected RetroArch settings are unavailable")?;
-    let configuration = &p.config_file.path;
-    if configuration.lossy {
-        return Err("Lossy configuration path refused".into());
-    }
-    let saves = p
-        .paths
+        .ok_or_else(|| "Selected RetroArch settings are unavailable".into())
+}
+fn explicit_saves(
+    p: &crate::emulator_environment::retroarch::RetroArchProfile,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::PathPurpose;
+    p.paths
         .iter()
         .find(|p| p.purpose == PathPurpose::Saves)
         .and_then(|p| p.resolved_path.as_ref())
         .filter(|p| !p.lossy)
-        .ok_or("Explicit RetroArch save directory is unavailable")?;
-    let save_path = PathBuf::from(&saves.display);
+        .map(|p| PathBuf::from(&p.display))
+        .ok_or_else(|| "Explicit RetroArch save directory is unavailable".into())
+}
+/// Everything SRAM observation is bound to: the save folder, the settings
+/// file, exactly one native executable and exactly one Gambatte core.
+fn discover_scope(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<Scope, String> {
+    use crate::emulator_environment::retroarch::DiscoveryEnvironment;
+    discover_scope_in(&DiscoveryEnvironment::from_process_environment(), profile)
+}
+fn discover_scope_in(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<Scope, String> {
+    let p = selected_profile(env, profile)?;
+    let configuration = &p.config_file.path;
+    if configuration.lossy {
+        return Err("Lossy configuration path refused".into());
+    }
+    let save_path = explicit_saves(&p)?;
     let save_directory = open_directory(&save_path, false)?;
     let stamp = Stamp::from_metadata(&save_directory.metadata().map_err(|e| e.to_string())?);
     let [exe] = p.evidence.executables.as_slice() else {
@@ -345,7 +409,7 @@ fn discover_scope(
         selected_executable: exe.display.clone().into(),
         selected_core: core.full_path.display.clone().into(),
         configuration: object(Path::new(&configuration.display))?.0,
-        saves: saves.display.clone().into(),
+        saves: save_path,
         saves_identity: DirectoryIdentity {
             device: stamp.device,
             inode: stamp.inode,

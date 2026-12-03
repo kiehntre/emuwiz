@@ -417,6 +417,11 @@ fn unsupported_damaged_and_packed_media_are_blocked() {
         "{}",
         media.detail
     );
+    // FS-UAE can start it from its own card: Play points there instead of
+    // refusing.
+    let play = zipped.check(K::Play).unwrap();
+    assert_eq!(play.state, Warning);
+    assert_eq!(play.detail, ZIP_PLAY_NOTE);
     let damaged = assess_amiga_game(AMIGA, Path::new("a.adf"), true, None, Some(&facts));
     assert_eq!(state(&damaged, K::Media), Blocked);
 

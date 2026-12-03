@@ -60,6 +60,9 @@ pub(super) struct Report {
     pub retroarch: RelinkReport,
     /// What happened to ES-DE's gamelists, if they were involved.
     pub es_de: Option<String>,
+    /// What RomM is predicted to do with each moved game's entry (nothing
+    /// is sent to RomM).
+    pub romm: Option<String>,
     /// Systems RomM should rescan (old and new folders).
     pub romm_platforms: BTreeSet<String>,
     pub transactions: Vec<String>,
@@ -133,6 +136,7 @@ impl Report {
             ));
         }
         lines.extend(self.es_de.clone());
+        lines.extend(self.romm.clone());
         if !self.romm_platforms.is_empty() && self.organised + self.to_unknown > 0 {
             lines.push(format!(
                 "RomM: run a Quick scan of {} so it sees the new locations. EmuWiz never edits RomM's database.",
@@ -216,7 +220,7 @@ pub(super) enum Phase {
         Summary,
         Vec<(PathBuf, String)>,
     ),
-    Done(Report),
+    Done(Box<Report>),
     Failed(String),
 }
 
@@ -415,7 +419,7 @@ impl State {
                 self.applied = transactions;
                 self.applied_folders = records;
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Ok(Message::Settled(report)) => {
                 self.receiver = None;
@@ -423,7 +427,7 @@ impl State {
                     self.library_changed = true;
                 }
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -691,15 +695,39 @@ fn apply_plans(
         // ES-DE's gamelists follow too (never the person's own in tests).
         if !cfg!(test) {
             use archivefs_core::es_de_gamelist_relink as es_de;
-            report.es_de = follow::follow_gamelists_and_record(
-                &es_de::es_de_root(&home),
-                &es_de::rom_roots(&home),
-                es_de::es_de_may_be_running(),
+            let es_de_root = es_de::es_de_root(&home);
+            let roots = es_de::rom_roots(&home);
+            let running = es_de::es_de_may_be_running();
+            let gamelists = follow::follow_gamelists_and_record(
+                &es_de_root,
+                &roots,
+                running,
                 &journal,
                 &ids,
                 follow::FollowKind::Follow,
                 &moves,
             );
+            let artwork = follow::follow_media_and_record(
+                &archivefs_core::es_de_media_follow::media_root(&home),
+                &es_de_root.join("gamelists"),
+                &roots,
+                running,
+                &journal,
+                &ids,
+                follow::FollowKind::Follow,
+                &moves,
+            );
+            let lines: Vec<String> = gamelists.into_iter().chain(artwork).collect();
+            report.es_de = (!lines.is_empty()).then(|| lines.join(" "));
+            report.romm = follow::romm_cache().and_then(|cache| {
+                follow::record_romm_predictions(
+                    &cache,
+                    &journal,
+                    &ids,
+                    follow::FollowKind::Follow,
+                    &moves,
+                )
+            });
         }
     }
     (report, transactions, records)

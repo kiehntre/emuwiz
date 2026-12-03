@@ -128,7 +128,8 @@ pub fn remembered_state_roots() -> Vec<PersistentStateRoot> {
 }
 
 /// The Saves page's location for the save file at `path`, found through the
-/// same remembered roots and SRAM-origin inventory the page uses. Refused when
+/// same roots (remembered profiles plus RetroArch's discovered save folder)
+/// and SRAM-origin inventory the page uses. Refused when
 /// no record or more than one is that file, or the record has warnings.
 ///
 /// Storage is decided from the mount table first: the save must be on local
@@ -148,7 +149,10 @@ pub fn location_for_path(
     guard: &Guard,
 ) -> Result<SaveLocation, String> {
     location_for_path_among(
-        &remembered_state_roots(),
+        &crate::sram_provenance::with_native_save_root(
+            &remembered_state_roots(),
+            crate::sram_provenance::discovered_native_save_root(),
+        ),
         emulator,
         path,
         artifact_type,

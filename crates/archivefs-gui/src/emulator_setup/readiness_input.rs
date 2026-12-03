@@ -921,15 +921,34 @@ impl ReadinessSources<'_> {
                 }
             }
         }
-        let (amiga_adf_profiles, amiga_adf_requests, amiga_adf_scanned) = match amiga_adf {
+        let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
         };
+        // A zipped Amiga IPF disk set the unverified lane settled as Amiga
+        // under its own content key: FS-UAE is offered beside RetroArch PUAE
+        // as a per-game alternative (owner decision 2026-12-02).
+        let amiga_ipf_zip_requests = match (&identity_status, focused) {
+            (archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved), Some(path))
+                if identity_unverified.is_some() && resolved.platform_id == "Amiga" =>
+            {
+                crate::emulator_setup::amiga_adf::ipf_zip_inputs(path, &resolved.game_key)
+            }
+            _ => None,
+        }
+        .map(|inputs| {
+            amiga_adf_profiles.extend(inputs.profiles);
+            amiga_adf_scanned = true;
+            inputs.requests
+        })
+        .unwrap_or_default();
         let amiga_whdload_context = (!amiga_whdload_requests.is_empty()
-            || !amiga_adf_requests.is_empty())
+            || !amiga_adf_requests.is_empty()
+            || !amiga_ipf_zip_requests.is_empty())
         .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
             requests: amiga_whdload_requests,
             adf: amiga_adf_requests,
+            ipf_zip: amiga_ipf_zip_requests,
         });
         if let Some(binding) = verified_whdload_content {
             content.kind = Some(archivefs_core::launch::LaunchContentKind::Whdload(binding));
@@ -1867,7 +1886,24 @@ impl ReadinessSources<'_> {
         }
         launch_readiness_page::apply_mame_strict_preflight(&mut plan);
         if let Some(basis) = identity_unverified {
-            crate::emulator_setup::unverified_media::apply_warning(&mut plan, basis, focused);
+            let ipf_zip_routes: Vec<(&str, &str)> = amiga_whdload_context
+                .iter()
+                .flat_map(|context| context.ipf_zip.iter())
+                .map(|(adapter, profile, _)| (adapter.as_str(), profile.as_str()))
+                .collect();
+            crate::emulator_setup::unverified_media::apply_warning_except(
+                &mut plan,
+                basis,
+                focused,
+                &|candidate| match &candidate.target {
+                    archivefs_core::launch::LaunchTarget::Standalone {
+                        adapter_id,
+                        profile_id,
+                        ..
+                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    _ => false,
+                },
+            );
         }
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);

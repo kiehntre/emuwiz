@@ -185,6 +185,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
+        game_cheats: Default::default(),
         environment: None,
         environment_job: None,
         setup_actions: Default::default(),
@@ -12464,4 +12465,76 @@ fn compact_organisation_landing_keeps_rename_visible() {
         &output,
         "Rename verified games"
     ));
+}
+
+/// Codex P2 on #626: a cheat saved in Cheat Finder must appear on the Game
+/// Details Cheats card on return. The card's cache key (path, size, change
+/// time of the game file) cannot see the store change, so every navigation,
+/// forward or Back, makes the card read the store again.
+#[test]
+fn every_navigation_makes_the_cheats_card_read_the_store_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.bin");
+    std::fs::write(&rom, vec![0u8; 9 * 1024 * 1024]).unwrap(); // over the size limit: no store read
+    app.game_cheats.load_for_test(&rom);
+    assert!(app.game_cheats.loaded_for_test());
+    app.go(Route::Section(Section::Platforms));
+    assert!(!app.game_cheats.loaded_for_test(), "forward navigation");
+    app.game_cheats.load_for_test(&rom);
+    app.back();
+    assert!(!app.game_cheats.loaded_for_test(), "Back");
+}
+
+/// A game with no cheats yet: its card is first loaded before any are stored,
+/// so it never learns the game's key. Restoring a backup that holds the game's
+/// first cheats must show them at once (the card used to stay empty).
+#[test]
+fn restoring_a_games_first_cheats_shows_them_on_its_card() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![7u8; 32 * 1024]).unwrap();
+    // The backup comes from another store that has one cheat for this game.
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite lives".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a0,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert!(card.cheat_names_for_test().is_empty());
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    assert_eq!(
+        card.cheat_names_for_test(),
+        vec!["Infinite lives".to_string()]
+    );
 }

@@ -37,6 +37,7 @@ mod electron_preview;
 mod environment;
 mod equivalent_duplicates;
 mod folder_check;
+mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
 mod game_detail_facts;
@@ -531,6 +532,8 @@ pub(super) struct App {
     /// first ("Close the game window?").
     finder_leave: Option<FinderLeave>,
     native_workflows: Option<native_workflows::NativeWorkflows>,
+    /// Stage B: the cheats card on Game Details.
+    game_cheats: game_cheats::GameCheats,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -685,6 +688,7 @@ impl App {
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,
+            game_cheats: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),
@@ -1267,6 +1271,9 @@ impl App {
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
         self.detail_generation += 1;
+        // Cheat Finder (or any other page) may have saved, edited or deleted
+        // cheats: the Cheats card reads the store again on the next visit.
+        self.game_cheats.invalidate();
         // A file that was missing may be back: look again on the next visit.
         if self
             .detail
