@@ -110,6 +110,10 @@ pub struct SystemFile {
     pub verified: bool,
     /// Checked content (sha1) where verified.
     pub content: Vec<String>,
+    /// The catalogue game names it was verified as. A verified identity
+    /// outranks RomM: systems whose verified names do not match are only a
+    /// suggestion to check one game at a time, whatever IGDB id RomM gives.
+    pub catalogue_names: Vec<String>,
 }
 
 /// One member: a One per Game game, or a file shown on its own.
@@ -128,6 +132,12 @@ pub enum Tier {
     Strong,
     /// At least one member was tied to RomM by path only.
     Likely,
+    /// Catalogues verified these systems' files under titles that do not
+    /// match: a port under another name, or RomM's mistake. Only ever
+    /// confirmed one game at a time, never in a batch, and never saved (a
+    /// confirmed one is the person's own grouping).
+    #[serde(skip)]
+    Review,
     /// Put together by the person.
     Manual,
 }
@@ -137,6 +147,9 @@ impl Tier {
         match self {
             Self::Strong => "Strong: every system's file was checked",
             Self::Likely => "Likely: RomM matched at least one file by name or path only",
+            Self::Review => {
+                "Check: catalogues name these games differently (another title, or a different game)"
+            }
             Self::Manual => "Grouped by you",
         }
     }
@@ -298,6 +311,10 @@ pub struct Rejection {
     /// For a system taken out of a group that still exists: that group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_group: Option<String>,
+    /// "Not the same game", said to a suggestion: nothing was grouped, so
+    /// Undo only lets the suggestion come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggestion: bool,
     #[serde(default)]
     pub created_at: String,
 }
@@ -374,6 +391,8 @@ struct Facts {
     igdbs: BTreeSet<String>,
     conflict: bool,
     checked: bool,
+    /// Titles (normalised) of the catalogue entries its files were verified as.
+    catalogue: BTreeSet<String>,
     release_year: Option<u16>,
     work: Option<WorkRef>,
     content: Vec<String>,
@@ -426,10 +445,17 @@ fn facts(
             igdbs: BTreeSet::new(),
             conflict: false,
             checked: false,
+            catalogue: BTreeSet::new(),
             release_year: None,
             work,
             content,
         });
+        facts.catalogue.extend(
+            file.catalogue_names
+                .iter()
+                .map(|name| normal_title(name))
+                .filter(|title| !title.is_empty()),
+        );
         let verified = match entry {
             Entry::Work(at) => index.works[at]
                 .editions
@@ -455,6 +481,35 @@ fn facts(
         };
     }
     out
+}
+
+/// Two catalogue titles name the same game: equal, equal but for spaces
+/// ("Blockout", "Block Out"), or one is the other with a subtitle.
+fn titles_match(a: &str, b: &str) -> bool {
+    let joined = |t: &str| t.replace(' ', "");
+    a == b
+        || joined(a) == joined(b)
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with(' '))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// Two systems whose files were both verified against catalogues, under
+/// titles none of which match: a different verified identity.
+fn catalogues_differ(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> bool {
+    let verified: Vec<&Facts> = entries
+        .iter()
+        .filter_map(|e| all.get(e))
+        .filter(|f| !f.catalogue.is_empty())
+        .collect();
+    verified.iter().enumerate().any(|(at, a)| {
+        verified[at + 1..].iter().any(|b| {
+            a.platform != b.platform
+                && !a
+                    .catalogue
+                    .iter()
+                    .any(|x| b.catalogue.iter().any(|y| titles_match(x, y)))
+        })
+    })
 }
 
 fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberRef {
@@ -697,6 +752,14 @@ pub fn build(
                 platforms,
             });
         }
+        // Verified catalogue identities outrank RomM: where two systems'
+        // files were verified under titles that do not match, RomM's shared
+        // id is only a suggestion to check, one game at a time.
+        let mut compared: Vec<Entry> = fresh.clone();
+        if let Some(group) = in_group {
+            compared.extend(view.groups[group].members.iter().map(|m| m.entry));
+        }
+        let differs = catalogues_differ(&compared, &all);
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
         match in_group {
@@ -711,7 +774,9 @@ pub fn build(
                 if members.is_empty() {
                     continue;
                 }
-                let tier = if members.iter().all(checked)
+                let tier = if differs {
+                    Tier::Review
+                } else if members.iter().all(checked)
                     && view.groups[group].members.iter().all(checked)
                 {
                     Tier::Strong
@@ -732,7 +797,9 @@ pub fn build(
                 if systems.len() < 2 {
                     continue;
                 }
-                let tier = if members.iter().all(checked) {
+                let tier = if differs {
+                    Tier::Review
+                } else if members.iter().all(checked) {
                     Tier::Strong
                 } else {
                     Tier::Likely
@@ -810,7 +877,9 @@ pub fn build(
             platforms,
             entries,
             can_undo: !rejection.id.is_empty()
-                && (rejection.group.is_some() || rejection.from_group.is_some()),
+                && (rejection.group.is_some()
+                    || rejection.from_group.is_some()
+                    || rejection.suggestion),
             created_at: rejection.created_at.clone(),
         });
     }
@@ -870,7 +939,11 @@ impl NewGroup {
         Self {
             title: suggestion.title.clone(),
             igdb: Some(suggestion.igdb.clone()),
-            tier: suggestion.tier,
+            // Confirmed after a check, it is the person's own grouping.
+            tier: match suggestion.tier {
+                Tier::Review => Tier::Manual,
+                tier => tier,
+            },
             members: to_saved(suggestion, index, files, romm, None),
             extends: suggestion.extends.clone(),
         }
@@ -885,7 +958,7 @@ pub fn batch_candidates(view: &SystemsView, include_likely: bool) -> Vec<&Sugges
         .filter(|suggestion| match suggestion.tier {
             Tier::Strong => true,
             Tier::Likely => include_likely,
-            Tier::Manual => false,
+            Tier::Review | Tier::Manual => false,
         })
         .collect()
 }
@@ -1016,6 +1089,35 @@ pub fn ungroup_at(path: &Path, group: &str) -> Result<super::preferences::Saved,
             members: Vec::new(),
             group: Some(removed),
             from_group: None,
+            suggestion: false,
+            created_at: crate::database::now_utc_string(),
+        });
+        Ok(())
+    })
+}
+
+/// "Not the same game", said to a suggestion before grouping anything: its
+/// systems are not suggested as this game again (through restarts and RomM
+/// refreshes) until the person undoes it or asks for suggestions again. For
+/// an addition to a confirmed group, only the offered systems are kept out;
+/// the group is untouched.
+pub fn reject_at(path: &Path, suggestion: &NewGroup) -> Result<super::preferences::Saved, String> {
+    let igdb = suggestion
+        .igdb
+        .clone()
+        .ok_or("This suggestion has no IGDB id to remember.")?;
+    if suggestion.members.is_empty() {
+        return Err("This suggestion has no systems.".into());
+    }
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        decisions.rejections.push(Rejection {
+            id: format!("rejected-{generation}"),
+            igdb: igdb.clone(),
+            other_igdbs: Vec::new(),
+            members: suggestion.members.clone(),
+            group: None,
+            from_group: None,
+            suggestion: true,
             created_at: crate::database::now_utc_string(),
         });
         Ok(())
@@ -1056,6 +1158,7 @@ pub fn remove_member_at(
                 }],
                 group: dissolved.then_some(before),
                 from_group: (!dissolved).then(|| group.to_string()),
+                suggestion: false,
                 created_at: crate::database::now_utc_string(),
             });
         }
@@ -1109,6 +1212,8 @@ pub fn undo_separation_at(path: &Path, id: &str) -> Result<super::preferences::S
                     .members
                     .extend(rejection.members.iter().cloned());
             }
+            // Nothing was grouped: Undo lets the suggestion come back.
+            (None, None) if rejection.suggestion => {}
             (None, None) => {
                 return Err(
                     "This decision was saved by an older EmuWiz; use Suggest again.".into(),
