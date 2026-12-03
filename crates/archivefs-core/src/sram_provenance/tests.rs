@@ -1050,7 +1050,7 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
     let t = tempfile::tempdir().unwrap();
     let saves = t.path().join("saves");
     let (scope, a) = cheat_launch(t.path(), "video_driver = \"gl\"\n", &saves);
-    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let args = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
     let composed = a.composed_config.to_str().unwrap().to_string();
     let real = scope.configuration.path.to_str().unwrap().to_string();
     let reason = |r: Result<Option<(Object, File)>, String>| r.err().unwrap_or_default();
