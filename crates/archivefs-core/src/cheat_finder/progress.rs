@@ -109,8 +109,16 @@ pub fn start_choices(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
+    // A save RetroArch keeps beside the game is accepted the same narrow way
+    // Play with cheats accepts it (Codex P2, #626).
+    let beside: Vec<PathBuf> = folders.beside_game.iter().cloned().collect();
     let accepted =
-        |file: &Path, kind: SaveArtifactType, out: &mut StartChoices| match locate(file, kind) {
+        |file: &Path, kind: SaveArtifactType, out: &mut StartChoices| match or_beside_game(
+            locate(file, kind),
+            file,
+            kind,
+            &beside,
+        ) {
             Ok(_) => true,
             Err(why) => {
                 out.not_offered.push(format!("{}: {why}", file.display()));
@@ -191,6 +199,36 @@ pub enum StartPick {
     State(usize),
     #[default]
     NewGame,
+}
+
+/// CHRONOS's gate `located`, with one narrow addition: a file in the game's
+/// own folder, when RetroArch's settings keep saves there (`beside_game`),
+/// is named by its own place although no inventoried save folder lists it.
+/// Only that refusal ([`crate::save_library::pre_cheat::NOT_LISTED`]) is relaxed; the storage
+/// guard and every other refusal still stand.
+pub fn or_beside_game(
+    located: Result<SaveLocation, String>,
+    path: &Path,
+    kind: SaveArtifactType,
+    beside_game: &[PathBuf],
+) -> Result<SaveLocation, String> {
+    located.or_else(|why| {
+        if why.ends_with(crate::save_library::pre_cheat::NOT_LISTED)
+            && path
+                .parent()
+                .is_some_and(|p| beside_game.iter().any(|b| b == p))
+        {
+            Ok(SaveLocation {
+                path: path.to_path_buf(),
+                emulator: Some("RetroArch".into()),
+                profile: None,
+                artifact_type: kind,
+                provenance: crate::save_snapshots::SaveProvenance::ConfiguredPath,
+            })
+        } else {
+            Err(why)
+        }
+    })
 }
 
 /// The production gate: CHRONOS's Saves inventory for RetroArch, after its

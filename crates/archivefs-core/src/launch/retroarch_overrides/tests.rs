@@ -431,3 +431,16 @@ fn a_real_retroarch_profile_is_understood() {
     );
     assert!(found.configuration_problem.is_none());
 }
+
+/// Codex P1 on #626: an override that only keeps saves beside the game sets
+/// no pinned key, so it is not a finding, yet save protection must read it.
+#[test]
+fn an_override_that_sets_no_pinned_key_is_still_applicable_to_save_protection() {
+    let world = World::new();
+    let game = world.core_dir.join("Super Game (USA).cfg");
+    fs::write(&game, "savefiles_in_content_dir = \"true\"\n").unwrap();
+    let found = world.discover();
+    assert!(found.findings.is_empty(), "{found:?}");
+    assert!(found.refusal().is_none());
+    assert_eq!(found.applicable, vec![game]);
+}

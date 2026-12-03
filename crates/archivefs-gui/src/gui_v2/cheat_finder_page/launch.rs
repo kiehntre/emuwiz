@@ -185,8 +185,9 @@ pub(in crate::gui_v2) fn start_choices(
     if let Some(why) = overrides.refusal() {
         return refused(why);
     }
-    let override_files: Vec<std::path::PathBuf> =
-        overrides.findings.iter().map(|f| f.path.clone()).collect();
+    // Every applicable override, not only those setting a pinned key: one
+    // may keep saves beside the game.
+    let override_files = overrides.applicable.clone();
     let save_folders = match progress::player_save_folders(
         &folders.config,
         &override_files,

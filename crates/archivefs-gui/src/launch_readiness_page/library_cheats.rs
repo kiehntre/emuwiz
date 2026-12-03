@@ -116,6 +116,24 @@ pub(super) fn launch(
     Ok((launched, play))
 }
 
+/// What Game Details says when Play left out some turned-on cheats: the
+/// summary and each cheat with its reason. `None` when none were left out.
+pub(super) fn left_out_note(play: &PlayCheats) -> Option<String> {
+    if play.left_out.is_empty() {
+        return None;
+    }
+    let reasons: Vec<String> = play
+        .left_out
+        .iter()
+        .map(|(cheat, why)| format!("\u{201c}{}\u{201d}: {why}", cheat.name))
+        .collect();
+    Some(format!(
+        "{} Not used: {}.",
+        play.summary(),
+        reasons.join("; ")
+    ))
+}
+
 fn fact(kind: IdentityKind, value: &str, content: &Path) -> IdentityEvidence {
     IdentityEvidence {
         kind,

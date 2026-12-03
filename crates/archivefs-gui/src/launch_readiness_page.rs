@@ -2516,12 +2516,21 @@ pub(crate) enum RetroArchLaunchDisplay {
 /// [`Self::poll`] always advances whatever is tracked so a running process
 /// is reaped even after the user selects a different game; rendering only
 /// ever shows it when the currently displayed candidate's key matches.
+/// What the worker said about turned-on cheats it left out.
+enum CheatsLeftOut {
+    Waiting(mpsc::Receiver<String>),
+    Known(String),
+}
+
 #[derive(Default)]
 pub(crate) struct RetroArchLaunchState {
     classic_pokes: classic_pokes::Chooser,
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
+    /// Stage B: which turned-on library cheats the last Play with cheats left
+    /// out and why, for that launch only (Codex P2, #626: never silently).
+    cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
     /// The read-only lookup of cheat sets already on this computer.
     cheat_sets: retroarch_cheat_sets::Lookup,
@@ -2755,6 +2764,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -2788,13 +2798,21 @@ impl RetroArchLaunchState {
             .unwrap_or_else(retroarch_cheats::production_probe);
         let environment = self.environment.clone();
         let (sender, receiver) = mpsc::channel();
+        let (note_sender, note_receiver) = mpsc::channel();
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let result = library_cheats::launch(&request, probe.as_ref(), &environment)
-                .map(|(launched, _)| launched);
+            let result = library_cheats::launch(&request, probe.as_ref(), &environment).map(
+                |(launched, play)| {
+                    if let Some(note) = library_cheats::left_out_note(&play) {
+                        let _ = note_sender.send(note);
+                    }
+                    launched
+                },
+            );
             let _ = sender.send(result);
         });
+        self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -2805,6 +2823,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let Some(choice) = self
             .cheats
             .clone()
@@ -2837,6 +2856,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let probe = self
             .probe
@@ -2873,6 +2893,34 @@ impl RetroArchLaunchState {
                 retroarch_cheats::session_summary(session)
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Stage B: which turned-on cheats this game's last Play with cheats
+    /// left out, and why. Shown while that launch is the one tracked.
+    pub(crate) fn cheats_left_out_for(
+        &mut self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<String> {
+        let this_key = RetroArchLaunchKey::from_request(request);
+        let tracked = self.tracked.as_ref().map(|(key, _)| key);
+        let (key, left_out) = self.cheats_left_out.as_mut()?;
+        if *key != this_key || tracked != Some(&this_key) {
+            return None;
+        }
+        if let CheatsLeftOut::Waiting(receiver) = left_out {
+            match receiver.try_recv() {
+                Ok(note) => *left_out = CheatsLeftOut::Known(note),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.cheats_left_out = None;
+                    return None;
+                }
+            }
+        }
+        match left_out {
+            CheatsLeftOut::Known(note) => Some(note.clone()),
+            CheatsLeftOut::Waiting(_) => None,
         }
     }
 

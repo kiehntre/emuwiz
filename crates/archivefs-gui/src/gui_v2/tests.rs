@@ -12463,3 +12463,23 @@ fn compact_organisation_landing_keeps_rename_visible() {
         "Rename verified games"
     ));
 }
+
+/// Codex P2 on #626: a cheat saved in Cheat Finder must appear on the Game
+/// Details Cheats card on return. The card's cache key (path, size, change
+/// time of the game file) cannot see the store change, so every navigation,
+/// forward or Back, makes the card read the store again.
+#[test]
+fn every_navigation_makes_the_cheats_card_read_the_store_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.bin");
+    std::fs::write(&rom, vec![0u8; 9 * 1024 * 1024]).unwrap(); // over the size limit: no store read
+    app.game_cheats.load_for_test(&rom);
+    assert!(app.game_cheats.loaded_for_test());
+    app.go(Route::Section(Section::Platforms));
+    assert!(!app.game_cheats.loaded_for_test(), "forward navigation");
+    app.game_cheats.load_for_test(&rom);
+    app.back();
+    assert!(!app.game_cheats.loaded_for_test(), "Back");
+}

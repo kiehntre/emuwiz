@@ -106,6 +106,10 @@ pub fn missing_settings_message(path: Option<&Path>) -> String {
 pub struct OverrideDiscovery {
     /// Existing override files that set a setting the cheat launch pins.
     pub findings: Vec<RetroArchOverrideFinding>,
+    /// Every existing override file for this core and game that was read,
+    /// whatever it sets. Save protection reads these for settings such as
+    /// `savefiles_in_content_dir` that the cheat launch does not pin.
+    pub applicable: Vec<PathBuf>,
     /// Locations that exist but could not be read safely (a link, a non-regular
     /// file, oversized, unreadable). Cheat launching must be refused while any
     /// remain: their contents are unknown.
@@ -242,6 +246,7 @@ pub fn discover_retroarch_overrides(
         match examine(&path) {
             Ok(None) => {}
             Ok(Some(text)) => {
+                discovery.applicable.push(path.clone());
                 let keys: Vec<String> = RETROARCH_MANDATORY_KEYS
                     .iter()
                     .filter(|key| sets_key(&text, key))

@@ -59,6 +59,23 @@ fn open_store() -> Result<(PathBuf, CheatStore), String> {
 }
 
 impl GameCheats {
+    /// Forgets what was loaded, so the next `show` reads the store again.
+    /// The cache key (the game file's path, size and change time) cannot see
+    /// a cheat saved elsewhere, such as by Cheat Finder (Codex P2, #626).
+    pub(super) fn invalidate(&mut self) {
+        self.for_file = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_for_test(&mut self, content: &Path) {
+        self.load(content);
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_for_test(&self) -> bool {
+        self.for_file.is_some()
+    }
+
     fn load(&mut self, content: &Path) {
         let meta = std::fs::symlink_metadata(content).ok();
         let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));

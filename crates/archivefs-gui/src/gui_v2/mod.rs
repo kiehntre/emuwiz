@@ -1260,6 +1260,9 @@ impl App {
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
         self.detail_generation += 1;
+        // Cheat Finder (or any other page) may have saved, edited or deleted
+        // cheats: the Cheats card reads the store again on the next visit.
+        self.game_cheats.invalidate();
         // A file that was missing may be back: look again on the next visit.
         if self
             .detail

@@ -230,3 +230,65 @@ fn a_save_kept_beside_the_game_is_offered() {
         .is_empty()
     );
 }
+
+/// Codex P2 on #626: the production gate lists only inventoried save
+/// folders, so it refuses a save beside the game as "not listed". Finder
+/// accepts that one refusal for the game's own folder when RetroArch keeps
+/// saves there, exactly as Play with cheats does; any other refusal, or a
+/// file outside that folder, is still not offered.
+#[test]
+fn a_save_beside_the_game_is_offered_although_the_inventory_does_not_list_it() {
+    let d = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(d.path()).unwrap();
+    let (saves, states, roms) = (base.join("saves"), base.join("states"), base.join("roms"));
+    for p in [&saves, &states, &roms] {
+        fs::create_dir_all(p).unwrap();
+    }
+    let config = base.join("retroarch.cfg");
+    fs::write(&config, "savefiles_in_content_dir = \"true\"\n").unwrap();
+    let game = roms.join("ps.sms");
+    fs::write(roms.join("ps.srm"), b"save").unwrap();
+    fs::write(saves.join("ps.srm"), b"other").unwrap();
+    let not_listed = |p: &Path, _: SaveArtifactType| -> Result<SaveLocation, String> {
+        Err(format!(
+            "{}{}",
+            p.display(),
+            crate::save_library::pre_cheat::NOT_LISTED
+        ))
+    };
+    let folders =
+        play_protect::effective_save_folders(&config, &[], &saves, &states, &game).unwrap();
+    let got = start_choices(
+        &folders,
+        "Genesis Plus GX",
+        &game,
+        &not_listed,
+        &state_trust_until_records,
+    );
+    assert_eq!(got.saves.len(), 1, "{:?}", got.not_offered);
+    assert_eq!(
+        got.saves[0].progress,
+        FinderProgress::Save(vec![roms.join("ps.srm")])
+    );
+    // The save folder's file is not beside the game: the refusal stands.
+    assert!(
+        got.not_offered
+            .iter()
+            .any(|n| n.contains(&*saves.join("ps.srm").to_string_lossy()))
+    );
+    // Any other refusal stands, beside the game too.
+    let guarded = |_: &Path, _: SaveArtifactType| -> Result<SaveLocation, String> {
+        Err("this storage is remote".into())
+    };
+    assert!(
+        start_choices(
+            &folders,
+            "Genesis Plus GX",
+            &game,
+            &guarded,
+            &state_trust_until_records
+        )
+        .saves
+        .is_empty()
+    );
+}

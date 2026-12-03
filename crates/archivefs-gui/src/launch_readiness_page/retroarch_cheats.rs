@@ -493,15 +493,13 @@ pub(super) fn launch_selection_protected(
     if let Some(why) = overrides.refusal() {
         return Err(refuse(why));
     }
-    selection.effective_overrides = overrides.findings;
+    selection.effective_overrides = overrides.findings.clone();
     // Before RetroArch starts with any cheat, the game's saves and states
-    // are kept as pre-cheat snapshots; on failure nothing is started.
+    // are kept as pre-cheat snapshots; on failure nothing is started. Every
+    // applicable override counts here, not only those setting a pinned key:
+    // one may keep saves beside the game.
     if !selection.selections.is_empty() {
-        let overrides: Vec<PathBuf> = selection
-            .effective_overrides
-            .iter()
-            .map(|finding| finding.path.clone())
-            .collect();
+        let overrides: Vec<PathBuf> = overrides.applicable.clone();
         selection.pre_cheat_snapshots =
             protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
     }
@@ -625,24 +623,12 @@ pub(super) fn protect_saves_in(
     // A save kept beside the game is not in a save folder the Saves page
     // inventories: it is named by its own place, and listed by its snapshot.
     let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
-        locate(path, kind).or_else(|why| {
-            // Only a file no save folder lists; any other refusal stands.
-            if why.ends_with(archivefs_core::save_library::pre_cheat::NOT_LISTED)
-                && path
-                    .parent()
-                    .is_some_and(|p| beside_game.iter().any(|b| b == p))
-            {
-                Ok(archivefs_core::save_snapshots::SaveLocation {
-                    path: path.to_path_buf(),
-                    emulator: Some("RetroArch".into()),
-                    profile: None,
-                    artifact_type: kind,
-                    provenance: archivefs_core::save_snapshots::SaveProvenance::ConfiguredPath,
-                })
-            } else {
-                Err(why)
-            }
-        })
+        archivefs_core::cheat_finder::progress::or_beside_game(
+            locate(path, kind),
+            path,
+            kind,
+            &beside_game,
+        )
     };
     play_protect::protect(
         &files,

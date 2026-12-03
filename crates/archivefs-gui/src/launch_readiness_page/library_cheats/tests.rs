@@ -99,3 +99,64 @@ fn identity_doubt_or_any_other_issue_is_never_reviewed_by_the_card() {
     other_state.state = CheatApplicabilityState::MissingRequiredEvidence;
     assert!(!reviewed_on_the_card(&other_state));
 }
+
+fn saved(name: &str) -> archivefs_core::cheat_finder::cheat_store::SavedCheat {
+    use archivefs_core::cheat_finder::cheat_store::{KIND_FREEZE, SavedCheat, Stage};
+    SavedCheat {
+        id: SavedCheat::new_id().unwrap(),
+        name: name.into(),
+        description: String::new(),
+        stage: Stage::BehaviourVerified,
+        evidence: "seen here".into(),
+        profile: "sms".into(),
+        region: "RAM".into(),
+        address: 0xc4e1,
+        ty: "u8".into(),
+        value: 39,
+        kind: KIND_FREEZE.into(),
+        enabled: true,
+        core_sha256: "ab".repeat(32),
+        saved_at: 1,
+        carried: None,
+        also_verified: Vec::new(),
+    }
+}
+
+/// Codex P2 on #626: a turned-on cheat Play could not use is named on Game
+/// Details with its reason, never dropped silently.
+#[test]
+fn play_names_every_turned_on_cheat_it_left_out_and_why() {
+    let mut play = PlayCheats {
+        game_sha256: SHA.into(),
+        source: None,
+        included: Vec::new(),
+        left_out: Vec::new(),
+    };
+    assert_eq!(left_out_note(&play), None);
+    play.left_out = vec![
+        (
+            saved("Lots of meseta"),
+            "it was found with a different emulator".into(),
+        ),
+        (saved("Max level"), "it changes the value once".into()),
+    ];
+    let note = left_out_note(&play).unwrap();
+    assert!(
+        note.starts_with("2 cheats on, but none can be used with this emulator."),
+        "{note}"
+    );
+    assert!(
+        note.contains("\u{201c}Lots of meseta\u{201d}: it was found with a different emulator"),
+        "{note}"
+    );
+    assert!(
+        note.contains("\u{201c}Max level\u{201d}: it changes the value once"),
+        "{note}"
+    );
+    play.included = vec![saved("Infinite lives")];
+    assert!(
+        left_out_note(&play)
+            .unwrap()
+            .starts_with("Plays with 1 cheat on; 2 cannot be used")
+    );
+}
