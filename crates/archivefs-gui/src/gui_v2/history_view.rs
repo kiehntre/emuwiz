@@ -18,7 +18,9 @@
 //! ([`check_undo_safety`]), which runs when the person presses "Preview undo",
 //! never during paint, and never mutates anything.
 
-use archivefs_core::dat::rom_organisation::playlist_follow::{self, FollowKind, PlaylistRecord};
+use archivefs_core::dat::rom_organisation::playlist_follow::{
+    self, FollowKind, PlaylistRecord, Target,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -1918,7 +1920,7 @@ fn show_row(
             }
 
             if let Some(record) = &entry.playlists {
-                ui.collapsing("RetroArch playlists", |ui| {
+                ui.collapsing("RetroArch playlists and ES-DE gamelists", |ui| {
                     for line in playlist_lines(record) {
                         ui.label(line);
                     }
@@ -1957,19 +1959,24 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
             FollowKind::Follow => "With the change",
             FollowKind::Undo => "With its Undo",
         };
+        let (app, list) = match event.target {
+            Target::RetroArch => ("RetroArch was open", "playlist"),
+            Target::EsDe => ("ES-DE may have been open", "ES-DE gamelist"),
+        };
         if event.retroarch_running {
-            lines.push(format!(
-                "{with} ({when}): RetroArch was open, so no playlist was changed."
-            ));
+            lines.push(format!("{with} ({when}): {app}, so no {list} was changed."));
             continue;
         }
         lines.push(format!(
-            "{with} ({when}): {} playlist entr{} re-pointed in {} playlist{}.",
+            "{with} ({when}): {} {list} entr{} re-pointed in {} {list}{}.",
             event.items,
             if event.items == 1 { "y" } else { "ies" },
             event.rewritten.len(),
             if event.rewritten.len() == 1 { "" } else { "s" },
         ));
+        if event.target == Target::EsDe && event.items > 0 {
+            lines.push("ES-DE covers and screenshots keep the previous file name.".into());
+        }
         for (playlist, backup) in &event.rewritten {
             lines.push(format!(
                 "Changed {} (backup kept: {})",
@@ -1980,6 +1987,13 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
         for (playlist, why) in &event.skipped {
             lines.push(format!("Not changed {}: {why}", playlist.display()));
         }
+    }
+    let backups: usize = record.events.iter().map(|e| e.rewritten.len()).sum();
+    if backups > 0 {
+        lines.push(format!(
+            "{backups} backup{} kept beside the files (EmuWiz never removes them).",
+            if backups == 1 { "" } else { "s" }
+        ));
     }
     lines
 }
