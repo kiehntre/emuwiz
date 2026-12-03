@@ -755,18 +755,30 @@ pub(super) fn show_chooser(
     if state.is_active() {
         return;
     }
-    if state
-        .cheats
-        .as_ref()
-        .is_some_and(|choice| !choice.matches(request))
-    {
-        state.cheats = None;
-        state.cheats_message = None;
-    }
+    // A reviewed choice belongs to one card (game, file, profile and core).
+    // Another selection drops it, so a review never carries over; but a game
+    // with several cores draws a card for each in the same pass, and those
+    // must not wipe the one the player is using.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mine = match state.cheats.as_ref().map(|choice| choice.matches(request)) {
+        Some(true) => {
+            state.cheats_owner_pass = pass;
+            true
+        }
+        Some(false) if pass > state.cheats_owner_pass.saturating_add(1) => {
+            state.cheats = None;
+            state.cheats_message = None;
+            true
+        }
+        Some(false) => false,
+        None => true,
+    };
     ui.separator();
     ui.label("Cheats for this launch (optional)");
     if let Some(reason) = unavailable_reason(request, multi_disc) {
-        state.cheats = None;
+        if mine {
+            state.cheats = None;
+        }
         ui.label(reason);
         return;
     }
@@ -785,6 +797,7 @@ pub(super) fn show_chooser(
             Ok(choice) => {
                 state.cheats = Some(choice);
                 state.cheats_message = None;
+                state.cheats_owner_pass = pass;
             }
             Err(error) => {
                 state.cheats = None;
@@ -793,7 +806,17 @@ pub(super) fn show_chooser(
         }
     }
     let mut clear = false;
-    if let Some(choice) = state.cheats.as_mut() {
+    // Another core's card shows its own chooser, never that card's cheats.
+    let mine = mine
+        || state
+            .cheats
+            .as_ref()
+            .is_some_and(|choice| choice.matches(request));
+    if mine && state.cheats.is_some() {
+        // Chosen on this card this pass (file or cheat set): it owns it now.
+        state.cheats_owner_pass = pass;
+    }
+    if let Some(choice) = state.cheats.as_mut().filter(|_| mine) {
         if let Some(name) = choice.file.file_name() {
             ui.small(format!("Previewing {}", name.to_string_lossy()));
         }
@@ -853,7 +876,7 @@ pub(super) fn show_chooser(
     if clear {
         state.cheats = None;
     }
-    if let Some(message) = &state.cheats_message {
+    if let Some(message) = state.cheats_message.as_ref().filter(|_| mine) {
         ui.label(message.as_str());
     }
 }

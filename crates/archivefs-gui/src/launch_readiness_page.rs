@@ -2542,6 +2542,10 @@ pub(crate) struct RetroArchLaunchState {
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
+    /// The egui pass in which the card `cheats` belongs to was last drawn.
+    /// A game shows one card per RetroArch core in the same pass, so another
+    /// card drops the choice only once its own card has gone (CHRONOS, zelda.gb).
+    cheats_owner_pass: u64,
     /// Stage B: which turned-on library cheats the last Play with cheats left
     /// out and why, for that launch only (Codex P2, #626: never silently).
     cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
