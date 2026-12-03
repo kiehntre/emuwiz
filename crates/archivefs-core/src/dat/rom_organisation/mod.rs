@@ -36,6 +36,7 @@ pub mod game_rename;
 pub mod link_target;
 pub mod model;
 pub mod plan;
+pub mod playlist_follow;
 pub mod protected_catalogue;
 pub mod rename_guard;
 mod split_disc_lock;
