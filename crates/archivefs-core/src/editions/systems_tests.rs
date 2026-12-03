@@ -312,6 +312,33 @@ fn undoing_a_batch_takes_out_exactly_what_it_added() {
     assert_eq!(lib.view(&after).suggestions.len(), 2);
 }
 
+/// A batch is saved exactly as its suggestions would be one by one, from
+/// one look at the library (it once took minutes on a real library).
+#[test]
+fn a_batch_is_saved_as_each_suggestion_would_be() {
+    let lib = Library::new(&[
+        (1, "NES", "Contra", true),
+        (2, "Arcade", "Contra", true),
+        (3, "PlayStation", "Tekken", true),
+        (4, "Arcade", "Tekken", true),
+        (5, "Saturn", "Bomberman", true),
+        (6, "PC Engine", "Bomberman", true),
+    ])
+    .romm(1, "10", HASH, None)
+    .romm(2, "10", HASH, None)
+    .romm(3, "11", HASH, None)
+    .romm(4, "11", HASH, None)
+    .romm(5, "12", HASH, None)
+    .romm(6, "12", HASH, None);
+    let view = lib.view(&Decisions::default());
+    let candidates = batch_candidates(&view, true);
+    assert_eq!(candidates.len(), 3);
+    let batch = NewGroup::from_suggestions(&candidates, &lib.index, &lib.files, &lib.romm);
+    let one_by_one: Vec<NewGroup> = candidates.iter().map(|s| lib.new_group(s)).collect();
+    assert_eq!(batch, one_by_one);
+    assert!(batch.iter().all(|group| group.members.len() == 2));
+}
+
 /// The person's order of systems decides which system a game opens on; a
 /// choice for one game wins over it; without either, the checked and
 /// earliest release does.
