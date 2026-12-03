@@ -114,7 +114,7 @@ fn nothing_is_written_while_es_de_may_be_open() {
     let old = s.roms.join("snes/Old & Name.sfc");
     let report = relink_gamelists_with(
         &s.es_de,
-        &[s.roms.clone()],
+        std::slice::from_ref(&s.roms),
         &one(&old, &s.roms.join("snes/New.sfc")),
         true,
     );
@@ -182,7 +182,7 @@ fn unrelated_gamelists_are_untouched() {
     let s = scratch(GAMELIST);
     let report = relink_gamelists_with(
         &s.es_de,
-        &[s.roms.clone()],
+        std::slice::from_ref(&s.roms),
         &one(&s.roms.join("snes/Absent.sfc"), &s.roms.join("snes/B.sfc")),
         false,
     );
