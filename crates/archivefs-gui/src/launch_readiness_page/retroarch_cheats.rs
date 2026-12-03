@@ -388,6 +388,7 @@ pub(super) fn launch_protected(
             expected_executable: None,
             additional_sources: Vec::new(),
             start_from_snapshot: false,
+            pre_cheat_snapshots: Vec::new(),
         },
         probe,
         environment,
@@ -406,6 +407,7 @@ pub(super) fn empty_selection() -> RetroArchCheatSelection {
         expected_executable: None,
         additional_sources: Vec::new(),
         start_from_snapshot: false,
+        pre_cheat_snapshots: Vec::new(),
     }
 }
 
@@ -428,7 +430,7 @@ pub(super) type ProtectSaves<'a> = dyn Fn(
         &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
         &str,
         &[PathBuf],
-    ) -> Result<(), String>
+    ) -> Result<Vec<String>, String>
     + 'a;
 
 pub(super) fn launch_selection_protected(
@@ -500,7 +502,8 @@ pub(super) fn launch_selection_protected(
             .iter()
             .map(|finding| finding.path.clone())
             .collect();
-        protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
+        selection.pre_cheat_snapshots =
+            protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
     }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
@@ -532,7 +535,7 @@ fn protect_saves(
     facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
     core_library_name: &str,
     overrides: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let root = archivefs_core::save_snapshots::default_snapshot_root()
         .map_err(|e| protection_failed(e.to_string()))?;
     protect_saves_in(
@@ -574,7 +577,7 @@ pub(super) fn protect_saves_in(
         &Path,
         archivefs_core::save_snapshots::SaveArtifactType,
     ) -> Result<archivefs_core::save_snapshots::SaveLocation, String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     use archivefs_core::cheat_finder::play_protect;
     let (Some(saves), Some(states), Some(config)) = (
         &facts.real_save_directory,
@@ -613,12 +616,12 @@ pub(super) fn protect_saves_in(
             play_protect::MAX_FILES
         )));
     }
-    // The game's own verified identity: the cartridge file's SHA-256, as the
-    // Saves page ties RetroArch saves to games.
-    let sha =
-        archivefs_core::cheat_finder::cheat_store::GameKey::of_file(&request.selected_content_path)
-            .map_err(protection_failed)?
-            .sha_hex();
+    // The one key backups are kept and listed under (the Saves page derives
+    // it the same way from the same file).
+    let sha = archivefs_core::save_library::pre_cheat::game_key_of_content(
+        &request.selected_content_path,
+    )
+    .map_err(protection_failed)?;
     // A save kept beside the game is not in a save folder the Saves page
     // inventories: it is named by its own place, and listed by its snapshot.
     let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
@@ -650,7 +653,7 @@ pub(super) fn protect_saves_in(
         observer,
         &located,
     )
-    .map(|_| ())
+    .map(|protection| protection.snapshot_ids)
     .map_err(protection_failed)
 }
 

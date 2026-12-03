@@ -182,6 +182,7 @@ fn selection() -> RetroArchCheatSelection {
     RetroArchCheatSelection {
         additional_sources: Vec::new(),
         start_from_snapshot: false,
+        pre_cheat_snapshots: Vec::new(),
         expected_core: None,
         expected_executable: None,
         candidates: vec![candidate("lives", 0), candidate("ammo", 1)],
@@ -1273,4 +1274,45 @@ fn the_zipped_cartridge_cheat_guard_does_not_touch_other_zips_or_empty_selection
         );
     }
     assert!(!world.root.join("record").exists());
+}
+
+/// Stage B + CHRONOS #670: a Play with cheats run states the exact `--config`
+/// it passes, its launch folder, the launched file's SHA-256 and the
+/// pre-cheat snapshots, so the save observer can witness it. Anything it
+/// cannot state leaves the run unwitnessed (never refused).
+#[test]
+fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
+    let world = World::new("attest", true);
+    let root = world.root.join("launch-root");
+    let config = root.join("profile/retroarch.cfg");
+    let content = &world.request.selected_content_path;
+    let ids = vec!["pre-cheat-1".to_string()];
+    let argv = |config: &std::path::Path| -> Vec<OsString> {
+        vec![
+            "--verbose".into(),
+            "-L".into(),
+            "core.so".into(),
+            content.as_os_str().into(),
+            "--config".into(),
+            config.as_os_str().into(),
+        ]
+    };
+    let attested = cheat_run_attestation(&argv(&config), &root, content, &ids).unwrap();
+    assert_eq!(attested.composed_config, config);
+    assert_eq!(attested.launch_root, root);
+    assert_eq!(attested.pre_cheat_snapshots, ids);
+    assert_eq!(
+        attested.game_sha256,
+        crate::save_library::pre_cheat::game_key_of_content(content).unwrap()
+    );
+    // A config outside the launch folder, or none at all, is not attested.
+    let outside = world.root.join("elsewhere/retroarch.cfg");
+    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_none());
+    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_none());
+    let mut no_config = argv(&config);
+    no_config.truncate(4);
+    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_none());
+    // A game file that cannot be read is not attested either.
+    let missing = world.root.join("content/missing.md");
+    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_none());
 }

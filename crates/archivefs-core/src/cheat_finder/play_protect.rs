@@ -33,6 +33,9 @@ pub struct Protection {
     pub made: usize,
     /// Saves already kept, unchanged since (verified).
     pub reused: usize,
+    /// The exact pre-cheat snapshots (made and reused) that now hold this
+    /// game's saves: what a cheat run's attestation names.
+    pub snapshot_ids: Vec<String>,
 }
 
 impl Protection {
@@ -260,8 +263,14 @@ pub fn protect(
         .map_err(|why| format!("{} could not be backed up: {why}", file.display()))?
         {
             pre_cheat::Protection::NothingToProtect => {}
-            pre_cheat::Protection::Reused(_) => done.reused += 1,
-            pre_cheat::Protection::Made(_) => done.made += 1,
+            pre_cheat::Protection::Reused(snapshot) => {
+                done.reused += 1;
+                done.snapshot_ids.push(snapshot.manifest.snapshot_id);
+            }
+            pre_cheat::Protection::Made(snapshot) => {
+                done.made += 1;
+                done.snapshot_ids.push(snapshot.manifest.snapshot_id);
+            }
         }
     }
     Ok(done)

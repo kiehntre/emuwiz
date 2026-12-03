@@ -464,6 +464,11 @@ pub struct RetroArchCheatSelection {
     /// A verified snapshot trainer must start from that snapshot, not a
     /// subsequently auto-loaded save state. Ordinary launches ignore this.
     pub start_from_snapshot: bool,
+    /// The pre-cheat snapshots holding this game's saves just before this
+    /// launch (`play_protect::Protection::snapshot_ids`), named in the run's
+    /// attestation so its saves can be recorded as made with cheats. Empty
+    /// for a game with no save yet, and for launches that take none.
+    pub pre_cheat_snapshots: Vec<String>,
 }
 
 fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
@@ -714,6 +719,35 @@ pub fn preflight_and_launch_retroarch_with_cheats(
     )
 }
 
+/// What this Play with cheats launch states about itself for the save
+/// observer (CHRONOS #670): the exact `--config` it passes, the launch
+/// folder that config was generated in, the launched file's SHA-256 and the
+/// pre-cheat snapshots taken just before. `None` when any is unavailable;
+/// the launch then goes ahead unwitnessed, exactly as before.
+fn cheat_run_attestation(
+    arguments: &[OsString],
+    launch_root: &Path,
+    content: &Path,
+    pre_cheat_snapshots: &[String],
+) -> Option<crate::sram_provenance::CheatRunAttestation> {
+    let mut arguments = arguments.iter();
+    let config = arguments
+        .by_ref()
+        .position(|argument| argument == "--config")
+        .and_then(|_| arguments.next())
+        .map(PathBuf::from)?;
+    if config == launch_root || !config.starts_with(launch_root) {
+        return None;
+    }
+    let game_sha256 = crate::save_library::pre_cheat::game_key_of_content(content).ok()?;
+    Some(crate::sram_provenance::CheatRunAttestation {
+        composed_config: config,
+        launch_root: launch_root.to_path_buf(),
+        game_sha256,
+        pre_cheat_snapshots: pre_cheat_snapshots.to_vec(),
+    })
+}
+
 /// The composition after preflight and root selection, separate so it can be
 /// tested with a command built around a fake emulator executable and a known
 /// Flatpak layout.
@@ -924,14 +958,29 @@ pub fn launch_prepared_command(
             command
         },
         |command| {
-            if command.snapshot_evidence.is_some() {
-                super::execution::spawn_retroarch_guarded(command, || {
+            let guarded = command.snapshot_evidence.is_some();
+            let verify = || {
+                if guarded {
                     runtime.verify_sources().map_err(|e| e.to_string())
-                })
-                .map_err(|e| format!("{e:?}"))
-            } else {
-                spawn_retroarch(command).map_err(|e| format!("{e:?}"))
+                } else {
+                    Ok(())
+                }
+            };
+            // The attestation is checked by the save observer, never trusted,
+            // and never refuses the launch: without one the run is simply
+            // not witnessed.
+            match cheat_run_attestation(
+                &command.arguments,
+                &launch_root,
+                &request.selected_content_path,
+                &cheats.pre_cheat_snapshots,
+            ) {
+                Some(attestation) => {
+                    super::execution::spawn_retroarch_attested(command, &attestation, verify)
+                }
+                None => super::execution::spawn_retroarch_guarded(command, verify),
             }
+            .map_err(|e| format!("{e:?}"))
         },
     );
     if let Some(w) = writeback {
