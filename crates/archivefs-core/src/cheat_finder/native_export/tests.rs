@@ -693,3 +693,24 @@ fn large_n64_and_ds_cartridges_are_judged_by_header_and_size() {
     m[0x100..0x110].copy_from_slice(b"SEGA GENESIS    ");
     assert!(!md.allows(&sparse("a.md", &m, 16 << 20)));
 }
+
+/// Review of #715 (condition 2): work RAM bank 1 is writable in the finder
+/// (with the measured map) but never gets a .cht address, at either edge;
+/// bank 0's edges still do.
+#[test]
+fn game_boy_bank_1_never_gets_a_cht_address() {
+    let rule = gb_rule();
+    assert_eq!(rule.cht_address(0xD000), None);
+    assert_eq!(rule.cht_address(0xD348), None);
+    assert_eq!(rule.cht_address(0xDFFF), None);
+    assert_eq!(rule.cht_address(0xC000), Some(0));
+    assert_eq!(rule.cht_address(0xCFFF), Some(0xFFF));
+    for address in [0xD000, 0xDFFF] {
+        let chosen = choose(rule, &[gb("Money", KIND_FREEZE, address, 0x99)], core());
+        assert!(chosen.included.is_empty(), "{address:#x}");
+        assert!(
+            chosen.left_out[0].1.contains("outside the work RAM"),
+            "{address:#x}"
+        );
+    }
+}
