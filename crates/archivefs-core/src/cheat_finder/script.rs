@@ -91,16 +91,17 @@ pub enum Command {
     Quit,
     // ---- Phase 2 W2: the workshop (Fuse 48K only; every write passes the
     // session binding, the identity pre-check and the read-back). ----
-    /// `set <address> <value> [u8|u16]`: one set-once write, paused.
+    /// `set <address> <value> [u8|u16|u32]`: one set-once write, paused.
+    /// `width` is 1, 2 or 4 bytes.
     SetValue {
         address: u32,
-        value: u16,
-        wide: bool,
+        value: u32,
+        width: u8,
     },
-    /// `read <address> [u8|u16]`: read the value again (reads only).
+    /// `read <address> [u8|u16|u32]`: read the value again (reads only).
     ReadAt {
         address: u32,
-        wide: bool,
+        width: u8,
     },
     /// `restore <address>`: write back the value recorded before this
     /// session's first change there.
@@ -123,11 +124,11 @@ pub enum Command {
         name: Name,
     },
     // ---- Phase 2 W3: holding a value (best effort, while the game runs). ----
-    /// `freeze <address> <value> [u8|u16]`: hold a place at a value.
+    /// `freeze <address> <value> [u8|u16|u32]`: hold a place at a value.
     Freeze {
         address: u32,
-        value: u16,
-        wide: bool,
+        value: u32,
+        width: u8,
     },
     /// `unfreeze <address>|all`: stop holding (`None`: every place).
     Unfreeze {
@@ -142,6 +143,8 @@ pub enum Command {
     Saved,
     /// `apply <n>`: set saved cheat n once, now, through the same checks.
     Apply(Which),
+    /// `release <n>`: stop holding every value of saved cheat n, together.
+    Release(Which),
     // ---- Phase 2 W5: managing saved cheats. ----
     /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
     Rename {
@@ -157,6 +160,16 @@ pub enum Command {
     },
     /// `import <file>`: add a file's cheats as "imported, not verified here".
     Import(PathArg),
+    /// `code [once|hold] <words> [= <name>]`: a published code (N64
+    /// GameShark, DS Action Replay) added as "imported, not verified here";
+    /// the words are kept as typed and read in pairs, one pair per code
+    /// line. Held (rewritten continuously, as the cartridge does) unless
+    /// `once` is given.
+    Code {
+        code: PathArg,
+        name: Option<Name>,
+        once: bool,
+    },
     /// W8 `retroarch-cht [write | update <file> <result>]`: this game's
     /// verified Game Boy freeze cheats as a RetroArch cheat file.
     RetroArchCht(ChtStep),
@@ -307,12 +320,11 @@ impl fmt::Debug for Name {
     }
 }
 
-/// The highest address of any supported machine.
-const MAX_ADDRESS: u32 = 0xff_ffff;
-
-/// `85cc`, `0x85cc` or `$85cc`: a hexadecimal address up to 0xFFFFFF
-/// (24 bits: Mega Drive, SNES and PC Engine). Where a value may be written is
-/// decided by the running machine, never here.
+/// `85cc`, `0x85cc`, `$85cc` or `8033B21D`: a hexadecimal address of up to
+/// 32 bits. Where a value may be read or written is decided by the running
+/// machine, never here; a published console address (N64 GameShark, DS
+/// Action Replay) is translated to the machine's own offset by
+/// `cheat_finder::published`.
 pub fn parse_address(word: &str) -> Result<u32, String> {
     let digits = word
         .strip_prefix("0x")
@@ -320,8 +332,10 @@ pub fn parse_address(word: &str) -> Result<u32, String> {
         .or_else(|| word.strip_prefix('$'))
         .unwrap_or(word);
     match u32::from_str_radix(digits, 16) {
-        Ok(a) if a <= MAX_ADDRESS => Ok(a),
-        Ok(_) => Err(format!("{word} is beyond 0xFFFFFF")),
+        Ok(a) => Ok(a),
+        Err(_) if digits.len() > 8 && digits.chars().all(|c| c.is_ascii_hexdigit()) => {
+            Err(format!("{word} is longer than 32 bits"))
+        }
         Err(_) => Err(format!("\"{word}\" is not a hexadecimal address")),
     }
 }
@@ -399,6 +413,15 @@ after; single bytes except on the Spectrum):
   delete <n>                   delete kept cheat n
   export <n>|all <file>        write kept cheats to a new file (never replaces one)
   import <file>                add a file's cheats as imported, not verified here
+  code [once] <code> [= <name>] add a published code (N64 GameShark 8033B21D 0063, DS Action
+                               Replay 2213ABCD 00000063; several lines are one cheat) as
+                               imported, not verified here; held while on, as the cartridge
+                               does, or set one time with once. Plain 8-, 16- and 32-bit
+                               writes only; a code with any other line is refused whole.
+                               Addresses can also be typed as the console's own (set
+                               8033B21D 99 is set 33b21d 99 on the N64).
+  release <n>                  stop holding every value of kept cheat n (they keep the
+                               values they have now; the game may change them again)
   retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
                                cheat file for this game: verified freeze cheats only, all
                                turned off; never replaces a file
@@ -411,8 +434,8 @@ Playing with kept cheats (this session only; nothing is applied by itself):
   apply-picked                 apply the chosen cheats now (game paused)
   reverify <n>                 try cheat n on this emulator version; answer seen, only yes
                                records it for this version, for that cheat only
-Holding a value (Spectrum 48K or original Game Boy; best effort, while the game runs):
-  freeze <address> <n> [u8|u16] keep writing n there, up to 20 times a second
+Holding a value (where changing values is available; best effort, while the game runs):
+  freeze <address> <n> [u8|u16|u32] keep writing n there, up to 20 times a second
   unfreeze <address>|all       stop holding (the value stays as it is)
 A scratch state (Spectrum 48K only, game paused; this session only):
   save-state                   keep the game's state now (one; a new save replaces it)
@@ -565,12 +588,13 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
         }),
         "set" | "read" | "restore" | "undo-write" | "writes" | "seen" | "save" | "saved"
         | "apply" | "freeze" | "unfreeze" | "save-state" | "restore-state" | "load-state"
-        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" => {
+        | "pick" | "unpick" | "allow-freezes" | "apply-picked" | "reverify" | "release" => {
             return parse_workshop(word.as_str(), rest, ty).map(Some);
         }
         "rename" | "delete" | "export" | "import" => {
             return parse_library(word.as_str(), line).map(Some);
         }
+        "code" => return parse_code(line).map(Some),
         _ => return Err(ParseError::Unknown(first.to_string())),
     };
     Ok(Some(cmd))
@@ -578,15 +602,16 @@ pub fn parse_line(line: &str, ty: Option<ValueType>) -> Result<Option<Command>, 
 
 fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Command, ParseError> {
     let (command, usage): (&'static str, &'static str) = match word {
-        "set" => ("set", "set <address> <n> [u8|u16]"),
-        "read" => ("read", "read <address> [u8|u16]"),
+        "set" => ("set", "set <address> <n> [u8|u16|u32]"),
+        "read" => ("read", "read <address> [u8|u16|u32]"),
         "restore" => ("restore", "restore <address>"),
         "undo-write" => ("undo-write", "undo-write"),
         "writes" => ("writes", "writes"),
         "seen" => ("seen", "seen <address> yes|no|unsure"),
         "save" => ("save", "save <address> <name>"),
         "saved" => ("saved", "saved"),
-        "freeze" => ("freeze", "freeze <address> <n> [u8|u16]"),
+        "freeze" => ("freeze", "freeze <address> <n> [u8|u16|u32]"),
+        "release" => ("release", "release <n>"),
         "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
         "save-state" => ("save-state", "save-state"),
         "restore-state" | "load-state" => ("restore-state", "restore-state"),
@@ -611,21 +636,34 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         problem,
     };
     let address = |w: &str| parse_address(w).map_err(usage_err);
-    // The width: given, else the search's type (u16 for a u16 search).
-    let wide = |given: Option<&&str>| -> Result<bool, ParseError> {
+    // The width in bytes: given, else the search's type (u16/u32 for a
+    // u16/u32 search). Whether the machine changes that width is the
+    // gate's decision.
+    let width = |given: Option<&&str>| -> Result<u8, ParseError> {
         match given.map(|w| w.to_ascii_lowercase()) {
-            Some(w) if w == "u8" => Ok(false),
-            Some(w) if w == "u16" => Ok(true),
-            Some(w) => Err(usage_err(format!("{w}: only u8 or u16 can be changed"))),
-            None => Ok(matches!(ty, Some(ValueType::U16))),
+            Some(w) if w == "u8" => Ok(1),
+            Some(w) if w == "u16" => Ok(2),
+            Some(w) if w == "u32" => Ok(4),
+            Some(w) => Err(usage_err(format!(
+                "{w}: only u8, u16 or u32 can be changed"
+            ))),
+            None => Ok(match ty {
+                Some(ValueType::U16) => 2,
+                Some(ValueType::U32) => 4,
+                _ => 1,
+            }),
         }
     };
     Ok(match (word, rest) {
         (w @ ("set" | "freeze"), [a, n, more @ ..]) if more.len() <= 1 => {
-            let wide = wide(more.first())?;
-            let max = if wide { 0xffff } else { 0xff };
+            let width = width(more.first())?;
+            let max: u32 = match width {
+                1 => 0xff,
+                2 => 0xffff,
+                _ => u32::MAX,
+            };
             let value = match n.parse::<u32>() {
-                Ok(v) if v <= max => v as u16,
+                Ok(v) if v <= max => v,
                 _ => {
                     return Err(usage_err(format!(
                         "n must be a whole number from 0 to {max}"
@@ -637,13 +675,13 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
                 Command::SetValue {
                     address,
                     value,
-                    wide,
+                    width,
                 }
             } else {
                 Command::Freeze {
                     address,
                     value,
-                    wide,
+                    width,
                 }
             }
         }
@@ -653,7 +691,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         },
         ("read", [a, more @ ..]) if more.len() <= 1 => Command::ReadAt {
             address: address(a)?,
-            wide: wide(more.first())?,
+            width: width(more.first())?,
         },
         ("restore", [a]) => Command::RestoreOriginal {
             address: address(a)?,
@@ -677,6 +715,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
             name: Name::new(&name.join(" ")).map_err(usage_err)?,
         },
         ("apply", [n]) => Command::Apply(nth(n)?),
+        ("release", [n]) => Command::Release(nth(n)?),
         ("pick", [n]) => Command::Pick {
             which: nth(n)?,
             on: true,
@@ -752,6 +791,48 @@ fn parse_library(word: &str, line: &str) -> Result<Command, ParseError> {
             }
         }
         _ => Command::Import(PathArg::new(&rest).map_err(usage_err)?),
+    })
+}
+
+/// `code <words> [= <name>]`: the code is the raw text before ` = `; its
+/// words must come in pairs (one code line each). The name is optional.
+fn parse_code(line: &str) -> Result<Command, ParseError> {
+    let usage_err = |problem: String| ParseError::Usage {
+        command: "code",
+        usage: "code [once|hold] <code> [= <name>]",
+        problem,
+    };
+    let t = line.trim_start();
+    let rest = t.find(char::is_whitespace).map_or("", |i| &t[i..]);
+    // Held by default, as a cartridge applies it; `once` sets it one time.
+    let (once, rest) = {
+        let r = rest.trim_start();
+        match r.split_once(char::is_whitespace) {
+            Some((w, after)) if w.eq_ignore_ascii_case("once") => (true, after),
+            Some((w, after)) if w.eq_ignore_ascii_case("hold") => (false, after),
+            _ => (false, rest),
+        }
+    };
+    let (code, name) = match rest.split_once(" = ") {
+        Some((c, n)) => (c.trim(), Some(n.trim())),
+        None => (rest.trim(), None),
+    };
+    let words = code.split_whitespace().count();
+    if words == 0 || words % 2 != 0 {
+        return Err(usage_err(
+            "a code is pairs of hexadecimal words, such as 8033B21D 0063".into(),
+        ));
+    }
+    if code
+        .split_whitespace()
+        .any(|w| !w.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(usage_err("every word of a code is hexadecimal".into()));
+    }
+    Ok(Command::Code {
+        code: PathArg::new(code).map_err(usage_err)?,
+        name: name.map(Name::new).transpose().map_err(usage_err)?,
+        once,
     })
 }
 
@@ -957,6 +1038,8 @@ mod tests {
             assert!(parse_line(bad, None).is_err(), "{bad}");
         }
         assert!(HELP.contains("import <file>") && HELP.contains("rename <n> <name>"));
+        assert!(HELP.contains("code [once] <code> [= <name>]"));
+        assert!(HELP.contains("release <n>"));
     }
 
     #[test]
@@ -966,7 +1049,7 @@ mod tests {
             Command::SetValue {
                 address: 0x85cc,
                 value: 2,
-                wide: false
+                width: 1
             }
         );
         assert_eq!(
@@ -974,7 +1057,7 @@ mod tests {
             Command::SetValue {
                 address: 0x8000,
                 value: 513,
-                wide: true
+                width: 2
             }
         );
         assert_eq!(
@@ -982,16 +1065,35 @@ mod tests {
             Command::SetValue {
                 address: 0x5c78,
                 value: 7,
-                wide: true
+                width: 2
             }
         );
         assert_eq!(
             one("read 85cc", None),
             Command::ReadAt {
                 address: 0x85cc,
-                wide: false
+                width: 1
             }
         );
+        // CALIBURN: 32-bit values, typed or from a u32 search.
+        assert_eq!(
+            one("set 0213abcc 99999 u32", None),
+            Command::SetValue {
+                address: 0x0213_abcc,
+                value: 99_999,
+                width: 4
+            }
+        );
+        assert_eq!(
+            one("read 0208b360", Some(ValueType::U32)),
+            Command::ReadAt {
+                address: 0x0208_b360,
+                width: 4
+            }
+        );
+        assert!(parse_line("set 85cc 4294967296 u32", None).is_err());
+        assert!(parse_line("set 85cc 65536 u16", None).is_err());
+        assert!(parse_line("read 85cc u64", None).is_err());
         assert_eq!(
             one("restore 85CC", None),
             Command::RestoreOriginal { address: 0x85cc }
@@ -1000,6 +1102,7 @@ mod tests {
         assert_eq!(one("writes", None), Command::Writes);
         assert_eq!(one("saved", None), Command::Saved);
         assert_eq!(one("apply 2", None), Command::Apply(Which::N(2)));
+        assert_eq!(one("release 2", None), Command::Release(Which::N(2)));
         assert_eq!(
             one("pick 2", None),
             Command::Pick {
@@ -1046,7 +1149,7 @@ mod tests {
         for bad in [
             "set 85cc 256",
             "set 85cc 70000 u16",
-            "set 1000000 1",
+            "set 100000000 1",
             "set zz 1",
             "set 85cc 1 i32",
             "set 85cc",
@@ -1075,7 +1178,7 @@ mod tests {
             Command::Freeze {
                 address: 0x85cc,
                 value: 7,
-                wide: false
+                width: 1
             }
         );
         assert_eq!(
@@ -1083,7 +1186,7 @@ mod tests {
             Command::Freeze {
                 address: 0x8000,
                 value: 513,
-                wide: true
+                width: 2
             }
         );
         assert!(parse_line("freeze 85cc 300 u8", None).is_err());
@@ -1218,5 +1321,63 @@ mod w8_tests {
         assert!(one(&format!("retroarch-cht update {a}")).is_err());
         assert!(one(&format!("retroarch-cht update {a} xyz")).is_err());
         assert!(HELP.contains("retroarch-cht [write]"));
+    }
+
+    #[test]
+    fn published_addresses_and_codes_parse() {
+        match parse_line("set 8033B21D 99", None).unwrap().unwrap() {
+            Command::SetValue { address, .. } => assert_eq!(address, 0x8033_B21D),
+            other => panic!("{other:?}"),
+        }
+        match parse_line("read 0x0213abcd", None).unwrap().unwrap() {
+            Command::ReadAt { address, .. } => assert_eq!(address, 0x0213_ABCD),
+            other => panic!("{other:?}"),
+        }
+        match parse_line("code 8033B21D 0063 A033B21E 0008 = Lives 99", None)
+            .unwrap()
+            .unwrap()
+        {
+            Command::Code { code, name, once } => {
+                assert_eq!(code.as_str(), "8033B21D 0063 A033B21E 0008");
+                assert_eq!(name.unwrap().as_str(), "Lives 99");
+                assert!(!once, "held unless once is asked for");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_line("code 2213ABCD 00000063", None).unwrap().unwrap() {
+            Command::Code { code, name, once } => {
+                assert_eq!(code.as_str(), "2213ABCD 00000063");
+                assert!(name.is_none());
+                assert!(!once);
+            }
+            other => panic!("{other:?}"),
+        }
+        for (line, want_once) in [
+            ("code once 2213ABCD 00000063", true),
+            ("code ONCE 2213ABCD 00000063 = x", true),
+            ("code hold 2213ABCD 00000063", false),
+        ] {
+            match parse_line(line, None).unwrap().unwrap() {
+                Command::Code { code, once, .. } => {
+                    assert_eq!(code.as_str(), "2213ABCD 00000063", "{line}");
+                    assert_eq!(once, want_once, "{line}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(parse_line("code once", None).is_err());
+        for bad in ["code", "code 8033B21D", "code 8033B21D 00zz", "code = x"] {
+            assert!(
+                matches!(
+                    parse_line(bad, None),
+                    Err(ParseError::Usage {
+                        command: "code",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(parse_address("100000000").unwrap_err().contains("32 bits"));
     }
 }

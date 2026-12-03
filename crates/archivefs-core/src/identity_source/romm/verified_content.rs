@@ -7,9 +7,11 @@
 //! ROM itself ([`crate::game_identity_view::GameIdentityView::lookup_hashes`]),
 //! and [`super::hash_match`] finds the RomM records holding that content.
 //!
-//! Only a game with a verified DAT match is looked up, and only exactly one
-//! RomM game is ever used. Several RomM games holding the same content are
-//! duplicates for a person to sort out; none of them is picked. A match is
+//! Only a game with a verified DAT match is looked up. When several RomM
+//! games hold the same content, one is used only if they agree on the game
+//! and are filed under the game's own platform
+//! ([`RommHashMatch::preferred`]); otherwise none is. A record filed under
+//! another platform is never used. A match is
 //! display enrichment only: it never verifies a game, never changes a
 //! platform and is never passed to a write as proof.
 //!
@@ -25,7 +27,9 @@ use crate::database::{ArchivePathLookup, Database};
 use crate::game_identity_view::GameIdentityView;
 use crate::identity_source::model::ExternalIdentityRecord;
 
-use super::hash_match::{RommHashKeys, RommHashMatch, RommLookupHashes};
+use super::hash_match::{
+    RommHashKeys, RommHashMatch, RommLookupHashes, RommPreferredRecord, RommShownRecord,
+};
 
 /// What the fallback found for one library file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,15 +39,31 @@ pub enum RommContentLookup<'a> {
     /// The game has no current verified DAT match to look up by.
     NotVerified,
     /// The game was looked up by its verified content.
-    Searched(RommHashMatch<'a>),
+    Searched {
+        found: RommHashMatch<'a>,
+        /// The game's verified DAT names, for
+        /// [`RommHashMatch::preferred`].
+        verified_titles: Vec<String>,
+    },
 }
 
 impl<'a> RommContentLookup<'a> {
-    /// The RomM record to use, only when exactly one RomM game holds the
-    /// content.
-    pub fn single_record(&self) -> Option<&'a ExternalIdentityRecord> {
+    /// What a display may use, duplicates taken into account
+    /// ([`RommHashMatch::preferred`]).
+    pub fn preferred(&self) -> RommPreferredRecord<'a> {
         match self {
-            Self::Searched(RommHashMatch::One(hit)) => Some(hit.record),
+            Self::Searched {
+                found,
+                verified_titles,
+            } => found.preferred(verified_titles),
+            Self::NotInLibrary | Self::NotVerified => RommPreferredRecord::None,
+        }
+    }
+
+    /// The record to show, with how it was chosen.
+    pub fn record_to_show(&self) -> Option<RommShownRecord<'a>> {
+        match self.preferred() {
+            RommPreferredRecord::Use(shown) => Some(shown),
             _ => None,
         }
     }
@@ -164,7 +184,7 @@ impl RommVerifiedContent {
         let Some(archive) = self.database.load_archive(archive_id)? else {
             return Ok(RommContentLookup::NotInLibrary);
         };
-        let verified_sources: HashSet<String> = self
+        let verified: Vec<_> = self
             .database
             .library_dat_identities_for_item(archive.id)?
             .into_iter()
@@ -174,22 +194,32 @@ impl RommVerifiedContent {
                     DatVerificationState::VerifiedSingleMatch { .. }
                 )
             })
-            .map(|row| row.source.source_id)
             .collect();
-        if verified_sources.is_empty() {
+        if verified.is_empty() {
             return Ok(RommContentLookup::NotVerified);
         }
+        let verified_sources: HashSet<String> = verified
+            .iter()
+            .map(|row| row.source.source_id.clone())
+            .collect();
         self.read_catalogues(&verified_sources);
 
         let view = GameIdentityView::load_with_lookup(&self.database, &archive, &self.catalogues)?;
         let Some(lookup) = view.lookup_hashes() else {
             return Ok(RommContentLookup::NotVerified);
         };
-        Ok(RommContentLookup::Searched(self.keys.find(
-            &self.records,
-            &RommLookupHashes::from_lookup(lookup),
-            archive.platform.as_deref(),
-        )))
+        let verified_titles: Vec<String> = verified
+            .into_iter()
+            .filter_map(|row| row.canonical.canonical_dat_name)
+            .collect();
+        Ok(RommContentLookup::Searched {
+            found: self.keys.find(
+                &self.records,
+                &RommLookupHashes::from_lookup(lookup),
+                archive.platform.as_deref(),
+            ),
+            verified_titles,
+        })
     }
 
     /// Reads the catalogues not read before, once each. A catalogue that is

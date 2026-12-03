@@ -110,7 +110,7 @@ pub fn create(
 }
 
 /// One past the largest offset (and output size) IPS can express.
-const IPS_LIMIT: usize = 1 << 24;
+pub(super) const IPS_LIMIT: usize = 1 << 24;
 /// A record starting here would read as the "EOF" marker.
 const IPS_EOF_OFFSET: usize = 0x45_4F46;
 const IPS_MAX_RECORD: usize = 0xFFFF;
@@ -126,23 +126,37 @@ const COALESCE_GAP: usize = 8;
 /// written; the size says where it stops. Refused when there would be more
 /// ranges than an inspectable patch may hold.
 fn changed(original: &[u8], edited: &[u8]) -> Result<Vec<Range<usize>>, PatchExportError> {
-    let mut runs: Vec<Range<usize>> = Vec::new();
+    let mut runs: Vec<Range<u64>> = Vec::new();
     for range in diff::ranges(original, edited) {
         let range = range.start..range.end.min(edited.len());
-        if range.is_empty() {
-            continue;
-        }
-        match runs.last_mut() {
-            Some(last) if range.start - last.end < COALESCE_GAP => last.end = range.end,
-            _ => {
-                if runs.len() == MAX_RECORDS {
-                    return Err(PatchExportError::TooManyChanges);
-                }
-                runs.push(range);
+        push_run(&mut runs, range.start as u64..range.end as u64)?;
+    }
+    Ok(runs
+        .into_iter()
+        .map(|run| run.start as usize..run.end as usize)
+        .collect())
+}
+
+/// Adds the next changed range (in ascending order) to `runs`, joining it to
+/// the previous run across an unchanged gap shorter than [`COALESCE_GAP`].
+/// Refused when there would be more runs than an inspectable patch may hold.
+pub(super) fn push_run(
+    runs: &mut Vec<Range<u64>>,
+    range: Range<u64>,
+) -> Result<(), PatchExportError> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    match runs.last_mut() {
+        Some(last) if range.start - last.end < COALESCE_GAP as u64 => last.end = range.end,
+        _ => {
+            if runs.len() == MAX_RECORDS {
+                return Err(PatchExportError::TooManyChanges);
             }
+            runs.push(range);
         }
     }
-    Ok(runs)
+    Ok(())
 }
 
 fn encode_ips(original: &[u8], edited: &[u8]) -> Result<Vec<u8>, PatchExportError> {
@@ -176,41 +190,73 @@ fn encode_ips(original: &[u8], edited: &[u8]) -> Result<Vec<u8>, PatchExportErro
     Ok(patch)
 }
 
-const BPS_SOURCE_READ: u64 = 0;
-const BPS_TARGET_READ: u64 = 1;
+pub(super) const BPS_SOURCE_READ: u64 = 0;
+pub(super) const BPS_TARGET_READ: u64 = 1;
 
 fn encode_bps(original: &[u8], edited: &[u8]) -> Result<Vec<u8>, PatchExportError> {
+    let runs: Vec<Range<u64>> = changed(original, edited)?
+        .into_iter()
+        .map(|run| run.start as u64..run.end as u64)
+        .collect();
+    let mut patch = bps_body(
+        original.len() as u64,
+        edited.len() as u64,
+        &runs,
+        |run, out: &mut Vec<u8>| {
+            out.extend_from_slice(&edited[run.start as usize..run.end as usize]);
+            Ok::<(), PatchExportError>(())
+        },
+    )?;
+    bps_footer(&mut patch, crc32(original), crc32(edited));
+    Ok(patch)
+}
+
+/// A BPS patch up to its footer: the header, then each of `runs` written
+/// from the target (its bytes come from `target`) and every gap read from
+/// the source. Everything outside `runs` must be unchanged and inside the
+/// source; [`bps_footer`] completes it.
+pub(super) fn bps_body<E: From<PatchExportError>>(
+    source_len: u64,
+    target_len: u64,
+    runs: &[Range<u64>],
+    mut target: impl FnMut(Range<u64>, &mut Vec<u8>) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
     let mut patch = b"BPS1".to_vec();
-    write_var(&mut patch, original.len() as u64);
-    write_var(&mut patch, edited.len() as u64);
+    write_var(&mut patch, source_len);
+    write_var(&mut patch, target_len);
     write_var(&mut patch, 0);
     let mut actions = 0usize;
-    let mut action = |patch: &mut Vec<u8>, length: usize, mode: u64| {
+    let mut action = |patch: &mut Vec<u8>, length: u64, mode: u64| {
         actions += 1;
-        write_var(patch, ((length as u64 - 1) << 2) | mode);
+        write_var(patch, ((length - 1) << 2) | mode);
     };
-    // Everything between written ranges is unchanged and inside the
-    // original (any byte past its end is a change), so it is read from it.
     let mut at = 0;
-    for range in changed(original, edited)? {
-        if range.start > at {
-            action(&mut patch, range.start - at, BPS_SOURCE_READ);
+    for run in runs {
+        if run.start > at {
+            action(&mut patch, run.start - at, BPS_SOURCE_READ);
         }
-        action(&mut patch, range.len(), BPS_TARGET_READ);
-        patch.extend_from_slice(&edited[range.clone()]);
-        at = range.end;
+        action(&mut patch, run.end - run.start, BPS_TARGET_READ);
+        target(run.clone(), &mut patch)?;
+        if patch.len() > MAX_PATCH_BYTES {
+            return Err(PatchExportError::TooLarge.into());
+        }
+        at = run.end;
     }
-    if at < edited.len() {
-        action(&mut patch, edited.len() - at, BPS_SOURCE_READ);
+    if at < target_len {
+        action(&mut patch, target_len - at, BPS_SOURCE_READ);
     }
     if actions > MAX_RECORDS {
-        return Err(PatchExportError::TooManyChanges);
+        return Err(PatchExportError::TooManyChanges.into());
     }
-    patch.extend_from_slice(&crc32(original).to_le_bytes());
-    patch.extend_from_slice(&crc32(edited).to_le_bytes());
-    let own = crc32(&patch);
-    patch.extend_from_slice(&own.to_le_bytes());
     Ok(patch)
+}
+
+/// Appends the source, target and patch CRC-32s that end a BPS patch.
+pub(super) fn bps_footer(patch: &mut Vec<u8>, source_crc: u32, target_crc: u32) {
+    patch.extend_from_slice(&source_crc.to_le_bytes());
+    patch.extend_from_slice(&target_crc.to_le_bytes());
+    let own = crc32(patch);
+    patch.extend_from_slice(&own.to_le_bytes());
 }
 
 /// BPS variable-length integer: seven bits per byte, low first, the last
