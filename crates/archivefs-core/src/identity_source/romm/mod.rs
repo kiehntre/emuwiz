@@ -29,6 +29,7 @@ pub mod config;
 pub mod connectivity;
 pub mod duplicate_provider_report;
 pub mod enrichment;
+pub mod hash_match;
 pub mod import;
 pub mod linkage;
 pub mod local_discovery;
@@ -38,6 +39,7 @@ pub mod media_mapping;
 pub mod normalise;
 pub mod stale_report;
 pub mod title_sync;
+pub mod verified_content;
 
 #[cfg(test)]
 mod tests;

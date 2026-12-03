@@ -31,7 +31,7 @@ mod capture;
 mod inventory;
 mod protocol;
 mod store;
-pub(crate) use capture::prepare;
+pub(crate) use capture::prepare_attested;
 pub use inventory::inventory_with_sram_origins;
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 fn diagnostic(reason: String) {
@@ -120,33 +120,27 @@ pub struct SramOrigin {
     pub context: Context,
     pub artifact: Object,
     pub explanation: String,
-    /// Set only when everything about the witnessed session is still current
-    /// (configuration, cartridge, core, RetroArch, no conflicting claim) and
-    /// the one thing that changed is the save's bytes: the game was played
-    /// again. The file is still this cartridge's save; its new bytes are not
-    /// witnessed, so the state stays `NeedsReview`.
+    /// Written during an observed Play with cheats session (shown; it does
+    /// not change ownership).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rewritten_since: bool,
+    pub made_with_cheats: bool,
 }
 
-/// The warning a record carries when its SRAM origin needs review.
-pub const ORIGIN_REVIEW_WARNING: &str = "SRAM origin needs review: ";
-
-/// A RetroArch save whose only doubt is that the witnessed cartridge's game
-/// wrote it again after the session EmuWiz saw (for example, a cheat run).
-/// Its snapshots can still be listed, kept and restored for that cartridge;
-/// it never becomes `Associated`.
-pub fn rewritten_by_its_own_game(
-    record: &crate::persistent_state_inventory::PersistentStateRecord,
-) -> bool {
-    record
-        .sram_origin
-        .as_ref()
-        .is_some_and(|origin| origin.state == OriginState::NeedsReview && origin.rewritten_since)
-        && record
-            .warnings
-            .iter()
-            .all(|warning| warning.starts_with(ORIGIN_REVIEW_WARNING))
+/// What a Play with cheats launch states about itself, so that its observed
+/// run can be witnessed like a plain Play. Passed beside the command (never
+/// in it), and checked, not trusted: see `capture`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatRunAttestation {
+    /// The `--config` file the launch passes: EmuWiz's composed settings.
+    pub composed_config: PathBuf,
+    /// The approved launch folder that config was generated in.
+    pub launch_root: PathBuf,
+    /// The verified cartridge SHA-256 of the game being launched.
+    pub game_sha256: String,
+    /// The exact pre-cheat snapshots holding this game's saves just before
+    /// the run (`play_protect::Protection::snapshot_ids`); empty when the
+    /// game had no save yet.
+    pub pre_cheat_snapshots: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {

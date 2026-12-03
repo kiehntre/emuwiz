@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 const MAX_GAMELIST_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SYSTEM_DIRECTORIES: usize = 256;
+pub(crate) const MAX_SYSTEM_DIRECTORIES: usize = 256;
 const AMBIGUOUS_INDEX: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +141,74 @@ pub fn discover_provider_snapshot_with_rom_root(
         ));
     }
     result
+}
+
+/// Which of `games` each `gamelists/<system>/gamelist.xml` under `es_de_root`
+/// lists, read only, with the same bounded reads as discovery. A gamelist
+/// path (`./file.zip`) is relative to `<ROM root>/<system>/`; each of
+/// `rom_roots` is tried as it is written and as it resolves. The result maps
+/// each listed game to the gamelists that name it.
+pub fn gamelists_listing(
+    es_de_root: &Path,
+    rom_roots: &[PathBuf],
+    games: &std::collections::BTreeSet<PathBuf>,
+) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut listed: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    if games.is_empty() {
+        return listed;
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in rom_roots {
+        for candidate in [Some(root.clone()), fs::canonicalize(root).ok()]
+            .into_iter()
+            .flatten()
+        {
+            if !roots.contains(&candidate) {
+                roots.push(candidate);
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(es_de_root.join("gamelists")) else {
+        return listed;
+    };
+    let mut systems = entries.filter_map(Result::ok).collect::<Vec<_>>();
+    systems.sort_by_key(|entry| entry.file_name());
+    for directory in systems.into_iter().take(MAX_SYSTEM_DIRECTORIES) {
+        if !directory.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let system = directory.file_name().to_string_lossy().into_owned();
+        let path = directory.path().join("gamelist.xml");
+        let Ok(xml) = read_bounded_gamelist(&path) else {
+            continue;
+        };
+        // An empty root leaves `<system>/<file>` to join to each ROM root.
+        let snapshot = parse_gamelist_with_media_root(
+            &path,
+            &xml,
+            &system,
+            |_| None,
+            None,
+            Some(Path::new("")),
+        );
+        let mut named = std::collections::BTreeSet::new();
+        for relative in snapshot
+            .entries
+            .iter()
+            .filter_map(|e| e.canonical_path.as_ref())
+        {
+            for root in &roots {
+                let game = root.join(relative);
+                if let Some(game) = games.get(&game) {
+                    named.insert(game.clone());
+                }
+            }
+        }
+        for game in named {
+            listed.entry(game).or_default().push(path.clone());
+        }
+    }
+    listed
 }
 
 impl EsDeProviderCollection {
@@ -649,7 +717,7 @@ fn parse_gamelist_with_media_root(
     snapshot
 }
 
-fn canonical_game_path(root: &Path, system: &str, raw: &str) -> Option<PathBuf> {
+pub(crate) fn canonical_game_path(root: &Path, system: &str, raw: &str) -> Option<PathBuf> {
     let value = raw.trim();
     let path = Path::new(value);
     if value.is_empty()
@@ -688,7 +756,7 @@ fn same_entry(left: &EsDeGameEntry, right: &EsDeGameEntry) -> bool {
         && left.canonical_platform == right.canonical_platform
 }
 
-fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() {
         return Err("gamelist symlink refused".into());
@@ -1032,6 +1100,44 @@ mod tests {
                 .lookup_path("NES", &dir.path().join("other-root/Lemmings.zip"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_listing_reads_which_gamelists_name_each_game_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms");
+        std::fs::create_dir_all(roms.join("snes")).unwrap();
+        let linked_roms = dir.path().join("ROMs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&roms, &linked_roms).unwrap();
+        let esde = dir.path().join("ES-DE");
+        let snes = esde.join("gamelists/snes/gamelist.xml");
+        std::fs::create_dir_all(snes.parent().unwrap()).unwrap();
+        let xml = r#"<gameList><game><path>./Game (USA).zip</path><name>Game</name></game><game><path>../escape.zip</path></game></gameList>"#;
+        std::fs::write(&snes, xml).unwrap();
+        let nes = esde.join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(nes.parent().unwrap()).unwrap();
+        std::fs::write(
+            &nes,
+            "<gameList><game><path>./Game (USA).zip</path></game></gameList>",
+        )
+        .unwrap();
+        let game = roms.join("snes/Game (USA).zip");
+        let games = std::collections::BTreeSet::from([
+            game.clone(),
+            roms.join("escape.zip"),
+            roms.join("snes/Unlisted.zip"),
+        ]);
+
+        // ES-DE's ROM folder is a link to the library: still matched.
+        let listed = gamelists_listing(&esde, &[linked_roms], &games);
+
+        assert_eq!(listed, BTreeMap::from([(game, vec![snes.clone()])]));
+        assert_eq!(std::fs::read_to_string(&snes).unwrap(), xml);
+        assert!(
+            gamelists_listing(&esde, std::slice::from_ref(&roms), &Default::default()).is_empty()
+        );
+        assert!(gamelists_listing(&dir.path().join("absent"), &[roms], &games).is_empty());
     }
 
     #[test]

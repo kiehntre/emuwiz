@@ -5,7 +5,7 @@
 use super::{App, library::Game};
 use crate::ui::theme;
 use archivefs_core::launch::computer_play::{
-    CHANGING_DISKS, Choice, Controls, FileState, Play, applies, has_80_columns,
+    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies, has_80_columns,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -15,6 +15,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Default)]
 pub(super) struct State {
     shown: Option<PathBuf>,
+    /// Launches finished when it was read: a launch can find the game's own
+    /// RetroArch options, so it is read again after one.
+    launches: u64,
     doing: Option<(PathBuf, Receiver<Result<Play, String>>)>,
     play: Option<Result<Play, String>>,
 }
@@ -41,12 +44,26 @@ fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option
     state.doing = Some((game.to_path_buf(), receiver));
 }
 
+/// After a launch has finished, what the game is played with is read again:
+/// the launch can have found the game's own RetroArch options.
+fn read_again_after_launches(state: &mut State, launches: u64) {
+    if state.launches != launches {
+        state.launches = launches;
+        state.shown = None;
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let path = game.archive.absolute_path.clone();
     if cfg!(test) || !applies(&game.platform, &path) {
         return;
     }
+    let launches = app
+        .native_workflows
+        .as_ref()
+        .map_or(0, |workflows| workflows.launches_finished());
     let state = &mut *app.saves_states.play;
+    read_again_after_launches(state, launches);
     if let Some((of, receiver)) = &state.doing {
         let done = match receiver.try_recv() {
             Ok(play) => Some(play),
@@ -107,21 +124,25 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         }
         None if play.controls().is_none() => {
             ui.strong("How do you play this game?");
-            ui.label("EmuWiz does not know. Your choice is remembered for this game alone; until you choose, RetroArch's own settings are used.");
+            ui.label("EmuWiz does not know this game, so it is played with a joystick until you choose otherwise. Your choice is remembered for this game alone.");
         }
         None => {
             ui.strong("How this game is played");
         }
     }
-    let unset = match play.known {
-        Some(_) => "EmuWiz's choice",
-        None => "RetroArch's settings",
-    };
+    let unset = "EmuWiz's choice";
     ui.horizontal_wrapped(|ui| {
         ui.label("Controls:");
         ui.radio_value(&mut choice.controls, None, unset);
         ui.radio_value(&mut choice.controls, Some(Controls::Keyboard), "Keyboard");
         ui.radio_value(&mut choice.controls, Some(Controls::Joystick), "Joystick");
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Joystick port:");
+        ui.radio_value(&mut choice.port, None, unset);
+        for port in PORTS {
+            ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
+        }
     });
     if screens {
         ui.horizontal_wrapped(|ui| {
@@ -135,8 +156,15 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
     shown.choice = choice;
     ui.weak(match shown.controls() {
         Some(Controls::Keyboard) => "Every key goes to the game. RetroArch's Game Focus key (Scroll Lock unless you changed it) gives RetroArch its keys back, for its menu, changing disks or quitting. Closing the menu, or inserting a disk there, returns you to typing.",
-        _ => "A controller, or the keys RetroArch uses as one, is the joystick. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play.",
+        _ => "A controller is the joystick: its D-pad and its left stick both move it in eight directions, and a slight push or a stick resting off-centre does nothing. Keys RetroArch uses as a controller work too. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play. If a port is set to paddles or a mouse in RetroArch's options, the stick is left to them.",
     });
+    ui.weak(match shown.port() {
+        Some(port) => format!("The controller is plugged into port {port} for this game."),
+        None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
+    });
+    if let Some(own) = &play.game_options {
+        ui.colored_label(theme::warning(ui), game_options_note(own, screens));
+    }
     ui.colored_label(theme::warning(ui), CHANGING_DISKS);
     if let Some(when) = play.changing_disks {
         ui.colored_label(theme::warning(ui), when);
@@ -147,12 +175,39 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         let screen = path.to_string().ends_with(".opt");
         ui.weak(match (screen, state) {
             (_, FileState::Gone) => continue,
-            (true, _) => format!("The screen is kept in {path}. That file stays: RetroArch keeps this game's other options in it too."),
-            (false, FileState::AsMade) => format!("Set up by {path}. Choosing Joystick takes it away at the next launch."),
+            (true, _) => format!("The screen and joystick port are kept in {path}. That file stays: RetroArch keeps this game's other options in it too."),
+            (false, FileState::AsMade) => format!("Set up by {path}. EmuWiz changes it at the next launch when you choose otherwise."),
             (false, FileState::Changed) => format!("{path} has been changed since EmuWiz made it, so it is left as it is."),
         });
     }
     (choice != play.choice).then_some(choice)
+}
+
+/// The game's own RetroArch options come first: what they set, and that the
+/// choices here then do not apply.
+fn game_options_note(own: &GameOptions, screens: bool) -> String {
+    let chosen = if screens {
+        "the joystick port and screen chosen here do"
+    } else {
+        "the joystick port chosen here does"
+    };
+    let port = match own.port.filter(|port| PORTS.contains(port)) {
+        Some(port) => format!("port {port}"),
+        None => "VICE's own port (port 2 unless changed)".into(),
+    };
+    let screen = match (screens, own.columns_80) {
+        (false, _) => String::new(),
+        (true, Some(true)) => ", and the screen is 80 columns".into(),
+        (true, Some(false)) => ", and the screen is 40 columns".into(),
+        (true, None) => ", and the screen is VICE's own".into(),
+    };
+    format!(
+        "This game has its own options in RetroArch ({}). RetroArch reads those instead of any \
+         other, so {chosen} not apply. In that file the controller is plugged into {port}{screen}. \
+         EmuWiz does not change that file: to use the choices here, delete those game options in \
+         RetroArch (Quick Menu > Core Options > Manage Core Options), or change them there.",
+        own.path.display()
+    )
 }
 
 #[cfg(test)]
@@ -181,6 +236,54 @@ mod tests {
     }
 
     #[test]
+    fn what_a_game_is_played_with_is_read_again_after_each_launch() {
+        let game = PathBuf::from("/games/C64/Game.d64");
+        let mut state = State {
+            shown: Some(game.clone()),
+            ..State::default()
+        };
+        read_again_after_launches(&mut state, 0);
+        assert_eq!(state.shown.as_ref(), Some(&game), "nothing launched since");
+        read_again_after_launches(&mut state, 1);
+        assert_eq!(state.shown, None, "a launch finished: read again");
+        state.shown = Some(game.clone());
+        read_again_after_launches(&mut state, 1);
+        assert_eq!(state.shown, Some(game), "read once per launch");
+    }
+
+    #[test]
+    fn a_games_own_retroarch_options_are_shown_as_coming_first() {
+        assert!(!texts(&Play::default(), true).contains("its own options in RetroArch"));
+        let play = Play {
+            game_options: Some(GameOptions {
+                path: PathBuf::from("/ra/config/VICE x128/Game.opt"),
+                columns_80: Some(true),
+                port: Some(1),
+            }),
+            ..Play::default()
+        };
+        let c128 = texts(&play, true);
+        assert!(c128.contains("This game has its own options in RetroArch"));
+        assert!(c128.contains("/ra/config/VICE x128/Game.opt"));
+        assert!(c128.contains("joystick port and screen chosen here do not apply"));
+        assert!(c128.contains("plugged into port 1, and the screen is 80 columns"));
+        assert!(c128.contains("EmuWiz does not change that file"));
+        let c64 = texts(
+            &Play {
+                game_options: Some(GameOptions {
+                    port: None,
+                    ..play.game_options.clone().unwrap()
+                }),
+                ..Play::default()
+            },
+            false,
+        );
+        assert!(c64.contains("joystick port chosen here does not apply"));
+        assert!(c64.contains("VICE's own port (port 2 unless changed)."));
+        assert!(!c64.contains("screen is"));
+    }
+
+    #[test]
     fn an_unknown_game_is_asked_about_and_a_known_one_is_not() {
         let unknown = texts(&Play::default(), false);
         assert!(unknown.contains("How do you play this game?"));
@@ -190,6 +293,7 @@ mod tests {
         let choice = Choice {
             controls: Some(Controls::Keyboard),
             columns_80: Some(true),
+            port: None,
         };
         let known = Play {
             choice: Choice::default(),
@@ -199,6 +303,7 @@ mod tests {
                 ("/ra/1.cfg".into(), FileState::Changed),
                 ("/ra/1.opt".into(), FileState::Changed),
             ],
+            game_options: None,
         };
         let known = texts(&known, true);
         assert!(known.contains("EmuWiz knows this game: Trinity (C128)"));
@@ -211,5 +316,22 @@ mod tests {
             ..Play::default()
         };
         assert!(!texts(&chosen, false).contains("How do you play"));
+    }
+
+    #[test]
+    fn a_joystick_game_says_the_stick_and_d_pad_both_work_and_which_port() {
+        let unknown = texts(&Play::default(), false);
+        assert!(unknown.contains("played with a joystick until you choose otherwise"));
+        assert!(unknown.contains("D-pad and its left stick both move it"));
+        assert!(unknown.contains("Joystick port:") && unknown.contains("Port 1"));
+        assert!(unknown.contains("try Port 1"));
+        let port_1 = Play {
+            choice: Choice {
+                port: Some(1),
+                ..Choice::default()
+            },
+            ..Play::default()
+        };
+        assert!(texts(&port_1, false).contains("plugged into port 1 for this game"));
     }
 }

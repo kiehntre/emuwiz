@@ -51,6 +51,7 @@ fn world() -> World {
             emulator: StateEmulator::RetroArch,
             game_identity: "LooseRomSha256:abc".into(),
             platform: "Game Boy".into(),
+            owner_unproven: false,
         },
         snapshot,
         dir,
@@ -434,4 +435,98 @@ fn a_verified_preview_is_not_applied_once_retroarch_or_its_core_changed() {
         assert!(matches!(again.state, Some(StateCompatibility::Unknown(_))));
         assert_eq!(confirm_text(again.state.as_ref()), "Try restore");
     }
+}
+
+#[test]
+fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
+    let mut w = world();
+    let save = w.target.location.path.clone();
+    fs::write(&save, b"before cheats").unwrap();
+    // A disc or unverified game: no verified cartridge evidence, and its
+    // launch file is never read (here it does not even exist), so opening the
+    // Saves page reads no game content.
+    let stem = save.file_stem().unwrap().to_string_lossy().into_owned();
+    let game = archivefs_core::save_library::pre_cheat::CataloguedGame {
+        content: w.dir.path().join("library").join(format!("{stem}.cue")),
+        platform: Some("Game Boy".into()),
+        verified_sha256: None,
+    };
+    assert!(!game.content.exists());
+    let backup = create_snapshot(&SaveSnapshotRequest {
+        location: w.target.location.clone(),
+        game_identity: Some(format!("LooseRomSha256:{}", "e".repeat(64))),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("pre-cheat-200-0".into()),
+        now_unix_seconds: Some(200),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    // The cheat run changed the save: it is no longer listed as the game's.
+    fs::write(&save, b"after cheats").unwrap();
+    let root = w.dir.path().join("snapshots");
+    let listed = super::super::save_snapshots::pre_cheat_backups(&root, &game, &[]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.storage_path, backup.storage_path);
+    // Shown, but as matched by file name only, never as verified.
+    assert_eq!(
+        listed[0].1,
+        archivefs_core::save_library::pre_cheat::BackupMatch::ByFileName
+    );
+    let listed: Vec<_> = listed.into_iter().map(|(s, _)| s).collect();
+    // A live save that lists its own history hides the duplicate.
+    assert!(
+        super::super::save_snapshots::pre_cheat_backups(&root, &game, &[w.target.clone()])
+            .is_empty()
+    );
+    // Restored to the place it was kept from, with its owner unproved, then
+    // undone: the current file is backed up first and comes back.
+    let target = super::super::save_snapshots::backup_target(&listed[0]);
+    assert!(target.owner_unproven);
+    assert_eq!(target.location.path, save);
+    w.snapshot = listed[0].clone();
+    w.target = target;
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    let Outcome::Applied { result, .. } = run_with(
+        Job::Apply {
+            preview,
+            dirs: dirs(&w),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(&save).unwrap(), b"before cheats");
+    // After a restart the Saves page has only the journal: a fresh listing of
+    // the backups taken before cheats finds the persisted Undo for that save.
+    let (receipts, backups) = (dirs(&w).receipt_root, dirs(&w).backup_root);
+    let relisted = super::super::save_snapshots::pre_cheat_backups(&root, &game, &[]);
+    let mut undo = super::super::save_snapshots::pre_cheat_undo(
+        &relisted,
+        Some((receipts.as_path(), backups.as_path())),
+    );
+    assert_eq!(undo.len(), 1);
+    let found = undo.remove(&save).expect("Undo found after restart");
+    assert!(super::super::save_snapshots::pre_cheat_undo(&relisted, None).is_empty());
+    let Outcome::Undone { result, .. } = run_with(
+        Job::Undo {
+            receipt: found,
+            target: Box::new(w.target.clone()),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(&save).unwrap(), b"after cheats");
+    // An undone restore is not offered again.
+    assert!(
+        super::super::save_snapshots::pre_cheat_undo(
+            &relisted,
+            Some((receipts.as_path(), backups.as_path()))
+        )
+        .is_empty()
+    );
 }

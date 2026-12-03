@@ -793,10 +793,11 @@ pub(super) enum ToolPage {
     SaveManager,
     SaveEditor,
     GameRecovery,
+    HexWorkshop,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -824,6 +825,7 @@ impl ToolPage {
         Self::SaveManager,
         Self::SaveEditor,
         Self::GameRecovery,
+        Self::HexWorkshop,
     ];
 
     pub fn title(self) -> &'static str {
@@ -855,6 +857,7 @@ impl ToolPage {
             Self::SaveManager => "Save Manager",
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
+            Self::HexWorkshop => "Hex Workshop",
         }
     }
 
@@ -891,7 +894,7 @@ impl ToolPage {
                 "Preview one library source at a new folder without relocating anything."
             }
             Self::HomebrewBrowser => {
-                "Browse homebrew titles offline, or look up a GitHub repository's releases on request. Nothing is downloaded."
+                "Find homebrew games, download a checked selection of free ones, and play them."
             }
             Self::NetplayPreview => {
                 "Compare two manually supplied peer observations without connecting."
@@ -929,6 +932,9 @@ impl ToolPage {
             Self::GameRecovery => {
                 "See why a game cannot start, with the evidence, and let EmuWiz prepare a verified playable copy where that is safe. Your game file is only read; a copy is made of new files after you confirm."
             }
+            Self::HexWorkshop => {
+                "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
+            }
         }
     }
 
@@ -959,6 +965,7 @@ impl ToolPage {
             Self::Relocation => Section::Games,
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
+            Self::HexWorkshop => Section::Mods,
         }
     }
 
@@ -988,6 +995,7 @@ impl ToolPage {
             Self::Relocation => "Games & collection",
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
+            Self::HexWorkshop => "Tools",
         }
     }
 }
@@ -1013,6 +1021,8 @@ pub(super) enum Route {
     GameCheck(i64),
     /// Read-only comparison of the files in the game folders with the catalogue.
     LibraryFiles,
+    /// Systems confirmed once for whole folders, with bulk confirmation.
+    FolderSystems,
     /// A native page for a former legacy-only tool.
     Tool(ToolPage),
     Task {
@@ -1040,6 +1050,7 @@ impl Route {
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
+            Self::FolderSystems => Section::Check,
             Self::Tool(tool) => tool.home(),
         }
     }
@@ -1092,6 +1103,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         }
         labels.push("Find a value".to_string());
         return labels;
+    }
+    if matches!(route, Route::FolderSystems) {
+        return vec!["Check Games".into(), "Folder systems".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];

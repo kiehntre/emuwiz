@@ -33,7 +33,7 @@ use crate::save_snapshots::{
     SaveSnapshotRequest, SaveTargetBinding, StateRestoreGate, build_single_file_restore_preflight,
     build_state_restore_preflight, default_single_file_restore_roots,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "pre-cheat-";
@@ -131,6 +131,13 @@ pub fn remembered_state_roots() -> Vec<PersistentStateRoot> {
 /// same remembered roots and SRAM-origin inventory the page uses. Refused when
 /// no record or more than one is that file, or the record has warnings.
 ///
+/// Storage is decided from the mount table first: the save must be on local
+/// storage, and only the remembered roots of `emulator` that contain it are
+/// read, each only when it is local with nothing else mounted inside. Other
+/// roots (remote, unavailable or simply unrelated) are never read, so Play
+/// with cheats cannot traverse or download remote saves or wait on a mount
+/// that is not there.
+///
 /// Save states are not listed by the Saves page (every state carries the
 /// inventory's version warning, and numbered `.stateN` files are not
 /// inventoried), so a state is named by the remembered root that contains it.
@@ -138,13 +145,43 @@ pub fn location_for_path(
     emulator: StateEmulator,
     path: &Path,
     artifact_type: SaveArtifactType,
+    guard: &Guard,
 ) -> Result<SaveLocation, String> {
-    let roots = remembered_state_roots();
+    location_for_path_among(
+        &remembered_state_roots(),
+        emulator,
+        path,
+        artifact_type,
+        guard,
+        &crate::sram_provenance::inventory_with_sram_origins,
+    )
+}
+
+/// [`location_for_path`] with the remembered roots and the inventory given.
+pub(crate) fn location_for_path_among(
+    roots: &[PersistentStateRoot],
+    emulator: StateEmulator,
+    path: &Path,
+    artifact_type: SaveArtifactType,
+    guard: &Guard,
+    inventory: &dyn Fn(&[PersistentStateRoot]) -> PersistentStateInventory,
+) -> Result<SaveLocation, String> {
+    guard.require_local(path)?;
+    let roots: Vec<PersistentStateRoot> = roots
+        .iter()
+        .filter(|root| root.emulator == emulator && path.starts_with(&root.path))
+        .cloned()
+        .collect();
+    for root in &roots {
+        guard.require_whole(&root.path)?;
+    }
     if artifact_type == SaveArtifactType::SaveState {
         return Ok(state_location(&roots, emulator, path));
     }
-    let inventory = crate::sram_provenance::inventory_with_sram_origins(&roots);
-    location_among(&inventory, emulator, path, artifact_type)
+    if roots.is_empty() {
+        return Err(format!("{}{NOT_LISTED}", path.display()));
+    }
+    location_among(&inventory(&roots), emulator, path, artifact_type)
 }
 
 /// The end of the refusal for a file that no save folder EmuWiz knows lists.
@@ -163,18 +200,11 @@ fn location_among(
         .collect();
     match same.as_slice() {
         [] => Err(format!("{}{NOT_LISTED}", path.display())),
-        // A save its own game wrote again since EmuWiz saw it (a cheat run
-        // does exactly that) is still that cartridge's save.
-        [record]
-            if !record.warnings.is_empty()
-                && !crate::sram_provenance::rewritten_by_its_own_game(record) =>
-        {
-            Err(format!(
-                "{} cannot be kept first: {}",
-                path.display(),
-                record.warnings.join("; ")
-            ))
-        }
+        [record] if !record.warnings.is_empty() => Err(format!(
+            "{} cannot be kept first: {}",
+            path.display(),
+            record.warnings.join("; ")
+        )),
         [record] => Ok(location_for(record, artifact_type)),
         _ => Err(format!(
             "{} is listed under more than one emulator profile, so EmuWiz cannot tell which it belongs to",
@@ -214,6 +244,136 @@ pub fn is_pre_cheat(snapshot: &SaveSnapshot) -> bool {
     snapshot.manifest.snapshot_id.starts_with(PREFIX)
 }
 
+/// The RetroArch save backups taken before cheats for the game with this
+/// verified loose-ROM key, newest first, each verified against its own
+/// manifest. They are found by the game recorded when each was taken (while
+/// the save was this game's), never by the save file as it is now, so they
+/// stay listed after the cheat run changed it, and a save kept beside the
+/// game is listed too.
+/// The key a pre-cheat backup is kept under: the SHA-256 of the exact plain
+/// file Play with cheats launches (verified cartridge, disc launch file or
+/// owner-approved unverified game alike). Read at launch only; the Saves page
+/// never calls this (see [`backups_for_catalogued_game`]).
+pub fn game_key_of_content(content: &Path) -> Result<String, String> {
+    Ok(crate::cheat_finder::cheat_store::GameKey::of_file(content)?
+        .sha_hex()
+        .to_ascii_lowercase())
+}
+
+/// How a backup taken before cheats was found for a catalogued game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupMatch {
+    /// The game's recorded, verified cartridge SHA-256 is the key the backup
+    /// was kept under.
+    Verified,
+    /// Only the names agree: the save is named after this game's file (as
+    /// RetroArch names saves) for the same platform. Not proved to be this
+    /// game's; shown as unverified, never hidden.
+    ByFileName,
+}
+
+/// What the catalogue already records about a game: enough to find its
+/// backups taken before cheats without reading the game file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CataloguedGame {
+    /// The file Play with cheats launches (only its name is used).
+    pub content: PathBuf,
+    pub platform: Option<String>,
+    /// The identity report's verified loose-ROM SHA-256, when there is one.
+    pub verified_sha256: Option<String>,
+}
+
+/// The backups taken before cheats that belong, or may belong, to `game`,
+/// newest first. Decided from recorded identity and each backup's own
+/// manifest only: the game file is never opened, so opening the Saves page
+/// reads no game content, local or remote.
+pub fn backups_for_catalogued_game(
+    root: &Path,
+    game: &CataloguedGame,
+) -> Vec<(SaveSnapshot, BackupMatch)> {
+    let stem = game.content.file_stem();
+    let mut found: Vec<(SaveSnapshot, BackupMatch)> = retroarch_pre_cheat_sram(root)
+        .into_iter()
+        .filter_map(|snapshot| {
+            let manifest = &snapshot.manifest;
+            let key = manifest
+                .game_identity
+                .as_deref()
+                .and_then(|g| g.strip_prefix("LooseRomSha256:"));
+            if key.is_some_and(|key| {
+                game.verified_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(key))
+            }) {
+                return Some((snapshot, BackupMatch::Verified));
+            }
+            // A verified cartridge whose key differs is proved to be another
+            // game: never offered by name.
+            if game.verified_sha256.is_some() {
+                return None;
+            }
+            let same_platform = match (&manifest.platform, &game.platform) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            (same_platform && stem.is_some() && manifest.original_save_path.file_stem() == stem)
+                .then_some((snapshot, BackupMatch::ByFileName))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.0.manifest
+            .snapshot_unix_seconds
+            .cmp(&a.0.manifest.snapshot_unix_seconds)
+    });
+    found
+}
+
+/// Every verified RetroArch battery-save backup taken before cheats.
+fn retroarch_pre_cheat_sram(root: &Path) -> Vec<SaveSnapshot> {
+    list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            is_pre_cheat(snapshot)
+                && snapshot.manifest.artifact_type == SaveArtifactType::Sram
+                && snapshot.manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect()
+}
+
+pub fn backups_for_game(root: &Path, game_key: &str) -> Vec<SaveSnapshot> {
+    let identity = format!("LooseRomSha256:{}", game_key.to_ascii_lowercase());
+    let mut found: Vec<SaveSnapshot> = retroarch_pre_cheat_sram(root)
+        .into_iter()
+        .filter(|snapshot| {
+            snapshot
+                .manifest
+                .game_identity
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(&identity))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.manifest
+            .snapshot_unix_seconds
+            .cmp(&a.manifest.snapshot_unix_seconds)
+    });
+    found
+}
+
+/// Where a backup goes back to: exactly the place it was kept from.
+pub fn backup_location(snapshot: &SaveSnapshot) -> SaveLocation {
+    let manifest = &snapshot.manifest;
+    SaveLocation {
+        path: manifest.original_save_path.clone(),
+        emulator: manifest.emulator.clone(),
+        profile: manifest.emulator_profile.clone(),
+        artifact_type: manifest.artifact_type,
+        provenance: manifest.provenance,
+    }
+}
+
 /// Keeps the save at `location` before cheats are switched on. Storage that is
 /// remote or not whole is refused before anything is read. An unchanged save
 /// is not copied again. The emulator must be proved closed, as for every
@@ -237,6 +397,21 @@ pub fn protect(
     if let Some(newest) = newest_entry(root, location, game_identity)
         && newest.freshness == SnapshotFreshness::MatchesCurrentSave
     {
+        // Only the copy is skipped: the emulator must be proved closed now,
+        // exactly as for a new copy, or Play with cheats could start while
+        // another RetroArch can still write this save.
+        match crate::save_snapshots::history::snapshot_emulator_use(
+            emulator,
+            &location.path,
+            observer,
+        ) {
+            EmulatorUseStatus::NotDetected => {}
+            EmulatorUseStatus::Running => return Err(explain(&SaveSnapshotError::EmulatorRunning)),
+            EmulatorUseStatus::CardInUse => return Err(explain(&SaveSnapshotError::CardInUse)),
+            EmulatorUseStatus::Unknown => {
+                return Err(explain(&SaveSnapshotError::EmulatorUseUnknown));
+            }
+        }
         return Ok(Protection::Reused(newest.snapshot));
     }
     let available_space_bytes =

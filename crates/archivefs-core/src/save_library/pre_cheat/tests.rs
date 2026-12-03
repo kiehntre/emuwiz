@@ -155,6 +155,29 @@ fn a_running_retroarch_with_its_own_config_is_seen_and_nothing_is_made() {
 }
 
 #[test]
+fn an_unchanged_save_is_not_reused_while_retroarch_still_runs() {
+    let w = world();
+    let made = protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    assert!(matches!(made, Protection::Made(_)));
+    // RetroArch started elsewhere: the backup still matches, but it is not
+    // offered as protection while the save can still be written.
+    let running = processes(
+        &w,
+        "running-again",
+        &[("13", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    let refused = protect_now(&w, &sram(&w), &running).unwrap_err();
+    assert!(refused.contains("running"), "{refused}");
+    assert_eq!(snapshots(&w), 1);
+    // Closed again: reused, not copied.
+    assert!(matches!(
+        protect_now(&w, &sram(&w), &closed(&w)).unwrap(),
+        Protection::Reused(_)
+    ));
+    assert_eq!(snapshots(&w), 1);
+}
+
+#[test]
 fn a_save_on_remote_storage_is_refused_before_it_is_read() {
     let w = world();
     let line = |id: u64, point: &Path, kind: &str, source: &str| {
@@ -442,8 +465,7 @@ fn a_snapshot_from_another_profile_is_not_reused_and_a_new_one_is_made() {
 }
 
 #[test]
-fn a_save_its_own_game_rewrote_is_kept_again_but_any_other_doubt_refuses() {
-    use crate::sram_provenance::*;
+fn a_save_with_any_doubt_is_refused_and_an_unlisted_one_says_so() {
     let w = world();
     let folder = w.save.parent().unwrap();
     let mut inventory =
@@ -451,67 +473,6 @@ fn a_save_its_own_game_rewrote_is_kept_again_but_any_other_doubt_refuses() {
             folder,
             "retroarch-main",
         )]);
-    let stamp = Stamp {
-        device: 1,
-        inode: 2,
-        size: 4,
-        modified: 0,
-        modified_ns: 0,
-        changed: 0,
-        changed_ns: 0,
-        links: 1,
-        mode: 0o100600,
-        uid: 1,
-    };
-    let object = Object {
-        path: w.save.clone(),
-        stamp,
-        sha256: "aa".into(),
-    };
-    let i = inventory
-        .records
-        .iter()
-        .position(|r| r.path == w.save)
-        .expect("listed");
-    inventory.records[i].sram_origin = Some(SramOrigin {
-        state: OriginState::NeedsReview,
-        session: "s".into(),
-        context: Context {
-            cartridge: object.clone(),
-            cartridge_identity: crate::game_identity::IdentityEvidence {
-                kind: crate::game_identity::IdentityKind::LooseRomSha256,
-                status: crate::game_identity::IdentityStatus::Verified,
-                value: Some("aa".into()),
-                confidence: crate::game_identity::IdentityConfidence::ExactBytes,
-                provenance: crate::game_identity::IdentityProvenance {
-                    archive_path: object.path.clone(),
-                    member_path: None,
-                    member_index: None,
-                    method: "fixture".into(),
-                },
-                diagnostic: String::new(),
-            },
-            core: object.clone(),
-            executable: object.clone(),
-            scope: Scope {
-                selected_executable: object.path.clone(),
-                selected_core: object.path.clone(),
-                configuration: object.clone(),
-                saves: folder.to_path_buf(),
-                saves_identity: DirectoryIdentity {
-                    device: 1,
-                    inode: 3,
-                },
-                profile: "Native/User".into(),
-            },
-        },
-        artifact: object.clone(),
-        explanation: "Save bytes differ from the captured artifact.".into(),
-        rewritten_since: true,
-    });
-    inventory.records[i].warnings = vec![format!(
-        "{ORIGIN_REVIEW_WARNING}Save bytes differ from the captured artifact."
-    )];
     let at = |inventory: &crate::persistent_state_inventory::PersistentStateInventory,
               path: &Path| {
         location_among(
@@ -521,23 +482,167 @@ fn a_save_its_own_game_rewrote_is_kept_again_but_any_other_doubt_refuses() {
             SaveArtifactType::Sram,
         )
     };
-    // Its own game rewrote it (a cheat run): kept again.
     assert_eq!(at(&inventory, &w.save).unwrap().path, w.save);
-    // One more doubt: refused.
-    inventory.records[i].warnings.push("another doubt".into());
-    assert!(at(&inventory, &w.save).is_err());
-    // Not marked as rewritten by its own game: refused.
-    inventory.records[i].warnings.truncate(1);
+    // Changed since EmuWiz saw it (for example by a cheat run): who wrote it
+    // is not proved, so it is not named as this game's save.
+    let i = inventory
+        .records
+        .iter()
+        .position(|r| r.path == w.save)
+        .unwrap();
     inventory.records[i]
-        .sram_origin
-        .as_mut()
-        .unwrap()
-        .rewritten_since = false;
+        .warnings
+        .push("SRAM origin needs review: Save bytes differ from the captured artifact.".into());
     assert!(at(&inventory, &w.save).is_err());
-    // A file no folder lists is refused with the named reason.
     assert!(
         at(&inventory, &folder.join("elsewhere.srm"))
             .unwrap_err()
             .ends_with(NOT_LISTED)
+    );
+}
+
+#[test]
+fn a_backup_taken_before_cheats_stays_listed_by_its_game_after_the_save_changes() {
+    let w = world();
+    protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    // The cheat run (or anything else) changes the live save afterwards.
+    fs::write(&w.save, b"after cheats").unwrap();
+    let listed = backups_for_game(&w.root, "ABC");
+    assert_eq!(listed.len(), 1, "found by the game it was kept for");
+    assert_eq!(listed[0].manifest.original_save_path, w.save);
+    assert_eq!(backup_location(&listed[0]), sram(&w));
+    // Never listed for another game.
+    assert!(backups_for_game(&w.root, "def").is_empty());
+    // A damaged backup is not offered.
+    let kept = listed[0]
+        .storage_path
+        .join("files")
+        .join(&listed[0].manifest.artifacts[0].relative_path);
+    fs::write(&kept, b"tampered").unwrap();
+    assert!(backups_for_game(&w.root, "abc").is_empty());
+}
+
+#[test]
+fn the_saves_page_finds_backups_without_reading_the_game_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    protect_now(&w, &sram(&w), &closed(&w)).unwrap();
+    fs::write(&w.save, b"after cheats").unwrap();
+    // The game file cannot be read at all (as if on storage that must not be
+    // read in bulk): any attempt to read it would fail the lookup.
+    let library = w.dir.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    let content = library.join("game.gb");
+    fs::write(&content, vec![0u8; 4 << 20]).unwrap();
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o000)).unwrap();
+    let game = |verified: Option<&str>, name: &str, platform: &str| CataloguedGame {
+        content: library.join(name),
+        platform: Some(platform.into()),
+        verified_sha256: verified.map(str::to_string),
+    };
+    // Verified: the recorded cartridge key is the backup's key.
+    let found = backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, BackupMatch::Verified);
+    // No verified identity (disc, unverified): shown, matched by file name.
+    let found = backups_for_catalogued_game(&w.root, &game(None, "game.gb", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, BackupMatch::ByFileName);
+    // Missing file: still found from names alone.
+    let found = backups_for_catalogued_game(&w.root, &game(None, "game.cue", "Game Boy"));
+    assert_eq!(found.len(), 1);
+    // Another game's names or another platform: nothing, and no reads.
+    assert!(backups_for_catalogued_game(&w.root, &game(None, "other.gb", "Game Boy")).is_empty());
+    assert!(backups_for_catalogued_game(&w.root, &game(None, "game.gb", "NES")).is_empty());
+    // A verified cartridge with another key is another game, whatever its
+    // name.
+    assert!(
+        backups_for_catalogued_game(&w.root, &game(Some("def"), "game.gb", "Game Boy")).is_empty()
+    );
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn play_with_cheats_reads_only_the_local_folder_that_holds_the_save() {
+    use std::cell::RefCell;
+    let w = world();
+    let base = w.save.parent().unwrap().parent().unwrap().to_path_buf();
+    let folder = w.save.parent().unwrap().to_path_buf();
+    let remote = base.join("remote saves");
+    let missing = base.join("unplugged");
+    fs::create_dir_all(&remote).unwrap();
+    let mount = |point: &Path| {
+        format!(
+            "2 1 0:2 / {} rw - nfs4 host:/x rw\n",
+            point.display().to_string().replace(' ', "\\040")
+        )
+    };
+    let table = format!(
+        "1 1 0:1 / / rw - ext4 /dev/a rw\n{}{}",
+        mount(&remote),
+        mount(&missing)
+    );
+    let guard = Guard {
+        fixed: Some(Mounts::parse(table.as_bytes())),
+    };
+    let roots = vec![
+        retroarch_root(&remote, "remote"),
+        retroarch_root(&missing, "unplugged"),
+        retroarch_root(&folder, "retroarch-main"),
+    ];
+    let read: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+    let inventory = |roots: &[crate::persistent_state_inventory::PersistentStateRoot]| {
+        read.borrow_mut()
+            .extend(roots.iter().map(|root| root.path.clone()));
+        crate::persistent_state_inventory::inventory_persistent_state(roots)
+    };
+    let found = location_for_path_among(
+        &roots,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap();
+    assert_eq!(found.profile.as_deref(), Some("retroarch-main"));
+    assert_eq!(
+        *read.borrow(),
+        vec![folder.clone()],
+        "only the save's own folder"
+    );
+
+    // A save on remote storage, or one under a root with remote storage
+    // mounted inside it, is refused before any folder is read.
+    read.borrow_mut().clear();
+    let on_remote = remote.join("game.srm");
+    let refused = location_for_path_among(
+        &roots,
+        StateEmulator::RetroArch,
+        &on_remote,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap_err();
+    assert!(refused.contains("remote-backed storage"), "{refused}");
+    let wide = vec![retroarch_root(&base, "wide")];
+    let refused = location_for_path_among(
+        &wide,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("other storage is mounted inside"),
+        "{refused}"
+    );
+    assert!(
+        read.borrow().is_empty(),
+        "nothing read: {:?}",
+        read.borrow()
     );
 }

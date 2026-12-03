@@ -18,6 +18,9 @@
 //! ([`check_undo_safety`]), which runs when the person presses "Preview undo",
 //! never during paint, and never mutates anything.
 
+use archivefs_core::dat::rom_organisation::playlist_follow::{
+    self, FollowKind, PlaylistRecord, Target,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -168,6 +171,9 @@ pub(super) struct HistoryEntry {
     pub advanced: Vec<(String, String)>,
     pub transaction: RenameTransaction,
     pub journal_dir: Option<PathBuf>,
+    /// RetroArch playlist changes made for this entry (read-only), from the
+    /// record kept beside the journals. `Err` when that record is unreadable.
+    pub playlists: Option<Result<PlaylistRecord, String>>,
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -720,6 +726,13 @@ impl HistoryEntry {
             advanced: advanced_of(transaction, journal_dir),
             transaction: transaction.clone(),
             journal_dir: journal_dir.map(Path::to_path_buf),
+            playlists: journal_dir.and_then(|dir| {
+                playlist_follow::load_record(
+                    &playlist_follow::record_folder(dir),
+                    &transaction.transaction_id,
+                )
+                .transpose()
+            }),
         }
     }
 
@@ -1340,6 +1353,7 @@ impl super::App {
         // than listing them.
         let database_busy = self.load_job.is_some()
             || self.tools.database.upgrading()
+            || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
         if self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
@@ -1905,6 +1919,14 @@ fn show_row(
                 );
             }
 
+            if let Some(record) = &entry.playlists {
+                ui.collapsing("RetroArch playlists and ES-DE gamelists", |ui| {
+                    for line in playlist_lines(record) {
+                        ui.label(line);
+                    }
+                });
+            }
+
             ui.collapsing("Advanced details", |ui| {
                 egui::Grid::new(("history-advanced", &entry.transaction_id))
                     .num_columns(2)
@@ -1919,6 +1941,61 @@ fn show_row(
             });
         });
     });
+}
+
+/// What History shows of the RetroArch playlist changes recorded for one
+/// entry: each change (with the rename, or with its Undo), the entries
+/// re-pointed, the playlists rewritten with the backup kept for each, and
+/// the playlists not changed with why. Read-only.
+pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<String> {
+    let record = match record {
+        Ok(record) => record,
+        Err(why) => return vec![format!("The playlist record could not be read: {why}")],
+    };
+    let mut lines = Vec::new();
+    for event in &record.events {
+        let when = format_time(event.at_unix);
+        let with = match event.kind {
+            FollowKind::Follow => "With the change",
+            FollowKind::Undo => "With its Undo",
+        };
+        let (app, list) = match event.target {
+            Target::RetroArch => ("RetroArch was open", "playlist"),
+            Target::EsDe => ("ES-DE may have been open", "ES-DE gamelist"),
+        };
+        if event.retroarch_running {
+            lines.push(format!("{with} ({when}): {app}, so no {list} was changed."));
+            continue;
+        }
+        lines.push(format!(
+            "{with} ({when}): {} {list} entr{} re-pointed in {} {list}{}.",
+            event.items,
+            if event.items == 1 { "y" } else { "ies" },
+            event.rewritten.len(),
+            if event.rewritten.len() == 1 { "" } else { "s" },
+        ));
+        if event.target == Target::EsDe && event.items > 0 {
+            lines.push("ES-DE covers and screenshots keep the previous file name.".into());
+        }
+        for (playlist, backup) in &event.rewritten {
+            lines.push(format!(
+                "Changed {} (backup kept: {})",
+                playlist.display(),
+                backup.display()
+            ));
+        }
+        for (playlist, why) in &event.skipped {
+            lines.push(format!("Not changed {}: {why}", playlist.display()));
+        }
+    }
+    let backups: usize = record.events.iter().map(|e| e.rewritten.len()).sum();
+    if backups > 0 {
+        lines.push(format!(
+            "{backups} backup{} kept beside the files (EmuWiz never removes them).",
+            if backups == 1 { "" } else { "s" }
+        ));
+    }
+    lines
 }
 
 /// What History says, beyond the status label, about a ROM Organisation

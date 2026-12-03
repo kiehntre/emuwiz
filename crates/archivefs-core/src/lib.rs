@@ -93,12 +93,19 @@ pub mod game_firmware_adapters;
 /// already selected launch candidate. Explains; never decides or mutates.
 pub mod game_firmware_readiness;
 pub mod game_profile_planner;
+/// Which homebrew files may be downloaded, and downloading one.
+pub mod homebrew_acquire;
 /// Provider-neutral homebrew project, release and artifact metadata types.
 pub mod homebrew_artifact;
 /// Offline discovery from an explicitly supplied local metadata catalogue.
 pub mod homebrew_catalogue;
 /// GitHub Releases provider for already-known homebrew repositories.
 pub mod homebrew_github;
+/// Homebrew Hub catalogue provider.
+pub mod homebrew_hub;
+/// Importing downloaded homebrew into the library, and undoing it.
+pub mod homebrew_library;
+pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod identity_attention;
@@ -179,21 +186,22 @@ pub use database::database_restore_fault_injection;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
-    BulkPlatformAssignmentResult, CUSTOM_FOLDER_ALIAS_SOURCE, CatalogueStats, CompletedScanSummary,
-    CueDiscCatalogue, CueDiscRevalidation, CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE,
-    DatDiscOrderOutcome, DatRecheckAttempt, Database, DatabaseCheckOutcome, DatabaseCheckStatus,
-    DatabaseDiagnostic, DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding,
-    DatabaseHealth, DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan,
-    DatabaseRestoreReceipt, DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding,
-    DatabaseSidecarKind, DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord,
-    DiscoveryDetailsPage, DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition,
-    JournalRecoveryReceipt, JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE,
-    MAX_RETAINED_DISCOVERY_RUNS, MissingArchiveRemovalResult, PersistedArchive,
-    PersistedSetAuditDependency, PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange,
-    PlatformCorrectionCandidate, PlatformCorrectionGroup, PlatformCorrectionPreview,
-    PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary, PlatformCorrectionRefusal,
-    PlatformCorrectionReview, PlatformCorrections, PlatformCorrectionsApplied,
-    PlatformCorrectionsUndone, PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    BulkPlatformAssignmentResult, CONFIRMED_FOLDER_SOURCE, CUSTOM_FOLDER_ALIAS_SOURCE,
+    CatalogueStats, CompletedScanSummary, CueDiscCatalogue, CueDiscRevalidation,
+    CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE, DatDiscOrderOutcome, DatRecheckAttempt,
+    Database, DatabaseCheckOutcome, DatabaseCheckStatus, DatabaseDiagnostic,
+    DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding, DatabaseHealth,
+    DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
+    DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
+    DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
+    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, JournalRecoveryReceipt,
+    JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS,
+    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
+    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
+    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
+    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
+    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
+    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
     PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
     PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
     RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
@@ -223,6 +231,7 @@ pub use database::{
     review_database_rollback,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
 pub use inspector::{
@@ -741,6 +750,9 @@ pub mod mod_history;
 pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
+pub mod confirmed_folders;
+/// Re-points ES-DE gamelist entries at games EmuWiz moved.
+pub mod es_de_gamelist_relink;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
@@ -775,6 +787,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
@@ -803,6 +817,10 @@ pub mod wiiu_disc;
 /// launch and cheat/mod execution keep re-verifying from a fresh
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
+
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
 
 #[derive(Debug)]
 pub enum ArchiveFsError {
@@ -8123,7 +8141,7 @@ pub(crate) fn disc_sheet_platform(
         })
 }
 
-fn detect_platform_from_folder_alias_with_match(
+pub(crate) fn detect_platform_from_folder_alias_with_match(
     path: &Path,
     source_root: &Path,
 ) -> Option<(&'static str, String)> {

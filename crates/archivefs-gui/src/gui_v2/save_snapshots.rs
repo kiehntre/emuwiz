@@ -48,6 +48,10 @@ pub(super) struct SnapshotTarget {
     pub(super) emulator: StateEmulator,
     pub(super) game_identity: String,
     pub(super) platform: String,
+    /// A pre-cheat backup going back to where it was kept from: the file there
+    /// now is not proved to be this game's save, so restoring it needs the
+    /// warning and an explicit confirm (owner 2026-12-02).
+    pub(super) owner_unproven: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,6 +66,16 @@ pub(super) struct RecordSnapshots {
 pub(super) struct SnapshotReport {
     pub(super) records: BTreeMap<PathBuf, RecordSnapshots>,
     pub(super) warnings: Vec<String>,
+    /// This game's backups taken before cheats that no live save above lists.
+    pub(super) pre_cheat: Vec<(
+        archivefs_core::save_snapshots::SaveSnapshot,
+        archivefs_core::save_library::pre_cheat::BackupMatch,
+    )>,
+    /// The persisted Undo for a save a backup taken before cheats was
+    /// restored onto, keyed by that save's path, so Undo is still offered
+    /// after the app restarts.
+    pub(super) pre_cheat_undo:
+        BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
 }
 
 #[derive(Default)]
@@ -155,6 +169,7 @@ pub(super) fn snapshot_target(
         emulator: record.emulator,
         game_identity: identity,
         platform: game.platform.clone(),
+        owner_unproven: false,
     })
 }
 
@@ -168,10 +183,9 @@ fn sram_target(
 ) -> Option<Result<SnapshotTarget, &'static str>> {
     use archivefs_core::{game_identity::IdentityKind, sram_provenance::OriginState};
     let origin = record.sram_origin.as_ref()?;
-    let rewritten = archivefs_core::sram_provenance::rewritten_by_its_own_game(record);
     if record.state_type != PersistentStateType::NativeSave
         || record.emulator != StateEmulator::RetroArch
-        || (origin.state != OriginState::Associated && !rewritten)
+        || origin.state != OriginState::Associated
         || origin.context.cartridge_identity.kind != IdentityKind::LooseRomSha256
         || origin.context.cartridge_identity.status != IdentityStatus::Verified
         || origin.context.cartridge_identity.value.as_ref()
@@ -179,7 +193,7 @@ fn sram_target(
     {
         return None;
     }
-    if !record.warnings.is_empty() && !rewritten {
+    if !record.warnings.is_empty() {
         return Some(Err(
             "This save location needs review first. Check the warnings in Advanced details.",
         ));
@@ -199,6 +213,7 @@ fn sram_target(
         emulator: record.emulator,
         game_identity: format!("LooseRomSha256:{sha}"),
         platform: game.platform.clone(),
+        owner_unproven: false,
     }))
 }
 
@@ -251,6 +266,8 @@ pub(super) fn load_history(
     SnapshotReport {
         records,
         warnings: listing.warnings,
+        pre_cheat: Vec::new(),
+        pre_cheat_undo: BTreeMap::new(),
     }
 }
 
@@ -301,10 +318,185 @@ pub(super) fn create(
     })
 }
 
+/// What the catalogue already records about this game, for finding its
+/// backups taken before cheats without reading the game file.
+pub(super) fn pre_cheat_key(
+    game: &Game,
+) -> Option<archivefs_core::save_library::pre_cheat::CataloguedGame> {
+    use archivefs_core::game_identity::IdentityKind;
+    let verified_sha256 = if game.inspection_incomplete {
+        None
+    } else {
+        game.archive
+            .identity_report
+            .as_ref()
+            .and_then(|report| {
+                report.evidence.iter().find(|e| {
+                    e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
+                })
+            })
+            .and_then(|e| e.value.clone())
+    };
+    Some(archivefs_core::save_library::pre_cheat::CataloguedGame {
+        content: game.archive.absolute_path.clone(),
+        platform: game.archive.platform.clone(),
+        verified_sha256,
+    })
+}
+
+/// Worker: the backups taken before cheats for `game` that are not already
+/// listed under one of `targets` (a live save shows its own). Reads no game
+/// file.
+pub(super) fn pre_cheat_backups(
+    root: &std::path::Path,
+    game: &archivefs_core::save_library::pre_cheat::CataloguedGame,
+    targets: &[SnapshotTarget],
+) -> Vec<(
+    archivefs_core::save_snapshots::SaveSnapshot,
+    archivefs_core::save_library::pre_cheat::BackupMatch,
+)> {
+    archivefs_core::save_library::pre_cheat::backups_for_catalogued_game(root, game)
+        .into_iter()
+        .filter(|(s, _)| {
+            !targets
+                .iter()
+                .any(|t| t.location.path == s.manifest.original_save_path)
+        })
+        .collect()
+}
+
+/// Worker: the still-undoable restore receipt for each save that `backups`
+/// were kept from, read from the restore journal (`receipt_roots` are the
+/// receipt and backup folders), as for the live saves above.
+pub(super) fn pre_cheat_undo(
+    backups: &[(
+        archivefs_core::save_snapshots::SaveSnapshot,
+        archivefs_core::save_library::pre_cheat::BackupMatch,
+    )],
+    receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
+) -> BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>> {
+    let Some((receipts, backup_root)) = receipt_roots else {
+        return BTreeMap::new();
+    };
+    let mut undo = BTreeMap::new();
+    for (snapshot, _) in backups {
+        let path = &snapshot.manifest.original_save_path;
+        if undo.contains_key(path) {
+            continue;
+        }
+        if let Some(receipt) =
+            super::single_file_restore::undoable_receipt(receipts, backup_root, path)
+        {
+            undo.insert(path.clone(), receipt);
+        }
+    }
+    undo
+}
+
+/// The restore target for a backup taken before cheats: the place and game
+/// it was kept for, with its current owner unproved.
+pub(super) fn backup_target(
+    snapshot: &archivefs_core::save_snapshots::SaveSnapshot,
+) -> SnapshotTarget {
+    SnapshotTarget {
+        location: archivefs_core::save_library::pre_cheat::backup_location(snapshot),
+        emulator: StateEmulator::RetroArch,
+        game_identity: snapshot.manifest.game_identity.clone().unwrap_or_default(),
+        platform: snapshot.manifest.platform.clone().unwrap_or_default(),
+        owner_unproven: true,
+    }
+}
+
+/// "Backups taken before cheats" on a game page: each can be restored to the
+/// place it was kept from, with the unproved-owner warning and confirm.
+pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
+    let Some((backups, undo)) = app
+        .saves_states
+        .snapshots
+        .report
+        .as_ref()
+        .map(|report| (report.pre_cheat.clone(), report.pre_cheat_undo.clone()))
+        .filter(|(backups, _)| !backups.is_empty())
+    else {
+        return;
+    };
+    ui.add_space(theme::SPACE_XS);
+    ui.label(egui::RichText::new("Backups taken before cheats").strong());
+    ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
+    use archivefs_core::save_library::pre_cheat::BackupMatch;
+    let busy = app.saves_states.snapshots.history_job.is_some()
+        || app.saves_states.single_file.job.is_some();
+    let mut chosen = None;
+    let mut undo_chosen = None;
+    let mut undo_offered = std::collections::BTreeSet::new();
+    for (snapshot, matched) in &backups {
+        ui.push_id(&snapshot.storage_path, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} · {}",
+                    format_unix_seconds(snapshot.manifest.snapshot_unix_seconds),
+                    snapshot.manifest.original_save_path.display()
+                ));
+                match matched {
+                    BackupMatch::Verified => {
+                        ui.weak("Kept for this game");
+                    }
+                    BackupMatch::ByFileName => {
+                        ui.colored_label(
+                            theme::WARNING,
+                            "Matched by file name: not verified as this game's",
+                        );
+                    }
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Restore pre-cheat save…"))
+                    .clicked()
+                {
+                    chosen = Some(snapshot.clone());
+                }
+            });
+            let path = &snapshot.manifest.original_save_path;
+            let idle = matches!(
+                app.saves_states.single_file.flow,
+                super::single_file_restore::Flow::Idle
+            );
+            if idle
+                && undo_offered.insert(path.clone())
+                && let Some(receipt) = undo.get(path)
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Undo last restore"))
+                    .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
+                    .clicked()
+            {
+                undo_chosen = Some((receipt.clone(), backup_target(snapshot)));
+            }
+            super::single_file_restore::show_flow(ui, app, path);
+        });
+    }
+    if let Some((receipt, target)) = undo_chosen {
+        app.start_single_file_restore(
+            "Undoing a save restore",
+            super::single_file_restore::Job::Undo {
+                receipt,
+                target: Box::new(target),
+            },
+        );
+    }
+    if let Some(snapshot) = chosen {
+        let target = backup_target(&snapshot);
+        super::single_file_restore::begin_preview(app, snapshot, target);
+    }
+}
+
 /// Called after the selected game's records are known. Starts a read-only
 /// history check when the report is missing or belongs to another game or
 /// inventory generation.
-pub(super) fn ensure_history(app: &mut App, game_id: i64, targets: Vec<SnapshotTarget>) {
+pub(super) fn ensure_history(
+    app: &mut App,
+    game_id: i64,
+    targets: Vec<SnapshotTarget>,
+    game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+) {
     let generation = app.saves_states.generation;
     let panel = &mut app.saves_states.snapshots;
     if panel.history_job.is_some()
@@ -317,11 +509,11 @@ pub(super) fn ensure_history(app: &mut App, game_id: i64, targets: Vec<SnapshotT
         return;
     };
     panel.loaded_for = Some((game_id, generation));
-    if targets.is_empty() {
+    if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
         return;
     }
-    app.start_snapshot_history(root, targets);
+    app.start_snapshot_history(root, targets, game_content);
 }
 
 /// The Snapshots section shown under one record on a game page.

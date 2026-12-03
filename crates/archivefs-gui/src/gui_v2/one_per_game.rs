@@ -27,6 +27,9 @@ use super::library::{Game, Library, UNKNOWN_PLATFORM};
 use super::{App, Route};
 use crate::theme;
 
+#[path = "one_per_game_systems.rs"]
+mod systems;
+
 /// What a library load already knows that grouping needs. One per load.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Sources {
@@ -41,6 +44,8 @@ pub(super) struct ViewPreferences {
     pub enabled: bool,
     pub suggested: bool,
     pub prefer_english_translations: bool,
+    /// Also one row for the same game on several systems (confirmed groups).
+    pub across_systems: bool,
 }
 
 impl Default for ViewPreferences {
@@ -50,6 +55,7 @@ impl Default for ViewPreferences {
             enabled: true,
             suggested: false,
             prefer_english_translations: false,
+            across_systems: false,
         }
     }
 }
@@ -77,14 +83,19 @@ struct Built {
     options: Options,
     saved: SavedResult,
     index: Arc<EditionIndex>,
+    /// Worked out with grouping across systems on.
+    across: bool,
+    systems: Option<systems::Systems>,
 }
 
 enum Outcome {
     Built(Box<Result<Built, String>>),
     /// A choice was saved or forgotten, and the index with it applied.
-    Saved(Result<(Saved, Arc<EditionIndex>), String>),
+    Saved(Result<(Saved, Arc<EditionIndex>, Option<systems::Systems>), String>),
     /// A choice for this session, applied.
-    Chosen(Arc<EditionIndex>),
+    Chosen(Arc<EditionIndex>, Option<systems::Systems>),
+    /// How games are grouped across systems was saved, and the groups now.
+    SystemsSaved(Box<Result<(Saved, systems::Systems), String>>),
 }
 
 struct Job {
@@ -100,6 +111,10 @@ struct Projection {
     version: u64,
     rows: Arc<Vec<usize>>,
     leads: Arc<HashSet<i64>>,
+    /// Lead rows of games grouped across systems: the group each leads.
+    group_leads: Arc<HashMap<i64, usize>>,
+    /// Other systems' rows shown under their group: (group, member).
+    group_rows: Arc<HashMap<i64, (usize, usize)>>,
 }
 
 #[derive(Default)]
@@ -113,6 +128,11 @@ pub(super) struct State {
     /// Session-only choices in suggested groups: the chosen game.
     session: HashSet<i64>,
     expanded: HashSet<i64>,
+    /// Games across systems whose other systems are shown, by group id.
+    expanded_groups: HashSet<String>,
+    review_open: bool,
+    /// The review includes likely matches (off until asked).
+    review_likely: bool,
     /// Moves when the index or what is expanded changes.
     version: u64,
     projection: Option<Projection>,
@@ -168,7 +188,9 @@ impl State {
                 .as_ref()
                 .is_some_and(|(failed, _)| Arc::ptr_eq(failed, &sources))
             || self.built.as_ref().is_some_and(|built| {
-                Arc::ptr_eq(&built.sources, &sources) && built.options == options
+                Arc::ptr_eq(&built.sources, &sources)
+                    && built.options == options
+                    && built.across == self.view.across_systems
             })
         {
             return;
@@ -186,8 +208,11 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let working = sources.clone();
+        let across = self.view.across_systems;
         super::backend::spawn_worker(move || {
-            let built = build(&library, sources, evidence, options, path, &session, &stop);
+            let built = build(
+                &library, sources, evidence, options, across, path, &session, &stop,
+            );
             let _ = sender.send(Outcome::Built(Box::new(built)));
             wake.request_repaint();
         });
@@ -234,21 +259,37 @@ impl State {
                 Err(_) if cancelled => {}
                 Err(error) => self.failed = working.map(|sources| (sources, error)),
             },
-            Outcome::Saved(Ok((saved, index))) => {
+            // The groups are worked out again from the new index, so a
+            // member's row and Open follow the version now shown.
+            Outcome::Saved(Ok((saved, index, systems))) => {
                 if let Some(built) = &mut self.built {
                     built.saved = Ok(saved);
                     built.index = index;
+                    built.systems = systems;
                 }
                 self.message = None;
             }
-            Outcome::Chosen(index) => {
+            Outcome::Chosen(index, systems) => {
                 if let Some(built) = &mut self.built {
                     built.index = index;
+                    built.systems = systems;
                 }
             }
             Outcome::Saved(Err(error)) => {
                 self.message = Some(format!("Your choice was not saved. {error}"));
             }
+            Outcome::SystemsSaved(outcome) => match *outcome {
+                Ok((saved, systems)) => {
+                    if let Some(built) = &mut self.built {
+                        built.saved = Ok(saved);
+                        built.systems = Some(systems);
+                    }
+                    self.message = None;
+                }
+                Err(error) => {
+                    self.message = Some(format!("Your grouping was not saved. {error}"));
+                }
+            },
         }
     }
 
@@ -258,6 +299,7 @@ impl State {
             return;
         };
         let index = built.index.clone();
+        let current = built.systems.clone();
         let session = self.session.clone();
         let path = self.settings_path();
         let wake = context.clone();
@@ -269,7 +311,8 @@ impl State {
             });
             let outcome = saved.map(|saved| {
                 let index = with_choices(&index, &saved.pins, &session);
-                (saved, index)
+                let systems = current.map(|current| current.rebuilt(&index, &saved.systems));
+                (saved, index, systems)
             });
             let _ = sender.send(Outcome::Saved(outcome));
             wake.request_repaint();
@@ -299,12 +342,20 @@ impl State {
             .as_ref()
             .map(|saved| saved.pins.clone())
             .unwrap_or_default();
+        let decisions = built
+            .saved
+            .as_ref()
+            .map(|saved| saved.systems.clone())
+            .unwrap_or_default();
+        let current = built.systems.clone();
         let index = built.index.clone();
         let session = self.session.clone();
         let wake = context.clone();
         let (sender, receiver) = channel();
         super::backend::spawn_worker(move || {
-            let _ = sender.send(Outcome::Chosen(with_choices(&index, &pins, &session)));
+            let index = with_choices(&index, &pins, &session);
+            let systems = current.map(|current| current.rebuilt(&index, &decisions));
+            let _ = sender.send(Outcome::Chosen(index, systems));
             wake.request_repaint();
         });
         self.job = Some(Job {
@@ -360,12 +411,24 @@ impl State {
             return Some(projection.rows.clone());
         }
         let (rows, leads) = project(base, library, &built.index, &self.expanded);
+        let (rows, group_leads, group_rows) = match &built.systems {
+            Some(systems) if self.view.across_systems => systems::regroup(
+                rows,
+                library,
+                &built.index,
+                &systems.view,
+                &self.expanded_groups,
+            ),
+            _ => (rows, HashMap::new(), HashMap::new()),
+        };
         let rows = Arc::new(rows);
         self.projection = Some(Projection {
             base: base.clone(),
             version: self.version,
             rows: rows.clone(),
             leads: Arc::new(leads),
+            group_leads: Arc::new(group_leads),
+            group_rows: Arc::new(group_rows),
         });
         Some(rows)
     }
@@ -403,25 +466,37 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
     library
         .games
         .iter()
-        .map(|game| GameInput {
-            id: game.archive.id,
-            file_stem: game
-                .archive
-                .absolute_path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: game.archive.absolute_path.clone(),
-            platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
-            missing: game.not_here().is_some(),
-            unavailable: game.unavailable(),
-            size: game.archive.size_bytes,
-            virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
-            verified: sources
-                .verified
-                .get(&game.archive.id)
-                .cloned()
-                .unwrap_or_default(),
+        .map(|game| {
+            use archivefs_core::game_identity_view::{GameIdentityView, RELEASE_SERIAL_KINDS};
+            // Finished-scan report only: the same rule as Save Manager.
+            let view = GameIdentityView::build(
+                game.archive.identity_report.as_ref(),
+                !game.inspection_incomplete,
+                &[],
+                &[],
+            );
+            GameInput {
+                id: game.archive.id,
+                file_stem: game
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: game.archive.absolute_path.clone(),
+                platform: (game.platform != UNKNOWN_PLATFORM).then(|| game.platform.clone()),
+                missing: game.not_here().is_some(),
+                unavailable: game.unavailable(),
+                size: game.archive.size_bytes,
+                virtual_path: in_mounted_archive(storage.class_of(&game.archive.absolute_path)),
+                verified: sources
+                    .verified
+                    .get(&game.archive.id)
+                    .cloned()
+                    .unwrap_or_default(),
+                verified_serials: view.verified_values(RELEASE_SERIAL_KINDS),
+                release_qualifiers: view.release_qualifiers(),
+            }
         })
         .collect()
 }
@@ -459,11 +534,13 @@ fn mame_setup(library: &Library) -> Option<load::MameSetup> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     library: &Library,
     sources: Arc<Sources>,
     evidence: Option<Arc<Evidence>>,
     options: Options,
+    across: bool,
     path: Result<PathBuf, String>,
     session: &HashSet<i64>,
     stop: &AtomicBool,
@@ -539,19 +616,25 @@ fn build(
         index.works.len(),
         started.elapsed().as_millis()
     );
+    if stop.load(Ordering::Relaxed) {
+        return Err("stopped".into());
+    }
+    let systems = across.then(|| systems::load(library, &sources, &index, &saved));
     Ok(Built {
         sources,
         evidence,
         options,
         saved,
         index: Arc::new(index),
+        across,
+        systems,
     })
 }
 
 fn apply_session(index: &mut EditionIndex, session: &HashSet<i64>) {
     for game in session {
         if let Some(at) = index.work_index(*game)
-            && index.works[at].kind == WorkKind::Suggested
+            && index.works[at].kind.session_choice_only()
         {
             // A version whose files went missing is never the one shown.
             let work = &index.works[at];
@@ -655,6 +738,13 @@ fn count(value: usize, one: &str, many: &str) -> String {
     )
 }
 
+/// What a present edition may claim about its discs. A same-serial group has
+/// no catalogue or disc count behind it, so it is playable but never called
+/// complete. Play is not refused for this.
+fn completeness_note(kind: WorkKind) -> Option<&'static str> {
+    (kind == WorkKind::SameSerial).then_some("Playable — disc completeness unknown")
+}
+
 /// The button on a game's card: how many versions there are.
 fn badge_text(work: &Work, expanded: bool) -> String {
     let (here, missing, unavailable) = (
@@ -674,18 +764,29 @@ fn badge_text(work: &Work, expanded: bool) -> String {
     if here > 0 && unavailable > 0 {
         what.push_str(&format!(", {} not available", thousands(unavailable)));
     }
+    // A same-serial group always says so, also when tied or chosen.
+    let serial = match (work.kind, work.revision_unverified) {
+        (WorkKind::SameSerial, true) => "Same serial — revision not verified · ",
+        (WorkKind::SameSerial, false) => "Same serial · ",
+        _ => "",
+    };
     let prefix = if work.is_tie() {
         "Tie · "
     } else if work.chosen.is_some() {
         "Chosen · "
     } else if work.kind == WorkKind::Suggested {
         "Suggested · "
+    } else if work.kind == WorkKind::SameSerial {
+        ""
     } else if work.by_name() > 0 {
         "Some by name · "
     } else {
         ""
     };
-    format!("{prefix}{what} {}", if expanded { "–" } else { "+" })
+    format!(
+        "{prefix}{serial}{what} {}",
+        if expanded { "–" } else { "+" }
+    )
 }
 
 /// What tells one version apart, in a few words.
@@ -817,6 +918,9 @@ fn evidence_text(evidence: FileEvidence) -> &'static str {
     match evidence {
         FileEvidence::Verified => "Verified against its catalogue",
         FileEvidence::ArcadeSet => "Arcade set audit (contents not verified)",
+        FileEvidence::SameSerial => {
+            "Same serial read from the file itself as another file (contents not compared)"
+        }
         FileEvidence::SuggestedName => "Grouped by name only",
         FileEvidence::SuspectedCopy => "Same name as another file (contents not compared)",
         FileEvidence::SameNameAndSize => {
@@ -855,6 +959,7 @@ fn group_text(work: &Work, evidence: &Evidence) -> String {
                 "These sets are linked as one game by the MAME {version} catalogue. A complete set there is not proof that it runs in the MAME you have installed, so the two are shown apart."
             )
         }
+        (WorkKind::SameSerial, _) => "Same serial: each file here reads the same serial from its own content. A serial alone does not prove one revision, so a file whose revision was not read is shown as its own version. No catalogue lists these files, the contents were not compared, and other discs are not known. This grouping never makes cheats, save states or saves fit another file.".into(),
         _ if work
             .editions
             .iter()
@@ -946,7 +1051,16 @@ impl App {
                     "Prefer a verified English translation",
                 );
                 ui.small("Off by default. Only when your library has no official English release of the game and the translation is verified and complete.");
+                ui.add_space(theme::SPACE_XS);
+                ui.checkbox(
+                    &mut view.across_systems,
+                    "Group the same game across systems",
+                );
+                ui.small("Off by default. One row for a game you have on several systems, opening on the system you prefer; every system stays one click away. Only games you confirm are grouped. Suggestions come from RomM's game ids, never from names alone.");
             });
+            if view.across_systems && ui.button("Same game on several systems").clicked() {
+                self.one_per_game.review_open = true;
+            }
             if ui.button("Counts by system").clicked() {
                 self.one_per_game.counts_open = true;
             }
@@ -1029,8 +1143,51 @@ impl App {
             return None;
         }
         let index = self.one_per_game.index()?.clone();
-        let work = index.work(game)?;
-        if !self.one_per_game.is_lead(game) {
+        if let Some((group, member)) = self.one_per_game.group_member_row(game) {
+            let member = &group.members[member];
+            let text = format!("Also on {}", member.platform);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(theme::METADATA_SIZE)
+                        .background_color(ui.visuals().extreme_bg_color),
+                )
+                .selectable(false),
+            )
+            .on_hover_text(format!("{} — the same game, grouped by you", group.title));
+            return None;
+        }
+        let group = self
+            .group_badge_prefix(game)
+            .map(|(text, hover, expanded)| {
+                let id = self
+                    .one_per_game
+                    .group_lead(game)
+                    .map(|(g, _)| g.saved.id.clone());
+                (text, hover, expanded, id)
+            });
+        let Some(work) = index.work(game) else {
+            let (text, hover, expanded, id) = group?;
+            let response = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{text} {}", if expanded { "–" } else { "+" }))
+                            .size(theme::METADATA_SIZE),
+                    )
+                    .small(),
+                )
+                .on_hover_text(hover);
+            if response.has_focus() {
+                self.one_per_game.badge_focus = Some(response.id);
+            }
+            if response.clicked()
+                && let Some(id) = id
+            {
+                self.one_per_game.toggle_group(&id);
+            }
+            return Some(response);
+        };
+        if group.is_none() && !self.one_per_game.is_lead(game) {
             let edition = &work.editions[work.edition_of(game)?];
             ui.add(
                 egui::Label::new(
@@ -1044,27 +1201,41 @@ impl App {
             return None;
         }
         let expanded = self.one_per_game.expanded.contains(&work_key(work));
+        let (text, hover) = match &group {
+            // One button for both: the systems and their versions open together.
+            Some((systems, hover, _, _)) => (
+                format!("{systems} · {}", badge_text(work, expanded)),
+                format!("{hover}\n{}", work.reason()),
+            ),
+            None => (
+                badge_text(work, expanded),
+                format!(
+                    "{}\n{}",
+                    work.reason(),
+                    if expanded {
+                        "Hide the other versions"
+                    } else {
+                        "Show every version"
+                    }
+                ),
+            ),
+        };
         let response = ui
-            .add(
-                egui::Button::new(
-                    RichText::new(badge_text(work, expanded)).size(theme::METADATA_SIZE),
-                )
-                .small(),
-            )
-            .on_hover_text(format!(
-                "{}\n{}",
-                work.reason(),
-                if expanded {
-                    "Hide the other versions"
-                } else {
-                    "Show every version"
-                }
-            ));
+            .add(egui::Button::new(RichText::new(text).size(theme::METADATA_SIZE)).small())
+            .on_hover_text(hover);
         if response.has_focus() {
             self.one_per_game.badge_focus = Some(response.id);
         }
         if response.clicked() {
-            self.one_per_game.toggle_expanded(work);
+            match group {
+                Some((_, _, group_expanded, Some(id))) => {
+                    self.one_per_game.toggle_group(&id);
+                    if expanded == group_expanded {
+                        self.one_per_game.toggle_expanded(work);
+                    }
+                }
+                _ => self.one_per_game.toggle_expanded(work),
+            }
         }
         Some(response)
     }
@@ -1073,10 +1244,12 @@ impl App {
     pub(super) fn has_edition_badge(&self, game: i64) -> bool {
         self.one_per_game.view.enabled
             && self.collections.scoped().is_none()
-            && self
+            && (self
                 .one_per_game
                 .index()
                 .is_some_and(|index| index.work_index(game).is_some())
+                || self.one_per_game.group_lead(game).is_some()
+                || self.one_per_game.group_member_row(game).is_some())
     }
 
     /// Every version of a game, why one is shown first, and choosing another.
@@ -1102,6 +1275,7 @@ impl App {
         };
         let (index, evidence) = (built.index.clone(), built.evidence.clone());
         let id = game.archive.id;
+        self.systems_panel(ui, game);
         let Some(work_at) = index.work_index(id) else {
             if let Some(reason) = index.alone_reason(id) {
                 ui.label(RichText::new("Versions").strong());
@@ -1203,7 +1377,11 @@ impl App {
                         lines.push("Duplicate disc: two files claim the same disc".into());
                     }
                     match edition.playability {
-                        Playability::Present => {}
+                        Playability::Present => {
+                            if let Some(note) = completeness_note(work.kind) {
+                                lines.push(note.into());
+                            }
+                        }
                         Playability::Uncertain => {
                             lines.push("Files differ from what the installed MAME expects, or were not checked".into());
                         }
@@ -1232,7 +1410,7 @@ impl App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let can = match work.kind {
-                            WorkKind::Suggested => Ok(()),
+                            kind if kind.session_choice_only() => Ok(()),
                             _ => preferences::pin_for(work, at).map(|_| ()),
                         };
                         if edition.playability != Playability::Unavailable
@@ -1245,8 +1423,8 @@ impl App {
                             );
                             let button = match can {
                                 Err(why) => button.on_disabled_hover_text(why),
-                                Ok(()) if work.kind == WorkKind::Suggested => button
-                                    .on_hover_text("Until you close EmuWiz: suggested groups are not saved"),
+                                Ok(()) if work.kind.session_choice_only() => button
+                                    .on_hover_text("Until you close EmuWiz: this group's choice is not saved"),
                                 Ok(()) => button,
                             };
                             if button.clicked() {
@@ -1316,7 +1494,7 @@ impl App {
                 Ok((work, edition)) => {
                     self.one_per_game.change_pin(work, Some(edition), ui.ctx());
                 }
-                Err(_) if work.kind == WorkKind::Suggested => {
+                Err(_) if work.kind.session_choice_only() => {
                     let game = work.editions[at].first_game();
                     self.one_per_game
                         .change_session(work_at, Some(game), ui.ctx());

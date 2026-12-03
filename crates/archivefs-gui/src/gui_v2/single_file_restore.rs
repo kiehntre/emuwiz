@@ -108,6 +108,9 @@ pub(super) struct State {
     dirs_resolved: bool,
     pub(super) job: Option<u64>,
     pub(super) flow: Flow,
+    /// The person ticked "replace it anyway" for a restore whose current file
+    /// is not proved to be this game's save.
+    pub(super) owner_ack: bool,
     /// (save path, success, message) for the last action.
     pub(super) feedback: Option<(PathBuf, bool, String)>,
 }
@@ -480,6 +483,8 @@ pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target
         .dirs()
         .map(|dirs| dirs.record_root)
         .unwrap_or_default();
+    // A tick given for another restore never carries over.
+    app.saves_states.single_file.owner_ack = false;
     app.start_single_file_restore(
         "Previewing a save restore",
         Job::Prepare {
@@ -553,6 +558,16 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                     }
                     Some(StateCompatibility::Incompatible(_)) | None => {}
                 }
+                if preview.target.owner_unproven {
+                    ui.colored_label(
+                        crate::ui::theme::warning(ui),
+                        "The current file at this path is not proved to be this game's save. Restoring replaces it; it is copied to a verified backup first, and Undo puts it back.",
+                    );
+                    ui.checkbox(
+                        &mut app.saves_states.single_file.owner_ack,
+                        "I understand: replace the current file with this backup",
+                    );
+                }
                 for refusal in &preview.preflight.refusals {
                     ui.colored_label(crate::ui::theme::warning(ui), format!("Blocked: {refusal}."));
                 }
@@ -562,13 +577,20 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 ui.horizontal_wrapped(|ui| {
                     confirm = ui
                         .add_enabled(
-                            !busy && preview.preflight.ready() && !preview.identical,
+                            !busy
+                                && preview.preflight.ready()
+                                && !preview.identical
+                                && (!preview.target.owner_unproven
+                                    || app.saves_states.single_file.owner_ack),
                             egui::Button::new(confirm_text(preview.state.as_ref())),
                         )
                         .clicked();
                     cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
                 });
             });
+            if cancel || confirm {
+                app.saves_states.single_file.owner_ack = false;
+            }
             if cancel {
                 app.saves_states.single_file.flow = Flow::Idle;
             } else if confirm && let Some(dirs) = app.saves_states.single_file.dirs() {
