@@ -200,13 +200,28 @@ fn unsupported_cores_and_profiles_are_explained_not_claimed() {
     assert!(note.contains("cannot tell in advance"));
 }
 
-fn render_chooser(state: &mut super::RetroArchLaunchState, request: &RetroArchLaunchRequest) {
-    let ctx = eframe::egui::Context::default();
+/// One frame showing a card for each of `requests`, in the one context the
+/// page keeps (passes count up as in the running app).
+fn render_cards(
+    ctx: &eframe::egui::Context,
+    state: &mut super::RetroArchLaunchState,
+    requests: &[&RetroArchLaunchRequest],
+) {
     let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
         eframe::egui::CentralPanel::default().show(ctx, |ui| {
-            super::retroarch_cheats::show_chooser(ui, state, request, false);
+            for request in requests {
+                super::retroarch_cheats::show_chooser(ui, state, request, false);
+            }
         });
     });
+}
+
+fn render_chooser(
+    ctx: &eframe::egui::Context,
+    state: &mut super::RetroArchLaunchState,
+    request: &RetroArchLaunchRequest,
+) {
+    render_cards(ctx, state, &[request]);
 }
 
 #[test]
@@ -239,17 +254,21 @@ fn an_approval_is_dropped_on_reselection_and_never_comes_back() {
             cheats: Some(choice.clone()),
             ..Default::default()
         };
-        render_chooser(&mut state, &game);
+        let ctx = eframe::egui::Context::default();
+        render_chooser(&ctx, &mut state, &game);
         assert!(
             state.cheats.is_some(),
             "the approval stays for its own game"
         );
-        render_chooser(&mut state, &changed);
+        // The player moved on: from the next frame without its card, the
+        // approval is gone.
+        render_chooser(&ctx, &mut state, &changed);
+        render_chooser(&ctx, &mut state, &changed);
         assert!(
             state.cheats.is_none(),
             "another selection drops the approval"
         );
-        render_chooser(&mut state, &game);
+        render_chooser(&ctx, &mut state, &game);
         assert!(
             state.cheats.is_none(),
             "returning to the game needs a fresh review"
@@ -350,5 +369,46 @@ fn only_fingerprint_evidence_makes_a_set_exact() {
         ))
         .0,
         SetMatch::Uncertain
+    );
+}
+
+/// CHRONOS, zelda.gb on a95dcde4: a game with several RetroArch cores draws
+/// one card per core in the same frame. A cheat file chosen on one card stays
+/// with that card (and is shown only there) while the others are drawn; it is
+/// dropped once its card is no longer shown.
+#[test]
+fn a_choice_on_one_core_card_survives_the_other_core_cards() {
+    let root = Root::new();
+    let catalogue = catalogue(&root);
+    let content = root.write("roms/Sonic (USA).md", "rom");
+    let game = request(&content);
+    let mut other_core = game.clone();
+    other_core.core_stem = "picodrive".into();
+    let found = find_in_catalogue(&game, &catalogue, false);
+    let set = found
+        .sets
+        .iter()
+        .find(|set| set.relative_path == format!("{PLATFORM_DIR}/Sonic (USA).cht"))
+        .unwrap();
+    let choice = preview(&game, &found, set).unwrap();
+    let mut state = super::RetroArchLaunchState {
+        cheats: Some(choice),
+        ..Default::default()
+    };
+    let ctx = eframe::egui::Context::default();
+    for _ in 0..3 {
+        // Either order: the other core's card is drawn before and after it.
+        render_cards(&ctx, &mut state, &[&other_core, &game]);
+        render_cards(&ctx, &mut state, &[&game, &other_core]);
+        assert!(
+            state.cheats.as_ref().is_some_and(|c| c.matches(&game)),
+            "the other core's card must not drop it"
+        );
+    }
+    render_cards(&ctx, &mut state, &[&other_core]);
+    render_cards(&ctx, &mut state, &[&other_core]);
+    assert!(
+        state.cheats.is_none(),
+        "gone once its card is no longer shown"
     );
 }

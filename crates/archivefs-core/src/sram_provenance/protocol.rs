@@ -279,6 +279,9 @@ pub(super) fn mapping_matches(maps: &str, address: u64, expected: &Stamp) -> boo
 pub(super) fn read(
     mut stream: UnixStream,
     ctx: Context,
+    // The settings file RetroArch was started with, as proved at launch: the
+    // real settings, or Play with cheats' attested composed settings.
+    config_stamp: &Stamp,
     eligible: BTreeMap<PathBuf, SramOrigin>,
     pid: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
@@ -327,7 +330,7 @@ pub(super) fn read(
                 }
                 11 if t.initialized && n == 80 => {
                     let mut wire = Wire(&bytes);
-                    if wire.stamp()? != ctx.scope.configuration.stamp {
+                    if wire.stamp()? != *config_stamp {
                         return Err(
                             "Opened native configuration differs from selected scope".into()
                         );

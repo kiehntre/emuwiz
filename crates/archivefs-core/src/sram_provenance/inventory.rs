@@ -6,6 +6,41 @@ use crate::persistent_state_inventory::{
 };
 use std::collections::BTreeMap;
 
+/// RetroArch's own save folder as the Native/User profile names it, which the
+/// Saves page lists even when no RetroArch profile is remembered.
+pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
+    let profile = ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    };
+    discover_scope(profile).ok().map(|s| native_save_root(&s))
+}
+
+fn native_save_root(scope: &Scope) -> PersistentStateRoot {
+    PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )
+}
+
+/// `roots` plus RetroArch's discovered save folder, unless a RetroArch root
+/// already names that folder: the same list the Saves page reads.
+pub fn with_native_save_root(
+    roots: &[PersistentStateRoot],
+    discovered: Option<PersistentStateRoot>,
+) -> Vec<PersistentStateRoot> {
+    let mut roots = roots.to_vec();
+    if let Some(found) = discovered
+        && !roots
+            .iter()
+            .any(|r| r.path == found.path && r.emulator == StateEmulator::RetroArch)
+    {
+        roots.push(found);
+    }
+    roots
+}
+
 /// The ordinary inventory stays provider-neutral. This projection adds a
 /// separate, sealed, per-artifact origin fact and never fills game_identity.
 pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentStateInventory {
@@ -14,18 +49,7 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
         scope: ProfileScope::User,
     };
     let scope = discover_scope(profile);
-    let mut roots = roots.to_vec();
-    if let Ok(s) = &scope
-        && !roots
-            .iter()
-            .any(|r| r.path == s.saves && r.emulator == StateEmulator::RetroArch)
-    {
-        roots.push(PersistentStateRoot::configured(
-            StateEmulator::RetroArch,
-            s.saves.clone(),
-            Some(PersistentStateType::NativeSave),
-        ));
-    }
+    let roots = with_native_save_root(roots, scope.as_ref().ok().map(native_save_root));
     let mut result = inventory::inventory_persistent_state(&roots);
     if let Ok(d) = DIAGNOSTIC.lock()
         && let Some(reason) = d.as_ref()

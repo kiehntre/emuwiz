@@ -438,22 +438,27 @@ fn option_ids_are_stable_and_distinguish_every_launch_identity_fact() {
     }
 }
 
+/// Owner decision 2026-12-02: a per-game emulator choice is a preference,
+/// not an identity claim, so content-hash keys are saved like any other.
 #[test]
-fn local_amiga_media_keys_are_never_saved_as_a_game_default() {
+fn local_amiga_media_keys_are_saved_as_a_game_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(LAUNCH_PREFERENCES_FILE);
     let key = format!("{}{}", crate::launch::LOCAL_ADF_KEY_PREFIX, "ab".repeat(32));
-    let error = set_launch_preference_at(
+    set_launch_preference_at(
         &path,
         &LaunchPreference::game("Amiga", &key, "standalone/fsuae/x"),
     )
-    .unwrap_err();
-    assert!(error.contains("launch target only"), "{error}");
-    assert!(!path.exists());
+    .unwrap();
+    let saved = load_launch_preferences_at(&path).unwrap();
+    assert_eq!(
+        saved,
+        [LaunchPreference::game("Amiga", &key, "standalone/fsuae/x")]
+    );
 }
 
 #[test]
-fn launch_only_homebrew_keys_are_never_saved_as_a_game_default() {
+fn homebrew_keys_are_saved_as_a_game_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config").join(LAUNCH_PREFERENCES_FILE);
     let key = format!(
@@ -461,14 +466,11 @@ fn launch_only_homebrew_keys_are_never_saved_as_a_game_default() {
         crate::launch::AZAHAR_HOMEBREW_KEY_PREFIX,
         "ab".repeat(32)
     );
-    let error = set_launch_preference_at(
+    set_launch_preference_at(
         &path,
         &LaunchPreference::game("Nintendo 3DS", &key, "standalone/azahar/x"),
     )
-    .unwrap_err();
-    assert!(error.contains("launch target only"), "{error}");
-    assert!(!path.exists(), "nothing may be written");
-    // System-wide defaults and ordinary game defaults are unaffected.
+    .unwrap();
     set_launch_preference_at(
         &path,
         &LaunchPreference::system("Nintendo 3DS", "standalone/azahar/x"),
@@ -479,13 +481,51 @@ fn launch_only_homebrew_keys_are_never_saved_as_a_game_default() {
         &LaunchPreference::game("GameCube", GAME, &option(NATIVE)),
     )
     .unwrap();
-    let saved = load_launch_preferences_at(&path).unwrap();
-    assert_eq!(saved.len(), 2);
-    assert!(saved.iter().all(|p| {
-        !p.game_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("3dsx-sha256:"))
-    }));
+    assert_eq!(load_launch_preferences_at(&path).unwrap().len(), 3);
+}
+
+/// An unidentified game keeps its choice by contents: a rename or move keeps
+/// it, changed contents or another system do not (PHOENIX's condition: a
+/// choice made under one system never applies under another).
+#[test]
+fn an_unidentified_games_choice_follows_its_contents_and_its_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LAUNCH_PREFERENCES_FILE);
+    let key = "unverified:turrican-ii:9f7c918217cb3885";
+    set_launch_preference_at(
+        &path,
+        &LaunchPreference::game("Amiga", key, "standalone/fsuae/p"),
+    )
+    .unwrap();
+    let preferences = load_launch_preferences_at(&path);
+    let inputs = LaunchChoiceInputs {
+        once: None,
+        preferences: preferences.as_deref().map_err(String::as_str),
+    };
+    let chosen = |platform: &str, game: &str| {
+        effective_choice(platform, Some(game), inputs)
+            .unwrap()
+            .map(|(source, option)| (source, option.to_string()))
+    };
+    let fsuae = Some((LaunchChoiceSource::Game, "standalone/fsuae/p".to_string()));
+    assert_eq!(chosen("Amiga", key), fsuae);
+    assert_eq!(
+        chosen("Amiga", "unverified:renamed-game:9f7c918217cb3885"),
+        fsuae
+    );
+    assert_eq!(
+        chosen("Amiga", "unverified:turrican-ii:0000000000000000"),
+        None
+    );
+    assert_eq!(chosen("AtariST", key), None);
+    clear_launch_preference_at(
+        &path,
+        LaunchPreferenceScope::Game,
+        "Amiga",
+        Some("unverified:renamed-game:9f7c918217cb3885"),
+    )
+    .unwrap();
+    assert!(load_launch_preferences_at(&path).unwrap().is_empty());
 }
 
 #[test]

@@ -275,11 +275,18 @@ impl ChtEntry {
     /// are still shown.
     #[must_use]
     pub fn is_selectable(&self) -> bool {
-        self.code.as_deref().is_some_and(|code| !code.is_empty())
+        (self.code.as_deref().is_some_and(|code| !code.is_empty()) || self.is_memory_cheat())
             && !self
                 .warnings
                 .iter()
                 .any(|warning| warning.kind.is_blocking())
+    }
+
+    /// A complete RetroArch memory cheat (`handler = 1`): the change is in
+    /// its address, value, size and type fields, and its code is empty.
+    #[must_use]
+    pub fn is_memory_cheat(&self) -> bool {
+        self.code.as_deref().is_none_or(str::is_empty) && is_memory_cheat_fields(&self.extra_fields)
     }
 
     /// The description shown in the picker and written to the installed
@@ -989,7 +996,11 @@ pub fn parse_cht_text(text: &str) -> Result<ChtDocument, ChtParseError> {
     let mut entries: Vec<ChtEntry> = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts {
         let mut entry_warnings = draft.warnings;
+        // A complete RetroArch memory cheat (handler 1) carries its change in
+        // its address/value fields, not a code: no code is not a defect there.
+        let memory = is_memory_cheat_fields(&draft.extra_fields);
         match draft.code.as_deref() {
+            None | Some("") if memory => {}
             None => entry_warnings.push(ChtEntryWarning {
                 kind: ChtEntryWarningKind::MissingCode,
                 line: Some(draft.first_line),
@@ -1164,6 +1175,32 @@ fn bound_entry_warnings(warnings: &mut Vec<ChtEntryWarning>) {
     }
 }
 
+/// Whether these `cheatN_<field>` pairs describe a complete RetroArch memory
+/// cheat: `handler` exactly 1, and `address`, `value`, `memory_search_size`
+/// (0-5: 1 to 32 bits) and `cheat_type` each present once as a plain number.
+/// Anything less stays a code entry, and without a code it is refused.
+fn is_memory_cheat_fields(fields: &[(String, String)]) -> bool {
+    let one = |name: &str| -> Option<u32> {
+        let mut found = fields.iter().filter(|(n, _)| n == name);
+        let (_, value) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        match value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+        {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => value.parse::<u32>().ok(),
+        }
+    };
+    one("handler") == Some(1)
+        && one("address").is_some()
+        && one("value").is_some()
+        && one("memory_search_size").is_some_and(|size| size <= 5)
+        && one("cheat_type").is_some()
+}
+
 /// Validate only known RetroArch scalar fields. Unknown fields stay observable
 /// and preserved, without guessing at their semantics or core-specific ranges.
 fn validate_extra_field(field: &str, value: &str) -> Option<ChtEntryWarningKind> {
@@ -1174,6 +1211,7 @@ fn validate_extra_field(field: &str, value: &str) -> Option<ChtEntryWarningKind>
             | "cheat_type"
             | "address"
             | "address_mask"
+            | "address_bit_position"
             | "value"
             | "repeat_count"
             | "repeat_add_to_address"
@@ -1290,7 +1328,11 @@ impl ChtInstallEntry {
         }
         Some(Self {
             description: entry.effective_description(),
-            code: entry.code.clone()?,
+            code: if entry.is_memory_cheat() {
+                String::new()
+            } else {
+                entry.code.clone()?
+            },
             enabled,
             extra_fields: entry.extra_fields.clone(),
         })

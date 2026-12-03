@@ -8,11 +8,10 @@
 use super::*;
 use archivefs_core::{
     launch::{
-        LaunchContentRef, VITA3K_INSTALLED_KEY_PREFIX, Vita3kInstalledEntry,
-        Vita3kInstalledLaunchError, Vita3kInstalledLaunchRequest, Vita3kLibraryLaunchError,
-        Vita3kLibraryLaunchRequest, Vita3kLibraryResolution, VpkEvidence, VpkRefusal, inspect_vpk,
-        inspect_vpk_whole, preflight_and_launch_vita3k_installed,
-        preflight_and_launch_vita3k_library, resolve_vpk,
+        LaunchContentRef, Vita3kInstalledEntry, Vita3kInstalledLaunchError,
+        Vita3kInstalledLaunchRequest, Vita3kLibraryLaunchError, Vita3kLibraryLaunchRequest,
+        Vita3kLibraryResolution, VpkEvidence, VpkRefusal, inspect_vpk, inspect_vpk_whole,
+        preflight_and_launch_vita3k_installed, preflight_and_launch_vita3k_library, resolve_vpk,
     },
     patch_manager::Vita3kProfileDiscoveryRoots,
 };
@@ -82,11 +81,6 @@ pub(crate) fn platform_allows(catalogued: Option<&str>) -> bool {
         platform.is_empty()
             || archivefs_core::canonical_platform_for_alias(platform) == Some("PlayStation Vita")
     })
-}
-
-/// Launch-only installed-title keys are never stored as a per-game default.
-pub(crate) fn game_default_allowed(game_key: &str) -> bool {
-    !game_key.starts_with(VITA3K_INSTALLED_KEY_PREFIX)
 }
 
 type ReadVpk = fn(&Path) -> Result<VpkEvidence, VpkRefusal>;
@@ -561,8 +555,6 @@ mod tests {
                 .inputs(&CanonicalIdentityStatus::Conflicting)
                 .is_none()
         );
-        assert!(!game_default_allowed("vita3k-installed:PCSE00001"));
-        assert!(game_default_allowed("catalogue-key"));
         assert!(platform_allows(None) && platform_allows(Some("PlayStation Vita")));
         assert!(!platform_allows(Some("PSP")));
     }

@@ -1003,3 +1003,47 @@ fn huge_global_values_also_keep_complete_conflict_evidence() {
         );
     }
 }
+
+/// RetroArch memory cheats (handler 1) carry their change in address/value
+/// fields, so an empty code is complete only when every one of those fields
+/// is present once and valid. Anything less stays refused.
+#[test]
+fn only_a_complete_memory_cheat_may_have_no_code() {
+    let entry = |extra: &str| {
+        let text = format!(
+            "cheats = 1\ncheat0_desc = \"Held\"\ncheat0_code = \"\"\ncheat0_enable = \"false\"\n{extra}"
+        );
+        parse_cht_text(&text).unwrap().entries.remove(0)
+    };
+    let full = "cheat0_handler = \"1\"\ncheat0_memory_search_size = \"3\"\ncheat0_cheat_type = \"1\"\ncheat0_value = \"5\"\ncheat0_address = \"65061\"\n";
+    let ok = entry(full);
+    assert!(
+        ok.is_memory_cheat() && ok.is_selectable(),
+        "{:?}",
+        ok.warnings
+    );
+    assert!(ok.warnings.is_empty());
+    for broken in [
+        full.replace("cheat0_handler = \"1\"", "cheat0_handler = \"0\""),
+        full.replace("cheat0_address = \"65061\"\n", ""),
+        full.replace("cheat0_value = \"5\"\n", ""),
+        full.replace("cheat0_cheat_type = \"1\"\n", ""),
+        full.replace(
+            "cheat0_memory_search_size = \"3\"",
+            "cheat0_memory_search_size = \"6\"",
+        ),
+        full.replace("cheat0_address = \"65061\"", "cheat0_address = \"lots\""),
+        String::new(),
+    ] {
+        let e = entry(&broken);
+        assert!(!e.is_memory_cheat(), "{broken}");
+        assert!(!e.is_selectable(), "{broken}");
+        assert!(ChtInstallEntry::from_entry(&e, true).is_none(), "{broken}");
+    }
+    // A code entry is unchanged: a code is still required.
+    let code = parse_cht_text("cheats = 1\ncheat0_desc = \"x\"\ncheat0_code = \"\"\n")
+        .unwrap()
+        .entries
+        .remove(0);
+    assert!(!code.is_selectable());
+}
