@@ -952,8 +952,12 @@ fn a_descriptor_running_over_others_is_cut_where_they_start() {
         wram.bytes,
         [0xC000u32, 0xC001, 0xC002, 0xC003].map(|a| (a % 249) as u8)
     );
-    // A read cannot cross from cart RAM into work RAM.
-    assert!(b.read(0xBFFF, 2).is_err());
+    // A read stops at the cut: cart RAM's last byte only, never the
+    // descriptor's bytes behind it nor work RAM.
+    let last = b.read(0xBFFF, 2).unwrap();
+    assert_eq!(last.bytes, [((0xBFFFu32 + 7) % 249) as u8]);
+    let cart = b.read(0xA000, 0x4000).unwrap();
+    assert_eq!(cart.bytes.len(), 0x2000);
 }
 
 #[test]
@@ -1056,6 +1060,14 @@ fn differential_with_counted_frames_is_verified() {
     )
     .unwrap();
     let idn = b.identity().unwrap();
+    // The mock's frame counter is two bytes: the low one wraps every 256
+    // frames and the high one then changes once. How many frames ran while
+    // connecting depends on load, so a wrap could fall in the second
+    // interval only and the high byte would rightly survive. Step (paused,
+    // one frame each) until the 6 frames below cannot reach a wrap.
+    while b.read(0x5C78, 1).unwrap().bytes[0] > 0xF0 {
+        b.frame_advance().unwrap();
+    }
     let take = |b: &mut RetroArchStdinBackend, steps: u32| {
         for _ in 0..steps {
             b.frame_advance().unwrap();
@@ -1091,6 +1103,55 @@ fn differential_with_counted_frames_is_verified() {
     // The frame counter changes in both intervals, so it is noise; nothing
     // else changed, so nothing survives.
     assert!(r.candidates.is_empty());
+}
+
+#[test]
+fn a_counter_wrap_in_the_second_interval_only_is_found() {
+    // What made differential_with_counted_frames_is_verified intermittent:
+    // when the low counter byte wraps between a2 and b, the high byte
+    // changes in that interval only and is (rightly) the one candidate.
+    let (mut b, _h) = connect(
+        MockRetroArch::spectrum(),
+        Some(FrameWitness::SPECTRUM_FRAMES),
+    )
+    .unwrap();
+    let idn = b.identity().unwrap();
+    // Low byte at 0xFB: +3 frames reaches 0xFE, the next +3 wraps.
+    while b.read(0x5C78, 1).unwrap().bytes[0] != 0xFB {
+        b.frame_advance().unwrap();
+    }
+    let take = |b: &mut RetroArchStdinBackend, steps: u32| {
+        for _ in 0..steps {
+            b.frame_advance().unwrap();
+        }
+        take_snapshot(
+            b,
+            &idn,
+            None,
+            &SnapshotOptions::default(),
+            &NoProgress,
+            &Cancellation::new(),
+        )
+        .unwrap()
+    };
+    let a1 = take(&mut b, 0);
+    let a2 = take(&mut b, 3);
+    let bb = take(&mut b, 3);
+    let r = differential(
+        AabSnapshots {
+            a1: &a1,
+            a2: &a2,
+            b: &bb,
+            stated: None,
+        },
+        &ScanSpec::new(ValueType::U8),
+        &Narrow::Changed,
+        &CandidateLimits::default(),
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let at: Vec<u64> = r.candidates.iter().map(|c| c.address).collect();
+    assert_eq!(at, [0x5C79]);
 }
 
 // ---------------- child (local stop) ----------------
@@ -2017,6 +2078,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
+        progress: None,
     }
 }
 
@@ -2852,6 +2914,7 @@ fn live_launch() -> super::session::FinderLaunch {
                 FuseMachine::Spectrum48K
             },
         )],
+        progress: None,
     }
 }
 
@@ -4005,4 +4068,93 @@ fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
     );
     assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
     assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}
+
+/// Owner 2026-12-02: a session can start from the player's own progress.
+/// The save is copied, named as RetroArch looks for it for the session's
+/// copy of the game; a state becomes the auto-load state with auto-load on
+/// for this session only. The originals are only read; links, other files
+/// and two saves of one kind are refused before RetroArch could start.
+#[test]
+fn a_session_starts_from_a_copy_of_the_players_save_or_state() {
+    use super::session::FinderProgress;
+    let root = tempfile::tempdir().unwrap();
+    let mine = root.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("frogger.srm"), b"battery save").unwrap();
+    std::fs::write(mine.join("frogger.rtc"), b"clock").unwrap();
+    std::fs::write(mine.join("frogger.state3"), b"state bytes").unwrap();
+    let before: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    let auto_load = |config: &Path| {
+        std::fs::read_to_string(config)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("savestate_auto_load ="))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let scratch = root.path().join("a");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::Save(vec![
+        mine.join("frogger.srm"),
+        mine.join("frogger.rtc"),
+    ]));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.srm")).unwrap(),
+        b"battery save"
+    );
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.rtc")).unwrap(),
+        b"clock"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"false\""]);
+
+    let scratch = root.path().join("b");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::State(mine.join("frogger.state3")));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("states/frogger.state.auto")).unwrap(),
+        b"state bytes"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"true\""]);
+    assert_eq!(std::fs::read_dir(scratch.join("saves")).unwrap().count(), 0);
+
+    // Refusals: a link, a file that is not a save, two saves of one kind.
+    std::os::unix::fs::symlink(mine.join("frogger.srm"), mine.join("linked.srm")).unwrap();
+    for (i, progress) in [
+        FinderProgress::Save(vec![mine.join("linked.srm")]),
+        FinderProgress::Save(vec![mine.join("frogger.state3")]),
+        FinderProgress::Save(vec![mine.join("frogger.srm"), mine.join("frogger.srm")]),
+        FinderProgress::Save(vec![]),
+        FinderProgress::State(mine.join("missing.state")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = root.path().join(format!("r{i}"));
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.progress = Some(progress.clone());
+        assert!(
+            matches!(
+                super::session::prepare(&launch),
+                Err(super::session::FinderStartError::Scratch(_))
+            ),
+            "{progress:?}"
+        );
+    }
+    // The player's files are exactly as they were.
+    let after: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    assert_eq!(before, after);
 }

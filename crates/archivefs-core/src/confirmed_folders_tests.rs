@@ -361,3 +361,37 @@ fn a_nearer_confirmed_folder_replaces_an_outer_one_and_undo_gives_it_back() {
     undo(&mut lib.db, &lib.store, std::slice::from_ref(&inner)).unwrap();
     assert_eq!(lib.current(disk), pair(C64, CONFIRMED_FOLDER_SOURCE));
 }
+
+#[test]
+fn a_confirmation_counts_at_launch_only_while_its_folder_is_on_the_same_storage() {
+    let mut lib = Lib::new();
+    lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    let folder = lib.root.join("C64");
+    let game = folder.join("A.tap");
+    assert!(
+        !still_applies(&lib.store, &game, C64),
+        "nothing confirmed yet"
+    );
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert!(still_applies(&lib.store, &game, C64));
+    assert!(!still_applies(&lib.store, &game, C128), "another system");
+    assert!(
+        !still_applies(&lib.store, &lib.root.join("A.tap"), C64),
+        "outside"
+    );
+    // The folder replaced since (another drive at the path looks the same):
+    // the row still says confirmed until the next scan; launch must not.
+    let away = lib.root.join("C64-away");
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(away.join("A.tap"), &game).unwrap();
+    assert!(!still_applies(&lib.store, &game, C64));
+    // The original back: it counts again.
+    std::fs::remove_file(&game).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    assert!(still_applies(&lib.store, &game, C64));
+    // An unreadable rules file says no.
+    std::fs::write(&lib.store, "not json").unwrap();
+    assert!(!still_applies(&lib.store, &game, C64));
+}

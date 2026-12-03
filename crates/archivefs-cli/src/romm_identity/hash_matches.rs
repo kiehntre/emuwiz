@@ -162,6 +162,7 @@ pub(super) fn hash_matches(
             scope: lookup.map(|hashes| match hashes.scope {
                 LookupScope::WholeFile => "whole_file",
                 LookupScope::ArchiveMember { .. } => "archive_member",
+                LookupScope::ContainerFile => "container_file",
             }),
             outcome,
             romm: hits

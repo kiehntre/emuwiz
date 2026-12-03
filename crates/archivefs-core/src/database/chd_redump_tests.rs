@@ -190,7 +190,7 @@ fn a_chd_whose_every_track_matches_redump_is_saved_verified_and_current() {
 }
 
 #[test]
-fn a_chd_verified_track_by_track_identifies_its_system_but_never_lends_its_own_hashes() {
+fn a_chd_verified_track_by_track_identifies_its_system_and_offers_only_its_own_file_hashes() {
     let mut lib = library(&game("Orbit (USA)", &TRACKS));
     let mut outcome = lib.audit();
     let archive = lib
@@ -213,27 +213,38 @@ fn a_chd_verified_track_by_track_identifies_its_system_but_never_lends_its_own_h
     )
     .expect("platform evidence");
     assert_eq!(evidence.platform, "PSX");
-    // The saved row records no catalogue checksums for a CHD, and the
-    // .chd file's own hashes (present, below) describe the container, not
-    // the game: no lookup hashes are offered rather than the file's.
+    // The catalogue's checksums are never offered (the row keeps none for a
+    // CHD). The lookup hashes are the stored .chd file's own, marked as the
+    // container's, with its size: they find only a copy of the same file.
     assert!(
         row.matched_entries
             .iter()
             .all(|entry| entry.checksums.is_empty())
     );
-    assert!(
-        [
-            &row.audited_hashes.sha1,
-            &row.audited_hashes.md5,
-            &row.audited_hashes.crc32,
-        ]
-        .iter()
-        .all(|value| value.is_some())
-    );
+    let size = fs::metadata(&lib.chd).unwrap().len();
     let summary = lib.summary().unwrap();
+    // Never shown as the hash the catalogue match was made on.
+    assert_eq!(summary.hash_evidence.matched_value, None);
     let view = crate::game_identity_view::GameIdentityView::default()
-        .with_lookup_hashes(&[(summary, row)]);
-    assert_eq!(view.lookup_hashes(), None);
+        .with_lookup_hashes(&[(summary, row.clone())]);
+    let lookup = view.lookup_hashes().expect("the file's own hashes");
+    assert_eq!(
+        lookup.scope,
+        crate::game_identity_view::LookupScope::ContainerFile
+    );
+    assert_eq!(lookup.size_bytes, Some(size));
+    for (algorithm, own) in [
+        ("SHA-1", &row.audited_hashes.sha1),
+        ("MD5", &row.audited_hashes.md5),
+        ("CRC32", &row.audited_hashes.crc32),
+    ] {
+        let own = own.as_deref().expect("audited").to_ascii_lowercase();
+        assert_eq!(lookup.value(algorithm), Some(own.as_str()), "{algorithm}");
+    }
+    // None of them is a track's catalogue hash.
+    for (_, _, crc, sha1) in TRACKS {
+        assert!(lookup.checksums.iter().all(|(_, v)| v != crc && v != sha1));
+    }
 }
 
 #[test]
