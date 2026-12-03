@@ -191,8 +191,6 @@ pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchI
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
         || !archivefs_core::launch::unverified_media::is_unverified_key(game_key)
-        || archivefs_core::launch::unverified_media::media_system_evidence_cached(zip, "Amiga")
-            != archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees
     {
         return None;
     }
@@ -219,6 +217,11 @@ pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchI
 }
 
 fn fresh_ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchInputs> {
+    // Every disk in the ZIP must name the Amiga in its own IPF header (read
+    // here, inside the cache, not on every frame).
+    if !archivefs_core::launch::fsuae_ipf_zip::is_amiga_ipf_zip(zip, "Amiga") {
+        return None;
+    }
     let roots = AmigaProfileDiscoveryRoots::from_environment()?;
     let states_root = archivefs_core::launch::fsuae_ipf_zip::default_states_root()?;
     let inputs = collect(

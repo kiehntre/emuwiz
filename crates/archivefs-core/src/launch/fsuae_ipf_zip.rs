@@ -56,6 +56,10 @@ pub struct FsUaeIpfZipLaunchRequest {
 
 /// Whether `path` is a ZIP that this route can be offered for: filed as
 /// Amiga, holding an IPF disk set whose headers name the Amiga.
+/// Why a ZIP is not started through this route.
+pub const NOT_AN_AMIGA_IPF_SET: &str =
+    "This ZIP is not a set of IPF disks whose own headers name the Amiga.";
+
 pub fn is_amiga_ipf_zip(path: &Path, platform_id: &str) -> bool {
     crate::canonical_platform_for_alias(platform_id) == Some(AMIGA)
         && path
@@ -78,6 +82,9 @@ pub fn build_fsuae_ipf_zip_request(
 ) -> Result<FsUaeIpfZipLaunchRequest, String> {
     if !is_unverified_key(game_key) {
         return Err("This route only starts a game by its own content key.".into());
+    }
+    if !is_amiga_ipf_zip(zip, AMIGA) {
+        return Err(NOT_AN_AMIGA_IPF_SET.into());
     }
     let facts = crate::amiga_game_readiness::profile_facts(profile);
     if let Some(refusal) = fsuae_adf_profile_refusal(profile, &facts) {
@@ -141,19 +148,50 @@ pub fn default_states_root() -> Option<PathBuf> {
         .map(|data| data.join("emulator-states"))
 }
 
-/// `<states root>/fs-uae/<game digest>`: one folder per game, shared by
-/// every FS-UAE version, so an emulator update never hides a game's older
-/// states. Which version and build wrote each state is recorded beside them
-/// (see [`record_states`]) and checked before a launch.
-pub fn states_folder(states_root: &Path, game_key: &str) -> PathBuf {
-    // The content digest only, so a renamed or moved ZIP keeps its states.
-    let game =
-        crate::launch::unverified_media::unverified_content_digest(game_key).unwrap_or("unkeyed");
-    states_root.join("fs-uae").join(game)
+/// The FS-UAE build that would start: the version it states in its own
+/// bytes, and the SHA-256 of the executable (kept for the Save Manager's
+/// compatibility record).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsUaeBuild {
+    pub version: Option<String>,
+    pub build_sha256: String,
 }
 
-/// Why a launch waits for the person: states from another FS-UAE version.
-pub const OLDER_STATES_REFUSAL: &str = "This game has save states from another FS-UAE version. Choose \"Try older save states\" first; EmuWiz keeps a backup of them before FS-UAE starts.";
+impl FsUaeBuild {
+    /// The states folder name for this build: its version, or
+    /// `unknown-<build>` when it states none.
+    pub fn folder_name(&self) -> String {
+        match &self.version {
+            Some(version) => version.clone(),
+            None => format!(
+                "unknown-{}",
+                self.build_sha256.chars().take(16).collect::<String>()
+            ),
+        }
+    }
+}
+
+/// `<states root>/fs-uae/<FS-UAE version>/<game digest>`.
+///
+/// Until the Save Manager's shared compatibility check covers FS-UAE (owner
+/// 2026-12-02), each FS-UAE version keeps its own folder per game: an update
+/// starts a new one, so older states are never overwritten and never loaded
+/// automatically into a version that may not read them. They stay on disk
+/// and are listed ([`states_from_other_versions`]). The content digest alone
+/// names the game, so a renamed or moved ZIP keeps its states.
+/// The folder under the states root that holds one folder per FS-UAE version.
+pub(crate) const FSUAE_FOLDER: &str = "fs-uae";
+
+pub fn states_folder(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> PathBuf {
+    states_root
+        .join(FSUAE_FOLDER)
+        .join(build.folder_name())
+        .join(game_folder(game_key))
+}
+
+pub(crate) fn game_folder(game_key: &str) -> &str {
+    crate::launch::unverified_media::unverified_content_digest(game_key).unwrap_or("unkeyed")
+}
 
 /// FS-UAE writes its states as `.uss` files.
 pub fn is_fsuae_state(path: &Path) -> bool {
@@ -162,20 +200,83 @@ pub fn is_fsuae_state(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("uss"))
 }
 
-/// The FS-UAE build at `executable`: its version from its own bytes and its
-/// fingerprint. Read only.
-pub fn current_build(
-    executable: &Path,
-) -> Result<crate::save_state_versions::EmulatorBuild, String> {
-    Ok(crate::save_state_versions::EmulatorBuild {
-        emulator: "FS-UAE".into(),
-        version: crate::save_state_versions::version_in_executable(
-            executable,
-            "FS-UAE ",
-            MAX_EXECUTABLE_BYTES,
-        ),
+fn count_states(folder: &Path) -> usize {
+    std::fs::read_dir(folder).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter(|entry| is_fsuae_state(&entry.path()))
+            .count()
+    })
+}
+
+/// How many states this game has in the folder `build` uses. Read only.
+pub fn states_for_this_version(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> usize {
+    count_states(&states_folder(states_root, build, game_key))
+}
+
+/// This game's states kept from other FS-UAE versions, as
+/// `(version folder, number of states)`. Read only.
+pub fn states_from_other_versions(
+    states_root: &Path,
+    build: &FsUaeBuild,
+    game_key: &str,
+) -> Vec<(String, usize)> {
+    let current = build.folder_name();
+    let Ok(versions) = std::fs::read_dir(states_root.join(FSUAE_FOLDER)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, usize)> = versions
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            if name == current || name == super::fsuae_disk_progress::PROGRESS_FOLDER {
+                return None;
+            }
+            let count = count_states(&entry.path().join(game_folder(game_key)));
+            (count > 0).then_some((name, count))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The FS-UAE build at `executable`. Read only; never runs the program.
+pub fn current_build(executable: &Path) -> Result<FsUaeBuild, String> {
+    Ok(FsUaeBuild {
+        version: version_in_executable(executable),
         build_sha256: executable_digest(executable)?,
     })
+}
+
+/// The version FS-UAE states in its own bytes (`FS-UAE 3.1.66`): digits and
+/// dots only, so it is always a safe folder name.
+fn version_in_executable(path: &Path) -> Option<String> {
+    let file = crate::launch::process_spawn::open_regular_file_nonblocking(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EXECUTABLE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    version_after_marker(&bytes)
+}
+
+fn version_after_marker(bytes: &[u8]) -> Option<String> {
+    const MARKER: &[u8] = b"FS-UAE ";
+    bytes
+        .windows(MARKER.len())
+        .enumerate()
+        .filter(|(_, window)| *window == MARKER)
+        .find_map(|(at, _)| {
+            let version: String = bytes[at + MARKER.len()..]
+                .iter()
+                .take(32)
+                .take_while(|b| b.is_ascii_digit() || **b == b'.')
+                .map(|b| char::from(*b))
+                .collect();
+            let parts: Vec<&str> = version.split('.').collect();
+            (parts.len() >= 2 && parts.iter().all(|part| !part.is_empty())).then_some(version)
+        })
 }
 
 fn executable_digest(path: &Path) -> Result<String, String> {
@@ -245,26 +346,60 @@ fn add_launch_options(
     command
         .arguments
         .push(option("--plugins-dir=", plugins_dir));
-    command.arguments.push(option("--save-states-dir=", states));
+    // FS-UAE keeps save states and disk overlays (`.sdf`, the game's own
+    // disk writes) together in `<save states dir>/<state dir name>/`
+    // (measured, FS-UAE 3.1.66); naming both puts them in `states` itself.
+    if let (Some(parent), Some(name)) = (states.parent(), states.file_name()) {
+        command.arguments.push(option("--save-states-dir=", parent));
+        command
+            .arguments
+            .push(option("--state-dir-name=", Path::new(name)));
+    }
 }
 
-/// Revalidates everything, stages the disks and returns the command. The
-/// staged copy is returned with it and must outlive the emulator.
+/// Whether `path` is an FS-UAE disk overlay: the writes a game made to a
+/// disk, kept beside the save states.
+pub fn is_fsuae_overlay(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("sdf"))
+}
+
+/// Points the shared command's boot disk at its kept copy.
+fn use_kept_boot_disk(
+    command: &mut PreparedProcessCommand,
+    staged: &Path,
+    kept: &Path,
+) -> Result<(), String> {
+    let staged = option("--floppy-drive-0=", staged);
+    let mut found = command
+        .arguments
+        .iter_mut()
+        .filter(|argument| **argument == staged);
+    match (found.next(), found.next()) {
+        (Some(argument), None) => {
+            *argument = option("--floppy-drive-0=", kept);
+            Ok(())
+        }
+        _ => Err("The FS-UAE command does not name the boot disk exactly once.".into()),
+    }
+}
+
+/// Revalidates everything, then starts FS-UAE from EmuWiz's kept copy of the
+/// disks (`game_working_copy`): the same disks always have the same paths,
+/// which FS-UAE's save states record, so a state restores after a restart.
 pub fn preflight_fsuae_ipf_zip_launch(
     request: &FsUaeIpfZipLaunchRequest,
-) -> Result<
-    (
-        PreparedProcessCommand,
-        crate::zip_cartridge_stage::StagedCartridge,
-    ),
-    String,
-> {
+) -> Result<PreparedProcessCommand, String> {
     let key = &request.fsuae.expected_game_key;
     if !is_unverified_key(key) || request.fsuae.expected_platform_id != AMIGA {
         return Err("This route only starts an Amiga game by its own content key.".into());
     }
     require_fsuae_caps_plugin(&request.plugins_dir)?;
     let zip = &request.fsuae.selected_content_path;
+    // Read again at Play: every disk's own header must still name the Amiga.
+    if !is_amiga_ipf_zip(zip, AMIGA) {
+        return Err(NOT_AN_AMIGA_IPF_SET.into());
+    }
     let now = crate::launch::process_spawn::capture_file_identity(zip)
         .map_err(|error| format!("The game could not be read: {error}"))?
         .1;
@@ -292,27 +427,20 @@ pub fn preflight_fsuae_ipf_zip_launch(
     let facts = [VerifiedIdentityFact::AmigaIdentity(key.clone())];
     let mut command = preflight_fsuae_launch(&staged_request, &request.roots, &identity, &facts)
         .map_err(|error| format!("FS-UAE cannot start this game: {}", error.detail))?;
-    let states = states_folder(&request.states_root, key);
+    let build = current_build(&request.fsuae.expected_executable)?;
+    // Every check has passed: only now is anything kept or written. Disk
+    // progress first, since it may still wait for the person's choice.
+    super::fsuae_disk_progress::prepare_for_launch(&request.states_root, &build, key)?;
+    let kept = super::game_working_copy::keep_staged_disks(AMIGA, "FS-UAE", zip, &disks)
+        .map_err(|error| format!("The disks could not be kept for FS-UAE: {error}"))?;
+    use_kept_boot_disk(&mut command, staged.path(), &kept[0])?;
+    let states = states_folder(&request.states_root, &build, key);
     create_private_folder(&states)?;
-    let current = current_build(&request.fsuae.expected_executable)?;
-    let listed = crate::save_state_versions::entries(&states, &current, &is_fsuae_state);
-    if crate::save_state_versions::needs_confirmation(&listed) {
-        return Err(OLDER_STATES_REFUSAL.into());
-    }
-    // States from another version the person chose to try: copy them aside
-    // first, so a failed load never damages the originals.
-    if listed
-        .iter()
-        .any(|entry| entry.compatibility != crate::save_state_versions::Compatibility::SameVersion)
-    {
-        crate::save_state_versions::backup_states(&states, &is_fsuae_state)?;
-    }
-    crate::save_state_versions::begin_launch(&states, &current, &is_fsuae_state)?;
-    add_launch_options(&mut command, &disks, &request.plugins_dir, &states);
-    Ok((command, staged))
+    add_launch_options(&mut command, &kept, &request.plugins_dir, &states);
+    Ok(command)
 }
 
-fn create_private_folder(path: &Path) -> Result<(), String> {
+pub(crate) fn create_private_folder(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -321,42 +449,124 @@ fn create_private_folder(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("The save-state folder could not be created: {error}"))
 }
 
-/// Preflight, then spawn. The staged disks are left for the OS temp cleaner
-/// because FS-UAE may still be reading them; nothing FS-UAE writes goes
-/// there (save states have their own folder).
+/// A running FS-UAE game. When FS-UAE exits normally, the disk progress the
+/// run made is taken into the game's canonical copy
+/// ([`super::fsuae_disk_progress`]); after any other exit it is taken in at
+/// the next launch instead.
+pub struct FsUaeIpfZipSession {
+    process: WatchedProcess,
+    states_root: PathBuf,
+    game_key: String,
+    saved: Option<Result<(), String>>,
+}
+
+impl FsUaeIpfZipSession {
+    pub fn poll(&mut self) -> Option<&crate::launch::process_spawn::ProcessExitReport> {
+        let report = self.process.poll()?;
+        let normal = report.status.as_ref().is_ok_and(|status| status.success());
+        if self.saved.is_none() {
+            self.saved = Some(if normal {
+                super::fsuae_disk_progress::save_after_exit(&self.states_root, &self.game_key)
+            } else {
+                Ok(())
+            });
+        }
+        self.process.exit_report()
+    }
+
+    /// The result of taking the run's disk progress in, once it has exited.
+    pub fn progress_saved(&self) -> Option<&Result<(), String>> {
+        self.saved.as_ref()
+    }
+}
+
+/// Preflight, then spawn.
 pub fn preflight_and_launch_fsuae_ipf_zip(
     request: &FsUaeIpfZipLaunchRequest,
-) -> Result<WatchedProcess, String> {
-    let (command, staged) = preflight_fsuae_ipf_zip_launch(request)?;
+) -> Result<FsUaeIpfZipSession, String> {
+    let command = preflight_fsuae_ipf_zip_launch(request)?;
     let process =
         spawn_fsuae(&command).map_err(|error| format!("FS-UAE did not start: {error}"))?;
-    staged.keep();
-    Ok(process)
+    Ok(FsUaeIpfZipSession {
+        process,
+        states_root: request.states_root.clone(),
+        game_key: request.fsuae.expected_game_key.clone(),
+        saved: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn build(version: Option<&str>) -> FsUaeBuild {
+        FsUaeBuild {
+            version: version.map(str::to_owned),
+            build_sha256: "abcdef0123456789ffff".into(),
+        }
+    }
+
     #[test]
-    fn states_are_kept_per_game_for_every_fsuae_version() {
+    fn each_fsuae_version_keeps_its_own_states_per_game() {
         let root = Path::new("/data/emulator-states");
         let key = "unverified:turrican-ii:1111222233334444";
-        let a = states_folder(root, key);
+        let a = states_folder(root, &build(Some("3.1.66")), key);
         assert_eq!(
             a,
-            Path::new("/data/emulator-states/fs-uae/1111222233334444")
+            Path::new("/data/emulator-states/fs-uae/3.1.66/1111222233334444")
         );
         assert_eq!(
             a,
-            states_folder(root, "unverified:renamed:1111222233334444"),
+            states_folder(
+                root,
+                &build(Some("3.1.66")),
+                "unverified:renamed:1111222233334444"
+            ),
             "a renamed ZIP keeps its states"
         );
         assert_ne!(
             a,
-            states_folder(root, "unverified:turrican-ii:5555222233334444"),
-            "another game"
+            states_folder(root, &build(Some("3.2.0")), key),
+            "an update starts a new folder, never writing over older states"
         );
+        assert_eq!(
+            states_folder(root, &build(None), key),
+            Path::new("/data/emulator-states/fs-uae/unknown-abcdef0123456789/1111222233334444")
+        );
+    }
+
+    #[test]
+    fn older_versions_states_are_listed_not_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "unverified:turrican-ii:1111222233334444";
+        let old = states_folder(dir.path(), &build(Some("3.1.66")), key);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Turrican II_1.uss"), b"s").unwrap();
+        std::fs::write(old.join("Turrican II_2.uss"), b"s").unwrap();
+        std::fs::write(old.join("notes.txt"), b"x").unwrap();
+        let other_game = states_folder(
+            dir.path(),
+            &build(Some("3.1.66")),
+            "unverified:gods:9999222233334444",
+        );
+        std::fs::create_dir_all(&other_game).unwrap();
+        std::fs::write(other_game.join("Gods_1.uss"), b"s").unwrap();
+        let new = build(Some("3.2.0"));
+        assert_eq!(states_for_this_version(dir.path(), &new, key), 0);
+        assert_eq!(
+            states_from_other_versions(dir.path(), &new, key),
+            vec![("3.1.66".to_string(), 2)]
+        );
+        assert!(states_from_other_versions(dir.path(), &build(Some("3.1.66")), key).is_empty());
+    }
+
+    #[test]
+    fn the_version_is_read_from_fsuaes_own_bytes() {
+        assert_eq!(
+            version_after_marker(b"\x7fELF..FS-UAE beta FS-UAE 3.1.66\0").as_deref(),
+            Some("3.1.66")
+        );
+        assert_eq!(version_after_marker(b"FS-UAE 3 FS-UAE ../x"), None);
     }
 
     #[test]
@@ -384,7 +594,7 @@ mod tests {
             &mut command,
             &[PathBuf::from("/s/d1.ipf"), PathBuf::from("/s/d2.ipf")],
             Path::new("/p"),
-            Path::new("/st"),
+            Path::new("/st/3.1.66/g"),
         );
         assert_eq!(
             command.arguments,
@@ -394,10 +604,57 @@ mod tests {
                 "--floppy-image-0=/s/d1.ipf",
                 "--floppy-image-1=/s/d2.ipf",
                 "--plugins-dir=/p",
-                "--save-states-dir=/st",
+                "--save-states-dir=/st/3.1.66",
+                "--state-dir-name=g",
             ]
             .map(std::ffi::OsString::from)
         );
+    }
+
+    #[test]
+    fn the_boot_disk_is_pointed_at_its_kept_copy_exactly_once() {
+        let mut command = PreparedProcessCommand {
+            executable: PathBuf::from("/usr/bin/fs-uae"),
+            arguments: vec!["--floppy-drive-0=/tmp/x/d1.ipf".into()],
+            working_directory: None,
+        };
+        use_kept_boot_disk(
+            &mut command,
+            Path::new("/tmp/x/d1.ipf"),
+            Path::new("/k/01/d1.ipf"),
+        )
+        .unwrap();
+        assert_eq!(command.arguments, ["--floppy-drive-0=/k/01/d1.ipf"]);
+        assert!(
+            use_kept_boot_disk(
+                &mut command,
+                Path::new("/tmp/x/d1.ipf"),
+                Path::new("/k/d1.ipf")
+            )
+            .is_err(),
+            "a command that does not name the staged disk is refused"
+        );
+    }
+
+    /// The route is offered, and started, only for a ZIP whose every disk
+    /// names the Amiga in its own IPF header; the folder alone is not enough.
+    #[test]
+    fn only_a_zip_of_amiga_ipf_disks_is_this_routes() {
+        use crate::ipf_info::tests::ipf_naming;
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let zip_of = |name: &str, platforms: &[u32]| {
+            let path = dir.path().join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file("Disk1.ipf", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&ipf_naming(platforms)).unwrap();
+            zip.finish().unwrap();
+            path
+        };
+        assert!(is_amiga_ipf_zip(&zip_of("Amiga.zip", &[1]), AMIGA));
+        assert!(!is_amiga_ipf_zip(&zip_of("AtariST.zip", &[2]), AMIGA));
+        assert!(!is_amiga_ipf_zip(&zip_of("Amiga2.zip", &[1]), "AtariST"));
     }
 
     #[test]

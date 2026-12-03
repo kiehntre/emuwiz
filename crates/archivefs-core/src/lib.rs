@@ -259,7 +259,6 @@ pub mod ipf_info;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
-pub mod save_state_versions;
 
 mod library_view_history;
 pub use library_view_history::{

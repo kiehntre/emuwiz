@@ -1805,7 +1805,24 @@ impl ReadinessSources<'_> {
         }
         launch_readiness_page::apply_mame_strict_preflight(&mut plan);
         if let Some(basis) = identity_unverified {
-            crate::emulator_setup::unverified_media::apply_warning(&mut plan, basis, focused);
+            let ipf_zip_routes: Vec<(&str, &str)> = amiga_whdload_context
+                .iter()
+                .flat_map(|context| context.ipf_zip.iter())
+                .map(|(adapter, profile, _)| (adapter.as_str(), profile.as_str()))
+                .collect();
+            crate::emulator_setup::unverified_media::apply_warning_except(
+                &mut plan,
+                basis,
+                focused,
+                &|candidate| match &candidate.target {
+                    archivefs_core::launch::LaunchTarget::Standalone {
+                        adapter_id,
+                        profile_id,
+                        ..
+                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    _ => false,
+                },
+            );
         }
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);

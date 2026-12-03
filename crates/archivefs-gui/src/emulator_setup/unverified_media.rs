@@ -572,8 +572,22 @@ fn standalone_unconfirmed_reason(adapter_id: &str, retroarch_usable: bool) -> &'
 
 /// Adds the visible warning to every usable RetroArch candidate (never
 /// removes a blocker, never touches a blocked candidate), blocks every other
-/// route, and refreshes the summary.
+/// route, and refreshes the summary. Every caller outside the tests
+/// names its re-checking routes through [`apply_warning_except`].
+#[cfg(test)]
 pub(crate) fn apply_warning(plan: &mut LaunchPlan, basis: SystemBasis, path: Option<&Path>) {
+    apply_warning_except(plan, basis, path, &|_| false);
+}
+
+/// [`apply_warning`], where `rechecks_at_play` names a standalone route that
+/// re-derives the file's content key when Play is pressed, as RetroArch does
+/// (the zipped-IPF FS-UAE route): it is warned like RetroArch, not blocked.
+pub(crate) fn apply_warning_except(
+    plan: &mut LaunchPlan,
+    basis: SystemBasis,
+    path: Option<&Path>,
+    rechecks_at_play: &dyn Fn(&archivefs_core::launch::LaunchCandidate) -> bool,
+) {
     let retroarch_usable = plan.candidates.iter().any(|candidate| {
         candidate.readiness != LaunchReadiness::Blocked
             && matches!(
@@ -597,6 +611,7 @@ pub(crate) fn apply_warning(plan: &mut LaunchPlan, basis: SystemBasis, path: Opt
         // handed, so they never start a file this lane resolved.
         if let archivefs_core::launch::LaunchTarget::Standalone { adapter_id, .. } =
             &candidate.target
+            && !rechecks_at_play(candidate)
         {
             if candidate.readiness != LaunchReadiness::Blocked {
                 candidate
@@ -1552,6 +1567,43 @@ mod tests {
                 "no RetroArch route is promised when none is usable"
             );
         }
+    }
+
+    /// Only a route that re-checks the file at Play (the zipped-IPF FS-UAE
+    /// route) is warned like RetroArch; every other standalone route stays
+    /// blocked in the same plan.
+    #[test]
+    fn only_a_route_that_rechecks_at_play_is_warned_not_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "Game.zip", &[0u8; 64]);
+        let mut rechecking = standalone_candidate(&path);
+        rechecking.target = archivefs_core::launch::LaunchTarget::Standalone {
+            adapter_id: "fsuae",
+            profile_id: "f".into(),
+            profile_path: None,
+        };
+        let mut plan = plan_with(vec![standalone_candidate(&path), rechecking]);
+        apply_warning_except(&mut plan, SystemBasis::Media, Some(&path), &|candidate| {
+            matches!(
+                &candidate.target,
+                archivefs_core::launch::LaunchTarget::Standalone {
+                    adapter_id: "fsuae",
+                    ..
+                }
+            )
+        });
+        assert_eq!(plan.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            plan.candidates[1].readiness,
+            LaunchReadiness::ReadyWithWarnings
+        );
+        assert!(plan.candidates[1].blockers.is_empty());
+        assert!(
+            plan.candidates[1]
+                .warnings
+                .iter()
+                .any(|w| w.kind == LaunchWarningKind::IdentityUnverified)
+        );
     }
 
     /// A manual system choice saved after "Try once" was pressed wins over

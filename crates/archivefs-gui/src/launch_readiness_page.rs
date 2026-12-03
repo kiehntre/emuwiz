@@ -1456,6 +1456,7 @@ pub(crate) enum StandaloneProcess {
     DuckStation(LaunchedDuckStationProcess),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
+    FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
     MelonDs(archivefs_core::launch::process_spawn::WatchedProcess),
     /// melonDS started through the per-launch cheat runtime; the session owns
     /// the temporary cheat workspace and removes it after melonDS exits.
@@ -1743,6 +1744,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Xemu(p) => p.poll().is_some(),
                     StandaloneProcess::Xenia(p) => p.poll().is_some(),
                     StandaloneProcess::FsUae(p) => p.poll().is_some(),
+                    StandaloneProcess::FsUaeIpfZip(p) => p.poll().is_some(),
                     StandaloneProcess::Cemu(p) => p.poll().is_some(),
                     StandaloneProcess::Flycast(p) => p.poll().is_some(),
                     StandaloneProcess::XRoar(p) => p.poll().is_some(),
@@ -2182,7 +2184,7 @@ impl StandaloneLaunchRequest {
                 .map_err(|error| error.reason()),
             Self::FsUaeIpfZip(r) => {
                 archivefs_core::launch::fsuae_ipf_zip::preflight_and_launch_fsuae_ipf_zip(&r)
-                    .map(StandaloneProcess::FsUae)
+                    .map(StandaloneProcess::FsUaeIpfZip)
             }
             Self::OpenMsx(r, roots) => {
                 let report = crate::selected_evidence_page::gather_selected_evidence_fast(
@@ -6157,6 +6159,7 @@ fn show_candidate(
             ui.add_space(6.0);
             component_repair::show_fsuae_plugin_repair(ui, &request.plugins_dir);
             component_repair::show_fsuae_states(ui, request);
+            component_repair::show_fsuae_disk_progress(ui, request);
         }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::AmigaWHDLoad(request)) = typed_launch_request(

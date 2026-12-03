@@ -18,6 +18,19 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
             .iter()
             .find(|(adapter, profile, _)| adapter == "fsuae" && profile == profile_id)
         {
+            // The planner has no runnable path for a ZIP; this route takes
+            // the disks out itself at Play, after re-checking the content
+            // key from the opened file.
+            candidate.blockers.retain(|b| {
+                b.kind != archivefs_core::launch::LaunchBlockerKind::ContentNotResolved
+            });
+            if candidate.blockers.is_empty() {
+                candidate.readiness = if candidate.warnings.is_empty() {
+                    LaunchReadiness::Ready
+                } else {
+                    LaunchReadiness::ReadyWithWarnings
+                };
+            }
             if let Err(detail) =
                 archivefs_core::launch::amiga_caps_plugin::require_fsuae_caps_plugin(
                     &request.plugins_dir,

@@ -130,107 +130,191 @@ fn undo_message(report: &component_install::UndoReport) -> RepairState {
     })
 }
 
-type StatesCache = (
-    PathBuf,
-    PathBuf,
-    std::time::Instant,
-    Result<
-        (
-            archivefs_core::save_state_versions::EmulatorBuild,
-            Vec<archivefs_core::save_state_versions::StateEntry>,
-        ),
-        String,
-    >,
-);
+/// The running version, its state count, the counts kept from other
+/// versions, and how many disks have progress EmuWiz moves between versions.
+type StatesSummary = (String, usize, Vec<(String, usize)>, usize);
+
+type StatesCache = (PathBuf, PathBuf, std::time::Instant, Option<StatesSummary>);
 
 thread_local! {
     static STATES: std::cell::RefCell<Option<StatesCache>> = const { std::cell::RefCell::new(None) };
 }
 
-/// This game's FS-UAE save states, each with its compatibility with the
-/// FS-UAE that would start, reused for a few seconds (reading the version
-/// hashes the executable).
+/// This game's FS-UAE states: the running version, how many it has, and
+/// those kept from other versions. Reused for a few seconds, because
+/// reading the version hashes the executable.
 fn states_for(
     request: &archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
-    refresh: bool,
-) -> StatesCache {
+) -> Option<StatesSummary> {
     use archivefs_core::launch::fsuae_ipf_zip as route;
-    let folder = route::states_folder(&request.states_root, &request.fsuae.expected_game_key);
+    let root = request.states_root.clone();
     let executable = request.fsuae.expected_executable.clone();
+    let key = &request.fsuae.expected_game_key;
     STATES.with(|cache| {
-        if !refresh
-            && let Some(hit) = cache.borrow().as_ref()
-            && hit.0 == folder
+        if let Some(hit) = cache.borrow().as_ref()
+            && hit.0 == root.join(key)
             && hit.1 == executable
             && hit.2.elapsed() < std::time::Duration::from_secs(5)
         {
-            return hit.clone();
+            return hit.3.clone();
         }
-        let value = route::current_build(&executable).map(|current| {
-            let listed = archivefs_core::save_state_versions::entries(
-                &folder,
-                &current,
-                &route::is_fsuae_state,
-            );
-            (current, listed)
+        let value = route::current_build(&executable).ok().map(|build| {
+            (
+                build.folder_name(),
+                route::states_for_this_version(&root, &build, key),
+                route::states_from_other_versions(&root, &build, key),
+                archivefs_core::launch::fsuae_disk_progress::kept_disks(&root, key),
+            )
         });
-        let fresh = (folder, executable, std::time::Instant::now(), value);
-        *cache.borrow_mut() = Some(fresh.clone());
-        fresh
+        *cache.borrow_mut() = Some((
+            root.join(key),
+            executable,
+            std::time::Instant::now(),
+            value.clone(),
+        ));
+        value
     })
 }
 
-/// The save states this game has in FS-UAE, never hidden after an update:
-/// each is shown with whether this FS-UAE version is known to load it, and
-/// states from another version can be tried after the person confirms.
+/// This game's FS-UAE save states. Each FS-UAE version keeps its own, so an
+/// update never writes over or loads older ones; those are listed here, not
+/// hidden, until the Save Manager can check and try them.
 pub(super) fn show_fsuae_states(
     ui: &mut egui::Ui,
     request: &archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
 ) {
-    use archivefs_core::save_state_versions::{self as versions, Compatibility};
-    let (folder, _, _, value) = states_for(request, false);
-    let Ok((current, listed)) = value else {
+    let Some((version, here, others, progress_disks)) = states_for(request) else {
         return;
     };
-    if listed.is_empty() {
+    if here == 0 && others.is_empty() {
         return;
     }
-    let running = current.version.as_deref().unwrap_or("unknown version");
     ui.group(|ui| {
-        ui.label(format!(
-            "Save states for this game: {} (FS-UAE {running} would start).",
-            listed.len()
-        ));
-        for entry in &listed {
-            let line = match &entry.compatibility {
-                Compatibility::SameVersion => format!("{}: made by this version", entry.file),
-                Compatibility::Established => {
-                    format!("{}: an earlier version, already tried here", entry.file)
-                }
-                Compatibility::Uncertain { written_by } => format!(
-                    "{}: made by {written_by}; it may not load in this version",
-                    entry.file
-                ),
-            };
-            ui.label(egui::RichText::new(line).small());
+        if here > 0 {
+            ui.label(format!("Save states for FS-UAE {version}: {here}."));
         }
-        if versions::needs_confirmation(&listed) {
+        for (other, count) in &others {
             ui.label(
-                egui::RichText::new(
-                    "EmuWiz copies every state to a backup before FS-UAE starts, so trying them cannot damage the originals.",
-                )
+                egui::RichText::new(format!(
+                    "{count} save state(s) from FS-UAE {other} are kept. They are not loaded in FS-UAE {version}, which may not read them; trying them comes with the Save Manager's compatibility check."
+                ))
                 .small(),
             );
-            if ui.button("Try older save states").clicked() {
-                if let Err(reason) = versions::accept(
-                    &folder,
-                    &current,
-                    &archivefs_core::launch::fsuae_ipf_zip::is_fsuae_state,
-                ) {
-                    ui.label(reason);
+        }
+        if states_may_miss_disk_progress(here, others.len(), progress_disks) {
+            ui.label(egui::RichText::new(STATES_AND_DISK_PROGRESS).color(ui.visuals().warn_fg_color));
+        }
+    });
+}
+
+/// Shown beside save states once this game's disk progress moves between
+/// FS-UAE versions: a save state holds the disk as it was when it was made.
+const STATES_AND_DISK_PROGRESS: &str = "A save state holds this game's disk as it was when the state was made. EmuWiz gives every FS-UAE version this game's latest disk progress, so loading an older save state, especially after changing FS-UAE version, may not match the disk: the game can misbehave or write older progress over newer saves on its disk. Nothing is deleted; restoring a state together with its disk comes with the Save Manager.";
+
+/// Whether this game has both save states and disk progress EmuWiz carries
+/// between versions, so a state may not match the disk it is loaded beside.
+fn states_may_miss_disk_progress(
+    here: usize,
+    other_versions: usize,
+    progress_disks: usize,
+) -> bool {
+    progress_disks > 0 && (here > 0 || other_versions > 0)
+}
+
+type ProgressCache = (
+    PathBuf,
+    std::time::Instant,
+    usize,
+    Vec<archivefs_core::launch::fsuae_disk_progress::ProgressConflict>,
+);
+
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<ProgressCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This game's disk progress: how many disks EmuWiz keeps a copy of across
+/// FS-UAE versions, and any disk whose progress waits for a choice.
+pub(super) fn show_fsuae_disk_progress(
+    ui: &mut egui::Ui,
+    request: &archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+) {
+    use archivefs_core::launch::fsuae_disk_progress as progress;
+    let root = &request.states_root;
+    let key = &request.fsuae.expected_game_key;
+    let place = progress::progress_folder(root, key);
+    let (kept, conflicts) = PROGRESS.with(|cache| {
+        if let Some(hit) = cache.borrow().as_ref()
+            && hit.0 == place
+            && hit.1.elapsed() < std::time::Duration::from_secs(2)
+        {
+            return (hit.2, hit.3.clone());
+        }
+        let value = (
+            progress::kept_disks(root, key),
+            progress::conflicts(root, key),
+        );
+        *cache.borrow_mut() = Some((
+            place.clone(),
+            std::time::Instant::now(),
+            value.0,
+            value.1.clone(),
+        ));
+        value
+    });
+    if kept == 0 && conflicts.is_empty() {
+        return;
+    }
+    let mut message = None;
+    ui.group(|ui| {
+        if kept > 0 {
+            ui.label(format!(
+                "In-game disk progress: EmuWiz keeps it for {kept} disk(s) and gives it to whichever FS-UAE version you play with. Earlier copies are kept."
+            ));
+        }
+        for conflict in &conflicts {
+            ui.label(
+                egui::RichText::new(format!(
+                    "The progress on {} was changed in more than one place. Choose which to continue with; the others stay kept.",
+                    conflict.disk
+                ))
+                .strong(),
+            );
+            for candidate in &conflict.candidates {
+                let from = if candidate.source == progress::EMUWIZ_COPY {
+                    "Continue with EmuWiz's copy".to_string()
+                } else {
+                    format!("Continue with the progress from FS-UAE {}", candidate.source)
+                };
+                if ui.button(from).clicked() {
+                    message = Some(
+                        progress::choose(root, key, &conflict.disk, &candidate.sha256).err(),
+                    );
                 }
-                let _ = states_for(request, true);
             }
         }
     });
+    if let Some(error) = message {
+        PROGRESS.with(|cache| *cache.borrow_mut() = None);
+        if let Some(error) = error {
+            ui.label(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::states_may_miss_disk_progress;
+
+    /// The warning appears only for a game that has both save states and
+    /// disk progress: Turrican II, which never writes its disks, gets none.
+    #[test]
+    fn save_states_beside_moved_disk_progress_are_warned_about() {
+        assert!(states_may_miss_disk_progress(1, 0, 1));
+        assert!(
+            states_may_miss_disk_progress(0, 1, 1),
+            "states from another version"
+        );
+        assert!(!states_may_miss_disk_progress(1, 1, 0), "no disk progress");
+        assert!(!states_may_miss_disk_progress(0, 0, 2), "no save states");
+    }
 }

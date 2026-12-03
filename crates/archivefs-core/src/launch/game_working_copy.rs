@@ -171,6 +171,11 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`replace`] for other launch modules.
+pub(super) fn replace_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace(path, bytes)
+}
+
 /// [`replace`] for a file that must not be there yet.
 pub(super) fn create_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file = whole(path, bytes)?;
@@ -258,11 +263,94 @@ fn redirect_set_into(
             true,
         ));
     }
+    let (set, disks) = keep_set(root, note, "RetroArch", staged, set_sha256)?;
+    // A PC-8801 game always starts from the set's own folder, which is what
+    // its disk writes are turned on for.
+    let started = if disks.len() == 1 && platform_id != floppy_set_stage::PC_8801 {
+        set.join(&disks[0].path)
+    } else {
+        let name = playlist.file_name().ok_or("the disk has no name")?;
+        let path = set.join(name);
+        replace(&path, list_of(&disks)?.as_bytes())
+            .map_err(|e| format!("cannot write the disk list: {e}"))?;
+        path
+    };
+    redirect_arguments(arguments, loaded, &started)?;
+    Ok(started)
+}
+
+fn list_of(disks: &[SetDisk]) -> Result<String, String> {
+    let mut list = String::new();
+    for disk in disks {
+        list.push_str(disk.path.to_str().ok_or("a disk name is not valid text")?);
+        list.push('\n');
+    }
+    Ok(list)
+}
+
+/// Keeps a staged set, boot disk first, for `emulator` and returns the kept
+/// disks in the same order. The same disks always get the same folder, so an
+/// emulator that remembers where a disk was (an FS-UAE save state names its
+/// disks' paths) finds it again after a restart; different sets never share
+/// one. The source archive is never written.
+pub(crate) fn keep_staged_disks(
+    system: &str,
+    emulator: &str,
+    source: &Path,
+    disks: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    keep_disks_in(&root()?, system, emulator, source, disks)
+}
+
+pub(crate) fn keep_disks_in(
+    root: &Path,
+    system: &str,
+    emulator: &str,
+    source: &Path,
+    disks: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let note = SourceNote {
+        system: system.to_string(),
+        source_path: source.to_path_buf(),
+        source_size: std::fs::metadata(source)
+            .map_err(|e| format!("cannot inspect the archive: {e}"))?
+            .len(),
+    };
+    let mut staged = Vec::with_capacity(disks.len());
+    let mut whole = Sha256::new();
+    for path in disks {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("the disk has no name")?
+            .to_string();
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {name}: {e}"))?;
+        let digest = hex(&Sha256::digest(&bytes));
+        whole.update(name.as_bytes());
+        whole.update([0]);
+        whole.update(digest.as_bytes());
+        staged.push((name, path.clone(), digest, false));
+    }
+    if staged.is_empty() {
+        return Err("there are no disks to keep".into());
+    }
+    let (set, kept) = keep_set(root, note, emulator, staged, hex(&whole.finalize()))?;
+    Ok(kept.iter().map(|disk| set.join(&disk.path)).collect())
+}
+
+/// Copies each disk into the set's folder once (never over an existing copy)
+/// and writes the set's receipt the first time.
+fn keep_set(
+    root: &Path,
+    note: SourceNote,
+    emulator: &str,
+    staged: Vec<(String, PathBuf, String, bool)>,
+    set_sha256: String,
+) -> Result<(PathBuf, Vec<SetDisk>), String> {
     ensure_private_dir(root)?;
     let set = root.join(&set_sha256[..24]);
     ensure_private_dir(&set)?;
     let mut disks = Vec::new();
-    let mut list = String::new();
     for (at, (name, path, digest, blank)) in staged.into_iter().enumerate() {
         // A folder per disk: two equal disks must stay two disks.
         let kept = small_working_copy_for(&path, &set.join(format!("{:02}", at + 1)))?;
@@ -270,8 +358,6 @@ fn redirect_set_into(
             .strip_prefix(&set)
             .map_err(|e| e.to_string())?
             .to_path_buf();
-        list.push_str(relative.to_str().ok_or("a disk name is not valid text")?);
-        list.push('\n');
         disks.push(SetDisk {
             name,
             path: relative,
@@ -284,7 +370,7 @@ fn redirect_set_into(
         let value = SetReceipt {
             format_version: 1,
             system: note.system,
-            emulator: "RetroArch".into(),
+            emulator: emulator.into(),
             source_path: note.source_path,
             source_size: note.source_size,
             set_sha256,
@@ -296,18 +382,7 @@ fn redirect_set_into(
         let text = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         replace(&receipt, &text).map_err(|e| format!("cannot write the receipt: {e}"))?;
     }
-    // A PC-8801 game always starts from the set's own folder, which is what
-    // its disk writes are turned on for.
-    let started = if disks.len() == 1 && platform_id != floppy_set_stage::PC_8801 {
-        set.join(&disks[0].path)
-    } else {
-        let name = playlist.file_name().ok_or("the disk has no name")?;
-        let path = set.join(name);
-        replace(&path, list.as_bytes()).map_err(|e| format!("cannot write the disk list: {e}"))?;
-        path
-    };
-    redirect_arguments(arguments, loaded, &started)?;
-    Ok(started)
+    Ok((set, disks))
 }
 
 fn redirect_into(root: &Path, content: &Path, arguments: &mut [OsString]) -> Result<(), String> {
@@ -393,6 +468,54 @@ mod tests {
             fs::read(play()).unwrap(),
             b"cartridge with a save in its flash"
         );
+    }
+
+    /// FS-UAE's save states name their disks' paths: the same disks, staged
+    /// again into a new temporary folder, are kept at the same paths, and a
+    /// different set never shares them.
+    #[test]
+    fn the_same_disks_are_always_kept_at_the_same_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let source = dir.path().join("Game.zip");
+        fs::write(&source, b"zip").unwrap();
+        let stage = |folder: &str, disks: &[(&str, &[u8])]| {
+            let at = dir.path().join(folder);
+            fs::create_dir_all(&at).unwrap();
+            disks
+                .iter()
+                .map(|(name, bytes)| {
+                    fs::write(at.join(name), bytes).unwrap();
+                    at.join(name)
+                })
+                .collect::<Vec<_>>()
+        };
+        let set = [("Disk 1.ipf", &b"one"[..]), ("Disk 2.ipf", &b"two"[..])];
+        let first = keep_disks_in(&root, "Amiga", "FS-UAE", &source, &stage("a", &set)).unwrap();
+        let again = keep_disks_in(&root, "Amiga", "FS-UAE", &source, &stage("b", &set)).unwrap();
+        assert_eq!(first, again);
+        assert!(first.iter().all(|disk| disk.starts_with(&root)));
+        assert_eq!(fs::read(&first[1]).unwrap(), b"two");
+        let other = keep_disks_in(
+            &root,
+            "Amiga",
+            "FS-UAE",
+            &source,
+            &stage("c", &[("Disk 1.ipf", &b"another game"[..])]),
+        )
+        .unwrap();
+        assert_ne!(other[0].parent(), first[0].parent());
+        assert_eq!(
+            fs::read(&first[0]).unwrap(),
+            b"one",
+            "untouched by another set"
+        );
+        let receipt: SetReceipt = serde_json::from_slice(
+            &fs::read(first[0].ancestors().nth(3).unwrap().join(SET_RECEIPT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt.emulator, "FS-UAE");
+        assert_eq!(fs::read(&source).unwrap(), b"zip");
     }
 
     #[test]
