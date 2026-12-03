@@ -10,6 +10,7 @@ pub(super) mod native_romm;
 mod interrupted_installs;
 #[cfg(test)]
 mod interrupted_installs_tests;
+mod save_choice;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
@@ -123,6 +124,10 @@ pub(super) struct NativeWorkflows {
     play_asked: Option<(i64, std::time::Instant)>,
     /// The last answer to Play was that its BIOS check is still running.
     waiting_for_bios: bool,
+    /// The save check of the current Play press (see `save_choice`).
+    save_check: Option<save_choice::SaveCheck>,
+    /// A Play waiting for the person to choose a save.
+    save_choice: Option<save_choice::SaveChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
@@ -655,6 +660,8 @@ impl NativeWorkflows {
             pending_on_card: false,
             play_asked: None,
             waiting_for_bios: false,
+            save_check: None,
+            save_choice: None,
             play_check_failed: None,
             plain_next: false,
             card_play_refused: None,
@@ -696,6 +703,7 @@ impl NativeWorkflows {
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
+        self.show_save_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -1587,8 +1595,11 @@ impl NativeWorkflows {
                     self.pending_play = None;
                     return None;
                 }
-                // Only the BIOS check is unfinished: wait where it was pressed.
-                PlayOutcome::Waiting if self.play_waits_for_bios() => {
+                // Only the BIOS check or the save question is unfinished:
+                // wait where it was pressed.
+                PlayOutcome::Waiting
+                    if self.play_waits_for_bios() || self.play_waits_for_save() =>
+                {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
                     return None;
@@ -1664,6 +1675,11 @@ impl NativeWorkflows {
         }
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
+                // The save beside the game moved on: the person chooses first.
+                let context = self.context.clone();
+                if !self.save_choice_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
                 self.play_asked = None;
                 // Stage B: cheats turned on for this game in Game Details:
                 // the canonical cheat launch with the person's own RetroArch

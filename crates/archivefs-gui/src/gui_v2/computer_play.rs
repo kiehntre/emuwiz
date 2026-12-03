@@ -6,6 +6,7 @@ use super::{App, library::Game};
 use crate::ui::theme;
 use archivefs_core::launch::computer_play::{
     CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies, has_80_columns,
+    has_joystick_ports, saves_kept_with_copy,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -100,7 +101,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
             }
             Some(Ok(play)) => {
                 ui.add_enabled_ui(state.doing.is_none(), |ui| {
-                    choices(ui, play, has_80_columns(&game.platform))
+                    choices(ui, play, &game.platform)
                 })
                 .inner
             }
@@ -115,7 +116,14 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     }
 }
 
-fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
+/// Said for a game whose saves are kept with its private copy.
+const SAVES_WITH_COPY: &str = "What the game saves to its disks is kept with its private copy, \
+    for this game alone, and backed up with it. Your original disks are never written to. It is \
+    played with RetroArch's Caprice32 (cap32) core, which keeps saves this way.";
+
+fn choices(ui: &mut egui::Ui, play: &Play, platform: &str) -> Option<Choice> {
+    let screens = has_80_columns(platform);
+    let ports = has_joystick_ports(platform);
     let mut choice = play.choice;
     match &play.known {
         Some((name, _)) => {
@@ -137,13 +145,15 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         ui.radio_value(&mut choice.controls, Some(Controls::Keyboard), "Keyboard");
         ui.radio_value(&mut choice.controls, Some(Controls::Joystick), "Joystick");
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Joystick port:");
-        ui.radio_value(&mut choice.port, None, unset);
-        for port in PORTS {
-            ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
-        }
-    });
+    if ports {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Joystick port:");
+            ui.radio_value(&mut choice.port, None, unset);
+            for port in PORTS {
+                ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
+            }
+        });
+    }
     if screens {
         ui.horizontal_wrapped(|ui| {
             ui.label("Screen:");
@@ -158,11 +168,17 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         Some(Controls::Keyboard) => "Every key goes to the game. RetroArch's Game Focus key (Scroll Lock unless you changed it) gives RetroArch its keys back, for its menu, changing disks or quitting. Closing the menu, or inserting a disk there, returns you to typing.",
         _ => "A controller is the joystick: its D-pad and its left stick both move it in eight directions, and a slight push or a stick resting off-centre does nothing. Keys RetroArch uses as a controller work too. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play. If a port is set to paddles or a mouse in RetroArch's options, the stick is left to them.",
     });
-    ui.weak(match shown.port() {
-        Some(port) => format!("The controller is plugged into port {port} for this game."),
-        None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
-    });
-    if let Some(own) = &play.game_options {
+    if ports {
+        ui.weak(match shown.port() {
+            Some(port) => format!("The controller is plugged into port {port} for this game."),
+            None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
+        });
+    }
+    if saves_kept_with_copy(platform) {
+        ui.weak(SAVES_WITH_COPY);
+    }
+    // The note names VICE's port and screen: only where they are chosen.
+    if let Some(own) = play.game_options.as_ref().filter(|_| ports) {
         ui.colored_label(theme::warning(ui), game_options_note(own, screens));
     }
     ui.colored_label(theme::warning(ui), CHANGING_DISKS);
@@ -214,11 +230,11 @@ fn game_options_note(own: &GameOptions, screens: bool) -> String {
 mod tests {
     use super::*;
 
-    fn texts(play: &Play, screens: bool) -> String {
+    fn texts(play: &Play, platform: &str) -> String {
         let context = egui::Context::default();
         let output = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                assert_eq!(choices(ui, play, screens), None, "nothing was clicked");
+                assert_eq!(choices(ui, play, platform), None, "nothing was clicked");
             });
         });
         fn add(shape: &egui::Shape, found: &mut String) {
@@ -233,6 +249,17 @@ mod tests {
             add(&shape.shape, &mut found);
         }
         found
+    }
+
+    #[test]
+    fn a_cpc_game_has_no_joystick_port_and_says_its_saves_stay_with_its_copy() {
+        let cpc = texts(&Play::default(), "Amstrad CPC");
+        assert!(cpc.contains("kept with its private copy"), "{cpc}");
+        assert!(cpc.contains("Caprice32"), "{cpc}");
+        assert!(!cpc.contains("Joystick port"), "{cpc}");
+        assert!(!cpc.contains("VICE"), "{cpc}");
+        let c64 = texts(&Play::default(), "Commodore 64");
+        assert!(c64.contains("Joystick port") && !c64.contains("kept with its private copy"));
     }
 
     #[test]
@@ -253,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_games_own_retroarch_options_are_shown_as_coming_first() {
-        assert!(!texts(&Play::default(), true).contains("its own options in RetroArch"));
+        assert!(!texts(&Play::default(), "Commodore 128").contains("its own options in RetroArch"));
         let play = Play {
             game_options: Some(GameOptions {
                 path: PathBuf::from("/ra/config/VICE x128/Game.opt"),
@@ -262,7 +289,7 @@ mod tests {
             }),
             ..Play::default()
         };
-        let c128 = texts(&play, true);
+        let c128 = texts(&play, "Commodore 128");
         assert!(c128.contains("This game has its own options in RetroArch"));
         assert!(c128.contains("/ra/config/VICE x128/Game.opt"));
         assert!(c128.contains("joystick port and screen chosen here do not apply"));
@@ -276,7 +303,7 @@ mod tests {
                 }),
                 ..Play::default()
             },
-            false,
+            "Commodore 64",
         );
         assert!(c64.contains("joystick port chosen here does not apply"));
         assert!(c64.contains("VICE's own port (port 2 unless changed)."));
@@ -285,7 +312,7 @@ mod tests {
 
     #[test]
     fn an_unknown_game_is_asked_about_and_a_known_one_is_not() {
-        let unknown = texts(&Play::default(), false);
+        let unknown = texts(&Play::default(), "Commodore 64");
         assert!(unknown.contains("How do you play this game?"));
         assert!(!unknown.contains("Screen:"));
         assert!(unknown.contains("Change disks only when the game asks"));
@@ -305,7 +332,7 @@ mod tests {
             ],
             game_options: None,
         };
-        let known = texts(&known, true);
+        let known = texts(&known, "Commodore 128");
         assert!(known.contains("EmuWiz knows this game: Trinity (C128)"));
         assert!(known.contains("80 columns") && known.contains("Every key goes to the game"));
         assert!(known.contains("Change disks only when the game asks"));
@@ -315,12 +342,12 @@ mod tests {
             choice,
             ..Play::default()
         };
-        assert!(!texts(&chosen, false).contains("How do you play"));
+        assert!(!texts(&chosen, "Commodore 64").contains("How do you play"));
     }
 
     #[test]
     fn a_joystick_game_says_the_stick_and_d_pad_both_work_and_which_port() {
-        let unknown = texts(&Play::default(), false);
+        let unknown = texts(&Play::default(), "Commodore 64");
         assert!(unknown.contains("played with a joystick until you choose otherwise"));
         assert!(unknown.contains("D-pad and its left stick both move it"));
         assert!(unknown.contains("Joystick port:") && unknown.contains("Port 1"));
@@ -332,6 +359,6 @@ mod tests {
             },
             ..Play::default()
         };
-        assert!(texts(&port_1, false).contains("plugged into port 1 for this game"));
+        assert!(texts(&port_1, "Commodore 64").contains("plugged into port 1 for this game"));
     }
 }

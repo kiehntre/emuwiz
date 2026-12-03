@@ -93,6 +93,10 @@ impl NormalisationReport {
 ///
 /// Returns `None` only when the record has no usable identity at all - no id -
 /// which is the one thing that makes it unrecordable.
+/// Evidence line on a record RomM reports as missing from its filesystem.
+pub const MISSING_FROM_FS_EVIDENCE: &str =
+    "RomM reports this file as missing from its own filesystem";
+
 pub fn normalise_rom(
     value: &Value,
     server_id: &str,
@@ -278,7 +282,7 @@ pub fn normalise_rom(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        evidence.push("RomM reports this file as missing from its own filesystem".to_string());
+        evidence.push(MISSING_FROM_FS_EVIDENCE.to_string());
     }
     if value
         .get("has_multiple_files")

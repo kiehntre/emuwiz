@@ -459,6 +459,7 @@ impl Rig {
             byte_order: None,
             active: &self.active,
             pause_confirmed: true,
+            wram1: false,
         };
         let request = WriteRequest {
             session: "s".into(),
@@ -568,6 +569,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
         byte_order: Some(crate::cheat_finder::write::Order::Little),
         active: &[],
         pause_confirmed: true,
+        wram1: false,
     };
     let request = WriteRequest {
         session: "s".into(),
@@ -759,6 +761,7 @@ impl Rig {
                 byte_order: o,
                 active,
                 pause_confirmed: false,
+                wram1: false,
             };
             let identity = SessionIdentity {
                 session: "s".into(),
