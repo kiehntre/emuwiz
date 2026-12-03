@@ -540,9 +540,12 @@ fn controls(
     let game = started
         .file_stem()
         .map(|stem| core_folder.join(format!("{}.cfg", stem.to_string_lossy())));
-    if let Some(game) = game
-        && let Some(text) = read(&game)?
-        && value(&text, SAVES).is_some_and(|set| Path::new(&set) != home)
+    let for_name = match &game {
+        Some(game) => read(game)?,
+        None => None,
+    };
+    if let (Some(game), Some(text)) = (&game, &for_name)
+        && value(text, SAVES).is_some_and(|set| Path::new(&set) != home)
     {
         return Err(saves_refused(&format!(
             "RetroArch's settings for games of this name, {}, send them elsewhere, and RetroArch \
@@ -550,8 +553,37 @@ fn controls(
             game.display()
         )));
     }
+    // Where in the save folder: by core is in the copy, and read there; by
+    // the game's folder or into it is not (each disk played by itself and a
+    // set's list are in different folders, a list outside the copy).
+    for (setting, called) in SAVES_ELSEWHERE {
+        let on = [for_name.as_deref(), Some(text.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(|text| value(text, setting))
+            .map_or_else(|| settings.on(setting, false), |set| set == "true");
+        if on {
+            return Err(saves_refused(&format!(
+                "RetroArch is set to {called}, which puts them outside the game's private copy. \
+                 Turn that off (Settings > Saving)"
+            )));
+        }
+    }
     Ok(())
 }
+
+/// RetroArch settings that put a game's saves somewhere by its content's
+/// folder, and what RetroArch calls them.
+const SAVES_ELSEWHERE: [(&str, &str); 2] = [
+    (
+        "sort_savefiles_by_content_enable",
+        "\"Sort Saves into Folders by Content Directory\"",
+    ),
+    (
+        "savefiles_in_content_dir",
+        "\"Write Saves to Content Directory\"",
+    ),
+];
 
 #[allow(clippy::too_many_arguments)]
 fn controls_file(
@@ -1246,6 +1278,42 @@ mod tests {
             fs::read_to_string(player.cpc_file()).unwrap(),
             "video_scale = \"3\"\n"
         );
+    }
+
+    /// Codex P1 on #700: with saves sorted by the content's folder, or
+    /// written into it, a disk played by itself and the set's list save in
+    /// different folders, one outside the copy. Refused while either is on,
+    /// set by RetroArch or by settings for the game.
+    #[test]
+    fn a_cpc_game_is_not_started_while_retroarch_puts_saves_by_the_games_folder() {
+        for setting in [
+            "sort_savefiles_by_content_enable",
+            "savefiles_in_content_dir",
+        ] {
+            let player = Player::new(&format!("{CPC_NAMED}{setting} = \"true\"\n"));
+            let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+            assert!(
+                refused.contains("outside the game's private copy"),
+                "{refused}"
+            );
+            assert!(refused.contains("Content Directory"), "{refused}");
+            // Turned on only for games of this name: the same.
+            let player = Player::new(CPC_NAMED);
+            player.launch_cpc("cpc", "cap32").unwrap();
+            let named = player.dir.path().join("config/cap32/Side A.cfg");
+            fs::write(&named, format!("{setting} = \"true\"\n")).unwrap();
+            assert!(player.launch_cpc("cpc", "cap32").is_err());
+            // Turned off there, over RetroArch's own: started.
+            let player = Player::new(&format!("{CPC_NAMED}{setting} = \"true\"\n"));
+            fs::create_dir_all(named.parent().unwrap()).ok();
+            let named = player.dir.path().join("config/cap32/Side A.cfg");
+            fs::create_dir_all(named.parent().unwrap()).unwrap();
+            fs::write(&named, format!("{setting} = \"false\"\n")).unwrap();
+            player.launch_cpc("cpc", "cap32").unwrap();
+        }
+        // Sorted by core is kept in the copy: started.
+        let player = Player::new(&format!("{CPC_NAMED}sort_savefiles_enable = \"true\"\n"));
+        player.launch_cpc("cpc", "cap32").unwrap();
     }
 
     /// Codex P1 on #698: a file the player edited is left as it is, and was
