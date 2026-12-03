@@ -108,6 +108,10 @@ pub enum Target {
     /// ES-DE's downloaded artwork (covers, screenshots, videos, ...):
     /// `rewritten` holds each file renamed (from, to).
     EsDeMedia,
+    /// RomM: nothing is written; `romm` holds what RomM is predicted to do
+    /// with each moved game's entry, for History to confirm after the next
+    /// import of RomM's records.
+    Romm,
 }
 
 /// Which way a playlist change went.
@@ -148,6 +152,9 @@ pub struct PlaylistEvent {
     /// See [`RelinkReport::moved_entries`].
     #[serde(default)]
     pub moved_entries: Vec<(PathBuf, String)>,
+    /// RomM only: each moved game's predicted outcome.
+    #[serde(default)]
+    pub romm: Vec<crate::identity_source::romm::continuity::Prediction>,
 }
 
 /// Every playlist change made for one History entry (a rename or
@@ -256,6 +263,7 @@ pub fn record_event_for(
         planned: false,
         identities: report.identities.clone(),
         moved_entries: report.moved_entries.clone(),
+        romm: Vec::new(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -269,10 +277,86 @@ pub fn record_event_for(
                 Target::RetroArch => "RetroArch playlist",
                 Target::EsDe => "ES-DE gamelist",
                 Target::EsDeMedia => "ES-DE artwork",
+                Target::Romm => "RomM prediction",
             },
             failed.join("; ")
         )
     })
+}
+
+/// Records, under each History id, what RomM is predicted to do with each
+/// moved game's entry (read from `cache`, EmuWiz's last import of RomM's
+/// records), and returns the preview-style lines. Nothing is sent to RomM.
+pub fn record_romm_predictions(
+    cache: &crate::identity_source::cache::IdentityCache,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::identity_source::romm::continuity;
+    let predictions = continuity::predict(cache, moves);
+    if predictions.is_empty() {
+        return None;
+    }
+    let event = PlaylistEvent {
+        target: Target::Romm,
+        kind,
+        at_unix: crate::dat::sources::now_unix(),
+        moves: moves
+            .iter()
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect(),
+        retroarch_running: false,
+        items: 0,
+        rewritten: Vec::new(),
+        skipped: Vec::new(),
+        planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        romm: predictions.clone(),
+    };
+    let folder = record_folder(journal_dir);
+    let failed: Vec<String> = history_ids
+        .iter()
+        .filter_map(|id| append_event(&folder, id, &event).err())
+        .collect();
+    let kept = predictions
+        .iter()
+        .filter(|p| p.outcome == continuity::Outcome::Continues)
+        .count();
+    let mut line = format!(
+        "RomM (predicted, nothing sent to RomM): {kept} of {} entr{} kept at RomM's next scan; History confirms it after the next import of RomM's records.",
+        predictions.len(),
+        if predictions.len() == 1 { "y" } else { "ies" }
+    );
+    for prediction in predictions
+        .iter()
+        .filter(|p| p.outcome != continuity::Outcome::Continues)
+    {
+        line.push(' ');
+        line.push_str(&continuity::prediction_line(prediction));
+        line.push('.');
+    }
+    if !failed.is_empty() {
+        line.push_str(&format!(
+            " The prediction could not be recorded in History ({}).",
+            failed.join("; ")
+        ));
+    }
+    Some(line)
+}
+
+/// EmuWiz's last import of RomM's records, when there is a usable one.
+pub fn romm_cache() -> Option<crate::identity_source::cache::IdentityCache> {
+    use crate::identity_source::cache::{IdentityCacheLocation, load_cache};
+    use crate::identity_source::model::IdentityProvider;
+    let root = crate::identity_source::settings::default_identity_root().ok()?;
+    load_cache(
+        &IdentityCacheLocation::new(&root, IdentityProvider::Romm),
+        None,
+    )
+    .ok()
 }
 
 /// Records, under each History id, the artwork renames about to be made,
@@ -301,6 +385,7 @@ pub fn record_planned(
         planned: true,
         identities: identities.to_vec(),
         moved_entries: Vec::new(),
+        romm: Vec::new(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -503,43 +588,47 @@ pub fn follow_in_home(
         return None;
     }
     let es_de_root = es_de::es_de_root(home);
-    let lines: Vec<String> = follow_and_record(
-        &playlist_dirs(home),
-        retroarch_is_running(),
-        journal_dir,
-        history_ids,
-        kind,
-        moves,
-    )
-    .into_iter()
-    .chain(
-        es_de_root
-            .join("gamelists")
-            .is_dir()
-            .then(|| {
-                follow_gamelists_and_record(
-                    &es_de_root,
-                    &es_de::rom_roots(home),
-                    es_de::es_de_may_be_running(),
-                    journal_dir,
-                    history_ids,
-                    kind,
-                    moves,
-                )
-            })
-            .flatten(),
-    )
-    .chain(follow_media_and_record(
-        &crate::es_de_media_follow::media_root(home),
-        &es_de_root.join("gamelists"),
-        &es_de::rom_roots(home),
-        es_de::es_de_may_be_running(),
-        journal_dir,
-        history_ids,
-        kind,
-        moves,
-    ))
-    .collect();
+    let lines: Vec<String> =
+        follow_and_record(
+            &playlist_dirs(home),
+            retroarch_is_running(),
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+        )
+        .into_iter()
+        .chain(
+            es_de_root
+                .join("gamelists")
+                .is_dir()
+                .then(|| {
+                    follow_gamelists_and_record(
+                        &es_de_root,
+                        &es_de::rom_roots(home),
+                        es_de::es_de_may_be_running(),
+                        journal_dir,
+                        history_ids,
+                        kind,
+                        moves,
+                    )
+                })
+                .flatten(),
+        )
+        .chain(follow_media_and_record(
+            &crate::es_de_media_follow::media_root(home),
+            &es_de_root.join("gamelists"),
+            &es_de::rom_roots(home),
+            es_de::es_de_may_be_running(),
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+        ))
+        .chain(romm_cache().and_then(|cache| {
+            record_romm_predictions(&cache, journal_dir, history_ids, kind, moves)
+        }))
+        .collect();
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
