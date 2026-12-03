@@ -839,3 +839,77 @@ fn differing_catalogue_titles_are_checked_one_game_at_a_time() {
     assert!(view.suggestions[0].extends.is_some());
     assert!(batch_candidates(&view, true).is_empty());
 }
+
+/// "Not the same game" turns a suggestion down without grouping anything.
+/// It holds through a reload and a RomM refresh; Undo and Suggest again
+/// both let the suggestion come back, still without grouping.
+#[test]
+fn not_the_same_game_rejects_a_suggestion_without_grouping() {
+    let lib = Library::new(&[
+        (1, "ZX Spectrum", "Desperado", true),
+        (2, "Master System", "Gun.Smoke", true),
+    ])
+    .catalogue(1, "Desperado (1987)(Topo Soft)")
+    .catalogue(2, "Gun.Smoke (Europe)")
+    .romm(1, "1", HASH, None)
+    .romm(2, "1", HASH, None);
+    let (_dir, path) = prefs();
+    let view = lib.view(&saved(&path));
+    assert_eq!(view.suggestions.len(), 1);
+    reject_at(&path, &lib.new_group(&view.suggestions[0])).unwrap();
+
+    // Gone, nothing grouped, and said so; the file holds it (a restart).
+    let decisions = saved(&path);
+    assert!(decisions.groups.is_empty());
+    let after = lib.view(&decisions);
+    assert!(after.suggestions.is_empty(), "{:#?}", after.suggestions);
+    assert_eq!(after.separated.len(), 1);
+    assert!(after.separated[0].can_undo);
+    assert!(after.separated[0].entries.contains(&lib.entry(1)));
+
+    // A RomM refresh (a stronger match, a third system) does not bring the
+    // turned-down systems back; only the new system is offered on its own.
+    let refreshed = lib
+        .romm(1, "1", HASH, None)
+        .romm(2, "1", RommMatch::PathOnly, None);
+    assert!(refreshed.view(&saved(&path)).suggestions.is_empty());
+
+    // Undo: the suggestion comes back; still nothing grouped.
+    let id = refreshed.view(&saved(&path)).separated[0].id.clone();
+    undo_separation_at(&path, &id).unwrap();
+    let back = refreshed.view(&saved(&path));
+    assert_eq!(back.suggestions.len(), 1);
+    assert!(back.groups.is_empty() && back.separated.is_empty());
+
+    // Turned down again, then Suggest again: the same.
+    reject_at(&path, &refreshed.new_group(&back.suggestions[0])).unwrap();
+    let separated = refreshed.view(&saved(&path)).separated[0].clone();
+    suggest_again_at(&path, &separated.id, &separated.igdb).unwrap();
+    let again = refreshed.view(&saved(&path));
+    assert_eq!(again.suggestions.len(), 1);
+    assert!(again.groups.is_empty() && again.separated.is_empty());
+}
+
+/// Turning down a system offered to a confirmed group keeps only that
+/// system out; the group stays as it is.
+#[test]
+fn not_the_same_game_for_an_addition_leaves_the_group_alone() {
+    let lib = Library::new(&[
+        (1, "Amiga", "Forgotten Worlds", true),
+        (2, "Mega Drive", "Forgotten Worlds", true),
+        (3, "ZX Spectrum", "Forgotten Village", true),
+    ])
+    .romm(1, "7", HASH, None)
+    .romm(2, "7", HASH, None);
+    let (_dir, path) = prefs();
+    let first = lib.view(&saved(&path));
+    confirm_at(&path, &[lib.new_group(&first.suggestions[0])], false).unwrap();
+    let grown = lib.romm(3, "7", HASH, None);
+    let offered = grown.view(&saved(&path));
+    assert!(offered.suggestions[0].extends.is_some());
+    reject_at(&path, &grown.new_group(&offered.suggestions[0])).unwrap();
+    let after = grown.view(&saved(&path));
+    assert!(after.suggestions.is_empty());
+    assert_eq!(after.groups.len(), 1);
+    assert_eq!(platforms(&after.groups[0].members).len(), 2);
+}

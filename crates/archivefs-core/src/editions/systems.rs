@@ -311,6 +311,10 @@ pub struct Rejection {
     /// For a system taken out of a group that still exists: that group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_group: Option<String>,
+    /// "Not the same game", said to a suggestion: nothing was grouped, so
+    /// Undo only lets the suggestion come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggestion: bool,
     #[serde(default)]
     pub created_at: String,
 }
@@ -873,7 +877,9 @@ pub fn build(
             platforms,
             entries,
             can_undo: !rejection.id.is_empty()
-                && (rejection.group.is_some() || rejection.from_group.is_some()),
+                && (rejection.group.is_some()
+                    || rejection.from_group.is_some()
+                    || rejection.suggestion),
             created_at: rejection.created_at.clone(),
         });
     }
@@ -1083,6 +1089,35 @@ pub fn ungroup_at(path: &Path, group: &str) -> Result<super::preferences::Saved,
             members: Vec::new(),
             group: Some(removed),
             from_group: None,
+            suggestion: false,
+            created_at: crate::database::now_utc_string(),
+        });
+        Ok(())
+    })
+}
+
+/// "Not the same game", said to a suggestion before grouping anything: its
+/// systems are not suggested as this game again (through restarts and RomM
+/// refreshes) until the person undoes it or asks for suggestions again. For
+/// an addition to a confirmed group, only the offered systems are kept out;
+/// the group is untouched.
+pub fn reject_at(path: &Path, suggestion: &NewGroup) -> Result<super::preferences::Saved, String> {
+    let igdb = suggestion
+        .igdb
+        .clone()
+        .ok_or("This suggestion has no IGDB id to remember.")?;
+    if suggestion.members.is_empty() {
+        return Err("This suggestion has no systems.".into());
+    }
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        decisions.rejections.push(Rejection {
+            id: format!("rejected-{generation}"),
+            igdb: igdb.clone(),
+            other_igdbs: Vec::new(),
+            members: suggestion.members.clone(),
+            group: None,
+            from_group: None,
+            suggestion: true,
             created_at: crate::database::now_utc_string(),
         });
         Ok(())
@@ -1123,6 +1158,7 @@ pub fn remove_member_at(
                 }],
                 group: dissolved.then_some(before),
                 from_group: (!dissolved).then(|| group.to_string()),
+                suggestion: false,
                 created_at: crate::database::now_utc_string(),
             });
         }
@@ -1176,6 +1212,8 @@ pub fn undo_separation_at(path: &Path, id: &str) -> Result<super::preferences::S
                     .members
                     .extend(rejection.members.iter().cloned());
             }
+            // Nothing was grouped: Undo lets the suggestion come back.
+            (None, None) if rejection.suggestion => {}
             (None, None) => {
                 return Err(
                     "This decision was saved by an older EmuWiz; use Suggest again.".into(),

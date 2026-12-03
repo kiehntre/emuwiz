@@ -202,6 +202,8 @@ pub(super) enum Change {
     UndoSeparation(String),
     /// Forget one (decision id, IGDB id): suggestions may come back.
     SuggestAgain(String, String),
+    /// "Not the same game", said to a suggestion.
+    Reject(Box<NewGroup>),
 }
 
 impl State {
@@ -233,6 +235,7 @@ impl State {
                 Change::Order(order) => systems::set_system_order_at(&path, &order),
                 Change::UndoSeparation(id) => systems::undo_separation_at(&path, &id),
                 Change::SuggestAgain(id, igdb) => systems::suggest_again_at(&path, &id, &igdb),
+                Change::Reject(suggestion) => systems::reject_at(&path, &suggestion),
             });
             let outcome = saved.map(|saved: Saved| {
                 let updated = current.rebuilt(&index, &saved.systems);
@@ -426,7 +429,7 @@ impl App {
                     if separated.can_undo
                         && ui
                             .add_enabled(idle, egui::Button::new("Undo"))
-                            .on_hover_text("Put the group back as it was")
+                            .on_hover_text("Undo this decision: a group comes back as it was; a suggestion you turned down is offered again")
                             .clicked()
                     {
                         change = Some(Change::UndoSeparation(separated.id.clone()));
@@ -459,17 +462,23 @@ impl App {
                     Some(_) => "Add to its group",
                     None => "Group as one game",
                 };
-                if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
-                    change = Some(Change::Confirm(
-                        vec![NewGroup::from_suggestion(
-                            suggestion,
-                            &index,
-                            &current.files,
-                            &current.romm,
-                        )],
-                        false,
-                    ));
-                }
+                let new_group = || {
+                    NewGroup::from_suggestion(suggestion, &index, &current.files, &current.romm)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                        change = Some(Change::Confirm(vec![new_group()], false));
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Not the same game"))
+                        .on_hover_text(
+                            "Keep these apart without grouping. Remembered through restarts and RomM refreshes; Undo or Suggest again reverses it.",
+                        )
+                        .clicked()
+                    {
+                        change = Some(Change::Reject(Box::new(new_group())));
+                    }
+                });
                 ui.separator();
             }
         });
