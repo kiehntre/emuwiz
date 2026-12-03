@@ -1501,6 +1501,45 @@ pub struct Held {
     pub value: Value,
 }
 
+fn spans_of(held: &[Held]) -> Vec<ActiveEntry> {
+    held.iter()
+        .map(|h| ActiveEntry {
+            span: Span::of(h.address, h.value.width()),
+        })
+        .collect()
+}
+
+/// One freeze tick over `held`: each held value is written again as the
+/// session's own freeze tick, in the machine's `byte_order` (the session's,
+/// never assumed), with every held place listed as active. Stops at the
+/// first write that is not clean; the `bool` is false then, and the caller
+/// releases every hold. `write` is [`FinderSession`]'s write path (tests
+/// pass the same CORE_RAM write over a mock).
+pub(crate) fn tick_held(
+    held: &[Held],
+    session: &str,
+    byte_order: Option<Order>,
+    mut write: impl FnMut(&WriteRequest, Option<Order>, &[ActiveEntry]) -> WriteOutcome,
+) -> (Vec<(Held, WriteOutcome)>, bool) {
+    let active = spans_of(held);
+    let mut out = Vec::new();
+    for h in held {
+        let req = WriteRequest {
+            session: session.to_string(),
+            address: h.address,
+            value: h.value,
+            kind: WriteKind::FreezeTick,
+        };
+        let o = write(&req, byte_order, &active);
+        let clean = matches!(o, WriteOutcome::Written(_));
+        out.push((h.clone(), o));
+        if !clean {
+            return (out, false);
+        }
+    }
+    (out, true)
+}
+
 /// The session's write binding: private, set once by the session itself.
 #[derive(Debug)]
 struct WriteBinding {
@@ -1913,12 +1952,7 @@ impl FinderSession {
     }
 
     fn held_spans(&self) -> Vec<ActiveEntry> {
-        self.held
-            .iter()
-            .map(|h| ActiveEntry {
-                span: Span::of(h.address, h.value.width()),
-            })
-            .collect()
+        spans_of(&self.held)
     }
 
     /// W4: close writing for the rest of the session (after a state load).
@@ -2090,29 +2124,14 @@ impl FinderSession {
             self.held.clear();
             return out;
         };
-        let active = self.held_spans();
-        for h in self.held.clone() {
-            let req = WriteRequest {
-                session: session.clone(),
-                address: h.address,
-                value: h.value,
-                kind: WriteKind::FreezeTick,
-            };
-            let o = self.write_inner(
-                &req,
-                SessionState::Active,
-                byte_order,
-                &active,
-                false,
-                timeout,
-            );
-            let clean = matches!(o, WriteOutcome::Written(_));
-            out.push((h, o));
-            if !clean {
-                self.held.clear();
-                break;
-            }
+        let held = self.held.clone();
+        let (ticked, clean) = tick_held(&held, &session, byte_order, |req, order, active| {
+            self.write_inner(req, SessionState::Active, order, active, false, timeout)
+        });
+        if !clean {
+            self.held.clear();
         }
+        out.extend(ticked);
         out
     }
 
