@@ -213,27 +213,27 @@ fn a_chd_verified_track_by_track_identifies_its_system_but_never_lends_its_own_h
     )
     .expect("platform evidence");
     assert_eq!(evidence.platform, "PSX");
-    // Lookup hashes are the catalogue's track 1, never the .chd file's.
+    // The saved row records no catalogue checksums for a CHD, and the
+    // .chd file's own hashes (present, below) describe the container, not
+    // the game: no lookup hashes are offered rather than the file's.
+    assert!(
+        row.matched_entries
+            .iter()
+            .all(|entry| entry.checksums.is_empty())
+    );
+    assert!(
+        [
+            &row.audited_hashes.sha1,
+            &row.audited_hashes.md5,
+            &row.audited_hashes.crc32,
+        ]
+        .iter()
+        .all(|value| value.is_some())
+    );
     let summary = lib.summary().unwrap();
     let view = crate::game_identity_view::GameIdentityView::default()
-        .with_lookup_hashes(&[(summary, row.clone())]);
-    let lookup = view.lookup_hashes().expect("lookup hashes");
-    assert_eq!(lookup.value("SHA-1"), Some(TRACKS[0].3));
-    assert_eq!(lookup.size_bytes, None);
-    let container = [
-        row.audited_hashes.sha1.clone(),
-        row.audited_hashes.md5.clone(),
-        row.audited_hashes.crc32.clone(),
-    ];
-    assert!(container.iter().all(Option::is_some));
-    for value in container.into_iter().flatten() {
-        assert!(
-            lookup
-                .checksums
-                .iter()
-                .all(|(_, v)| *v != value.to_ascii_lowercase())
-        );
-    }
+        .with_lookup_hashes(&[(summary, row)]);
+    assert_eq!(view.lookup_hashes(), None);
 }
 
 #[test]
