@@ -421,3 +421,71 @@ fn a_changed_catalogue_configuration_is_a_change() {
     std::fs::write(&config, b"# a source was disabled\n").unwrap();
     assert_ne!(content.revision().unwrap(), before);
 }
+
+/// A matcher whose managed catalogues are configured and kept in a
+/// temporary folder.
+fn with_managed(matcher: &mut Matcher) -> (PathBuf, PathBuf) {
+    let config = matcher.fixture.root.join("managed_dat_sources.toml");
+    std::fs::write(&config, b"# managed sources\n").unwrap();
+    let root = matcher.fixture.root.join("managed");
+    std::fs::create_dir_all(&root).unwrap();
+    matcher.content.managed = Some(ManagedCatalogueInputs {
+        config: config.clone(),
+        root: root.clone(),
+    });
+    matcher.content.catalogue_stamp = matcher.content.catalogue_stamp_now();
+    (config, root)
+}
+
+#[test]
+fn a_changed_managed_catalogue_configuration_is_a_change() {
+    let (_path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], true);
+    let (config, _root) = with_managed(&mut matcher);
+    let before = matcher.content.revision().unwrap();
+    assert_eq!(matcher.content.revision().unwrap(), before);
+
+    // A managed catalogue disabled or removed rewrites its configuration.
+    std::fs::write(&config, b"# a managed source was disabled\n").unwrap();
+    assert_ne!(matcher.content.revision().unwrap(), before);
+}
+
+#[test]
+fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
+    use crate::dat::updates::ManagedDatSourceId;
+
+    let (_path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], false);
+    let (_config, root) = with_managed(&mut matcher);
+    let source_id = ManagedDatSourceId::fbneo();
+    let state = managed_dat_state_path(&root, &source_id).unwrap();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, b"{\"snapshot\":\"old\"}").unwrap();
+    let snapshot = root.join("old-snapshot.dat");
+    std::fs::write(&snapshot, b"<datafile/>").unwrap();
+    matcher.content.catalogues.insert(
+        SOURCE.into(),
+        ConfiguredCatalogue {
+            reference: CatalogueRef::ManagedCurrent {
+                source_id,
+                snapshot_sha256: "0ld".into(),
+            },
+            source_id: SOURCE.into(),
+            display_name: "FBNeo".into(),
+            path: snapshot,
+            kind: DatSourceKind::File,
+            sha256: Some(CATALOGUE_SHA256.into()),
+            revision: Some("v1".into()),
+        },
+    );
+    matcher.content.catalogues_read.insert(SOURCE.into());
+    matcher.content.catalogue_stamp = matcher.content.catalogue_stamp_now();
+    let before = matcher.content.revision().unwrap();
+
+    // The update writes a new snapshot beside the old one and points the
+    // state at it; the old snapshot file itself is untouched.
+    std::fs::write(&state, b"{\"snapshot\":\"newer\"}").unwrap();
+    assert_ne!(
+        matcher.content.revision().unwrap(),
+        before,
+        "the old snapshot is unchanged, the state is not"
+    );
+}

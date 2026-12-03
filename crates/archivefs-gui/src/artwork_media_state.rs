@@ -23,6 +23,10 @@ pub(crate) struct ArtworkMediaState {
     pub(crate) gamer_cover_worker_allowed: bool,
     pub(crate) gamer_cover_library: Option<ConfigIdentity>,
     pub(crate) selected_game_metadata: Option<(PathBuf, GameMetadataResult)>,
+    /// The library refresh the game information was last asked for. A
+    /// refresh (a game verified, rescanned or added) asks again, so an
+    /// answer from before it is not kept.
+    pub(crate) game_metadata_library: Option<crate::live_library_controller::RefreshGeneration>,
     pub(crate) game_metadata_worker: Option<GameMetadataWorker>,
     pub(crate) game_metadata_worker_allowed: bool,
     pub(crate) gamer_alpha_jump: AlphaJumpIndex,
@@ -45,6 +49,7 @@ impl ArtworkMediaState {
             gamer_cover_worker_allowed: true,
             gamer_cover_library: None,
             selected_game_metadata: None,
+            game_metadata_library: None,
             game_metadata_worker: None,
             game_metadata_worker_allowed: true,
             gamer_alpha_jump: AlphaJumpIndex::default(),
