@@ -427,6 +427,9 @@ fn seen_key(rom: &Path, outside: &Path) -> String {
     }
 }
 
+/// A battery save's bytes and its clock's, if it has one.
+type SaveWithClock = (Vec<u8>, Option<Vec<u8>>);
+
 /// The one battery save of the person's to copy in on first use, when every
 /// copy they have is the same, clock included (a missing `.rtc` differs from
 /// a present one); `Err` when they differ (they are offered).
@@ -434,7 +437,7 @@ fn battery_source(rom: &Path, roots: &Snes9xSaveRoots) -> Result<Option<PathBuf>
     let (Some(name), Some(clock)) = (named(rom, "srm"), named(rom, "rtc")) else {
         return Ok(None);
     };
-    let mut first: Option<(PathBuf, (Vec<u8>, Option<Vec<u8>>))> = None;
+    let mut first: Option<(PathBuf, SaveWithClock)> = None;
     for path in candidates(rom, roots, &name) {
         let Ok(bytes) = read_small(&path) else {
             continue;
