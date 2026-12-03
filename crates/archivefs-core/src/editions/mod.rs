@@ -355,6 +355,10 @@ pub struct Work {
     /// content: a serial alone never proves one revision, so each such file
     /// is its own version and the group says the revision is not verified.
     pub revision_unverified: bool,
+    /// A same-serial group with a file no catalogue checked: nothing says
+    /// whether its release is complete. False when every file was checked
+    /// against a catalogue entry, which is the evidence.
+    pub completeness_unknown: bool,
 }
 
 impl Work {
@@ -644,6 +648,8 @@ struct Draft<'a> {
     alone: Alone,
     /// See [`Work::revision_unverified`].
     revision_unverified: bool,
+    /// See [`Work::completeness_unknown`].
+    completeness_unknown: bool,
 }
 
 /// Systems whose names are never used to suggest a group.
@@ -806,6 +812,7 @@ fn place_arcade<'a>(
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
             revision_unverified: false,
+            completeness_unknown: false,
         });
     draft.placed.push(Placed {
         input: game,
@@ -910,6 +917,7 @@ fn place_verified<'a>(
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
             revision_unverified: false,
+            completeness_unknown: false,
         });
     draft.placed.push(Placed {
         input: game,
@@ -1165,6 +1173,7 @@ fn add_by_name<'a>(
         placed: Vec::new(),
         alone: alone.unwrap_or(Alone::OnlyEdition),
         revision_unverified: false,
+        completeness_unknown: false,
     });
     let wanted = fold(&hint.tokens.edition_key);
     let same_edition: Vec<&Placed<'_>> = draft
@@ -1254,6 +1263,22 @@ fn is_multi_disc(game: &GameInput) -> bool {
         })
 }
 
+/// A checked file's identity for serial grouping: the catalogue title every
+/// entry it is verified against agrees on, and the entry that names its
+/// edition (the first by catalogue and name). `None` when unchecked, or when
+/// its entries name different games.
+fn checked_identity(game: &GameInput) -> Option<(String, &VerifiedEntry)> {
+    let mut entries: Vec<&VerifiedEntry> = game.verified.iter().collect();
+    entries.sort_by(|a, b| (&a.source_id, &a.game_name).cmp(&(&b.source_id, &b.game_name)));
+    let first = *entries.first()?;
+    let title = edition_tokens(&first.game_name).title;
+    (!title.trim().is_empty()
+        && entries
+            .iter()
+            .all(|entry| edition_tokens(&entry.game_name).title == title))
+    .then_some((title, first))
+}
+
 /// Files that are still on their own, have no catalogue check, are on one
 /// system and read exactly one and the same serial from their own content:
 /// one release. Only single-disc files: a disc tag in the name or a disc
@@ -1276,8 +1301,11 @@ fn place_same_serial<'a>(
         match (game.platform.as_deref(), game.verified_serials.as_slice()) {
             // Only files with no catalogue check: a checked file belongs to
             // its catalogue's grouping (or stays alone), never to this one.
+            // B21: also a checked file the catalogues placed nowhere whose
+            // every catalogue entry names one game. A file a linked
+            // catalogue placed is never here.
             (Some(platform), [serial])
-                if game.verified.is_empty()
+                if (game.verified.is_empty() || checked_identity(game).is_some())
                     && !matches!(
                         reason,
                         Alone::NoPlatform | Alone::ArcadeNotAudited | Alone::ArcadeNotAGame
@@ -1299,9 +1327,32 @@ fn place_same_serial<'a>(
             left.extend(files);
             continue;
         }
+        // A shared serial alone never groups checked files: their catalogue
+        // entries must also name one game. When they do not, every checked
+        // file stays on its own.
+        let titles: BTreeSet<String> = files
+            .iter()
+            .filter_map(|(game, _)| checked_identity(game).map(|(title, _)| title))
+            .collect();
+        if titles.len() > 1 {
+            let (checked, unchecked): (Vec<_>, Vec<_>) = files
+                .into_iter()
+                .partition(|(game, _)| !game.verified.is_empty());
+            left.extend(checked);
+            files = unchecked;
+            if files.len() < 2 {
+                left.extend(files);
+                continue;
+            }
+        }
         // A file that is there describes the group; a missing one only joins.
         files.sort_by_key(|(game, _)| (game.missing, game.virtual_path, game.path.clone()));
-        let title = edition_tokens(&files[0].0.file_stem).title;
+        // A checked file's catalogue title names the group; else a file name.
+        let title = files
+            .iter()
+            .find_map(|(game, _)| checked_identity(game))
+            .map(|(_, entry)| edition_tokens(&entry.game_name).title)
+            .unwrap_or_else(|| edition_tokens(&files[0].0.file_stem).title);
         let mut draft = Draft {
             kind: WorkKind::SameSerial,
             platform: platform.clone(),
@@ -1310,8 +1361,39 @@ fn place_same_serial<'a>(
             placed: Vec::new(),
             alone: Alone::OnlyEdition,
             revision_unverified: false,
+            completeness_unknown: false,
         };
         for (game, _) in files {
+            // A checked file: its catalogue entry is its edition, so another
+            // region, revision or edition stays a choice of its own, and
+            // copies of one entry are copies.
+            if let Some((_, entry)) = checked_identity(game) {
+                let tokens = edition_tokens(&entry.game_name);
+                let edition = ["c", entry.source_id.as_str(), entry.game_name.as_str()]
+                    .into_iter()
+                    .chain(game.release_qualifiers.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\u{0}");
+                draft.placed.push(Placed {
+                    input: game,
+                    part: edition.clone(),
+                    edition,
+                    display: tokens.edition_key.clone(),
+                    tokens,
+                    evidence: FileEvidence::Verified,
+                    complete: true,
+                    runs: None,
+                    disc_total: None,
+                    is_parent: false,
+                    bad_dump: false,
+                    content: entry
+                        .sha1
+                        .as_deref()
+                        .map(|sha1| format!("sha1:{}", sha1.to_ascii_lowercase())),
+                });
+                continue;
+            }
+            draft.completeness_unknown = true;
             let tokens = edition_tokens(&game.file_stem);
             // One serial is shared by every revision of a release, so a
             // serial alone never makes two files one version. Files whose
@@ -1406,6 +1488,7 @@ fn assemble(draft: Draft<'_>, preferences: ElectionPreferences) -> Work {
         },
         chosen: None,
         revision_unverified: draft.revision_unverified,
+        completeness_unknown: draft.completeness_unknown,
     }
 }
 
