@@ -1177,7 +1177,7 @@ fn a_disk_copied_again_leaves_no_progress_behind() {
         &g.folders,
         &game,
         "Commodore 64",
-        &[game.clone()],
+        std::slice::from_ref(&game),
         &|_| Vec::new(),
         true,
         &|_| Ok(Vec::new()),

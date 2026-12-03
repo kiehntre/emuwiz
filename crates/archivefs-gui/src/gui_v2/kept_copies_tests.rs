@@ -134,7 +134,7 @@ fn found_disk(name: &str, found_by: kept_copies::FoundBy, offered: bool) -> Foun
 /// preview names every file and the game it would join.
 #[test]
 fn disks_found_beside_a_game_are_listed_with_why_and_name_only_ones_need_a_tick() {
-    assert!(OFFER_DISKS_FOUND_BY_NAME);
+    const { assert!(OFFER_DISKS_FOUND_BY_NAME) };
     let verified = kept_copies::FoundBy::Dat {
         game: "Trinity (1986)(Infocom)".into(),
         catalogue: "tosec-c64".into(),
