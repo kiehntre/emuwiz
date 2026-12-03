@@ -775,6 +775,7 @@ impl Search {
             | Command::Saved
             | Command::Apply(_)
             | Command::Release(_)
+            | Command::ReleaseRestore { .. }
             | Command::Rename { .. }
             | Command::Delete(_)
             | Command::Export { .. }
