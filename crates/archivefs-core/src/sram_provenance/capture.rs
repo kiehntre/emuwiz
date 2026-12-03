@@ -389,12 +389,16 @@ impl Prepared {
             }
             let t = transcript?;
             if !t.complete() {
-                if made_before_tracking(&t, &self.eligible, &self.claimed) {
+                if made_before_tracking(&t, &self.claimed) {
                     return Err(super::SAVE_MADE_BEFORE_TRACKING.into());
                 }
-                return Err(t
-                    .reason
-                    .unwrap_or_else(|| "Incomplete native observer lifecycle".into()));
+                return Err(t.reason.clone().unwrap_or_else(|| {
+                    if t.unrecorded().is_empty() {
+                        "Incomplete native observer lifecycle".into()
+                    } else {
+                        protocol::UNRECORDED_OPEN.into()
+                    }
+                }));
             }
             for artifact in t.artifacts.into_values() {
                 if self.before.contains(&artifact.path)
@@ -685,21 +689,13 @@ pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
 /// Owner 2026-12-03: the only thing wrong was that the game read a save no
 /// record names at all, for any game: a save made before tracking. An
 /// expected limitation, said once per game, not a failure each session. A
-/// recorded save that changed, or one recorded for another game, is not
-/// this and stays a failure.
-pub(super) fn made_before_tracking(
-    t: &protocol::Transcript,
-    eligible: &BTreeMap<PathBuf, SramOrigin>,
-    claimed: &BTreeSet<PathBuf>,
-) -> bool {
-    let unrecorded: Vec<_> = t
-        .read_paths()
-        .iter()
-        .filter(|p| !eligible.contains_key(*p))
-        .collect();
-    t.reason.as_deref() == Some(protocol::UNRECORDED_OPEN)
-        && !unrecorded.is_empty()
-        && unrecorded.iter().all(|p| !claimed.contains(*p))
+/// recorded save that changed, one recorded for another game, or any other
+/// problem anywhere in the session is not this and stays a failure (Codex on
+/// #728: the whole session is observed before deciding).
+pub(super) fn made_before_tracking(t: &protocol::Transcript, claimed: &BTreeSet<PathBuf>) -> bool {
+    !t.unrecorded().is_empty()
+        && t.complete_but_unrecorded()
+        && t.unrecorded().iter().all(|p| !claimed.contains(p))
 }
 
 /// Why a finished session recorded no origin. For Play with cheats it says

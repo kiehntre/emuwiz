@@ -416,7 +416,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "No saves found yet",
                 "Set up an emulator before EmuWiz can find its saves.",
             )
-        } else if inventory.warnings.is_empty() {
+        } else if split_cheat_tracking(&inventory.warnings).1.is_empty() {
             (
                 "No saves found yet",
                 "EmuWiz looks for game saves, memory cards and savestates in the configured emulator locations. None were found yet; inspection never changes them.",
@@ -645,10 +645,13 @@ fn cheat_tracking_notices(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>)
     {
         for key in in_scope {
             app.saves_states.cheat_tracking_dismissed.remove(&key);
+            // Codex on #728: saved like every other preference change.
+            app.preferences_dirty = Some(std::time::Instant::now());
         }
     }
     if let Some(key) = dismiss {
         app.saves_states.cheat_tracking_dismissed.insert(key);
+        app.preferences_dirty = Some(std::time::Instant::now());
     }
 }
 
@@ -656,10 +659,12 @@ fn cheat_tracking_notices(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>)
 /// could not be verified (shown in view) and everything else (save locations
 /// that could not be fully checked, shown under the details).
 pub(super) fn split_cheat_tracking(warnings: &[String]) -> (Vec<String>, Vec<String>) {
-    warnings
-        .iter()
-        .cloned()
-        .partition(|w| w.contains(archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED))
+    warnings.iter().cloned().partition(|w| {
+        // Codex on #728: a save made before tracking has its own note and
+        // is never a save-location warning.
+        w.contains(archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED)
+            || w.contains(archivefs_core::sram_provenance::CHEAT_TRACKING_BEFORE_TRACKING)
+    })
 }
 
 /// A serial-matched card save is shown, never acted on from the game page.
@@ -1179,8 +1184,17 @@ mod tests {
         let location = "Cannot read /saves/elsewhere".to_string();
         let (notices, others) = super::split_cheat_tracking(&[failed.clone(), location.clone()]);
         assert_eq!(notices, vec![failed]);
-        assert_eq!(others, vec![location]);
+        assert_eq!(others, vec![location.clone()]);
         assert!(super::split_cheat_tracking(&[]).0.is_empty());
+        // Codex on #728: a save made before tracking is never shown as a
+        // save location that could not be checked.
+        let before = format!(
+            "SRAM session 4c1d: {}",
+            archivefs_core::sram_provenance::CHEAT_TRACKING_BEFORE_TRACKING
+        );
+        let (notices, others) = super::split_cheat_tracking(&[before.clone(), location.clone()]);
+        assert_eq!(notices, vec![before]);
+        assert_eq!(others, vec![location.clone()]);
         // The notice never calls the saves cheat-free or made with cheats.
         assert!(super::CHEAT_TRACKING_NOTICE.contains("not marked as made with cheats"));
         assert!(super::CHEAT_TRACKING_NOTICE.contains("not treated as cheat-free"));
