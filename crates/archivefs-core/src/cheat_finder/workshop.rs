@@ -259,6 +259,9 @@ trait CheatSteps {
     fn undo_last(&mut self) -> Result<Reply, String>;
     /// Stop holding `address`, when it is held.
     fn release(&mut self, address: u32) -> Result<(), String>;
+    /// Put `address` back to its value from before this session's first
+    /// change: the same checked write as `restore <address>`.
+    fn put_original(&mut self, address: u32, value: Value) -> Result<Reply, String>;
     /// Why changing values stopped, when it has.
     fn stopped(&self) -> Option<String>;
     fn order(&self) -> Order;
@@ -312,6 +315,24 @@ impl CheatSteps for Live<'_> {
         }
         Ok(())
     }
+    fn put_original(&mut self, address: u32, value: Value) -> Result<Reply, String> {
+        match self.w.write(
+            self.s,
+            address,
+            value,
+            WriteKind::Restore,
+            SessionState::Active,
+        ) {
+            Ok(_) => ok("restored".into(), json!({"written": true})),
+            Err(why) => {
+                let mut r = refused("release-restore", &why)?;
+                if self.w.stopped.is_some() {
+                    r.json["stopped"] = json!(true);
+                }
+                Ok(r)
+            }
+        }
+    }
     fn stopped(&self) -> Option<String> {
         self.w.stopped.clone()
     }
@@ -333,6 +354,19 @@ fn run_cheat_in_play(
     freeze: bool,
     event: &str,
 ) -> Result<Reply, String> {
+    paused_for(steps, event, |s| {
+        run_cheat(s, name, first, values, freeze, event)
+    })
+}
+
+/// Runs `f` with the game paused: a running game is paused for the moment
+/// it takes and resumed after, whatever `f` answered; a game the player
+/// paused stays paused; if it cannot be paused, `f` never runs.
+fn paused_for<S: CheatSteps>(
+    steps: &mut S,
+    event: &str,
+    f: impl FnOnce(&mut S) -> Result<Reply, String>,
+) -> Result<Reply, String> {
     let was_paused = match steps.paused() {
         Ok(p) => p,
         Err(e) => {
@@ -351,7 +385,7 @@ fn run_cheat_in_play(
             );
         }
     }
-    let result = run_cheat(steps, name, first, values, freeze, event);
+    let result = f(steps);
     if was_paused {
         return result;
     }
@@ -456,6 +490,157 @@ fn run_cheat(
         json!({"event": event, "written": true, "held": freeze,
                "address": format!("{first:#06x}"), "changes": values.len()}),
     )
+}
+
+/// One place of a cheat being disabled with its original value put back.
+#[derive(Debug, Clone, Copy)]
+struct Back {
+    address: u32,
+    /// The cheat's own value there.
+    cheat: Value,
+    /// The value from before this session's first change.
+    original: Value,
+    held: bool,
+}
+
+/// "Disable and restore original values" (owner 2026-12-02), the game
+/// paused: every place is read first; unless `discard` was given, a place
+/// the game changed since the cheat set it is refused with a warning (the
+/// original may discard progress; nothing estimates what was earned). Then
+/// each place is released and put back, all or nothing: if one fails, the
+/// failed place and each restored one go back to what they held (a held
+/// place held again at the cheat's value) and the cheat stays on.
+fn restore_cheat(
+    steps: &mut impl CheatSteps,
+    name: &str,
+    places: &[Back],
+    discard: bool,
+) -> Result<Reply, String> {
+    const EV: &str = "release-restore";
+    if let Err(why) = steps.ready() {
+        return refused(EV, &why);
+    }
+    let mut now = Vec::with_capacity(places.len());
+    for p in places {
+        match steps.read(p.address, p.cheat.width() as usize) {
+            Some(b) => now.push(b),
+            None => {
+                return refused(EV, &format!("{:#06x} could not be read", p.address));
+            }
+        }
+    }
+    let changed: Vec<String> = places
+        .iter()
+        .zip(&now)
+        .filter(|(p, b)| **b != p.cheat.bytes())
+        .map(|(p, b)| format!("{:#06x} (now {})", p.address, shown(steps.order(), b)))
+        .collect();
+    if !discard && !changed.is_empty() {
+        return refused(
+            EV,
+            &format!(
+                "the game changed {} since \"{name}\" set it; putting back the value from \
+                 before this session's first change may discard progress made since. To \
+                 restore anyway, confirm with: release <n> restore discard",
+                changed.join(", ")
+            ),
+        );
+    }
+    let mut done: Vec<usize> = Vec::new();
+    for (i, p) in places.iter().enumerate() {
+        let released = if p.held {
+            steps.release(p.address)
+        } else {
+            Ok(())
+        };
+        let r = match released {
+            Err(why) => refused(EV, &why)?,
+            Ok(()) => match steps.put_original(p.address, p.original) {
+                Ok(r) => r,
+                Err(why) => refused(EV, &why)?,
+            },
+        };
+        if r.json["written"] == true {
+            done.push(i);
+            continue;
+        }
+        let stopped = r.json.get("stopped").cloned();
+        let back = reapply(steps, places, &now, &done, i);
+        let text = format!(
+            "\"{name}\" was not disabled: putting back {} of {} ({:#06x}) failed: {} {}",
+            i + 1,
+            places.len(),
+            p.address,
+            r.text,
+            match &back {
+                Ok(()) => "The cheat is still on: every place holds what it held before, read \
+                           back."
+                    .to_string(),
+                Err(why) => format!(
+                    "Not every place could be put back as it was ({why}). The changes stay \
+                     in this session's game, a scratch copy, until it closes; your real saves \
+                     are not touched."
+                ),
+            }
+        );
+        let mut j = json!({"event": EV, "written": false,
+                           "refused": format!("place {} of {} failed", i + 1, places.len()),
+                           "cheat_kept": back.is_ok()});
+        if let Some(s) = stopped {
+            j["stopped"] = s;
+        }
+        return ok(text, j);
+    }
+    let list: Vec<String> = places
+        .iter()
+        .map(|p| format!("{:#06x} to {}", p.address, number(&p.original)))
+        .collect();
+    ok(
+        format!(
+            "Disabled \"{name}\" and put back the original values, each read back: {}.{}",
+            list.join(", "),
+            if changed.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " As confirmed, this discarded what the game had changed at {}.",
+                    changed.join(", ")
+                )
+            }
+        ),
+        json!({"event": EV, "written": true, "restored": places.len(),
+               "places": places.iter().map(|p| format!("{:#06x}", p.address)).collect::<Vec<_>>(),
+               "discarded": changed.len()}),
+    )
+}
+
+/// The take-back of [`restore_cheat`]: the failed place first, then each
+/// restored one, newest first, back to what it held just before (a held
+/// place held again at the cheat's value).
+fn reapply(
+    steps: &mut impl CheatSteps,
+    places: &[Back],
+    now: &[Vec<u8>],
+    done: &[usize],
+    failed: usize,
+) -> Result<(), String> {
+    for &i in std::iter::once(&failed).chain(done.iter().rev()) {
+        if let Some(why) = steps.stopped() {
+            return Err(format!("changing values stopped: {why}"));
+        }
+        let p = &places[i];
+        let v = if p.held {
+            p.cheat
+        } else {
+            value_of(steps.order(), &now[i])
+                .ok_or_else(|| format!("{:#06x}: the earlier value has an odd size", p.address))?
+        };
+        let r = steps.put(p.address, v, p.held, "take-back")?;
+        if r.json["written"] != true {
+            return Err(r.text);
+        }
+    }
+    Ok(())
 }
 
 /// The take-back of [`run_cheat`]: the failed change first, then each made
@@ -709,6 +894,7 @@ impl Workshop {
                 | Command::Saved
                 | Command::Apply(_)
                 | Command::Release(_)
+                | Command::ReleaseRestore { .. }
                 | Command::Rename { .. }
                 | Command::Delete(_)
                 | Command::Export { .. }
@@ -751,6 +937,7 @@ impl Workshop {
                 Command::Saved
                     | Command::Apply(_)
                     | Command::Release(_)
+                    | Command::ReleaseRestore { .. }
                     | Command::ApplyPicked
                     | Command::Reverify(_)
             ) {
@@ -855,6 +1042,9 @@ impl Workshop {
             Command::Saved => self.saved(),
             Command::Apply(n) => self.apply(session, n),
             Command::Release(n) => self.release(session, n),
+            Command::ReleaseRestore { which, discard } => {
+                self.release_restore(session, which, discard)
+            }
             Command::Rename { which, name } => self.rename(which, name),
             Command::Delete(n) => self.delete(n),
             Command::Export { which, path } => self.export(which, path.as_path()),
@@ -1233,7 +1423,7 @@ impl Workshop {
         // saved freeze works from the start (codex P2 on #598).
         let needs = session.needs_first_write();
         let paused = if needs { self.ready(session) } else { Ok(()) };
-        match prove_first(needs, paused, || {
+        let proved = match prove_first(needs, paused, || {
             self.write(
                 session,
                 address,
@@ -1244,13 +1434,26 @@ impl Workshop {
         }) {
             Ok(Some(before)) => {
                 self.originals.entry(address).or_insert(Original {
-                    bytes: before,
+                    bytes: before.clone(),
                     at: SystemTime::now(),
                 });
+                Some(before)
             }
-            Ok(None) => {}
+            Ok(None) => None,
             Err(why) => return refused(event, &why),
-        }
+        };
+        // What the place held just before this freeze (shown as "it was";
+        // the original is the value before this session's first change,
+        // which differs once the place was changed before): what the
+        // proving write found, or else read now.
+        let before = proved.or_else(|| {
+            session
+                .backend()
+                .read(u64::from(address), value.width() as usize)
+                .ok()
+                .map(|r| r.bytes)
+                .filter(|b| b.len() == value.width() as usize)
+        });
         if let Err(r) = session.hold(address, value) {
             return refused(event, &r.0);
         }
@@ -1263,7 +1466,7 @@ impl Workshop {
                 corrected: 0,
             },
         );
-        let before = self.original_bytes(address);
+        let before = before.or_else(|| self.original_bytes(address));
         if let Err(why) = self.tick_now(session) {
             let stopped = self.stopped.is_some();
             return ok(
@@ -1385,7 +1588,7 @@ impl Workshop {
     /// Anything but a clean write releases every held place.
     fn tick_now(&mut self, session: &mut FinderSession) -> Result<(), String> {
         self.last_tick = Some(Instant::now());
-        for (h, out) in session.freeze_tick(BATCH_TIMEOUT) {
+        for (h, out) in session.freeze_tick(BATCH_TIMEOUT, Some(self.order)) {
             match self.outcome(h.address, h.value, WriteKind::FreezeTick, out) {
                 Ok(before) => {
                     self.originals.entry(h.address).or_insert(Original {
@@ -2216,6 +2419,143 @@ impl Workshop {
         let mut reply = self.release_cheat(session, &c)?;
         reply.json["name"] = json!(c.name);
         Ok(reply)
+    }
+
+    /// `release <n> restore [discard]`: disables saved cheat n and puts its
+    /// original values back (owner 2026-12-02; plain `release` stays the
+    /// default and writes nothing back).
+    fn release_restore(
+        &mut self,
+        session: &mut FinderSession,
+        which: Which,
+        discard: bool,
+    ) -> Result<Reply, String> {
+        let (_, _, c) = match self.one_saved("release-restore", which) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let mut reply = self.restore_cheat(session, &c, discard)?;
+        reply.json["name"] = json!(c.name);
+        Ok(reply)
+    }
+
+    /// CALIBURN: "Disable and restore original values" for `c` (live
+    /// controls call this). Checked first: changing values is on, every
+    /// place has a recorded original of the cheat's size, no other held
+    /// value overlaps, and a one-time cheat needs `discard`. Then
+    /// [`restore_cheat`] with the game paused for the moment.
+    pub(crate) fn restore_cheat(
+        &mut self,
+        session: &mut FinderSession,
+        c: &SavedCheat,
+        discard: bool,
+    ) -> Result<Reply, String> {
+        let places = match self.restore_plan(c, discard) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let mut live = Live {
+            w: self,
+            s: session,
+        };
+        let reply = paused_for(&mut live, "release-restore", |s| {
+            restore_cheat(s, &c.name, &places, discard)
+        })?;
+        if reply.json["written"] == true {
+            for p in &places {
+                self.originals.remove(&p.address);
+                self.undo.retain(|d| d.address != p.address);
+                self.last_set.remove(&p.address);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// The checks of [`Self::restore_cheat`] that need no game: the places,
+    /// or the refusal.
+    fn restore_plan(
+        &self,
+        c: &SavedCheat,
+        discard: bool,
+    ) -> Result<Vec<Back>, Result<Reply, String>> {
+        const EV: &str = "release-restore";
+        if let Some(why) = &self.stopped {
+            return Err(refused(EV, &format!("changing values stopped: {why}")));
+        }
+        if let Err(why) = &self.available {
+            return Err(refused(
+                EV,
+                &format!("changing values is not available in this session ({why})"),
+            ));
+        }
+        if c.profile != self.profile_id {
+            return Err(refused(EV, "that cheat was saved for another machine"));
+        }
+        if c.kind != KIND_FREEZE && !discard {
+            return Err(refused(
+                EV,
+                &format!(
+                    "\"{}\" changed its values once, and the game may have changed them since \
+                     (money earned, items used); putting back the values from before this \
+                     session's first change may discard that progress. To restore anyway, \
+                     confirm with: release <n> restore discard",
+                    c.name
+                ),
+            ));
+        }
+        let own = places_of(c);
+        let mut places = Vec::new();
+        for o in c.ops() {
+            let Some(cheat) = stored_value(&o.ty, o.value) else {
+                return Err(refused(
+                    EV,
+                    &format!("{:#06x}: type {} is not known", o.address, o.ty),
+                ));
+            };
+            let Some(original) = self.originals.get(&o.address) else {
+                return Err(refused(
+                    EV,
+                    &format!(
+                        "the value at {:#06x} from before this session's first change is not \
+                         known (it was not changed in this session, or was already put back)",
+                        o.address
+                    ),
+                ));
+            };
+            let Some(original) =
+                value_of(self.order, &original.bytes).filter(|v| v.width() == cheat.width())
+            else {
+                return Err(refused(
+                    EV,
+                    &format!(
+                        "{:#06x}: the recorded original has another size than the cheat's change",
+                        o.address
+                    ),
+                ));
+            };
+            let end = u64::from(o.address) + u64::from(cheat.width());
+            if let Some(a) = self.frozen.iter().find_map(|(&a, f)| {
+                let a_end = u64::from(a) + u64::from(f.value.width());
+                (!own.contains(&a) && u64::from(a) < end && u64::from(o.address) < a_end)
+                    .then_some(a)
+            }) {
+                return Err(refused(
+                    EV,
+                    &format!(
+                        "{:#06x} overlaps {a:#06x}, held by another cheat or freeze: release \
+                         that first",
+                        o.address
+                    ),
+                ));
+            }
+            places.push(Back {
+                address: o.address,
+                cheat,
+                original,
+                held: self.frozen.contains_key(&o.address),
+            });
+        }
+        Ok(places)
     }
 
     /// CALIBURN: releases every held value of `c` together (the shared
@@ -3319,73 +3659,40 @@ impl Workshop {
         )
     }
 
-    /// R5 step 3, at Stop: puts back every original, paused, through the
-    /// full write path in the `Restoring` state; the first failure stops the
-    /// rest. `None` when nothing was changed. Never when the game has ended.
-    pub fn restore_all(&mut self, session: &mut FinderSession) -> Option<String> {
+    /// At close (owner 2026-12-02, restoration policy): every held value
+    /// is released and nothing is written back. One-time changes and what
+    /// the game did since stay as they are: progress made after a cheat is
+    /// never undone automatically (explicit `release <n> restore` remains).
+    /// A Cheat Finder session is an isolated, disposable test session: its
+    /// game copy, saves and states live in its scratch folder, which is
+    /// removed at close; the real game, saves and RetroArch config are never
+    /// opened for writing. `None` when nothing was changed or held.
+    pub fn release_at_close(&mut self, session: &mut FinderSession) -> Option<String> {
         // R5 step 1 / §5.3: stop holding first. Ticks run only between
         // commands on this same thread, so none is in flight here: once
         // released, nothing more is written for a held value.
         let released = session.release_all();
         self.frozen.clear();
-        let put_back = self.restore_originals(session);
-        match (released, put_back) {
-            (0, p) => p,
-            (n, None) => Some(format!("Stopped holding {n} values.")),
-            (n, Some(p)) => Some(format!("Stopped holding {n} values. {p}")),
-        }
+        close_notice(released, self.originals.len())
     }
+}
 
-    fn restore_originals(&mut self, session: &mut FinderSession) -> Option<String> {
-        if self.originals.is_empty() {
-            return None;
-        }
-        if self.stopped.is_some() {
-            return Some("Changed values were not put back: changing values was off.".into());
-        }
-        if session.child_exited() {
-            return Some("Changed values were not put back: the game had ended.".into());
-        }
-        let backend = session.backend();
-        let paused = backend.pause().is_ok() && matches!(backend.is_paused(), Ok(true));
-        if !paused {
-            return Some(
-                "Changed values were not put back: the pause could not be confirmed.".into(),
-            );
-        }
-        let mut done = 0;
-        let originals: Vec<(u32, Original)> = self
-            .originals
-            .iter()
-            .map(|(a, o)| (*a, o.clone()))
-            .collect();
-        for (address, o) in &originals {
-            let Some(value) = value_of(self.order, &o.bytes) else {
-                continue;
-            };
-            match self.write(
-                session,
-                *address,
-                value,
-                WriteKind::Restore,
-                SessionState::Restoring,
-            ) {
-                Ok(_) => {
-                    self.originals.remove(address);
-                    done += 1;
-                }
-                Err(why) => {
-                    return Some(format!(
-                        "Put back {done} of {} changed values, then stopped: {why}",
-                        originals.len()
-                    ));
-                }
-            }
-        }
-        Some(format!(
-            "Put back all {done} changed values before closing."
-        ))
+/// What closing says after releasing `released` holds with `changed`
+/// places changed this session; `None` when there was nothing.
+fn close_notice(released: usize, changed: usize) -> Option<String> {
+    if released == 0 && changed == 0 {
+        return None;
     }
+    let held = match released {
+        0 => String::new(),
+        1 => "Stopped holding 1 value. ".into(),
+        n => format!("Stopped holding {n} values. "),
+    };
+    Some(format!(
+        "{held}Values changed in this session were left as they are (nothing is put back at \
+         close, so no progress is undone). This was an isolated test session: its game copy \
+         and saves are discarded now; your real game and saves were never touched."
+    ))
 }
 
 /// Before holding in a fresh CORE_RAM session (`needs`): the same value set
@@ -4283,6 +4590,15 @@ mod tests {
             }
             Ok(())
         }
+        fn put_original(&mut self, a: u32, v: Value) -> Result<Reply, String> {
+            self.log.push(format!("original {a}"));
+            if self.refuse_at == Some(a) {
+                return refused("release-restore", "refused before sending");
+            }
+            let b = v.bytes();
+            self.memory[a as usize..a as usize + b.len()].copy_from_slice(&b);
+            ok("ok".into(), json!({"written": true}))
+        }
         fn stopped(&self) -> Option<String> {
             self.stopped.clone()
         }
@@ -4309,6 +4625,216 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    /// Owner 2026-12-02: closing releases holds and writes nothing back,
+    /// and says the session was a disposable test session.
+    #[test]
+    fn closing_puts_nothing_back_and_says_the_session_was_disposable() {
+        assert_eq!(close_notice(0, 0), None);
+        let n = close_notice(2, 3).unwrap();
+        assert!(n.starts_with("Stopped holding 2 values."), "{n}");
+        assert!(
+            n.contains("left as they are") && n.contains("no progress is undone"),
+            "{n}"
+        );
+        assert!(
+            n.contains("isolated test session") && n.contains("never touched"),
+            "{n}"
+        );
+        assert!(!n.contains("Put back"), "{n}");
+        let once = close_notice(0, 1).unwrap();
+        assert!(once.starts_with("Values changed"), "{once}");
+    }
+
+    /// Two held places of one cheat: 4 (u8, original 4) and 8 (u16, original
+    /// 0x0809), held now at 0x63 and 0x03E7.
+    fn held_two(s: &mut Steps) -> Vec<Back> {
+        let big = |value| Value::U16 {
+            value,
+            order: Order::Big,
+        };
+        let places = vec![
+            Back {
+                address: 4,
+                cheat: Value::U8(0x63),
+                original: Value::U8(4),
+                held: true,
+            },
+            Back {
+                address: 8,
+                cheat: big(0x03E7),
+                original: big(0x0809),
+                held: true,
+            },
+        ];
+        for p in &places {
+            let b = p.cheat.bytes();
+            s.memory[p.address as usize..p.address as usize + b.len()].copy_from_slice(&b);
+            s.held.insert(p.address);
+        }
+        places
+    }
+
+    /// Owner 2026-12-02: "Disable and restore original values" releases and
+    /// puts back every place, pausing a running game for the moment.
+    #[test]
+    fn disable_and_restore_puts_every_original_back_and_resumes() {
+        let mut s = Steps::new();
+        let places = held_two(&mut s);
+        s.paused = false;
+        let r = paused_for(&mut s, "release-restore", |s| {
+            restore_cheat(s, "Lives", &places, false)
+        })
+        .unwrap();
+        assert_eq!(r.json["written"], true, "{}", r.text);
+        assert_eq!(r.json["restored"], 2);
+        assert_eq!((s.bytes(4, 1), s.bytes(8, 2)), (vec![4], vec![8, 9]));
+        assert!(s.held.is_empty());
+        assert_eq!(
+            s.log,
+            [
+                "pause",
+                "release 4",
+                "original 4",
+                "release 8",
+                "original 8",
+                "resume"
+            ]
+        );
+        assert!(!s.paused, "a running game runs on");
+    }
+
+    /// A value the game changed since the cheat set it is not restored
+    /// without the explicit confirmation; with it, it is, and said so.
+    #[test]
+    fn a_value_the_game_changed_needs_the_discard_confirmation() {
+        let mut s = Steps::new();
+        let places = held_two(&mut s);
+        s.memory[8] = 0x05; // the game changed the second place
+        let r = restore_cheat(&mut s, "Coins", &places, false).unwrap();
+        assert_eq!(r.json["written"], false);
+        assert!(r.text.contains("may discard progress"), "{}", r.text);
+        assert!(r.text.contains("release <n> restore discard"), "{}", r.text);
+        assert_eq!(s.bytes(4, 1), vec![0x63], "nothing was changed");
+        assert_eq!(s.held.len(), 2, "still held");
+        let r = restore_cheat(&mut s, "Coins", &places, true).unwrap();
+        assert_eq!(r.json["written"], true, "{}", r.text);
+        assert_eq!(r.json["discarded"], 1);
+        assert!(r.text.contains("discarded"), "{}", r.text);
+        assert_eq!((s.bytes(4, 1), s.bytes(8, 2)), (vec![4], vec![8, 9]));
+    }
+
+    /// All or nothing: the second put-back fails, so the first place is held
+    /// again at the cheat's value and the cheat stays on.
+    #[test]
+    fn a_failed_restore_puts_the_cheat_back_on() {
+        let mut s = Steps::new();
+        let places = held_two(&mut s);
+        s.refuse_at = Some(8);
+        let r = restore_cheat(&mut s, "Lives", &places, false).unwrap();
+        assert_eq!(r.json["written"], false, "{}", r.text);
+        assert_eq!(r.json["cheat_kept"], true, "{}", r.text);
+        assert!(r.text.contains("still on"), "{}", r.text);
+        assert_eq!(
+            (s.bytes(4, 1), s.bytes(8, 2)),
+            (vec![0x63], vec![0x03, 0xE7])
+        );
+        assert_eq!(s.held, BTreeSet::from([4, 8]), "both held again");
+    }
+
+    /// The checks before any write: one-time cheats need the confirmation,
+    /// an unknown original or another hold overlapping refuses, and plain
+    /// `release` stays a separate command that writes nothing back.
+    #[test]
+    fn restore_is_refused_without_an_original_or_over_another_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        w.available = Ok(());
+        let cheat = |kind: &str, more: Vec<cheat_store::Op>| SavedCheat {
+            id: SavedCheat::new_id().unwrap(),
+            name: "Lives".into(),
+            stage: Stage::BehaviourVerified,
+            evidence: String::new(),
+            profile: w.profile_id.into(),
+            region: String::new(),
+            address: 0x5000,
+            ty: "u8".into(),
+            value: 9,
+            kind: kind.into(),
+            enabled: false,
+            core_sha256: String::new(),
+            saved_at: 0,
+            carried: None,
+            also_verified: Vec::new(),
+            more,
+        };
+        let two = cheat(
+            KIND_FREEZE,
+            vec![cheat_store::Op {
+                address: 0x5010,
+                ty: "u8".into(),
+                value: 3,
+            }],
+        );
+        let refusal = |r: Result<Vec<Back>, Result<Reply, String>>| match r {
+            Err(reply) => reply.unwrap().text,
+            Ok(_) => panic!("not refused"),
+        };
+        // No original recorded at 0x5010.
+        w.originals.insert(
+            0x5000,
+            Original {
+                bytes: vec![1],
+                at: SystemTime::now(),
+            },
+        );
+        assert!(refusal(w.restore_plan(&two, false)).contains("0x5010 from before"));
+        w.originals.insert(
+            0x5010,
+            Original {
+                bytes: vec![2],
+                at: SystemTime::now(),
+            },
+        );
+        let held = |value| Frozen {
+            value,
+            since: Instant::now(),
+            ticks: 0,
+            corrected: 0,
+        };
+        w.frozen.insert(0x5000, held(Value::U8(9)));
+        let ok = w.restore_plan(&two, false).unwrap();
+        assert_eq!(
+            ok.iter().map(|b| (b.address, b.held)).collect::<Vec<_>>(),
+            [(0x5000, true), (0x5010, false)]
+        );
+        // Another hold overlapping 0x5010 (a u16 at 0x500F).
+        w.frozen.insert(
+            0x500F,
+            held(Value::U16 {
+                value: 1,
+                order: Order::Big,
+            }),
+        );
+        assert!(refusal(w.restore_plan(&two, false)).contains("held by another"));
+        w.frozen.remove(&0x500F);
+        // A one-time cheat needs the explicit confirmation.
+        let once = cheat(KIND_SET_ONCE, Vec::new());
+        assert!(refusal(w.restore_plan(&once, false)).contains("may discard that progress"));
+        assert!(w.restore_plan(&once, true).is_ok());
+        // An original of another size than the change is refused.
+        w.originals.insert(
+            0x5000,
+            Original {
+                bytes: vec![1, 2],
+                at: SystemTime::now(),
+            },
+        );
+        assert!(refusal(w.restore_plan(&once, true)).contains("another size"));
+        // Changing values stopped: refused.
+        w.stopped = Some("read-back mismatch".into());
+        assert!(refusal(w.restore_plan(&two, false)).contains("stopped"));
     }
 
     /// Codex review of #633: a held multi-line code whose first place
