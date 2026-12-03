@@ -759,7 +759,7 @@ fn transfer(
         }
     };
     let (from, to) = (from_system.name.as_str(), to_system.name.as_str());
-    let source = gamelists.join(&from).join("gamelist.xml");
+    let source = gamelists.join(from).join("gamelist.xml");
     if std::fs::symlink_metadata(&source).is_err() {
         return;
     }

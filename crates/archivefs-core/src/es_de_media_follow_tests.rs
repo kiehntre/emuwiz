@@ -99,7 +99,12 @@ fn occupied_names_and_gamelist_tags_are_left_alone() {
         &s.gamelists.join("snes/gamelist.xml"),
         b"<gameList><game><path>./Old.sfc</path><image>./media/screenshots/Old.png</image></game></gameList>",
     );
-    let plan = plan(&s.media, &s.gamelists, &[s.roms.clone()], &one(&old, &new));
+    let plan = plan(
+        &s.media,
+        &s.gamelists,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &new),
+    );
     assert!(plan.renames.is_empty(), "{plan:?}");
     assert_eq!(plan.refused.len(), 2);
     let reasons: Vec<&str> = plan.refused.iter().map(|(_, why)| why.as_str()).collect();
@@ -177,7 +182,7 @@ fn subfolders_are_kept_and_same_name_moves_nothing() {
     let report = apply(&plan(
         &s.media,
         &s.gamelists,
-        &[s.roms.clone()],
+        std::slice::from_ref(&s.roms),
         &one(&old, &new),
     ));
     assert_eq!(report.items, 1);
@@ -187,7 +192,7 @@ fn subfolders_are_kept_and_same_name_moves_nothing() {
     let same = plan(
         &s.media,
         &s.gamelists,
-        &[s.roms.clone()],
+        std::slice::from_ref(&s.roms),
         &one(&s.roms.join("snes/Same.sfc"), &s.roms.join("snes/Same.smc")),
     );
     assert_eq!(same, MediaPlan::default());
@@ -359,7 +364,12 @@ fn a_gamelist_naming_the_file_with_an_entity_is_seen() {
         &s.gamelists.join("snes/gamelist.xml"),
         b"<gameList><game><path>./Old &amp; Fun.sfc</path><image>./media/covers/Old &amp; Fun.png</image></game></gameList>",
     );
-    let plan = plan(&s.media, &s.gamelists, &[s.roms.clone()], &one(&old, &new));
+    let plan = plan(
+        &s.media,
+        &s.gamelists,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &new),
+    );
     assert!(plan.renames.is_empty(), "{plan:?}");
     assert!(plan.refused[0].1.contains("gamelist names this file"));
 }
@@ -375,7 +385,12 @@ fn a_game_already_named_like_the_new_name_blocks_the_rename() {
     put(&new, b"rom");
     put(&s.roms.join("snes/New.smc"), b"other rom");
     put(&s.media.join("snes/covers/Old.png"), b"c");
-    let plan = plan(&s.media, &s.gamelists, &[s.roms.clone()], &one(&old, &new));
+    let plan = plan(
+        &s.media,
+        &s.gamelists,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &new),
+    );
     assert!(plan.renames.is_empty(), "{plan:?}");
     assert!(plan.refused[0].1.contains("already has the new name"));
 }
