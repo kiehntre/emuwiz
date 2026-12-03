@@ -108,6 +108,51 @@ fn mega_drive_words_are_put_in_the_machines_order() {
     assert_eq!(seen.lock().unwrap().overruns, 0);
 }
 
+fn nintendo_64() -> MockRam {
+    MockRam {
+        system: "nintendo_64",
+        regions: vec![
+            (
+                "SYSTEM RAM",
+                (0..0x80_0000u32).map(|i| (i % 251) as u8).collect(),
+            ),
+            ("SRAM", vec![0; 0x4_8800]),
+        ],
+        ..MockRam::default()
+    }
+}
+
+#[test]
+fn nintendo_64_words_are_reversed_into_the_machines_order() {
+    let (mut b, _h, seen) = connect("nintendo-64-parallel-n64", nintendo_64()).unwrap();
+    assert_eq!(b.segments(), &[(0, 0x80_0000)]);
+    // RetroArch's bytes are 0 1 2 3 4 5 6 7: the machine sees 3 2 1 0 7 6 5 4.
+    for (at, n, want) in [
+        (0u64, 8usize, vec![3u8, 2, 1, 0, 7, 6, 5, 4]),
+        (1, 1, vec![2]),
+        // Unaligned, across a word boundary.
+        (2, 4, vec![1, 0, 7, 6]),
+        (3, 2, vec![0, 7]),
+    ] {
+        assert_eq!(b.read(at, n).unwrap().bytes, want, "{at} {n}");
+    }
+    // Every machine byte is RetroArch's byte at wire(address).
+    let n64 = binding("nintendo-64-parallel-n64").unwrap();
+    let raw = |o: u32| (o % 251) as u8;
+    for a in [0u64, 5, 0x33_B21D, 0x33_B21E, 0x7F_FFFC, 0x7F_FFFF] {
+        let w = n64.wire(a).unwrap();
+        assert_eq!(b.read(a, 1).unwrap().bytes, vec![raw(w)], "{a:#x}");
+    }
+    // Clipped at the end of the work memory, never into save RAM.
+    assert_eq!(
+        b.read(0x7F_FFFE, 8).unwrap().bytes,
+        vec![raw(0x7F_FFFD), raw(0x7F_FFFC)]
+    );
+    assert!(b.read(0x80_0000, 1).is_err());
+    assert_eq!(seen.lock().unwrap().overruns, 0);
+    assert!(seen.lock().unwrap().writes.is_empty());
+}
+
 #[test]
 fn only_the_proved_part_is_searched() {
     let pce = MockRam {
@@ -511,7 +556,9 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
     // Once a change arrived, the same value may be written again.
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
-    // Wider values are never written.
+    // CALIBURN: 16-bit values are written now, as one aligned run; a value
+    // the map refuses (here: not aligned) still sends nothing and keeps the
+    // lock open.
     let core = Core(true);
     let inputs = GateInputs {
         session: "s",
@@ -524,7 +571,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
     };
     let request = WriteRequest {
         session: "s".into(),
-        address: 0x7E_0010,
+        address: 0x7E_0011,
         value: Value::U16 {
             value: 1,
             order: crate::cheat_finder::write::Order::Little,
@@ -553,6 +600,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
         Duration::from_secs(1),
     );
     assert!(matches!(out, WriteOutcome::Refused(_)), "{out:?}");
+    assert!(r.lock.is_open());
 }
 
 #[test]

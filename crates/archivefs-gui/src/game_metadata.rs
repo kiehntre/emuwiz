@@ -253,9 +253,14 @@ pub(crate) struct GameMetadataFound {
 pub(crate) enum RommRecordMatch {
     /// RomM's record names this exact file.
     FilePath,
-    /// RomM keeps the game elsewhere; exactly one RomM game holds the
-    /// content this game was verified to have.
-    VerifiedContent,
+    /// RomM keeps the game elsewhere; found by the content this game was
+    /// verified to have. `among` is how many RomM games it was chosen among
+    /// (1 when only one); `platform_mismatch` when RomM files it under
+    /// another platform, so only its artwork and description are shown.
+    VerifiedContent {
+        among: usize,
+        platform_mismatch: bool,
+    },
 }
 
 /// One answer, bound to the path that asked for it - a reply for a path
@@ -376,9 +381,20 @@ fn should_send_lookup(in_flight: &Option<PathBuf>, path: &Path) -> bool {
     in_flight.as_deref() != Some(path)
 }
 
+/// Whether the focused game's information must be asked for: nothing
+/// answered for it yet, or the library was refreshed since the answer.
+pub(crate) fn needs_lookup(
+    answered: Option<&PathBuf>,
+    focused: Option<&PathBuf>,
+    library_refreshed: bool,
+) -> bool {
+    focused.is_some() && (answered != focused || library_refreshed)
+}
+
 /// RomM's record for this exact file first. Only when RomM has no record at
-/// this path, a verified game is looked up by its content, and only a single
-/// RomM game holding it is used: duplicates supply nothing.
+/// this path, a verified game is looked up by its content. Duplicates in
+/// RomM are used only when they agree on the game and its platform
+/// ([`archivefs_core::identity_source::romm::hash_match::RommHashMatch::preferred`]).
 fn lookup(
     cache: &IdentityCache,
     content: &mut Option<Option<RommVerifiedContent>>,
@@ -391,9 +407,15 @@ fn lookup(
     match content
         .as_mut()
         .and_then(|content| content.find(local_path).ok())
-        .and_then(|found| found.single_record())
+        .and_then(|found| found.record_to_show())
     {
-        Some(record) => found(record, RommRecordMatch::VerifiedContent),
+        Some(shown) => found(
+            shown.hit.record,
+            RommRecordMatch::VerifiedContent {
+                among: shown.among,
+                platform_mismatch: shown.platform_mismatch,
+            },
+        ),
         None => GameMetadataResult::NotFound,
     }
 }
@@ -533,5 +555,30 @@ mod tests {
             "once a reply arrives, a later request for the same path is a \
              fresh request, not a duplicate"
         );
+    }
+
+    // --- needs_lookup: answers belong to one library refresh ------------
+
+    #[test]
+    fn a_game_answered_in_this_library_is_not_asked_again() {
+        let game = PathBuf::from("/library/a.zip");
+        assert!(!needs_lookup(Some(&game), Some(&game), false));
+    }
+
+    #[test]
+    fn a_library_refresh_asks_again_for_the_same_game() {
+        // NotFound before verification must not outlive the refresh that
+        // follows the verification.
+        let game = PathBuf::from("/library/a.zip");
+        assert!(needs_lookup(Some(&game), Some(&game), true));
+    }
+
+    #[test]
+    fn another_focused_game_is_asked_for_and_no_focus_asks_nothing() {
+        let first = PathBuf::from("/library/a.zip");
+        let second = PathBuf::from("/library/b.zip");
+        assert!(needs_lookup(Some(&first), Some(&second), false));
+        assert!(needs_lookup(None, Some(&second), false));
+        assert!(!needs_lookup(Some(&first), None, true));
     }
 }

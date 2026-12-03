@@ -7,9 +7,11 @@
 //! ROM itself ([`crate::game_identity_view::GameIdentityView::lookup_hashes`]),
 //! and [`super::hash_match`] finds the RomM records holding that content.
 //!
-//! Only a game with a verified DAT match is looked up, and only exactly one
-//! RomM game is ever used. Several RomM games holding the same content are
-//! duplicates for a person to sort out; none of them is picked. A match is
+//! Only a game with a verified DAT match is looked up. When several RomM
+//! games hold the same content, one is used only if they agree on the game
+//! and are filed under the game's own platform
+//! ([`RommHashMatch::preferred`]); otherwise none is. A record filed under
+//! another platform is never used. A match is
 //! display enrichment only: it never verifies a game, never changes a
 //! platform and is never passed to a write as proof.
 //!
@@ -19,13 +21,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::dat::catalogue_selection::CatalogueRef;
 use crate::dat::configured_catalogues::{ConfiguredCatalogue, load_configured_catalogues_among};
 use crate::dat::library_identity_summary::DatVerificationState;
+use crate::dat::managed_sources::default_managed_dat_sources_config_path;
+use crate::dat::updates::{managed_dat_root, managed_dat_state_path};
 use crate::database::{ArchivePathLookup, Database};
 use crate::game_identity_view::GameIdentityView;
 use crate::identity_source::model::ExternalIdentityRecord;
 
-use super::hash_match::{RommHashKeys, RommHashMatch, RommLookupHashes};
+use super::hash_match::{
+    RommHashKeys, RommHashMatch, RommLookupHashes, RommPreferredRecord, RommShownRecord,
+};
 
 /// What the fallback found for one library file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,15 +42,31 @@ pub enum RommContentLookup<'a> {
     /// The game has no current verified DAT match to look up by.
     NotVerified,
     /// The game was looked up by its verified content.
-    Searched(RommHashMatch<'a>),
+    Searched {
+        found: RommHashMatch<'a>,
+        /// The game's verified DAT names, for
+        /// [`RommHashMatch::preferred`].
+        verified_titles: Vec<String>,
+    },
 }
 
 impl<'a> RommContentLookup<'a> {
-    /// The RomM record to use, only when exactly one RomM game holds the
-    /// content.
-    pub fn single_record(&self) -> Option<&'a ExternalIdentityRecord> {
+    /// What a display may use, duplicates taken into account
+    /// ([`RommHashMatch::preferred`]).
+    pub fn preferred(&self) -> RommPreferredRecord<'a> {
         match self {
-            Self::Searched(RommHashMatch::One(hit)) => Some(hit.record),
+            Self::Searched {
+                found,
+                verified_titles,
+            } => found.preferred(verified_titles),
+            Self::NotInLibrary | Self::NotVerified => RommPreferredRecord::None,
+        }
+    }
+
+    /// The record to show, with how it was chosen.
+    pub fn record_to_show(&self) -> Option<RommShownRecord<'a>> {
+        match self.preferred() {
+            RommPreferredRecord::Use(shown) => Some(shown),
             _ => None,
         }
     }
@@ -68,6 +91,10 @@ pub struct RommVerifiedContent {
     /// catalogue disabled, replaced or added changes this, not
     /// `data_version`.
     catalogue_stamp: Vec<FileStamp>,
+    /// Where EmuWiz-managed catalogues are configured and kept, read with
+    /// the local configuration; `None` without a local configuration (the
+    /// catalogues are then supplied by the caller).
+    managed: Option<ManagedCatalogueInputs>,
     /// Counts the times the library changed under this matcher.
     revision: u64,
 }
@@ -107,9 +134,13 @@ impl RommVerifiedContent {
             catalogues_read: HashSet::new(),
             data_version,
             catalogue_stamp: Vec::new(),
+            managed: None,
             revision: 0,
         })
         .map(|mut content| {
+            if content.dat_sources_config.is_some() {
+                content.managed = ManagedCatalogueInputs::default_locations();
+            }
             content.catalogue_stamp = content.catalogue_stamp_now();
             content
         })
@@ -134,22 +165,27 @@ impl RommVerifiedContent {
         Ok(self.revision)
     }
 
-    /// The configuration file and the catalogue files read so far, as they
-    /// are now.
+    /// Every file the catalogues were read from, as it is now: the local
+    /// and managed configurations, each catalogue file, and each managed
+    /// catalogue's state (which names its current snapshot, so an update
+    /// changes it even while the old snapshot file stays).
     fn catalogue_stamp_now(&self) -> Vec<FileStamp> {
-        let mut paths: Vec<&Path> = self
-            .dat_sources_config
-            .iter()
-            .map(PathBuf::as_path)
-            .collect();
-        paths.extend(
-            self.catalogues
-                .values()
-                .map(|catalogue| catalogue.path.as_path()),
-        );
+        let mut paths: Vec<PathBuf> = self.dat_sources_config.iter().cloned().collect();
+        if let Some(managed) = &self.managed {
+            paths.push(managed.config.clone());
+        }
+        for catalogue in self.catalogues.values() {
+            paths.push(catalogue.path.clone());
+            if let (Some(managed), CatalogueRef::ManagedCurrent { source_id, .. }) =
+                (&self.managed, &catalogue.reference)
+                && let Ok(state) = managed_dat_state_path(&managed.root, source_id)
+            {
+                paths.push(state);
+            }
+        }
         paths.sort_unstable();
         paths.dedup();
-        paths.into_iter().map(FileStamp::of).collect()
+        paths.iter().map(|path| FileStamp::of(path)).collect()
     }
 
     /// Looks one library file up by its verified content.
@@ -164,7 +200,7 @@ impl RommVerifiedContent {
         let Some(archive) = self.database.load_archive(archive_id)? else {
             return Ok(RommContentLookup::NotInLibrary);
         };
-        let verified_sources: HashSet<String> = self
+        let verified: Vec<_> = self
             .database
             .library_dat_identities_for_item(archive.id)?
             .into_iter()
@@ -174,22 +210,32 @@ impl RommVerifiedContent {
                     DatVerificationState::VerifiedSingleMatch { .. }
                 )
             })
-            .map(|row| row.source.source_id)
             .collect();
-        if verified_sources.is_empty() {
+        if verified.is_empty() {
             return Ok(RommContentLookup::NotVerified);
         }
+        let verified_sources: HashSet<String> = verified
+            .iter()
+            .map(|row| row.source.source_id.clone())
+            .collect();
         self.read_catalogues(&verified_sources);
 
         let view = GameIdentityView::load_with_lookup(&self.database, &archive, &self.catalogues)?;
         let Some(lookup) = view.lookup_hashes() else {
             return Ok(RommContentLookup::NotVerified);
         };
-        Ok(RommContentLookup::Searched(self.keys.find(
-            &self.records,
-            &RommLookupHashes::from_lookup(lookup),
-            archive.platform.as_deref(),
-        )))
+        let verified_titles: Vec<String> = verified
+            .into_iter()
+            .filter_map(|row| row.canonical.canonical_dat_name)
+            .collect();
+        Ok(RommContentLookup::Searched {
+            found: self.keys.find(
+                &self.records,
+                &RommLookupHashes::from_lookup(lookup),
+                archive.platform.as_deref(),
+            ),
+            verified_titles,
+        })
     }
 
     /// Reads the catalogues not read before, once each. A catalogue that is
@@ -206,6 +252,23 @@ impl RommVerifiedContent {
         }
         self.catalogues_read.extend(unread);
         self.catalogue_stamp = self.catalogue_stamp_now();
+    }
+}
+
+/// The managed catalogue configuration and the folder managed catalogues
+/// are kept in.
+#[derive(Debug, Clone)]
+struct ManagedCatalogueInputs {
+    config: PathBuf,
+    root: PathBuf,
+}
+
+impl ManagedCatalogueInputs {
+    fn default_locations() -> Option<Self> {
+        Some(Self {
+            config: default_managed_dat_sources_config_path().ok()?,
+            root: managed_dat_root().ok()?,
+        })
     }
 }
 

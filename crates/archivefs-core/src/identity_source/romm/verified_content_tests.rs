@@ -202,9 +202,14 @@ fn verified_game(records: Vec<ExternalIdentityRecord>, configured: bool) -> (Pat
 fn a_verified_game_finds_the_one_romm_game_holding_its_content() {
     let (path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], true);
     let found = matcher.content.find(&path).unwrap();
-    let record = found.single_record().expect("one RomM game");
-    assert_eq!(record.provider_game_id, "7");
-    let RommContentLookup::Searched(RommHashMatch::One(hit)) = found else {
+    let shown = found.record_to_show().expect("one RomM game");
+    assert_eq!(shown.hit.record.provider_game_id, "7");
+    assert!(!shown.platform_mismatch);
+    let RommContentLookup::Searched {
+        found: RommHashMatch::One(hit),
+        ..
+    } = found
+    else {
         panic!("expected one match, got {found:?}");
     };
     assert_eq!(
@@ -214,20 +219,39 @@ fn a_verified_game_finds_the_one_romm_game_holding_its_content() {
 }
 
 #[test]
-fn duplicates_in_romm_supply_no_record() {
+fn a_duplicate_under_another_platform_is_left_out() {
     let (path, mut matcher) = verified_game(
         vec![romm(7, "nes", SHA1_TEST), romm(8, "snes", SHA1_TEST)],
         true,
     );
     let found = matcher.content.find(&path).unwrap();
     assert!(
-        matches!(&found, RommContentLookup::Searched(RommHashMatch::Several(hits)) if hits.len() == 2),
+        matches!(&found, RommContentLookup::Searched { found: RommHashMatch::Several(hits), .. } if hits.len() == 2),
         "{found:?}"
     );
+    let shown = found.record_to_show().expect("the NES copy");
+    assert_eq!(shown.hit.record.provider_game_id, "7");
+    assert_eq!((shown.among, shown.platform_mismatch), (1, false));
+}
+
+#[test]
+fn only_a_wrong_platform_copy_with_the_verified_title_is_shown_flagged() {
+    let mut named = romm(8, "snes", SHA1_TEST);
+    named.title = Some("Game".into());
+    let (path, mut matcher) = verified_game(vec![named], true);
+    let shown = matcher
+        .content
+        .find(&path)
+        .unwrap()
+        .record_to_show()
+        .expect("shown by its verified title");
+    assert!(shown.platform_mismatch);
+
+    let (path, mut matcher) = verified_game(vec![romm(8, "snes", SHA1_TEST)], true);
     assert_eq!(
-        found.single_record(),
-        None,
-        "none of the duplicates is picked"
+        matcher.content.find(&path).unwrap().preferred(),
+        RommPreferredRecord::WrongPlatform,
+        "another title on the wrong platform is never used"
     );
 }
 
@@ -235,9 +259,16 @@ fn duplicates_in_romm_supply_no_record() {
 fn other_content_in_romm_is_no_match() {
     let other = "07e11eec7bfbdd63a92100e793ecf87071ba7f28";
     let (path, mut matcher) = verified_game(vec![romm(7, "nes", other)], true);
-    assert_eq!(
-        matcher.content.find(&path).unwrap(),
-        RommContentLookup::Searched(RommHashMatch::None)
+    let found = matcher.content.find(&path).unwrap();
+    assert!(
+        matches!(
+            &found,
+            RommContentLookup::Searched {
+                found: RommHashMatch::None,
+                ..
+            }
+        ),
+        "{found:?}"
     );
 }
 
@@ -306,9 +337,9 @@ fn a_game_verified_after_the_matcher_opened_is_found_once_the_library_changed() 
             .content
             .find(&path)
             .unwrap()
-            .single_record()
-            .map(|record| record.provider_game_id.as_str()),
-        Some("7")
+            .record_to_show()
+            .map(|shown| shown.hit.record.provider_game_id.clone()),
+        Some("7".to_string())
     );
 }
 
@@ -343,7 +374,7 @@ fn a_catalogue_replaced_after_it_was_read_is_read_again() {
             .content
             .find(&path)
             .unwrap()
-            .single_record()
+            .record_to_show()
             .is_some()
     );
     let before = matcher.content.revision().unwrap();
@@ -389,4 +420,72 @@ fn a_changed_catalogue_configuration_is_a_change() {
     // A catalogue disabled or enabled rewrites the configuration.
     std::fs::write(&config, b"# a source was disabled\n").unwrap();
     assert_ne!(content.revision().unwrap(), before);
+}
+
+/// A matcher whose managed catalogues are configured and kept in a
+/// temporary folder.
+fn with_managed(matcher: &mut Matcher) -> (PathBuf, PathBuf) {
+    let config = matcher.fixture.root.join("managed_dat_sources.toml");
+    std::fs::write(&config, b"# managed sources\n").unwrap();
+    let root = matcher.fixture.root.join("managed");
+    std::fs::create_dir_all(&root).unwrap();
+    matcher.content.managed = Some(ManagedCatalogueInputs {
+        config: config.clone(),
+        root: root.clone(),
+    });
+    matcher.content.catalogue_stamp = matcher.content.catalogue_stamp_now();
+    (config, root)
+}
+
+#[test]
+fn a_changed_managed_catalogue_configuration_is_a_change() {
+    let (_path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], true);
+    let (config, _root) = with_managed(&mut matcher);
+    let before = matcher.content.revision().unwrap();
+    assert_eq!(matcher.content.revision().unwrap(), before);
+
+    // A managed catalogue disabled or removed rewrites its configuration.
+    std::fs::write(&config, b"# a managed source was disabled\n").unwrap();
+    assert_ne!(matcher.content.revision().unwrap(), before);
+}
+
+#[test]
+fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
+    use crate::dat::updates::ManagedDatSourceId;
+
+    let (_path, mut matcher) = verified_game(vec![romm(7, "nes", SHA1_TEST)], false);
+    let (_config, root) = with_managed(&mut matcher);
+    let source_id = ManagedDatSourceId::fbneo();
+    let state = managed_dat_state_path(&root, &source_id).unwrap();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, b"{\"snapshot\":\"old\"}").unwrap();
+    let snapshot = root.join("old-snapshot.dat");
+    std::fs::write(&snapshot, b"<datafile/>").unwrap();
+    matcher.content.catalogues.insert(
+        SOURCE.into(),
+        ConfiguredCatalogue {
+            reference: CatalogueRef::ManagedCurrent {
+                source_id,
+                snapshot_sha256: "0ld".into(),
+            },
+            source_id: SOURCE.into(),
+            display_name: "FBNeo".into(),
+            path: snapshot,
+            kind: DatSourceKind::File,
+            sha256: Some(CATALOGUE_SHA256.into()),
+            revision: Some("v1".into()),
+        },
+    );
+    matcher.content.catalogues_read.insert(SOURCE.into());
+    matcher.content.catalogue_stamp = matcher.content.catalogue_stamp_now();
+    let before = matcher.content.revision().unwrap();
+
+    // The update writes a new snapshot beside the old one and points the
+    // state at it; the old snapshot file itself is untouched.
+    std::fs::write(&state, b"{\"snapshot\":\"newer\"}").unwrap();
+    assert_ne!(
+        matcher.content.revision().unwrap(),
+        before,
+        "the old snapshot is unchanged, the state is not"
+    );
 }
