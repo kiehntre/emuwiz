@@ -533,7 +533,7 @@ enum TitleMatch {
     /// One is the other plus a subtitle marked as one ("Street Fighter II"
     /// and "Street Fighter II: The World Warrior"). Also how a subtitled
     /// sequel looks ("The Legend of Zelda - Link's Awakening"), so it is
-    /// never enough for a strong suggestion.
+    /// only ever a check, confirmed one game at a time.
     Subtitle,
     /// Neither: a sequel number, a Roman numeral, another word or another
     /// title altogether ("Sonic the Hedgehog 2").
@@ -827,8 +827,9 @@ pub fn build(
         if let Some(group) = in_group {
             compared.extend(view.groups[group].members.iter().map(|m| m.entry));
         }
-        // A subtitle-only match can be a subtitled sequel: at most likely,
-        // so never in a batch unless the person includes likely ones.
+        // Anything short of the same title - a subtitle only (perhaps a
+        // subtitled sequel), or another title - is a check, confirmed one
+        // game at a time and never in a batch.
         let agreement = catalogue_agreement(&compared, &all);
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
@@ -844,7 +845,7 @@ pub fn build(
                 if members.is_empty() {
                     continue;
                 }
-                let tier = if agreement == TitleMatch::Differs {
+                let tier = if agreement != TitleMatch::Same {
                     Tier::Review
                 } else if agreement == TitleMatch::Same
                     && members.iter().all(checked)
@@ -868,7 +869,7 @@ pub fn build(
                 if systems.len() < 2 {
                     continue;
                 }
-                let tier = if agreement == TitleMatch::Differs {
+                let tier = if agreement != TitleMatch::Same {
                     Tier::Review
                 } else if agreement == TitleMatch::Same && members.iter().all(checked) {
                     Tier::Strong

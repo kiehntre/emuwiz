@@ -814,7 +814,7 @@ fn differing_catalogue_titles_are_checked_one_game_at_a_time() {
         .map(|s| (s.igdb.as_str(), s.tier))
         .collect();
     assert_eq!(tiers.get("2"), Some(&Tier::Strong), "spacing only");
-    assert_eq!(tiers.get("3"), Some(&Tier::Likely), "a subtitle only");
+    assert_eq!(tiers.get("3"), Some(&Tier::Review), "a subtitle only");
 
     // A confirmed group is offered a differently verified system only as a
     // check.
@@ -916,12 +916,13 @@ fn not_the_same_game_for_an_addition_leaves_the_group_alone() {
 
 /// A sequel is not a subtitle: "Sonic the Hedgehog 2" and "Sonic the
 /// Hedgehog" share a start but name different games, so a shared IGDB id
-/// from RomM is only a check. A marked subtitle matches, but only as likely,
-/// since it is also how a subtitled sequel looks ("The Legend of Zelda -
-/// Link's Awakening", "Star Wars: Rogue Squadron"): never in a batch unless
-/// likely ones are included, and always open to confirm one game at a time.
+/// from RomM is only a check. A title matching only up to a marked subtitle
+/// is a check too, since it is also how a subtitled sequel looks ("The
+/// Legend of Zelda - Link's Awakening", "Star Wars: Rogue Squadron"): never
+/// in a batch, even with likely ones included, and always open to confirm
+/// one game at a time.
 #[test]
-fn a_sequel_number_is_not_a_subtitle_and_a_subtitle_is_only_likely() {
+fn sequels_and_subtitle_only_matches_are_checked_one_game_at_a_time() {
     let lib = Library::new(&[
         (1, "Mega Drive", "Sonic the Hedgehog 2", true),
         (2, "Master System", "Sonic the Hedgehog", true),
@@ -972,9 +973,9 @@ fn a_sequel_number_is_not_a_subtitle_and_a_subtitle_is_only_likely() {
         view.suggestions
     );
     assert_eq!(tiers.get("2"), Some(&Tier::Review), "Final Fight");
-    assert_eq!(tiers.get("3"), Some(&Tier::Likely), "Zelda");
-    assert_eq!(tiers.get("4"), Some(&Tier::Likely), "Star Wars");
-    assert_eq!(tiers.get("5"), Some(&Tier::Likely), "Street Fighter II");
+    assert_eq!(tiers.get("3"), Some(&Tier::Review), "Zelda");
+    assert_eq!(tiers.get("4"), Some(&Tier::Review), "Star Wars");
+    assert_eq!(tiers.get("5"), Some(&Tier::Review), "Street Fighter II");
     assert_eq!(tiers.get("6"), Some(&Tier::Strong), "the same title");
     let batch = |include| -> Vec<&str> {
         batch_candidates(&view, include)
@@ -982,8 +983,6 @@ fn a_sequel_number_is_not_a_subtitle_and_a_subtitle_is_only_likely() {
             .map(|s| s.igdb.as_str())
             .collect()
     };
-    assert_eq!(batch(false), ["6"], "only the same title by default");
-    let mut with_likely = batch(true);
-    with_likely.sort();
-    assert_eq!(with_likely, ["3", "4", "5", "6"], "checks never");
+    assert_eq!(batch(false), ["6"], "only the same title");
+    assert_eq!(batch(true), ["6"], "not even with likely ones included");
 }
