@@ -1294,7 +1294,10 @@ pub(crate) struct CompactReadiness {
 pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) -> CompactReadiness {
     use ReadinessPresentationState as State;
     let reason = match summary.findings.first() {
-        Some(finding) => format!("{}. {}", finding.title, finding.why),
+        Some(finding) => match &finding.missing {
+            Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),
+            None => format!("{}. {}", finding.title, finding.why),
+        },
         None => summary.explanation.clone(),
     };
     let fix = summary
@@ -1561,6 +1564,9 @@ fn show_findings(ui: &mut egui::Ui, summary: &GameReadinessSummary) -> Option<Re
             ui.label(egui::RichText::new(format!("{}. {}", index + 1, finding.title)).strong());
         } else {
             ui.label(egui::RichText::new(finding.title).strong());
+        }
+        if let Some(missing) = &finding.missing {
+            ui.label(missing);
         }
         ui.label(finding.why);
         if index > 0

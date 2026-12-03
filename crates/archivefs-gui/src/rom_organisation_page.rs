@@ -151,6 +151,9 @@ pub(crate) struct RomOrganisationPageState {
     plan_page: usize,
     /// D2: the person ticked "also apply the changes the filter hides".
     include_hidden_rows: bool,
+    /// Which RetroArch playlists, ES-DE gamelists and RomM records list the
+    /// previewed games (read at Preview; display only).
+    external_listing: external::ExternalListing,
 }
 
 /// Result rows drawn per page. The rest of a large preview is never laid out.
@@ -299,6 +302,7 @@ impl RomOrganisationPageState {
             saved_checks: Default::default(),
             plan_page: 0,
             include_hidden_rows: false,
+            external_listing: Default::default(),
         }
     }
 }
@@ -951,6 +955,34 @@ impl RomOrganisationPageState {
             .suggested()
             .map(|entry| entry.source_path.to_string_lossy().into_owned())
             .collect();
+        // Which other libraries list these games, read only. A test build
+        // never reads the user's own playlists, gamelists or RomM records.
+        self.external_listing = Default::default();
+        if !cfg!(test)
+            && external_references_note(plan.mode).is_some()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            progress.phase(
+                "Checking RetroArch playlists, ES-DE and RomM",
+                "steps",
+                None,
+            );
+            progress.flush();
+            let games = plan
+                .suggested()
+                .map(|entry| entry.source_path.clone())
+                .collect();
+            self.external_listing = external::ExternalListing::read(
+                &games,
+                &home,
+                self.effective_root().as_deref(),
+                &RommTitles::new(load_romm_cache().as_ref()),
+                &stop,
+            );
+            if stop() {
+                return false;
+            }
+        }
         self.name_choices = name_choices;
         self.plan = Some(plan);
         self.error = None;
@@ -1399,6 +1431,19 @@ impl RomOrganisationPageState {
             &master_root,
         ) {
             Ok(outcome) => {
+                // RetroArch playlists follow what this Undo put back. Never
+                // part of the Undo: a playlist failure is only reported.
+                let playlists = {
+                    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                    follow::follow_in_home(
+                        home.as_deref(),
+                        &journal,
+                        &[transaction.transaction_id.as_str()],
+                        follow::FollowKind::Undo,
+                        &follow::undone_moves(&before, &transaction),
+                    )
+                };
                 let dirs = outcome.directories_removed.len();
                 // Complete only when the engine and the journal agree.
                 let fully = matches!(
@@ -1433,6 +1478,10 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
+                if let (Some(line), Some(message)) = (&playlists, self.result_message.as_mut()) {
+                    message.push(' ');
+                    message.push_str(line);
+                }
                 if fully {
                     self.last_rollback = Some(transaction);
                     self.plan = None;
@@ -2489,6 +2538,8 @@ impl NameResolver {
 pub(crate) struct RommTitles {
     by_path: std::collections::HashMap<PathBuf, (usize, String)>,
     by_provider: std::collections::HashMap<String, (usize, String)>,
+    /// Every record's EmuWiz and provider path, titled or not.
+    listed: std::collections::HashSet<PathBuf>,
 }
 
 impl RommTitles {
@@ -2497,6 +2548,8 @@ impl RommTitles {
     ) -> Self {
         let mut titles = Self::default();
         for (index, record) in cache.into_iter().flat_map(|c| c.records.iter()).enumerate() {
+            titles.listed.extend(record.archivefs_path.clone());
+            titles.listed.insert(PathBuf::from(&record.provider_path));
             let Some(title) = record.title.clone() else {
                 continue;
             };
@@ -2512,6 +2565,19 @@ impl RommTitles {
                 .or_insert((index, title));
         }
         titles
+    }
+
+    /// Whether any RomM record names this file, with or without a title.
+    pub(crate) fn lists(&self, source: &Path) -> bool {
+        self.listed.contains(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing_for_test(paths: &[&Path]) -> Self {
+        Self {
+            listed: paths.iter().map(|path| path.to_path_buf()).collect(),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn name_for(&self, source: &Path) -> Option<String> {
@@ -4121,6 +4187,15 @@ fn show_plan(
         && let Some(note) = external_references_note(state.mode)
     {
         ui.label(egui::RichText::new(note).color(theme::muted(ui)));
+        let lines = state.external_listing.lines(&state.approved);
+        if !lines.is_empty() {
+            ui.label(
+                egui::RichText::new(external::EXTERNAL_LISTING_HEADING).color(theme::warning(ui)),
+            );
+            for line in lines {
+                ui.label(format!("• {line}"));
+            }
+        }
     }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
@@ -6328,6 +6403,9 @@ mod hint_gate;
 
 #[path = "rom_organisation_page_scope.rs"]
 pub(crate) mod scope;
+
+#[path = "rom_organisation_page_external.rs"]
+mod external;
 
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]

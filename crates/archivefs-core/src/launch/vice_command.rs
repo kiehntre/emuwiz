@@ -38,11 +38,14 @@ pub struct ViceCommandPlan {
 fn block(kind: LaunchBlockerKind, detail: impl Into<String>) -> LaunchBlocker {
     LaunchBlocker::new(kind, detail)
 }
-/// Only the registry's strong C64 forms: CRT uses VICE's documented cartridge
-/// switch; T64/G64/D81NS use documented autostart. Weak/ambiguous forms refuse.
+/// C64 forms VICE starts: CRT uses VICE's documented cartridge switch; the
+/// tape and disk images use documented autostart. A `.d64`/`.d71`/`.d81` is
+/// shared with other Commodore systems, so it reaches here only once its
+/// identity resolved to the C64 (checked below), and a loose disk always runs
+/// from EmuWiz's private copy (`game_working_copy::redirect_vice`).
 pub(crate) fn vice_content_kind(path: &Path) -> Option<ViceContentKind> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "t64" | "g64" | "d81ns" => Some(ViceContentKind::Autostart),
+        "t64" | "g64" | "d81ns" | "d64" | "d71" | "d81" => Some(ViceContentKind::Autostart),
         "crt" => Some(ViceContentKind::Cartridge),
         _ => None,
     }
@@ -145,7 +148,7 @@ pub fn build_vice_command_plan_with_cheats(
     {
         blockers.push(block(
             LaunchBlockerKind::ViceContentFormatUnsupported,
-            "VICE accepts only direct strong C64 .t64, .g64, .d81ns, or .crt content",
+            "VICE accepts only direct C64 .t64, .g64, .d64, .d71, .d81, .d81ns, or .crt content",
         ));
     }
     if let Some(cheats) = cheats {
@@ -258,7 +261,7 @@ mod tests {
     }
     #[test]
     fn exact_direct_argv_and_no_shell_for_each_allowed_form() {
-        for extension in ["t64", "g64", "d81ns"] {
+        for extension in ["t64", "g64", "d81ns", "d64", "d71", "d81"] {
             let command = build_vice_command_plan(
                 &identity("Commodore 64"),
                 &candidate(&format!("/roms/game.{extension}")),
@@ -350,8 +353,8 @@ mod tests {
         );
     }
     #[test]
-    fn refuses_nonstrong_forms_and_all_non_c64_platforms() {
-        for ext in ["d64", "d71", "d81", "tap", "prg", "p00", "zip"] {
+    fn refuses_unsupported_forms_and_all_non_c64_platforms() {
+        for ext in ["tap", "prg", "p00", "zip"] {
             assert!(
                 build_vice_command_plan(
                     &identity("Commodore 64"),
