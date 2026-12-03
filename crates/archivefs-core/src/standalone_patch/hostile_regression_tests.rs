@@ -33,34 +33,57 @@ fn bps(source: u64, target: u64, body: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Re-runs one `#[ignore]` test of this binary in a child with a 256 MiB
-/// address-space soft limit, so an unbounded allocation aborts the child
-/// instead of the whole test run.
-fn run_bounded_child(test_name: &str) -> std::process::ExitStatus {
-    use std::os::unix::process::CommandExt;
-    let mut c = Command::new(std::env::current_exe().unwrap());
-    c.args([
-        "--exact",
-        test_name,
-        "--ignored",
-        "--nocapture",
-        "--test-threads=1",
-    ]);
-    // SAFETY: the closure only calls `getrlimit`/`setrlimit` on the child's
-    // own limits before exec.
+/// Printed by the child just before the call under test, so the parent can
+/// tell "the child never got that far" from "the call failed".
+const CHILD_REACHED_CALL: &str = "bounded-child: calling apply_bps";
+
+/// Re-runs one `#[ignore]` test of this binary in a child process, so an
+/// unbounded allocation aborts the child instead of the whole test run. The
+/// child sets its own address-space limit once it is running (see
+/// [`limit_address_space_to_current_plus`]): a fixed limit set before exec
+/// counted the test binary's own image, which grows with the crate.
+fn run_bounded_child(test_name: &str) -> std::process::Output {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            test_name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// This process's mapped size now, from `/proc/self/status`.
+fn vm_size_bytes() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("VmSize:"))
+        .expect("VmSize in /proc/self/status");
+    let kb: u64 = line["VmSize:".len()..]
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .unwrap();
+    kb * 1024
+}
+
+/// Limits this process to what it has mapped now plus `headroom` bytes, so
+/// any allocation larger than `headroom` fails.
+fn limit_address_space_to_current_plus(headroom: u64) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads and lowers this process's own soft limit only.
     unsafe {
-        c.pre_exec(|| {
-            let mut lim = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            libc::getrlimit(libc::RLIMIT_AS, &mut lim);
-            lim.rlim_cur = 256 * 1024 * 1024;
-            libc::setrlimit(libc::RLIMIT_AS, &lim);
-            Ok(())
-        });
+        assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+        limit.rlim_cur = (vm_size_bytes() + headroom).min(limit.rlim_max);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
     }
-    c.status().unwrap()
 }
 
 #[test]
@@ -74,6 +97,11 @@ fn bps_target_copy_bomb_child() {
     body.extend(var(0)); // relative offset +0
     let patch = bps(1, 16, &body);
     assert!(patch.len() < 40, "bomb is tiny: {} bytes", patch.len());
+    // 256 MiB beyond what the test binary already maps: an unbounded
+    // allocation aborts, a bounded refusal does not notice.
+    limit_address_space_to_current_plus(256 * 1024 * 1024);
+    println!("{CHILD_REACHED_CALL}");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
     let started = std::time::Instant::now();
     let result = apply_bps(&[0x41], &patch);
     assert!(result.is_err(), "length bomb must be rejected");
@@ -82,11 +110,19 @@ fn bps_target_copy_bomb_child() {
 
 #[test]
 fn bps_target_copy_length_bomb_is_rejected_before_allocation() {
-    let status =
+    let output =
         run_bounded_child("standalone_patch::hostile_regression_tests::bps_target_copy_bomb_child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        status.success(),
-        "S08-02: apply_bps allocated without bound (child {status:?})"
+        stdout.contains(CHILD_REACHED_CALL),
+        "the bounded child never reached apply_bps (child {:?}); this is a harness fault, not S08-02\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        output.status.success(),
+        "S08-02: apply_bps allocated without bound (child {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
     );
 }
 
