@@ -49,7 +49,7 @@ impl Library {
         }
     }
 
-    fn romm(mut self, id: i64, igdb: &str, matched: RommMatch, year: Option<u16>) -> Self {
+    fn romm(mut self, id: i64, igdb: &str, matched: RommMatch) -> Self {
         self.romm.insert(
             id,
             RommFile {
@@ -57,7 +57,6 @@ impl Library {
                 matched,
                 conflict: false,
                 title: None,
-                release_year: year,
             },
         );
         self
@@ -108,10 +107,10 @@ fn a_shared_id_is_a_suggestion_and_a_shared_title_never_is() {
         (3, "NES", "Tetris", true),
         (4, "Game Boy", "Tetris", true),
     ])
-    .romm(1, "100", HASH, Some(1991))
-    .romm(2, "100", HASH, Some(1992))
-    .romm(3, "200", HASH, None)
-    .romm(4, "201", HASH, None);
+    .romm(1, "100", HASH)
+    .romm(2, "100", HASH)
+    .romm(3, "200", HASH)
+    .romm(4, "201", HASH);
     let view = lib.view(&Decisions::default());
     assert!(view.groups.is_empty(), "nothing is grouped unasked");
     assert_eq!(view.suggestions.len(), 1, "{:#?}", view.suggestions);
@@ -119,11 +118,9 @@ fn a_shared_id_is_a_suggestion_and_a_shared_title_never_is() {
     assert_eq!((sonic.igdb.as_str(), sonic.tier), ("100", Tier::Strong));
     assert_eq!(
         platforms(&sonic.members),
-        ["Mega Drive", "Game Gear"],
-        "checked, then earliest"
+        ["Game Gear", "Mega Drive"],
+        "both checked: by system name"
     );
-    assert_eq!(sonic.members[0].release, Some(Release::Earliest));
-    assert_eq!(sonic.members[1].release, Some(Release::Later));
     assert!(
         view.blocked
             .iter()
@@ -146,12 +143,12 @@ fn likely_matches_need_the_option_and_conflicts_stay_blocked() {
         (5, "Arcade", "Galaga", true),
         (6, "NES", "Galaga", true),
     ])
-    .romm(1, "1", HASH, None)
-    .romm(2, "1", RommMatch::PathOnly, None)
-    .romm(3, "2", HASH, None)
-    .romm(4, "2", HASH, None)
-    .romm(5, "3", HASH, None)
-    .romm(6, "3", HASH, None)
+    .romm(1, "1", HASH)
+    .romm(2, "1", RommMatch::PathOnly)
+    .romm(3, "2", HASH)
+    .romm(4, "2", HASH)
+    .romm(5, "3", HASH)
+    .romm(6, "3", HASH)
     .conflict(6);
     let view = lib.view(&Decisions::default());
     let tiers: Vec<(&str, Tier)> = view
@@ -186,8 +183,8 @@ fn a_refresh_only_adds_suggestions_and_never_changes_a_confirmed_group() {
         (2, "Game Gear", "Sonic", true),
         (3, "Master System", "Sonic", true),
     ])
-    .romm(1, "100", HASH, Some(1991))
-    .romm(2, "100", HASH, Some(1991));
+    .romm(1, "100", HASH)
+    .romm(2, "100", HASH);
     let first = lib.view(&Decisions::default());
     confirm_at(&path, &[lib.new_group(&first.suggestions[0])], false).unwrap();
     let decisions = saved(&path);
@@ -200,7 +197,7 @@ fn a_refresh_only_adds_suggestions_and_never_changes_a_confirmed_group() {
     assert_eq!(view.group_index(lib.entry(3)), None);
 
     // RomM now knows the Master System version too.
-    let refreshed = lib.romm(3, "100", HASH, Some(1991));
+    let refreshed = lib.romm(3, "100", HASH);
     let view = refreshed.view(&decisions);
     assert_eq!(platforms(&view.groups[0].members).len(), 2, "unchanged");
     assert_eq!(view.suggestions.len(), 1);
@@ -229,11 +226,11 @@ fn ungrouping_and_removing_a_system_survive_a_refresh() {
         (4, "PlayStation", "Ridge Racer", true),
         (5, "PSP", "Ridge Racer", true),
     ])
-    .romm(1, "7", HASH, None)
-    .romm(2, "7", HASH, None)
-    .romm(3, "7", HASH, None)
-    .romm(4, "8", HASH, None)
-    .romm(5, "8", HASH, None);
+    .romm(1, "7", HASH)
+    .romm(2, "7", HASH)
+    .romm(3, "7", HASH)
+    .romm(4, "8", HASH)
+    .romm(5, "8", HASH);
     let view = lib.view(&Decisions::default());
     let groups: Vec<NewGroup> = view.suggestions.iter().map(|s| lib.new_group(s)).collect();
     confirm_at(&path, &groups, false).unwrap();
@@ -283,12 +280,12 @@ fn undoing_a_batch_takes_out_exactly_what_it_added() {
         (5, "Saturn", "Bomberman", true),
         (6, "PC Engine", "Bomberman", true),
     ])
-    .romm(1, "10", HASH, None)
-    .romm(2, "10", HASH, None)
-    .romm(3, "11", HASH, None)
-    .romm(4, "11", HASH, None)
-    .romm(5, "12", HASH, None)
-    .romm(6, "12", HASH, None);
+    .romm(1, "10", HASH)
+    .romm(2, "10", HASH)
+    .romm(3, "11", HASH)
+    .romm(4, "11", HASH)
+    .romm(5, "12", HASH)
+    .romm(6, "12", HASH);
     let view = lib.view(&Decisions::default());
     let by_title =
         |title: &str| lib.new_group(view.suggestions.iter().find(|s| s.title == title).unwrap());
@@ -312,27 +309,26 @@ fn undoing_a_batch_takes_out_exactly_what_it_added() {
 }
 
 /// The person's order of systems decides which system a game opens on; a
-/// choice for one game wins over it; without either, the checked and
-/// earliest release does.
+/// choice for one game wins over it; without either, a checked file and
+/// then the system's name do. Which release was the original is not known,
+/// so no year ever decides.
 #[test]
-fn a_game_opens_on_its_own_choice_then_your_order_then_the_earliest() {
+fn a_game_opens_on_its_own_choice_then_your_order_then_by_name() {
     let (_dir, path) = prefs();
     let lib = Library::new(&[
         (1, "SNES", "Street Fighter II", true),
         (2, "Mega Drive", "Street Fighter II", true),
         (3, "Arcade", "Street Fighter II", true),
     ])
-    .romm(1, "5", HASH, Some(1992))
-    .romm(2, "5", HASH, Some(1993))
-    .romm(3, "5", HASH, Some(1991));
+    .romm(1, "5", HASH)
+    .romm(2, "5", HASH)
+    .romm(3, "5", HASH);
     let view = lib.view(&Decisions::default());
     confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
     let group = |path: &Path| lib.view(&saved(path)).groups[0].clone();
     let first = group(&path);
-    assert_eq!(
-        (first.members[0].platform.as_str(), first.preferred),
-        ("Arcade", Preferred::Automatic)
-    );
+    assert_eq!(platforms(&first.members), ["Arcade", "Mega Drive", "SNES"]);
+    assert_eq!(first.preferred, Preferred::Automatic);
 
     set_system_order_at(&path, &["Mega Drive".into(), "SNES".into()]).unwrap();
     let ordered = group(&path);
@@ -361,8 +357,8 @@ fn a_renamed_member_stays_in_its_group() {
         (1, "NES", "Metroid", true),
         (2, "Game Boy", "Metroid II", true),
     ])
-    .romm(1, "30", HASH, None)
-    .romm(2, "30", HASH, None);
+    .romm(1, "30", HASH)
+    .romm(2, "30", HASH);
     let view = lib.view(&Decisions::default());
     confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
     let decisions = saved(&path);
@@ -372,7 +368,7 @@ fn a_renamed_member_stays_in_its_group() {
         (1, "NES", "Metroid (USA)", true),
         (2, "Game Boy", "Metroid II - Return of Samus", true),
     ])
-    .romm(1, "30", HASH, None);
+    .romm(1, "30", HASH);
     renamed.romm.remove(&2);
     let view = renamed.view(&decisions);
     assert_eq!(view.groups.len(), 1);
@@ -384,7 +380,7 @@ fn a_renamed_member_stays_in_its_group() {
         (1, "NES", "Metroid", true),
         (9, "Game Boy", "Metroid II", true),
     ])
-    .romm(1, "30", HASH, None);
+    .romm(1, "30", HASH);
     let view = other.view(&decisions);
     assert_eq!(view.groups[0].members.len(), 1);
     assert_eq!(view.groups[0].absent, 1, "kept, never forgotten");
@@ -439,8 +435,8 @@ fn a_system_is_in_one_group_only() {
         (1, "NES", "Castlevania", true),
         (2, "MSX", "Castlevania", true),
     ])
-    .romm(1, "40", HASH, None)
-    .romm(2, "40", HASH, None);
+    .romm(1, "40", HASH)
+    .romm(2, "40", HASH);
     let view = lib.view(&Decisions::default());
     let group = lib.new_group(&view.suggestions[0]);
     confirm_at(&path, std::slice::from_ref(&group), false).unwrap();
@@ -462,11 +458,11 @@ fn ungrouping_and_not_this_game_can_be_undone_or_suggested_again() {
         (4, "PlayStation", "Ridge Racer", true),
         (5, "PSP", "Ridge Racer", true),
     ])
-    .romm(1, "7", HASH, None)
-    .romm(2, "7", HASH, None)
-    .romm(3, "7", HASH, None)
-    .romm(4, "8", HASH, None)
-    .romm(5, "8", HASH, None);
+    .romm(1, "7", HASH)
+    .romm(2, "7", HASH)
+    .romm(3, "7", HASH)
+    .romm(4, "8", HASH)
+    .romm(5, "8", HASH);
     let view = lib.view(&Decisions::default());
     let groups: Vec<NewGroup> = view.suggestions.iter().map(|s| lib.new_group(s)).collect();
     confirm_at(&path, &groups, false).unwrap();
@@ -553,8 +549,8 @@ fn ungrouping_and_not_this_game_can_be_undone_or_suggested_again() {
 fn undo_refuses_a_system_that_is_in_another_group_now() {
     let (_dir, path) = prefs();
     let lib = Library::new(&[(1, "NES", "Contra", true), (2, "Arcade", "Contra", true)])
-        .romm(1, "10", HASH, None)
-        .romm(2, "10", HASH, None);
+        .romm(1, "10", HASH)
+        .romm(2, "10", HASH);
     let view = lib.view(&Decisions::default());
     let group = lib.new_group(&view.suggestions[0]);
     confirm_at(&path, std::slice::from_ref(&group), false).unwrap();
@@ -589,8 +585,8 @@ fn an_older_decision_can_be_forgotten_to_suggest_again() {
     )
     .unwrap();
     let lib = Library::new(&[(1, "NES", "Contra", true), (2, "Arcade", "Contra", true)])
-        .romm(1, "10", HASH, None)
-        .romm(2, "10", HASH, None);
+        .romm(1, "10", HASH)
+        .romm(2, "10", HASH);
     let view = lib.view(&saved(&path));
     assert!(view.suggestions.is_empty());
     assert_eq!(view.separated.len(), 1);
@@ -610,8 +606,8 @@ fn a_conflict_without_an_igdb_id_still_blocks_the_member() {
         (2, "SNES", "Zed (USA)", true),
         (3, "Game Boy Advance", "Zed", true),
     ])
-    .romm(1, "50", HASH, None)
-    .romm(3, "50", HASH, None);
+    .romm(1, "50", HASH)
+    .romm(3, "50", HASH);
     // A catalogue makes the two SNES files one game.
     let verified = |id: i64, name: &str| {
         let mut file = input(id, "SNES", name);
@@ -661,7 +657,6 @@ fn a_conflict_without_an_igdb_id_still_blocks_the_member() {
             matched: HASH,
             conflict: true,
             title: None,
-            release_year: None,
         },
     );
     let view = lib.view(&Decisions::default());
@@ -683,9 +678,9 @@ fn unchecked_files_sharing_an_id_on_one_system_are_not_suggested() {
         (2, "Game Boy Advance", "Zed Advance", false),
         (3, "Game Boy Advance", "Zed Advance Deluxe", false),
     ])
-    .romm(1, "50", HASH, None)
-    .romm(2, "50", RommMatch::PathOnly, None)
-    .romm(3, "50", RommMatch::PathOnly, None);
+    .romm(1, "50", HASH)
+    .romm(2, "50", RommMatch::PathOnly)
+    .romm(3, "50", RommMatch::PathOnly);
     let mut lib = lib;
     unchecked(&mut lib);
     assert_ne!(lib.entry(2), lib.entry(3), "two separate GBA entries");
@@ -707,10 +702,10 @@ fn unchecked_files_sharing_an_id_on_one_system_are_not_suggested() {
         (3, "Game Boy Advance", "Zed Advance Deluxe", false),
         (4, "Mega Drive", "Zed", true),
     ])
-    .romm(1, "50", HASH, None)
-    .romm(2, "50", RommMatch::PathOnly, None)
-    .romm(3, "50", RommMatch::PathOnly, None)
-    .romm(4, "50", HASH, None);
+    .romm(1, "50", HASH)
+    .romm(2, "50", RommMatch::PathOnly)
+    .romm(3, "50", RommMatch::PathOnly)
+    .romm(4, "50", HASH);
     let mut lib = lib;
     unchecked(&mut lib);
     let view = lib.view(&Decisions::default());
