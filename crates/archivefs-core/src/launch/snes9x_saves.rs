@@ -1137,6 +1137,27 @@ impl SettingsWriteBack {
     }
 }
 
+/// Settings that could not go back to the person's own file when Snes9x
+/// exited. The write-back runs in the exit watcher, so the GUI collects
+/// these and shows each in Activity; they never stay only in a log.
+static SETTINGS_NOT_KEPT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Records why a session's settings were not written back.
+pub fn report_settings_not_kept(reason: String) {
+    log::warn!("Snes9x settings were not kept: {reason}");
+    if let Ok(mut notices) = SETTINGS_NOT_KEPT.lock() {
+        notices.push(reason);
+    }
+}
+
+/// Takes every notice recorded since the last call.
+pub fn take_settings_notices() -> Vec<String> {
+    SETTINGS_NOT_KEPT
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

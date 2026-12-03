@@ -899,4 +899,9 @@ fn a_linked_settings_file_is_left_alone_and_the_sessions_settings_are_kept() {
     assert_eq!(kept.len(), 1);
     assert_eq!(fs::read_to_string(&kept[0]).unwrap(), changed);
     assert!(error.contains(&kept[0].display().to_string()), "{error}");
+
+    // The exit watcher's report reaches the GUI's Activity collector.
+    report_settings_not_kept(error.clone());
+    assert!(take_settings_notices().contains(&error));
+    assert!(!take_settings_notices().contains(&error), "taken once");
 }
