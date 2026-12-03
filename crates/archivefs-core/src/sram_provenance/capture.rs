@@ -495,19 +495,26 @@ pub(super) fn launch_settings(
 /// The settings file's bytes through the descriptor held since its proof:
 /// one byte more than proved, so growth is seen; `object` bounded it.
 pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String> {
+    read_up_to(file, proved.stamp.size.min(MAX_FILE))
+}
+
+/// From the start of a held file, at most `limit + 1` bytes, so a file
+/// longer than `limit` is seen as longer.
+fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
-    let mut bytes = vec![0; proved.stamp.size.min(MAX_FILE) as usize + 1];
-    let mut n = 0;
-    loop {
+    let want = limit as usize + 1;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    while bytes.len() < want {
+        let room = (want - bytes.len()).min(chunk.len());
         let read = file
-            .read_at(&mut bytes[n..], n as u64)
+            .read_at(&mut chunk[..room], bytes.len() as u64)
             .map_err(|e| e.to_string())?;
-        n += read;
-        if read == 0 || n >= bytes.len() {
+        if read == 0 {
             break;
         }
+        bytes.extend_from_slice(&chunk[..read]);
     }
-    bytes.truncate(n);
     Ok(bytes)
 }
 
@@ -521,7 +528,14 @@ pub(super) fn unchanged_since_launch(
     launch: &[u8],
     home: Option<&Path>,
 ) -> Result<(), String> {
-    let now = read_held(file, proved)?;
+    // The whole file as it is now, not just the proved length: RetroArch's
+    // rewrite may be longer, and nothing past the old length may go unread.
+    let now = read_up_to(file, MAX_FILE)?;
+    if now.len() as u64 > MAX_FILE {
+        return Err(
+            "Launch settings grew past the size limit during the session; no new provenance".into(),
+        );
+    }
     if sha(&now) == proved.sha256 {
         return Ok(());
     }

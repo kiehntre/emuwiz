@@ -1237,4 +1237,40 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
             .unwrap_err()
             .contains("savefile_directory changed")
     );
+    // Review (ed687aba): the end read is not cut at the proved length. A
+    // longer, equivalent rewrite passes; anything past the old length is
+    // still read, so a duplicate or changed critical setting there is
+    // refused, and a file past the size limit is refused.
+    let padding = "x_setting = \"0\"\n".repeat(400);
+    let grown =
+        format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/ra/saves\"\n");
+    assert!(grown.len() > launch.len() * 10);
+    fs::write(&edited, &grown).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    for late in [
+        "savefile_directory = \"~/ra/saves\"\n",
+        "savefile_directory = \"/elsewhere\"\n",
+    ] {
+        fs::write(&edited, format!("{grown}{late}")).unwrap();
+        assert!(
+            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+                .unwrap_err()
+                .contains("savefile_directory is given more than once")
+        );
+    }
+    let changed_late =
+        format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/elsewhere\"\n");
+    fs::write(&edited, changed_late).unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            .unwrap_err()
+            .contains("savefile_directory changed")
+    );
+    let oversize = fs::File::create(&edited).unwrap();
+    oversize.set_len(MAX_FILE + 1).unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            .unwrap_err()
+            .contains("size limit")
+    );
 }
