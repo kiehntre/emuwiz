@@ -92,6 +92,10 @@ pub struct MockRetroArch {
     log: Option<PipeWriter>,
     /// `(start, bytes)` descriptors.
     descriptors: Vec<(u32, Vec<u8>)>,
+    /// `(start, end)` addresses no descriptor answers for, although a read
+    /// starting before them may return bytes past them (RetroArch resolves
+    /// the start address only).
+    unresolved: Vec<(u32, u32)>,
     paused: bool,
     frames: u64,
     old_pause: bool,
@@ -130,6 +134,7 @@ impl MockRetroArch {
             registered: false,
             log: None,
             descriptors,
+            unresolved: Vec::new(),
             paused: false,
             frames: 0,
             old_pause: false,
@@ -163,6 +168,9 @@ impl MockRetroArch {
             fill(0x4000, 0x4000, 0),
             fill(0xA000, 0x8000, 7),
         ];
+        // Measured: a read at 0xA000 returns all 32 KiB, but from 0xE000 on
+        // RetroArch answers "no descriptor for address".
+        m.unresolved = vec![(0xE000, 0x1_2000)];
         m
     }
 
@@ -335,6 +343,10 @@ impl MockRetroArch {
 
     fn read_reply(&self, addr: u32, n: u32) -> String {
         let mut out = format!("READ_CORE_MEMORY {addr:x}");
+        if self.unresolved.iter().any(|&(s, e)| (s..e).contains(&addr)) {
+            out.push_str(" -1 no descriptor for address\n");
+            return out;
+        }
         let Some((start, bytes)) = self
             .descriptors
             .iter()
