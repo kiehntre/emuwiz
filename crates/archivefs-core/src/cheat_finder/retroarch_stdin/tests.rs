@@ -927,6 +927,36 @@ fn reply_lengths_are_checked_exactly() {
 }
 
 #[test]
+fn a_descriptor_running_over_others_is_cut_where_they_start() {
+    // Pokemon Red under Gambatte: 32 KiB of cart RAM published at 0xA000
+    // made one run 0x0000-0x11FFF, so work RAM addresses would have been
+    // read as cart RAM and the profile refused the game.
+    let (mut b, _h) = connect(MockRetroArch::game_boy_big_cart_ram(), None).unwrap();
+    assert_eq!(
+        b.segments(),
+        &[
+            (0x0000, 0x4000),
+            (0x4000, 0x4000),
+            (0x8000, 0x2000),
+            (0xA000, 0x2000),
+            (0xC000, 0x1000),
+            (0xD000, 0x1000),
+        ]
+    );
+    let runs: Vec<(u64, u64)> = b.regions().iter().map(|r| (r.start, r.len)).collect();
+    let gb = crate::cheat_finder::profiles::by_id("game-boy-gambatte").unwrap();
+    assert!(gb.map_matches(&runs), "{runs:x?}");
+    // 0xC000 reads work RAM, not the cart RAM bytes that followed 0xA000.
+    let wram = b.read(0xC000, 4).unwrap();
+    assert_eq!(
+        wram.bytes,
+        [0xC000u32, 0xC001, 0xC002, 0xC003].map(|a| (a % 249) as u8)
+    );
+    // A read cannot cross from cart RAM into work RAM.
+    assert!(b.read(0xBFFF, 2).is_err());
+}
+
+#[test]
 fn reads_outside_the_map_are_refused() {
     let (mut b, _h) = connect(MockRetroArch::spectrum(), None).unwrap();
     assert!(matches!(b.read(0x10000, 1), Err(BackendError::Refused(_))));
