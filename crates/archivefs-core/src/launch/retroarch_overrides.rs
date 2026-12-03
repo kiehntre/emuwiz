@@ -234,8 +234,12 @@ pub fn discover_retroarch_overrides(
     names.sort();
     names.dedup();
     for name in names {
-        if !is_safe_cheat_name_part(&name) {
-            continue; // cannot name a RetroArch override file; nothing to read
+        // Every name RetroArch could read a file by is looked at, also one
+        // longer than EmuWiz's own cheat file names may be: RetroArch has no
+        // such limit. One that cannot be looked at (too long for the folder,
+        // say) is unverifiable, which refuses cheats; never passed over.
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            continue; // cannot be a file's name; RetroArch reads nothing there
         }
         let path = core_dir.join(format!("{name}.cfg"));
         match examine(&path) {
