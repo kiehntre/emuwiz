@@ -233,19 +233,95 @@ pub fn find_receipt(receipts: &Path, component: &str, root: &Path) -> Option<Ins
         .filter(|receipt| receipt.version == RECEIPT_VERSION && receipt.root == root)
 }
 
-fn remove_created(files: &[(PathBuf, String)], folders: &[PathBuf]) -> UndoReport {
+/// Opens `dir` (the plan's `root` or a folder under it) one component at a
+/// time from `root`, never through a link: a folder swapped for a link to
+/// somewhere else since the install is refused, not followed.
+fn open_dir_below(root: &Path, dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    const FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let rest = dir.strip_prefix(root).ok()?;
+    let root = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a valid NUL-terminated path; the result is checked.
+    let fd = unsafe { libc::open(root.as_ptr(), FLAGS) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just opened and is owned here.
+    let mut current = unsafe { OwnedFd::from_raw_fd(fd) };
+    for component in rest.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+        // SAFETY: `current` is an open folder and `name` one path component.
+        let next = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), FLAGS) };
+        if next < 0 {
+            return None;
+        }
+        // SAFETY: `next` was just opened and is owned here.
+        current = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Some(current)
+}
+
+/// Removes the regular file `name` in the open folder `dir` only if it still
+/// has `sha256`; read and unlinked through the same folder handle.
+fn remove_if_unchanged(dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, sha256: &str) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is an open folder and `name` one path component.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` was just opened and is owned by `file`.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_COMPONENT_BYTES {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if (&file)
+        .take(MAX_COMPONENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || sha256_hex(&bytes) != sha256
+    {
+        return false;
+    }
+    // SAFETY: as above; removes that name in that same folder.
+    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+}
+
+/// The open parent folder of `path` (reached from `root` without links) and
+/// `path`'s last component.
+fn anchored(root: &Path, path: &Path) -> Option<(std::os::fd::OwnedFd, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path.parent()?;
+    let name = std::ffi::CString::new(path.file_name()?.as_bytes()).ok()?;
+    Some((open_dir_below(root, parent)?, name))
+}
+
+fn remove_created(root: &Path, files: &[(PathBuf, String)], folders: &[PathBuf]) -> UndoReport {
     let mut report = UndoReport::default();
     for (path, sha256) in files {
-        let unchanged = read_regular(path).is_ok_and(|bytes| &sha256_hex(&bytes) == sha256);
-        if unchanged && fs::remove_file(path).is_ok() {
+        let removed = anchored(root, path)
+            .is_some_and(|(dir, name)| remove_if_unchanged(&dir, &name, sha256));
+        if removed {
             report.removed.push(path.clone());
         } else if exists(path) {
             report.kept.push(path.clone());
         }
     }
     for folder in folders.iter().rev() {
-        // `remove_dir` only removes an empty folder.
-        if fs::remove_dir(folder).is_ok() {
+        // `remove_dir` only removes an empty folder, and never through a
+        // link as its last component: it cannot take anyone's files.
+        let removed = fs::remove_dir(folder).is_ok();
+        if removed {
             report.removed.push(folder.clone());
         } else if exists(folder) {
             report.kept.push(folder.clone());
@@ -290,7 +366,7 @@ pub fn apply(plan: &ComponentInstallPlan, receipts: &Path) -> Result<InstallRece
     match result {
         Ok(()) => Ok(receipt),
         Err(error) => {
-            remove_created(&receipt.files, &receipt.folders);
+            remove_created(&plan.root, &receipt.files, &receipt.folders);
             Err(error)
         }
     }
@@ -299,7 +375,7 @@ pub fn apply(plan: &ComponentInstallPlan, receipts: &Path) -> Result<InstallRece
 /// Removes what `receipt` installed (only unchanged files and folders that
 /// are empty again), then its receipt.
 pub fn undo(receipt: &InstallReceipt, receipts: &Path) -> UndoReport {
-    let report = remove_created(&receipt.files, &receipt.folders);
+    let report = remove_created(&receipt.root, &receipt.files, &receipt.folders);
     if report
         .kept
         .iter()

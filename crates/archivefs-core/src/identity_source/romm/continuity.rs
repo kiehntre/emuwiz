@@ -49,6 +49,11 @@ pub struct Prediction {
     pub new: PathBuf,
     /// RomM's id for the game's entry.
     pub rom_id: String,
+    /// The RomM server whose records made the prediction. Only an import
+    /// from the same server can confirm it; older records without it are
+    /// never confirmed.
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub outcome: Outcome,
     /// Why, in words for the person.
     pub why: String,
@@ -66,6 +71,9 @@ pub enum Confirmation {
     NotYet,
     /// The import after the change does not list the new name at all.
     NotListed,
+    /// The last import is from another RomM server (or the prediction does
+    /// not say which server made it), so it cannot confirm anything.
+    OtherServer,
 }
 
 fn hashes(record: &ExternalIdentityRecord) -> Option<(String, String, String)> {
@@ -222,6 +230,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
             old: old.clone(),
             new: new.clone(),
             rom_id: (*game).to_string(),
+            server_id: Some(cache.server_id.clone()),
             outcome,
             why,
         });
@@ -241,6 +250,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
                 old: old.clone(),
                 new: new.clone(),
                 rom_id: record.provider_game_id.clone(),
+                server_id: Some(cache.server_id.clone()),
                 outcome: Outcome::Continues,
                 why: "RomM's records still name this file as it will be again (RomM has not seen the earlier change), so its entry stays as it is".into(),
             });
@@ -338,13 +348,21 @@ fn classify(
 /// What `cache`, imported after a change made at `changed_at` (Unix
 /// seconds), shows RomM did with `prediction`'s game.
 pub fn confirm(cache: &IdentityCache, prediction: &Prediction, changed_at: i64) -> Confirmation {
+    if prediction.server_id.as_deref() != Some(cache.server_id.as_str()) {
+        return Confirmation::OtherServer;
+    }
     if cache.imported_at_unix_seconds <= changed_at {
         return Confirmation::NotYet;
     }
+    // Only entries RomM finds on its filesystem at the new name count: an
+    // entry it reports missing there (the original one, met while undoing a
+    // rename) says nothing about what RomM did with the file.
     let at_new: Vec<&ExternalIdentityRecord> = cache
         .records
         .iter()
-        .filter(|r| r.archivefs_path.as_deref() == Some(prediction.new.as_path()))
+        .filter(|r| {
+            r.archivefs_path.as_deref() == Some(prediction.new.as_path()) && !missing_in_romm(r)
+        })
         .collect();
     if at_new
         .iter()
@@ -406,6 +424,10 @@ pub fn confirmation_line(prediction: &Prediction, confirmation: &Confirmation) -
         }
         Confirmation::NotYet => format!(
             "{} (not confirmed yet: import RomM's records after its next scan)",
+            prediction_line(prediction)
+        ),
+        Confirmation::OtherServer => format!(
+            "{} (not confirmed: the last import is from another RomM server)",
             prediction_line(prediction)
         ),
     }

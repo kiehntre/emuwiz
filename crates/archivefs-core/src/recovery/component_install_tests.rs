@@ -149,3 +149,42 @@ fn a_plan_cannot_write_outside_its_folder() {
     assert!(apply(&plan, &lab.receipts).is_err());
     assert!(!lab.plugins.parent().unwrap().join("escape.txt").exists());
 }
+
+/// Codex review on #724: O_NOFOLLOW guards only the last component. If the
+/// plugin's folder is swapped for a link to another installation holding the
+/// same bytes, Undo must not delete that installation's file.
+#[test]
+fn undo_never_removes_a_file_through_a_swapped_folder() {
+    let lab = lab();
+    let Some((ini, library_path)) =
+        crate::launch::amiga_caps_plugin::fsuae_caps_plugin_files(&lab.plugins)
+    else {
+        return;
+    };
+    let plan = plan_fsuae_caps_plugin(&lab.plugins, std::slice::from_ref(&lab.system)).unwrap();
+    let receipt = apply(&plan, &lab.receipts).unwrap();
+    // Another installation with identical files, then the folder swap.
+    let other = lab.plugins.parent().unwrap().join("OtherInstall");
+    fs::rename(&lab.plugins, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &lab.plugins).unwrap();
+    let other_ini = other.join(ini.strip_prefix(&lab.plugins).unwrap());
+    let other_library = other.join(library_path.strip_prefix(&lab.plugins).unwrap());
+    assert!(other_ini.is_file() && other_library.is_file());
+
+    let report = undo(&receipt, &lab.receipts);
+    assert!(
+        report
+            .removed
+            .iter()
+            .all(|p| p != &ini && p != &library_path)
+    );
+    assert!(
+        other_ini.is_file(),
+        "the other installation keeps its files"
+    );
+    assert!(other_library.is_file());
+    assert!(
+        find_receipt(&lab.receipts, FSUAE_CAPSIMG, &lab.plugins).is_some(),
+        "the receipt stays while its files remain"
+    );
+}

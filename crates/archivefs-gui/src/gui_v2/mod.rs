@@ -1131,7 +1131,11 @@ impl App {
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: saves_states::configured_roots(),
+                roots: {
+                    let mut roots = saves_states::configured_roots();
+                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
+                    roots
+                },
                 generation,
             },
         ) {
@@ -1381,6 +1385,7 @@ impl App {
                 &self.playing_library,
             ),
             welcome_dismissed: self.welcome_dismissed,
+            cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
             auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
@@ -1396,6 +1401,7 @@ impl App {
 
     fn restore_preferences(&mut self, mut preferences: Preferences) {
         self.welcome_dismissed = preferences.welcome_dismissed;
+        self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
@@ -2221,6 +2227,10 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        snes9x_settings_notices(
+            &mut self.activity,
+            archivefs_core::launch::snes9x_saves::take_settings_notices(),
+        );
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
@@ -2296,6 +2306,7 @@ impl App {
                                 }
                                 Payload::PersistentStateInventory {
                                     inventory,
+                                    cheat_failures,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2304,6 +2315,7 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.cheat_failures = cheat_failures;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),
@@ -2964,5 +2976,48 @@ impl eframe::App for App {
         self.show_with_shortcuts(ui.ctx());
         self.simple.paint_focus_ring(ui.ctx());
         self.finish_frame();
+    }
+}
+
+/// Each Snes9x session whose changed settings could not go back to the
+/// person's own settings file becomes an Activity entry that needs
+/// attention, naming where the settings were kept.
+fn snes9x_settings_notices(activity: &mut Activity, notices: Vec<String>) {
+    for reason in notices {
+        let id = activity.queue(
+            "Snes9x settings not saved",
+            Route::Section(Section::Launch),
+            false,
+        );
+        activity.start(id);
+        activity.finish(
+            id,
+            "Settings changed while playing were not written to your Snes9x settings file. \
+             They are kept in a copy; see the details."
+                .into(),
+            Some(reason),
+        );
+    }
+}
+
+#[cfg(test)]
+mod snes9x_settings_notice_tests {
+    use super::*;
+
+    /// Owner 2026-12-03: settings that could not be saved are shown in
+    /// Activity, with where they were kept, never only in a log.
+    #[test]
+    fn unsaved_snes9x_settings_need_attention_in_activity() {
+        let mut activity = Activity::default();
+        snes9x_settings_notices(&mut activity, Vec::new());
+        assert!(activity.jobs.is_empty());
+        let reason = "/home/p/.config/snes9x/snes9x.conf is a link, so EmuWiz left it unchanged. \
+                      The settings changed while playing are kept in /data/b/1-snes9x.conf.session.";
+        snes9x_settings_notices(&mut activity, vec![reason.into()]);
+        assert_eq!(activity.failed(), 1);
+        let job = activity.jobs.values().next().unwrap();
+        assert_eq!(job.title, "Snes9x settings not saved");
+        assert_eq!(job.phase.label(), "Needs attention");
+        assert_eq!(job.technical, reason);
     }
 }

@@ -203,3 +203,27 @@ fn an_unwitnessed_cheat_session_is_explained_and_a_witnessed_one_is_quiet() {
         assert_eq!(note.text, CHEAT_TRACKING_UNSUPPORTED);
     }
 }
+
+/// Owner 2026-12-03 release: a cheat session on a save made before EmuWiz
+/// tracked it is neutral information on Game Details and never an Activity
+/// item; any other unverified session stays a warning.
+#[test]
+fn a_save_made_before_tracking_is_a_neutral_note() {
+    use crate::launch_readiness_page::cheat_tracking_warning;
+    use archivefs_core::sram_provenance::{
+        CHEAT_TRACKING_BEFORE_TRACKING, CHEAT_TRACKING_UNVERIFIED, CheatTracking,
+    };
+    let before = CheatTracking::Failed(CHEAT_TRACKING_BEFORE_TRACKING.into());
+    assert!(before.is_made_before_tracking());
+    for running in [true, false] {
+        let note = cheat_tracking_warning(&before, running).unwrap();
+        assert!(
+            !note.attention,
+            "made before tracking never needs attention"
+        );
+        assert_eq!(note.text, CHEAT_TRACKING_BEFORE_TRACKING);
+    }
+    let failed = CheatTracking::Failed(format!("{CHEAT_TRACKING_UNVERIFIED}the save changed."));
+    assert!(!failed.is_made_before_tracking());
+    assert!(cheat_tracking_warning(&failed, false).unwrap().attention);
+}

@@ -277,7 +277,7 @@ pub(super) fn show_fsuae_disk_progress(
         for conflict in &conflicts {
             ui.label(
                 egui::RichText::new(format!(
-                    "The progress on {} was changed in more than one place. Choose which to continue with; the others stay kept.",
+                    "The progress on {} differs between its copies (changed in more than one place, or outside EmuWiz) and EmuWiz cannot tell which is newest. Choose which to continue with: EmuWiz backs up the current copy first and keeps every other copy. Not sure? Leave it: nothing changes until you choose, and RetroArch can still play the game.",
                     conflict.disk
                 ))
                 .strong(),

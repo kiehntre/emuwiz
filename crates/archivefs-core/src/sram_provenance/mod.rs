@@ -40,7 +40,90 @@ pub use inventory::{
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// How a Play with cheats session that could not be observed is explained:
 /// the game still plays, but its saves are not recorded as made with cheats.
+/// A Play with cheats session whose tracking could not be verified, as its
+/// sealed receipt records it. Its saves are neither recorded as made with
+/// cheats nor as made without; the receipt itself is the evidence and is
+/// never changed by showing or dismissing this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatTrackingFailure {
+    pub session: String,
+    /// SHA-256 of the cartridge the session ran: the key the Saves page
+    /// joins to a library game's verified content.
+    pub game_sha256: String,
+    pub cartridge_path: PathBuf,
+    /// The emulator core file the session ran.
+    pub core: PathBuf,
+    /// When the receipt was written, in seconds since the epoch.
+    pub when: i64,
+    /// Why tracking could not be verified.
+    pub reason: String,
+    /// A failure, or the expected limitation of a save made before tracking.
+    pub kind: CheatTrackingNotice,
+}
+
+/// What a listed Play with cheats session says (owner 2026-12-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheatTrackingNotice {
+    /// Tracking applied and could not be verified: one notice per session.
+    Failed,
+    /// The game's save was made before tracking: one note per game.
+    MadeBeforeTracking,
+}
+
+/// Every Play with cheats session whose tracking could not be verified,
+/// newest first. Empty when there are no receipts or they cannot be read
+/// (the inventory reports that separately).
+pub fn cheat_tracking_failures() -> Vec<CheatTrackingFailure> {
+    let Ok(root) = catalogue_root() else {
+        return Vec::new();
+    };
+    if !root.exists() {
+        return Vec::new();
+    }
+    store::Store::open(&root, false)
+        .and_then(|s| s.receipts_dated())
+        .map(failures_from)
+        .unwrap_or_default()
+}
+
+fn failures_from(receipts: Vec<(Receipt, i64)>) -> Vec<CheatTrackingFailure> {
+    let mut failures: Vec<_> = receipts
+        .into_iter()
+        .filter_map(|(receipt, when)| {
+            let reason = receipt.reason?;
+            let (kind, reason) = if reason == CHEAT_TRACKING_BEFORE_TRACKING {
+                (CheatTrackingNotice::MadeBeforeTracking, reason)
+            } else {
+                (
+                    CheatTrackingNotice::Failed,
+                    reason.strip_prefix(CHEAT_TRACKING_UNVERIFIED)?.to_string(),
+                )
+            };
+            Some(CheatTrackingFailure {
+                session: receipt.session,
+                game_sha256: receipt.context.cartridge.sha256.clone(),
+                cartridge_path: receipt.context.cartridge.path.clone(),
+                core: receipt.context.core.path.clone(),
+                when,
+                reason,
+                kind,
+            })
+        })
+        .collect();
+    failures.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.session.cmp(&b.session)));
+    failures
+}
+
 pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
+/// Owner 2026-12-03: a session read a save that no record names for any
+/// game, so it was made before EmuWiz tracked this game. Expected, not a
+/// failure; the save is never treated as this game's verified save.
+pub const SAVE_MADE_BEFORE_TRACKING: &str =
+    "This game's save was made before EmuWiz tracked it, so this session is not linked to it";
+/// The same for a Play with cheats session: said once per game on the Saves
+/// page (dismissable), never as a failure each session. Play, backups and
+/// Restore are unaffected; adopting existing saves is a follow-up.
+pub const CHEAT_TRACKING_BEFORE_TRACKING: &str = "Play with cheats: this game's save was made before EmuWiz tracked it, so saves from this session are not marked as made with cheats, nor as made without them. Play, the pre-cheat backup and Restore are unaffected.";
 /// Owner 2026-12-03: how a Play with cheats session whose emulator or system
 /// has no cheat-save tracking yet is explained. Neutral information, never a
 /// problem; the session plays normally.
@@ -59,6 +142,21 @@ pub enum CheatTracking {
     /// Tracking applies and was attempted but could not be verified. The
     /// text starts with [`CHEAT_TRACKING_UNVERIFIED`] and needs attention.
     Failed(String),
+}
+
+impl CheatTracking {
+    /// The game's save was made before EmuWiz tracked it (owner 2026-12-03):
+    /// an expected limitation shown as a neutral note, not a failure.
+    #[must_use]
+    pub fn is_made_before_tracking(&self) -> bool {
+        matches!(self, Self::Failed(why) if is_made_before_tracking(why))
+    }
+}
+
+/// Whether a session's recorded reason is "made before tracking".
+#[must_use]
+pub fn is_made_before_tracking(reason: &str) -> bool {
+    reason == CHEAT_TRACKING_BEFORE_TRACKING
 }
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {
@@ -327,30 +425,68 @@ fn catalogue_root() -> Result<PathBuf, String> {
         .map(|p| p.join("snapshots/sram-origins-v1"))
         .map_err(|e| e.to_string())
 }
-fn discover_scope(
+/// The selected RetroArch profile's own explicit save folder, whichever
+/// cores are installed. Listing saves needs only this; SRAM observation
+/// needs more (see [`discover_scope`]).
+pub(crate) fn discover_save_root(
     profile: crate::emulator_environment::retroarch::ProfileRef,
-) -> Result<Scope, String> {
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::DiscoveryEnvironment;
+    discover_save_root_in(&DiscoveryEnvironment::from_process_environment(), profile)
+}
+fn discover_save_root_in(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<PathBuf, String> {
+    let p = selected_profile(env, profile)?;
+    let saves = explicit_saves(&p)?;
+    open_directory(&saves, false)?;
+    check_components(&saves)?;
+    fs::canonicalize(&saves).map_err(|e| e.to_string())
+}
+fn selected_profile(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<crate::emulator_environment::retroarch::RetroArchProfile, String> {
     use crate::emulator_environment::{HostReadOnlyFilesystem, retroarch::*};
-    let env = DiscoveryEnvironment::from_process_environment();
-    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env)
+    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, env)
         .map_err(|e| format!("{e:?}"))?;
-    let p = report
+    report
         .profiles
-        .iter()
+        .into_iter()
         .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
-        .ok_or("Selected RetroArch settings are unavailable")?;
-    let configuration = &p.config_file.path;
-    if configuration.lossy {
-        return Err("Lossy configuration path refused".into());
-    }
-    let saves = p
-        .paths
+        .ok_or_else(|| "Selected RetroArch settings are unavailable".into())
+}
+fn explicit_saves(
+    p: &crate::emulator_environment::retroarch::RetroArchProfile,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::PathPurpose;
+    p.paths
         .iter()
         .find(|p| p.purpose == PathPurpose::Saves)
         .and_then(|p| p.resolved_path.as_ref())
         .filter(|p| !p.lossy)
-        .ok_or("Explicit RetroArch save directory is unavailable")?;
-    let save_path = PathBuf::from(&saves.display);
+        .map(|p| PathBuf::from(&p.display))
+        .ok_or_else(|| "Explicit RetroArch save directory is unavailable".into())
+}
+/// Everything SRAM observation is bound to: the save folder, the settings
+/// file, exactly one native executable and exactly one Gambatte core.
+fn discover_scope(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<Scope, String> {
+    use crate::emulator_environment::retroarch::DiscoveryEnvironment;
+    discover_scope_in(&DiscoveryEnvironment::from_process_environment(), profile)
+}
+fn discover_scope_in(
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+) -> Result<Scope, String> {
+    let p = selected_profile(env, profile)?;
+    let configuration = &p.config_file.path;
+    if configuration.lossy {
+        return Err("Lossy configuration path refused".into());
+    }
+    let save_path = explicit_saves(&p)?;
     let save_directory = open_directory(&save_path, false)?;
     let stamp = Stamp::from_metadata(&save_directory.metadata().map_err(|e| e.to_string())?);
     let [exe] = p.evidence.executables.as_slice() else {
@@ -371,7 +507,7 @@ fn discover_scope(
         selected_executable: exe.display.clone().into(),
         selected_core: core.full_path.display.clone().into(),
         configuration: object(Path::new(&configuration.display))?.0,
-        saves: saves.display.clone().into(),
+        saves: save_path,
         saves_identity: DirectoryIdentity {
             device: stamp.device,
             inode: stamp.inode,
