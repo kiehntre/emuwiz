@@ -220,7 +220,7 @@ pub(super) enum Phase {
         Summary,
         Vec<(PathBuf, String)>,
     ),
-    Done(Report),
+    Done(Box<Report>),
     Failed(String),
 }
 
@@ -419,7 +419,7 @@ impl State {
                 self.applied = transactions;
                 self.applied_folders = records;
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Ok(Message::Settled(report)) => {
                 self.receiver = None;
@@ -427,7 +427,7 @@ impl State {
                     self.library_changed = true;
                 }
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {

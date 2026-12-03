@@ -117,6 +117,13 @@ fn platform_label(record: &ExternalIdentityRecord) -> String {
 }
 
 /// The new path of `path` when it, or a folder it is in, moved.
+/// Platform ids RomM lists in each platform folder.
+type FolderPlatforms = BTreeMap<PathBuf, BTreeSet<Option<String>>>;
+/// Moved games per (platform id, (CRC32, MD5, SHA-1)).
+type HashCounts = BTreeMap<(Option<String>, (String, String, String)), usize>;
+/// A moved game's record, old local path and new local path.
+type MovedGame<'a> = (&'a ExternalIdentityRecord, PathBuf, PathBuf);
+
 fn moved_to(path: &Path, moves: &BTreeMap<PathBuf, PathBuf>) -> Option<(PathBuf, PathBuf)> {
     let old = path.ancestors().find(|a| moves.contains_key(*a))?;
     let new = moves.get(old)?;
@@ -133,7 +140,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
     }
     let records = &cache.records;
     // Each RomM platform folder (RomM's fs_path) and the platforms in it.
-    let mut folders: BTreeMap<PathBuf, BTreeSet<Option<String>>> = BTreeMap::new();
+    let mut folders: FolderPlatforms = BTreeMap::new();
     // Every file RomM lists, by provider path.
     let mut listed: BTreeMap<PathBuf, BTreeSet<&str>> = BTreeMap::new();
     let mut files_of_game: BTreeMap<&str, usize> = BTreeMap::new();
@@ -152,7 +159,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
             .or_default() += 1;
     }
     // Each moved game's records, once per game.
-    let mut moved: BTreeMap<&str, (&ExternalIdentityRecord, PathBuf, PathBuf)> = BTreeMap::new();
+    let mut moved: BTreeMap<&str, MovedGame<'_>> = BTreeMap::new();
     for record in records {
         let Some(local) = record.archivefs_path.as_deref() else {
             continue;
@@ -166,8 +173,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
         }
     }
     // Hashes of moved games per platform, for ambiguity.
-    let mut moved_hashes: BTreeMap<(Option<String>, (String, String, String)), usize> =
-        BTreeMap::new();
+    let mut moved_hashes: HashCounts = BTreeMap::new();
     for (record, _, _) in moved.values() {
         if let Some(found) = hashes(record) {
             *moved_hashes
@@ -219,10 +225,10 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
 fn classify(
     record: &ExternalIdentityRecord,
     new: &Path,
-    folders: &BTreeMap<PathBuf, BTreeSet<Option<String>>>,
+    folders: &FolderPlatforms,
     listed: &BTreeMap<PathBuf, BTreeSet<&str>>,
     files: usize,
-    moved_hashes: &BTreeMap<(Option<String>, (String, String, String)), usize>,
+    moved_hashes: &HashCounts,
 ) -> (Outcome, String) {
     let old_provider = PathBuf::from(&record.provider_path);
     let old_folder = parent(&old_provider);
