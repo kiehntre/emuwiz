@@ -739,6 +739,31 @@ fn a_replaced_snes9x_state_is_restored_and_undone_through_the_saves_route() {
     ));
     assert_eq!(fs::read(&slot).unwrap(), outside);
 
+    // Only to its own slot and its own game: another slot number or another
+    // game's identity is an association mismatch, never restored.
+    for wrong in [
+        SaveTargetBinding {
+            target_path: inside.with_extension("004"),
+            ..binding.clone()
+        },
+        SaveTargetBinding {
+            game_identity: Some("LooseRomSha256:snes:other".into()),
+            ..binding.clone()
+        },
+    ] {
+        let refused = build_single_file_restore_preflight(
+            &snapshot,
+            &wrong,
+            crate::save_snapshots::SaveQuiescenceRequirement::ConfirmedClosed,
+        );
+        assert!(
+            refused
+                .refusals
+                .contains(&SaveRestoreRefusal::SnapshotAssociationMismatch),
+            "{wrong:?}"
+        );
+    }
+
     // Restore: EmuWiz's state is back in slot 3; the replaced one is kept.
     let ready = preview(&closed(&f));
     assert!(ready.ready(), "{:?}", ready.refusals);
