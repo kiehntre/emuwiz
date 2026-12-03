@@ -56,6 +56,17 @@ pub struct CheatTrackingFailure {
     pub when: i64,
     /// Why tracking could not be verified.
     pub reason: String,
+    /// A failure, or the expected limitation of a save made before tracking.
+    pub kind: CheatTrackingNotice,
+}
+
+/// What a listed Play with cheats session says (owner 2026-12-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheatTrackingNotice {
+    /// Tracking applied and could not be verified: one notice per session.
+    Failed,
+    /// The game's save was made before tracking: one note per game.
+    MadeBeforeTracking,
 }
 
 /// Every Play with cheats session whose tracking could not be verified,
@@ -78,10 +89,15 @@ fn failures_from(receipts: Vec<(Receipt, i64)>) -> Vec<CheatTrackingFailure> {
     let mut failures: Vec<_> = receipts
         .into_iter()
         .filter_map(|(receipt, when)| {
-            let reason = receipt
-                .reason?
-                .strip_prefix(CHEAT_TRACKING_UNVERIFIED)?
-                .to_string();
+            let reason = receipt.reason?;
+            let (kind, reason) = if reason == CHEAT_TRACKING_BEFORE_TRACKING {
+                (CheatTrackingNotice::MadeBeforeTracking, reason)
+            } else {
+                (
+                    CheatTrackingNotice::Failed,
+                    reason.strip_prefix(CHEAT_TRACKING_UNVERIFIED)?.to_string(),
+                )
+            };
             Some(CheatTrackingFailure {
                 session: receipt.session,
                 game_sha256: receipt.context.cartridge.sha256.clone(),
@@ -89,6 +105,7 @@ fn failures_from(receipts: Vec<(Receipt, i64)>) -> Vec<CheatTrackingFailure> {
                 core: receipt.context.core.path.clone(),
                 when,
                 reason,
+                kind,
             })
         })
         .collect();
@@ -97,6 +114,15 @@ fn failures_from(receipts: Vec<(Receipt, i64)>) -> Vec<CheatTrackingFailure> {
 }
 
 pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
+/// Owner 2026-12-03: a session read a save that no record names for any
+/// game, so it was made before EmuWiz tracked this game. Expected, not a
+/// failure; the save is never treated as this game's verified save.
+pub const SAVE_MADE_BEFORE_TRACKING: &str =
+    "This game's save was made before EmuWiz tracked it, so this session is not linked to it";
+/// The same for a Play with cheats session: said once per game on the Saves
+/// page (dismissable), never as a failure each session. Play, backups and
+/// Restore are unaffected; adopting existing saves is a follow-up.
+pub const CHEAT_TRACKING_BEFORE_TRACKING: &str = "Play with cheats: this game's save was made before EmuWiz tracked it, so saves from this session are not marked as made with cheats, nor as made without them. Play, the pre-cheat backup and Restore are unaffected.";
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {
         *d = Some(reason);

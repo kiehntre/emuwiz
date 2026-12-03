@@ -187,6 +187,8 @@ struct Prepared {
     lease: Lease,
     before: BTreeSet<PathBuf>,
     eligible: BTreeMap<PathBuf, SramOrigin>,
+    /// Every save path any origin record names, for any game.
+    claimed: BTreeSet<PathBuf>,
     _scratch: tempfile::TempDir,
     library: PathBuf,
     /// Set for an attested Play with cheats run.
@@ -345,6 +347,7 @@ impl Prepared {
             session,
             lease,
             before,
+            claimed: claims.into_keys().collect(),
             eligible,
             _scratch: scratch,
             library,
@@ -395,6 +398,9 @@ impl Prepared {
             }
             let t = transcript?;
             if !t.complete() {
+                if made_before_tracking(&t, &self.eligible, &self.claimed) {
+                    return Err(super::SAVE_MADE_BEFORE_TRACKING.into());
+                }
                 return Err(t
                     .reason
                     .unwrap_or_else(|| "Incomplete native observer lifecycle".into()));
@@ -671,11 +677,33 @@ pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+/// Owner 2026-12-03: the only thing wrong was that the game read a save no
+/// record names at all, for any game: a save made before tracking. An
+/// expected limitation, said once per game, not a failure each session. A
+/// recorded save that changed, or one recorded for another game, is not
+/// this and stays a failure.
+pub(super) fn made_before_tracking(
+    t: &protocol::Transcript,
+    eligible: &BTreeMap<PathBuf, SramOrigin>,
+    claimed: &BTreeSet<PathBuf>,
+) -> bool {
+    let unrecorded: Vec<_> = t
+        .read_paths()
+        .iter()
+        .filter(|p| !eligible.contains_key(*p))
+        .collect();
+    t.reason.as_deref() == Some(protocol::UNRECORDED_OPEN)
+        && !unrecorded.is_empty()
+        && unrecorded.iter().all(|p| !claimed.contains(*p))
+}
+
 /// Why a finished session recorded no origin. For Play with cheats it says
 /// that tracking could not be verified; the reason is kept in the session's
 /// receipt, which the Saves page lists as a warning for as long as it exists.
 pub(super) fn session_failure(cheat_run: bool, reason: String) -> String {
-    if cheat_run {
+    if cheat_run && reason == super::SAVE_MADE_BEFORE_TRACKING {
+        super::CHEAT_TRACKING_BEFORE_TRACKING.into()
+    } else if cheat_run {
         format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED)
     } else {
         reason

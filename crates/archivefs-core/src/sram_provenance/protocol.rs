@@ -21,6 +21,11 @@ struct ReadEvidence {
     full: Option<Vec<u8>>,
     probes: Vec<(usize, Vec<u8>)>,
 }
+/// A save with no origin record for this game was opened for reading.
+/// Capture decides whether that is a save made before tracking or one
+/// recorded for something else (see `capture`).
+pub(super) const UNRECORDED_OPEN: &str =
+    "A save with no tracking record for this game was opened for reading";
 #[derive(Default)]
 pub(super) struct Transcript {
     initialized: bool,
@@ -39,6 +44,10 @@ pub(super) struct Transcript {
     pub artifacts: BTreeMap<PathBuf, Object>,
 }
 impl Transcript {
+    /// Every save path opened for reading, refused or not.
+    pub(super) fn read_paths(&self) -> &BTreeSet<PathBuf> {
+        &self.read_paths
+    }
     fn refuse(&mut self, why: impl Into<String>) {
         if self.reason.is_none() {
             self.reason = Some(why.into());
@@ -92,13 +101,15 @@ impl Transcript {
                 }
                 if flags & 1 != 0 {
                     self.read_paths.insert(path.clone());
-                    if eligible
-                        .get(&path)
-                        .is_none_or(|e| e.artifact.stamp != stamp)
-                    {
-                        return Err(
-                            "An unattested or changed SRAM artifact was opened for reading".into(),
-                        );
+                    match eligible.get(&path) {
+                        None => return Err(UNRECORDED_OPEN.into()),
+                        Some(e) if e.artifact.stamp != stamp => {
+                            return Err(
+                                "A recorded SRAM artifact was opened for reading after it changed"
+                                    .into(),
+                            );
+                        }
+                        Some(_) => {}
                     }
                 }
                 self.open.insert(
@@ -408,6 +419,67 @@ fn read_exact(s: &mut UnixStream, mut b: &mut [u8], stop: &AtomicBool) -> Result
         }
     }
     Ok(())
+}
+
+/// Owner 2026-12-03: opening a save no record names is told apart from
+/// opening a recorded save that changed, and only the first, for a path no
+/// record claims for any game, is "made before tracking".
+#[cfg(test)]
+pub(super) fn check_unrecorded_reads(ctx: &Context, origin: &SramOrigin) {
+    use super::capture::made_before_tracking;
+    use std::os::unix::ffi::OsStrExt;
+    fn open_event(origin: &SramOrigin) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(4u32.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        let s = &origin.artifact.stamp;
+        for n in [
+            s.device,
+            s.inode,
+            s.size,
+            s.modified as u64,
+            s.modified_ns as u64,
+            s.changed as u64,
+            s.changed_ns as u64,
+            s.links,
+            s.mode as u64,
+            s.uid as u64,
+        ] {
+            out.extend(n.to_le_bytes());
+        }
+        let path = origin.artifact.path.as_os_str().as_bytes();
+        out.extend((path.len() as u32).to_le_bytes());
+        out.extend(path);
+        out.extend(0u32.to_le_bytes());
+        out
+    }
+    let none = BTreeMap::new();
+    let unclaimed = BTreeSet::new();
+    let claimed = BTreeSet::from([origin.artifact.path.clone()]);
+    // No record at all: made before tracking, unless another record (for
+    // any game) names the path.
+    let mut t = Transcript::default();
+    let refused = t.file(4, &open_event(origin), ctx, &none).unwrap_err();
+    assert_eq!(refused, UNRECORDED_OPEN);
+    t.reason = Some(refused);
+    assert!(made_before_tracking(&t, &none, &unclaimed));
+    assert!(!made_before_tracking(&t, &none, &claimed));
+    // A recorded save whose bytes changed is a failure, never "before".
+    let mut stale = origin.clone();
+    stale.artifact.stamp.size += 1;
+    let recorded = BTreeMap::from([(origin.artifact.path.clone(), stale)]);
+    let mut t = Transcript::default();
+    let refused = t.file(4, &open_event(origin), ctx, &recorded).unwrap_err();
+    assert!(refused.contains("after it changed"), "{refused}");
+    t.reason = Some(refused);
+    assert!(!made_before_tracking(&t, &recorded, &claimed));
+    assert!(!made_before_tracking(&t, &recorded, &unclaimed));
+    // Any other reason is never "before tracking".
+    let mut t = Transcript::default();
+    t.read_paths.insert(origin.artifact.path.clone());
+    t.reason = Some("Incomplete native observer lifecycle".into());
+    assert!(!made_before_tracking(&t, &none, &unclaimed));
 }
 
 #[cfg(test)]

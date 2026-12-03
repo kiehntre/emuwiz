@@ -19,7 +19,7 @@ use archivefs_core::persistent_state_inventory::{
     PersistentStateInventory, PersistentStateRecord, PersistentStateRoot, PersistentStateType,
     PortabilityClass,
 };
-use archivefs_core::sram_provenance::CheatTrackingFailure;
+use archivefs_core::sram_provenance::{CheatTrackingFailure, CheatTrackingNotice};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -514,17 +514,29 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 
 pub(super) const CHEAT_TRACKING_NOTICE: &str = "Cheat-save tracking could not be verified for a Play with cheats session. Saves it wrote are not marked as made with cheats, and are not treated as cheat-free either; they stay playable and their backups are kept.";
 
-/// The failed Play with cheats sessions to show: on a game's page only that
-/// game's, otherwise all; never a dismissed session.
+/// What dismissing a notice hides: a failed session, or (owner 2026-12-03,
+/// no repeated warning) every "made before tracking" note for one game.
+pub(super) fn dismiss_key(f: &CheatTrackingFailure) -> String {
+    match f.kind {
+        CheatTrackingNotice::Failed => f.session.clone(),
+        CheatTrackingNotice::MadeBeforeTracking => format!("before-tracking:{}", f.game_sha256),
+    }
+}
+
+/// The Play with cheats notices to show, newest first: on a game's page only
+/// that game's, otherwise all; each failed session, but only the newest
+/// "made before tracking" note per game; never a dismissed one.
 pub(super) fn cheat_notices<'a>(
     failures: &'a [CheatTrackingFailure],
     dismissed: &std::collections::BTreeSet<String>,
     game: Option<&Game>,
 ) -> Vec<&'a CheatTrackingFailure> {
+    let mut seen = std::collections::BTreeSet::new();
     failures
         .iter()
-        .filter(|f| !dismissed.contains(&f.session))
         .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
+        .filter(|f| seen.insert(dismiss_key(f)))
+        .filter(|f| !dismissed.contains(&dismiss_key(f)))
         .collect()
 }
 
@@ -591,49 +603,52 @@ fn cheat_tracking_notices(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>)
             .into_iter()
             .cloned()
             .collect();
-    let hidden = state
+    let in_scope: std::collections::BTreeSet<String> = state
         .cheat_failures
         .iter()
         .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
-        .count()
-        - shown.len();
-    if !shown.is_empty() {
+        .map(dismiss_key)
+        .collect();
+    let hidden = in_scope.len() - shown.len();
+    if shown.iter().any(|f| f.kind == CheatTrackingNotice::Failed) {
         ui.colored_label(theme::warning(ui), CHEAT_TRACKING_NOTICE);
     }
     let mut dismiss = None;
     for failure in &shown {
         ui.horizontal_wrapped(|ui| {
             ui.strong(cheat_notice_heading(failure, &app.library.games));
-            if ui
-                .small_button("Dismiss")
-                .on_hover_text(
-                    "Hides this notice. The session's record is kept, and its saves stay unmarked.",
-                )
-                .clicked()
-            {
-                dismiss = Some(failure.session.clone());
+            let hover = match failure.kind {
+                CheatTrackingNotice::Failed => {
+                    "Hides this notice. The session's record is kept, and its saves stay unmarked."
+                }
+                CheatTrackingNotice::MadeBeforeTracking => {
+                    "Hides this note for this game. Nothing about its saves changes."
+                }
+            };
+            if ui.small_button("Dismiss").on_hover_text(hover).clicked() {
+                dismiss = Some(dismiss_key(failure));
             }
         });
-        ui.label(format!("Why: {}", failure.reason));
+        match failure.kind {
+            CheatTrackingNotice::Failed => {
+                ui.label(format!("Why: {}", failure.reason));
+            }
+            CheatTrackingNotice::MadeBeforeTracking => {
+                ui.label(&failure.reason);
+            }
+        }
     }
     if hidden > 0
         && ui
             .small_button(format!("Show {hidden} dismissed cheat-tracking notice(s)"))
             .clicked()
     {
-        let sessions: Vec<String> = app
-            .saves_states
-            .cheat_failures
-            .iter()
-            .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
-            .map(|f| f.session.clone())
-            .collect();
-        for session in sessions {
-            app.saves_states.cheat_tracking_dismissed.remove(&session);
+        for key in in_scope {
+            app.saves_states.cheat_tracking_dismissed.remove(&key);
         }
     }
-    if let Some(session) = dismiss {
-        app.saves_states.cheat_tracking_dismissed.insert(session);
+    if let Some(key) = dismiss {
+        app.saves_states.cheat_tracking_dismissed.insert(key);
     }
 }
 
@@ -1598,7 +1613,50 @@ mod tests {
             core: "/usr/lib/libretro/gambatte_libretro.so".into(),
             when,
             reason: "Incomplete observed cartridge lifecycle".into(),
+            kind: CheatTrackingNotice::Failed,
         }
+    }
+
+    #[test]
+    fn a_save_made_before_tracking_is_noted_once_per_game_not_every_session() {
+        // Owner 2026-12-03: no repeated warning about the same existing
+        // limitation; a genuine failure still shows per session.
+        let zelda = gb_game(1, "zelda", "/lib/zelda.gb", None);
+        let before = |session: &str, when: i64| CheatTrackingFailure {
+            kind: CheatTrackingNotice::MadeBeforeTracking,
+            reason: archivefs_core::sram_provenance::CHEAT_TRACKING_BEFORE_TRACKING.into(),
+            ..failure(session, "aa", "/lib/zelda.gb", when)
+        };
+        let failures = vec![
+            failure("s-failed", "aa", "/lib/zelda.gb", 300),
+            before("s-before-2", 200),
+            before("s-before-1", 100),
+        ];
+        let none = std::collections::BTreeSet::new();
+        let shown: Vec<_> = cheat_notices(&failures, &none, Some(&zelda))
+            .into_iter()
+            .map(|f| f.session.as_str())
+            .collect();
+        assert_eq!(shown, ["s-failed", "s-before-2"]);
+        // Dismissed once for the game: every later session's note stays
+        // hidden, the failure does not.
+        let dismissed: std::collections::BTreeSet<String> = [dismiss_key(&failures[1])].into();
+        assert_eq!(dismiss_key(&failures[2]), dismiss_key(&failures[1]));
+        let mut later = failures.clone();
+        later.insert(0, before("s-before-3", 400));
+        later.insert(0, failure("s-failed-2", "aa", "/lib/zelda.gb", 500));
+        let shown: Vec<_> = cheat_notices(&later, &dismissed, Some(&zelda))
+            .into_iter()
+            .map(|f| f.session.as_str())
+            .collect();
+        assert_eq!(shown, ["s-failed-2", "s-failed"]);
+        // Another game's note is its own.
+        let other = CheatTrackingFailure {
+            game_sha256: "bb".into(),
+            cartridge_path: "/lib/other.gb".into(),
+            ..before("s-other", 50)
+        };
+        assert_ne!(dismiss_key(&other), dismiss_key(&failures[1]));
     }
 
     #[test]

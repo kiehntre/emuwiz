@@ -379,6 +379,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
     second_receipt.origins[0].artifact = second_artifact.clone();
     store.publish("second.json", &second_receipt).unwrap();
     protocol::check_probe_refusals(&ctx, &origin);
+    protocol::check_unrecorded_reads(&ctx, &origin);
     let mut probed = std::collections::BTreeMap::new();
     probed.insert(artifact.path.clone(), origin.clone());
     let probe = observe(t.path(), ctx.clone(), "probe", probed);
@@ -1202,9 +1203,35 @@ fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
             ),
             200,
         ),
+        (
+            receipt(
+                "before",
+                Some(capture::session_failure(
+                    true,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            150,
+        ),
+        (
+            receipt(
+                "plain-before",
+                Some(capture::session_failure(
+                    false,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            160,
+        ),
     ]);
     let sessions: Vec<_> = listed.iter().map(|f| f.session.as_str()).collect();
-    assert_eq!(sessions, ["newer", "older"]);
+    assert_eq!(sessions, ["newer", "before", "older"]);
+    // A save made before tracking is its own kind of note, not a failure;
+    // a plain Play session with the same cause is not listed.
+    assert_eq!(listed[1].kind, CheatTrackingNotice::MadeBeforeTracking);
+    assert_eq!(listed[1].reason, CHEAT_TRACKING_BEFORE_TRACKING);
+    assert!(!listed[1].reason.starts_with(CHEAT_TRACKING_UNVERIFIED));
+    assert_eq!(listed[0].kind, CheatTrackingNotice::Failed);
     let newest = &listed[0];
     assert_eq!(newest.game_sha256, ctx.cartridge.sha256);
     assert_eq!(newest.cartridge_path, ctx.cartridge.path);
