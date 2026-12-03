@@ -797,6 +797,27 @@ impl ContentRule {
             Self::NintendoDs => is_plain_nds(bytes),
         }
     }
+
+    /// For rules decided by the header and the file's size alone (N64, DS:
+    /// cartridges far larger than any read budget), the header bytes needed;
+    /// `None`: the rule needs the whole file.
+    pub fn header_len(self) -> Option<usize> {
+        match self {
+            Self::Nintendo64 => Some(4),
+            Self::NintendoDs => Some(0x160),
+            _ => None,
+        }
+    }
+
+    /// [`Self::allows`] from the first [`Self::header_len`] bytes and the
+    /// file's real size, never the whole image; `false` for other rules.
+    pub fn allows_header(self, header: &[u8], size: u64) -> bool {
+        match self {
+            Self::Nintendo64 => n64_parts(header, size),
+            Self::NintendoDs => nds_parts(header, size),
+            _ => false,
+        }
+    }
 }
 
 /// A Nintendo 64 cartridge image in any of its three byte orders (`.z64`
@@ -804,14 +825,19 @@ impl ContentRule {
 /// first word, and a size of whole 1 MiB steps up to the 64 MiB cartridge
 /// space. A 64DD disk is not one.
 pub fn is_n64(bytes: &[u8]) -> bool {
+    n64_parts(bytes, bytes.len() as u64)
+}
+
+fn n64_parts(header: &[u8], size: u64) -> bool {
     const FIRST: [[u8; 4]; 3] = [
         [0x80, 0x37, 0x12, 0x40],
         [0x37, 0x80, 0x40, 0x12],
         [0x40, 0x12, 0x37, 0x80],
     ];
-    (0x10_0000..=0x400_0000).contains(&bytes.len())
-        && bytes.len().is_multiple_of(0x10_0000)
-        && FIRST.iter().any(|f| bytes[..4] == f[..])
+    (0x10_0000..=0x400_0000).contains(&size)
+        && size.is_multiple_of(0x10_0000)
+        && header.len() >= 4
+        && FIRST.iter().any(|f| header[..4] == f[..])
 }
 
 /// A Nintendo DS cartridge image: the header's logo checksum (0xCF56, the
@@ -819,7 +845,11 @@ pub fn is_n64(bytes: &[u8]) -> bool {
 /// 0x15E bytes (CRC-16/MODBUS) both agree; at most the 512 MiB card size.
 /// A DSi-only or a damaged header is searched, never changed.
 pub fn is_plain_nds(bytes: &[u8]) -> bool {
-    if !(0x200..=0x2000_0000).contains(&bytes.len()) {
+    nds_parts(bytes, bytes.len() as u64)
+}
+
+fn nds_parts(bytes: &[u8], size: u64) -> bool {
+    if !(0x200..=0x2000_0000).contains(&size) || bytes.len() < 0x160 {
         return false;
     }
     let mut crc: u16 = 0xFFFF;

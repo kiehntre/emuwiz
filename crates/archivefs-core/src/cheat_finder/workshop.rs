@@ -499,13 +499,22 @@ fn take_back(
     Ok(put)
 }
 
-/// The byte order 16- and 32-bit values use on this machine (Big for the
-/// N64 and Mega Drive); little-endian where the profile says nothing.
+/// `0x5000 at 9, 0x5010 at 3`: every place of a cheat with its value.
+fn places_text(c: &SavedCheat) -> String {
+    c.ops()
+        .iter()
+        .map(|o| format!("{:#06x} at {}", o.address, o.value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Every place a saved cheat changes, first one first.
 fn places_of(c: &SavedCheat) -> Vec<u32> {
     c.ops().iter().map(|o| o.address).collect()
 }
 
+/// The byte order 16- and 32-bit values use on this machine (Big for the
+/// N64 and Mega Drive); little-endian where the profile says nothing.
 fn machine_order(profile_id: &str) -> Option<Order> {
     super::profiles::by_id(profile_id).and_then(|p| Order::from_memscan(p.byte_order.0))
 }
@@ -1855,6 +1864,9 @@ impl Workshop {
                 &format!("{address:#06x} was not set in this session"),
             );
         }
+        // An answer at any place of a saved cheat being tried is that
+        // cheat's answer (multi-line codes are tried at their first place).
+        let address = self.tried_cheat_at(address).unwrap_or(address);
         if self.last_kind.get(&address) == Some(&KIND_FREEZE) {
             return self.record_freeze_seen(address, seen);
         }
@@ -1884,6 +1896,18 @@ impl Workshop {
     /// saved cheat being tried there, over every place it holds (a
     /// multi-line code whose first place the game never touches is still
     /// confirmed by the others); otherwise at that place only.
+    /// The first place of the saved cheat being tried that changes
+    /// `address`, if any.
+    fn tried_cheat_at(&self, address: u32) -> Option<u32> {
+        if self.trying.contains_key(&address) {
+            return Some(address);
+        }
+        self.trying_places
+            .iter()
+            .find(|(first, places)| self.trying.contains_key(first) && places.contains(&address))
+            .map(|(first, _)| *first)
+    }
+
     fn tried_at(&self, address: u32) -> u64 {
         let one = |a: &u32| self.put_back.get(a).copied().unwrap_or(0);
         match self.trying_places.get(&address) {
@@ -2625,15 +2649,15 @@ impl Workshop {
         }
         let evidence = match put_back {
             Some(n) => format!(
-                "Imported; tried here: held {address:#06x} at {} (every write read back); the \
-                 game changed it and the freeze put it back {n} times; asked \"Did the value \
-                 stay fixed when the game tried to change it?\", the answer was yes.",
-                c.value
+                "Imported; tried here: held {} (every write read back); the game changed it \
+                 and the freeze put it back {n} times; asked \"Did the value stay fixed when \
+                 the game tried to change it?\", the answer was yes.",
+                places_text(&c)
             ),
             None => format!(
-                "Imported; tried here: set {address:#06x} to {v} and read back {v}; asked \"Did \
-                 the game change?\", the answer was yes.",
-                v = c.value
+                "Imported; tried here: set {} and read every one back; asked \"Did the game \
+                 change?\", the answer was yes.",
+                places_text(&c)
             ),
         };
         match store.verify(&key, &id, &evidence) {
@@ -2679,17 +2703,17 @@ impl Workshop {
         };
         let evidence = match put_back {
             Some(n) => format!(
-                "{how} {}: held {address:#06x} at {} (every write read \
-                 back); the game changed it and the freeze put it back {n} times; asked \"Did \
-                 the value stay fixed when the game tried to change it?\", the answer was yes.",
+                "{how} {}: held {} (every write read back); the game changed it and the \
+                 freeze put it back {n} times; asked \"Did the value stay fixed when the game \
+                 tried to change it?\", the answer was yes.",
                 &core[..12],
-                c.value
+                places_text(c)
             ),
             None => format!(
-                "{how} {}: set {address:#06x} to {v} and read back {v}; \
-                 asked \"Did the game change?\", the answer was yes.",
+                "{how} {}: set {} and read every one back; asked \"Did the game change?\", \
+                 the answer was yes.",
                 &core[..12],
-                v = c.value
+                places_text(c)
             ),
         };
         self.trying.remove(&address);
@@ -2869,8 +2893,7 @@ impl Workshop {
                 .map(|(c, why)| json!({"id": c.id, "name": c.name, "why": why}))
                 .collect::<Vec<_>>()
         };
-        let what =
-            |c: &SavedCheat| format!("  {}: holds {:#06x} at {}", c.name, c.address, c.value);
+        let what = |c: &SavedCheat| format!("  {}: holds {}", c.name, places_text(c));
         let mut json = json!({
             "event": EV,
             "written": false,
@@ -4329,8 +4352,14 @@ mod tests {
         // A place not being tried as a cheat counts only itself.
         w.put_back.insert(0x6000, 1);
         assert_eq!(w.tried_at(0x6000), 1);
+        // An answer at the second place is the cheat's answer.
+        assert_eq!(w.tried_cheat_at(0x5010), Some(0x5000));
+        assert_eq!(w.tried_cheat_at(0x5000), Some(0x5000));
+        assert_eq!(w.tried_cheat_at(0x6000), None);
+        assert_eq!(places_text(&c), "0x5000 at 9, 0x5010 at 3");
         w.trying.clear();
         assert_eq!(w.tried_at(0x5000), 0, "no longer being tried");
+        assert_eq!(w.tried_cheat_at(0x5010), None);
     }
 
     #[test]

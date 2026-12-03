@@ -569,3 +569,68 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
     assert!(m.additions.is_empty());
     assert!(m.conflicts[0].1.contains("several changes"));
 }
+
+/// Codex review of #633: N64 and DS cartridges larger than 8 MiB are judged
+/// by their header and real size (sparse files: nothing near the size is
+/// read or written to disk), and the limits stay each platform's own.
+#[test]
+fn large_n64_and_ds_cartridges_are_judged_by_header_and_size() {
+    use std::io::{Seek, SeekFrom, Write};
+    let d = tempfile::tempdir().unwrap();
+    let sparse = |name: &str, header: &[u8], size: u64| {
+        let p = d.path().join(name);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(header).unwrap();
+        f.seek(SeekFrom::Start(size - 1)).unwrap();
+        f.write_all(&[0]).unwrap();
+        p
+    };
+    let n64 = rule_for("nintendo-64-parallel-n64").unwrap();
+    let z64 = [0x80, 0x37, 0x12, 0x40];
+    assert!(n64.allows(&sparse("a.z64", &z64, 16 << 20)), "16 MiB N64");
+    assert!(n64.allows(&sparse("b.z64", &z64, 64 << 20)), "64 MiB N64");
+    assert!(!n64.allows(&sparse("c.z64", &z64, 65 << 20)), "past 64 MiB");
+    assert!(
+        !n64.allows(&sparse("d.z64", &z64, (16 << 20) + 1)),
+        "not whole MiB"
+    );
+    assert!(
+        !n64.allows(&sparse("e.z64", &[0xE8, 0x48, 0xD3, 0x16], 16 << 20)),
+        "64DD"
+    );
+
+    let mut h = vec![0u8; 0x200];
+    h[..12].copy_from_slice(b"NEW MARIO   ");
+    h[0x15C..0x15E].copy_from_slice(&0xCF56u16.to_le_bytes());
+    let mut c: u16 = 0xFFFF;
+    for &x in &h[..0x15E] {
+        c ^= u16::from(x);
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                (c >> 1) ^ 0xA001
+            } else {
+                c >> 1
+            };
+        }
+    }
+    h[0x15E..0x160].copy_from_slice(&c.to_le_bytes());
+    let nds = rule_for("nintendo-ds-melonds").unwrap();
+    assert!(nds.allows(&sparse("a.nds", &h, 128 << 20)), "128 MiB DS");
+    assert!(nds.allows(&sparse("b.nds", &h, 512 << 20)), "512 MiB DS");
+    assert!(
+        !nds.allows(&sparse("c.nds", &h, (512 << 20) + 1)),
+        "past 512 MiB"
+    );
+    let mut bad = h.clone();
+    bad[0] ^= 1;
+    assert!(
+        !nds.allows(&sparse("d.nds", &bad, 128 << 20)),
+        "header checksum"
+    );
+    assert!(!nds.allows(&d.path().join("missing.nds")), "unreadable");
+    // Other machines keep the whole-file rule and its 8 MiB bound.
+    let md = rule_for("mega-drive-genesis-plus-gx").unwrap();
+    let mut m = vec![0u8; 0x200];
+    m[0x100..0x110].copy_from_slice(b"SEGA GENESIS    ");
+    assert!(!md.allows(&sparse("a.md", &m, 16 << 20)));
+}

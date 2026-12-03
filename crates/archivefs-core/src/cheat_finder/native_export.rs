@@ -189,11 +189,23 @@ impl ExportRule {
     pub fn allows(&self, content: &Path) -> bool {
         use std::io::Read;
         const LIMIT: u64 = 8 * 1024 * 1024;
+        let rule: Option<ContentRule> = core_ram::binding(self.profile).map(|b| b.content);
+        // N64 and DS cartridges (up to 64 and 512 MiB) are judged by their
+        // header and real size; the whole image is never read (Codex, #633).
+        if let Some((rule, need)) = rule.and_then(|r| Some((r, r.header_len()?))) {
+            let mut header = Vec::new();
+            return std::fs::File::open(content)
+                .and_then(|f| {
+                    let size = f.metadata()?.len();
+                    f.take(need as u64).read_to_end(&mut header)?;
+                    Ok(size)
+                })
+                .is_ok_and(|size| rule.allows_header(&header, size));
+        }
         let mut bytes = Vec::new();
         let read = std::fs::File::open(content)
             .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
             .is_ok();
-        let rule: Option<ContentRule> = core_ram::binding(self.profile).map(|b| b.content);
         read && match rule {
             Some(rule) => bytes.len() as u64 <= LIMIT && rule.allows(content, &bytes),
             None => super::write::content_is_original_game_boy(&bytes),
