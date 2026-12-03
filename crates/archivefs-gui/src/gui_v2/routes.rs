@@ -1021,6 +1021,8 @@ pub(super) enum Route {
     GameCheck(i64),
     /// Read-only comparison of the files in the game folders with the catalogue.
     LibraryFiles,
+    /// Systems confirmed once for whole folders, with bulk confirmation.
+    FolderSystems,
     /// A native page for a former legacy-only tool.
     Tool(ToolPage),
     Task {
@@ -1048,6 +1050,7 @@ impl Route {
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
+            Self::FolderSystems => Section::Check,
             Self::Tool(tool) => tool.home(),
         }
     }
@@ -1100,6 +1103,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         }
         labels.push("Find a value".to_string());
         return labels;
+    }
+    if matches!(route, Route::FolderSystems) {
+        return vec!["Check Games".into(), "Folder systems".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];
