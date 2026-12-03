@@ -612,8 +612,32 @@ fn seen(save_dir: &Path) -> std::collections::BTreeMap<String, String> {
 }
 
 fn remember(save_dir: &Path, key: &str, bytes: &[u8]) -> Result<(), String> {
+    remember_record(save_dir, key, hex(&Sha256::digest(bytes)))
+}
+
+/// What is remembered for a battery save's clock: its digest, or that the
+/// save had none.
+const NO_CLOCK: &str = "no clock";
+
+fn clock_record(clock: Option<&[u8]>) -> String {
+    clock.map_or_else(|| NO_CLOCK.to_string(), |bytes| hex(&Sha256::digest(bytes)))
+}
+
+/// The clock (`.rtc`) beside the battery save at `srm`, if it has one.
+fn clock_beside(rom: &Path, srm: &Path) -> Result<(PathBuf, Option<Vec<u8>>), String> {
+    let name = named(rom, "rtc").ok_or("This game has no save name.")?;
+    let path = srm.with_file_name(name);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => Some(read_small(&path)?),
+        Ok(_) => return Err(format!("{} is not a plain file.", path.display())),
+        Err(_) => None,
+    };
+    Ok((path, bytes))
+}
+
+fn remember_record(save_dir: &Path, key: &str, value: String) -> Result<(), String> {
     let mut record = seen(save_dir);
-    record.insert(key.to_string(), hex(&Sha256::digest(bytes)));
+    record.insert(key.to_string(), value);
     let text = serde_json::to_vec_pretty(&record)
         .map_err(|error| format!("Could not record the save: {error}"))?;
     replace_private(&save_dir.join(SEEN_RECORD), &text)
@@ -881,8 +905,25 @@ pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) ->
                 continue;
             };
             let digest = hex(&Sha256::digest(&outside));
-            if known.get(&seen_key(rom, &outside_path)) == Some(&digest)
-                || inside.as_deref() == Some(&outside[..])
+            // A battery save is the same only when its clock is too: a
+            // changed, added or removed `.rtc` is a new choice.
+            let (clock_known, clock_same) = if slot.is_none() {
+                let Ok((clock_path, theirs)) = clock_beside(rom, &outside_path) else {
+                    continue;
+                };
+                let ours = clock_beside(rom, &inside_path).ok().and_then(|(_, b)| b);
+                let remembered = known
+                    .get(&seen_key(rom, &clock_path))
+                    .map_or(NO_CLOCK, String::as_str);
+                (
+                    remembered == clock_record(theirs.as_deref()),
+                    ours == theirs,
+                )
+            } else {
+                (true, true)
+            };
+            if (known.get(&seen_key(rom, &outside_path)) == Some(&digest) && clock_known)
+                || (inside.as_deref() == Some(&outside[..]) && clock_same)
             {
                 continue;
             }
@@ -950,17 +991,32 @@ fn use_beside_item_with(
             pair.outside.display()
         ));
     }
+    // Snes9x must be proved closed before anything is copied in, whether or
+    // not EmuWiz has a save there yet, and again right before each file is
+    // published.
+    let closed = || -> Result<(), String> {
+        use crate::save_snapshots::SaveQuiescenceRequirement;
+        match crate::save_snapshots::history::restore_quiescence(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            &pair.inside,
+            observer,
+        ) {
+            SaveQuiescenceRequirement::ConfirmedClosed => Ok(()),
+            _ => Err(
+                "Snes9x is running, or EmuWiz could not confirm it is closed, so nothing \
+                      was copied in. Close Snes9x and try again."
+                    .into(),
+            ),
+        }
+    };
+    closed()?;
     // The clock beside the person's save, and EmuWiz's clock.
     let clock = if is_battery {
+        let (from, theirs) = clock_beside(rom, &pair.outside)?;
         let name = named(rom, "rtc").ok_or("This game has no save name.")?;
-        let theirs = pair.outside.with_file_name(&name);
-        let theirs = match fs::symlink_metadata(&theirs) {
-            Ok(meta) if meta.is_file() => Some((theirs.clone(), read_small(&theirs)?)),
-            _ => None,
-        };
         Some((
             Pair {
-                outside: pair.outside.with_file_name(&name),
+                outside: from,
                 inside: pair.save_dir.join(&name),
                 name,
                 save_dir: pair.save_dir.clone(),
@@ -971,36 +1027,76 @@ fn use_beside_item_with(
         None
     };
     private_dir(&pair.save_dir)?;
+    let current = |path: &Path| read_capped(path, MAX_STATE_BYTES).ok();
+    let save_before = current(&pair.inside);
+    let clock_before = clock.as_ref().and_then(|(clock, _)| current(&clock.inside));
     // Everything EmuWiz is about to replace is kept first; nothing is written
     // unless every copy was made and verified.
-    let kept = match fs::symlink_metadata(&pair.inside) {
-        Ok(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
-        Err(_) => None,
+    let kept = match save_before {
+        Some(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
+        None => None,
     };
-    if let Some((clock, _)) = &clock
-        && fs::symlink_metadata(&clock.inside).is_ok()
-    {
+    if let (Some((clock, _)), Some(_)) = (&clock, &clock_before) {
         keep_a_copy(clock, game_key, roots, observer)?;
     }
-    replace_private(&pair.inside, &bytes)?;
+    publish(
+        &pair.inside,
+        save_before.as_deref(),
+        Some(bytes.as_slice()),
+        &closed,
+    )?;
     remember(&pair.save_dir, &seen_key(rom, &pair.outside), &bytes)?;
-    match clock {
-        Some((clock, Some((from, bytes)))) => {
-            replace_private(&clock.inside, &bytes)?;
-            remember(&clock.save_dir, &seen_key(rom, &from), &bytes)?;
+    if let Some((clock, theirs)) = clock {
+        if theirs.is_some() || clock_before.is_some() {
+            publish(
+                &clock.inside,
+                clock_before.as_deref(),
+                theirs.as_deref(),
+                &closed,
+            )
+            .map_err(|why| format!("The save was copied in, but its clock was not: {why}"))?;
         }
-        Some((clock, None)) if fs::symlink_metadata(&clock.inside).is_ok() => {
-            fs::remove_file(&clock.inside).map_err(|error| {
-                format!(
-                    "The save was copied in, but EmuWiz's old clock {} (kept on the Saves \
-                     page) could not be taken out: {error}",
-                    clock.inside.display()
-                )
-            })?;
-        }
-        _ => {}
+        remember_record(
+            &clock.save_dir,
+            &seen_key(rom, &clock.outside),
+            clock_record(theirs.as_deref()),
+        )?;
     }
     Ok(kept)
+}
+
+/// Puts `bytes` at `path` (or, for `None`, takes the file out) only while
+/// Snes9x is still proved closed and `path` still holds exactly `before`. A
+/// file that was not there is created without replacing anything
+/// (`RENAME_NOREPLACE`), so one Snes9x wrote meanwhile is never lost.
+fn publish(
+    path: &Path,
+    before: Option<&[u8]>,
+    bytes: Option<&[u8]>,
+    closed: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    closed()?;
+    let changed = || {
+        format!(
+            "{} changed meanwhile, so it was left as it is.",
+            path.display()
+        )
+    };
+    match (before, bytes) {
+        (None, Some(bytes)) => crate::atomic_text::create_new_private(path, bytes)
+            .map_err(|error| format!("{} {error}", changed())),
+        (Some(before), bytes) => {
+            if read_capped(path, MAX_STATE_BYTES).ok().as_deref() != Some(before) {
+                return Err(changed());
+            }
+            match bytes {
+                Some(bytes) => replace_private(path, bytes),
+                None => fs::remove_file(path)
+                    .map_err(|error| format!("{} could not be taken out: {error}", path.display())),
+            }
+        }
+        (None, None) => Ok(()),
+    }
 }
 
 /// Keep EmuWiz's save (or, for a state EmuWiz does not have, leave it out):
@@ -1015,6 +1111,14 @@ pub fn keep_emuwiz_item(
     let pair = checked_pair(rom, game_key, roots, outside)?;
     let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
     private_dir(&pair.save_dir)?;
+    if kind_of(&pair.name) == SaveKind::Battery {
+        let (clock, theirs) = clock_beside(rom, &pair.outside)?;
+        remember_record(
+            &pair.save_dir,
+            &seen_key(rom, &clock),
+            clock_record(theirs.as_deref()),
+        )?;
+    }
     remember(&pair.save_dir, &seen_key(rom, &pair.outside), &bytes)
 }
 
