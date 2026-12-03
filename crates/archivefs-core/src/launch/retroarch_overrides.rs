@@ -273,6 +273,11 @@ pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Ve
 /// folder `core_dir`, in order ([`override_names`]), with what each says:
 /// `None` when it is not there. Read as safely as for cheats: a link, a file
 /// that is not a regular one or too large is an error, never guessed at.
+/// Every name RetroArch could build a file from is looked at, the long ones
+/// the cheat name rule leaves out too (RetroArch has no such limit): one
+/// that cannot be looked at (too long for the folder, say) is an error, so a
+/// file RetroArch would read is never passed over. Only a name that cannot
+/// be a file's (empty, `.`, `..`, with a `/` or NUL) is skipped.
 pub(crate) fn override_layers(
     core_dir: &Path,
     core_library_name: &str,
@@ -280,8 +285,8 @@ pub(crate) fn override_layers(
 ) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let mut layers = Vec::new();
     for name in override_names(core_library_name, content_path) {
-        if !is_safe_cheat_name_part(&name) {
-            continue; // cannot name a RetroArch override file; nothing to read
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            continue; // cannot be a file's name; RetroArch reads nothing there
         }
         let path = core_dir.join(format!("{name}.cfg"));
         let text = examine(&path).map_err(|reason| {
