@@ -2516,17 +2516,45 @@ pub(crate) enum RetroArchLaunchDisplay {
 /// [`Self::poll`] always advances whatever is tracked so a running process
 /// is reaped even after the user selects a different game; rendering only
 /// ever shows it when the currently displayed candidate's key matches.
+/// What a Play with cheats session says about tracking its saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheatTrackingNote {
+    pub(crate) text: String,
+    /// Owner 2026-12-03: `true` only for tracking that applies and could not
+    /// be verified (a warning, "needs attention"); unsupported tracking is
+    /// neutral information.
+    pub(crate) attention: bool,
+}
+
+impl CheatTrackingNote {
+    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+        if self.attention {
+            ui.colored_label(ui.visuals().warn_fg_color, &self.text);
+        } else {
+            ui.label(&self.text);
+        }
+    }
+}
+
 /// The words for a cheat session's tracking result: nothing when it is
-/// witnessed; otherwise the reason, and while it runs that the game is fine.
+/// verified; otherwise why, and while it runs that the game is fine.
 pub(crate) fn cheat_tracking_warning(
-    tracking: &Result<(), String>,
+    tracking: &archivefs_core::sram_provenance::CheatTracking,
     running: bool,
-) -> Option<String> {
-    let why = tracking.as_ref().err()?;
-    Some(if running {
-        format!("{why} The game is running normally.")
-    } else {
-        why.clone()
+) -> Option<CheatTrackingNote> {
+    use archivefs_core::sram_provenance::CheatTracking;
+    let (why, attention) = match tracking {
+        CheatTracking::Verified => return None,
+        CheatTracking::Unsupported(why) => (why, false),
+        CheatTracking::Failed(why) => (why, true),
+    };
+    Some(CheatTrackingNote {
+        text: if running && attention {
+            format!("{why} The game is running normally.")
+        } else {
+            why.clone()
+        },
+        attention,
     })
 }
 
@@ -2921,11 +2949,17 @@ impl RetroArchLaunchState {
     pub(crate) fn cheat_tracking_warning_for(
         &self,
         request: &RetroArchLaunchRequest,
-    ) -> Option<String> {
-        let (key, stage) = self.tracked.as_ref()?;
+    ) -> Option<CheatTrackingNote> {
+        let (key, _) = self.tracked.as_ref()?;
         if *key != RetroArchLaunchKey::from_request(request) {
             return None;
         }
+        self.tracked_cheat_tracking_warning()
+    }
+
+    /// [`Self::cheat_tracking_warning_for`] for whichever launch is tracked.
+    pub(crate) fn tracked_cheat_tracking_warning(&self) -> Option<CheatTrackingNote> {
+        let (_, stage) = self.tracked.as_ref()?;
         let (session, running) = match stage {
             RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
             RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
@@ -2940,7 +2974,36 @@ impl RetroArchLaunchState {
         &mut self,
         request: &RetroArchLaunchRequest,
     ) -> Option<String> {
-        let this_key = RetroArchLaunchKey::from_request(request);
+        self.cheats_left_out_for_key(&RetroArchLaunchKey::from_request(request))
+    }
+
+    /// Owner 2026-12-03: Game Details shows its game's last Play with cheats
+    /// notes (cheats left out, tracking) where Play was pressed, not only on
+    /// the Launch page. Nothing for another game's launch.
+    pub(crate) fn cheat_notes_for_content(&mut self, content: &Path) -> Vec<CheatTrackingNote> {
+        let Some(key) = self
+            .tracked
+            .as_ref()
+            .map(|(key, _)| key)
+            .filter(|key| key.content_path == content)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let left_out = self
+            .cheats_left_out_for_key(&key)
+            .map(|text| CheatTrackingNote {
+                text,
+                attention: true,
+            });
+        left_out
+            .into_iter()
+            .chain(self.tracked_cheat_tracking_warning())
+            .collect()
+    }
+
+    fn cheats_left_out_for_key(&mut self, this_key: &RetroArchLaunchKey) -> Option<String> {
+        let this_key = this_key.clone();
         let tracked = self.tracked.as_ref().map(|(key, _)| key);
         let (key, left_out) = self.cheats_left_out.as_mut()?;
         if *key != this_key || tracked != Some(&this_key) {
@@ -7008,8 +7071,8 @@ fn show_launch_action(
     }
     let display = launch_state.display_for(&request);
     show_retroarch_launch_feedback(ui, &display);
-    if let Some(warning) = launch_state.cheat_tracking_warning_for(&request) {
-        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    if let Some(note) = launch_state.cheat_tracking_warning_for(&request) {
+        note.show(ui);
     }
     for line in launch_state.cheat_lines(&request) {
         ui.small(line);

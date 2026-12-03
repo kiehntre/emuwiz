@@ -838,24 +838,99 @@ fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
     // Plain Play reports nothing about cheats.
     assert_eq!(capture::cheat_tracking(false, None, true), None);
     assert_eq!(capture::cheat_tracking(false, None, false), None);
-    // Play with cheats: Ok only when observed; otherwise a reason that says so.
-    assert_eq!(capture::cheat_tracking(true, None, true), Some(Ok(())));
-    let refused = format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs");
+    // Play with cheats: Verified only when observed; otherwise the refusal.
+    assert_eq!(
+        capture::cheat_tracking(true, None, true),
+        Some(CheatTracking::Verified)
+    );
+    let refused =
+        CheatTracking::Failed(format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs"));
+    let unsupported = CheatTracking::Unsupported(CHEAT_TRACKING_UNSUPPORTED.into());
     for observed in [true, false] {
-        assert_eq!(
-            capture::cheat_tracking(true, Some(&refused), observed),
-            Some(Err(refused.clone()))
-        );
+        for refusal in [&refused, &unsupported] {
+            assert_eq!(
+                capture::cheat_tracking(true, Some(refusal), observed),
+                Some(refusal.clone())
+            );
+        }
     }
-    let detached = capture::cheat_tracking(true, None, false)
-        .unwrap()
-        .unwrap_err();
+    let Some(CheatTracking::Failed(detached)) = capture::cheat_tracking(true, None, false) else {
+        panic!("an observer that did not attach is a failure");
+    };
     assert!(
         detached.starts_with(CHEAT_TRACKING_UNVERIFIED),
         "{detached}"
     );
     assert!(CHEAT_TRACKING_UNVERIFIED.contains("could not be verified"));
     assert!(CHEAT_TRACKING_UNVERIFIED.contains("not recorded as made with cheats"));
+}
+
+/// Owner 2026-12-03: a system without cheat-save tracking is neutral
+/// information; a supported one that cannot be verified is a failure. Neither
+/// ever claims a save was made with or without cheats.
+#[test]
+fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning() {
+    use crate::emulator_environment::retroarch::{ProfileKind, ProfileScope};
+    let applies = |kind, scope, core: &str, platform: &str| {
+        capture::observation_applies(kind, scope, core, platform)
+    };
+    assert!(applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert!(applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy Color"
+    ));
+    // Phantasy Star on Master System, another Game Boy core, Flatpak, a
+    // system-wide profile: no tracking exists.
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "genesis_plus_gx",
+        "MasterSystem"
+    ));
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "sameboy",
+        "Game Boy"
+    ));
+    assert!(!applies(
+        ProfileKind::Flatpak,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::System,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert_eq!(
+        not_observed(
+            false,
+            "Automatic SRAM observation is not supported for this launch"
+        ),
+        CheatTracking::Unsupported(CHEAT_TRACKING_UNSUPPORTED.into())
+    );
+    let CheatTracking::Failed(why) = not_observed(true, "Launch config differs") else {
+        panic!("supported but unverified is a failure");
+    };
+    assert_eq!(
+        why,
+        format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs")
+    );
+    assert!(!CHEAT_TRACKING_UNSUPPORTED.contains("could not"));
+    assert!(
+        CHEAT_TRACKING_UNSUPPORTED
+            .contains("not marked as made with cheats, nor as made without them")
+    );
 }
 
 #[test]

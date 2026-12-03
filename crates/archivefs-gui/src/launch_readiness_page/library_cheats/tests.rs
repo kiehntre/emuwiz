@@ -162,20 +162,43 @@ fn play_names_every_turned_on_cheat_it_left_out_and_why() {
     );
 }
 
-/// Owner 2026-12-03: a cheat session that is not witnessed says why (and,
-/// while it runs, that the game is fine); a witnessed one says nothing.
+/// Owner 2026-12-03: three outcomes. Verified says nothing; unsupported
+/// tracking is neutral information; tracking that applies but could not be
+/// verified is a warning that needs attention and, while the game runs, says
+/// the game is fine.
 #[test]
 fn an_unwitnessed_cheat_session_is_explained_and_a_witnessed_one_is_quiet() {
     use crate::launch_readiness_page::cheat_tracking_warning;
-    use archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED;
-    assert_eq!(cheat_tracking_warning(&Ok(()), true), None);
-    assert_eq!(cheat_tracking_warning(&Ok(()), false), None);
-    let why = format!("{CHEAT_TRACKING_UNVERIFIED}the game file's fingerprint could not be read.");
-    let running = cheat_tracking_warning(&Err(why.clone()), true).unwrap();
-    assert!(running.starts_with(CHEAT_TRACKING_UNVERIFIED), "{running}");
-    assert!(
-        running.ends_with("The game is running normally."),
-        "{running}"
+    use archivefs_core::sram_provenance::{
+        CHEAT_TRACKING_UNSUPPORTED, CHEAT_TRACKING_UNVERIFIED, CheatTracking,
+    };
+    assert_eq!(cheat_tracking_warning(&CheatTracking::Verified, true), None);
+    assert_eq!(
+        cheat_tracking_warning(&CheatTracking::Verified, false),
+        None
     );
-    assert_eq!(cheat_tracking_warning(&Err(why.clone()), false), Some(why));
+    let why = format!("{CHEAT_TRACKING_UNVERIFIED}the game file's fingerprint could not be read.");
+    let failed = CheatTracking::Failed(why.clone());
+    let running = cheat_tracking_warning(&failed, true).unwrap();
+    assert!(running.attention);
+    assert!(
+        running.text.starts_with(CHEAT_TRACKING_UNVERIFIED),
+        "{running:?}"
+    );
+    assert!(
+        running.text.ends_with("The game is running normally."),
+        "{running:?}"
+    );
+    let ended = cheat_tracking_warning(&failed, false).unwrap();
+    assert!(ended.attention);
+    assert_eq!(ended.text, why);
+    let unsupported = CheatTracking::Unsupported(CHEAT_TRACKING_UNSUPPORTED.into());
+    for running in [true, false] {
+        let note = cheat_tracking_warning(&unsupported, running).unwrap();
+        assert!(
+            !note.attention,
+            "unsupported tracking never needs attention"
+        );
+        assert_eq!(note.text, CHEAT_TRACKING_UNSUPPORTED);
+    }
 }

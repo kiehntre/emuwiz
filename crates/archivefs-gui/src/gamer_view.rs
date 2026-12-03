@@ -741,8 +741,8 @@ fn featured_retroarch_launch_action(
     if let Some(note) = launch_state.cheats_left_out_for(request) {
         ui.colored_label(ui.visuals().warn_fg_color, note);
     }
-    if let Some(warning) = launch_state.cheat_tracking_warning_for(request) {
-        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    if let Some(note) = launch_state.cheat_tracking_warning_for(request) {
+        note.show(ui);
     }
     launch_state.show_stop_control(ui);
     // Integration: the executor state machine, polling and running/closed/

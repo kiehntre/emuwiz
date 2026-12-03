@@ -1333,7 +1333,11 @@ fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
     ];
     let why = cheat_run_attestation(&args, root.path(), &missing, &ids).unwrap_err();
     assert_eq!(why, "the game file's fingerprint could not be read");
-    let shown = unwitnessed(why);
+    let crate::sram_provenance::CheatTracking::Failed(shown) =
+        crate::sram_provenance::not_observed(true, &format!("{why}."))
+    else {
+        panic!("a launch that tracking applies to fails, it is never unsupported");
+    };
     assert!(
         shown.starts_with(crate::sram_provenance::CHEAT_TRACKING_UNVERIFIED),
         "{shown}"

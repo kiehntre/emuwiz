@@ -79,6 +79,9 @@ pub(super) struct NativeWorkflows {
     readiness_job: Option<u64>,
     setup_job: Option<u64>,
     launch_job: Option<u64>,
+    /// Whether this launch's failed cheat tracking is already in Activity
+    /// (once per launch; owner 2026-12-03).
+    launch_tracking_reported: bool,
     launch_game_at_start: Option<i64>,
     /// The file the launch in progress was started from.
     launch_played: Option<PathBuf>,
@@ -633,6 +636,7 @@ impl NativeWorkflows {
             readiness_job: None,
             setup_job: None,
             launch_job: None,
+            launch_tracking_reported: false,
             launch_game_at_start: None,
             launch_played: None,
             launches_finished: 0,
@@ -769,6 +773,7 @@ impl NativeWorkflows {
             let job = activity.queue("Launching game", self.selected_route(), false);
             activity.start(job);
             self.launch_job = Some(job);
+            self.launch_tracking_reported = false;
         } else if !active
             && self.launch_was_active
             && let Some(job) = self.launch_job.take()
@@ -795,6 +800,29 @@ impl NativeWorkflows {
             self.launch_kind = None;
         }
         self.launch_was_active = active;
+        self.observe_cheat_tracking(activity);
+    }
+
+    /// Owner 2026-12-03: Play with cheats tracking that applies but could not
+    /// be verified needs attention in Activity, as soon as it is known (the
+    /// game keeps running). Unsupported tracking is information only and is
+    /// shown on Game Details, never as needing attention.
+    fn observe_cheat_tracking(&mut self, activity: &mut Activity) {
+        if self.launch_tracking_reported || self.launch_kind != Some(LaunchKind::RetroArch) {
+            return;
+        }
+        if let Some(note) = self.app.launch_retroarch.tracked_cheat_tracking_warning() {
+            self.launch_tracking_reported = true;
+            if note.attention {
+                let job = activity.queue("Cheat tracking", self.selected_route(), false);
+                activity.start(job);
+                activity.finish(
+                    job,
+                    "Saves from this session are not recorded as made with cheats.".into(),
+                    Some(note.text),
+                );
+            }
+        }
     }
 
     /// How many launches have finished since EmuWiz started.
@@ -1521,6 +1549,7 @@ impl NativeWorkflows {
             summary.warnings.insert(0, CHECKING_BIOS.into());
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
+        summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
         (summary, input)
     }
 

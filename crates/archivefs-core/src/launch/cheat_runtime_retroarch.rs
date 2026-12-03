@@ -751,15 +751,6 @@ fn cheat_run_attestation(
     })
 }
 
-/// Why a Play with cheats session is not recorded as made with cheats, when
-/// the launch could not state a detail the save observer needs.
-fn unwitnessed(missing: &str) -> String {
-    format!(
-        "{}{missing}.",
-        crate::sram_provenance::CHEAT_TRACKING_UNVERIFIED
-    )
-}
-
 /// The composition after preflight and root selection, separate so it can be
 /// tested with a command built around a fake emulator executable and a known
 /// Flatpak layout.
@@ -991,9 +982,14 @@ pub fn launch_prepared_command(
                     super::execution::spawn_retroarch_attested(command, &attestation, verify)
                 }
                 // Not witnessed: the game still runs, and the player is told.
+                // Unsupported systems say so as information, not a failure.
                 Err(missing) => {
+                    let tracking = crate::sram_provenance::not_observed(
+                        crate::sram_provenance::observation_supported(&command),
+                        &format!("{missing}."),
+                    );
                     super::execution::spawn_retroarch_guarded(command, verify).map(|mut process| {
-                        process.cheat_tracking = Some(Err(unwitnessed(missing)));
+                        process.cheat_tracking = Some(tracking);
                         process
                     })
                 }

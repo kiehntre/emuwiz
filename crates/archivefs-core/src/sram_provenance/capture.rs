@@ -197,17 +197,8 @@ impl Prepared {
         command: &RetroArchCommand,
         cheats: Option<&CheatRunAttestation>,
     ) -> Result<Self, String> {
-        if OBSERVER.is_empty()
-            || command.selection.profile.profile_kind != ProfileKind::Native
-            || command.selection.profile.scope
-                != crate::emulator_environment::retroarch::ProfileScope::User
-            || command.selection.core_stem != "gambatte"
-            || !matches!(
-                command.selection.platform_id.as_str(),
-                "Game Boy" | "Game Boy Color"
-            )
-        {
-            return Err("Automatic SRAM observation is not supported for this launch".into());
+        if !observation_supported(command) {
+            return Err(UNSUPPORTED_LAUNCH.into());
         }
         if std::env::vars_os().any(|(k, v)| k.to_string_lossy().starts_with("LD_") && !v.is_empty())
         {
@@ -426,7 +417,7 @@ pub(crate) struct LaunchObservation {
     /// A Play with cheats launch (an attestation was given).
     attested: bool,
     /// Why an attested launch cannot be observed, shown to the person.
-    cheat_refusal: Option<String>,
+    cheat_refusal: Option<CheatTracking>,
 }
 /// The marker `compose_base_config` writes between the person's own settings
 /// and the launch's generated ones.
@@ -576,17 +567,60 @@ pub(super) fn session_failure(cheat_run: bool, reason: String) -> String {
 /// the reason, which always says tracking could not be verified.
 pub(super) fn cheat_tracking(
     attested: bool,
-    refusal: Option<&str>,
+    refusal: Option<&CheatTracking>,
     observed: bool,
-) -> Option<Result<(), String>> {
+) -> Option<CheatTracking> {
     attested.then(|| match (refusal, observed) {
-        (Some(reason), _) => Err(reason.to_string()),
-        (None, true) => Ok(()),
-        (None, false) => Err(format!(
+        (Some(refused), _) => refused.clone(),
+        (None, true) => CheatTracking::Verified,
+        (None, false) => CheatTracking::Failed(format!(
             "{}the save observer could not be attached",
             super::CHEAT_TRACKING_UNVERIFIED
         )),
     })
+}
+
+/// Why observation does not apply to a launch at all, as opposed to failing.
+const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
+
+/// Whether save observation exists for this launch at all (owner scope):
+/// see [`observation_applies`]. Everything else is unsupported, not failed.
+#[must_use]
+pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
+    !OBSERVER.is_empty()
+        && observation_applies(
+            command.selection.profile.profile_kind,
+            command.selection.profile.scope,
+            &command.selection.core_stem,
+            &command.selection.platform_id,
+        )
+}
+
+/// Native RetroArch in the person's own profile, the Gambatte core, and an
+/// original Game Boy or Game Boy Color game: the only launches observed.
+#[must_use]
+pub(super) fn observation_applies(
+    kind: ProfileKind,
+    scope: crate::emulator_environment::retroarch::ProfileScope,
+    core_stem: &str,
+    platform_id: &str,
+) -> bool {
+    kind == ProfileKind::Native
+        && scope == crate::emulator_environment::retroarch::ProfileScope::User
+        && core_stem == "gambatte"
+        && matches!(platform_id, "Game Boy" | "Game Boy Color")
+}
+
+/// A Play with cheats launch's tracking outcome when it cannot be observed:
+/// where observation does not exist it is information (`Unsupported`); where
+/// it does, any reason is a failure.
+#[must_use]
+pub(crate) fn not_observed(supported: bool, reason: &str) -> CheatTracking {
+    if supported {
+        CheatTracking::Failed(format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED))
+    } else {
+        CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())
+    }
 }
 
 /// Prepares observation of a native RetroArch launch; `cheats` is a Play
@@ -604,11 +638,11 @@ pub(crate) fn prepare_attested(
             cheat_refusal: None,
         }),
         Err(reason) => {
-            let reason = match cheats {
-                Some(_) => format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED),
-                None => reason,
-            };
-            super::diagnostic(reason.clone());
+            let refusal = cheats.map(|_| not_observed(observation_supported(command), &reason));
+            super::diagnostic(match &refusal {
+                Some(CheatTracking::Failed(why) | CheatTracking::Unsupported(why)) => why.clone(),
+                _ => reason,
+            });
             let unobserved = if command.selection.profile.profile_kind == ProfileKind::Native {
                 let result = (|| -> Result<_, String> {
                     let store = store::Store::open(&catalogue_root()?, true)?;
@@ -623,7 +657,7 @@ pub(crate) fn prepare_attested(
                 observed: None,
                 unobserved,
                 attested: cheats.is_some(),
-                cheat_refusal: cheats.map(|_| reason),
+                cheat_refusal: refusal,
             })
         }
     }
@@ -638,12 +672,8 @@ pub(crate) fn prepare_attested(
         observed: None,
         unobserved: None,
         attested: cheats.is_some(),
-        cheat_refusal: cheats.map(|_| {
-            format!(
-                "{}not supported on this system",
-                super::CHEAT_TRACKING_UNVERIFIED
-            )
-        }),
+        cheat_refusal: cheats
+            .map(|_| CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())),
     })
 }
 impl LaunchObservation {
@@ -654,9 +684,9 @@ impl LaunchObservation {
         self,
         prepared: &PreparedProcessCommand,
         capture: process_spawn::OutputCapture,
-    ) -> std::io::Result<(WatchedProcess, Option<Result<(), String>>)> {
+    ) -> std::io::Result<(WatchedProcess, Option<CheatTracking>)> {
         let tracking =
-            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_deref(), observed);
+            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_ref(), observed);
         #[cfg(target_os = "linux")]
         {
             let tracking_refused = tracking(false);
