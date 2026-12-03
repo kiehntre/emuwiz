@@ -9,7 +9,9 @@
 //! 1. The file's own header, signature or a format only this system uses
 //!    establishes the system ([`SystemBasis::Media`]): launch with a visible
 //!    "game not identified" warning.
-//! 2. The person chose the system ([`SystemBasis::Chosen`]): the same.
+//! 2. The person chose the system ([`SystemBasis::Chosen`]), or confirmed it
+//!    for the folder the game is in ([`SystemBasis::ConfirmedFolder`]): the
+//!    same. A confirmed folder is the person's choice, never identity.
 //! 3. Only the folder (or another automatic hint) says so and the format is
 //!    shared: [`Outcome::NeedsConfirmation`]. The person may either press
 //!    "Try anyway" - a one-launch, in-memory trial ([`SystemBasis::Trial`])
@@ -44,6 +46,9 @@ pub(crate) enum SystemBasis {
     Verified,
     /// The person's own (saved) system choice.
     Chosen,
+    /// The person confirmed this system for every game in the folder this
+    /// game is in (`crate::confirmed_folders`). Their choice, never identity.
+    ConfirmedFolder,
     /// A one-launch "Try anyway" for a system the person picked on the
     /// Launch page. Held in memory only; nothing is saved.
     Trial,
@@ -127,6 +132,9 @@ pub(crate) fn warning_text_with_header(
         ),
         SystemBasis::Chosen => format!(
             "Game not identified: you chose {name} for this file, and EmuWiz could not confirm which game it is. It will still play; your choice is not catalogue (DAT) verification."
+        ),
+        SystemBasis::ConfirmedFolder => format!(
+            "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
         ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."
@@ -298,6 +306,9 @@ fn resolve_for(
     }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
         return Outcome::Allowed(identity, SystemBasis::Chosen);
+    }
+    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+        return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);
     }
     if zx_tape
         || media == MediaSystemEvidence::Agrees
@@ -794,6 +805,38 @@ mod tests {
             resolve5(&chd, "Dreamcast", None, None, None),
             Outcome::NeedsConfirmation("Dreamcast")
         );
+    }
+
+    /// A system confirmed for the folder plays like the person's own choice,
+    /// is never called verified, and still loses to content naming another
+    /// system.
+    #[test]
+    fn a_folder_confirmed_system_plays_as_the_persons_choice_never_as_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let confirmed = Some(archivefs_core::CONFIRMED_FOLDER_SOURCE);
+        let chd = write(&dir, "The 7th Guest (Europe).chd", &[0u8; 4096]);
+        assert_eq!(
+            allowed(&resolve5(&chd, "Philips CD-i", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        let zip = write(&dir, "Game (USA).zip", b"PK\x03\x04rest-of-archive");
+        assert_eq!(
+            allowed(&resolve5(&zip, "SNES", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        assert!(matches!(
+            resolve5(
+                &chd,
+                "Philips CD-i",
+                confirmed,
+                Some(IdentityPlatform::PlayStation2),
+                None
+            ),
+            Outcome::Contradicted { .. }
+        ));
+        let text = warning_text("SNES", SystemBasis::ConfirmedFolder);
+        assert!(text.contains("you confirmed"), "{text}");
+        assert!(!text.to_lowercase().contains("verified by"), "{text}");
     }
 
     #[test]

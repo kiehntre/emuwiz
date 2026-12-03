@@ -63,6 +63,9 @@ pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
     lookup_online_requested: bool,
+    /// Set by the Launch page's "Confirm for this folder…" shortcut: the
+    /// folder and system for the Folder systems page to tick.
+    folder_confirm_requested: Option<(PathBuf, String)>,
     /// "Rename also updates RomM's title", read when the RomM card is first
     /// drawn and after each change (and why saving it failed, if it did).
     romm_title_setting: Option<bool>,
@@ -612,6 +615,7 @@ impl NativeWorkflows {
         Self {
             app,
             lookup_online_requested: false,
+            folder_confirm_requested: None,
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
@@ -1059,6 +1063,32 @@ impl NativeWorkflows {
                 ui.label(
                     "Next step: this archive format is not supported for launch identity. Extract the game or use a supported format, then press Retry readiness check.",
                 );
+            }
+            // A folder named for the recorded system: confirm it once for
+            // every game in it instead of trying each game.
+            if folder_only
+                && let Some((_, recorded)) = self
+                    .app
+                    .catalogued_platform_hint
+                    .as_ref()
+                    .filter(|(hinted, _)| hinted == path)
+                && let Some(system) = archivefs_core::canonical_platform_for_alias(recorded)
+                && trial_systems.contains(&system)
+                && let Some(folder) =
+                    archivefs_core::confirmed_folders::suggested_folder(path, system)
+            {
+                let name = archivefs_core::platform::display_name_for(system);
+                let folder_name = folder.file_name().map_or_else(
+                    || folder.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                if ui
+                    .button(format!("Use {name} for every game in \"{folder_name}\"…"))
+                    .on_hover_text("Shows what confirming this folder would do before anything changes. Its games, and games added to it later, then play without asking. Your choice, not identification; you can undo it.")
+                    .clicked()
+                {
+                    self.folder_confirm_requested = Some((folder, system.to_string()));
+                }
             }
             if folder_only && !trial_systems.is_empty() {
                 ui.label(format!(
@@ -1652,6 +1682,11 @@ impl NativeWorkflows {
         (game == game_id && context.cumulative_pass_nr() <= pass + 2)
             .then(|| route_for_action(ReadinessAction::Play, game))
             .flatten()
+    }
+
+    /// Once after the Launch page's "Confirm for this folder…" shortcut.
+    pub(super) fn take_folder_confirm(&mut self) -> Option<(PathBuf, String)> {
+        self.folder_confirm_requested.take()
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
