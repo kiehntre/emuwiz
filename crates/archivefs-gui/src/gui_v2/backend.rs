@@ -275,6 +275,9 @@ pub(super) enum Command {
     SaveSnapshotHistory {
         root: std::path::PathBuf,
         targets: Vec<super::save_snapshots::SnapshotTarget>,
+        /// What the catalogue records about this game, for its backups taken
+        /// before cheats (no game file is read).
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
     CreateSaveSnapshot {
@@ -1201,9 +1204,10 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::SaveSnapshotHistory {
             root,
             targets,
+            game_content,
             generation,
-        } => Ok(Payload::SaveSnapshotHistory {
-            report: super::save_snapshots::load_history(
+        } => {
+            let mut report = super::save_snapshots::load_history(
                 &root,
                 &targets,
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
@@ -1211,9 +1215,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     .ok()
                     .as_ref()
                     .map(|(backups, receipts)| (receipts.as_path(), backups.as_path())),
-            ),
-            generation,
-        }),
+            );
+            if let Some(content) = &game_content {
+                report.pre_cheat =
+                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
+            }
+            Ok(Payload::SaveSnapshotHistory { report, generation })
+        }
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

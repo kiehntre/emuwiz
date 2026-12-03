@@ -1,8 +1,8 @@
 //! Blue game-page save snapshots: selection, missing saves, incompatible
 //! profiles, stale snapshots, closure refusal and the supported create action.
 use super::super::save_snapshots::{
-    RESTORE_UNAVAILABLE, RecordSnapshots, SnapshotReport, SnapshotTarget, closure_message, create,
-    freshness_label, load_history, snapshot_target,
+    PRE_CHEAT_BADGE, RESTORE_UNAVAILABLE, RecordSnapshots, SnapshotReport, SnapshotTarget,
+    closure_message, create, freshness_label, load_history, restore_button_text, snapshot_target,
 };
 use super::*;
 use archivefs_core::game_identity::{GameIdentityReport, IdentityImageFormat, IdentityPlatform};
@@ -300,4 +300,39 @@ fn blue_section_explains_missing_saves_and_unsupported_emulators() {
             .any(|s| s.contains("cannot yet confirm this emulator is closed"))
     );
     assert!(app.saves_states.snapshots.create_job.is_none());
+}
+
+#[test]
+fn a_pre_cheat_snapshot_is_marked_and_its_restore_says_so() {
+    use archivefs_core::save_snapshots::{
+        SaveArtifactType, SaveLocation, SaveProvenance, SaveSnapshotRequest, create_snapshot,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let save = dir.path().join("game.srm");
+    fs::write(&save, b"before cheats").unwrap();
+    let make = |id: &str| {
+        create_snapshot(&SaveSnapshotRequest {
+            location: SaveLocation {
+                path: save.clone(),
+                emulator: Some("RetroArch".into()),
+                profile: None,
+                artifact_type: SaveArtifactType::Sram,
+                provenance: SaveProvenance::EmulatorProfile,
+            },
+            game_identity: Some("LooseRomSha256:abc".into()),
+            platform: None,
+            storage_root: dir.path().join("snapshots"),
+            available_space_bytes: None,
+            snapshot_id: Some(id.into()),
+            now_unix_seconds: Some(1),
+            emulator_use: EmulatorUseStatus::NotDetected,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        restore_button_text(&make("pre-cheat-1-0")),
+        "Restore pre-cheat save…"
+    );
+    assert_eq!(restore_button_text(&make("1-abc")), "Preview restore…");
+    assert_eq!(PRE_CHEAT_BADGE, "Before cheats");
 }
