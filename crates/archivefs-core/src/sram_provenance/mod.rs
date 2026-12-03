@@ -30,10 +30,36 @@ use std::{
 mod capture;
 mod inventory;
 mod protocol;
+mod settings_check;
 mod store;
 pub(crate) use capture::prepare_attested;
-pub use inventory::inventory_with_sram_origins;
+pub(crate) use capture::{not_observed, observation_supported};
+pub use inventory::{
+    discovered_native_save_root, inventory_with_sram_origins, with_native_save_root,
+};
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// How a Play with cheats session that could not be observed is explained:
+/// the game still plays, but its saves are not recorded as made with cheats.
+pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
+/// Owner 2026-12-03: how a Play with cheats session whose emulator or system
+/// has no cheat-save tracking yet is explained. Neutral information, never a
+/// problem; the session plays normally.
+pub const CHEAT_TRACKING_UNSUPPORTED: &str = "Play with cheats: saves are not tracked for this emulator or system yet, so saves from this session are not marked as made with cheats, nor as made without them.";
+
+/// What a Play with cheats launch knows about recording its saves as made
+/// with cheats (owner 2026-12-03: three outcomes). Only `Verified` ever lets a
+/// save be recorded; neither of the others marks a save verified or
+/// cheat-free, and neither stops the game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheatTracking {
+    /// The session is observed: its saves are recorded as made with cheats.
+    Verified,
+    /// Tracking does not exist yet for this emulator or system. Information.
+    Unsupported(String),
+    /// Tracking applies and was attempted but could not be verified. The
+    /// text starts with [`CHEAT_TRACKING_UNVERIFIED`] and needs attention.
+    Failed(String),
+}
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {
         *d = Some(reason);

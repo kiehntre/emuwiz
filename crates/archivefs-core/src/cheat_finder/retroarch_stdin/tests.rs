@@ -2078,6 +2078,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
+        progress: None,
     }
 }
 
@@ -2946,6 +2947,7 @@ fn live_launch() -> super::session::FinderLaunch {
                 FuseMachine::Spectrum48K
             },
         )],
+        progress: None,
     }
 }
 
@@ -4099,4 +4101,93 @@ fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
     );
     assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
     assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}
+
+/// Owner 2026-12-02: a session can start from the player's own progress.
+/// The save is copied, named as RetroArch looks for it for the session's
+/// copy of the game; a state becomes the auto-load state with auto-load on
+/// for this session only. The originals are only read; links, other files
+/// and two saves of one kind are refused before RetroArch could start.
+#[test]
+fn a_session_starts_from_a_copy_of_the_players_save_or_state() {
+    use super::session::FinderProgress;
+    let root = tempfile::tempdir().unwrap();
+    let mine = root.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("frogger.srm"), b"battery save").unwrap();
+    std::fs::write(mine.join("frogger.rtc"), b"clock").unwrap();
+    std::fs::write(mine.join("frogger.state3"), b"state bytes").unwrap();
+    let before: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    let auto_load = |config: &Path| {
+        std::fs::read_to_string(config)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("savestate_auto_load ="))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let scratch = root.path().join("a");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::Save(vec![
+        mine.join("frogger.srm"),
+        mine.join("frogger.rtc"),
+    ]));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.srm")).unwrap(),
+        b"battery save"
+    );
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.rtc")).unwrap(),
+        b"clock"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"false\""]);
+
+    let scratch = root.path().join("b");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::State(mine.join("frogger.state3")));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("states/frogger.state.auto")).unwrap(),
+        b"state bytes"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"true\""]);
+    assert_eq!(std::fs::read_dir(scratch.join("saves")).unwrap().count(), 0);
+
+    // Refusals: a link, a file that is not a save, two saves of one kind.
+    std::os::unix::fs::symlink(mine.join("frogger.srm"), mine.join("linked.srm")).unwrap();
+    for (i, progress) in [
+        FinderProgress::Save(vec![mine.join("linked.srm")]),
+        FinderProgress::Save(vec![mine.join("frogger.state3")]),
+        FinderProgress::Save(vec![mine.join("frogger.srm"), mine.join("frogger.srm")]),
+        FinderProgress::Save(vec![]),
+        FinderProgress::State(mine.join("missing.state")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = root.path().join(format!("r{i}"));
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.progress = Some(progress.clone());
+        assert!(
+            matches!(
+                super::session::prepare(&launch),
+                Err(super::session::FinderStartError::Scratch(_))
+            ),
+            "{progress:?}"
+        );
+    }
+    // The player's files are exactly as they were.
+    let after: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    assert_eq!(before, after);
 }

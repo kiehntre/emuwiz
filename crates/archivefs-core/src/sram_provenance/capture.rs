@@ -191,23 +191,28 @@ struct Prepared {
     library: PathBuf,
     /// Set for an attested Play with cheats run.
     cheats: Option<CheatRunAttestation>,
+    /// The settings file RetroArch is started with: the real settings, or
+    /// for an attested Play with cheats run its composed settings (proved by
+    /// `attested_config`), as they were when proved. The observer watches
+    /// this file; the real settings are still checked unchanged at the end.
+    launch_config: Object,
+    /// That file, held open from its proof to the end of the session, so
+    /// its bytes can be checked again even after the launch folder is gone.
+    launch_file: File,
+    /// Its proved bytes, read once through `launch_file` and checked against
+    /// the proof, for the end-of-session comparison.
+    launch_bytes: Vec<u8>,
+    /// The HOME the launched RetroArch inherits, against which RetroArch
+    /// writes `~/` paths when it saves its settings on exit.
+    launch_home: Option<PathBuf>,
 }
 impl Prepared {
     fn new(
         command: &RetroArchCommand,
         cheats: Option<&CheatRunAttestation>,
     ) -> Result<Self, String> {
-        if OBSERVER.is_empty()
-            || command.selection.profile.profile_kind != ProfileKind::Native
-            || command.selection.profile.scope
-                != crate::emulator_environment::retroarch::ProfileScope::User
-            || command.selection.core_stem != "gambatte"
-            || !matches!(
-                command.selection.platform_id.as_str(),
-                "Game Boy" | "Game Boy Color"
-            )
-        {
-            return Err("Automatic SRAM observation is not supported for this launch".into());
+        if !observation_supported(command) {
+            return Err(UNSUPPORTED_LAUNCH.into());
         }
         if std::env::vars_os().any(|(k, v)| k.to_string_lossy().starts_with("LD_") && !v.is_empty())
         {
@@ -216,26 +221,7 @@ impl Prepared {
             );
         }
         let scope = discover_scope(command.selection.profile)?;
-        for config in command
-            .arguments
-            .windows(2)
-            .filter(|w| w[0] == "--config")
-            .map(|w| Path::new(&w[1]))
-        {
-            if config != scope.configuration.path {
-                // Only Play with cheats' own composed settings, proved to be
-                // the real settings with the real save folder.
-                let attestation = cheats.ok_or("Launch config differs from discovered scope")?;
-                attested_config(config, &scope, attestation)?;
-            }
-        }
-        if command
-            .arguments
-            .iter()
-            .any(|a| a == "--appendconfig" || a == "--subsystem")
-        {
-            return Err("Extended launch configuration cannot be attested".into());
-        }
+        let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
         let report = crate::game_identity::inspect_catalogued_game_identity(
             &command.selection.content_path,
             Some(&command.selection.platform_id),
@@ -317,6 +303,22 @@ impl Prepared {
                 ),
             },
         )?;
+        let (launch_config, launch_file) = match launch_config {
+            Some(attested) => attested,
+            None => (
+                ctx.scope.configuration.clone(),
+                open_object(&ctx.scope.configuration.path)?,
+            ),
+        };
+        let launch_bytes = read_held(&launch_file, &launch_config)?;
+        if sha(&launch_bytes) != launch_config.sha256 {
+            return Err("Launch settings changed before the session started".into());
+        }
+        // The observed spawn keeps this process's environment (it adds only
+        // the observer's own variables), so RetroArch's HOME is this one.
+        let launch_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
         Ok(Self {
             ctx: ctx.clone(),
             _objects: vec![
@@ -326,6 +328,10 @@ impl Prepared {
                 open_directory(&ctx.scope.saves, false)?,
                 open_object(&ctx.scope.configuration.path)?,
             ],
+            launch_config,
+            launch_file,
+            launch_bytes,
+            launch_home,
             store,
             session,
             lease,
@@ -360,6 +366,12 @@ impl Prepared {
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
             current(&self.ctx.scope.configuration)?;
+            unchanged_since_launch(
+                &self.launch_file,
+                &self.launch_config,
+                &self.launch_bytes,
+                self.launch_home.as_deref(),
+            )?;
             if discover_scope(crate::emulator_environment::retroarch::ProfileRef {
                 profile_kind: ProfileKind::Native,
                 scope: crate::emulator_environment::retroarch::ProfileScope::User,
@@ -396,7 +408,9 @@ impl Prepared {
             Ok(())
         })();
         if let Err(e) = result {
-            reason = Some(e);
+            // A Play with cheats session says so: its saves are not recorded
+            // as made with cheats, and nothing implies they were.
+            reason = Some(session_failure(self.cheats.is_some(), e));
             origins.clear();
         }
         let receipt = Receipt {
@@ -421,6 +435,10 @@ impl Prepared {
 pub(crate) struct LaunchObservation {
     observed: Option<Prepared>,
     unobserved: Option<(store::Store, Lease)>,
+    /// A Play with cheats launch (an attestation was given).
+    attested: bool,
+    /// Why an attested launch cannot be observed, shown to the person.
+    cheat_refusal: Option<CheatTracking>,
 }
 /// The marker `compose_base_config` writes between the person's own settings
 /// and the launch's generated ones.
@@ -431,8 +449,104 @@ const GENERATED_MARKER: &str = "# --- generated by EmuWiz for this launch only -
 /// launch folder; it saves to the real save folder (not beside the game) and
 /// pulls in no other file; and every setting copied from the person's
 /// settings is in the real settings file.
+/// The settings file this launch starts RetroArch with, and it held open:
+/// `None` for the real settings (plain Play), otherwise Play with cheats'
+/// composed settings, stamped before and checked unchanged after
+/// `attested_config` proved exactly those bytes. Anything else, more than
+/// one composed file, or extended configuration is refused.
+pub(super) fn launch_settings(
+    arguments: &[OsString],
+    scope: &Scope,
+    cheats: Option<&CheatRunAttestation>,
+) -> Result<Option<(Object, File)>, String> {
+    // Compared as bytes, so a value that is not UTF-8 cannot hide a flag.
+    if arguments.iter().any(|a| {
+        let a = a.as_encoded_bytes();
+        ["--appendconfig", "--subsystem"].iter().any(|flag| {
+            a == flag.as_bytes()
+                || a.strip_prefix(flag.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"="))
+        })
+    }) {
+        return Err("Extended launch configuration cannot be attested".into());
+    }
+    let mut launch_config = None;
+    for config in arguments
+        .windows(2)
+        .filter(|w| w[0] == "--config")
+        .map(|w| Path::new(&w[1]))
+    {
+        if config != scope.configuration.path {
+            // Only Play with cheats' own composed settings, proved to be
+            // the real settings with the real save folder.
+            let attestation = cheats.ok_or("Launch config differs from discovered scope")?;
+            if launch_config.is_some() {
+                return Err("More than one launch settings file cannot be attested".into());
+            }
+            let held = object(config)?;
+            attested_config(config, &held.0, scope, attestation)?;
+            current(&held.0)?;
+            launch_config = Some(held);
+        }
+    }
+    Ok(launch_config)
+}
+
+/// The settings file's bytes through the descriptor held since its proof:
+/// one byte more than proved, so growth is seen; `object` bounded it.
+pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String> {
+    read_up_to(file, proved.stamp.size.min(MAX_FILE))
+}
+
+/// From the start of a held file, at most `limit + 1` bytes, so a file
+/// longer than `limit` is seen as longer.
+fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::FileExt;
+    let want = limit as usize + 1;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    while bytes.len() < want {
+        let room = (want - bytes.len()).min(chunk.len());
+        let read = file
+            .read_at(&mut chunk[..room], bytes.len() as u64)
+            .map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes)
+}
+
+/// The launch settings, read again through the descriptor held since their
+/// proof, still have exactly the proved bytes, or (owner 2026-12-03, Option
+/// B) RetroArch's own save-on-exit rewrite left every provenance-critical
+/// setting with the same meaning (see `settings_check`).
+pub(super) fn unchanged_since_launch(
+    file: &File,
+    proved: &Object,
+    launch: &[u8],
+    home: Option<&Path>,
+) -> Result<(), String> {
+    // The whole file as it is now, not just the proved length: RetroArch's
+    // rewrite may be longer, and nothing past the old length may go unread.
+    let now = read_up_to(file, MAX_FILE)?;
+    if now.len() as u64 > MAX_FILE {
+        return Err(
+            "Launch settings grew past the size limit during the session; no new provenance".into(),
+        );
+    }
+    if sha(&now) == proved.sha256 {
+        return Ok(());
+    }
+    super::settings_check::equivalent(launch, &now, home).map_err(|why| {
+        format!("Launch settings changed during the session ({why}); no new provenance")
+    })
+}
+
 pub(super) fn attested_config(
     config: &Path,
+    held: &Object,
     scope: &Scope,
     attestation: &CheatRunAttestation,
 ) -> Result<(), String> {
@@ -470,6 +584,11 @@ pub(super) fn attested_config(
         Ok(text)
     };
     let composed = read(config)?;
+    // The bytes checked here are the bytes the launch holds (and the
+    // observer is held to), whatever a path component did meanwhile.
+    if sha(composed.as_bytes()) != held.sha256 {
+        return refuse("it changed while it was checked");
+    }
     let (seed, generated) = composed
         .split_once(GENERATED_MARKER)
         .ok_or("Cheat launch settings not attested: not composed by EmuWiz")?;
@@ -498,6 +617,9 @@ pub(super) fn attested_config(
         return refuse("it keeps saves beside the game");
     }
     let real_settings = read(&scope.configuration.path)?;
+    if sha(real_settings.as_bytes()) != scope.configuration.sha256 {
+        return refuse("the real settings changed while they were compared");
+    }
     let real_lines: BTreeSet<&str> = real_settings.lines().map(str::trim_end).collect();
     if let Some(line) = seed
         .lines()
@@ -554,6 +676,78 @@ pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+/// Why a finished session recorded no origin. For Play with cheats it says
+/// that tracking could not be verified; the reason is kept in the session's
+/// receipt, which the Saves page lists as a warning for as long as it exists.
+pub(super) fn session_failure(cheat_run: bool, reason: String) -> String {
+    if cheat_run {
+        format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED)
+    } else {
+        reason
+    }
+}
+
+/// What a launch reports about cheat-save tracking: `None` for plain Play;
+/// for Play with cheats, `Ok` only when the session is observed, otherwise
+/// the reason, which always says tracking could not be verified.
+pub(super) fn cheat_tracking(
+    attested: bool,
+    refusal: Option<&CheatTracking>,
+    observed: bool,
+) -> Option<CheatTracking> {
+    attested.then(|| match (refusal, observed) {
+        (Some(refused), _) => refused.clone(),
+        (None, true) => CheatTracking::Verified,
+        (None, false) => CheatTracking::Failed(format!(
+            "{}the save observer could not be attached",
+            super::CHEAT_TRACKING_UNVERIFIED
+        )),
+    })
+}
+
+/// Why observation does not apply to a launch at all, as opposed to failing.
+const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
+
+/// Whether save observation exists for this launch at all (owner scope):
+/// see [`observation_applies`]. Everything else is unsupported, not failed.
+#[must_use]
+pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
+    !OBSERVER.is_empty()
+        && observation_applies(
+            command.selection.profile.profile_kind,
+            command.selection.profile.scope,
+            &command.selection.core_stem,
+            &command.selection.platform_id,
+        )
+}
+
+/// Native RetroArch in the person's own profile, the Gambatte core, and an
+/// original Game Boy or Game Boy Color game: the only launches observed.
+#[must_use]
+pub(super) fn observation_applies(
+    kind: ProfileKind,
+    scope: crate::emulator_environment::retroarch::ProfileScope,
+    core_stem: &str,
+    platform_id: &str,
+) -> bool {
+    kind == ProfileKind::Native
+        && scope == crate::emulator_environment::retroarch::ProfileScope::User
+        && core_stem == "gambatte"
+        && matches!(platform_id, "Game Boy" | "Game Boy Color")
+}
+
+/// A Play with cheats launch's tracking outcome when it cannot be observed:
+/// where observation does not exist it is information (`Unsupported`); where
+/// it does, any reason is a failure.
+#[must_use]
+pub(crate) fn not_observed(supported: bool, reason: &str) -> CheatTracking {
+    if supported {
+        CheatTracking::Failed(format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED))
+    } else {
+        CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())
+    }
+}
+
 /// Prepares observation of a native RetroArch launch; `cheats` is a Play
 /// with cheats launch's attestation (None for plain Play).
 #[cfg(target_os = "linux")]
@@ -565,9 +759,15 @@ pub(crate) fn prepare_attested(
         Ok(observed) => Ok(LaunchObservation {
             observed: Some(observed),
             unobserved: None,
+            attested: cheats.is_some(),
+            cheat_refusal: None,
         }),
         Err(reason) => {
-            super::diagnostic(reason);
+            let refusal = cheats.map(|_| not_observed(observation_supported(command), &reason));
+            super::diagnostic(match &refusal {
+                Some(CheatTracking::Failed(why) | CheatTracking::Unsupported(why)) => why.clone(),
+                _ => reason,
+            });
             let unobserved = if command.selection.profile.profile_kind == ProfileKind::Native {
                 let result = (|| -> Result<_, String> {
                     let store = store::Store::open(&catalogue_root()?, true)?;
@@ -581,6 +781,8 @@ pub(crate) fn prepare_attested(
             Ok(LaunchObservation {
                 observed: None,
                 unobserved,
+                attested: cheats.is_some(),
+                cheat_refusal: refusal,
             })
         }
     }
@@ -588,30 +790,54 @@ pub(crate) fn prepare_attested(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn prepare_attested(
     command: &RetroArchCommand,
-    _cheats: Option<&CheatRunAttestation>,
+    cheats: Option<&CheatRunAttestation>,
 ) -> std::io::Result<LaunchObservation> {
     let _ = command;
     Ok(LaunchObservation {
         observed: None,
         unobserved: None,
+        attested: cheats.is_some(),
+        cheat_refusal: cheats
+            .map(|_| CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())),
     })
 }
 impl LaunchObservation {
+    /// Starts the process. The second value is, for a Play with cheats
+    /// launch only, whether this session is being observed so that its saves
+    /// can be recorded as made with cheats, or why not; `None` for plain Play.
     pub(crate) fn spawn(
         self,
         prepared: &PreparedProcessCommand,
         capture: process_spawn::OutputCapture,
-    ) -> std::io::Result<WatchedProcess> {
+    ) -> std::io::Result<(WatchedProcess, Option<CheatTracking>)> {
+        let tracking =
+            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_ref(), observed);
         #[cfg(target_os = "linux")]
         {
+            let tracking_refused = tracking(false);
+            let tracking_observed = tracking(true);
             match self.observed {
-                Some(observation) => spawn_observed(observation, prepared, capture),
-                None => spawn_unobserved(self.unobserved, prepared, capture),
+                Some(observation) => {
+                    spawn_observed(observation, prepared, capture).map(|(watched, observed)| {
+                        (
+                            watched,
+                            if observed {
+                                tracking_observed
+                            } else {
+                                tracking_refused
+                            },
+                        )
+                    })
+                }
+                None => spawn_unobserved(self.unobserved, prepared, capture)
+                    .map(|watched| (watched, tracking_refused)),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let tracking = tracking(false);
             process_spawn::spawn_watched_process_captured(prepared, capture)
+                .map(|watched| (watched, tracking))
         }
     }
 }
@@ -620,7 +846,7 @@ fn spawn_observed(
     observation: Prepared,
     prepared: &PreparedProcessCommand,
     capture: process_spawn::OutputCapture,
-) -> std::io::Result<WatchedProcess> {
+) -> std::io::Result<(WatchedProcess, bool)> {
     let (parent, child) = UnixStream::pair()?;
     let child: File = OwnedFd::from(child).into();
     let mut cookie = 0u64;
@@ -639,7 +865,8 @@ fn spawn_observed(
             "Native socket identity unavailable; automatic SRAM capture disabled".into(),
         );
         let Prepared { store, lease, .. } = observation;
-        return spawn_unobserved(Some((store, lease)), prepared, capture);
+        return spawn_unobserved(Some((store, lease)), prepared, capture)
+            .map(|watched| (watched, false));
     }
     let environment: Vec<(OsString, OsString)> = vec![
         (
@@ -657,13 +884,7 @@ fn spawn_observed(
         ),
         (
             "EMUWIZ_SRAM_CONFIG".into(),
-            observation
-                .ctx
-                .scope
-                .configuration
-                .path
-                .clone()
-                .into_os_string(),
+            observation.launch_config.path.clone().into_os_string(),
         ),
         (
             "EMUWIZ_SRAM_CORE".into(),
@@ -676,12 +897,20 @@ fn spawn_observed(
     let reader_pid = pid.clone();
     let reader_stop = stop.clone();
     let ctx = observation.ctx.clone();
+    let config_stamp = observation.launch_config.stamp.clone();
     let eligible = observation.eligible.clone();
     let lease_copy = observation.lease.file.try_clone()?;
     std::thread::Builder::new()
         .name("sram-origin-observer".into())
         .spawn(move || {
-            let result = protocol::read(parent, ctx, eligible, reader_pid, reader_stop);
+            let result = protocol::read(
+                parent,
+                ctx,
+                &config_stamp,
+                eligible,
+                reader_pid,
+                reader_stop,
+            );
             let _ = send.send(result);
         })?;
     let failure_stop = stop.clone();
@@ -702,7 +931,7 @@ fn spawn_observed(
     if result.is_err() {
         failure_stop.store(true, Ordering::Release);
     }
-    result
+    result.map(|watched| (watched, true))
 }
 #[cfg(target_os = "linux")]
 fn spawn_unobserved(

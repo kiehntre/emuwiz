@@ -79,6 +79,9 @@ pub(super) struct NativeWorkflows {
     readiness_job: Option<u64>,
     setup_job: Option<u64>,
     launch_job: Option<u64>,
+    /// Whether this launch's failed cheat tracking is already in Activity
+    /// (once per launch; owner 2026-12-03).
+    launch_tracking_reported: bool,
     launch_game_at_start: Option<i64>,
     /// The file the launch in progress was started from.
     launch_played: Option<PathBuf>,
@@ -122,6 +125,9 @@ pub(super) struct NativeWorkflows {
     waiting_for_bios: bool,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// Stage B: the next Play is plain, without the cheats ("Play without
+    /// cheats"). Consumed by that Play.
+    plain_next: bool,
     /// A Play that waited on its card was refused: its game, and the pass.
     card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
@@ -630,6 +636,7 @@ impl NativeWorkflows {
             readiness_job: None,
             setup_job: None,
             launch_job: None,
+            launch_tracking_reported: false,
             launch_game_at_start: None,
             launch_played: None,
             launches_finished: 0,
@@ -649,6 +656,7 @@ impl NativeWorkflows {
             play_asked: None,
             waiting_for_bios: false,
             play_check_failed: None,
+            plain_next: false,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
@@ -765,6 +773,7 @@ impl NativeWorkflows {
             let job = activity.queue("Launching game", self.selected_route(), false);
             activity.start(job);
             self.launch_job = Some(job);
+            self.launch_tracking_reported = false;
         } else if !active
             && self.launch_was_active
             && let Some(job) = self.launch_job.take()
@@ -791,6 +800,30 @@ impl NativeWorkflows {
             self.launch_kind = None;
         }
         self.launch_was_active = active;
+        self.observe_cheat_tracking(activity);
+    }
+
+    /// Owner 2026-12-03: Play with cheats tracking that applies but could not
+    /// be verified needs attention in Activity, as soon as it is known (the
+    /// game keeps running). Unsupported tracking is information only and is
+    /// shown on Game Details, never as needing attention.
+    fn observe_cheat_tracking(&mut self, activity: &mut Activity) {
+        if self.launch_tracking_reported || !matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+        {
+            return;
+        }
+        if let Some(note) = self.app.launch_retroarch.tracked_cheat_tracking_warning() {
+            self.launch_tracking_reported = true;
+            if note.attention {
+                let job = activity.queue("Cheat tracking", self.selected_route(), false);
+                activity.start(job);
+                activity.finish(
+                    job,
+                    "Saves from this session are not recorded as made with cheats.".into(),
+                    Some(note.text),
+                );
+            }
+        }
     }
 
     /// How many launches have finished since EmuWiz started.
@@ -1517,6 +1550,7 @@ impl NativeWorkflows {
             summary.warnings.insert(0, CHECKING_BIOS.into());
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
+        summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
         (summary, input)
     }
 
@@ -1527,6 +1561,9 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if action == ReadinessAction::PlayWithoutCheats {
+            return self.play_without_cheats(context, game_id);
+        }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
@@ -1560,6 +1597,22 @@ impl NativeWorkflows {
             }
         }
         route_for_action(action, game_id)
+    }
+
+    /// Stage B: Play once without the cheats turned on in Game Details
+    /// (offered when the saves cannot be protected or the cheats not used).
+    pub(super) fn play_without_cheats(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<Route> {
+        self.plain_next = true;
+        let route = self.readiness_action_route(context, ReadinessAction::Play, game_id);
+        if self.pending_play.is_none() {
+            // Started, or nothing will start: never a plain Play by surprise.
+            self.plain_next = false;
+        }
+        route
     }
 
     /// Whether the checks for exactly this game, the one selected, have passed,
@@ -1612,6 +1665,18 @@ impl NativeWorkflows {
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
                 self.play_asked = None;
+                // Stage B: cheats turned on for this game in Game Details:
+                // the canonical cheat launch with the person's own RetroArch
+                // settings; never after "Play without cheats".
+                let plain = std::mem::take(&mut self.plain_next);
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
+                    && launch_readiness_page::library_cheats::has_cheats_on(r)
+                {
+                    self.app.launch_retroarch.start_library_cheats(r.clone());
+                    self.app.launch_system_trial = None;
+                    return PlayOutcome::Started;
+                }
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -6237,12 +6302,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
-        ReadinessAction::Play | ReadinessAction::ChooseEmulator | ReadinessAction::TryAnyway => {
-            Some(Route::Task {
-                section: Section::Launch,
-                game: game_id,
-            })
-        }
+        ReadinessAction::Play
+        | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::ChooseEmulator
+        | ReadinessAction::TryAnyway => Some(Route::Task {
+            section: Section::Launch,
+            game: game_id,
+        }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity
