@@ -2761,8 +2761,9 @@ pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'stati
             "RetroArch playlists that list the old file names are updated to the new ones \
              (not while RetroArch is open; a backup of each is kept), and back again on Undo. \
              ES-DE gamelists follow the same way for games that stay in their system's ROM \
-             folder (not while ES-DE may be open); ES-DE covers and screenshots keep the old \
-             names. RomM is not told: it catches up at its next scan of the system.",
+             folder (not while ES-DE may be open), and so do their ES-DE covers, screenshots \
+             and videos (renamed, never overwritten). RomM is not told: it catches up at its \
+             next scan of the system.",
         ),
         OrganisationMode::BuildLinkedLibrary => None,
     }
@@ -6486,7 +6487,7 @@ mod tests {
             assert!(note.contains("playlists that list the old file names are updated"));
             assert!(note.contains("not while RetroArch is open"));
             assert!(note.contains("ES-DE gamelists follow the same way"));
-            assert!(note.contains("covers and screenshots keep the old"));
+            assert!(note.contains("ES-DE covers, screenshots"));
         }
         // A linked library leaves the originals where they are.
         assert_eq!(

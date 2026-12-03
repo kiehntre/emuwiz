@@ -1,0 +1,292 @@
+//! ES-DE's downloaded artwork follows a game EmuWiz renamed or moved.
+//!
+//! ES-DE keeps scraped media as
+//! `<media>/<system>/<type>/<path of the game in its system folder, without
+//! the extension>.<ext>` (covers, screenshots, videos, marquees, manuals and
+//! the rest), found by name. When a game is renamed or moved within its
+//! system's ROM folder, each such file is renamed to the new name, with a
+//! no-replace rename: nothing is ever overwritten, copied or deleted.
+//!
+//! Nothing is guessed. A file is left where it is, and the reason reported,
+//! when its new name is taken, when another game file in the ROM folder
+//! shares the old name (the art may be that game's), when two moved games
+//! share it, when the gamelist names the file (an explicit tag, which would
+//! then point at nothing), when it is not a regular file, or when the game
+//! left its system's ROM folder. Nothing is renamed while ES-DE may be open.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
+use crate::emulator_environment::es_de_metadata::{
+    MAX_SYSTEM_DIRECTORIES, configured_media_directory, read_bounded_gamelist,
+};
+use crate::es_de_gamelist_relink::es_de_root;
+use crate::retroarch_playlist_relink::RelinkReport;
+
+/// Where ES-DE keeps downloaded media: its `MediaDirectory` setting, else
+/// `<ES-DE>/downloaded_media`.
+pub fn media_root(home: &Path) -> PathBuf {
+    let es_de = es_de_root(home);
+    configured_media_directory(&es_de).unwrap_or_else(|| es_de.join("downloaded_media"))
+}
+
+/// The renames artwork would need for `moves`, and the files left alone
+/// with why. Read only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MediaPlan {
+    pub renames: Vec<(PathBuf, PathBuf)>,
+    pub refused: Vec<(PathBuf, String)>,
+}
+
+/// A game's place in its system folder: (system, path inside it).
+fn in_system(path: &Path, roots: &[PathBuf]) -> Option<(PathBuf, String, PathBuf)> {
+    roots.iter().find_map(|root| {
+        let rest = path.strip_prefix(root).ok()?;
+        let mut parts = rest.components();
+        let system = parts.next()?.as_os_str().to_str()?.to_string();
+        let inside = parts.as_path().to_path_buf();
+        (!inside.as_os_str().is_empty()).then(|| (root.clone(), system, inside))
+    })
+}
+
+fn stem(path: &Path) -> Option<OsString> {
+    path.file_stem().map(OsString::from)
+}
+
+/// Every type folder (`covers`, `videos`, ...) under `<media>/<system>`.
+fn type_folders(media_root: &Path, system: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(media_root.join(system)) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    folders.sort();
+    folders.truncate(MAX_SYSTEM_DIRECTORIES);
+    folders
+}
+
+/// Entries of `dir` whose name without its extension is exactly `stem`.
+fn named(dir: &Path, stem_name: &OsString) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| stem(path).as_ref() == Some(stem_name))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The artwork for a game at `game` (a path inside a system folder of one of
+/// `roots`): every file under `<media>/<system>/<type>/` with its name.
+pub fn artwork_of(media_root: &Path, roots: &[PathBuf], game: &Path) -> Vec<PathBuf> {
+    let Some((_, system, inside)) = in_system(game, roots) else {
+        return Vec::new();
+    };
+    let Some(stem_name) = stem(&inside) else {
+        return Vec::new();
+    };
+    let parent = inside.parent().unwrap_or(Path::new(""));
+    type_folders(media_root, &system)
+        .iter()
+        .flat_map(|folder| named(&folder.join(parent), &stem_name))
+        .collect()
+}
+
+/// Plans the artwork renames for `moves`. `gamelists` is ES-DE's gamelists
+/// folder (a file it names is left alone).
+pub fn plan(
+    media_root: &Path,
+    gamelists: &Path,
+    roots: &[PathBuf],
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> MediaPlan {
+    let mut plan = MediaPlan::default();
+    // Old (system, path without extension) of each move, to find two moved
+    // games that share artwork.
+    let mut shared: BTreeMap<(String, PathBuf), usize> = BTreeMap::new();
+    for old in moves.keys() {
+        if let Some((_, system, inside)) = in_system(old, roots) {
+            *shared
+                .entry((system, inside.with_extension("")))
+                .or_default() += 1;
+        }
+    }
+    let mut gamelist_text: BTreeMap<String, String> = BTreeMap::new();
+    let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
+    for (old, new) in moves {
+        let files = artwork_of(media_root, roots, old);
+        if files.is_empty() {
+            continue;
+        }
+        let refuse = |plan: &mut MediaPlan, why: String| {
+            for file in &files {
+                plan.refused.push((file.clone(), why.clone()));
+            }
+        };
+        let Some((root, system, old_inside)) = in_system(old, roots) else {
+            continue;
+        };
+        let Ok(new_inside) = new.strip_prefix(root.join(&system)) else {
+            refuse(
+                &mut plan,
+                format!("the game left the {system} ROM folder, so its artwork keeps the old name"),
+            );
+            continue;
+        };
+        let (Some(old_stem), Some(new_stem)) = (stem(&old_inside), stem(new_inside)) else {
+            continue;
+        };
+        let old_key = old_inside.with_file_name(&old_stem);
+        let new_key = new_inside.with_file_name(&new_stem);
+        if old_key == new_key {
+            continue;
+        }
+        if shared
+            .get(&(system.clone(), old_inside.with_extension("")))
+            .is_some_and(|count| *count > 1)
+        {
+            refuse(
+                &mut plan,
+                "two moved games share this artwork's name, so it was left as it was".into(),
+            );
+            continue;
+        }
+        // Another game file left in the ROM folder with the same name may
+        // own this artwork.
+        let rom_folder = old.parent().unwrap_or(Path::new(""));
+        if let Some(other) = named(rom_folder, &old_stem)
+            .into_iter()
+            .find(|path| path != old && path != new)
+        {
+            refuse(
+                &mut plan,
+                format!(
+                    "{} has the same name and may own this artwork, so it was left as it was",
+                    other.display()
+                ),
+            );
+            continue;
+        }
+        let gamelist = gamelist_text.entry(system.clone()).or_insert_with(|| {
+            read_bounded_gamelist(&gamelists.join(&system).join("gamelist.xml"))
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
+        });
+        for file in files {
+            let Some(type_folder) = file
+                .ancestors()
+                .find(|a| a.parent() == Some(&media_root.join(&system)))
+            else {
+                continue;
+            };
+            let mut name = new_stem.clone();
+            if let Some(extension) = file.extension() {
+                name.push(".");
+                name.push(extension);
+            }
+            let to = type_folder
+                .join(new_inside.parent().unwrap_or(Path::new("")))
+                .join(name);
+            let file_name = file.file_name().unwrap_or_default().to_string_lossy();
+            let why = if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
+                Some("not a regular file, so it was left as it was".to_string())
+            } else if !file_name.is_empty() && gamelist.contains(&*file_name) {
+                Some("the ES-DE gamelist names this file, so it was left as it was".to_string())
+            } else if std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to) {
+                Some(format!(
+                    "{} already exists and was kept, so this file was left as it was",
+                    to.display()
+                ))
+            } else {
+                None
+            };
+            match why {
+                Some(why) => plan.refused.push((file, why)),
+                None => {
+                    taken.insert(to.clone());
+                    plan.renames.push((file, to));
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Makes the planned renames, each without ever replacing a file. Returns
+/// what was renamed (`rewritten`, from and to) and what was not.
+pub fn apply(plan: &MediaPlan) -> RelinkReport {
+    let mut report = RelinkReport {
+        skipped: plan.refused.clone(),
+        ..RelinkReport::default()
+    };
+    for (from, to) in &plan.renames {
+        if let Some(parent) = to.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            report
+                .skipped
+                .push((from.clone(), format!("not renamed: {error}")));
+            continue;
+        }
+        match rename_noreplace(from, to) {
+            Ok(()) => {
+                report.items += 1;
+                report.rewritten.push((from.clone(), to.clone()));
+            }
+            Err(NoClobberError::DestinationExists) => report.skipped.push((
+                from.clone(),
+                format!(
+                    "{} appeared meanwhile and was kept, so this file was left as it was",
+                    to.display()
+                ),
+            )),
+            Err(error) => report
+                .skipped
+                .push((from.clone(), format!("not renamed: {error}"))),
+        }
+    }
+    report
+}
+
+/// One line for an outcome message, or `None` when no artwork was involved.
+pub fn summary_line(report: &RelinkReport) -> Option<String> {
+    if report.retroarch_running {
+        return Some(
+            "ES-DE may be open, so its artwork was not renamed: it keeps the previous name.".into(),
+        );
+    }
+    let mut parts = Vec::new();
+    if report.items > 0 {
+        parts.push(format!(
+            "{} ES-DE artwork file{} renamed to follow the game.",
+            report.items,
+            if report.items == 1 { "" } else { "s" }
+        ));
+    }
+    if !report.skipped.is_empty() {
+        parts.push(format!(
+            "{} ES-DE artwork file{} left with the previous name: {}.",
+            report.skipped.len(),
+            if report.skipped.len() == 1 { "" } else { "s" },
+            report
+                .skipped
+                .iter()
+                .map(|(file, why)| format!("{} ({why})", file.display()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+#[path = "es_de_media_follow_tests.rs"]
+mod tests;

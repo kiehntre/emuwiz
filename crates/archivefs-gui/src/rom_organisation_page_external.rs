@@ -60,6 +60,25 @@ impl ExternalListing {
         if stop() {
             return listing;
         }
+        // ES-DE artwork named after each game (read only).
+        let media_root = archivefs_core::es_de_media_follow::media_root(home);
+        let artwork_roots = archivefs_core::es_de_gamelist_relink::rom_roots(home);
+        for game in games {
+            if stop() {
+                return listing;
+            }
+            let files =
+                archivefs_core::es_de_media_follow::artwork_of(&media_root, &artwork_roots, game);
+            if let Some(system) = files.first().and_then(|file| {
+                file.strip_prefix(&media_root)
+                    .ok()?
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            }) {
+                listing.add(game, format!("{ES_DE_ARTWORK}{system}"));
+            }
+        }
         for game in games {
             if romm.lists(game) {
                 listing.add(game, ROMM.to_string());
@@ -93,6 +112,8 @@ impl ExternalListing {
                 let count = if count == 1 { String::new() } else { format!("{count} ") };
                 if label == ROMM {
                     format!("{label}: {count}{games} (it finds the new names at its next scan of the system)")
+                } else if label.starts_with(ES_DE_ARTWORK) {
+                    format!("{label}: {count}{games} ({ARTWORK_FOLLOWS})")
                 } else if label.starts_with(RETROARCH) {
                     format!("{label}: {count}{games} ({RETROARCH_FOLLOWS})")
                 } else {
@@ -110,7 +131,10 @@ const RETROARCH_FOLLOWS: &str =
     "updated to the new names unless RetroArch is open; a backup is kept";
 
 /// Step 2: ES-DE gamelists follow too, within the system's ROM folder.
-const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names";
+const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept";
+/// B20: ES-DE's downloaded artwork is renamed with the game.
+const ES_DE_ARTWORK: &str = "ES-DE artwork ";
+const ARTWORK_FOLLOWS: &str = "renamed with the game unless ES-DE may be open, if the game stays in that system's folder; never overwritten";
 
 /// The heading above [`ExternalListing::lines`]: each line says whether
 /// EmuWiz updates that list or leaves it naming the old file names.
@@ -161,7 +185,7 @@ mod tests {
         assert_eq!(
             listing.lines(&both),
             [
-                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept)",
                 "RetroArch playlist Favourites: 2 games (updated to the new names unless RetroArch is open; a backup is kept)",
                 "RomM: 1 game (it finds the new names at its next scan of the system)",
             ]
@@ -170,7 +194,7 @@ mod tests {
         assert_eq!(
             listing.lines(&only_first),
             [
-                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept)",
                 "RetroArch playlist Favourites: 1 game (updated to the new names unless RetroArch is open; a backup is kept)"
             ]
         );

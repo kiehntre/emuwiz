@@ -463,7 +463,7 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
     let mut parts = Vec::new();
     if report.items > 0 {
         parts.push(format!(
-            "{} ES-DE gamelist entr{} updated (a backup of each gamelist is kept); ES-DE covers and screenshots keep the previous file name.",
+            "{} ES-DE gamelist entr{} updated (a backup of each gamelist is kept).",
             report.items,
             if report.items == 1 { "y" } else { "ies" }
         ));

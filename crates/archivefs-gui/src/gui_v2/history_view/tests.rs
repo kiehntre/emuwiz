@@ -1048,6 +1048,7 @@ fn history_shows_recorded_playlist_changes_read_only() {
         items: rewritten.len(),
         rewritten,
         skipped,
+        planned: false,
     };
     let record = Ok(PlaylistRecord {
         version: 1,
@@ -1099,6 +1100,7 @@ fn history_names_es_de_gamelist_changes_and_counts_backups() {
         items: rewritten.len(),
         rewritten,
         skipped: Vec::new(),
+        planned: false,
     };
     let kept = |name: &str| (PathBuf::from(name), PathBuf::from(format!("{name}.b")));
     let record = Ok(PlaylistRecord {
@@ -1131,7 +1133,6 @@ fn history_names_es_de_gamelist_changes_and_counts_backups() {
         lines.contains("1 ES-DE gamelist entry re-pointed in 1 ES-DE gamelist"),
         "{lines}"
     );
-    assert!(lines.contains("ES-DE covers and screenshots keep the previous file name"));
     assert!(lines.contains("ES-DE may have been open, so no ES-DE gamelist was changed"));
     assert!(lines.contains("Changed /es/snes/gamelist.xml (backup kept: /es/snes/gamelist.xml.b)"));
     assert!(lines.contains("3 backups kept beside the files"), "{lines}");
