@@ -161,6 +161,8 @@ pub fn plan(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> MediaPlan {
     let mut plan = MediaPlan::default();
+    let systems =
+        crate::es_de_gamelist_relink::es_de_systems(gamelists.parent().unwrap_or(gamelists), roots);
     // Old (system, path without extension) of each move, to find two moved
     // games that share artwork.
     let mut shared: BTreeMap<(String, PathBuf), usize> = BTreeMap::new();
@@ -191,23 +193,23 @@ pub fn plan(
         // for it.
         let (new_system, new_inside) = match new.strip_prefix(root.join(&system)) {
             Ok(inside) => (system.clone(), inside.to_path_buf()),
-            Err(_) => match crate::es_de_gamelist_relink::cross_system(old, new, roots) {
-                Some((_, _, to, inside)) if gamelists.join(&to).is_dir() => (to, inside),
-                Some((_, _, to, _)) => {
+            // Moved to another system ES-DE reads (from its configuration
+            // or EmuWiz's reviewed table): the artwork goes to that system's
+            // media folders, created if needed.
+            Err(_) => match crate::es_de_gamelist_relink::cross_system(&systems, old, new) {
+                Ok(Some((_, to, inside))) => (to.name.clone(), inside),
+                Ok(None) => {
                     refuse(
                         &mut plan,
-                        format!(
-                            "ES-DE has no {to} system yet, so the artwork was left in {system}"
-                        ),
+                        "the game left ES-DE's ROM folder, so its artwork keeps the old name"
+                            .to_string(),
                     );
                     continue;
                 }
-                None => {
+                Err(why) => {
                     refuse(
                         &mut plan,
-                        format!(
-                            "the game left ES-DE's ROM folder, so its artwork keeps the old name"
-                        ),
+                        format!("{why}, so the artwork was left in {system}"),
                     );
                     continue;
                 }

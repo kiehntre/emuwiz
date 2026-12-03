@@ -411,10 +411,11 @@ pub fn relink_gamelists_checked(
     let stamp = crate::dat::sources::now_unix();
     // A game moved to another system's folder takes its entry with it;
     // every other move is followed in place.
+    let known = es_de_systems(es_de_root, roots);
     let (cross, same): (BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>) = moves
         .iter()
         .map(|(old, new)| (old.clone(), new.clone()))
-        .partition(|(old, new)| cross_system(old, new, roots).is_some());
+        .partition(|(old, new)| !matches!(cross_system(&known, old, new), Ok(None)));
     let moves = &same;
     let mut systems: Vec<_> = entries.flatten().collect();
     systems.sort_by_key(|entry| entry.file_name());
@@ -467,30 +468,179 @@ pub fn relink_gamelists_checked(
         }
     }
     for (old, new) in &cross {
-        transfer(es_de_root, roots, old, new, stamp, expected, &mut report);
+        transfer(es_de_root, &known, old, new, stamp, expected, &mut report);
     }
     report
 }
 
-/// The root, both systems and the path inside the new one, when `new` is in
-/// another system folder than `old` under the same ROM folder.
-pub fn cross_system(
+/// One ES-DE system: its name (the name of its gamelist and media folders)
+/// and a ROM folder ES-DE reads its games from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EsDeSystem {
+    pub name: String,
+    pub folder: PathBuf,
+}
+
+fn plain_name(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.is_empty()
+        && path.components().count() == 1
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+}
+
+/// The ES-DE systems that can hold games under `roots`, from ES-DE's own
+/// configuration and EmuWiz's existing identities, never guessed:
+/// 1. ES-DE's `custom_systems/es_systems.xml` (`%ROMPATH%` read as each ROM
+///    folder), so a system kept in a folder of another name (`Nintendo
+///    Entertainment System` for `nes`) is found where ES-DE reads it;
+/// 2. each system ES-DE keeps a gamelist folder for, and each system in
+///    EmuWiz's reviewed ES-DE system table, at ES-DE's default place,
+///    `<ROM folder>/<name>`, unless the custom file already set it.
+pub fn es_de_systems(es_de_root: &Path, roots: &[PathBuf]) -> Vec<EsDeSystem> {
+    let home = es_de_root.parent().unwrap_or(es_de_root);
+    let mut found = BTreeSet::new();
+    let mut configured = BTreeSet::new();
+    for system in crate::emulator_environment::es_de::custom_systems_in(es_de_root, home) {
+        let (Some(name), Some(raw)) = (system.name, system.rom_path_raw) else {
+            continue;
+        };
+        if !plain_name(&name) {
+            continue;
+        }
+        let raw = raw.trim().trim_end_matches('/');
+        let folders: Vec<PathBuf> = if let Some(rest) = raw.strip_prefix("%ROMPATH%") {
+            let rest = rest.trim_start_matches('/');
+            if rest.contains('%') {
+                continue;
+            }
+            roots.iter().map(|root| root.join(rest)).collect()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            vec![home.join(rest)]
+        } else if Path::new(raw).is_absolute() && !raw.contains('%') {
+            vec![PathBuf::from(raw)]
+        } else {
+            continue;
+        };
+        configured.insert(name.clone());
+        for folder in folders {
+            found.insert(EsDeSystem {
+                name: name.clone(),
+                folder,
+            });
+        }
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(es_de_root.join("gamelists"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    kept.sort();
+    kept.truncate(MAX_SYSTEM_DIRECTORIES);
+    let reviewed = crate::launch::es_de_export::ES_DE_SYSTEM_MAP
+        .iter()
+        .map(|mapping| mapping.es_de_system.to_string());
+    for name in kept.into_iter().chain(reviewed) {
+        if plain_name(&name) && !configured.contains(&name) {
+            for root in roots {
+                found.insert(EsDeSystem {
+                    folder: root.join(&name),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The system whose ROM folder holds `path` (the deepest such folder) and
+/// the path inside it; `Err` when two systems read that same folder.
+pub fn system_of<'a>(
+    systems: &'a [EsDeSystem],
+    path: &Path,
+) -> Result<Option<(&'a EsDeSystem, PathBuf)>, String> {
+    let holding: Vec<(&EsDeSystem, PathBuf)> = systems
+        .iter()
+        .filter_map(|system| {
+            let inside = path.strip_prefix(&system.folder).ok()?;
+            (!inside.as_os_str().is_empty()).then(|| (system, inside.to_path_buf()))
+        })
+        .collect();
+    let Some(depth) = holding
+        .iter()
+        .map(|(system, _)| system.folder.components().count())
+        .max()
+    else {
+        return Ok(None);
+    };
+    let deepest: Vec<_> = holding
+        .into_iter()
+        .filter(|(system, _)| system.folder.components().count() == depth)
+        .collect();
+    let names: BTreeSet<&str> = deepest.iter().map(|(s, _)| s.name.as_str()).collect();
+    if names.len() > 1 {
+        return Err(format!(
+            "ES-DE reads {} as more than one system ({}), so it was left as it was",
+            deepest[0].0.folder.display(),
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(deepest.into_iter().next())
+}
+
+/// Why ES-DE cannot follow a game into `folder`, naming where ES-DE reads
+/// that platform's games when EmuWiz's identities know it.
+fn not_read_by_es_de(folder: &Path, systems: &[EsDeSystem]) -> String {
+    let hint = folder
+        .file_name()
+        .and_then(|name| crate::platform::detect::platform_for_folder_name(&name.to_string_lossy()))
+        .and_then(|platform| crate::launch::es_de_export::es_de_system_for_platform(platform.id))
+        .and_then(|mapping| {
+            systems
+                .iter()
+                .find(|s| s.name == mapping.es_de_system && s.folder.parent() == folder.parent())
+                .map(|s| (mapping.es_de_fullname, s))
+        });
+    match hint {
+        Some((fullname, system)) => format!(
+            "ES-DE does not read games from {}: it reads {fullname} games from {} (or from the folder its custom systems file names)",
+            folder.display(),
+            system.folder.display()
+        ),
+        None => format!("ES-DE does not read games from {}", folder.display()),
+    }
+}
+
+/// A move that crosses ES-DE systems: the old and new systems and the path
+/// inside the new one. `Ok(None)` when the game stays in its system or was
+/// never in one; `Err` (why) when it left a system for a folder ES-DE does
+/// not read, or a folder is ambiguous.
+pub fn cross_system<'a>(
+    systems: &'a [EsDeSystem],
     old: &Path,
     new: &Path,
-    roots: &[PathBuf],
-) -> Option<(PathBuf, String, String, PathBuf)> {
-    roots.iter().find_map(|root| {
-        let split = |path: &Path| {
-            let rest = path.strip_prefix(root).ok()?;
-            let mut parts = rest.components();
-            let system = parts.next()?.as_os_str().to_str()?.to_string();
-            let inside = parts.as_path().to_path_buf();
-            (!inside.as_os_str().is_empty()).then_some((system, inside))
-        };
-        let (from, _) = split(old)?;
-        let (to, inside) = split(new)?;
-        (from != to).then(|| (root.clone(), from, to, inside))
-    })
+) -> Result<Option<(&'a EsDeSystem, &'a EsDeSystem, PathBuf)>, String> {
+    let Some((from, _)) = system_of(systems, old)? else {
+        return Ok(None);
+    };
+    match system_of(systems, new)? {
+        Some((to, inside)) if to.name != from.name => Ok(Some((from, to, inside))),
+        Some(_) => Ok(None),
+        None => Err(not_read_by_es_de(
+            new.parent().unwrap_or(Path::new("")),
+            systems,
+        )),
+    }
+}
+
+/// The game a gamelist `<path>` names, in a system read from `folder`.
+fn game_in(folder: &Path, raw: &str) -> Option<PathBuf> {
+    let name = folder.file_name()?.to_str()?;
+    canonical_game_path(folder.parent()?, name, raw)
 }
 
 fn owned_by_me(file: &Path) -> bool {
@@ -569,17 +719,36 @@ fn element_lines(xml: &str, (start, end): (usize, usize)) -> (usize, usize) {
 /// keeps a backup; a created one is listed with no backup.
 fn transfer(
     es_de_root: &Path,
-    roots: &[PathBuf],
+    systems: &[EsDeSystem],
     old: &Path,
     new: &Path,
     stamp: u64,
     expected: Option<&BTreeMap<PathBuf, String>>,
     report: &mut RelinkReport,
 ) {
-    let Some((root, from, to, inside)) = cross_system(old, new, roots) else {
-        return;
-    };
     let gamelists = es_de_root.join("gamelists");
+    let (from_system, to_system, inside) = match cross_system(systems, old, new) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(why) => {
+            // Only worth reporting when the old system's gamelist lists it.
+            if let Ok(Some((from, _))) = system_of(systems, old) {
+                let file = gamelists.join(&from.name).join("gamelist.xml");
+                if read_bounded_gamelist(&file).is_some_and(|bytes| {
+                    old.file_name().is_some_and(|name| {
+                        String::from_utf8_lossy(&bytes).contains(&*encode(&name.to_string_lossy()))
+                    })
+                }) {
+                    report.skipped.push((
+                        file,
+                        format!("{why}, so the entry was left in {}", from.name),
+                    ));
+                }
+            }
+            return;
+        }
+    };
+    let (from, to) = (from_system.name.as_str(), to_system.name.as_str());
     let source = gamelists.join(&from).join("gamelist.xml");
     if std::fs::symlink_metadata(&source).is_err() {
         return;
@@ -598,7 +767,7 @@ fn transfer(
     };
     let listed = |span: &EntrySpan| {
         decode(&text[span.path.0..span.path.1])
-            .and_then(|raw| canonical_game_path(&root, &from, &raw))
+            .and_then(|raw| game_in(&from_system.folder, &raw))
             .is_some_and(|game| game == old)
     };
     let found: Vec<&EntrySpan> = entries.iter().filter(|span| listed(span)).collect();
@@ -627,14 +796,15 @@ fn transfer(
             ));
         }
     }
-    let destination_folder = gamelists.join(&to);
-    if !destination_folder.is_dir() {
+    // A system ES-DE knows (above) but keeps no gamelist for yet gets its
+    // folder now; the gamelist itself is created below.
+    let destination_folder = gamelists.join(to);
+    if !destination_folder.is_dir()
+        && let Err(error) = std::fs::create_dir(&destination_folder)
+    {
         return report.skipped.push((
-            source,
-            format!(
-                "ES-DE has no {to} system yet, so the entry for {} was left in {from}",
-                old.display()
-            ),
+            destination_folder,
+            format!("not created ({error}), so the entry was left in {from}"),
         ));
     }
     let destination = destination_folder.join("gamelist.xml");
@@ -669,7 +839,7 @@ fn transfer(
             };
             let taken = spans.iter().any(|span| {
                 decode(&current[span.path.0..span.path.1])
-                    .and_then(|raw| canonical_game_path(&root, &to, &raw))
+                    .and_then(|raw| game_in(&to_system.folder, &raw))
                     .is_some_and(|game| game == new)
             });
             if taken {

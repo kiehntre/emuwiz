@@ -80,12 +80,12 @@ fn entries_that_cannot_follow_are_left_and_reported() {
     let away = relink_gamelists_with(
         &s.es_de,
         &roots,
-        &one(&old, &s.roms.join("nes/Old & Name.sfc")),
+        &one(&old, &s.roms.join("Misc/Old & Name.sfc")),
         false,
     );
     assert_eq!(away.items, 0);
     assert!(
-        away.skipped[0].1.contains("ES-DE has no nes system yet"),
+        away.skipped[0].1.contains("ES-DE does not read games from"),
         "{away:?}"
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
@@ -269,8 +269,9 @@ fn a_malformed_gamelist_is_left_and_reported() {
 /// other entries stay where they were.
 #[test]
 fn a_game_moved_to_another_system_takes_its_entry_and_back_on_undo() {
+    // ES-DE has no nes gamelist folder yet: nes is a system ES-DE knows
+    // (EmuWiz's reviewed table), so its folder and gamelist are created.
     let s = scratch(GAMELIST);
-    std::fs::create_dir_all(s.es_de.join("gamelists/nes")).unwrap();
     let old = s.roms.join("snes/Old & Name.sfc");
     let new = s.roms.join("nes/Old & Name.nes");
     let roots = vec![s.roms.clone()];
@@ -363,4 +364,78 @@ fn an_entry_edited_since_it_was_moved_stays_on_undo() {
     std::fs::write(&nes, edited.replace("Renamed by me", "Old")).unwrap();
     let back = relink_gamelists_checked(&s.es_de, &roots, &one(&new, &old), false, Some(&expected));
     assert_eq!(back.items, 1, "{back:?}");
+}
+
+const NES_IN_ITS_FULL_NAME: &str = "<systemList>\n<system><name>nes</name><fullname>Nintendo Entertainment System</fullname><path>%ROMPATH%/Nintendo Entertainment System</path><extension>.nes</extension><command>x</command><platform>nes</platform><theme>nes</theme></system>\n</systemList>\n";
+
+/// Owner 2026-12-03, using Organise's own folder name: a platform with no
+/// folder yet gets its full name (`Nintendo Entertainment System`). With
+/// ES-DE's default configuration ES-DE does not read that folder, so the
+/// entry stays and the reason names where ES-DE reads NES games. When
+/// ES-DE's custom systems file says nes is read from that folder, the
+/// entry moves to the nes gamelist, created for it.
+#[test]
+fn organise_folder_names_resolve_through_es_de_configuration() {
+    let s = scratch(GAMELIST);
+    let folder = crate::dat::rom_organisation::plan::layout_folder_in(&s.roms, "NES").unwrap();
+    assert_eq!(folder, "Nintendo Entertainment System");
+    let old = s.roms.join("snes/Old & Name.sfc");
+    let new = s.roms.join(&folder).join("Old & Name.nes");
+    let roots = vec![s.roms.clone()];
+
+    let unread = relink_gamelists_with(&s.es_de, &roots, &one(&old, &new), false);
+    assert_eq!(unread.items, 0);
+    let why = &unread.skipped[0].1;
+    assert!(why.contains("ES-DE does not read games from"), "{why}");
+    assert!(
+        why.contains(&*s.roms.join("nes").to_string_lossy()),
+        "{why}"
+    );
+    assert!(!s.es_de.join("gamelists/nes").exists());
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+
+    std::fs::create_dir_all(s.es_de.join("custom_systems")).unwrap();
+    std::fs::write(
+        s.es_de.join("custom_systems/es_systems.xml"),
+        NES_IN_ITS_FULL_NAME,
+    )
+    .unwrap();
+    let moved = relink_gamelists_with(&s.es_de, &roots, &one(&old, &new), false);
+    assert_eq!(moved.items, 1, "{moved:?}");
+    let nes = std::fs::read_to_string(s.es_de.join("gamelists/nes/gamelist.xml")).unwrap();
+    assert!(nes.contains("<path>./Old &amp; Name.nes</path>"), "{nes}");
+    let back = relink_gamelists_with(&s.es_de, &roots, &one(&new, &old), false);
+    assert_eq!(back.items, 1, "{back:?}");
+    assert!(
+        std::fs::read_to_string(&s.gamelist)
+            .unwrap()
+            .contains("./Old &amp; Name.sfc")
+    );
+}
+
+/// Two systems read from one folder: the move is never guessed.
+#[test]
+fn a_folder_two_systems_read_is_left() {
+    let s = scratch(GAMELIST);
+    std::fs::create_dir_all(s.es_de.join("custom_systems")).unwrap();
+    std::fs::write(
+        s.es_de.join("custom_systems/es_systems.xml"),
+        "<systemList><system><name>nes</name><path>%ROMPATH%/consoles</path></system><system><name>famicom</name><path>%ROMPATH%/consoles</path></system></systemList>",
+    )
+    .unwrap();
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(
+            &s.roms.join("snes/Old & Name.sfc"),
+            &s.roms.join("consoles/Old.nes"),
+        ),
+        false,
+    );
+    assert_eq!(report.items, 0);
+    assert!(
+        report.skipped[0].1.contains("more than one system"),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
 }

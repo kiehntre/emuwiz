@@ -159,10 +159,10 @@ fn ambiguous_artwork_is_refused() {
         &s.media,
         &s.gamelists,
         &roots,
-        &one(&cue, &s.roms.join("nes/Game.cue")),
+        &one(&cue, &s.roms.join("Nintendo Entertainment System/Game.cue")),
     );
     assert!(away.renames.is_empty());
-    assert!(away.refused[0].1.contains("ES-DE has no nes system yet"));
+    assert!(away.refused[0].1.contains("ES-DE does not read games from"));
 }
 
 /// A game in a subfolder keeps its artwork's subfolder layout, and an
@@ -254,8 +254,9 @@ fn renames_are_recorded_first_and_never_made_while_es_de_may_be_open() {
 /// back on Undo.
 #[test]
 fn artwork_moves_with_a_game_to_another_system_and_back() {
+    // No nes gamelist or covers folder yet: nes is a system ES-DE knows,
+    // so its media folders are created.
     let s = scratch();
-    std::fs::create_dir_all(s.gamelists.join("nes")).unwrap();
     let old = s.roms.join("snes/Game.sfc");
     let new = s.roms.join("nes/Game (USA).nes");
     put(&new, b"rom");
