@@ -747,68 +747,95 @@ impl Library {
     }
 }
 
-/// A verified catalogue identity outranks RomM: files verified as differently
-/// titled games are never suggested as one, whatever IGDB id RomM gives
-/// them. The same game under each catalogue's naming still is, and an
-/// unverified file stays a reviewable suggestion.
+/// A verified catalogue identity outranks RomM, without blocking: files
+/// verified under titles that do not match are a suggestion to check one
+/// game at a time (a port under another name, or RomM's mistake), never in
+/// a batch; confirmed, it is the person's own group, and names never change.
+/// Spacing and subtitles still match.
 #[test]
-fn verified_catalogue_titles_that_differ_block_a_romm_match() {
+fn differing_catalogue_titles_are_checked_one_game_at_a_time() {
     let lib = Library::new(&[
-        (1, "Mega Drive", "Sonic", true),
-        (2, "Game Gear", "Golf", true),
+        (1, "ZX Spectrum", "Desperado", true),
+        (2, "Master System", "Gun.Smoke", true),
     ])
-    .catalogue(1, "Sonic the Hedgehog (USA, Europe)")
-    .catalogue(2, "Golf Classic (Europe)")
+    .catalogue(1, "Desperado (1987)(Topo Soft)")
+    .catalogue(2, "Gun.Smoke (Europe)")
     .romm(1, "1", HASH, None)
     .romm(2, "1", HASH, None);
     let view = lib.view(&Decisions::default());
-    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert_eq!(view.suggestions.len(), 1, "{:#?}", view.blocked);
+    assert_eq!(view.suggestions[0].tier, Tier::Review);
+    assert!(view.blocked.is_empty(), "not blocked: {:#?}", view.blocked);
+    assert!(batch_candidates(&view, true).is_empty(), "never in a batch");
+
+    // Confirmed on its own, it is the person's grouping; titles stay.
+    let (_dir, path) = prefs();
+    confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
+    let after = lib.view(&saved(&path));
+    assert_eq!(after.groups[0].saved.tier, Tier::Manual);
+    let mut titles: Vec<&str> = after.groups[0]
+        .members
+        .iter()
+        .map(|m| m.title.as_str())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["Desperado", "Gun.Smoke"]);
     assert!(
-        view.blocked
-            .iter()
-            .any(|b| b.reason == CATALOGUE_DIFFERS && b.platforms == ["Game Gear", "Mega Drive"]),
-        "{:#?}",
-        view.blocked
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"review\""),
+        "the check tier is never saved"
     );
 
-    // The same game in TOSEC's and No-Intro's naming agrees.
+    // Rejected (ungrouped), it does not come back.
+    let id = saved(&path).groups[0].id.clone();
+    ungroup_at(&path, &id).unwrap();
+    assert!(lib.view(&saved(&path)).suggestions.is_empty());
+
+    // Spacing and a subtitle match: ordinary suggestions.
+    let lib = Library::new(&[
+        (1, "Atari Lynx", "Blockout", true),
+        (2, "Mega Drive", "Block Out", true),
+        (3, "SNES", "Street Fighter II", true),
+        (4, "Mega Drive", "Street Fighter II", true),
+    ])
+    .catalogue(1, "Block Out (USA, Europe)")
+    .catalogue(2, "Blockout (World)")
+    .catalogue(3, "Street Fighter II (USA)")
+    .catalogue(4, "Street Fighter II - Special Champion Edition (Europe)")
+    .romm(1, "2", HASH, None)
+    .romm(2, "2", HASH, None)
+    .romm(3, "3", HASH, None)
+    .romm(4, "3", HASH, None);
+    let view = lib.view(&Decisions::default());
+    let tiers: Vec<Tier> = view.suggestions.iter().map(|s| s.tier).collect();
+    assert_eq!(
+        tiers,
+        [Tier::Strong, Tier::Strong],
+        "{:#?}",
+        view.suggestions
+    );
+
+    // A confirmed group is offered a differently verified system only as a
+    // check.
     let lib = Library::new(&[
         (1, "Amiga", "Forgotten Worlds", true),
         (2, "Mega Drive", "Forgotten Worlds", true),
-        (3, "ZX Spectrum", "Forgotten Worlds", false),
+        (3, "ZX Spectrum", "Forgotten Village", true),
     ])
     .catalogue(1, "Forgotten Worlds (1989)(U.S. Gold)")
     .catalogue(2, "Forgotten Worlds (World) (Rev A)")
     .romm(1, "7", HASH, None)
-    .romm(2, "7", HASH, None)
-    .romm(3, "7", RommMatch::PathOnly, None);
-    let view = lib.view(&Decisions::default());
-    assert_eq!(view.suggestions.len(), 1, "{:#?}", view.blocked);
-    assert_eq!(
-        view.suggestions[0].tier,
-        Tier::Likely,
-        "the unverified one is reviewed"
-    );
-    assert_eq!(view.suggestions[0].members.len(), 3);
-
-    // A confirmed group is not offered a system verified as another game.
+    .romm(2, "7", HASH, None);
+    let first = lib.view(&Decisions::default());
     let (_dir, path) = prefs();
-    confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
-    let grown = Library::new(&[
-        (1, "Amiga", "Forgotten Worlds", true),
-        (2, "Mega Drive", "Forgotten Worlds", true),
-        (3, "ZX Spectrum", "Forgotten Worlds", false),
-        (4, "Master System", "Fantasy Zone", true),
-    ])
-    .catalogue(1, "Forgotten Worlds (1989)(U.S. Gold)")
-    .catalogue(2, "Forgotten Worlds (World) (Rev A)")
-    .catalogue(4, "Fantasy Zone (World)")
-    .romm(1, "7", HASH, None)
-    .romm(2, "7", HASH, None)
-    .romm(3, "7", RommMatch::PathOnly, None)
-    .romm(4, "7", HASH, None);
+    confirm_at(&path, &[lib.new_group(&first.suggestions[0])], false).unwrap();
+    let grown = lib
+        .catalogue(3, "Forgotten Village (1990)(Mastertronic)")
+        .romm(3, "7", HASH, None);
     let view = grown.view(&saved(&path));
-    assert_eq!(view.groups.len(), 1);
-    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
-    assert!(view.blocked.iter().any(|b| b.reason == CATALOGUE_DIFFERS));
+    assert_eq!(view.suggestions.len(), 1, "{:#?}", view.suggestions);
+    assert_eq!(view.suggestions[0].tier, Tier::Review);
+    assert!(view.suggestions[0].extends.is_some());
+    assert!(batch_candidates(&view, true).is_empty());
 }

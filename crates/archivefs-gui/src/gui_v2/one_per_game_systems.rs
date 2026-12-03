@@ -513,15 +513,20 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
                 }
                 ui.label(format!(
-                    "{} grouped. Suggested: {} strong, {} likely. {} kept apart.",
+                    "{} grouped. Suggested: {} strong, {} likely, {} to check one game at a time. {} kept apart.",
                     count(view.groups.len(), "game", "games"),
                     thousands(view.count(Tier::Strong)),
                     thousands(view.count(Tier::Likely)),
+                    thousands(view.count(Tier::Review)),
                     thousands(view.blocked.len()),
                 ));
                 ui.small("Suggestions come from RomM's IGDB ids. A shared id is a reason to suggest, not proof: nothing is grouped until you confirm, and a group never changes a game's identity, name or files.");
                 ui.checkbox(&mut include_likely, "Include likely matches");
                 ui.small(Tier::Likely.label());
+                ui.small(format!(
+                    "{}. Never confirmed in a batch: open the game to group or keep apart.",
+                    Tier::Review.label()
+                ));
                 let candidates = systems::batch_candidates(view, include_likely);
                 ui.label(RichText::new(format!(
                     "Confirming groups {}:",

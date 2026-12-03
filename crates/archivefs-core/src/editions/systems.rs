@@ -111,8 +111,8 @@ pub struct SystemFile {
     /// Checked content (sha1) where verified.
     pub content: Vec<String>,
     /// The catalogue game names it was verified as. A verified identity
-    /// outranks RomM: systems whose verified names share no title are never
-    /// suggested as one game, whatever IGDB id RomM gives them.
+    /// outranks RomM: systems whose verified names do not match are only a
+    /// suggestion to check one game at a time, whatever IGDB id RomM gives.
     pub catalogue_names: Vec<String>,
 }
 
@@ -132,6 +132,12 @@ pub enum Tier {
     Strong,
     /// At least one member was tied to RomM by path only.
     Likely,
+    /// Catalogues verified these systems' files under titles that do not
+    /// match: a port under another name, or RomM's mistake. Only ever
+    /// confirmed one game at a time, never in a batch, and never saved (a
+    /// confirmed one is the person's own grouping).
+    #[serde(skip)]
+    Review,
     /// Put together by the person.
     Manual,
 }
@@ -141,6 +147,9 @@ impl Tier {
         match self {
             Self::Strong => "Strong: every system's file was checked",
             Self::Likely => "Likely: RomM matched at least one file by name or path only",
+            Self::Review => {
+                "Check: catalogues name these games differently (another title, or a different game)"
+            }
             Self::Manual => "Grouped by you",
         }
     }
@@ -222,7 +231,6 @@ pub struct Blocked {
 pub const CONFLICT: &str = "RomM's identification of one of these files conflicts with EmuWiz";
 pub const SAME_TITLE: &str = "Different games with the same title (RomM gives different IGDB ids)";
 pub const SPLIT_ENTRY: &str = "One system's versions of this game carry different IGDB ids";
-pub const CATALOGUE_DIFFERS: &str = "Catalogues verify these systems' files as differently titled games; RomM's match is not enough";
 pub const AMBIGUOUS: &str =
     "Several unchecked files on one system carry this IGDB id; check them to group them";
 
@@ -471,8 +479,18 @@ fn facts(
     out
 }
 
+/// Two catalogue titles name the same game: equal, equal but for spaces
+/// ("Blockout", "Block Out"), or one is the other with a subtitle.
+fn titles_match(a: &str, b: &str) -> bool {
+    let joined = |t: &str| t.replace(' ', "");
+    a == b
+        || joined(a) == joined(b)
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with(' '))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with(' '))
+}
+
 /// Two systems whose files were both verified against catalogues, under
-/// titles that share nothing: a conflicting verified identity.
+/// titles none of which match: a different verified identity.
 fn catalogues_differ(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> bool {
     let verified: Vec<&Facts> = entries
         .iter()
@@ -480,9 +498,13 @@ fn catalogues_differ(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> bool {
         .filter(|f| !f.catalogue.is_empty())
         .collect();
     verified.iter().enumerate().any(|(at, a)| {
-        verified[at + 1..]
-            .iter()
-            .any(|b| a.platform != b.platform && a.catalogue.is_disjoint(&b.catalogue))
+        verified[at + 1..].iter().any(|b| {
+            a.platform != b.platform
+                && !a
+                    .catalogue
+                    .iter()
+                    .any(|x| b.catalogue.iter().any(|y| titles_match(x, y)))
+        })
     })
 }
 
@@ -726,25 +748,14 @@ pub fn build(
                 platforms,
             });
         }
-        // Verified catalogue identities outrank RomM: if two systems' files
-        // were verified as differently titled games, RomM's shared id does not
-        // make them one game.
+        // Verified catalogue identities outrank RomM: where two systems'
+        // files were verified under titles that do not match, RomM's shared
+        // id is only a suggestion to check, one game at a time.
         let mut compared: Vec<Entry> = fresh.clone();
         if let Some(group) = in_group {
             compared.extend(view.groups[group].members.iter().map(|m| m.entry));
         }
-        if catalogues_differ(&compared, &all) {
-            let mut platforms: Vec<String> =
-                compared.iter().map(|e| all[e].platform.clone()).collect();
-            platforms.sort();
-            platforms.dedup();
-            view.blocked.push(Blocked {
-                title: all[&compared[0]].title.clone(),
-                reason: CATALOGUE_DIFFERS,
-                platforms,
-            });
-            continue;
-        }
+        let differs = catalogues_differ(&compared, &all);
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
         match in_group {
@@ -759,7 +770,9 @@ pub fn build(
                 if members.is_empty() {
                     continue;
                 }
-                let tier = if members.iter().all(checked)
+                let tier = if differs {
+                    Tier::Review
+                } else if members.iter().all(checked)
                     && view.groups[group].members.iter().all(checked)
                 {
                     Tier::Strong
@@ -780,7 +793,9 @@ pub fn build(
                 if systems.len() < 2 {
                     continue;
                 }
-                let tier = if members.iter().all(checked) {
+                let tier = if differs {
+                    Tier::Review
+                } else if members.iter().all(checked) {
                     Tier::Strong
                 } else {
                     Tier::Likely
@@ -918,7 +933,11 @@ impl NewGroup {
         Self {
             title: suggestion.title.clone(),
             igdb: Some(suggestion.igdb.clone()),
-            tier: suggestion.tier,
+            // Confirmed after a check, it is the person's own grouping.
+            tier: match suggestion.tier {
+                Tier::Review => Tier::Manual,
+                tier => tier,
+            },
             members: to_saved(suggestion, index, files, romm, None),
             extends: suggestion.extends.clone(),
         }
@@ -933,7 +952,7 @@ pub fn batch_candidates(view: &SystemsView, include_likely: bool) -> Vec<&Sugges
         .filter(|suggestion| match suggestion.tier {
             Tier::Strong => true,
             Tier::Likely => include_likely,
-            Tier::Manual => false,
+            Tier::Review | Tier::Manual => false,
         })
         .collect()
 }
