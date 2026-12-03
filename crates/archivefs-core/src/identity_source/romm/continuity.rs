@@ -119,8 +119,18 @@ fn platform_label(record: &ExternalIdentityRecord) -> String {
 /// The new path of `path` when it, or a folder it is in, moved.
 /// Platform ids RomM lists in each platform folder.
 type FolderPlatforms = BTreeMap<PathBuf, BTreeSet<Option<String>>>;
-/// Moved games per (platform id, (CRC32, MD5, SHA-1)).
-type HashCounts = BTreeMap<(Option<String>, (String, String, String)), usize>;
+/// A platform id and a file's (CRC32, MD5, SHA-1).
+type HashKey = (Option<String>, (String, String, String));
+/// Games RomM could match per [`HashKey`].
+type HashCounts = BTreeMap<HashKey, usize>;
+
+/// RomM reported this record's file missing at its last scan.
+fn missing_in_romm(record: &ExternalIdentityRecord) -> bool {
+    record
+        .evidence
+        .iter()
+        .any(|e| e == super::normalise::MISSING_FROM_FS_EVIDENCE)
+}
 /// A moved game's record, old local path and new local path.
 type MovedGame<'a> = (&'a ExternalIdentityRecord, PathBuf, PathBuf);
 
@@ -154,9 +164,12 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
             .entry(path)
             .or_default()
             .insert(record.provider_game_id.as_str());
-        *files_of_game
+        // RomM makes one record per game; a game of several files carries
+        // them in `related_files` (one record per file in older imports).
+        let files = files_of_game
             .entry(record.provider_game_id.as_str())
-            .or_default() += 1;
+            .or_default();
+        *files = (*files + 1).max(record.related_files.len());
     }
     // Each moved game's records, once per game.
     let mut moved: BTreeMap<&str, MovedGame<'_>> = BTreeMap::new();
@@ -172,15 +185,29 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
             ));
         }
     }
-    // Hashes of moved games per platform, for ambiguity.
-    let mut moved_hashes: HashCounts = BTreeMap::new();
-    for (record, _, _) in moved.values() {
+    // Candidates RomM could match per platform and hashes, for ambiguity:
+    // the moved games, plus entries RomM already reports missing with the
+    // same hashes on the same platform (each game once).
+    let mut candidates: BTreeMap<HashKey, BTreeSet<&str>> = BTreeMap::new();
+    for (game, (record, _, _)) in &moved {
         if let Some(found) = hashes(record) {
-            *moved_hashes
+            candidates
                 .entry((record.provider_platform_id.clone(), found))
-                .or_default() += 1;
+                .or_default()
+                .insert(game);
         }
     }
+    for record in records.iter().filter(|r| missing_in_romm(r)) {
+        if let Some(found) = hashes(record)
+            && let Some(games) = candidates.get_mut(&(record.provider_platform_id.clone(), found))
+        {
+            games.insert(record.provider_game_id.as_str());
+        }
+    }
+    let moved_hashes: HashCounts = candidates
+        .into_iter()
+        .map(|(key, games)| (key, games.len()))
+        .collect();
     let mut out = Vec::new();
     for (game, (record, old, new)) in &moved {
         let (outcome, why) = classify(
@@ -296,7 +323,7 @@ fn classify(
     {
         return (
             Outcome::Ambiguous,
-            "another game moved in this change is identical on this platform; RomM cannot tell them apart, so it makes new entries".into(),
+            "another game moved in this change, or an entry RomM already reports missing, is identical on this platform; RomM cannot tell them apart, so it makes a new entry and does not keep this one".into(),
         );
     }
     (
@@ -330,12 +357,12 @@ pub fn confirm(cache: &IdentityCache, prediction: &Prediction, changed_at: i64) 
             rom_id: other.provider_game_id.clone(),
         };
     }
-    if cache
-        .records
-        .iter()
-        .any(|r| r.archivefs_path.as_deref() == Some(prediction.old.as_path()))
-    {
-        // RomM still lists the old name: it has not scanned since.
+    if cache.records.iter().any(|r| {
+        r.archivefs_path.as_deref() == Some(prediction.old.as_path()) && !missing_in_romm(r)
+    }) {
+        // RomM still lists the old name as present: it has not scanned since.
+        // (Once it reports the old file missing it has scanned, and nothing
+        // at the new name means it did not take the game up there.)
         return Confirmation::NotYet;
     }
     Confirmation::NotListed

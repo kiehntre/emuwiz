@@ -26,6 +26,18 @@ fn mappings() -> PathMappings {
 
 /// A RomM entry as RomM 5.3.1 reports it: `roms/<platform>/<file>`.
 fn rom(id: u64, platform_id: u64, slug: &str, file: &str, hashed: bool) -> ExternalIdentityRecord {
+    rom_with(id, platform_id, slug, file, hashed, json!({}))
+}
+
+/// [`rom`] with extra RomM fields (`missing_from_fs`, `files`, ...).
+fn rom_with(
+    id: u64,
+    platform_id: u64,
+    slug: &str,
+    file: &str,
+    hashed: bool,
+    extra: Value,
+) -> ExternalIdentityRecord {
     let mut value: Value = json!({
         "id": id,
         "platform_id": platform_id,
@@ -40,6 +52,9 @@ fn rom(id: u64, platform_id: u64, slug: &str, file: &str, hashed: bool) -> Exter
         value["crc_hash"] = json!(CRC);
         value["md5_hash"] = json!(MD5);
         value["sha1_hash"] = json!(SHA1);
+    }
+    for (key, field) in extra.as_object().unwrap() {
+        value[key] = field.clone();
     }
     let mut report = NormalisationReport::default();
     normalise_rom(&value, "server", &mappings(), 1, &mut report).unwrap()
@@ -226,4 +241,91 @@ fn only_a_later_import_confirms() {
     assert!(line.starts_with("RomM (confirmed by the last import)"));
     let pending = confirmation_line(&prediction, &Confirmation::NotYet);
     assert!(pending.contains("(predicted)") && pending.contains("not confirmed yet"));
+}
+
+/// Codex #719: once RomM reports the old file missing it has scanned; with
+/// nothing at the new name, History says so instead of waiting for a scan.
+#[test]
+fn a_scan_that_marked_the_old_file_missing_is_not_waiting() {
+    let prediction = Prediction {
+        old: "/lib/snes/Game.sfc".into(),
+        new: "/lib/snes/Hacks/Game.sfc".into(),
+        rom_id: "1".into(),
+        outcome: Outcome::OutsideRomm,
+        why: "x".into(),
+    };
+    let missing = rom_with(
+        1,
+        10,
+        "snes",
+        "Game.sfc",
+        true,
+        json!({"missing_from_fs": true}),
+    );
+    assert_eq!(
+        confirm(&cache(vec![missing], 300), &prediction, 200),
+        Confirmation::NotListed
+    );
+    let present = rom(1, 10, "snes", "Game.sfc", true);
+    assert_eq!(
+        confirm(&cache(vec![present], 300), &prediction, 200),
+        Confirmation::NotYet
+    );
+}
+
+/// Codex #719: RomM keeps one record per game, with its other files in
+/// `related_files`; a game of several files is never promised continuity.
+#[test]
+fn a_multi_file_game_in_one_record_is_not_promised_its_entry() {
+    let disc = rom_with(
+        1,
+        10,
+        "psx",
+        "Game.cue",
+        true,
+        json!({"has_multiple_files": true,
+               "files": [{"file_name": "Game.cue"}, {"file_name": "Game (Track 1).bin"}]}),
+    );
+    assert!(disc.related_files.len() > 1, "{:?}", disc.related_files);
+    let found = predict(
+        &cache(vec![disc], 1),
+        &moves(&[("/lib/psx/Game.cue", "/lib/psx/Game (USA).cue")]),
+    );
+    assert_eq!(found[0].outcome, Outcome::MissingHashes, "{found:?}");
+}
+
+/// Codex #719: an entry RomM already reports missing with the same hashes on
+/// the same platform is another candidate, so the match is ambiguous and the
+/// moved game's entry is not promised.
+#[test]
+fn an_identical_missing_entry_makes_the_match_ambiguous() {
+    let moved = rom(1, 10, "snes", "Game.sfc", true);
+    let earlier = rom_with(
+        2,
+        10,
+        "snes",
+        "Gone.sfc",
+        true,
+        json!({"missing_from_fs": true}),
+    );
+    let found = predict(
+        &cache(vec![moved.clone(), earlier], 1),
+        &moves(&[("/lib/snes/Game.sfc", "/lib/snes/Game (USA).sfc")]),
+    );
+    assert_eq!(found[0].outcome, Outcome::Ambiguous, "{found:?}");
+    assert!(found[0].why.contains("does not keep this one"));
+    // The same entry missing on another platform is not a candidate.
+    let elsewhere = rom_with(
+        3,
+        11,
+        "nes",
+        "Gone.nes",
+        true,
+        json!({"missing_from_fs": true}),
+    );
+    let found = predict(
+        &cache(vec![moved, elsewhere], 1),
+        &moves(&[("/lib/snes/Game.sfc", "/lib/snes/Game (USA).sfc")]),
+    );
+    assert_eq!(found[0].outcome, Outcome::Continues, "{found:?}");
 }
