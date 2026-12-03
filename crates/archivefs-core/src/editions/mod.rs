@@ -1256,6 +1256,11 @@ fn has_verified_revision(game: &GameInput) -> bool {
 /// and a set's first disc, has 0) belongs to a disc set.
 fn is_multi_disc(game: &GameInput) -> bool {
     edition_tokens(&game.file_stem).disc.is_some()
+        // A renamed checked file: its catalogue names say which disc it is.
+        || game
+            .verified
+            .iter()
+            .any(|entry| edition_tokens(&entry.game_name).disc.is_some())
         || game.release_qualifiers.iter().any(|qualifier| {
             qualifier
                 .strip_prefix("DolphinDiscNumber=")

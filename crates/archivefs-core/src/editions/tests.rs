@@ -2502,6 +2502,21 @@ fn checked_files_with_one_serial_and_one_title_are_one_game_with_distinct_versio
     );
 }
 
+/// Codex on #702: renamed checked files whose catalogue entries say
+/// "(Disc 2)" are discs of a set, so they never form a same-serial group,
+/// even with no disc tag left in the file name.
+#[test]
+fn renamed_checked_discs_never_group_by_serial() {
+    let mut first = checked(1, "PS1", "Game (USA) (Disc 2)", "SLUS-00002");
+    first.file_stem = "Game".into();
+    first.path = "/roms/Game.chd".into();
+    let mut second = checked(2, "PS1", "Game (USA) (Disc 2)", "SLUS-00002");
+    second.file_stem = "Game copy".into();
+    second.path = "/other/Game copy.chd".into();
+    let index = index_with(&[first, second], &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+}
+
 /// A shared serial alone never groups checked files: entries that name
 /// different games keep every checked file on its own, while unchecked
 /// files with that serial still group among themselves (#636).
