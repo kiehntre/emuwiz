@@ -357,15 +357,30 @@ fn kept_path(folder: &Path, disk: &str, sha256: &str) -> PathBuf {
         .join(format!("{}-{disk}", &sha256[..16.min(sha256.len())]))
 }
 
-/// Keeps a copy once; an existing kept copy of the same digest is left.
+/// Keeps a copy once. A copy already kept under this name counts only when it
+/// is a regular file, read without following links, whose whole SHA-256 is
+/// `sha256`; anything else (truncated, modified, a link, a folder) is left as
+/// it is and the replacement that needed the backup is refused, so the last
+/// intact copy is never overwritten.
 fn keep(folder: &Path, disk: &str, sha256: &str, bytes: &[u8]) -> Result<(), String> {
     let path = kept_path(folder, disk, sha256);
     if std::fs::symlink_metadata(&path).is_ok() {
-        return Ok(());
+        return if kept_copy_verifies(&path, sha256) {
+            Ok(())
+        } else {
+            Err(format!(
+                "An earlier kept copy of the disk progress for {disk} is damaged or was changed outside EmuWiz, so EmuWiz cannot back up before replacing it; nothing was changed."
+            ))
+        };
     }
     create_private_folder(&folder.join(KEPT))?;
     super::game_working_copy::create_whole(&path, bytes)
         .map_err(|error| format!("A copy of the disk progress could not be kept: {error}"))
+}
+
+fn kept_copy_verifies(path: &Path, sha256: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && read_no_follow(path).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == sha256)
 }
 
 fn write_canonical(folder: &Path, disk: &str, bytes: &[u8]) -> Result<(), String> {

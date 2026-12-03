@@ -178,3 +178,68 @@ fn games_never_share_progress() {
             .exists()
     );
 }
+
+/// Codex review on #714: a kept copy that no longer holds what its name says
+/// (truncated, modified, a link or a folder) is not a backup. The replacement
+/// that needed it is refused and every copy stays as it was.
+#[test]
+fn a_damaged_kept_copy_is_never_counted_as_a_backup() {
+    for damage in ["truncated", "modified", "symlink", "directory"] {
+        let lab = Lab::new();
+        lab.launch("3.1.66").unwrap();
+        lab.play("3.1.66", "level 2");
+        save_after_exit(&lab.root, KEY).unwrap();
+        lab.play("3.1.66", "level 3");
+        // Taking "level 3" in keeps the canonical "level 2" first.
+        let folder = progress_folder(&lab.root, KEY);
+        let canonical = std::fs::read(folder.join(DISK)).unwrap();
+        let sha = hex(&Sha256::digest(&canonical));
+        let kept = kept_path(&folder, DISK, &sha);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        match damage {
+            "truncated" => std::fs::write(&kept, &canonical[..4]).unwrap(),
+            "modified" => std::fs::write(&kept, overlay("level 9")).unwrap(),
+            "symlink" => {
+                let elsewhere = lab.root.join("elsewhere.sdf");
+                std::fs::write(&elsewhere, &canonical).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &kept).unwrap();
+            }
+            _ => std::fs::create_dir(&kept).unwrap(),
+        }
+        let error = save_after_exit(&lab.root, KEY).unwrap_err();
+        assert!(error.contains("damaged"), "{damage}: {error}");
+        assert_eq!(
+            std::fs::read(folder.join(DISK)).unwrap(),
+            canonical,
+            "{damage}: the canonical copy is not replaced"
+        );
+        assert_eq!(lab.on_disk("3.1.66"), overlay("level 3"), "{damage}");
+        let after = std::fs::symlink_metadata(&kept).unwrap();
+        match damage {
+            "symlink" => assert!(after.file_type().is_symlink()),
+            "directory" => assert!(after.is_dir()),
+            _ => assert_ne!(std::fs::read(&kept).unwrap(), canonical),
+        }
+    }
+}
+
+/// A conflict is offered only with copies whose backups verify.
+#[test]
+fn a_conflict_is_never_offered_with_a_damaged_kept_copy() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    lab.launch("3.2.0").unwrap();
+    lab.play("3.1.66", "level 4 on the old one");
+    lab.play("3.2.0", "level 5 on the new one");
+    let folder = progress_folder(&lab.root, KEY);
+    let old = overlay("level 4 on the old one");
+    let kept = kept_path(&folder, DISK, &hex(&Sha256::digest(&old)));
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, b"UAE-1ADF").unwrap();
+    assert!(lab.launch("3.2.0").is_err());
+    assert!(conflicts(&lab.root, KEY).is_empty(), "nothing is offered");
+    assert_eq!(lab.on_disk("3.1.66"), old);
+    assert_eq!(lab.on_disk("3.2.0"), overlay("level 5 on the new one"));
+}
