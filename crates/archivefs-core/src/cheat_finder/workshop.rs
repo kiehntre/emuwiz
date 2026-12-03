@@ -525,13 +525,7 @@ fn restore_cheat(
         match steps.read(p.address, p.cheat.width() as usize) {
             Some(b) => now.push(b),
             None => {
-                return refused(
-                    EV,
-                    &format!(
-                        "{:#06x} could not be read, so nothing was changed",
-                        p.address
-                    ),
-                );
+                return refused(EV, &format!("{:#06x} could not be read", p.address));
             }
         }
     }
@@ -546,8 +540,8 @@ fn restore_cheat(
             EV,
             &format!(
                 "the game changed {} since \"{name}\" set it; putting back the value from \
-                 before this session's first change may discard progress made since. Nothing \
-                 was changed. To restore anyway, confirm with: release <n> restore discard",
+                 before this session's first change may discard progress made since. To \
+                 restore anyway, confirm with: release <n> restore discard",
                 changed.join(", ")
             ),
         );
@@ -1447,6 +1441,15 @@ impl Workshop {
             Ok(None) => {}
             Err(why) => return refused(event, &why),
         }
+        // What the place holds just before the hold's first write (shown as
+        // "it was"; the original is the value before this session's first
+        // change, which differs once the place was changed before).
+        let before = session
+            .backend()
+            .read(u64::from(address), value.width() as usize)
+            .ok()
+            .map(|r| r.bytes)
+            .filter(|b| b.len() == value.width() as usize);
         if let Err(r) = session.hold(address, value) {
             return refused(event, &r.0);
         }
@@ -1459,7 +1462,7 @@ impl Workshop {
                 corrected: 0,
             },
         );
-        let before = self.original_bytes(address);
+        let before = before.or_else(|| self.original_bytes(address));
         if let Err(why) = self.tick_now(session) {
             let stopped = self.stopped.is_some();
             return ok(
@@ -1581,7 +1584,7 @@ impl Workshop {
     /// Anything but a clean write releases every held place.
     fn tick_now(&mut self, session: &mut FinderSession) -> Result<(), String> {
         self.last_tick = Some(Instant::now());
-        for (h, out) in session.freeze_tick(BATCH_TIMEOUT) {
+        for (h, out) in session.freeze_tick(BATCH_TIMEOUT, Some(self.order)) {
             match self.outcome(h.address, h.value, WriteKind::FreezeTick, out) {
                 Ok(before) => {
                     self.originals.entry(h.address).or_insert(Original {
@@ -2490,8 +2493,8 @@ impl Workshop {
                 &format!(
                     "\"{}\" changed its values once, and the game may have changed them since \
                      (money earned, items used); putting back the values from before this \
-                     session's first change may discard that progress. Nothing was changed. \
-                     To restore anyway, confirm with: release <n> restore discard",
+                     session's first change may discard that progress. To restore anyway, \
+                     confirm with: release <n> restore discard",
                     c.name
                 ),
             ));
@@ -2510,8 +2513,7 @@ impl Workshop {
                     EV,
                     &format!(
                         "the value at {:#06x} from before this session's first change is not \
-                         known (it was not changed in this session, or was already put back), \
-                         so nothing was changed",
+                         known (it was not changed in this session, or was already put back)",
                         o.address
                     ),
                 ));
