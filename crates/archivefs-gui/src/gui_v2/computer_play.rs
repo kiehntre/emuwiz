@@ -15,6 +15,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Default)]
 pub(super) struct State {
     shown: Option<PathBuf>,
+    /// Launches finished when it was read: a launch can find the game's own
+    /// RetroArch options, so it is read again after one.
+    launches: u64,
     doing: Option<(PathBuf, Receiver<Result<Play, String>>)>,
     play: Option<Result<Play, String>>,
 }
@@ -41,12 +44,26 @@ fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option
     state.doing = Some((game.to_path_buf(), receiver));
 }
 
+/// After a launch has finished, what the game is played with is read again:
+/// the launch can have found the game's own RetroArch options.
+fn read_again_after_launches(state: &mut State, launches: u64) {
+    if state.launches != launches {
+        state.launches = launches;
+        state.shown = None;
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let path = game.archive.absolute_path.clone();
     if cfg!(test) || !applies(&game.platform, &path) {
         return;
     }
+    let launches = app
+        .native_workflows
+        .as_ref()
+        .map_or(0, |workflows| workflows.launches_finished());
     let state = &mut *app.saves_states.play;
+    read_again_after_launches(state, launches);
     if let Some((of, receiver)) = &state.doing {
         let done = match receiver.try_recv() {
             Ok(play) => Some(play),
@@ -216,6 +233,22 @@ mod tests {
             add(&shape.shape, &mut found);
         }
         found
+    }
+
+    #[test]
+    fn what_a_game_is_played_with_is_read_again_after_each_launch() {
+        let game = PathBuf::from("/games/C64/Game.d64");
+        let mut state = State {
+            shown: Some(game.clone()),
+            ..State::default()
+        };
+        read_again_after_launches(&mut state, 0);
+        assert_eq!(state.shown.as_ref(), Some(&game), "nothing launched since");
+        read_again_after_launches(&mut state, 1);
+        assert_eq!(state.shown, None, "a launch finished: read again");
+        state.shown = Some(game.clone());
+        read_again_after_launches(&mut state, 1);
+        assert_eq!(state.shown, Some(game), "read once per launch");
     }
 
     #[test]
