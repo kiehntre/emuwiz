@@ -290,7 +290,10 @@ fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
     // While Snes9x runs, EmuWiz's save cannot be kept first: nothing changes.
     let refused =
         use_outside_save_with(&f.rom, "snes:abc", &f.roots, &snes9x_running(&f)).unwrap_err();
-    assert!(refused.contains("nothing was changed"), "{refused}");
+    assert!(
+        refused.contains("nothing was changed") || refused.contains("nothing was copied in"),
+        "{refused}"
+    );
     assert_eq!(fs::read(&inside).unwrap(), b"v2 inside");
 
     // Use it: EmuWiz's copy is kept first as a save snapshot, the original

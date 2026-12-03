@@ -991,14 +991,21 @@ fn use_beside_item_with(
             pair.outside.display()
         ));
     }
+    private_dir(&pair.save_dir)?;
     // Snes9x must be proved closed before anything is copied in, whether or
-    // not EmuWiz has a save there yet, and again right before each file is
-    // published.
+    // not EmuWiz has a save there yet (then the check is made on EmuWiz's
+    // folder for this game, which exists), and again right before each file
+    // is published.
     let closed = || -> Result<(), String> {
         use crate::save_snapshots::SaveQuiescenceRequirement;
+        let target = if fs::symlink_metadata(&pair.inside).is_ok() {
+            pair.inside.clone()
+        } else {
+            pair.save_dir.clone()
+        };
         match crate::save_snapshots::history::restore_quiescence(
             crate::persistent_state_inventory::StateEmulator::Snes9x,
-            &pair.inside,
+            &target,
             observer,
         ) {
             SaveQuiescenceRequirement::ConfirmedClosed => Ok(()),
@@ -1026,7 +1033,6 @@ fn use_beside_item_with(
     } else {
         None
     };
-    private_dir(&pair.save_dir)?;
     let current = |path: &Path| read_capped(path, MAX_STATE_BYTES).ok();
     let save_before = current(&pair.inside);
     let clock_before = clock.as_ref().and_then(|(clock, _)| current(&clock.inside));
