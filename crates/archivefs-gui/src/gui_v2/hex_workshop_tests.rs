@@ -249,7 +249,7 @@ fn a_file_over_the_memory_limit_opens_in_sections() {
     assert!(shown.contains("Large file: shown in sections"), "{shown}");
     assert!(shown.contains("00000000  53 45 47 41"), "{shown}");
     assert!(
-        shown.contains("BPS patches cover files up to 4 GiB"),
+        shown.contains("BPS and xdelta patches cover files up to 4 GiB"),
         "{shown}"
     );
     assert!(!shown.contains("414fa339"), "{shown}");
