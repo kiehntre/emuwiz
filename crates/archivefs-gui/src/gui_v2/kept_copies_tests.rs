@@ -153,7 +153,10 @@ fn disks_found_beside_a_game_are_listed_with_why_and_name_only_ones_need_a_tick(
     let line =
         |text: &str, name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
     let side_c = line(&text, "Trinity (Side C)");
-    assert!(side_c.contains("joins Trinity as one of its disks"), "{text}");
+    assert!(
+        side_c.contains("joins Trinity as one of its disks"),
+        "{text}"
+    );
     assert!(side_c.contains("verified: tosec-c64"), "{text}");
     let side_d = line(&text, "Trinity (Side D)");
     assert!(
