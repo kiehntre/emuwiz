@@ -22,13 +22,17 @@ use crate::retroarch_playlist_relink::{
     RelinkReport, playlist_dirs, relink_playlists_with, retroarch_is_running,
 };
 
-/// Old path to new path for every entry this transaction moved.
+/// Old path to new path for every entry this transaction moved: applied,
+/// gone from its old path and present at its new one. An entry that left
+/// its file where it was (a linked library builds a link to it) moved
+/// nothing, so a playlist naming the old path is still right.
 pub fn applied_moves(transaction: &RenameTransaction) -> BTreeMap<PathBuf, PathBuf> {
     transaction
         .entries
         .iter()
         .filter(|entry| entry.state == EntryState::Applied)
         .filter(|entry| entry.source_path != entry.destination_path)
+        .filter(|entry| is_back(&entry.source_path, &entry.destination_path))
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
         .collect()
 }

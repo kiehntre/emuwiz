@@ -1220,6 +1220,16 @@ impl RomOrganisationPageState {
         >,
         transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     ) {
+        // RetroArch playlists follow what this Apply moved (in full or in
+        // part). Never part of the Apply: a playlist failure is only reported.
+        let moved = match &result {
+            Ok(outcome) => &outcome.transaction,
+            Err(_) => &transaction,
+        };
+        let home = (!cfg!(test))
+            .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+            .flatten();
+        let playlists = playlists_follow_apply(home.as_deref(), &self.applied_journal, moved);
         match result {
             Ok(outcome) => {
                 // Undo is offered only when something may have changed on disk;
@@ -1230,7 +1240,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(message);
+                self.result_message = Some(match &playlists {
+                    Some(line) => format!("{message} {line}"),
+                    None => message,
+                });
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -1256,7 +1269,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(transaction);
                     self.error_after_changes = true;
                 }
-                self.error = Some(error.to_string());
+                self.error = Some(match &playlists {
+                    Some(line) => format!("{error} {line}"),
+                    None => error.to_string(),
+                });
             }
         }
     }
@@ -1549,6 +1565,26 @@ fn held_needs_recovery(transaction: &archivefs_core::dat::rename_apply::RenameTr
 
 /// Whether any entry may have left the source or any platform directory was
 /// created, so an Undo handle must be kept.
+/// The RetroArch playlist step after a bulk Apply: playlists under `home`
+/// that list a file this transaction moved are pointed at its new path, and
+/// the change is recorded for History beside `journal` under the
+/// transaction's id. Returns the line for the outcome message, if any.
+/// `home` is `None` in tests, so they never touch real playlists.
+fn playlists_follow_apply(
+    home: Option<&Path>,
+    journal: &Path,
+    transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+) -> Option<String> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    follow::follow_in_home(
+        home,
+        journal,
+        &[transaction.transaction_id.as_str()],
+        follow::FollowKind::Follow,
+        &follow::applied_moves(transaction),
+    )
+}
+
 fn transaction_may_have_changed_disk(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> bool {
@@ -4574,6 +4610,121 @@ mod tests {
             "nothing applied, nothing to undo"
         );
         assert!(!state.result_complete());
+    }
+
+    /// B15 (#663): after a bulk Apply, RetroArch playlists follow each file
+    /// that moved, and the change is recorded for History under the
+    /// transaction's id. A file left where it was (a linked library only
+    /// builds a link to it) is never re-pointed. Scratch home only.
+    #[test]
+    fn bulk_apply_points_playlists_at_moved_files_only() {
+        use archivefs_core::dat::rename_apply::model::{
+            EntryState, ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation,
+        };
+        use archivefs_core::dat::rename_apply::{RenameTransaction, TransactionState};
+        use archivefs_core::dat::rom_organisation::playlist_follow::{load_record, record_folder};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let lpl_dir = home.join(".config/retroarch/playlists");
+        std::fs::create_dir_all(&lpl_dir).unwrap();
+        let library = temp.path().join("library");
+        let organised = temp.path().join("organised");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&organised).unwrap();
+        // Moved: gone from its old path, present at the new one.
+        let moved_old = library.join("old.nes");
+        let moved_new = organised.join("New (USA).nes");
+        std::fs::write(&moved_new, b"rom").unwrap();
+        // Linked: the file stays, the organised path is a link to it.
+        let linked_old = library.join("kept.nes");
+        let linked_new = organised.join("Kept (USA).nes");
+        std::fs::write(&linked_old, b"rom").unwrap();
+        std::os::unix::fs::symlink(&linked_old, &linked_new).unwrap();
+        let lpl = lpl_dir.join("Nintendo - NES.lpl");
+        let items = serde_json::json!({"version": "1.5", "items": [
+            {"path": moved_old.to_string_lossy(), "label": "A"},
+            {"path": linked_old.to_string_lossy(), "label": "B"},
+        ]});
+        std::fs::write(&lpl, items.to_string()).unwrap();
+        let entry = |from: &Path, to: &Path, operation| TransactionEntry {
+            source_path: from.to_path_buf(),
+            destination_path: to.to_path_buf(),
+            original_basename: from.file_name().unwrap().to_string_lossy().into(),
+            proposed_basename: to.file_name().unwrap().to_string_lossy().into(),
+            identity: ObjectIdentity {
+                size_bytes: 3,
+                modified_unix: 0,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: EntryState::Applied,
+            failure_reason: None,
+            applied_at_unix: Some(1),
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        };
+        let transaction = RenameTransaction {
+            transaction_id: "bulk-1".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: library.to_string_lossy().into(),
+            state: TransactionState::Applied,
+            entries: vec![
+                entry(&moved_old, &moved_new, TransactionOperation::RenameMove),
+                entry(
+                    &linked_old,
+                    &linked_new,
+                    TransactionOperation::CreateSymlink {
+                        expected_target: linked_old.clone(),
+                        destination_root: organised.clone(),
+                    },
+                ),
+            ],
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        };
+        let journal = temp.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+
+        let line = playlists_follow_apply(Some(&home), &journal, &transaction);
+        assert!(line.is_some(), "the outcome message says what happened");
+        let record = load_record(&record_folder(&journal), "bulk-1")
+            .unwrap()
+            .expect("recorded for History under the transaction id");
+        assert_eq!(
+            record.events[0].moves,
+            vec![(moved_old.clone(), moved_new.clone())],
+            "only the file that moved is followed"
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lpl).unwrap()).unwrap();
+        let paths: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        if record.events[0].retroarch_running {
+            // RetroArch open on this machine: nothing is written.
+            assert_eq!(paths[0], moved_old.to_string_lossy());
+        } else {
+            assert_eq!(paths[0], moved_new.to_string_lossy());
+        }
+        assert_eq!(
+            paths[1],
+            linked_old.to_string_lossy(),
+            "the linked file stays listed"
+        );
+        // Tests never touch the person's own playlists.
+        assert_eq!(playlists_follow_apply(None, &journal, &transaction), None);
     }
 
     #[test]
