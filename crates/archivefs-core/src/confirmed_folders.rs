@@ -103,6 +103,19 @@ pub fn state(rule: &Rule) -> RuleState {
     }
 }
 
+/// Whether `game` may still play as `platform` because its folder was
+/// confirmed: the nearest rule above it names that system and its folder is
+/// still on the storage it was confirmed on. A library row says only what was
+/// true at the last scan; a folder replaced, or another drive at its path,
+/// since then must not keep the permission. Anything unreadable says no.
+pub fn still_applies(store: &Path, game: &Path, platform: &str) -> bool {
+    let Ok(rules) = load(store) else {
+        return false;
+    };
+    nearest(&rules.rules, game)
+        .is_some_and(|rule| rule.platform == platform && state(rule) == RuleState::Active)
+}
+
 /// The nearest rule for `path` among `rules`.
 pub fn nearest<'a>(rules: &'a [Rule], path: &Path) -> Option<&'a Rule> {
     rules
