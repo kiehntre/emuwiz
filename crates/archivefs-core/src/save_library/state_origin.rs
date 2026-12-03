@@ -306,7 +306,7 @@ pub fn save(path: &Path, record: &StateOriginRecord) -> Result<(), String> {
     save_json(path, record)
 }
 
-fn save_json(path: &Path, record: &impl Serialize) -> Result<(), String> {
+pub(crate) fn save_json(path: &Path, record: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no folder", path.display()))?;
