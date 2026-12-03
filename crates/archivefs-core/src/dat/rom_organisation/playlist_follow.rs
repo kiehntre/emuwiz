@@ -37,8 +37,8 @@ pub fn applied_moves(transaction: &RenameTransaction) -> BTreeMap<PathBuf, PathB
         .collect()
 }
 
-/// New path to old path for every entry an Undo put back: applied before the
-/// Undo, rolled back by it (the rollback engine checked the file is the one
+/// New path to old path for every entry an Undo put back: applied (or left
+/// by an earlier failed Undo) before this Undo, rolled back by it (the rollback engine checked the file is the one
 /// that was moved), back at its old path and gone from the new one. Only
 /// playlist items at exactly those new paths are pointed back, so an item
 /// added or changed elsewhere is never clobbered.
@@ -49,7 +49,7 @@ pub fn undone_moves(
     let applied: BTreeMap<(&Path, &Path), ()> = before
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| undo_can_move_back(entry.state))
         .map(|entry| {
             (
                 (
@@ -74,6 +74,21 @@ pub fn undone_moves(
         .filter(|entry| is_back(&entry.destination_path, &entry.source_path))
         .map(|entry| (entry.destination_path.clone(), entry.source_path.clone()))
         .collect()
+}
+
+/// Whether an entry in this state before the Undo may still be at its new
+/// path, so that this Undo can be the one that put it back: applied, or an
+/// earlier Undo that was interrupted or failed (for example on an occupied
+/// path) and is retried now. Already rolled back, skipped or never applied
+/// entries were not moved by this Undo.
+fn undo_can_move_back(state: EntryState) -> bool {
+    matches!(
+        state,
+        EntryState::Applied
+            | EntryState::Applying
+            | EntryState::RollingBack
+            | EntryState::RollbackFailed
+    )
 }
 
 /// The thing at `new` is gone and something is at `old` again.
@@ -289,3 +304,104 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
 }
 
 // Tested end to end with real renames in `game_rename_tests.rs`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dat::rename_apply::model::{
+        ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation, TransactionState,
+    };
+
+    fn entry(from: &Path, to: &Path, state: EntryState) -> TransactionEntry {
+        TransactionEntry {
+            source_path: from.to_path_buf(),
+            destination_path: to.to_path_buf(),
+            original_basename: "a".into(),
+            proposed_basename: "b".into(),
+            identity: ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 0,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation: TransactionOperation::RenameMove,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    fn transaction(entries: Vec<TransactionEntry>) -> RenameTransaction {
+        RenameTransaction {
+            transaction_id: "t".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: String::new(),
+            state: TransactionState::Applied,
+            entries,
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    /// Codex P2 on #669: an Undo that first failed (the old path was
+    /// occupied) and then succeeded on retry still points playlists back.
+    /// An entry already rolled back before this Undo, or never applied, is
+    /// not this Undo's to follow.
+    #[test]
+    fn a_retried_undo_after_a_failed_one_points_playlists_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        for name in ["retried-old", "earlier-old", "skipped-old"] {
+            std::fs::write(path(name), b"x").unwrap();
+        }
+        let before = transaction(vec![
+            entry(
+                &path("retried-old"),
+                &path("retried-new"),
+                EntryState::RollbackFailed,
+            ),
+            entry(
+                &path("earlier-old"),
+                &path("earlier-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("skipped-old"),
+                &path("skipped-new"),
+                EntryState::Skipped,
+            ),
+        ]);
+        let after = transaction(vec![
+            entry(
+                &path("retried-old"),
+                &path("retried-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("earlier-old"),
+                &path("earlier-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("skipped-old"),
+                &path("skipped-new"),
+                EntryState::RolledBack,
+            ),
+        ]);
+        let back = undone_moves(&before, &after);
+        assert_eq!(
+            back,
+            BTreeMap::from([(path("retried-new"), path("retried-old"))])
+        );
+    }
+}
