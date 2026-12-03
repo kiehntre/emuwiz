@@ -102,6 +102,22 @@ fn observe_named(
     eligible: std::collections::BTreeMap<PathBuf, SramOrigin>,
     name: &str,
 ) -> protocol::Transcript {
+    let config = ctx.scope.configuration.clone();
+    observe_config(t, ctx, mode, eligible, name, &config, &config.stamp)
+}
+/// The host opens `opened`; the observer watches it, and the reader expects
+/// `expected` (the stamp proved at launch).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn observe_config(
+    t: &Path,
+    ctx: Context,
+    mode: &str,
+    eligible: std::collections::BTreeMap<PathBuf, SramOrigin>,
+    name: &str,
+    opened: &Object,
+    expected: &Stamp,
+) -> protocol::Transcript {
+    let config_stamp = expected.clone();
     use std::{
         os::{
             fd::AsRawFd,
@@ -141,7 +157,14 @@ fn observe_named(
     let (reader_pid, reader_stop) = (pid.clone(), stop.clone());
     let read_ctx = ctx.clone();
     let reader = std::thread::spawn(move || {
-        protocol::read(parent, read_ctx, eligible, reader_pid, reader_stop)
+        protocol::read(
+            parent,
+            read_ctx,
+            &config_stamp,
+            eligible,
+            reader_pid,
+            reader_stop,
+        )
     });
     let mut command = Command::new(&ctx.executable.path);
     command
@@ -149,14 +172,14 @@ fn observe_named(
             ctx.core.path.as_os_str(),
             ctx.cartridge.path.as_os_str(),
             ctx.scope.saves.join(name).as_os_str(),
-            ctx.scope.configuration.path.as_os_str(),
+            opened.path.as_os_str(),
             std::ffi::OsStr::new(mode),
         ])
         .env("LD_PRELOAD", &lib)
         .env("EMUWIZ_SRAM_OBSERVER_FD", fd.to_string())
         .env("EMUWIZ_SRAM_COOKIE", cookie.to_string())
         .env("EMUWIZ_SRAM_CORE", &ctx.core.path)
-        .env("EMUWIZ_SRAM_CONFIG", &ctx.scope.configuration.path)
+        .env("EMUWIZ_SRAM_CONFIG", &opened.path)
         .env("EMUWIZ_SRAM_ROOT", &ctx.scope.saves);
     unsafe {
         command.pre_exec(move || {
@@ -859,12 +882,14 @@ fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
     use crate::persistent_state_inventory::*;
     // The closing check (a named backup no longer verifies) keeps no origin
     // and says why; the Saves page lists that receipt as a warning for as
     // long as it exists, and no save is labelled made with cheats.
     let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
     let ctx = context(t.path());
     let reason = capture::session_failure(
         true,
@@ -908,4 +933,57 @@ fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
             .iter()
             .any(|w| w.contains(CHEAT_TRACKING_UNVERIFIED))
     );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecycle() {
+    // Real-game regression (Gambatte demo on b7c2404d): Play with cheats
+    // starts RetroArch with its composed settings, but the observer watched
+    // only the real settings file, so every cheat session ended
+    // "Incomplete observed cartridge lifecycle" and nothing could ever be
+    // recorded as made with cheats. The observer now watches the settings
+    // file the launch proved, as it was when proved.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let composed_path = t.path().join("launch/retroarch.cfg");
+    fs::create_dir_all(composed_path.parent().unwrap()).unwrap();
+    fs::write(&composed_path, b"test=true\ncheats=on\n").unwrap();
+    let composed = object(&composed_path).unwrap().0;
+    let transcript = observe_config(
+        t.path(),
+        ctx.clone(),
+        "normal",
+        Default::default(),
+        "cheat-run.srm",
+        &composed,
+        &composed.stamp,
+    );
+    assert!(transcript.complete(), "{:?}", transcript.reason);
+    assert_eq!(transcript.artifacts.len(), 1);
+    // Watching the composed file but expecting the real settings' stamp (or
+    // a composed file changed after it was proved) is refused, never
+    // completed.
+    let wrong = observe_config(
+        t.path(),
+        ctx.clone(),
+        "normal",
+        Default::default(),
+        "cheat-run-2.srm",
+        &composed,
+        &ctx.scope.configuration.stamp,
+    );
+    assert!(!wrong.complete());
+    fs::write(&composed_path, b"test=true\ncheats=on\nchanged=1\n").unwrap();
+    let changed = observe_config(
+        t.path(),
+        ctx,
+        "normal",
+        Default::default(),
+        "cheat-run-3.srm",
+        &composed,
+        &composed.stamp,
+    );
+    assert!(!changed.complete());
 }
