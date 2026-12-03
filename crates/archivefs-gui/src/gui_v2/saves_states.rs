@@ -652,9 +652,27 @@ fn ps1_card_save_serial_matches(
         == 1
 }
 
-/// The label for a save written during an observed Play with cheats session.
-fn cheat_label(origin: &archivefs_core::sram_provenance::SramOrigin) -> Option<&'static str> {
-    origin.made_with_cheats.then_some("Made with cheats")
+/// The label and hover text for a save written during an observed Play with
+/// cheats session. Definitive only while the origin is Associated (these
+/// exact bytes were witnessed); once the save has changed since, it says so
+/// in the past tense and never claims the current bytes were witnessed.
+fn cheat_label(
+    origin: &archivefs_core::sram_provenance::SramOrigin,
+) -> Option<(&'static str, &'static str)> {
+    use archivefs_core::sram_provenance::OriginState;
+    if !origin.made_with_cheats {
+        return None;
+    }
+    Some(match origin.state {
+        OriginState::Associated => (
+            "Made with cheats",
+            "Written during an observed Play with cheats session, after the save was backed up. The save as it was before cheats is kept under Backups taken before cheats.",
+        ),
+        OriginState::NeedsReview => (
+            "Was made with cheats; this save has changed since",
+            "A Play with cheats session wrote an earlier version of this save. The file has changed since, so EmuWiz cannot say whether the current save holds cheat progress. The save as it was before cheats is kept under Backups taken before cheats.",
+        ),
+    })
 }
 
 pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game) -> bool {
@@ -810,9 +828,8 @@ fn record_card(
                 archivefs_core::sram_provenance::OriginState::NeedsReview=>"Needs review · origin evidence changed",
             };
             ui.strong(label);
-            if let Some(label) = cheat_label(origin) {
-                ui.colored_label(theme::warning(ui), label)
-                    .on_hover_text("Written during an observed Play with cheats session, after the save was backed up. The save as it was before cheats is kept under Backups taken before cheats.");
+            if let Some((label, hover)) = cheat_label(origin) {
+                ui.colored_label(theme::warning(ui), label).on_hover_text(hover);
             }
             ui.label(&origin.explanation);
             ui.small(format!("Verified cartridge SHA-256: {}",origin.context.cartridge.sha256));
@@ -1099,9 +1116,18 @@ mod tests {
         assert_eq!(cheat_label(record.sram_origin.as_ref().unwrap()), None);
         record.sram_origin.as_mut().unwrap().made_with_cheats = true;
         assert_eq!(
-            cheat_label(record.sram_origin.as_ref().unwrap()),
+            cheat_label(record.sram_origin.as_ref().unwrap()).map(|l| l.0),
             Some("Made with cheats")
         );
+        // A cheat save later replaced or restored with other bytes needs
+        // review: never the definitive label, never "witnessed" wording.
+        record.sram_origin.as_mut().unwrap().state = OriginState::NeedsReview;
+        let (label, hover) = cheat_label(record.sram_origin.as_ref().unwrap()).unwrap();
+        assert_eq!(label, "Was made with cheats; this save has changed since");
+        assert!(!hover.contains("observed"), "{hover}");
+        record.sram_origin.as_mut().unwrap().made_with_cheats = false;
+        assert_eq!(cheat_label(record.sram_origin.as_ref().unwrap()), None);
+        record.sram_origin.as_mut().unwrap().state = OriginState::Associated;
         record.sram_origin.as_mut().unwrap().made_with_cheats = false;
         record.state_type = PersistentStateType::SaveState;
         assert!(!record_belongs_to_game(&record, &game));
