@@ -111,6 +111,12 @@ pub struct AutoPassReport {
     pub first_match: Option<ReauditReport>,
     /// Games left for a later pass by the pass limit.
     pub left_for_later: usize,
+    /// Games an earlier check answered definitively (catalogues disagree,
+    /// say) against the same catalogue bytes, file unchanged: not read again.
+    pub settled_before: usize,
+    /// Games whose last check failed for a reason that can pass, less than
+    /// a day ago: tried again by a later pass.
+    pub retry_later: usize,
     /// The verified library backup this pass took before its first save
     /// (only ever the first pass that had work).
     pub backup_taken: Option<crate::VerifiedLibraryBackup>,
@@ -139,10 +145,13 @@ impl AutoPassReport {
     pub fn saved(&self) -> usize {
         self.reports().map(|r| r.saved).sum()
     }
-    /// Whether another pass straight away would find more to read.
+    /// Whether another pass straight away would find more to read. Only
+    /// after a pass that saved something: a pass that saved nothing would
+    /// only be followed by the same reads with the same answer.
     pub fn more_to_do(&self) -> bool {
         self.held.is_none()
             && self.left_for_later > 0
+            && self.saved() > 0
             && self.reports().all(|r| r.stopped.is_none())
     }
 }
@@ -180,15 +189,23 @@ pub fn run_background_pass(
         report.held = Some(why);
         return Ok(report);
     }
-    let recheck = plan_reaudit(database_path, inputs.configured)?.truncated(limits.games_per_pass);
-    let first = plan_first_matching_in(
+    // Rows and games whose last check saved nothing are not read again
+    // automatically while nothing changed: a definitive answer stays, and a
+    // failure that can pass waits a day.
+    let mut recheck = plan_reaudit(database_path, inputs.configured)?;
+    let (settled, later) = recheck.for_automatic_run(database_path, inputs.configured)?;
+    let recheck = recheck.truncated(limits.games_per_pass);
+    let mut first = plan_first_matching_in(
         database_path,
         inputs.configured,
         inputs.for_platform,
         inputs.resolve,
         FirstMatchScope::default(),
-    )?
-    .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
+    )?;
+    let (first_settled, first_later) = first.for_automatic_run();
+    report.settled_before = settled + first_settled;
+    report.retry_later = later + first_later;
+    let first = first.truncated(limits.games_per_pass.saturating_sub(recheck.games()));
     report.left_for_later = left_out(&recheck) + first.left_out();
     if recheck.games() + first.plan.games() == 0 {
         return Ok(report);

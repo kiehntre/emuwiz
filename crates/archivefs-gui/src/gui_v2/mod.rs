@@ -2890,7 +2890,7 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
-        self.poll_auto_identify();
+        self.poll_auto_identify(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

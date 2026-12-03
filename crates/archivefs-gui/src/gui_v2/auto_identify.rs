@@ -27,6 +27,8 @@ mod tests;
 
 /// After the library loads, before the first pass: let the interface settle.
 pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
+/// How often the window looks again by itself while a pass runs or waits.
+pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 /// Between passes while games are left for later.
 pub(super) const NEXT_PASS: Duration = Duration::from_secs(2);
 /// After other work held or stopped a pass.
@@ -132,6 +134,23 @@ impl State {
         let saved = std::mem::take(&mut self.saved);
         self.own_reload |= saved;
         saved
+    }
+
+    /// When the application must look again by itself, with no input: soon
+    /// while a pass runs (its messages do not wake the window), and when the
+    /// next pass is due. `None` when nothing is pending.
+    pub(super) fn wake_after(&self, now: Instant) -> Option<Duration> {
+        if self.busy() {
+            return Some(WHILE_RUNNING);
+        }
+        if !self.enabled || self.stopped_for_session {
+            // Only the person's own click starts it again.
+            return None;
+        }
+        // A due pass waiting for other work to end is looked at again at the
+        // same calm pace, never every frame.
+        self.due
+            .map(|due| due.saturating_duration_since(now).max(WHILE_RUNNING))
     }
 
     fn ask(&mut self, at: Instant) {
@@ -372,9 +391,6 @@ impl State {
 
     /// The card's controls. Returns the new setting when the person changed it.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, now: Instant) -> Option<bool> {
-        if self.busy() || self.due.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
-        }
         // One quiet line: it works by itself, so it should not push the
         // platform list down the page.
         let mut changed = None;
@@ -459,10 +475,13 @@ impl super::App {
             || self.canonical_organisation_job.is_some()
     }
 
-    /// Called every frame from the application's poll.
-    pub(super) fn poll_auto_identify(&mut self) {
+    /// Called every frame from the application's poll, whatever page shows.
+    pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.auto_identify.poll(now);
+        if let Some(after) = self.auto_identify.wake_after(now) {
+            ctx.request_repaint_after(after);
+        }
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),

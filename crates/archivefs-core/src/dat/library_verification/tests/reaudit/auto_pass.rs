@@ -666,3 +666,147 @@ fn while_another_emuwiz_takes_the_backup_this_one_waits_and_takes_none() {
     let after = pass_counting(&f, &AtomicBool::new(false), &|_| {}, &made);
     assert_eq!((made.get(), after.verified()), (1, 2));
 }
+
+/// A definitive answer (the catalogues disagree) for an unchanged file and
+/// unchanged catalogue bytes is not read again automatically; a failure that
+/// can pass waits a day; new catalogue bytes or a changed file are a new
+/// question.
+#[test]
+fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_can_pass() {
+    let f = world();
+    let sha = f.spectrum_sha();
+    f.tried_before_because(10, &sha, "The catalogues disagree: A says x; B says y");
+    f.tried_before_because(11, &sha, "Could not read content: input/output error");
+    let report = pass(&f, limits(100, 2));
+    assert_eq!(report.held, None);
+    assert_eq!(
+        (report.settled_before, report.retry_later),
+        (1, 1),
+        "{report:#?}"
+    );
+    let saved = rows(&f);
+    assert!(
+        !saved.contains_key(&10) && !saved.contains_key(&11),
+        "{saved:#?}"
+    );
+    assert!(!report.more_to_do());
+
+    // New catalogue bytes: the earlier answers no longer apply.
+    let g = world();
+    let other = "0".repeat(64);
+    g.tried_before_because(10, &other, "The catalogues disagree: A says x; B says y");
+    g.tried_before_because(11, &other, "Could not read content: input/output error");
+    let fresh = pass(&g, limits(100, 2));
+    assert_eq!((fresh.settled_before, fresh.retry_later), (0, 0));
+    let saved = rows(&g);
+    assert!(
+        saved.contains_key(&10) && saved.contains_key(&11),
+        "{fresh:#?}"
+    );
+
+    // The file changed after the check: read again.
+    let h = world();
+    h.tried_before_because(10, &h.spectrum_sha(), "The catalogues disagree: A says x");
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let path = h.root.join("new.tap");
+    let content = std::fs::read(&path).unwrap();
+    std::fs::write(&path, content).unwrap();
+    let changed = pass(&h, limits(100, 2));
+    assert_eq!(changed.settled_before, 0, "{changed:#?}");
+    assert!(rows(&h).contains_key(&10));
+}
+
+/// The rules themselves: what counts as definitive, and the day's wait.
+#[test]
+fn an_earlier_attempt_is_settled_only_for_definitive_answers_and_retried_after_a_day() {
+    use crate::dat::reaudit::{PriorAttempt, TEMPORARY_FAILURE_RETRY_AFTER_SECS, prior_attempt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.bin");
+    std::fs::write(&path, b"x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let now = crate::retroachievements::now_unix_seconds();
+    let note = |reason: &str| crate::database::DatRecheckAttempt {
+        archive_id: 1,
+        dat_source_id: "s".into(),
+        path: path.clone(),
+        attempted_at: crate::format_unix_timestamp_utc(now),
+        reason: reason.into(),
+        catalogue_sha256: Some("aa".into()),
+    };
+    let at =
+        |reason: &str, sha: Option<&str>, when: i64| prior_attempt(&note(reason), sha, &path, when);
+    for definitive in [
+        "The catalogues disagree: A says x; B says y",
+        "Synthetic TOSEC lists it more than once, or only in part",
+        "Only a CRC match; not verified",
+        "No catalogue of the system could give a definitive result for it",
+        crate::dat::library_verification::NO_DEFINITIVE_RESULT,
+    ] {
+        assert_eq!(
+            at(definitive, Some("aa"), now),
+            Some(PriorAttempt::Settled),
+            "{definitive}"
+        );
+        // Without the current digest nothing is settled: it only waits.
+        assert_eq!(at(definitive, None, now), Some(PriorAttempt::RetryLater));
+    }
+    for passing in [
+        "Could not read content: input/output error",
+        "The file changed while it was being checked",
+        "Library location changed since this check was planned",
+        "a reason no one has seen before",
+    ] {
+        assert_eq!(
+            at(passing, Some("aa"), now),
+            Some(PriorAttempt::RetryLater),
+            "{passing}"
+        );
+        assert_eq!(
+            at(
+                passing,
+                Some("aa"),
+                now + TEMPORARY_FAILURE_RETRY_AFTER_SECS
+            ),
+            Some(PriorAttempt::RetryDue),
+            "{passing}"
+        );
+    }
+    assert_eq!(
+        at("Only a CRC match; not verified", Some("bb"), now),
+        None,
+        "other bytes"
+    );
+    // A file that changes after the check makes the note not apply.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(&path, b"y").unwrap();
+    assert_eq!(
+        at("Only a CRC match; not verified", Some("aa"), now),
+        None,
+        "file changed"
+    );
+}
+
+/// Another pass is asked for straight away only after a pass that saved
+/// something; a pass that saved nothing would be followed by the same reads.
+#[test]
+fn a_pass_that_saved_nothing_never_asks_for_another_straight_away() {
+    let unsaved = AutoPassReport {
+        recheck: Some(ReauditReport {
+            planned: 5,
+            ..Default::default()
+        }),
+        left_for_later: 1_000,
+        ..Default::default()
+    };
+    assert!(!unsaved.more_to_do());
+    let saved = AutoPassReport {
+        recheck: Some(ReauditReport {
+            planned: 5,
+            verified: 5,
+            saved: 5,
+            ..Default::default()
+        }),
+        ..unsaved
+    };
+    assert!(saved.more_to_do());
+}

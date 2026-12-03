@@ -20,6 +20,8 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         }),
         first_match: None,
         left_for_later: left,
+        settled_before: 0,
+        retry_later: 0,
         held: None,
         backup_taken: None,
     }
@@ -295,4 +297,32 @@ fn the_backup_taken_before_the_first_save_is_named_once_up_to_date() {
     assert!(state.status_line().ends_with(
         "A verified library backup was taken first: library.db.before-auto-identify-1.backup."
     ));
+}
+
+/// The window wakes itself for a due or running pass whatever page shows,
+/// at a calm pace, and not at all once switched off or stopped.
+#[test]
+fn the_window_wakes_itself_for_pending_passes_on_any_page() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    assert_eq!(state.wake_after(t0), None, "nothing pending yet");
+    state.tick(t0, ready());
+    assert_eq!(state.wake_after(t0), Some(FIRST_DELAY));
+    // Due but held by other work: looked at again calmly, never every frame.
+    assert_eq!(state.wake_after(t0 + FIRST_DELAY * 2), Some(WHILE_RUNNING));
+    let (go, wait) = mpsc::channel::<()>();
+    state.start_with(move |_, _, _| {
+        wait.recv().unwrap();
+        Ok(report(1, 1, 0))
+    });
+    assert_eq!(state.wake_after(t0), Some(WHILE_RUNNING), "while running");
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(t0);
+    }
+    assert_eq!(state.wake_after(t0), None, "up to date");
+    state.set_enabled(false, t0);
+    state.resume(t0);
+    assert_eq!(state.wake_after(t0), None, "switched off");
 }

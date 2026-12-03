@@ -297,6 +297,48 @@ impl ReauditPlan {
     }
 }
 
+impl ReauditPlan {
+    /// For automatic runs: drops the saved rows whose last re-check saved
+    /// nothing and that [`prior_attempt`] says not to read again yet, with the
+    /// file unchanged since. Returns (settled, retry later). A catalogue set's
+    /// digest is not known here, so its rows are only ever held back for a
+    /// day, never as settled.
+    pub fn for_automatic_run(
+        &mut self,
+        database_path: &Path,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<(usize, usize), String> {
+        let notes: HashMap<(i64, String), crate::database::DatRecheckAttempt> =
+            Database::open_read_only(database_path)
+                .and_then(|db| db.dat_recheck_attempts())
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
+                .collect();
+        let now_unix = crate::retroachievements::now_unix_seconds();
+        let (mut settled, mut later) = (0, 0);
+        for group in &mut self.groups {
+            let sha = catalogues
+                .get(&group.source_id)
+                .and_then(|catalogue| catalogue.sha256.as_deref());
+            let source_id = group.source_id.clone();
+            group.items.retain(|item| {
+                match notes
+                    .get(&(item.archive_id, source_id.clone()))
+                    .and_then(|note| prior_attempt(note, sha, &item.path, now_unix))
+                {
+                    Some(PriorAttempt::Settled) => settled += 1,
+                    Some(PriorAttempt::RetryLater) => later += 1,
+                    Some(PriorAttempt::RetryDue) | None => return true,
+                }
+                false
+            });
+        }
+        self.groups.retain(|group| !group.items.is_empty());
+        Ok((settled, later))
+    }
+}
+
 /// Lists the saved rows that are not current evidence and groups the ones a
 /// check can cover. Opens the library read-only; reads no game content.
 /// Games on network or archive-mounted storage are left out
@@ -491,6 +533,12 @@ pub struct FirstMatchPlan {
     /// catalogue bytes without saving a result. A limited run takes them
     /// last, so it always reaches games never tried.
     pub retry: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games whose earlier answer was definitive
+    /// ([`PriorAttempt::Settled`]).
+    pub settled_before: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games that failed for a reason that can pass, too
+    /// recently to try again automatically ([`PriorAttempt::RetryLater`]).
+    pub retry_later: BTreeSet<i64>,
     /// Games without a saved result that cannot be matched now, by system
     /// and reason, in a stable order.
     pub waiting: Vec<FirstMatchWaiting>,
@@ -559,7 +607,28 @@ impl FirstMatchPlan {
             .flat_map(|group| group.items.iter().map(|item| item.archive_id))
             .collect();
         self.retry.retain(|id| planned.contains(id));
+        self.settled_before.retain(|id| planned.contains(id));
+        self.retry_later.retain(|id| planned.contains(id));
         self
+    }
+
+    /// For automatic runs: drops the games an earlier run already answered
+    /// definitively against these catalogue bytes, and the ones that failed
+    /// for a reason that can pass less than a day ago; both with the file
+    /// unchanged since. Returns how many of each. A person's own check reads
+    /// them all.
+    pub fn for_automatic_run(&mut self) -> (usize, usize) {
+        let settled = std::mem::take(&mut self.settled_before);
+        let later = std::mem::take(&mut self.retry_later);
+        for group in &mut self.plan.groups {
+            group.items.retain(|item| {
+                !settled.contains(&item.archive_id) && !later.contains(&item.archive_id)
+            });
+        }
+        self.plan.groups.retain(|group| !group.items.is_empty());
+        self.retry
+            .retain(|id| !settled.contains(id) && !later.contains(id));
+        (settled.len(), later.len())
     }
 
     /// Games left out of this run by a limit.
@@ -628,17 +697,14 @@ pub fn plan_first_matching_in(
 ) -> Result<FirstMatchPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
-    // (game, catalogue, catalogue digest) a previous run tried and saved
-    // nothing for.
-    let tried: BTreeSet<(i64, String, String)> = db
+    // (game, catalogue): what a previous run that saved nothing found.
+    let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter_map(|note| {
-            note.catalogue_sha256
-                .map(|sha| (note.archive_id, note.dat_source_id, sha))
-        })
+        .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
         .collect();
+    let now_unix = crate::retroachievements::now_unix_seconds();
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
@@ -743,8 +809,18 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if tried.contains(&(archive.id, source_id.clone(), catalogue_sha)) {
+        if let Some(prior) = tried
+            .get(&(archive.id, source_id.clone()))
+            .and_then(|note| {
+                prior_attempt(note, Some(&catalogue_sha), &archive.absolute_path, now_unix)
+            })
+        {
             first.retry.insert(archive.id);
+            match prior {
+                PriorAttempt::Settled => first.settled_before.insert(archive.id),
+                PriorAttempt::RetryLater => first.retry_later.insert(archive.id),
+                PriorAttempt::RetryDue => false,
+            };
         }
         groups
             .entry((source_id, platform))
@@ -1433,9 +1509,7 @@ impl Seen {
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
             DatVerificationState::NoMatch => Self::NoMatch(Box::new(identity)),
             DatVerificationState::FilenameOnlyNotVerified => Self::NoEntry,
-            DatVerificationState::NoUsableEvidence => {
-                Self::Unsettled("no usable content evidence".into())
-            }
+            DatVerificationState::NoUsableEvidence => Self::Unsettled(NO_USABLE_EVIDENCE.into()),
         }
     }
 
@@ -1455,6 +1529,91 @@ impl Seen {
             Self::Unsettled(reason.to_string())
         }
     }
+}
+
+const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
+const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
+const NO_CATALOGUE_DEFINITIVE: &str =
+    "No catalogue of the system could give a definitive result for it";
+const NO_USABLE_EVIDENCE: &str = "no usable content evidence";
+
+/// How long a game whose last check failed for a reason that can pass (a
+/// read error, storage, the file changing during the read, a catalogue that
+/// could not be read) waits before an automatic run tries it again. Each
+/// try records a new time, so an automatic run tries it at most once a day.
+pub const TEMPORARY_FAILURE_RETRY_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// What an earlier check that saved nothing means for reading a game again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorAttempt {
+    /// The answer was definitive (catalogues disagree, one lists it twice,
+    /// only a CRC match, formats or evidence the catalogue cannot settle):
+    /// the same file against the same catalogue bytes gives it again.
+    Settled,
+    /// The failure can pass, and it was less than a day ago.
+    RetryLater,
+    /// The failure can pass, and an automatic run may try it again now.
+    RetryDue,
+}
+
+/// Whether a saved reason is a definitive answer for unchanged inputs.
+/// Anything not named here counts as a failure that can pass, so a new
+/// reason is retried (at most daily), never given up on.
+fn reason_is_definitive(reason: &str) -> bool {
+    use super::library_verification::{
+        MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+    };
+    [
+        NOT_IN_CATALOGUE_FORMATS,
+        MEMBERS_WITHOUT_RESULT,
+        NO_DEFINITIVE_RESULT,
+        ONLY_CRC_MATCH,
+        NO_CATALOGUE_DEFINITIVE,
+    ]
+    .contains(&reason)
+        || reason.starts_with(CATALOGUES_DISAGREE)
+        || reason.ends_with(LISTED_MORE_THAN_ONCE)
+        || (reason.starts_with("Not settled by ")
+            && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
+}
+
+/// Whether the file at `path` changed (written, replaced, moved in) after
+/// `attempted_at` (`YYYY-MM-DDTHH:MM:SSZ`, which sorts as time). Metadata
+/// only; a file that cannot be looked at counts as changed.
+fn changed_since(path: &Path, attempted_at: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            crate::format_unix_timestamp_utc(meta.mtime().max(meta.ctime())).as_str() > attempted_at
+        }
+        Err(_) => true,
+    }
+}
+
+/// What `note` (an earlier check of the game at `path` that saved nothing)
+/// means now, or `None` when it no longer applies: other catalogue bytes, or
+/// the file changed since. `catalogue_sha256` is the digest the game would
+/// be read against now, when known; without it nothing counts as settled.
+pub fn prior_attempt(
+    note: &crate::database::DatRecheckAttempt,
+    catalogue_sha256: Option<&str>,
+    path: &Path,
+    now_unix: i64,
+) -> Option<PriorAttempt> {
+    let then = note.catalogue_sha256.as_deref()?;
+    if catalogue_sha256.is_some_and(|now| now != then) || changed_since(path, &note.attempted_at) {
+        return None;
+    }
+    if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
+        return Some(PriorAttempt::Settled);
+    }
+    let due = crate::format_unix_timestamp_utc(now_unix - TEMPORARY_FAILURE_RETRY_AFTER_SECS);
+    Some(if note.attempted_at.as_str() > due.as_str() {
+        PriorAttempt::RetryLater
+    } else {
+        PriorAttempt::RetryDue
+    })
 }
 
 /// How one game of a set is settled from what every catalogue of its
@@ -1483,10 +1642,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
-        return Settled::Ambiguous(format!(
-            "{} lists it more than once, or only in part",
-            names[index]
-        ));
+        return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
     }
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
@@ -1500,7 +1656,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
-            "The catalogues disagree: {}",
+            "{CATALOGUES_DISAGREE}{}",
             named
                 .iter()
                 .map(|(index, name)| format!(
@@ -1520,7 +1676,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
             .map(|(index, _)| index)
             .collect();
         if verified.is_empty() {
-            return Settled::Unsettled("Only a CRC match; not verified".into());
+            return Settled::Unsettled(ONLY_CRC_MATCH.into());
         }
         // Every verifying catalogue must have read the same content from the
         // same file object.
@@ -1547,9 +1703,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
-        return Settled::Unsettled(
-            "No catalogue of the system could give a definitive result for it".into(),
-        );
+        return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
         return Settled::Unsettled("The file read was not recorded; check it again".into());
