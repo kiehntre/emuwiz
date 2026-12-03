@@ -287,12 +287,47 @@ fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
     fs::write(&beside, b"v3 outside").unwrap();
     assert!(outside_save_change(&f.rom, "snes:abc", &f.roots).is_some());
 
-    // Use it: EmuWiz's copy is backed up first, the original only read.
-    let backup = use_outside_save(&f.rom, "snes:abc", &f.roots).unwrap();
+    // While Snes9x runs, EmuWiz's save cannot be kept first: nothing changes.
+    let refused =
+        use_outside_save_with(&f.rom, "snes:abc", &f.roots, &snes9x_running(&f)).unwrap_err();
+    assert!(refused.contains("nothing was changed"), "{refused}");
+    assert_eq!(fs::read(&inside).unwrap(), b"v2 inside");
+
+    // Use it: EmuWiz's copy is kept first as a save snapshot, the original
+    // only read.
+    let backup = use_outside_save_with(&f.rom, "snes:abc", &f.roots, &closed(&f)).unwrap();
     assert_eq!(fs::read(&inside).unwrap(), b"v3 outside");
     assert_eq!(fs::read(&beside).unwrap(), b"v3 outside");
-    assert!(backup.starts_with(f.roots.data_dir.join("save-backups")));
-    // CHRONOS's backup stores the copy under a safe name beside its record.
+    assert!(backup.starts_with(f.roots.data_dir.join("snapshots")));
+    // The Saves page finds it for this save and this verified cartridge, and
+    // offers it to restore (made for the same emulator and profile).
+    let location = snapshot_location(
+        "snes:abc",
+        &f.roots,
+        &inside,
+        crate::save_snapshots::SaveArtifactType::Sram,
+    )
+    .unwrap();
+    let listing =
+        crate::save_snapshots::history::list_snapshots(&f.roots.data_dir.join("snapshots"));
+    let history = crate::save_snapshots::history::history_for_location(
+        &listing,
+        &location,
+        "LooseRomSha256:snes:abc",
+    );
+    assert_eq!(history.len(), 1);
+    assert!(
+        history[0].compatible(),
+        "{:?}",
+        history[0].compatibility_conflicts
+    );
+    assert!(
+        history[0]
+            .snapshot
+            .manifest
+            .snapshot_id
+            .starts_with(SAVE_CHOICE_SNAPSHOT_PREFIX)
+    );
     let kept: Vec<Vec<u8>> = walk(&backup)
         .into_iter()
         .map(|p| fs::read(p).unwrap())
@@ -304,6 +339,81 @@ fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
         "the replaced save was kept"
     );
     assert_eq!(outside_save_change(&f.rom, "snes:abc", &f.roots), None);
+}
+
+/// A process table with no Snes9x in it.
+fn closed(f: &Fixture) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    processes(f, "closed", "bash", b"/bin/bash\0")
+}
+
+/// A process table where Snes9x is running.
+fn snes9x_running(f: &Fixture) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    processes(f, "running", "snes9x-gtk", b"/usr/bin/snes9x-gtk\0")
+}
+
+fn processes(
+    f: &Fixture,
+    name: &str,
+    comm: &str,
+    cmdline: &[u8],
+) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    let base = f.root.join("proc").join(name).join("10");
+    fs::create_dir_all(base.join("fd")).unwrap();
+    fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
+    fs::write(base.join("cmdline"), cmdline).unwrap();
+    fs::write(base.join("status"), "State:\tS (sleeping)\n").unwrap();
+    crate::memory_card_inventory::restore_guard::ProcScanQuiescence::with_root(
+        f.root.join("proc").join(name),
+    )
+}
+
+/// EmuWiz's Snes9x folders are listed for the Saves page only from a
+/// verified key: battery save and clock as saves, slots as states, the
+/// choice record left out, and each tied to the verified cartridge.
+#[test]
+fn emuwiz_snes9x_saves_are_listed_for_their_verified_cartridge_only() {
+    use crate::persistent_state_inventory::{PersistentStateType, StateEmulator};
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("rtc"), b"clock").unwrap();
+    fs::write(inside.with_extension("003"), gz_state()).unwrap();
+    fs::write(inside.parent().unwrap().join(SEEN_RECORD), b"{}").unwrap();
+    assert!(state_roots(&f.roots, ["snes:other".to_string()]).is_empty());
+    let roots = state_roots(&f.roots, ["snes:abc".to_string(), "snes:abc".to_string()]);
+    assert_eq!(roots.len(), 1);
+    let inventory = crate::persistent_state_inventory::inventory_persistent_state(&roots);
+    let mut listed: Vec<(String, PersistentStateType)> = inventory
+        .records
+        .iter()
+        .map(|r| {
+            assert_eq!(r.emulator, StateEmulator::Snes9x);
+            assert!(
+                r.game_identity
+                    .iter()
+                    .any(|e| e.value.as_deref() == Some("snes:abc")
+                        && e.status == crate::game_identity::IdentityStatus::Verified)
+            );
+            (
+                r.path.file_name().unwrap().to_string_lossy().into_owned(),
+                r.state_type,
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("Game (USA).003".to_string(), PersistentStateType::SaveState),
+            (
+                "Game (USA).rtc".to_string(),
+                PersistentStateType::NativeSave
+            ),
+            (
+                "Game (USA).srm".to_string(),
+                PersistentStateType::NativeSave
+            ),
+        ]
+    );
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
@@ -493,7 +603,7 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
     let items = beside_game_items(&f.rom, "snes:abc", &f.roots);
     assert_eq!(items.len(), 1);
     assert!(items[0].replaces && items[0].inside_modified_unix.is_some());
-    let kept = use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).007")
+    let kept = use_beside_item_with(&f.rom, "snes:abc", &f.roots, "Game (USA).007", &closed(&f))
         .unwrap()
         .expect("EmuWiz's state was kept first");
     assert!(

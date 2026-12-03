@@ -72,6 +72,7 @@ pub enum StateEmulator {
     Xenia,
     Cemu,
     Vita3k,
+    Snes9x,
     Unknown,
 }
 
@@ -92,6 +93,7 @@ impl StateEmulator {
             Self::Xenia => "Xenia",
             Self::Cemu => "Cemu",
             Self::Vita3k => "Vita3K",
+            Self::Snes9x => "Snes9x",
             Self::Unknown => "Unknown",
         }
     }
@@ -606,6 +608,16 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
         && matches!(extension.as_str(), "st" | "msa" | "adf" | "hdf")
     {
         return PersistentStateType::NativeSave;
+    }
+    // Snes9x: `<rom stem>.srm` battery save (`.rtc` clock beside it) and
+    // numbered state slots `<rom stem>.000` to `.009`.
+    if emulator == StateEmulator::Snes9x {
+        if matches!(extension.as_str(), "srm" | "rtc") {
+            return PersistentStateType::NativeSave;
+        }
+        if extension.len() == 3 && extension.bytes().all(|b| b.is_ascii_digit()) {
+            return PersistentStateType::SaveState;
+        }
     }
     if emulator == StateEmulator::Ppsspp && name == "savedata" {
         return PersistentStateType::NativeSave;

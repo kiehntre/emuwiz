@@ -424,9 +424,8 @@ pub(crate) fn answer_beside(
     let roots = Snes9xSaveRoots::from_environment()?;
     match answer {
         BesideAnswer::Use(name) => use_beside_item(rom, key, &roots, name).map(|kept| match kept {
-            Some(kept) => format!(
-                "{name} copied in. EmuWiz's earlier one was kept in {}.",
-                kept.display()
+            Some(_) => format!(
+                "{name} copied in. EmuWiz's earlier one was kept as a snapshot: restore it (with Undo) from this game's Saves page."
             ),
             None => format!("{name} copied in. The file beside the game was not changed."),
         }),

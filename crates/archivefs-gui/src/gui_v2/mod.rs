@@ -1120,7 +1120,11 @@ impl App {
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: saves_states::configured_roots(),
+                roots: {
+                    let mut roots = saves_states::configured_roots();
+                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
+                    roots
+                },
                 generation,
             },
         ) {

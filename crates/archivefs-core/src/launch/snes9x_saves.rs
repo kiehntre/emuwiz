@@ -38,6 +38,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::save_snapshots::history::default_closure_observer;
+use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
+
 /// The largest user config copied (a real one is a few KiB).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// The largest battery save copied in (SNES SRAM is at most 128 KiB).
@@ -326,6 +329,98 @@ pub fn save_folder(game_key: &str, roots: &Snes9xSaveRoots) -> PathBuf {
         .join(hex(&Sha256::digest(game_key.as_bytes())))
 }
 
+/// The profile id EmuWiz's own Snes9x saves are listed under.
+pub const EMUWIZ_SNES9X_PROFILE: &str = "snes9x:emuwiz";
+
+/// The Saves page's roots for EmuWiz's own Snes9x saves: one per game whose
+/// folder exists, tied to that game's verified cartridge SHA-256 (the
+/// `game_key`). A folder is named by the key's hash, so it is found only from
+/// a verified key, never from a file or folder name.
+pub fn state_roots(
+    roots: &Snes9xSaveRoots,
+    game_keys: impl IntoIterator<Item = String>,
+) -> Vec<crate::persistent_state_inventory::PersistentStateRoot> {
+    use crate::game_identity::{
+        IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
+    };
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, StateEmulator, StateInstallation,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    game_keys
+        .into_iter()
+        .filter(|key| seen.insert(key.clone()))
+        .filter_map(|key| {
+            let folder = save_folder(&key, roots);
+            let is_dir = fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
+            is_dir.then(|| {
+                let mut root =
+                    PersistentStateRoot::configured(StateEmulator::Snes9x, &folder, None);
+                root.installation = Some(StateInstallation {
+                    installation_id: EMUWIZ_SNES9X_PROFILE.into(),
+                    executable: None,
+                    version: None,
+                    profile: None,
+                    firmware_context: None,
+                    selected: true,
+                });
+                root.identity_evidence = vec![IdentityEvidence {
+                    kind: IdentityKind::LooseRomSha256,
+                    status: IdentityStatus::Verified,
+                    value: Some(key),
+                    confidence: IdentityConfidence::ExactBytes,
+                    provenance: IdentityProvenance {
+                        archive_path: folder.clone(),
+                        member_path: None,
+                        member_index: None,
+                        method: "EmuWiz's Snes9x save folder for this verified cartridge".into(),
+                    },
+                    diagnostic: "folder named by the verified cartridge SHA-256".into(),
+                }];
+                root
+            })
+        })
+        .collect()
+}
+
+/// The snapshot location of one file in this game's EmuWiz save folder, as
+/// the Saves page lists it (CHRONOS's `pre_cheat::location_for`).
+fn snapshot_location(
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    path: &Path,
+    artifact_type: crate::save_snapshots::SaveArtifactType,
+) -> Result<crate::save_snapshots::SaveLocation, String> {
+    let inventory = crate::persistent_state_inventory::inventory_persistent_state(&state_roots(
+        roots,
+        [game_key.to_string()],
+    ));
+    let record = inventory
+        .records
+        .iter()
+        .find(|record| record.path == path)
+        .ok_or_else(|| {
+            format!(
+                "{}{}",
+                path.display(),
+                crate::save_library::pre_cheat::NOT_LISTED
+            )
+        })?;
+    if !record.warnings.is_empty()
+        && artifact_type != crate::save_snapshots::SaveArtifactType::SaveState
+    {
+        return Err(format!(
+            "{} cannot be kept first: {}",
+            path.display(),
+            record.warnings.join("; ")
+        ));
+    }
+    Ok(crate::save_library::pre_cheat::location_for(
+        record,
+        artifact_type,
+    ))
+}
+
 fn user_config_file(roots: &Snes9xSaveRoots, name: &str) -> Option<PathBuf> {
     roots
         .user_config_home
@@ -446,9 +541,18 @@ pub fn use_outside_save(
     game_key: &str,
     roots: &Snes9xSaveRoots,
 ) -> Result<PathBuf, String> {
+    use_outside_save_with(rom, game_key, roots, &default_closure_observer())
+}
+
+fn use_outside_save_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    observer: &dyn QuiescenceProvider,
+) -> Result<PathBuf, String> {
     let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
     let bytes = read_small(&pair.outside)?;
-    let backup = keep_a_copy(&pair, roots)?;
+    let backup = keep_a_copy(&pair, game_key, roots, observer)?;
     replace_private(&pair.inside, &bytes)?;
     remember(&pair.save_dir, &pair.name, &bytes)?;
     Ok(backup)
@@ -659,6 +763,16 @@ pub fn use_beside_item(
     roots: &Snes9xSaveRoots,
     name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    use_beside_item_with(rom, game_key, roots, name, &default_closure_observer())
+}
+
+fn use_beside_item_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    name: &str,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Option<PathBuf>, String> {
     let name = beside_name(rom, name)?;
     let pair = item_pair(rom, game_key, roots, &name).ok_or("This game has no save name.")?;
     let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
@@ -671,7 +785,7 @@ pub fn use_beside_item(
     }
     private_dir(&pair.save_dir)?;
     let kept = match fs::symlink_metadata(&pair.inside) {
-        Ok(_) => Some(keep_a_copy(&pair, roots)?),
+        Ok(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
         Err(_) => None,
     };
     replace_private(&pair.inside, &bytes)?;
@@ -703,31 +817,69 @@ fn protected(pair: &Pair, roots: &Snes9xSaveRoots) -> Vec<PathBuf> {
     folders
 }
 
-/// The one place EmuWiz's copy is kept before it is replaced (CHRONOS's
-/// verified backup today; a restorable snapshot once Snes9x has one).
-fn keep_a_copy(pair: &Pair, roots: &Snes9xSaveRoots) -> Result<PathBuf, String> {
-    let describe = crate::save_library::preserve::Describe {
-        what: if Path::new(&pair.name)
-            .extension()
-            .is_some_and(|e| e == "srm")
-        {
-            "SNES battery save".into()
-        } else {
-            "Snes9x save state".into()
-        },
-        emulator: "Snes9x".into(),
-        product_code: None,
-        title: Some(pair.name.to_string_lossy().into_owned()),
+/// Snapshot ids of saves kept by a save choice.
+pub const SAVE_CHOICE_SNAPSHOT_PREFIX: &str = "save-choice-";
+
+/// Keeps EmuWiz's copy before it is replaced: a CHRONOS save snapshot, listed
+/// on the game's Saves page where it can be restored (with Undo). It must be
+/// made and verify, and Snes9x must be proved closed; otherwise nothing is
+/// replaced. Returns the snapshot's folder.
+fn keep_a_copy(
+    pair: &Pair,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    observer: &dyn QuiescenceProvider,
+) -> Result<PathBuf, String> {
+    use crate::save_snapshots::{
+        EmulatorUseStatus, SaveArtifactType, SaveSnapshotError, SaveSnapshotRequest,
     };
-    crate::save_library::preserve::back_up(
-        &pair.inside,
-        &describe,
-        &roots.data_dir.join("save-backups"),
-        &protected(pair, roots),
-        &crate::save_library::storage::Guard::default(),
-    )
-    .map(|backup| backup.location)
-    .map_err(|error| format!("EmuWiz's save was not backed up, so nothing was changed: {error:?}"))
+    let refused =
+        |why: String| format!("EmuWiz's save was not kept first, so nothing was changed: {why}");
+    let is_battery = Path::new(&pair.name)
+        .extension()
+        .is_some_and(|e| e == "srm");
+    let artifact_type = if is_battery {
+        SaveArtifactType::Sram
+    } else {
+        SaveArtifactType::SaveState
+    };
+    let location =
+        snapshot_location(game_key, roots, &pair.inside, artifact_type).map_err(refused)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    // A second choice in the same second gets the next number.
+    for n in 0..100u32 {
+        let request = SaveSnapshotRequest {
+            location: location.clone(),
+            game_identity: Some(format!("LooseRomSha256:{game_key}")),
+            platform: Some("SNES".into()),
+            storage_root: roots.data_dir.join("snapshots"),
+            available_space_bytes: None,
+            snapshot_id: Some(format!("{SAVE_CHOICE_SNAPSHOT_PREFIX}{now}-{n}")),
+            now_unix_seconds: Some(now),
+            // Decided by the observer, under a kernel lease where possible.
+            emulator_use: EmulatorUseStatus::Unknown,
+        };
+        match crate::save_snapshots::history::create_snapshot_observed(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            request,
+            observer,
+        ) {
+            Ok(snapshot) => {
+                crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {
+                    refused(format!("the new snapshot did not verify: {error}"))
+                })?;
+                return Ok(snapshot.storage_path);
+            }
+            Err(SaveSnapshotError::InvalidPath { detail, .. })
+                if detail == "snapshot id already exists" => {}
+            Err(error) => return Err(refused(crate::save_library::pre_cheat::explain(&error))),
+        }
+    }
+    Err(refused(
+        "too many snapshots were made for this save in one second".into(),
+    ))
 }
 
 /// EmuWiz's saves of this game (battery save and state slots) copied for

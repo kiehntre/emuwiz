@@ -108,6 +108,7 @@ pub fn remembered_state_roots() -> Vec<PersistentStateRoot> {
                 "xenia" => StateEmulator::Xenia,
                 "cemu" => StateEmulator::Cemu,
                 "vita3k" => StateEmulator::Vita3k,
+                "snes9x" => StateEmulator::Snes9x,
                 _ => StateEmulator::Unknown,
             };
             (emulator != StateEmulator::Unknown).then(|| {
@@ -492,7 +493,8 @@ pub fn undo(
     undo_single_file_guarded(receipt, emulator, observer)
 }
 
-fn explain(error: &SaveSnapshotError) -> String {
+/// A snapshot refusal in words (also used by Snes9x's save choice).
+pub(crate) fn explain(error: &SaveSnapshotError) -> String {
     match error {
         SaveSnapshotError::EmulatorRunning => {
             "the emulator is running; close it so the save can be kept first".into()
