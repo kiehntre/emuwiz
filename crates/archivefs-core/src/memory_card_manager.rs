@@ -539,31 +539,23 @@ fn require_writable_state(report: &CardReport, action: &str) -> Result<(), CardE
     Ok(())
 }
 
-/// Creates `path` (which must not exist) with exactly `bytes`, flushed to
-/// disk. A file that could not be completed is removed again.
+/// Creates `path` (which must not exist) in its existing folder with exactly
+/// `bytes`, flushed to disk. The bytes are staged under a private name and
+/// published only when complete (`atomic_text::create_new_private`), so a
+/// failure removes only that staging name and never touches `path`, which
+/// may by then belong to someone else.
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), CardError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                CardError::DestinationExists(path.to_path_buf())
-            } else {
-                io_error("cannot create", path, error)
-            }
-        })?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    if let Err(error) = written {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(io_error("cannot write", path, error));
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(directory) = fs::File::open(parent)
-    {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    crate::atomic_text::create_new_private(path, bytes).map_err(|error| match error {
+        crate::ArchiveFsError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            CardError::DestinationExists(path.to_path_buf())
+        }
+        crate::ArchiveFsError::Io { source, .. } => io_error("cannot create", path, source),
+        other => io_error(
+            "cannot create",
+            path,
+            std::io::Error::other(other.to_string()),
+        ),
+    })
 }

@@ -29,10 +29,11 @@ impl<'a> OwnedStage<'a> {
         parent: &'a ParentDir,
         path: &Path,
         existing_permissions: Option<&Permissions>,
+        new_file_mode: u32,
     ) -> io::Result<Self> {
         let creation_permissions = existing_permissions
             .cloned()
-            .unwrap_or_else(|| Permissions::from_mode(0o666));
+            .unwrap_or_else(|| Permissions::from_mode(new_file_mode));
         let mut builder = tempfile::Builder::new();
         builder
             .prefix(".archivefs-config-write-")
@@ -150,13 +151,63 @@ fn target_permissions(parent: &ParentDir, name: &Leaf, path: &Path) -> Result<Op
     }
 }
 
+/// How `write_mode` publishes its staged file.
+#[derive(Clone, Copy)]
+enum Publication {
+    /// Replace or create, creating missing parent folders (config writes).
+    Replace,
+    /// Replace or create beneath an already observed parent.
+    ReplaceInParent((u64, u64)),
+    /// Create only, beneath an already observed parent (reviewed new files).
+    CreateReviewed((u64, u64)),
+    /// Create only, owner-readable, in an existing parent (new data files).
+    CreatePrivate,
+}
+
+impl Publication {
+    fn expected_parent(self) -> Option<(u64, u64)> {
+        match self {
+            Self::ReplaceInParent(identity) | Self::CreateReviewed(identity) => Some(identity),
+            Self::Replace | Self::CreatePrivate => None,
+        }
+    }
+
+    fn exclusive(self) -> bool {
+        matches!(self, Self::CreateReviewed(_) | Self::CreatePrivate)
+    }
+
+    fn new_file_mode(self) -> u32 {
+        // New files keep File::create's 0666 request except private data,
+        // which is created owner-only like the writer it replaces.
+        if matches!(self, Self::CreatePrivate) {
+            0o600
+        } else {
+            0o666
+        }
+    }
+}
+
 pub(super) fn write(path: &Path, contents: &str) -> Result<()> {
-    write_mode(path, contents, None, false)
+    write_mode(path, contents.as_bytes(), Publication::Replace)
 }
 
 /// Exclusive publication for reviewed new files; never replaces a destination.
 pub(crate) fn create_new(path: &Path, contents: &str, parent_identity: (u64, u64)) -> Result<()> {
-    write_mode(path, contents, Some(parent_identity), true)
+    write_mode(
+        path,
+        contents.as_bytes(),
+        Publication::CreateReviewed(parent_identity),
+    )
+}
+
+/// Creates `path`, which must not exist, in its existing parent folder with
+/// exactly `bytes`, mode 0600. The bytes are written and synced under a
+/// private staging name and published with `RENAME_NOREPLACE`, so the
+/// destination name only ever appears complete. A failure removes only the
+/// staging name it created, never the destination pathname. An existing
+/// destination is refused with an `AlreadyExists` I/O error.
+pub(crate) fn create_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_mode(path, bytes, Publication::CreatePrivate)
 }
 
 /// Replace a regular file only beneath the already observed parent directory.
@@ -166,15 +217,16 @@ pub(crate) fn write_in_existing_parent(
     contents: &str,
     parent_identity: (u64, u64),
 ) -> Result<()> {
-    write_mode(path, contents, Some(parent_identity), false)
+    write_mode(
+        path,
+        contents.as_bytes(),
+        Publication::ReplaceInParent(parent_identity),
+    )
 }
 
-fn write_mode(
-    path: &Path,
-    contents: &str,
-    expected_parent: Option<(u64, u64)>,
-    exclusive: bool,
-) -> Result<()> {
+fn write_mode(path: &Path, contents: &[u8], publication: Publication) -> Result<()> {
+    let expected_parent = publication.expected_parent();
+    let exclusive = publication.exclusive();
     let parent = path.parent().ok_or_else(|| {
         ArchiveFsError::Config(format!("config path has no parent: {}", path.display()))
     })?;
@@ -184,7 +236,7 @@ fn write_mode(
         parent
     };
     let name = Leaf::from_path(path).map_err(|error| ArchiveFsError::io(path, error))?;
-    if expected_parent.is_none() {
+    if matches!(publication, Publication::Replace) {
         fs::create_dir_all(parent).map_err(|error| ArchiveFsError::io(parent, error))?;
     }
     let directory = if expected_parent.is_some() {
@@ -201,6 +253,22 @@ fn write_mode(
             "destination parent changed after preview".into(),
         ));
     }
+    if matches!(publication, Publication::CreatePrivate) {
+        // Any existing entry, of whatever type, already holds the name.
+        match directory.metadata(&name) {
+            Ok(_) => {
+                return Err(ArchiveFsError::io(
+                    path,
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination already exists; creation refused",
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ArchiveFsError::io(path, error)),
+        }
+    }
     let initial_permissions = target_permissions(&directory, &name, path)?;
     if exclusive && initial_permissions.is_some() {
         return Err(ArchiveFsError::Config(
@@ -209,8 +277,13 @@ fn write_mode(
     }
     // No OwnedStage exists on failure, so a failed exclusive create never
     // grants authority to remove any pre-existing candidate name.
-    let mut stage = OwnedStage::create(&directory, parent, initial_permissions.as_ref())
-        .map_err(|error| ArchiveFsError::io(parent, error))?;
+    let mut stage = OwnedStage::create(
+        &directory,
+        parent,
+        initial_permissions.as_ref(),
+        publication.new_file_mode(),
+    )
+    .map_err(|error| ArchiveFsError::io(parent, error))?;
     let result = (|| {
         #[cfg(test)]
         tests::event(Event::Created, stage.path())
@@ -231,7 +304,7 @@ fn write_mode(
         stage
             .temporary
             .as_file_mut()
-            .write_all(contents.as_bytes())
+            .write_all(contents)
             .and_then(|()| stage.temporary.as_file_mut().flush())
             .map_err(|error| ArchiveFsError::io(&stage_path, error))?;
         if let Some(permissions) = target_permissions(&directory, &name, path)? {
