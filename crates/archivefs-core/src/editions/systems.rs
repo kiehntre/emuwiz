@@ -110,6 +110,10 @@ pub struct SystemFile {
     pub verified: bool,
     /// Checked content (sha1) where verified.
     pub content: Vec<String>,
+    /// The catalogue game names it was verified as. A verified identity
+    /// outranks RomM: systems whose verified names share no title are never
+    /// suggested as one game, whatever IGDB id RomM gives them.
+    pub catalogue_names: Vec<String>,
 }
 
 /// One member: a One per Game game, or a file shown on its own.
@@ -218,6 +222,7 @@ pub struct Blocked {
 pub const CONFLICT: &str = "RomM's identification of one of these files conflicts with EmuWiz";
 pub const SAME_TITLE: &str = "Different games with the same title (RomM gives different IGDB ids)";
 pub const SPLIT_ENTRY: &str = "One system's versions of this game carry different IGDB ids";
+pub const CATALOGUE_DIFFERS: &str = "Catalogues verify these systems' files as differently titled games; RomM's match is not enough";
 pub const AMBIGUOUS: &str =
     "Several unchecked files on one system carry this IGDB id; check them to group them";
 
@@ -374,6 +379,8 @@ struct Facts {
     igdbs: BTreeSet<String>,
     conflict: bool,
     checked: bool,
+    /// Titles (normalised) of the catalogue entries its files were verified as.
+    catalogue: BTreeSet<String>,
     release_year: Option<u16>,
     work: Option<WorkRef>,
     content: Vec<String>,
@@ -426,10 +433,17 @@ fn facts(
             igdbs: BTreeSet::new(),
             conflict: false,
             checked: false,
+            catalogue: BTreeSet::new(),
             release_year: None,
             work,
             content,
         });
+        facts.catalogue.extend(
+            file.catalogue_names
+                .iter()
+                .map(|name| normal_title(name))
+                .filter(|title| !title.is_empty()),
+        );
         let verified = match entry {
             Entry::Work(at) => index.works[at]
                 .editions
@@ -455,6 +469,21 @@ fn facts(
         };
     }
     out
+}
+
+/// Two systems whose files were both verified against catalogues, under
+/// titles that share nothing: a conflicting verified identity.
+fn catalogues_differ(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> bool {
+    let verified: Vec<&Facts> = entries
+        .iter()
+        .filter_map(|e| all.get(e))
+        .filter(|f| !f.catalogue.is_empty())
+        .collect();
+    verified.iter().enumerate().any(|(at, a)| {
+        verified[at + 1..]
+            .iter()
+            .any(|b| a.platform != b.platform && a.catalogue.is_disjoint(&b.catalogue))
+    })
 }
 
 fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberRef {
@@ -696,6 +725,25 @@ pub fn build(
                 reason: AMBIGUOUS,
                 platforms,
             });
+        }
+        // Verified catalogue identities outrank RomM: if two systems' files
+        // were verified as differently titled games, RomM's shared id does not
+        // make them one game.
+        let mut compared: Vec<Entry> = fresh.clone();
+        if let Some(group) = in_group {
+            compared.extend(view.groups[group].members.iter().map(|m| m.entry));
+        }
+        if catalogues_differ(&compared, &all) {
+            let mut platforms: Vec<String> =
+                compared.iter().map(|e| all[e].platform.clone()).collect();
+            platforms.sort();
+            platforms.dedup();
+            view.blocked.push(Blocked {
+                title: all[&compared[0]].title.clone(),
+                reason: CATALOGUE_DIFFERS,
+                platforms,
+            });
+            continue;
         }
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;

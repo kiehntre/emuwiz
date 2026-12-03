@@ -40,6 +40,7 @@ impl Library {
                 title: title.to_string(),
                 verified: *verified,
                 content: vec![format!("{id:040x}")],
+                catalogue_names: Vec::new(),
             })
             .collect();
         Self {
@@ -734,4 +735,80 @@ fn unchecked(lib: &mut Library) {
             file.content.clear();
         }
     }
+}
+
+impl Library {
+    /// Marks a file as verified against a catalogue entry with this name.
+    fn catalogue(mut self, id: i64, name: &str) -> Self {
+        let file = self.files.iter_mut().find(|f| f.id == id).unwrap();
+        file.verified = true;
+        file.catalogue_names = vec![name.into()];
+        self
+    }
+}
+
+/// A verified catalogue identity outranks RomM: files verified as differently
+/// titled games are never suggested as one, whatever IGDB id RomM gives
+/// them. The same game under each catalogue's naming still is, and an
+/// unverified file stays a reviewable suggestion.
+#[test]
+fn verified_catalogue_titles_that_differ_block_a_romm_match() {
+    let lib = Library::new(&[
+        (1, "Mega Drive", "Sonic", true),
+        (2, "Game Gear", "Golf", true),
+    ])
+    .catalogue(1, "Sonic the Hedgehog (USA, Europe)")
+    .catalogue(2, "Golf Classic (Europe)")
+    .romm(1, "1", HASH, None)
+    .romm(2, "1", HASH, None);
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(
+        view.blocked
+            .iter()
+            .any(|b| b.reason == CATALOGUE_DIFFERS && b.platforms == ["Game Gear", "Mega Drive"]),
+        "{:#?}",
+        view.blocked
+    );
+
+    // The same game in TOSEC's and No-Intro's naming agrees.
+    let lib = Library::new(&[
+        (1, "Amiga", "Forgotten Worlds", true),
+        (2, "Mega Drive", "Forgotten Worlds", true),
+        (3, "ZX Spectrum", "Forgotten Worlds", false),
+    ])
+    .catalogue(1, "Forgotten Worlds (1989)(U.S. Gold)")
+    .catalogue(2, "Forgotten Worlds (World) (Rev A)")
+    .romm(1, "7", HASH, None)
+    .romm(2, "7", HASH, None)
+    .romm(3, "7", RommMatch::PathOnly, None);
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), 1, "{:#?}", view.blocked);
+    assert_eq!(
+        view.suggestions[0].tier,
+        Tier::Likely,
+        "the unverified one is reviewed"
+    );
+    assert_eq!(view.suggestions[0].members.len(), 3);
+
+    // A confirmed group is not offered a system verified as another game.
+    let (_dir, path) = prefs();
+    confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
+    let grown = Library::new(&[
+        (1, "Amiga", "Forgotten Worlds", true),
+        (2, "Mega Drive", "Forgotten Worlds", true),
+        (3, "ZX Spectrum", "Forgotten Worlds", false),
+        (4, "Master System", "Fantasy Zone", true),
+    ])
+    .catalogue(1, "Forgotten Worlds (1989)(U.S. Gold)")
+    .catalogue(2, "Forgotten Worlds (World) (Rev A)")
+    .catalogue(4, "Fantasy Zone (World)")
+    .romm(1, "7", HASH, None)
+    .romm(2, "7", HASH, None)
+    .romm(3, "7", RommMatch::PathOnly, None)
+    .romm(4, "7", HASH, None);
+    let view = grown.view(&saved(&path));
+    assert_eq!(view.groups.len(), 1);
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(view.blocked.iter().any(|b| b.reason == CATALOGUE_DIFFERS));
 }

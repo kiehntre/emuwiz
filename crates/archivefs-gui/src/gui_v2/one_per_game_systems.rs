@@ -68,6 +68,11 @@ pub(super) fn load(
                     .flatten()
                     .filter_map(|entry| entry.sha1.clone())
                     .collect(),
+                catalogue_names: verified
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| entry.game_name.clone())
+                    .collect(),
             }
         })
         .collect();
