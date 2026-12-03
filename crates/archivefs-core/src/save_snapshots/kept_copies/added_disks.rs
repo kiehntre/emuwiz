@@ -1,0 +1,540 @@
+//! Disks found beside a game after its private copy was made.
+//!
+//! A game's private copy is never rebuilt by itself: a disk that turns up
+//! beside the game later (`Game (Side C).d64` next to Sides A and B) is not
+//! taken in at launch. It is listed on the game's Saves page instead, and
+//! added only when the player confirms: a backup of the copy first, then each
+//! disk copied in as a new file, never over one, with a journal of every file
+//! made, so Undo can take back exactly those, and only while they are as they
+//! were made.
+//!
+//! A disk is *verified* to be the game's when a DAT matches it and the disk
+//! the game is played by to the same game of the same catalogue (the shared
+//! [`crate::game_identity_view::GameIdentityView`]). One grouped with the game
+//! by its file name alone is only *found by its name*: a hint, never called
+//! verified, and offered only while [`OFFER_DISKS_FOUND_BY_NAME`] says so.
+
+use super::{
+    Folders, KeptCopyUse, binding, is_kept_folder, kept_folders, make_automatic_held, turn,
+};
+use crate::game_identity_view::ViewDatMatch;
+use crate::launch::game_working_copy::{self, History, names_in_history};
+use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// Whether a disk found beside a game by its file name alone, which no DAT
+/// matches to the game, is offered to be added to its private copy. The
+/// owner decides this (B16): `false` offers only disks a DAT verifies.
+pub const OFFER_DISKS_FOUND_BY_NAME: bool = false;
+
+/// Why a disk is thought to be the game's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundBy {
+    /// A DAT matches it and the game's disk to the same game.
+    Dat { game: String, catalogue: String },
+    /// Only its file name groups it with the game's disks.
+    Name,
+}
+
+impl FoundBy {
+    /// What the player is told. Only a DAT match is ever called verified.
+    pub fn said(&self) -> String {
+        match self {
+            Self::Dat { game, catalogue } => {
+                format!("verified: {catalogue} lists it as a disk of {game}")
+            }
+            Self::Name => "found beside the game by its name".into(),
+        }
+    }
+}
+
+/// A disk found beside a game that is not in its private copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundDisk {
+    pub disk: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+    pub found_by: FoundBy,
+    /// Whether it may be added: verified, or found by name while those are offered.
+    pub offered: bool,
+    /// Its name makes it one of the game's disks; otherwise it is added to
+    /// the copy like a save disk.
+    pub named_with_game: bool,
+}
+
+/// Why `disk` is thought to be a disk of the game played by `started`, from
+/// each one's current DAT matches.
+pub fn found_by(started: &[ViewDatMatch], disk: &[ViewDatMatch]) -> FoundBy {
+    for game in started {
+        for other in disk {
+            if let (Some(name), Some(other_name)) = (&game.canonical_name, &other.canonical_name)
+                && game.source_id == other.source_id
+                && name == other_name
+            {
+                return FoundBy::Dat {
+                    game: name.clone(),
+                    catalogue: game.source_id.clone(),
+                };
+            }
+        }
+    }
+    FoundBy::Name
+}
+
+/// The current DAT matches of a file, as the library has them.
+pub type DatMatches<'a> = &'a dyn Fn(&Path) -> Vec<ViewDatMatch>;
+
+/// The disks found beside the game at `game` that are not in its private copy.
+pub fn disks_found(
+    folders: &Folders,
+    game: &Path,
+    platform_id: &str,
+    dat: DatMatches,
+    offer_by_name: bool,
+) -> Result<Vec<FoundDisk>, String> {
+    disks_found_with(
+        folders,
+        game,
+        platform_id,
+        dat,
+        offer_by_name,
+        &names_in_history,
+    )
+}
+
+fn disks_found_with(
+    folders: &Folders,
+    game: &Path,
+    platform_id: &str,
+    dat: DatMatches,
+    offer_by_name: bool,
+    history: History,
+) -> Result<Vec<FoundDisk>, String> {
+    let copies = &folders.copies;
+    let Some(named) = game_working_copy::disks_not_in_copy(copies, platform_id, game, history)?
+    else {
+        return Ok(Vec::new());
+    };
+    let started = dat(game);
+    let about = |disk: PathBuf, found_by: FoundBy, named_with_game: bool| FoundDisk {
+        name: disk
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        bytes: std::fs::metadata(&disk).map_or(0, |m| m.len()),
+        offered: offer_by_name || matches!(found_by, FoundBy::Dat { .. }),
+        named_with_game,
+        found_by,
+        disk,
+    };
+    let mut found: Vec<FoundDisk> = named
+        .into_iter()
+        .map(|(disk, _)| {
+            let found_by = found_by(&started, &dat(&disk));
+            about(disk, found_by, true)
+        })
+        .collect();
+    // A disk its name does not group with the game is one only by a DAT.
+    if !started.is_empty() {
+        for disk in game_working_copy::other_disks_beside(copies, platform_id, game, history)? {
+            let found_by = found_by(&started, &dat(&disk));
+            if matches!(found_by, FoundBy::Dat { .. }) {
+                found.push(about(disk, found_by, false));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where the journals of added disks are kept, beside the restore journals.
+fn journals(folders: &Folders) -> PathBuf {
+    folders.journals.with_file_name("kept-copy-added-disks")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AddedStatus {
+    /// Written before anything was copied; still so if it never finished.
+    Started,
+    Added,
+    /// Taken back, by Undo or because adding failed.
+    Undone,
+}
+
+/// One file the add made, as it was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedFile {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// What adding found disks to a private copy did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedDisks {
+    pub format_version: u32,
+    pub game: PathBuf,
+    pub unix_seconds: u64,
+    pub status: AddedStatus,
+    /// The disks added, by name, and the SHA-256 each was read with.
+    pub disks: Vec<(String, String)>,
+    /// The kept folders, and every file and folder in them before.
+    pub folders: Vec<PathBuf>,
+    pub before: BTreeSet<PathBuf>,
+    /// What was made: the files, and the folders made for them.
+    pub files: Vec<AddedFile>,
+    pub made_folders: Vec<PathBuf>,
+    #[serde(skip)]
+    pub journal: PathBuf,
+}
+
+impl AddedDisks {
+    pub fn names(&self) -> Vec<String> {
+        self.disks.iter().map(|(name, _)| name.clone()).collect()
+    }
+}
+
+/// Backs up the private copy of the game at `game`, then copies `disks` into
+/// it, each found beside the game ([`disks_found`]) and offered. Nothing that
+/// was in the copy changes.
+pub fn add_found_disks(
+    folders: &Folders,
+    game: &Path,
+    platform_id: &str,
+    disks: &[PathBuf],
+    dat: DatMatches,
+    offer_by_name: bool,
+    observer: &dyn QuiescenceProvider,
+) -> Result<AddedDisks, String> {
+    add_found_disks_with(
+        folders,
+        game,
+        platform_id,
+        disks,
+        dat,
+        offer_by_name,
+        &names_in_history,
+        observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_found_disks_with(
+    folders: &Folders,
+    game: &Path,
+    platform_id: &str,
+    disks: &[PathBuf],
+    dat: DatMatches,
+    offer_by_name: bool,
+    history: History,
+    observer: &dyn QuiescenceProvider,
+) -> Result<AddedDisks, String> {
+    let _turn = turn(folders)?;
+    if let Some(open) = unfinished(folders, game, history) {
+        return Err(format!(
+            "adding disks to this game's copy did not finish before ({}). Undo it first",
+            open.journal.display()
+        ));
+    }
+    let offered = disks_found_with(folders, game, platform_id, dat, offer_by_name, history)?;
+    let chosen: Vec<&FoundDisk> = offered
+        .iter()
+        .filter(|found| disks.contains(&found.disk))
+        .collect();
+    if disks.is_empty() || chosen.len() != disks.len() || chosen.iter().any(|d| !d.offered) {
+        return Err("the disks to add are no longer the ones offered for this game".into());
+    }
+    let earlier = history(game).unwrap_or_default();
+    let kept = kept_folders(folders, game, &earlier);
+    if kept.is_empty() {
+        return Err("the game has no private copy".into());
+    }
+    for folder in &kept {
+        if KeptCopyUse::new(observer, None).observe(&binding(folder)) != EmulatorQuiescence::Closed
+        {
+            return Err("close the emulator first".into());
+        }
+    }
+    for folder in &kept {
+        make_automatic_held(folders, folder, false, observer)
+            .map_err(|e| format!("no backup of the copy could be made first: {e}"))?;
+    }
+    let mut digests = Vec::new();
+    for found in &chosen {
+        digests.push((
+            found.name.clone(),
+            game_working_copy::digest_of(&found.disk)?,
+        ));
+    }
+    let mut record = AddedDisks {
+        format_version: 1,
+        game: game.to_path_buf(),
+        unix_seconds: now(),
+        status: AddedStatus::Started,
+        disks: digests,
+        before: listing(&kept)?,
+        folders: kept,
+        files: Vec::new(),
+        made_folders: Vec::new(),
+        journal: PathBuf::new(),
+    };
+    let dir = journals(folders);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    record.journal = tempfile::Builder::new()
+        .prefix("added-")
+        .suffix(".json")
+        .tempfile_in(&dir)
+        .and_then(|file| file.keep().map_err(|e| e.error))
+        .map_err(|e| format!("the journal could not be started: {e}"))?
+        .1;
+    write(&record)?;
+    let copied = add_chosen(folders, platform_id, game, history, &chosen);
+    // What was made is read even when copying failed, so it can be taken back.
+    let made = made_since(&record);
+    match (copied, made) {
+        (Ok(()), Ok((files, made_folders))) => {
+            record.files = files;
+            record.made_folders = made_folders;
+            record.status = AddedStatus::Added;
+            write(&record)?;
+            Ok(record)
+        }
+        (copied, _) => {
+            let why = copied
+                .err()
+                .unwrap_or_else(|| "what was made could not be read".into());
+            let taken_back = take_back(&record, false);
+            Err(match taken_back {
+                Ok(()) => format!("no disk was added: {why}. The copy is as it was"),
+                Err(left) => format!(
+                    "no disk was added: {why}. What was made could not all be taken back \
+                     ({left}); Undo on the Saves page settles it"
+                ),
+            })
+        }
+    }
+}
+
+fn add_chosen(
+    folders: &Folders,
+    platform_id: &str,
+    game: &Path,
+    history: History,
+    chosen: &[&FoundDisk],
+) -> Result<(), String> {
+    let copies = &folders.copies;
+    let named: Vec<PathBuf> = chosen
+        .iter()
+        .filter(|d| d.named_with_game)
+        .map(|d| d.disk.clone())
+        .collect();
+    if !named.is_empty() {
+        game_working_copy::take_in_disks(copies, platform_id, game, history, &named)?;
+    }
+    for other in chosen.iter().filter(|d| !d.named_with_game) {
+        game_working_copy::add_disk_copy(copies, platform_id, game, history, &other.disk)?;
+    }
+    Ok(())
+}
+
+/// The newest add of disks to the game at `game`'s copy that Undo can take
+/// back, or that never finished.
+pub fn added_disks_to_undo(folders: &Folders, game: &Path) -> Option<AddedDisks> {
+    let earlier = names_in_history(game).unwrap_or_default();
+    newest(folders, game, &earlier)
+}
+
+fn unfinished(folders: &Folders, game: &Path, history: History) -> Option<AddedDisks> {
+    let earlier = history(game).unwrap_or_default();
+    newest(folders, game, &earlier).filter(|added| added.status == AddedStatus::Started)
+}
+
+fn newest(folders: &Folders, game: &Path, earlier: &[PathBuf]) -> Option<AddedDisks> {
+    let mut found: Vec<AddedDisks> = std::fs::read_dir(journals(folders))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let mut added: AddedDisks = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            added.journal = path;
+            Some(added)
+        })
+        .filter(|added| {
+            added.status != AddedStatus::Undone
+                && (added.game == game || earlier.contains(&added.game))
+                && added
+                    .folders
+                    .iter()
+                    .all(|f| is_kept_folder(&folders.copies, f) || !f.exists())
+        })
+        .collect();
+    found.sort_by(|a, b| (a.unix_seconds, &a.journal).cmp(&(b.unix_seconds, &b.journal)));
+    found.pop()
+}
+
+/// Takes back what an add made, only while every file is as it was made.
+/// Nothing is removed if one has changed: the game may have saved onto it.
+pub fn undo_added_disks(
+    folders: &Folders,
+    added: &AddedDisks,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Vec<String>, String> {
+    let _turn = turn(folders)?;
+    let mut fresh: AddedDisks = std::fs::read(&added.journal)
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .ok_or("the journal of that add can no longer be read")?;
+    fresh.journal = added.journal.clone();
+    if fresh.status == AddedStatus::Undone {
+        return Err("it was undone already".into());
+    }
+    for folder in fresh.folders.iter().filter(|f| f.exists()) {
+        if KeptCopyUse::new(observer, None).observe(&binding(folder)) != EmulatorQuiescence::Closed
+        {
+            return Err("close the emulator first".into());
+        }
+    }
+    let checked = fresh.status == AddedStatus::Added;
+    if !checked {
+        // It never finished: what is new since and is one of its disks, or
+        // the note of where a disk was played from, is what it made.
+        let (files, made_folders) = made_since(&fresh)?;
+        let digests: Vec<&String> = fresh.disks.iter().map(|(_, digest)| digest).collect();
+        let theirs = |file: &AddedFile| {
+            digests.contains(&&file.sha256) || game_working_copy::is_note(&file.path)
+        };
+        if let Some(other) = files.iter().find(|file| !theirs(file)) {
+            return Err(format!(
+                "{} is new in the copy and is not a disk that was being added. Nothing was \
+                 removed",
+                other.path.display()
+            ));
+        }
+        fresh.files = files;
+        fresh.made_folders = made_folders;
+    }
+    take_back(&fresh, checked)?;
+    Ok(fresh.names())
+}
+
+/// Removes what `added` made, after checking every file first; then marks it
+/// undone. `checked`: each file must still be the one made (inode and
+/// content), not only the same content.
+fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
+    for file in &added.files {
+        let about = std::fs::symlink_metadata(&file.path).map_err(|e| {
+            format!(
+                "{} cannot be checked ({e}). Nothing was removed",
+                file.path.display()
+            )
+        })?;
+        let same_file = about.dev() == file.device && about.ino() == file.inode;
+        if !about.is_file()
+            || (checked && !same_file)
+            || sha256_of(&file.path).as_deref() != Some(file.sha256.as_str())
+        {
+            return Err(format!(
+                "{} has changed since it was added (the game may have saved onto it). \
+                 Nothing was removed",
+                file.path.display()
+            ));
+        }
+    }
+    for file in &added.files {
+        std::fs::remove_file(&file.path)
+            .map_err(|e| format!("{} could not be removed: {e}", file.path.display()))?;
+    }
+    let mut made = added.made_folders.clone();
+    made.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    for folder in made {
+        // Only while empty: anything put there since stays.
+        let _ = std::fs::remove_dir(folder);
+    }
+    let mut done = added.clone();
+    done.status = AddedStatus::Undone;
+    write(&done)
+}
+
+/// The files and folders in `folders` now that were not there before.
+fn made_since(added: &AddedDisks) -> Result<(Vec<AddedFile>, Vec<PathBuf>), String> {
+    let mut files = Vec::new();
+    let mut made_folders = Vec::new();
+    for path in listing(&added.folders)? {
+        if added.before.contains(&path) {
+            continue;
+        }
+        let about = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if about.is_dir() {
+            made_folders.push(path);
+        } else {
+            files.push(AddedFile {
+                sha256: sha256_of(&path)
+                    .ok_or_else(|| format!("{} cannot be read", path.display()))?,
+                device: about.dev(),
+                inode: about.ino(),
+                path,
+            });
+        }
+    }
+    Ok((files, made_folders))
+}
+
+/// Every file and folder inside `folders`.
+fn listing(folders: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
+    let mut found = BTreeSet::new();
+    let mut pending: Vec<PathBuf> = folders.to_vec();
+    while let Some(next) = pending.pop() {
+        let entries = match std::fs::read_dir(&next) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            entries => entries.map_err(|e| format!("{} cannot be read: {e}", next.display()))?,
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let about = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if about.is_dir() {
+                pending.push(path.clone());
+            }
+            found.insert(path);
+            if found.len() > super::MAX_FILES {
+                return Err("the private copy has too many files".into());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn sha256_of(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Replaces the journal with `added`: written whole beside it, then renamed.
+fn write(added: &AddedDisks) -> Result<(), String> {
+    let dir = added.journal.parent().ok_or("the journal has no folder")?;
+    let text = serde_json::to_vec_pretty(added).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, &text).map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist(&added.journal)
+        .map_err(|e| format!("the journal could not be written: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "added_disks_tests.rs"]
+mod tests;
