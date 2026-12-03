@@ -1891,15 +1891,10 @@ impl FinderSession {
         binding: &'static core_ram::Binding,
     ) -> Result<WriteBinding, String> {
         match self.backend.ram_map() {
-            Some(map) if std::ptr::eq(map.binding(), binding) => {
-                if !map.exact() {
-                    return Err(
-                        "this game adds memory of its own (a save chip) that is not measured \
-                         yet, so it is searched but nothing is changed"
-                            .into(),
-                    );
-                }
-            }
+            // A save chip adds save RAM after the measured work memory; it
+            // never moves it and is never written (RamMap::write_bytes keeps
+            // writes inside the proved span).
+            Some(map) if std::ptr::eq(map.binding(), binding) => {}
             _ => return Err("the game's memory was not verified".into()),
         }
         let core = self.core_identity.as_ref().map_err(String::clone)?;
