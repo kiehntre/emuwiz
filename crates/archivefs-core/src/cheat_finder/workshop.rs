@@ -3653,73 +3653,40 @@ impl Workshop {
         )
     }
 
-    /// R5 step 3, at Stop: puts back every original, paused, through the
-    /// full write path in the `Restoring` state; the first failure stops the
-    /// rest. `None` when nothing was changed. Never when the game has ended.
-    pub fn restore_all(&mut self, session: &mut FinderSession) -> Option<String> {
+    /// At close (owner 2026-12-02, restoration policy): every held value
+    /// is released and nothing is written back. One-time changes and what
+    /// the game did since stay as they are: progress made after a cheat is
+    /// never undone automatically (explicit `release <n> restore` remains).
+    /// A Cheat Finder session is an isolated, disposable test session: its
+    /// game copy, saves and states live in its scratch folder, which is
+    /// removed at close; the real game, saves and RetroArch config are never
+    /// opened for writing. `None` when nothing was changed or held.
+    pub fn release_at_close(&mut self, session: &mut FinderSession) -> Option<String> {
         // R5 step 1 / §5.3: stop holding first. Ticks run only between
         // commands on this same thread, so none is in flight here: once
         // released, nothing more is written for a held value.
         let released = session.release_all();
         self.frozen.clear();
-        let put_back = self.restore_originals(session);
-        match (released, put_back) {
-            (0, p) => p,
-            (n, None) => Some(format!("Stopped holding {n} values.")),
-            (n, Some(p)) => Some(format!("Stopped holding {n} values. {p}")),
-        }
+        close_notice(released, self.originals.len())
     }
+}
 
-    fn restore_originals(&mut self, session: &mut FinderSession) -> Option<String> {
-        if self.originals.is_empty() {
-            return None;
-        }
-        if self.stopped.is_some() {
-            return Some("Changed values were not put back: changing values was off.".into());
-        }
-        if session.child_exited() {
-            return Some("Changed values were not put back: the game had ended.".into());
-        }
-        let backend = session.backend();
-        let paused = backend.pause().is_ok() && matches!(backend.is_paused(), Ok(true));
-        if !paused {
-            return Some(
-                "Changed values were not put back: the pause could not be confirmed.".into(),
-            );
-        }
-        let mut done = 0;
-        let originals: Vec<(u32, Original)> = self
-            .originals
-            .iter()
-            .map(|(a, o)| (*a, o.clone()))
-            .collect();
-        for (address, o) in &originals {
-            let Some(value) = value_of(self.order, &o.bytes) else {
-                continue;
-            };
-            match self.write(
-                session,
-                *address,
-                value,
-                WriteKind::Restore,
-                SessionState::Restoring,
-            ) {
-                Ok(_) => {
-                    self.originals.remove(address);
-                    done += 1;
-                }
-                Err(why) => {
-                    return Some(format!(
-                        "Put back {done} of {} changed values, then stopped: {why}",
-                        originals.len()
-                    ));
-                }
-            }
-        }
-        Some(format!(
-            "Put back all {done} changed values before closing."
-        ))
+/// What closing says after releasing `released` holds with `changed`
+/// places changed this session; `None` when there was nothing.
+fn close_notice(released: usize, changed: usize) -> Option<String> {
+    if released == 0 && changed == 0 {
+        return None;
     }
+    let held = match released {
+        0 => String::new(),
+        1 => "Stopped holding 1 value. ".into(),
+        n => format!("Stopped holding {n} values. "),
+    };
+    Some(format!(
+        "{held}Values changed in this session were left as they are (nothing is put back at \
+         close, so no progress is undone). This was an isolated test session: its game copy \
+         and saves are discarded now; your real game and saves were never touched."
+    ))
 }
 
 /// Before holding in a fresh CORE_RAM session (`needs`): the same value set
@@ -4652,6 +4619,26 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    /// Owner 2026-12-02: closing releases holds and writes nothing back,
+    /// and says the session was a disposable test session.
+    #[test]
+    fn closing_puts_nothing_back_and_says_the_session_was_disposable() {
+        assert_eq!(close_notice(0, 0), None);
+        let n = close_notice(2, 3).unwrap();
+        assert!(n.starts_with("Stopped holding 2 values."), "{n}");
+        assert!(
+            n.contains("left as they are") && n.contains("no progress is undone"),
+            "{n}"
+        );
+        assert!(
+            n.contains("isolated test session") && n.contains("never touched"),
+            "{n}"
+        );
+        assert!(!n.contains("Put back"), "{n}");
+        let once = close_notice(0, 1).unwrap();
+        assert!(once.starts_with("Values changed"), "{once}");
     }
 
     /// Two held places of one cheat: 4 (u8, original 4) and 8 (u16, original
