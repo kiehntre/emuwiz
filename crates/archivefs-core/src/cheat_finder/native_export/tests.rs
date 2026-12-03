@@ -593,7 +593,11 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
         value: 0x1234,
     }];
     let snes = rule_for("snes-snes9x").unwrap();
-    assert!(place(snes, &c, true, Use::Folder).unwrap_err().contains("wider"));
+    assert!(
+        place(snes, &c, true, Use::Folder)
+            .unwrap_err()
+            .contains("wider")
+    );
     assert!(cht_writes(snes, &c).is_err());
     let mut md = c.clone();
     md.profile = "mega-drive-genesis-plus-gx".into();
