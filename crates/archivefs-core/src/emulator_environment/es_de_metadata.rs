@@ -1134,7 +1134,9 @@ mod tests {
 
         assert_eq!(listed, BTreeMap::from([(game, vec![snes.clone()])]));
         assert_eq!(std::fs::read_to_string(&snes).unwrap(), xml);
-        assert!(gamelists_listing(&esde, &[roms.clone()], &Default::default()).is_empty());
+        assert!(
+            gamelists_listing(&esde, std::slice::from_ref(&roms), &Default::default()).is_empty()
+        );
         assert!(gamelists_listing(&dir.path().join("absent"), &[roms], &games).is_empty());
     }
 

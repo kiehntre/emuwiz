@@ -977,7 +977,11 @@ impl RomOrganisationPageState {
                 &home,
                 self.effective_root().as_deref(),
                 &RommTitles::new(load_romm_cache().as_ref()),
+                &stop,
             );
+            if stop() {
+                return false;
+            }
         }
         self.name_choices = name_choices;
         self.plan = Some(plan);
@@ -2517,6 +2521,8 @@ impl NameResolver {
 pub(crate) struct RommTitles {
     by_path: std::collections::HashMap<PathBuf, (usize, String)>,
     by_provider: std::collections::HashMap<String, (usize, String)>,
+    /// Every record's EmuWiz and provider path, titled or not.
+    listed: std::collections::HashSet<PathBuf>,
 }
 
 impl RommTitles {
@@ -2525,6 +2531,8 @@ impl RommTitles {
     ) -> Self {
         let mut titles = Self::default();
         for (index, record) in cache.into_iter().flat_map(|c| c.records.iter()).enumerate() {
+            titles.listed.extend(record.archivefs_path.clone());
+            titles.listed.insert(PathBuf::from(&record.provider_path));
             let Some(title) = record.title.clone() else {
                 continue;
             };
@@ -2540,6 +2548,19 @@ impl RommTitles {
                 .or_insert((index, title));
         }
         titles
+    }
+
+    /// Whether any RomM record names this file, with or without a title.
+    pub(crate) fn lists(&self, source: &Path) -> bool {
+        self.listed.contains(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing_for_test(paths: &[&Path]) -> Self {
+        Self {
+            listed: paths.iter().map(|path| path.to_path_buf()).collect(),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn name_for(&self, source: &Path) -> Option<String> {

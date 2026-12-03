@@ -71,7 +71,7 @@ fn item_file(path: &str) -> (&str, Option<&str>) {
 
 /// The game an item's file belongs to: the file itself, or the game folder
 /// it sits inside.
-fn listed_game<'a>(file: &'a str, is_game: impl Fn(&Path) -> bool) -> Option<&'a Path> {
+fn listed_game(file: &str, is_game: impl Fn(&Path) -> bool) -> Option<&Path> {
     Path::new(file)
         .ancestors()
         .find(|ancestor| is_game(ancestor))

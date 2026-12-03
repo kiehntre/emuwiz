@@ -27,9 +27,10 @@ impl ExternalListing {
         home: &Path,
         library_root: Option<&Path>,
         romm: &RommTitles,
+        stop: &dyn Fn() -> bool,
     ) -> Self {
         let mut listing = Self::default();
-        if games.is_empty() {
+        if games.is_empty() || stop() {
             return listing;
         }
         for (game, files) in playlists::playlists_listing(&playlists::playlist_dirs(home), games) {
@@ -37,6 +38,9 @@ impl ExternalListing {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();
                 listing.add(&game, format!("RetroArch playlist {name}"));
             }
+        }
+        if stop() {
+            return listing;
         }
         let es_de = home.join("ES-DE");
         let mut rom_roots = vec![
@@ -53,8 +57,11 @@ impl ExternalListing {
                 listing.add(&game, format!("ES-DE gamelist {system}"));
             }
         }
+        if stop() {
+            return listing;
+        }
         for game in games {
-            if romm.name_for(game).is_some() {
+            if romm.lists(game) {
                 listing.add(game, ROMM.to_string());
             }
         }
@@ -130,9 +137,12 @@ mod tests {
         .unwrap();
         let games = BTreeSet::from([first.clone(), second.clone()]);
 
-        let mut listing =
-            ExternalListing::read(&games, home.path(), Some(&library), &RommTitles::default());
-        listing.add(&second, ROMM.to_string());
+        // A RomM record without a title still lists the game.
+        let romm = RommTitles::listing_for_test(&[&second]);
+        let listing = ExternalListing::read(&games, home.path(), Some(&library), &romm, &|| false);
+        // Cancelled: nothing is read.
+        let cancelled = ExternalListing::read(&games, home.path(), Some(&library), &romm, &|| true);
+        assert_eq!(cancelled, ExternalListing::default());
 
         let both: BTreeSet<String> = games
             .iter()
