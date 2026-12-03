@@ -435,6 +435,35 @@ pub fn xdelta_available() -> bool {
     standalone_patch::locate_xdelta3().is_some()
 }
 
+/// The xdelta3 in use and its version banner (`Xdelta version 3.0.11, …`),
+/// when one is installed.
+pub fn xdelta_version() -> Option<(std::path::PathBuf, String)> {
+    let tool = standalone_patch::locate_xdelta3()?;
+    let version = standalone_patch::xdelta3_version(&tool).unwrap_or_else(|| "unknown".into());
+    Some((tool, version))
+}
+
+/// For tests: the xdelta3 they must run with. Missing xdelta3 fails the
+/// test, unless `EMUWIZ_ALLOW_NO_XDELTA3=1` asks to skip it; a skip is then
+/// printed as SKIPPED (the test harness itself has no skipped state).
+#[cfg(test)]
+pub(crate) fn xdelta_for_test(test: &str) -> bool {
+    match xdelta_version() {
+        Some((tool, version)) => {
+            eprintln!("{test}: using {} ({version})", tool.display());
+            true
+        }
+        None if std::env::var_os("EMUWIZ_ALLOW_NO_XDELTA3").is_some_and(|v| v == "1") => {
+            eprintln!("SKIPPED {test}: xdelta3 is not installed (EMUWIZ_ALLOW_NO_XDELTA3=1)");
+            false
+        }
+        None => panic!(
+            "{test} needs xdelta3 on PATH and it was not found. Install xdelta3, or set \
+             EMUWIZ_ALLOW_NO_XDELTA3=1 to skip this test (it is then printed as SKIPPED, not run)"
+        ),
+    }
+}
+
 /// The path a child reads `fd` through.
 fn fd_path(fd: RawFd) -> String {
     format!("/dev/fd/{fd}")

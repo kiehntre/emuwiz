@@ -321,17 +321,9 @@ fn a_long_short_distance_run_is_repeated_exactly() {
     assert!(fs::read(bench.dir.path().join("patched.bin")).unwrap() == expected);
 }
 
-fn have_xdelta3() -> bool {
-    let found = standalone_patch::locate_xdelta3().is_some();
-    if !found {
-        eprintln!("xdelta3 is not installed here; the xdelta half is not run");
-    }
-    found
-}
-
 #[test]
 fn an_xdelta_export_applies_back_to_the_edited_bytes() {
-    if !have_xdelta3() {
+    if !xdelta_for_test("an_xdelta_export_applies_back_to_the_edited_bytes") {
         return;
     }
     let original = noise(7, 3 << 20);
@@ -415,10 +407,10 @@ fn round_trip_past_the_in_memory_limit() {
         .unwrap();
     document.set_bytes(length - 4, b"END!").unwrap();
     let edited = document.checksums(false, &Progress::new()).unwrap();
-    let mut formats = vec![("bps", None)];
-    if have_xdelta3() {
-        formats.push(("xdelta", Some(())));
-    }
+    // The acceptance run needs both formats: no skipping xdelta here.
+    let (tool, version) = xdelta_version().expect("the 600 MiB round trip needs xdelta3 on PATH");
+    eprintln!("xdelta3: {} ({version})", tool.display());
+    let formats = [("bps", None), ("xdelta", Some(()))];
     for (extension, xdelta) in formats {
         let patch = dir.path().join(format!("edits.{extension}"));
         let started = std::time::Instant::now();

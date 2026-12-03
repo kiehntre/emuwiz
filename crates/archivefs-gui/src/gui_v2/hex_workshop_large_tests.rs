@@ -338,9 +338,19 @@ fn a_patch_applies_to_a_new_copy_and_xdelta_exports_back() {
     expected[0x20..0x22].copy_from_slice(&[0xAB, 0xCD]);
 
     let mut outputs = vec![("edits.bps", Output::Patch(PatchKind::Bps))];
-    if scene.large.xdelta {
-        assert!(visible(&mut scene).contains("Export xdelta patch"));
-        outputs.push(("edits.xdelta", Output::Xdelta));
+    // xdelta3 is required: its absence fails the test unless
+    // EMUWIZ_ALLOW_NO_XDELTA3=1 asks for the xdelta half to be skipped.
+    match large_patch::xdelta_version() {
+        Some((tool, version)) => {
+            eprintln!("xdelta3: {} ({version})", tool.display());
+            assert!(scene.large.xdelta);
+            assert!(visible(&mut scene).contains("Export xdelta patch"));
+            outputs.push(("edits.xdelta", Output::Xdelta));
+        }
+        None if std::env::var_os("EMUWIZ_ALLOW_NO_XDELTA3").is_some_and(|v| v == "1") => {
+            eprintln!("SKIPPED the xdelta half: xdelta3 is not installed");
+        }
+        None => panic!("xdelta3 is required on PATH (or set EMUWIZ_ALLOW_NO_XDELTA3=1 to skip)"),
     }
     for (name, output) in outputs {
         let patch = scene.dir.path().join(name);
