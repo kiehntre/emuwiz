@@ -154,7 +154,7 @@ fn apply_bps(
     if target_len > MAX_DECLARED_OUTPUT_BYTES {
         return Err(bps_refusal("it would make a file over 4 GiB"));
     }
-    let mut staged = Staged::create(destination)?;
+    let staged = Staged::create(destination)?;
     let result = (|| {
         staged.require_space(target_len, SPACE_MARGIN)?;
         // The whole base is read once first: the wrong file is refused
@@ -539,7 +539,7 @@ fn apply_xdelta(
     destination: &Path,
     progress: &Progress,
 ) -> Result<Applied, HexError> {
-    let mut staged = Staged::create(destination)?;
+    let staged = Staged::create(destination)?;
     let result = (|| {
         // xdelta does not say how large its result is: ask for at least
         // the base's size free, and stop the run if it would not fit.
@@ -627,7 +627,7 @@ impl SectionedDocument {
             ));
         };
         xdelta_tool()?;
-        let mut staged = Staged::create(destination)?;
+        let staged = Staged::create(destination)?;
         let result = (|| {
             staged.require_space(0, SPACE_MARGIN)?;
             let total = self.len();

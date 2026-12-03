@@ -372,8 +372,19 @@ fn an_xdelta_export_applies_back_to_the_edited_bytes() {
 fn sha256_file(path: &Path) -> String {
     let mut file = File::open(path).unwrap();
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).unwrap();
-    format!("{:x}", hasher.finalize())
+    let mut buffer = vec![0; 8 << 20];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The owner's acceptance demonstration: a disc-sized file past the
