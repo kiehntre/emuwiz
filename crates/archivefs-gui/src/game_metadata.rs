@@ -253,9 +253,14 @@ pub(crate) struct GameMetadataFound {
 pub(crate) enum RommRecordMatch {
     /// RomM's record names this exact file.
     FilePath,
-    /// RomM keeps the game elsewhere; exactly one RomM game holds the
-    /// content this game was verified to have.
-    VerifiedContent,
+    /// RomM keeps the game elsewhere; found by the content this game was
+    /// verified to have. `among` is how many RomM games it was chosen among
+    /// (1 when only one); `platform_mismatch` when RomM files it under
+    /// another platform, so only its artwork and description are shown.
+    VerifiedContent {
+        among: usize,
+        platform_mismatch: bool,
+    },
 }
 
 /// One answer, bound to the path that asked for it - a reply for a path
@@ -377,8 +382,9 @@ fn should_send_lookup(in_flight: &Option<PathBuf>, path: &Path) -> bool {
 }
 
 /// RomM's record for this exact file first. Only when RomM has no record at
-/// this path, a verified game is looked up by its content, and only a single
-/// RomM game holding it is used: duplicates supply nothing.
+/// this path, a verified game is looked up by its content. Duplicates in
+/// RomM are used only when they agree on the game and its platform
+/// ([`archivefs_core::identity_source::romm::hash_match::RommHashMatch::preferred`]).
 fn lookup(
     cache: &IdentityCache,
     content: &mut Option<Option<RommVerifiedContent>>,
@@ -391,9 +397,15 @@ fn lookup(
     match content
         .as_mut()
         .and_then(|content| content.find(local_path).ok())
-        .and_then(|found| found.single_record())
+        .and_then(|found| found.record_to_show())
     {
-        Some(record) => found(record, RommRecordMatch::VerifiedContent),
+        Some(shown) => found(
+            shown.hit.record,
+            RommRecordMatch::VerifiedContent {
+                among: shown.among,
+                platform_mismatch: shown.platform_mismatch,
+            },
+        ),
         None => GameMetadataResult::NotFound,
     }
 }
