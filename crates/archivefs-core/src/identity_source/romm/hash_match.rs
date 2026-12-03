@@ -41,7 +41,11 @@ pub struct RommLookupHashes {
 impl RommLookupHashes {
     /// The hashes RomM can be searched by, from a game's shared lookup
     /// hashes ([`crate::game_identity_view::GameIdentityView::lookup_hashes`]).
-    /// Those already describe the ROM itself, never an archive around it.
+    /// Those describe the ROM itself (never an archive around it), or, for a
+    /// disc image verified track by track, the stored file itself
+    /// ([`crate::game_identity_view::LookupScope::ContainerFile`]): RomM
+    /// hashes the files it stores, so that finds only a copy of the same
+    /// file. Either way a hit links to the verified identity, never makes one.
     pub fn from_lookup(hashes: &crate::game_identity_view::LookupHashes) -> Self {
         let value = |algorithm: &str| hashes.value(algorithm).map(str::to_string);
         Self {
