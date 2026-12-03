@@ -369,6 +369,34 @@ fn an_xdelta_export_applies_back_to_the_edited_bytes() {
     );
 }
 
+/// A file past 4 GiB that is never really read beyond its first page.
+struct Huge;
+
+impl ByteSource for Huge {
+    fn len(&self) -> u64 {
+        MAX_DECLARED_OUTPUT_BYTES + 1
+    }
+
+    fn read_at(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        buffer.fill(0);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_xdelta_export_past_4_gib_is_refused_before_starting() {
+    let mut document = SectionedDocument::from_source(Box::new(Huge)).unwrap();
+    document.set_bytes(MAX_DECLARED_OUTPUT_BYTES, b"X").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let patch = dir.path().join("edits.xdelta");
+    let error = document
+        .export_xdelta(&patch, &Progress::new())
+        .unwrap_err();
+    assert!(error.to_string().contains("up to 4 GiB"), "{error}");
+    assert!(!patch.exists());
+    assert!(leftovers(dir.path()).is_empty());
+}
+
 fn sha256_file(path: &Path) -> String {
     let mut file = File::open(path).unwrap();
     let mut hasher = Sha256::new();

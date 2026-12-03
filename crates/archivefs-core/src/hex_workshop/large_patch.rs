@@ -621,6 +621,15 @@ impl SectionedDocument {
         if !self.is_modified() {
             return Err(super::patch_export::PatchExportError::NoChanges.into());
         }
+        // EmuWiz applies xdelta results up to 4 GiB; never make a patch it
+        // could not apply again.
+        if self.len() > MAX_DECLARED_OUTPUT_BYTES {
+            return Err(HexError::Unsupported(format!(
+                "xdelta patches in EmuWiz cover files up to {} GiB; this file is larger. \
+                 Save a copy instead.",
+                MAX_DECLARED_OUTPUT_BYTES >> 30
+            )));
+        }
         let Some(source_fd) = self.source_fd() else {
             return Err(HexError::Unsupported(
                 "xdelta export needs the original file on disk".into(),
