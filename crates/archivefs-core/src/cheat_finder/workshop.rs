@@ -1423,7 +1423,7 @@ impl Workshop {
         // saved freeze works from the start (codex P2 on #598).
         let needs = session.needs_first_write();
         let paused = if needs { self.ready(session) } else { Ok(()) };
-        match prove_first(needs, paused, || {
+        let proved = match prove_first(needs, paused, || {
             self.write(
                 session,
                 address,
@@ -1434,22 +1434,26 @@ impl Workshop {
         }) {
             Ok(Some(before)) => {
                 self.originals.entry(address).or_insert(Original {
-                    bytes: before,
+                    bytes: before.clone(),
                     at: SystemTime::now(),
                 });
+                Some(before)
             }
-            Ok(None) => {}
+            Ok(None) => None,
             Err(why) => return refused(event, &why),
-        }
-        // What the place holds just before the hold's first write (shown as
-        // "it was"; the original is the value before this session's first
-        // change, which differs once the place was changed before).
-        let before = session
-            .backend()
-            .read(u64::from(address), value.width() as usize)
-            .ok()
-            .map(|r| r.bytes)
-            .filter(|b| b.len() == value.width() as usize);
+        };
+        // What the place held just before this freeze (shown as "it was";
+        // the original is the value before this session's first change,
+        // which differs once the place was changed before): what the
+        // proving write found, or else read now.
+        let before = proved.or_else(|| {
+            session
+                .backend()
+                .read(u64::from(address), value.width() as usize)
+                .ok()
+                .map(|r| r.bytes)
+                .filter(|b| b.len() == value.width() as usize)
+        });
         if let Err(r) = session.hold(address, value) {
             return refused(event, &r.0);
         }
