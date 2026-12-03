@@ -913,3 +913,49 @@ fn not_the_same_game_for_an_addition_leaves_the_group_alone() {
     assert_eq!(after.groups.len(), 1);
     assert_eq!(platforms(&after.groups[0].members).len(), 2);
 }
+
+/// A sequel is not a subtitle: "Sonic the Hedgehog 2" and "Sonic the
+/// Hedgehog" share a start but name different games, so a shared IGDB id
+/// from RomM is only a check, never a batch. A marked subtitle still matches.
+#[test]
+fn a_sequel_number_is_not_a_subtitle() {
+    let lib = Library::new(&[
+        (1, "Mega Drive", "Sonic the Hedgehog 2", true),
+        (2, "Master System", "Sonic the Hedgehog", true),
+        (3, "SNES", "Final Fight", true),
+        (4, "Mega Drive", "Final Fight II", true),
+        (5, "Game Boy", "Street Fighter II", true),
+        (6, "SNES", "Street Fighter II", true),
+    ])
+    .catalogue(1, "Sonic the Hedgehog 2 (World)")
+    .catalogue(2, "Sonic The Hedgehog (USA, Europe)")
+    .catalogue(3, "Final Fight (USA)")
+    .catalogue(4, "Final Fight II (Europe)")
+    .catalogue(5, "Street Fighter II (USA, Europe) (SGB Enhanced)")
+    .catalogue(6, "Street Fighter II: The World Warrior (Japan)")
+    .romm(1, "1", HASH, None)
+    .romm(2, "1", HASH, None)
+    .romm(3, "2", HASH, None)
+    .romm(4, "2", HASH, None)
+    .romm(5, "3", HASH, None)
+    .romm(6, "3", HASH, None);
+    let view = lib.view(&Decisions::default());
+    let tiers: BTreeMap<&str, Tier> = view
+        .suggestions
+        .iter()
+        .map(|s| (s.igdb.as_str(), s.tier))
+        .collect();
+    assert_eq!(
+        tiers.get("1"),
+        Some(&Tier::Review),
+        "{:#?}",
+        view.suggestions
+    );
+    assert_eq!(tiers.get("2"), Some(&Tier::Review));
+    assert_eq!(tiers.get("3"), Some(&Tier::Strong), "a marked subtitle");
+    let batch: Vec<&str> = batch_candidates(&view, true)
+        .iter()
+        .map(|s| s.igdb.as_str())
+        .collect();
+    assert_eq!(batch, ["3"]);
+}

@@ -391,8 +391,8 @@ struct Facts {
     igdbs: BTreeSet<String>,
     conflict: bool,
     checked: bool,
-    /// Titles (normalised) of the catalogue entries its files were verified as.
-    catalogue: BTreeSet<String>,
+    /// Titles of the catalogue entries its files were verified as.
+    catalogue: BTreeSet<CatalogueTitle>,
     release_year: Option<u16>,
     work: Option<WorkRef>,
     content: Vec<String>,
@@ -453,8 +453,7 @@ fn facts(
         facts.catalogue.extend(
             file.catalogue_names
                 .iter()
-                .map(|name| normal_title(name))
-                .filter(|title| !title.is_empty()),
+                .filter_map(|name| CatalogueTitle::of(name)),
         );
         let verified = match entry {
             Entry::Work(at) => index.works[at]
@@ -483,14 +482,59 @@ fn facts(
     out
 }
 
+/// A catalogue game name, normalised, with its title before any subtitle.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogueTitle {
+    /// The whole title ("street fighter ii special champion edition").
+    full: String,
+    /// The part before a subtitle separator (":", " - ", " ~ "), or the
+    /// whole title when there is none ("street fighter ii").
+    main: String,
+}
+
+impl CatalogueTitle {
+    fn of(name: &str) -> Option<Self> {
+        // Catalogue tags ("(Europe)", "(1989)(U.S. Gold)") are not the title.
+        let mut bare = String::new();
+        let mut depth = 0usize;
+        for c in name.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                c if depth == 0 => bare.push(c),
+                _ => {}
+            }
+        }
+        let full = normal_title(&bare);
+        if full.is_empty() {
+            return None;
+        }
+        let cut = [":", " - ", " – ", " — ", " ~ "]
+            .iter()
+            .filter_map(|separator| bare.find(separator))
+            .min();
+        let main = cut
+            .map(|at| normal_title(&bare[..at]))
+            .filter(|main| !main.is_empty())
+            .unwrap_or_else(|| full.clone());
+        Some(Self { full, main })
+    }
+
+    fn has_subtitle(&self) -> bool {
+        self.main != self.full
+    }
+}
+
 /// Two catalogue titles name the same game: equal, equal but for spaces
-/// ("Blockout", "Block Out"), or one is the other with a subtitle.
-fn titles_match(a: &str, b: &str) -> bool {
+/// ("Blockout", "Block Out"), or one is the other plus a subtitle marked as
+/// one ("Street Fighter II" and "Street Fighter II - Special Champion
+/// Edition"). Anything else after a shared start - a sequel number, a Roman
+/// numeral, another word ("Sonic the Hedgehog 2") - does not match.
+fn titles_match(a: &CatalogueTitle, b: &CatalogueTitle) -> bool {
     let joined = |t: &str| t.replace(' ', "");
-    a == b
-        || joined(a) == joined(b)
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with(' '))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with(' '))
+    joined(&a.full) == joined(&b.full)
+        || (a.has_subtitle() && joined(&a.main) == joined(&b.full))
+        || (b.has_subtitle() && joined(&b.main) == joined(&a.full))
 }
 
 /// Two systems whose files were both verified against catalogues, under
