@@ -482,3 +482,88 @@ fn the_saves_page_finds_backups_without_reading_the_game_file() {
     );
     fs::set_permissions(&content, fs::Permissions::from_mode(0o600)).unwrap();
 }
+
+#[test]
+fn play_with_cheats_reads_only_the_local_folder_that_holds_the_save() {
+    use std::cell::RefCell;
+    let w = world();
+    let base = w.save.parent().unwrap().parent().unwrap().to_path_buf();
+    let folder = w.save.parent().unwrap().to_path_buf();
+    let remote = base.join("remote saves");
+    let missing = base.join("unplugged");
+    fs::create_dir_all(&remote).unwrap();
+    let mount = |point: &Path| {
+        format!(
+            "2 1 0:2 / {} rw - nfs4 host:/x rw\n",
+            point.display().to_string().replace(' ', "\\040")
+        )
+    };
+    let table = format!(
+        "1 1 0:1 / / rw - ext4 /dev/a rw\n{}{}",
+        mount(&remote),
+        mount(&missing)
+    );
+    let guard = Guard {
+        fixed: Some(Mounts::parse(table.as_bytes())),
+    };
+    let roots = vec![
+        retroarch_root(&remote, "remote"),
+        retroarch_root(&missing, "unplugged"),
+        retroarch_root(&folder, "retroarch-main"),
+    ];
+    let read: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+    let inventory = |roots: &[crate::persistent_state_inventory::PersistentStateRoot]| {
+        read.borrow_mut()
+            .extend(roots.iter().map(|root| root.path.clone()));
+        crate::persistent_state_inventory::inventory_persistent_state(roots)
+    };
+    let found = location_for_path_among(
+        &roots,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap();
+    assert_eq!(found.profile.as_deref(), Some("retroarch-main"));
+    assert_eq!(
+        *read.borrow(),
+        vec![folder.clone()],
+        "only the save's own folder"
+    );
+
+    // A save on remote storage, or one under a root with remote storage
+    // mounted inside it, is refused before any folder is read.
+    read.borrow_mut().clear();
+    let on_remote = remote.join("game.srm");
+    let refused = location_for_path_among(
+        &roots,
+        StateEmulator::RetroArch,
+        &on_remote,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap_err();
+    assert!(refused.contains("remote-backed storage"), "{refused}");
+    let wide = vec![retroarch_root(&base, "wide")];
+    let refused = location_for_path_among(
+        &wide,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory,
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("other storage is mounted inside"),
+        "{refused}"
+    );
+    assert!(
+        read.borrow().is_empty(),
+        "nothing read: {:?}",
+        read.borrow()
+    );
+}
