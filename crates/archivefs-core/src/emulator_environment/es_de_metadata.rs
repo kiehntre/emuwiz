@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 const MAX_GAMELIST_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SYSTEM_DIRECTORIES: usize = 256;
+pub(crate) const MAX_SYSTEM_DIRECTORIES: usize = 256;
 const AMBIGUOUS_INDEX: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -717,7 +717,7 @@ fn parse_gamelist_with_media_root(
     snapshot
 }
 
-fn canonical_game_path(root: &Path, system: &str, raw: &str) -> Option<PathBuf> {
+pub(crate) fn canonical_game_path(root: &Path, system: &str, raw: &str) -> Option<PathBuf> {
     let value = raw.trim();
     let path = Path::new(value);
     if value.is_empty()
@@ -756,7 +756,7 @@ fn same_entry(left: &EsDeGameEntry, right: &EsDeGameEntry) -> bool {
         && left.canonical_platform == right.canonical_platform
 }
 
-fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() {
         return Err("gamelist symlink refused".into());

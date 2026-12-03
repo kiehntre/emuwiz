@@ -299,7 +299,7 @@ pub fn preview_game_rename(
     let mut notes = vec![
         format!("The file is renamed in place: {} to {}", current, new_file_name),
         "The game keeps its EmuWiz library entry: favourites, collections, play history and EmuWiz artwork stay with it.".into(),
-        "RetroArch playlists that list the old file name are updated to the new one (not while RetroArch is open; a backup of each is kept), and back again on Undo. ES-DE gamelists are not updated yet.".into(),
+        "RetroArch playlists that list the old file name are updated to the new one (not while RetroArch is open; a backup of each is kept), and back again on Undo. ES-DE gamelists follow the same way (not while ES-DE may be open); ES-DE covers and screenshots keep the old name.".into(),
         if saves.is_empty() {
             "Undo is available in History.".into()
         } else {

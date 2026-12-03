@@ -1036,10 +1036,11 @@ fn unavailable_ordinary_journal_namespace_never_invents_retrodeck_identity() {
 #[test]
 fn history_shows_recorded_playlist_changes_read_only() {
     use archivefs_core::dat::rom_organisation::playlist_follow::{
-        FollowKind, PlaylistEvent, PlaylistRecord,
+        FollowKind, PlaylistEvent, PlaylistRecord, Target,
     };
     use std::path::PathBuf;
     let event = |kind, running, rewritten: Vec<(PathBuf, PathBuf)>, skipped| PlaylistEvent {
+        target: Target::RetroArch,
         kind,
         at_unix: 1_700_000_000,
         moves: vec![(PathBuf::from("/g/Old.nes"), PathBuf::from("/g/New.nes"))],
@@ -1077,7 +1078,63 @@ fn history_shows_recorded_playlist_changes_read_only() {
     assert!(lines.contains("Not changed /ra/Old.lpl: not a JSON playlist (legacy format)"));
     assert!(lines.contains("With its Undo"));
     assert!(lines.contains("RetroArch was open, so no playlist was changed"));
+    assert!(lines.contains("1 backup kept beside the files"), "{lines}");
     assert!(playlist_lines(&Err("bad json".into()))[0].contains("could not be read: bad json"));
+}
+
+/// Step 2: ES-DE gamelist changes in the same record are named as such,
+/// with the covers note, the ES-DE-open case and the backup count.
+#[test]
+fn history_names_es_de_gamelist_changes_and_counts_backups() {
+    use archivefs_core::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, PlaylistRecord, Target,
+    };
+    use std::path::PathBuf;
+    let event = |target, kind, running, rewritten: Vec<(PathBuf, PathBuf)>| PlaylistEvent {
+        target,
+        kind,
+        at_unix: 1_700_000_000,
+        moves: Vec::new(),
+        retroarch_running: running,
+        items: rewritten.len(),
+        rewritten,
+        skipped: Vec::new(),
+    };
+    let kept = |name: &str| (PathBuf::from(name), PathBuf::from(format!("{name}.b")));
+    let record = Ok(PlaylistRecord {
+        version: 1,
+        history_id: "t".into(),
+        events: vec![
+            event(
+                Target::RetroArch,
+                FollowKind::Follow,
+                false,
+                vec![kept("/ra/a.lpl")],
+            ),
+            event(
+                Target::EsDe,
+                FollowKind::Follow,
+                false,
+                vec![kept("/es/snes/gamelist.xml")],
+            ),
+            event(Target::EsDe, FollowKind::Undo, true, Vec::new()),
+            event(
+                Target::RetroArch,
+                FollowKind::Undo,
+                false,
+                vec![kept("/ra/a.lpl")],
+            ),
+        ],
+    });
+    let lines = playlist_lines(&record).join("\n");
+    assert!(
+        lines.contains("1 ES-DE gamelist entry re-pointed in 1 ES-DE gamelist"),
+        "{lines}"
+    );
+    assert!(lines.contains("ES-DE covers and screenshots keep the previous file name"));
+    assert!(lines.contains("ES-DE may have been open, so no ES-DE gamelist was changed"));
+    assert!(lines.contains("Changed /es/snes/gamelist.xml (backup kept: /es/snes/gamelist.xml.b)"));
+    assert!(lines.contains("3 backups kept beside the files"), "{lines}");
 }
 
 #[test]
