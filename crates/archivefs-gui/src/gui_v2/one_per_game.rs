@@ -1144,7 +1144,6 @@ impl App {
             return None;
         }
         let group = self
-            .one_per_game
             .group_badge_prefix(game)
             .map(|(text, hover, expanded)| {
                 let id = self

@@ -23,7 +23,6 @@ use super::super::browse_play::thousands;
 use super::super::library::{Game, Library, UNKNOWN_PLATFORM};
 use super::super::{App, Route};
 use super::{Job, Outcome, SavedResult, Sources, State, count};
-use crate::theme;
 
 /// What grouping across systems was worked out from, and the result.
 #[derive(Clone)]
@@ -97,6 +96,14 @@ pub(super) fn load(
     }
 }
 
+/// Rows, the group each lead row leads, and (group, member) of each other
+/// system's row shown.
+pub(super) type Regrouped = (
+    Vec<usize>,
+    HashMap<i64, usize>,
+    HashMap<i64, (usize, usize)>,
+);
+
 /// Rows with one row per grouped game: the preferred system's rows stay, the
 /// other systems' rows follow them only while the group is expanded. A group
 /// whose preferred system has no row in this list (a search, a filter) shows
@@ -110,11 +117,7 @@ pub(super) fn regroup(
     index: &EditionIndex,
     view: &SystemsView,
     expanded: &HashSet<String>,
-) -> (
-    Vec<usize>,
-    HashMap<i64, usize>,
-    HashMap<i64, (usize, usize)>,
-) {
+) -> Regrouped {
     let mut member_of: HashMap<i64, (usize, usize)> = HashMap::new();
     for (group_at, group) in view.groups.iter().enumerate() {
         for (member_at, member) in group.members.iter().enumerate() {
@@ -174,7 +177,7 @@ pub(super) fn regroup(
 pub(super) enum Change {
     Confirm(Vec<NewGroup>, bool),
     Ungroup(String),
-    Remove(String, MemberRef),
+    Remove(String, Box<MemberRef>),
     Undo(String),
     Preferred(String, Option<String>),
     Order(Vec<String>),
@@ -279,7 +282,10 @@ fn systems_list(members: &[systems::Member]) -> String {
 
 impl App {
     /// The badge's text for a group's lead row: how many systems it is on.
-    pub(super) fn group_badge_prefix(&self, game: i64) -> Option<(String, String, bool)> {
+    pub(in crate::gui_v2) fn group_badge_prefix(
+        &self,
+        game: i64,
+    ) -> Option<(String, String, bool)> {
         let (group, expanded) = self.one_per_game.group_lead(game)?;
         let text = format!("{} systems", group.members.len());
         let hover = format!(
@@ -298,7 +304,7 @@ impl App {
 
     /// The Systems part of a game's panel: its other systems, the system it
     /// opens on, and ungrouping; or a suggestion to group it.
-    pub(super) fn systems_panel(&mut self, ui: &mut egui::Ui, game: &Game) {
+    pub(in crate::gui_v2) fn systems_panel(&mut self, ui: &mut egui::Ui, game: &Game) {
         if !self.one_per_game.view.across_systems {
             return;
         }
@@ -366,7 +372,7 @@ impl App {
                         {
                             change = Some(Change::Remove(
                                 group.saved.id.clone(),
-                                saved,
+                                Box::new(saved),
                             ));
                         }
                     });
@@ -464,7 +470,7 @@ impl App {
 
     /// Reviewing suggested groups: strong ones, likely ones only when asked,
     /// what was kept apart, Undo for batches and the order of systems.
-    pub(super) fn systems_review_window(&mut self, context: &egui::Context) {
+    pub(in crate::gui_v2) fn systems_review_window(&mut self, context: &egui::Context) {
         if !self.one_per_game.review_open {
             return;
         }

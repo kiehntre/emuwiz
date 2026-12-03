@@ -885,6 +885,16 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
         &context,
     );
     settle(&mut app);
+    // Without an order the earliest, then alphabetical, system leads; the
+    // person's order of systems puts SNES first.
+    let ids = rows(&mut app, &context);
+    assert!(
+        ids.contains(&7) && !ids.contains(&1),
+        "MegaDrive leads: {ids:?}"
+    );
+    app.one_per_game
+        .change_systems(super::systems::Change::Order(vec!["SNES".into()]), &context);
+    settle(&mut app);
     let ids = rows(&mut app, &context);
     assert!(!ids.contains(&7), "one row for the game: {ids:?}");
     assert!(ids.contains(&1));
@@ -893,7 +903,7 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
     assert!(ids.contains(&7) && ids.contains(&2), "{ids:?}");
     let layout = frame(&context, &mut app, SIZE);
     assert!(
-        text_pos(&layout, "Also on Mega Drive").is_some(),
+        text_pos(&layout, "Also on MegaDrive").is_some(),
         "{:?}",
         text(&layout)
     );
@@ -923,8 +933,10 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
     app.one_per_game
         .change_systems(super::systems::Change::UndoSeparation(separation), &context);
     settle(&mut app);
+    // Grouped again by Undo; still opened, so MegaDrive shows under SNES.
+    rows(&mut app, &context);
     assert!(
-        !rows(&mut app, &context).contains(&7),
+        app.one_per_game.group_member_row(7).is_some(),
         "grouped again by Undo"
     );
     assert_eq!(
