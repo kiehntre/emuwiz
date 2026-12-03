@@ -860,6 +860,7 @@ fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
 
 #[test]
 fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
+    use crate::persistent_state_inventory::*;
     // The closing check (a named backup no longer verifies) keeps no origin
     // and says why; the Saves page lists that receipt as a warning for as
     // long as it exists, and no save is labelled made with cheats.
