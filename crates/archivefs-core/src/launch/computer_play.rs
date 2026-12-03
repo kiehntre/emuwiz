@@ -378,17 +378,19 @@ pub(super) fn prepare(
     };
     let core_folder = settings.core_folder(core)?;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    controls(settings, core, &core_folder, copy, store, play)?;
-    options(settings, core, &core_folder, copy, store, play)
+    controls(settings, core, &core_folder, copy, started, store, play)?;
+    options(settings, core, &core_folder, copy, started, store, play)
 }
 
 /// Sets up the keys or the controller for the copy `copy`, in its own
 /// RetroArch settings file.
+#[allow(clippy::too_many_arguments)]
 fn controls(
     settings: &Settings,
     core: &str,
     core_folder: &Path,
     copy: &str,
+    started: &Path,
     store: &Store,
     play: &Play,
 ) -> Result<(), String> {
@@ -422,8 +424,17 @@ fn controls(
         (made, ours) = (None, false);
     }
     if !keyboard {
-        return stick(settings, core, core_folder, store, kept, &target, ours)
-            .or_else(|()| take_back(&mut store.read()?, &made));
+        return stick(
+            settings,
+            core,
+            core_folder,
+            started,
+            store,
+            kept,
+            &target,
+            ours,
+        )
+        .or_else(|()| take_back(&mut store.read()?, &made));
     }
     // Something else is there, and it is the player's.
     if !ours && std::fs::symlink_metadata(&target).is_ok() {
@@ -474,13 +485,18 @@ fn stick(
     settings: &Settings,
     core: &str,
     core_folder: &Path,
+    started: &Path,
     store: &Store,
     mut kept: Kept,
     target: &Path,
     ours: bool,
 ) -> Result<(), ()> {
-    // A mouse or paddles: the stick is theirs.
-    let port_type = settings.option(core, PORT_TYPE).map_err(|_| ())?;
+    // A mouse or paddles: the stick is theirs. Read from the options in use,
+    // the game's or its folder's before the core's.
+    let port_type = settings
+        .options_in_use(core, started)
+        .map(|text| value(&text, PORT_TYPE))
+        .map_err(|_| ())?;
     if port_type.is_some_and(|kind| kind != "1") {
         return Err(());
     }
@@ -534,11 +550,13 @@ fn wanted_options(core: &str, play: &Play) -> Vec<(&'static str, Option<String>)
 
 /// Sets the chosen core options in the copy's own options file, and gives
 /// back the core's own for what is no longer chosen.
+#[allow(clippy::too_many_arguments)]
 fn options(
     settings: &Settings,
     core: &str,
     core_folder: &Path,
     copy: &str,
+    started: &Path,
     store: &Store,
     play: &Play,
 ) -> Result<(), String> {
@@ -556,6 +574,13 @@ fn options(
             (None, Some(was)) => back.push((option, was.clone())),
             _ => {}
         }
+    }
+    // The game's own options come first, and RetroArch then reads no other:
+    // they are the player's, so nothing is set beside them.
+    if let Some(own) = settings.game_options(core, started)?
+        && std::fs::symlink_metadata(&own).is_ok()
+    {
+        set.clear();
     }
     if set.is_empty() && back.is_empty() {
         return store.write(&mut kept);
@@ -992,6 +1017,59 @@ mod tests {
             }
             player.unchanged(&settings);
         }
+    }
+
+    #[test]
+    fn paddles_set_for_the_game_or_its_folder_keep_the_stick_analogue() {
+        let paddles = format!("{OPTIONS}vice_joyport_type = \"3\"\n");
+        // RetroArch reads the game's own options, then its folder's.
+        for own in ["Game", COPY] {
+            let player = Player::new(NAMED);
+            player.launch("other").unwrap();
+            assert_eq!(player.text("cfg").unwrap(), STICK);
+            let file = player
+                .dir
+                .path()
+                .join(format!("config/VICE x128/{own}.opt"));
+            fs::write(&file, &paddles).unwrap();
+            player.launch("other").unwrap();
+            assert!(player.text("cfg").is_none(), "{own}");
+            // A joystick there again: the stick is the joystick again.
+            fs::write(&file, OPTIONS).unwrap();
+            player.launch("other").unwrap();
+            assert_eq!(player.text("cfg").unwrap(), STICK);
+            player.unchanged(NAMED);
+        }
+        // Not read when RetroArch is set not to load them.
+        let settings = format!("{NAMED}game_specific_options = \"false\"\n");
+        let player = Player::new(&settings);
+        let file = player.dir.path().join("config/VICE x128/Game.opt");
+        fs::write(&file, &paddles).unwrap();
+        player.launch("other").unwrap();
+        assert_eq!(player.text("cfg").unwrap(), STICK);
+        player.unchanged(&settings);
+    }
+
+    #[test]
+    fn a_games_own_options_come_first_and_nothing_is_set_beside_them() {
+        let player = Player::new(FULL);
+        let own = player.dir.path().join("config/VICE x128/Game.opt");
+        fs::write(&own, OPTIONS).unwrap();
+        player.choose(
+            "other",
+            Choice {
+                port: Some(1),
+                ..Choice::default()
+            },
+        );
+        player.launch("other").unwrap();
+        assert!(player.text("opt").is_none());
+        assert_eq!(fs::read_to_string(&own).unwrap(), OPTIONS);
+        // Gone: the chosen port is set in the copy's own file.
+        fs::remove_file(&own).unwrap();
+        player.launch("other").unwrap();
+        assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "1");
+        player.unchanged(FULL);
     }
 
     #[test]
