@@ -21,8 +21,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::dat::catalogue_selection::CatalogueRef;
 use crate::dat::configured_catalogues::{ConfiguredCatalogue, load_configured_catalogues_among};
 use crate::dat::library_identity_summary::DatVerificationState;
+use crate::dat::managed_sources::default_managed_dat_sources_config_path;
+use crate::dat::updates::{managed_dat_root, managed_dat_state_path};
 use crate::database::{ArchivePathLookup, Database};
 use crate::game_identity_view::GameIdentityView;
 use crate::identity_source::model::ExternalIdentityRecord;
@@ -88,6 +91,10 @@ pub struct RommVerifiedContent {
     /// catalogue disabled, replaced or added changes this, not
     /// `data_version`.
     catalogue_stamp: Vec<FileStamp>,
+    /// Where EmuWiz-managed catalogues are configured and kept, read with
+    /// the local configuration; `None` without a local configuration (the
+    /// catalogues are then supplied by the caller).
+    managed: Option<ManagedCatalogueInputs>,
     /// Counts the times the library changed under this matcher.
     revision: u64,
 }
@@ -127,9 +134,13 @@ impl RommVerifiedContent {
             catalogues_read: HashSet::new(),
             data_version,
             catalogue_stamp: Vec::new(),
+            managed: None,
             revision: 0,
         })
         .map(|mut content| {
+            if content.dat_sources_config.is_some() {
+                content.managed = ManagedCatalogueInputs::default_locations();
+            }
             content.catalogue_stamp = content.catalogue_stamp_now();
             content
         })
@@ -154,22 +165,27 @@ impl RommVerifiedContent {
         Ok(self.revision)
     }
 
-    /// The configuration file and the catalogue files read so far, as they
-    /// are now.
+    /// Every file the catalogues were read from, as it is now: the local
+    /// and managed configurations, each catalogue file, and each managed
+    /// catalogue's state (which names its current snapshot, so an update
+    /// changes it even while the old snapshot file stays).
     fn catalogue_stamp_now(&self) -> Vec<FileStamp> {
-        let mut paths: Vec<&Path> = self
-            .dat_sources_config
-            .iter()
-            .map(PathBuf::as_path)
-            .collect();
-        paths.extend(
-            self.catalogues
-                .values()
-                .map(|catalogue| catalogue.path.as_path()),
-        );
+        let mut paths: Vec<PathBuf> = self.dat_sources_config.iter().cloned().collect();
+        if let Some(managed) = &self.managed {
+            paths.push(managed.config.clone());
+        }
+        for catalogue in self.catalogues.values() {
+            paths.push(catalogue.path.clone());
+            if let (Some(managed), CatalogueRef::ManagedCurrent { source_id, .. }) =
+                (&self.managed, &catalogue.reference)
+                && let Ok(state) = managed_dat_state_path(&managed.root, source_id)
+            {
+                paths.push(state);
+            }
+        }
         paths.sort_unstable();
         paths.dedup();
-        paths.into_iter().map(FileStamp::of).collect()
+        paths.iter().map(|path| FileStamp::of(path)).collect()
     }
 
     /// Looks one library file up by its verified content.
@@ -236,6 +252,23 @@ impl RommVerifiedContent {
         }
         self.catalogues_read.extend(unread);
         self.catalogue_stamp = self.catalogue_stamp_now();
+    }
+}
+
+/// The managed catalogue configuration and the folder managed catalogues
+/// are kept in.
+#[derive(Debug, Clone)]
+struct ManagedCatalogueInputs {
+    config: PathBuf,
+    root: PathBuf,
+}
+
+impl ManagedCatalogueInputs {
+    fn default_locations() -> Option<Self> {
+        Some(Self {
+            config: default_managed_dat_sources_config_path().ok()?,
+            root: managed_dat_root().ok()?,
+        })
     }
 }
 

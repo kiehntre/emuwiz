@@ -160,16 +160,29 @@ pub fn relink_playlists_with(
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    let backup = file.with_file_name(format!("{name}.emuwiz-before-{stamp}"));
-                    let kept = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&backup)
-                        .and_then(|mut out| {
-                            use std::io::Write;
-                            out.write_all(text.as_bytes())?;
-                            out.sync_all()
-                        });
+                    // Never overwritten: a second change in the same second (an
+                    // Undo straight after a rename) gets the next free name.
+                    let mut backup = file.with_file_name(format!("{name}.emuwiz-before-{stamp}"));
+                    let mut kept = Err(std::io::Error::other("no free backup name"));
+                    for attempt in 0..100 {
+                        if attempt > 0 {
+                            backup = file
+                                .with_file_name(format!("{name}.emuwiz-before-{stamp}-{attempt}"));
+                        }
+                        kept = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&backup)
+                            .and_then(|mut out| {
+                                use std::io::Write;
+                                out.write_all(text.as_bytes())?;
+                                out.sync_all()
+                            });
+                        match &kept {
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            _ => break,
+                        }
+                    }
                     if let Err(error) = kept {
                         report
                             .skipped
@@ -251,6 +264,33 @@ mod tests {
                 .is_none()
         );
         assert!(relink_text("/games/snes/Game (USA).zip\nGame\nDETECT\n", &moves()).is_err());
+    }
+
+    #[test]
+    fn a_second_change_in_the_same_second_keeps_its_own_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpl = dir.path().join("Nintendo - SNES.lpl");
+        let original = r#"{"items":[{"path":"/games/snes/Game (USA).zip","label":"G"}]}"#;
+        std::fs::write(&lpl, original).unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        // Forward, then straight back (an Undo right after a rename): the
+        // second backup never collides with the first.
+        let forward = relink_playlists_with(&dirs, &moves(), false);
+        let back: BTreeMap<PathBuf, PathBuf> =
+            moves().into_iter().map(|(old, new)| (new, old)).collect();
+        let reverse = relink_playlists_with(&dirs, &back, false);
+        assert!(forward.skipped.is_empty() && reverse.skipped.is_empty());
+        assert_eq!((forward.items, reverse.items), (1, 1));
+        assert_ne!(forward.rewritten[0].1, reverse.rewritten[0].1);
+        assert_eq!(
+            std::fs::read_to_string(&forward.rewritten[0].1).unwrap(),
+            original
+        );
+        assert!(
+            std::fs::read_to_string(&lpl)
+                .unwrap()
+                .contains("/games/snes/Game (USA).zip")
+        );
     }
 
     #[test]
