@@ -266,3 +266,188 @@ fn owned_keys_find_the_same_record_and_nothing_in_a_different_slice() {
     let shorter = &records[..1];
     assert_eq!(keys.find(shorter, &sha1_only(), None), RommHashMatch::None);
 }
+
+mod preferred {
+    use super::*;
+    use crate::identity_source::model::{ArtworkReference, MetadataProviderId};
+
+    fn gba(id: u64) -> ExternalIdentityRecord {
+        rom(id, "gba", &[("sha1_hash", SHA1)], 10)
+    }
+
+    fn with_more_to_show(mut record: ExternalIdentityRecord) -> ExternalIdentityRecord {
+        record.artwork = Some(ArtworkReference {
+            reference: "assets/cover.png".into(),
+            small_reference: None,
+            large_reference: None,
+            screenshots: Vec::new(),
+            manual: None,
+        });
+        record.synopsis = Some("A game.".into());
+        record
+    }
+
+    fn igdb(mut record: ExternalIdentityRecord, id: &str) -> ExternalIdentityRecord {
+        record.metadata_provider_ids = vec![MetadataProviderId {
+            provider: "igdb".into(),
+            id: id.into(),
+        }];
+        record
+    }
+
+    fn titled(mut record: ExternalIdentityRecord, title: &str) -> ExternalIdentityRecord {
+        record.title = Some(title.into());
+        record
+    }
+
+    /// The preferred record for a verified GBA game named `verified`.
+    fn preferred_for<'r>(
+        records: &'r [ExternalIdentityRecord],
+        verified: &[&str],
+    ) -> RommPreferredRecord<'r> {
+        let verified: Vec<String> = verified.iter().map(|title| title.to_string()).collect();
+        RommHashIndex::of(records)
+            .find(&sha1_only(), Some(platform("gba")))
+            .preferred(&verified)
+    }
+
+    fn preferred_in(records: &[ExternalIdentityRecord]) -> RommPreferredRecord<'_> {
+        preferred_for(records, &["Game (USA)"])
+    }
+
+    /// (RomM id, among, platform mismatch).
+    fn used(preferred: &RommPreferredRecord<'_>) -> (String, usize, bool) {
+        let RommPreferredRecord::Use(shown) = preferred else {
+            panic!("expected a record to use, got {preferred:?}");
+        };
+        (
+            shown.hit.record.provider_game_id.clone(),
+            shown.among,
+            shown.platform_mismatch,
+        )
+    }
+
+    #[test]
+    fn the_one_record_on_the_games_platform_is_used() {
+        assert_eq!(used(&preferred_in(&[gba(1)])), ("1".into(), 1, false));
+    }
+
+    #[test]
+    fn of_agreeing_copies_the_one_with_most_to_show_is_used() {
+        let records = [gba(1), with_more_to_show(gba(2)), gba(3)];
+        assert_eq!(used(&preferred_in(&records)), ("2".into(), 3, false));
+    }
+
+    #[test]
+    fn equal_copies_go_to_the_lowest_romm_id_in_any_order() {
+        assert_eq!(used(&preferred_in(&[gba(9), gba(30)])).0, "9");
+        assert_eq!(used(&preferred_in(&[gba(30), gba(9)])).0, "9");
+    }
+
+    #[test]
+    fn copies_under_another_platform_are_left_out_while_a_right_one_exists() {
+        let records = [
+            gba(1),
+            with_more_to_show(rom(2, "snes", &[("sha1_hash", SHA1)], 10)),
+        ];
+        assert_eq!(used(&preferred_in(&records)), ("1".into(), 1, false));
+    }
+
+    #[test]
+    fn a_copy_on_the_games_platform_beats_one_with_no_known_platform() {
+        let mut unknown = with_more_to_show(gba(1));
+        unknown.platform_candidate = None;
+        let records = [unknown, gba(2)];
+        assert_eq!(used(&preferred_in(&records)), ("2".into(), 2, false));
+    }
+
+    #[test]
+    fn identified_copies_naming_different_games_are_conflicting() {
+        let records = [igdb(gba(1), "100"), igdb(gba(2), "200")];
+        assert_eq!(preferred_in(&records), RommPreferredRecord::Conflicting);
+
+        let records = [
+            igdb(gba(1), "100"),
+            titled(
+                {
+                    let mut other = gba(2);
+                    other.metadata_provider_ids = vec![MetadataProviderId {
+                        provider: "screenscraper".into(),
+                        id: "7".into(),
+                    }];
+                    other
+                },
+                "Another Game",
+            ),
+        ];
+        assert_eq!(preferred_in(&records), RommPreferredRecord::Conflicting);
+    }
+
+    #[test]
+    fn a_shared_metadata_id_outweighs_a_different_title() {
+        let records = [
+            igdb(gba(1), "100"),
+            titled(igdb(gba(2), "100"), "Game: Special Edition"),
+        ];
+        assert_eq!(used(&preferred_in(&records)).1, 2);
+    }
+
+    #[test]
+    fn a_copy_romm_did_not_identify_never_conflicts() {
+        // RomM's own copy, titled by its file name, beside the identified one.
+        let records = [
+            titled(gba(43665), "James Bond 007 - Nightfire # GBA.zip"),
+            with_more_to_show(igdb(
+                titled(gba(26539), "James Bond 007: Nightfire"),
+                "248458",
+            )),
+        ];
+        assert_eq!(used(&preferred_in(&records)), ("26539".into(), 2, false));
+    }
+
+    #[test]
+    fn a_wrong_platform_copy_with_the_verified_title_is_shown_flagged() {
+        let records = [titled(
+            rom(5, "snes", &[("sha1_hash", SHA1)], 10),
+            "Super Mario Bros. 3",
+        )];
+        assert_eq!(
+            used(&preferred_for(
+                &records,
+                &["Super Mario Bros. 3 (USA) (Rev 1)"]
+            )),
+            ("5".into(), 1, true)
+        );
+    }
+
+    #[test]
+    fn a_wrong_platform_copy_with_another_title_is_never_used() {
+        let records = [titled(rom(5, "snes", &[("sha1_hash", SHA1)], 10), "ZZZ")];
+        assert_eq!(
+            preferred_for(&records, &["Super Mario Bros. 3 (USA)"]),
+            RommPreferredRecord::WrongPlatform
+        );
+        assert_eq!(
+            preferred_for(&records, &[]),
+            RommPreferredRecord::WrongPlatform,
+            "no verified title, no fallback"
+        );
+    }
+
+    #[test]
+    fn titles_differing_only_in_a_trailing_number_do_not_agree() {
+        let records = [titled(
+            rom(5, "snes", &[("sha1_hash", SHA1)], 10),
+            "Super Mario Bros.",
+        )];
+        assert_eq!(
+            preferred_for(&records, &["Super Mario Bros. 3 (USA)"]),
+            RommPreferredRecord::WrongPlatform
+        );
+    }
+
+    #[test]
+    fn no_record_is_nothing_to_use() {
+        assert_eq!(preferred_in(&[]), RommPreferredRecord::None);
+    }
+}

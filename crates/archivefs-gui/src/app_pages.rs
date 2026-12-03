@@ -282,12 +282,22 @@ pub(crate) fn show_pages(
                     }
                 }
                 let focused_archive = app.archive_context.focused.clone();
-                let metadata_is_stale = app
-                    .artwork_media
-                    .selected_game_metadata
-                    .as_ref()
-                    .map(|(path, _)| path)
-                    != focused_archive.as_ref();
+                // A library refresh can change the answer for the same game
+                // (it was verified since), so it asks again; the earlier
+                // answer stays drawn until the new one arrives.
+                let library_refreshed =
+                    app.artwork_media.game_metadata_library != app.snapshot_generation;
+                let metadata_is_stale = crate::game_metadata::needs_lookup(
+                    app.artwork_media
+                        .selected_game_metadata
+                        .as_ref()
+                        .map(|(path, _)| path),
+                    focused_archive.as_ref(),
+                    library_refreshed,
+                );
+                if library_refreshed && focused_archive.is_some() {
+                    app.artwork_media.game_metadata_library = app.snapshot_generation;
+                }
                 if metadata_is_stale
                     && let Some(path) = focused_archive.as_ref()
                     && app.artwork_media.game_metadata_worker_allowed
