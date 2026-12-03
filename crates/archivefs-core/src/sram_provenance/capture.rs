@@ -213,17 +213,8 @@ impl Prepared {
         command: &RetroArchCommand,
         cheats: Option<&CheatRunAttestation>,
     ) -> Result<Self, String> {
-        if OBSERVER.is_empty()
-            || command.selection.profile.profile_kind != ProfileKind::Native
-            || command.selection.profile.scope
-                != crate::emulator_environment::retroarch::ProfileScope::User
-            || command.selection.core_stem != "gambatte"
-            || !matches!(
-                command.selection.platform_id.as_str(),
-                "Game Boy" | "Game Boy Color"
-            )
-        {
-            return Err("Automatic SRAM observation is not supported for this launch".into());
+        if !observation_supported(command) {
+            return Err(UNSUPPORTED_LAUNCH.into());
         }
         if std::env::vars_os().any(|(k, v)| k.to_string_lossy().starts_with("LD_") && !v.is_empty())
         {
@@ -453,7 +444,7 @@ pub(crate) struct LaunchObservation {
     /// A Play with cheats launch (an attestation was given).
     attested: bool,
     /// Why an attested launch cannot be observed, shown to the person.
-    cheat_refusal: Option<String>,
+    cheat_refusal: Option<CheatTracking>,
 }
 /// The marker `compose_base_config` writes between the person's own settings
 /// and the launch's generated ones.
@@ -510,19 +501,26 @@ pub(super) fn launch_settings(
 /// The settings file's bytes through the descriptor held since its proof:
 /// one byte more than proved, so growth is seen; `object` bounded it.
 pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String> {
+    read_up_to(file, proved.stamp.size.min(MAX_FILE))
+}
+
+/// From the start of a held file, at most `limit + 1` bytes, so a file
+/// longer than `limit` is seen as longer.
+fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
-    let mut bytes = vec![0; proved.stamp.size.min(MAX_FILE) as usize + 1];
-    let mut n = 0;
-    loop {
+    let want = limit as usize + 1;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    while bytes.len() < want {
+        let room = (want - bytes.len()).min(chunk.len());
         let read = file
-            .read_at(&mut bytes[n..], n as u64)
+            .read_at(&mut chunk[..room], bytes.len() as u64)
             .map_err(|e| e.to_string())?;
-        n += read;
-        if read == 0 || n >= bytes.len() {
+        if read == 0 {
             break;
         }
+        bytes.extend_from_slice(&chunk[..read]);
     }
-    bytes.truncate(n);
     Ok(bytes)
 }
 
@@ -536,7 +534,14 @@ pub(super) fn unchanged_since_launch(
     launch: &[u8],
     home: Option<&Path>,
 ) -> Result<(), String> {
-    let now = read_held(file, proved)?;
+    // The whole file as it is now, not just the proved length: RetroArch's
+    // rewrite may be longer, and nothing past the old length may go unread.
+    let now = read_up_to(file, MAX_FILE)?;
+    if now.len() as u64 > MAX_FILE {
+        return Err(
+            "Launch settings grew past the size limit during the session; no new provenance".into(),
+        );
+    }
     if sha(&now) == proved.sha256 {
         return Ok(());
     }
@@ -715,17 +720,60 @@ pub(super) fn session_failure(cheat_run: bool, reason: String) -> String {
 /// the reason, which always says tracking could not be verified.
 pub(super) fn cheat_tracking(
     attested: bool,
-    refusal: Option<&str>,
+    refusal: Option<&CheatTracking>,
     observed: bool,
-) -> Option<Result<(), String>> {
+) -> Option<CheatTracking> {
     attested.then(|| match (refusal, observed) {
-        (Some(reason), _) => Err(reason.to_string()),
-        (None, true) => Ok(()),
-        (None, false) => Err(format!(
+        (Some(refused), _) => refused.clone(),
+        (None, true) => CheatTracking::Verified,
+        (None, false) => CheatTracking::Failed(format!(
             "{}the save observer could not be attached",
             super::CHEAT_TRACKING_UNVERIFIED
         )),
     })
+}
+
+/// Why observation does not apply to a launch at all, as opposed to failing.
+const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
+
+/// Whether save observation exists for this launch at all (owner scope):
+/// see [`observation_applies`]. Everything else is unsupported, not failed.
+#[must_use]
+pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
+    !OBSERVER.is_empty()
+        && observation_applies(
+            command.selection.profile.profile_kind,
+            command.selection.profile.scope,
+            &command.selection.core_stem,
+            &command.selection.platform_id,
+        )
+}
+
+/// Native RetroArch in the person's own profile, the Gambatte core, and an
+/// original Game Boy or Game Boy Color game: the only launches observed.
+#[must_use]
+pub(super) fn observation_applies(
+    kind: ProfileKind,
+    scope: crate::emulator_environment::retroarch::ProfileScope,
+    core_stem: &str,
+    platform_id: &str,
+) -> bool {
+    kind == ProfileKind::Native
+        && scope == crate::emulator_environment::retroarch::ProfileScope::User
+        && core_stem == "gambatte"
+        && matches!(platform_id, "Game Boy" | "Game Boy Color")
+}
+
+/// A Play with cheats launch's tracking outcome when it cannot be observed:
+/// where observation does not exist it is information (`Unsupported`); where
+/// it does, any reason is a failure.
+#[must_use]
+pub(crate) fn not_observed(supported: bool, reason: &str) -> CheatTracking {
+    if supported {
+        CheatTracking::Failed(format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED))
+    } else {
+        CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())
+    }
 }
 
 /// Prepares observation of a native RetroArch launch; `cheats` is a Play
@@ -743,11 +791,11 @@ pub(crate) fn prepare_attested(
             cheat_refusal: None,
         }),
         Err(reason) => {
-            let reason = match cheats {
-                Some(_) => format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED),
-                None => reason,
-            };
-            super::diagnostic(reason.clone());
+            let refusal = cheats.map(|_| not_observed(observation_supported(command), &reason));
+            super::diagnostic(match &refusal {
+                Some(CheatTracking::Failed(why) | CheatTracking::Unsupported(why)) => why.clone(),
+                _ => reason,
+            });
             let unobserved = if command.selection.profile.profile_kind == ProfileKind::Native {
                 let result = (|| -> Result<_, String> {
                     let store = store::Store::open(&catalogue_root()?, true)?;
@@ -762,7 +810,7 @@ pub(crate) fn prepare_attested(
                 observed: None,
                 unobserved,
                 attested: cheats.is_some(),
-                cheat_refusal: cheats.map(|_| reason),
+                cheat_refusal: refusal,
             })
         }
     }
@@ -777,12 +825,8 @@ pub(crate) fn prepare_attested(
         observed: None,
         unobserved: None,
         attested: cheats.is_some(),
-        cheat_refusal: cheats.map(|_| {
-            format!(
-                "{}not supported on this system",
-                super::CHEAT_TRACKING_UNVERIFIED
-            )
-        }),
+        cheat_refusal: cheats
+            .map(|_| CheatTracking::Unsupported(super::CHEAT_TRACKING_UNSUPPORTED.into())),
     })
 }
 impl LaunchObservation {
@@ -793,9 +837,9 @@ impl LaunchObservation {
         self,
         prepared: &PreparedProcessCommand,
         capture: process_spawn::OutputCapture,
-    ) -> std::io::Result<(WatchedProcess, Option<Result<(), String>>)> {
+    ) -> std::io::Result<(WatchedProcess, Option<CheatTracking>)> {
         let tracking =
-            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_deref(), observed);
+            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_ref(), observed);
         #[cfg(target_os = "linux")]
         {
             let tracking_refused = tracking(false);

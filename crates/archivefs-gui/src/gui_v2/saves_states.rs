@@ -1579,8 +1579,8 @@ mod tests {
         if let Some(sha) = verified_sha {
             archive.identity_report = Some(GameIdentityReport {
                 archive_path: archive.absolute_path.clone(),
-                platform: IdentityPlatform::Unknown,
-                format: IdentityImageFormat::Unknown,
+                platform: IdentityPlatform::GameBoy,
+                format: IdentityImageFormat::LooseCartridgeRom,
                 evidence: vec![IdentityEvidence {
                     kind: IdentityKind::LooseRomSha256,
                     status: IdentityStatus::Verified,

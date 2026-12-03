@@ -56,6 +56,8 @@ pub(crate) enum ReadinessAction {
     RecheckReadiness,
     ReviewDiscSet,
     OpenActivity,
+    /// A cheat launch was refused: start the same game with no cheats.
+    PlayWithoutCheats,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -129,6 +131,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) findings: Vec<Finding>,
     /// What happened the last time Play was pressed for this game.
     pub(crate) attempt: Option<Attempt>,
+    /// This game's last Play with cheats: cheats left out, and whether its
+    /// saves are tracked as made with cheats (owner 2026-12-03).
+    pub(crate) cheat_notes: Vec<crate::launch_readiness_page::CheatTrackingNote>,
     /// Play is ready and at least one other emulator could also be chosen
     /// for this game (the shared launch-choice gate, so a blocked or
     /// unavailable one never counts). The card then also offers "Choose
@@ -927,6 +932,7 @@ fn base(
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
         attempt: None,
+        cheat_notes: Vec::new(),
         other_emulator_choosable: false,
     }
 }
@@ -1099,6 +1105,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness => "Recheck readiness",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::OpenActivity => "Open Activity",
+        ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }
@@ -1236,6 +1243,9 @@ pub(crate) fn show(
         });
         for warning in summary.warnings.iter().take(2) {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        for note in &summary.cheat_notes {
+            note.show(ui);
         }
         if offers_retroarch_refresh(summary) && ui.small_button("Refresh RetroArch").clicked() {
             action = Some(ReadinessAction::RecheckReadiness);

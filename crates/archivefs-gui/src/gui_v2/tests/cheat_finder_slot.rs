@@ -584,6 +584,7 @@ fn probing_an_amiga_setup_file_is_refused_on_the_page() {
                     blind: false,
                     diagnostics: true,
                     kept_logs: Err("not used by this test".into()),
+                    progress: None,
                 })
             },
             || {},

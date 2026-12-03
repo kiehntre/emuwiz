@@ -753,6 +753,8 @@ pub mod classic_trainer_evidence;
 pub mod confirmed_folders;
 /// Re-points ES-DE gamelist entries at games EmuWiz moved.
 pub mod es_de_gamelist_relink;
+/// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
+pub mod es_de_media_follow;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
