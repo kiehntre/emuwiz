@@ -143,6 +143,29 @@ impl MockRetroArch {
         }
     }
 
+    /// Gambatte's Game Boy map for a cartridge with 32 KiB of cart RAM, in
+    /// its order (work RAM first): the cart RAM descriptor at 0xA000 runs
+    /// over work RAM, and a read is answered by the first descriptor holding
+    /// its start.
+    pub fn game_boy_big_cart_ram() -> Self {
+        let fill = |start: u32, len: u32, salt: u32| -> (u32, Vec<u8>) {
+            (
+                start,
+                (0..len).map(|j| ((start + j + salt) % 249) as u8).collect(),
+            )
+        };
+        let mut m = Self::spectrum();
+        m.descriptors = vec![
+            fill(0xC000, 0x1000, 0),
+            fill(0xD000, 0x1000, 0),
+            fill(0x8000, 0x2000, 0),
+            fill(0x0000, 0x4000, 0),
+            fill(0x4000, 0x4000, 0),
+            fill(0xA000, 0x8000, 7),
+        ];
+        m
+    }
+
     pub fn with_faults(mut self, faults: MockFaults) -> Self {
         self.faults = faults;
         self
