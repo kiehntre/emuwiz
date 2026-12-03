@@ -226,6 +226,7 @@ type ProgressCache = (
     std::time::Instant,
     usize,
     Vec<archivefs_core::launch::fsuae_disk_progress::ProgressConflict>,
+    Vec<archivefs_core::launch::fsuae_disk_progress::DamagedBackup>,
 );
 
 thread_local! {
@@ -242,26 +243,28 @@ pub(super) fn show_fsuae_disk_progress(
     let root = &request.states_root;
     let key = &request.fsuae.expected_game_key;
     let place = progress::progress_folder(root, key);
-    let (kept, conflicts) = PROGRESS.with(|cache| {
+    let (kept, conflicts, damaged) = PROGRESS.with(|cache| {
         if let Some(hit) = cache.borrow().as_ref()
             && hit.0 == place
             && hit.1.elapsed() < std::time::Duration::from_secs(2)
         {
-            return (hit.2, hit.3.clone());
+            return (hit.2, hit.3.clone(), hit.4.clone());
         }
         let value = (
             progress::kept_disks(root, key),
             progress::conflicts(root, key),
+            progress::damaged_backups(root, key),
         );
         *cache.borrow_mut() = Some((
             place.clone(),
             std::time::Instant::now(),
             value.0,
             value.1.clone(),
+            value.2.clone(),
         ));
         value
     });
-    if kept == 0 && conflicts.is_empty() {
+    if kept == 0 && conflicts.is_empty() && damaged.is_empty() {
         return;
     }
     let mut message = None;
@@ -292,11 +295,34 @@ pub(super) fn show_fsuae_disk_progress(
                 }
             }
         }
+        for backup in &damaged {
+            ui.label(
+                egui::RichText::new(format!(
+                    "A backup of this game's disk progress failed its check (damaged, or changed outside EmuWiz), so FS-UAE cannot start it: {}",
+                    backup.path.display()
+                ))
+                .strong(),
+            );
+            if ui
+                .button("Set the damaged backup aside and continue")
+                .on_hover_text(
+                    "Moves it, unchanged, into kept/damaged/ (never deleted), makes and checks a fresh backup of the current progress, then press Play again.",
+                )
+                .clicked()
+            {
+                message = Some(Some(
+                    match progress::set_aside_damaged_backup(root, key, &backup.name) {
+                        Ok(aside) => format!("Set aside at {}. Press Play again.", aside.display()),
+                        Err(error) => error,
+                    },
+                ));
+            }
+        }
     });
-    if let Some(error) = message {
+    if let Some(note) = message {
         PROGRESS.with(|cache| *cache.borrow_mut() = None);
-        if let Some(error) = error {
-            ui.label(error);
+        if let Some(note) = note {
+            ui.label(note);
         }
     }
 }

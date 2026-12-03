@@ -207,7 +207,11 @@ fn a_damaged_kept_copy_is_never_counted_as_a_backup() {
             _ => std::fs::create_dir(&kept).unwrap(),
         }
         let error = save_after_exit(&lab.root, KEY).unwrap_err();
-        assert!(error.contains("damaged"), "{damage}: {error}");
+        assert!(error.contains("failed its check"), "{damage}: {error}");
+        assert!(
+            error.contains(&kept.display().to_string()),
+            "{damage}: names the file"
+        );
         assert_eq!(
             std::fs::read(folder.join(DISK)).unwrap(),
             canonical,
@@ -242,4 +246,74 @@ fn a_conflict_is_never_offered_with_a_damaged_kept_copy() {
     assert!(conflicts(&lab.root, KEY).is_empty(), "nothing is offered");
     assert_eq!(lab.on_disk("3.1.66"), old);
     assert_eq!(lab.on_disk("3.2.0"), overlay("level 5 on the new one"));
+}
+
+/// A damaged backup blocks only until the person sets it aside: it is moved,
+/// as it is, into `kept/damaged/`, a fresh backup is made and verified, and
+/// the progress continues. Nothing is deleted.
+#[test]
+fn a_damaged_backup_set_aside_lets_the_game_continue() {
+    for damage in ["modified", "symlink", "directory"] {
+        let lab = Lab::new();
+        lab.launch("3.1.66").unwrap();
+        lab.play("3.1.66", "level 2");
+        save_after_exit(&lab.root, KEY).unwrap();
+        lab.play("3.1.66", "level 3");
+        let folder = progress_folder(&lab.root, KEY);
+        let canonical = std::fs::read(folder.join(DISK)).unwrap();
+        let sha = hex(&Sha256::digest(&canonical));
+        let kept = kept_path(&folder, DISK, &sha);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        match damage {
+            "modified" => std::fs::write(&kept, overlay("level 9")).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(lab.root.join("gone"), &kept).unwrap(),
+            _ => std::fs::create_dir(&kept).unwrap(),
+        }
+        assert!(lab.launch("3.1.66").is_err(), "{damage}");
+        let damaged = damaged_backups(&lab.root, KEY);
+        assert_eq!(damaged.len(), 1, "{damage}");
+        assert_eq!(damaged[0].path, kept);
+
+        let aside = set_aside_damaged_backup(&lab.root, KEY, &damaged[0].name).unwrap();
+        assert!(aside.starts_with(folder.join(KEPT).join(DAMAGED)));
+        let moved = std::fs::symlink_metadata(&aside).unwrap();
+        match damage {
+            "modified" => assert_eq!(std::fs::read(&aside).unwrap(), overlay("level 9")),
+            "symlink" => assert!(moved.file_type().is_symlink()),
+            _ => assert!(moved.is_dir()),
+        }
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            canonical,
+            "{damage}: fresh backup"
+        );
+        assert!(damaged_backups(&lab.root, KEY).is_empty(), "{damage}");
+        assert_eq!(
+            std::fs::read(folder.join(DISK)).unwrap(),
+            overlay("level 3"),
+            "{damage}: the newer progress continues"
+        );
+        lab.launch("3.2.0").unwrap();
+        assert_eq!(lab.on_disk("3.2.0"), overlay("level 3"), "{damage}");
+    }
+}
+
+/// Only a backup that really fails its check can be set aside.
+#[test]
+fn a_good_backup_is_never_set_aside() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    lab.play("3.1.66", "level 3");
+    save_after_exit(&lab.root, KEY).unwrap();
+    let kept = std::fs::read_dir(progress_folder(&lab.root, KEY).join(KEPT))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let name = kept.file_name().into_string().unwrap();
+    assert!(damaged_backups(&lab.root, KEY).is_empty());
+    assert!(set_aside_damaged_backup(&lab.root, KEY, &name).is_err());
+    assert!(kept.path().is_file(), "left where it was");
 }

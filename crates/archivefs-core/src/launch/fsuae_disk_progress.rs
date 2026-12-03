@@ -37,6 +37,8 @@ use super::fsuae_ipf_zip::{
 pub(crate) const PROGRESS_FOLDER: &str = "progress";
 const RECORD: &str = "sync.json";
 const KEPT: &str = "kept";
+/// Inside `kept/`: damaged backups the person set aside, never deleted.
+const DAMAGED: &str = "damaged";
 /// A larger overlay is not a floppy's.
 const MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024;
 /// The overlay formats FS-UAE writes (UAE extended ADF, MFM or sector).
@@ -118,6 +120,76 @@ pub fn kept_disks(states_root: &Path, game_key: &str) -> usize {
             .filter(|disk| disk.canonical.is_some())
             .count()
     })
+}
+
+/// A backup under `kept/` that no longer holds what its name records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedBackup {
+    /// The entry's name under `kept/`.
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Backups that fail their check: not a regular file, unreadable without
+/// following links, or whose SHA-256 does not start with the digest their
+/// name records. Read only.
+pub fn damaged_backups(states_root: &Path, game_key: &str) -> Vec<DamagedBackup> {
+    let kept = progress_folder(states_root, game_key).join(KEPT);
+    let Ok(entries) = std::fs::read_dir(&kept) else {
+        return Vec::new();
+    };
+    let mut damaged: Vec<DamagedBackup> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if name == DAMAGED {
+                return None;
+            }
+            let path = entry.path();
+            (!kept_entry_verifies(&path, &name)).then_some(DamagedBackup { name, path })
+        })
+        .collect();
+    damaged.sort_by(|a, b| a.name.cmp(&b.name));
+    damaged
+}
+
+/// Moves one damaged backup, as it is, into `kept/damaged/` under a name
+/// that never replaces anything, then makes and verifies the fresh backups
+/// the blocked replacement needed. Never deletes or overwrites anything.
+/// Returns where the damaged backup now is.
+pub fn set_aside_damaged_backup(
+    states_root: &Path,
+    game_key: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let folder = progress_folder(states_root, game_key);
+    let Some(backup) = damaged_backups(states_root, game_key)
+        .into_iter()
+        .find(|backup| backup.name == name)
+    else {
+        return Err(
+            "That backup is not damaged, or is no longer there; nothing was changed.".into(),
+        );
+    };
+    let aside = folder.join(KEPT).join(DAMAGED);
+    create_private_folder(&aside)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let target = aside.join(format!("{stamp}-{name}"));
+    rename_no_replace(&backup.path, &target).map_err(|error| {
+        format!(
+            "The damaged backup could not be set aside ({error}); it is still at {}. Nothing was changed.",
+            backup.path.display()
+        )
+    })?;
+    take_in(states_root, game_key).map_err(|error| {
+        format!(
+            "The damaged backup was set aside at {}, but the progress could not be backed up again: {error}",
+            target.display()
+        )
+    })?;
+    Ok(target)
 }
 
 /// The person's answer to a conflict: `sha256` becomes the canonical copy,
@@ -369,18 +441,64 @@ fn keep(folder: &Path, disk: &str, sha256: &str, bytes: &[u8]) -> Result<(), Str
             Ok(())
         } else {
             Err(format!(
-                "An earlier kept copy of the disk progress for {disk} is damaged or was changed outside EmuWiz, so EmuWiz cannot back up before replacing it; nothing was changed."
+                "A backup of the disk progress for {disk} failed its check (damaged, or changed outside EmuWiz): {}. EmuWiz will not replace the progress without a good backup, so nothing was changed. In Game details, choose \"Set the damaged backup aside and continue\", then press Play again.",
+                path.display()
             ))
         };
     }
     create_private_folder(&folder.join(KEPT))?;
     super::game_working_copy::create_whole(&path, bytes)
-        .map_err(|error| format!("A copy of the disk progress could not be kept: {error}"))
+        .map_err(|error| format!("A copy of the disk progress could not be kept: {error}"))?;
+    if kept_copy_verifies(&path, sha256) {
+        Ok(())
+    } else {
+        Err(format!(
+            "The new backup of the disk progress for {disk} did not read back correctly: {}; nothing was replaced.",
+            path.display()
+        ))
+    }
 }
 
 fn kept_copy_verifies(path: &Path, sha256: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
         && read_no_follow(path).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == sha256)
+}
+
+/// A `kept/` entry is named `<first 16 hex of its SHA-256>-<disk>`.
+fn kept_entry_verifies(path: &Path, name: &str) -> bool {
+    let Some((prefix, _)) = name.split_once('-') else {
+        return false;
+    };
+    prefix.len() == 16
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && read_no_follow(path).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)).starts_with(prefix))
+}
+
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are valid NUL-terminated paths for the duration of the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("setting a backup aside needs Linux"))
 }
 
 fn write_canonical(folder: &Path, disk: &str, bytes: &[u8]) -> Result<(), String> {
