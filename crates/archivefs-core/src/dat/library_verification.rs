@@ -679,6 +679,9 @@ fn preview_verification(
             // that catalogue's formats, so it can only be verified, never
             // recorded as a definitive negative.
             && !header_kind.is_some_and(|kind| extension_fits_kind(&path, kind))
+            // A CHD holds a Redump disc's tracks; the audit hashes each one as
+            // Redump hashed its `.bin` (see `dat::chd_track_audit`).
+            && !(ext(&path) == "chd" && parsed.source.ecosystem == DatEcosystem::Redump)
         {
             Some(NOT_IN_CATALOGUE_FORMATS)
         } else {

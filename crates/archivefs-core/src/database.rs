@@ -99,6 +99,9 @@ mod amiga_adf_identity;
 #[path = "database/amiga_adf_identity_tests.rs"]
 mod amiga_adf_identity_tests;
 #[cfg(test)]
+#[path = "database/chd_redump_tests.rs"]
+mod chd_redump_tests;
+#[cfg(test)]
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
@@ -23272,6 +23275,9 @@ echo "$out"
             assert!(strong("SHA-256") && strong("SHA-1") && strong("SHA-256/SHA-1"));
             assert!(!strong("MD5") && !strong("SHA-1/MD5") && !strong("SHA-256/SHA-1/MD5"));
             assert!(!strong("CRC32") && !strong("CRC32+size") && !strong(""));
+            // A CHD's per-track label, alone only.
+            assert!(strong("track-sha1"));
+            assert!(!strong("track-sha1/MD5") && !strong("SHA-1/track-sha1"));
         }
 
         #[test]
