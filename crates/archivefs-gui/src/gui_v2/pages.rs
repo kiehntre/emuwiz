@@ -728,6 +728,7 @@ impl App {
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
+                        Route::FolderSystems => self.folder_systems_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -877,7 +878,9 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
+            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
+                GuidancePage::CheckGames
+            }
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
@@ -2090,9 +2093,24 @@ impl App {
 
     /// The existing platform-first Check My Games flow, opened on `platform`.
     fn platform_check(&mut self, ui: &mut egui::Ui, platform: &str) {
-        if ui.button("‹ Back to Check Games").clicked() {
+        // The link shares the Back button's row, which is as tall already.
+        let (back, folders) = ui
+            .horizontal(|ui| {
+                let back = ui.button("‹ Back to Check Games").clicked();
+                let folders = ui
+                    .link("Folder systems…")
+                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
+                    .clicked();
+                (back, folders)
+            })
+            .inner;
+        if back {
             self.check_platform = Some(platform.to_string());
             self.go(Route::Section(Section::Check));
+        }
+        if folders {
+            self.open_folder_systems(None);
+            return;
         }
         let workflows = self
             .native_workflows
@@ -3765,14 +3783,19 @@ impl App {
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(&game, game.dat_exact.is_some());
-        if let Some(route) = workflows.show_launch(
+        let route = workflows.show_launch(
             ui,
             game_id,
             &game.archive.absolute_path,
             game.archive.identity_report.as_ref(),
             &mut self.activity,
-        ) {
+        );
+        let folder_confirm = workflows.take_folder_confirm();
+        if let Some(route) = route {
             self.go(route);
+        }
+        if let Some(wanted) = folder_confirm {
+            self.open_folder_systems(Some(wanted));
         }
     }
 

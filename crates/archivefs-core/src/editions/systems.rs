@@ -1,0 +1,1202 @@
+//! One game across systems: groups One per Game's games on different systems
+//! that are the same game.
+//!
+//! A layer above One per Game, never beside it. Each member is a One per Game
+//! game on one system (a [`Work`] with its editions) or a file One per Game
+//! shows on its own, so every system, release, region and edition stays one
+//! click away and keeps its own edition choice.
+//!
+//! # Evidence, never proof
+//!
+//! A shared IGDB id from RomM is a reason to *suggest* a group. Nothing is
+//! grouped until the person confirms it (one at a time, or a reviewed batch
+//! with one Undo). A confirmed group is a choice the person made: it never
+//! feeds verification, naming, duplicate or repair decisions, and writes no
+//! identity. Known conflicts are never suggested.
+//!
+//! Choices live in One per Game's own preferences file
+//! ([`super::preferences`]), under their own keys. A RomM refresh can only add
+//! suggestions; confirmed groups, ungrouped games and removed members stay as
+//! the person left them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{EditionIndex, FileEvidence, WorkRef};
+use crate::identity_source::cache::IdentityCache;
+use crate::identity_source::model::ExternalVerification;
+
+/// How RomM tied a library file to its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RommMatch {
+    /// RomM's hash and EmuWiz's own hash of the file agree.
+    HashConfirmed,
+    /// Path, size and system agree; contents were not compared.
+    PathAndSize,
+    /// Path, title and system agree; nothing else was compared.
+    PathOnly,
+}
+
+/// What RomM says about one library file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RommFile {
+    pub igdb: Option<String>,
+    pub matched: RommMatch,
+    /// RomM's record contradicts EmuWiz, or two records disagree.
+    pub conflict: bool,
+    pub title: Option<String>,
+    pub release_year: Option<u16>,
+}
+
+/// RomM evidence for library files, by library file id. Reads the cache only;
+/// no network. Records RomM could not tie to a file here are left out.
+pub fn romm_files(cache: &IdentityCache, games: &HashMap<PathBuf, i64>) -> HashMap<i64, RommFile> {
+    let mut out: HashMap<i64, RommFile> = HashMap::new();
+    for record in &cache.records {
+        let Some(game) = record
+            .archivefs_path
+            .as_ref()
+            .and_then(|path| games.get(path))
+        else {
+            continue;
+        };
+        let matched = match record.verification {
+            ExternalVerification::ConfirmedExternal => RommMatch::HashConfirmed,
+            ExternalVerification::StrongExternal => RommMatch::PathAndSize,
+            ExternalVerification::ProbableExternal => RommMatch::PathOnly,
+            ExternalVerification::Ambiguous => RommMatch::PathOnly,
+            ExternalVerification::Unmatched | ExternalVerification::Stale => continue,
+        };
+        let conflict =
+            record.verification == ExternalVerification::Ambiguous || !record.conflicts.is_empty();
+        let igdb = record
+            .metadata_provider_ids
+            .iter()
+            .find(|id| id.provider == "igdb" && !id.id.trim().is_empty())
+            .map(|id| id.id.trim().to_string());
+        let file = RommFile {
+            igdb,
+            matched,
+            conflict,
+            title: record.title.clone(),
+            release_year: record.release_year,
+        };
+        match out.get_mut(game) {
+            None => {
+                out.insert(*game, file);
+            }
+            Some(seen) => {
+                // Two records for one file must agree.
+                if seen.igdb != file.igdb {
+                    seen.conflict = true;
+                }
+                seen.conflict |= file.conflict;
+                seen.matched = seen.matched.min(file.matched);
+            }
+        }
+    }
+    out
+}
+
+/// A library file, as grouping needs it.
+#[derive(Debug, Clone)]
+pub struct SystemFile {
+    pub id: i64,
+    pub platform: Option<String>,
+    pub title: String,
+    /// Verified against a catalogue (content checked).
+    pub verified: bool,
+    /// Checked content (sha1) where verified.
+    pub content: Vec<String>,
+}
+
+/// One member: a One per Game game, or a file shown on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Entry {
+    Work(usize),
+    File(i64),
+}
+
+/// How a suggestion is backed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// Every member has a file whose content was checked: verified against a
+    /// catalogue, or hash-confirmed by RomM.
+    Strong,
+    /// At least one member was tied to RomM by path only.
+    Likely,
+    /// Put together by the person.
+    Manual,
+}
+
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strong => "Strong: every system's file was checked",
+            Self::Likely => "Likely: RomM matched at least one file by name or path only",
+            Self::Manual => "Grouped by you",
+        }
+    }
+}
+
+/// How a member relates to the others, where release years say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// The earliest release of the group.
+    Earliest,
+    /// Released later than the earliest.
+    Later,
+}
+
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub entry: Entry,
+    pub platform: String,
+    /// The file the row shows for this member now.
+    pub lead: i64,
+    pub title: String,
+    pub release_year: Option<u16>,
+    pub release: Option<Release>,
+    /// Its content was checked (catalogue or RomM hash).
+    pub checked: bool,
+}
+
+/// Why a group's first system is first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preferred {
+    /// The person chose it for this game.
+    Chosen,
+    /// First in the person's order of systems.
+    YourOrder,
+    /// Neither: the checked member, then the earliest release, then by name.
+    Automatic,
+}
+
+impl Preferred {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chosen => "your choice for this game",
+            Self::YourOrder => "first in your order of systems",
+            Self::Automatic => "chosen automatically",
+        }
+    }
+}
+
+/// A confirmed group as it is now.
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub saved: SavedGroup,
+    pub title: String,
+    /// Preferred first.
+    pub members: Vec<Member>,
+    pub preferred: Preferred,
+    /// Saved members not in the library now (kept, never forgotten).
+    pub absent: usize,
+}
+
+/// A group the person has not confirmed.
+#[derive(Debug, Clone)]
+pub struct Suggestion {
+    pub igdb: String,
+    pub title: String,
+    pub tier: Tier,
+    pub members: Vec<Member>,
+    /// Adds these members to this confirmed group (RomM found more).
+    pub extends: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Blocked {
+    pub title: String,
+    pub reason: &'static str,
+    pub platforms: Vec<String>,
+}
+
+pub const CONFLICT: &str = "RomM's identification of one of these files conflicts with EmuWiz";
+pub const SAME_TITLE: &str = "Different games with the same title (RomM gives different IGDB ids)";
+pub const SPLIT_ENTRY: &str = "One system's versions of this game carry different IGDB ids";
+pub const AMBIGUOUS: &str =
+    "Several unchecked files on one system carry this IGDB id; check them to group them";
+
+/// What the person decided, as saved.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Decisions {
+    #[serde(default)]
+    pub groups: Vec<SavedGroup>,
+    #[serde(default)]
+    pub rejections: Vec<Rejection>,
+    #[serde(default)]
+    pub batches: Vec<Batch>,
+    /// Systems in the order the person prefers them (others after).
+    #[serde(default)]
+    pub preferred_systems: Vec<String>,
+    /// Fields a later EmuWiz wrote, kept as they are.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRef {
+    pub platform: String,
+    /// The One per Game game, where the member is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkRef>,
+    /// Checked contents of its files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igdb: Option<String>,
+    pub title: String,
+    /// Added to the group by this batch (so its Undo takes it out again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedGroup {
+    pub id: String,
+    pub title: String,
+    pub members: Vec<MemberRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igdb: Option<String>,
+    pub tier: Tier,
+    /// The person's system for this game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    /// Fields a later EmuWiz wrote, kept as they are.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Games the person separated (Ungroup) or a system they said is not this
+/// game. Not suggested again while it is saved; never automatic, and
+/// reversible: Undo puts the group back as it was, "Suggest again" only
+/// forgets the decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejection {
+    /// Empty in files from before decisions could be undone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub igdb: String,
+    /// Other IGDB ids the separated group's members had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_igdbs: Vec<String>,
+    /// Empty: no group for this IGDB id. Otherwise only these members are
+    /// kept out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberRef>,
+    /// The group as it was before, so Undo restores it exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<SavedGroup>,
+    /// For a system taken out of a group that still exists: that group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_group: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+impl Rejection {
+    fn names(&self, igdb: &str) -> bool {
+        self.igdb == igdb || self.other_igdbs.iter().any(|other| other == igdb)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: String,
+    pub created_at: String,
+    pub groups: usize,
+    pub members_added: usize,
+    pub included_likely: bool,
+}
+
+/// Groups, suggestions and what was kept apart.
+#[derive(Debug, Clone, Default)]
+pub struct SystemsView {
+    pub groups: Vec<Group>,
+    pub suggestions: Vec<Suggestion>,
+    pub blocked: Vec<Blocked>,
+    /// Saved choices that could not be applied, and why.
+    pub problems: Vec<String>,
+    /// What the person separated, newest first, for Undo or Suggest again.
+    pub separated: Vec<Separated>,
+    by_entry: HashMap<Entry, usize>,
+}
+
+/// An Ungroup or "Not this game" as it applies now.
+#[derive(Debug, Clone)]
+pub struct Separated {
+    /// The saved decision's id; empty for an older EmuWiz's decision.
+    pub id: String,
+    pub igdb: String,
+    pub title: String,
+    pub platforms: Vec<String>,
+    /// The library entries it keeps apart now.
+    pub entries: Vec<Entry>,
+    /// Undo can put the group back (else only Suggest again).
+    pub can_undo: bool,
+    pub created_at: String,
+}
+
+impl SystemsView {
+    /// The confirmed group a member belongs to.
+    pub fn group_of(&self, entry: Entry) -> Option<&Group> {
+        self.by_entry.get(&entry).map(|at| &self.groups[*at])
+    }
+
+    pub fn group_index(&self, entry: Entry) -> Option<usize> {
+        self.by_entry.get(&entry).copied()
+    }
+
+    pub fn count(&self, tier: Tier) -> usize {
+        self.suggestions.iter().filter(|s| s.tier == tier).count()
+    }
+}
+
+/// The member a file belongs to.
+pub fn entry_of(index: &EditionIndex, game: i64) -> Entry {
+    index
+        .work_index(game)
+        .map_or(Entry::File(game), Entry::Work)
+}
+
+struct Facts {
+    platform: String,
+    lead: i64,
+    title: String,
+    igdbs: BTreeSet<String>,
+    conflict: bool,
+    checked: bool,
+    release_year: Option<u16>,
+    work: Option<WorkRef>,
+    content: Vec<String>,
+}
+
+fn facts(
+    index: &EditionIndex,
+    files: &HashMap<i64, &SystemFile>,
+    romm: &HashMap<i64, RommFile>,
+) -> BTreeMap<Entry, Facts> {
+    let mut out: BTreeMap<Entry, Facts> = BTreeMap::new();
+    for file in files.values() {
+        let entry = entry_of(index, file.id);
+        let (platform, title, lead, work, content) = match entry {
+            Entry::Work(at) => {
+                let work = &index.works[at];
+                let shown = work.shown();
+                let lead = shown
+                    .first()
+                    .map(|edition| work.editions[*edition].first_game())
+                    .unwrap_or(file.id);
+                let content = work
+                    .editions
+                    .iter()
+                    .flat_map(|edition| edition.content.iter().cloned())
+                    .collect();
+                (
+                    work.platform.clone(),
+                    work.title.clone(),
+                    lead,
+                    work.work_ref.clone(),
+                    content,
+                )
+            }
+            Entry::File(id) => match &file.platform {
+                Some(platform) => (
+                    platform.clone(),
+                    file.title.clone(),
+                    id,
+                    None,
+                    file.content.clone(),
+                ),
+                None => continue,
+            },
+        };
+        let facts = out.entry(entry).or_insert_with(|| Facts {
+            platform,
+            lead,
+            title,
+            igdbs: BTreeSet::new(),
+            conflict: false,
+            checked: false,
+            release_year: None,
+            work,
+            content,
+        });
+        let verified = match entry {
+            Entry::Work(at) => index.works[at]
+                .editions
+                .iter()
+                .flat_map(|edition| &edition.files)
+                .any(|f| f.game == file.id && f.evidence == FileEvidence::Verified),
+            Entry::File(_) => file.verified,
+        } || file.verified;
+        let Some(evidence) = romm.get(&file.id) else {
+            continue;
+        };
+        // A conflict counts for the whole member, whether or not this record
+        // carries an IGDB id: a known conflict is never suggested around.
+        facts.conflict |= evidence.conflict;
+        let Some(igdb) = &evidence.igdb else {
+            continue;
+        };
+        facts.igdbs.insert(igdb.clone());
+        facts.checked |= verified || evidence.matched == RommMatch::HashConfirmed;
+        facts.release_year = match (facts.release_year, evidence.release_year) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    out
+}
+
+fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberRef {
+    MemberRef {
+        platform: facts.platform.clone(),
+        work: facts.work.clone(),
+        content: facts.content.clone(),
+        igdb: igdb.map(str::to_string),
+        title: facts.title.clone(),
+        batch: batch.map(str::to_string),
+    }
+}
+
+/// The entry a saved member names now: its One per Game game, else a file
+/// with its checked content, else the one entry on its system with its IGDB
+/// id.
+fn resolve(saved: &MemberRef, all: &BTreeMap<Entry, Facts>) -> Option<Entry> {
+    if let Some(work) = &saved.work
+        && let Some((entry, _)) = all
+            .iter()
+            .find(|(_, f)| f.work.as_ref().is_some_and(|w| w.same_work(work)))
+    {
+        return Some(*entry);
+    }
+    if let Some(first) = saved.content.first()
+        && let Some((entry, _)) = all
+            .iter()
+            .find(|(_, f)| f.platform == saved.platform && f.content.contains(first))
+    {
+        return Some(*entry);
+    }
+    let igdb = saved.igdb.as_ref()?;
+    let mut found = all
+        .iter()
+        .filter(|(_, f)| f.platform == saved.platform && f.igdbs.contains(igdb));
+    let (entry, _) = found.next()?;
+    found.next().is_none().then_some(*entry)
+}
+
+fn rejected(
+    rejections: &[Rejection],
+    igdb: &str,
+    entry: Entry,
+    all: &BTreeMap<Entry, Facts>,
+) -> bool {
+    rejections.iter().any(|rejection| {
+        rejection.names(igdb)
+            && (rejection.members.is_empty()
+                || rejection
+                    .members
+                    .iter()
+                    .any(|saved| resolve(saved, all) == Some(entry)))
+    })
+}
+
+fn normal_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in title.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => out.extend(c.to_lowercase()),
+            _ if depth == 0 && !out.ends_with(' ') && !out.is_empty() => out.push(' '),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn label_releases(members: &mut [Member]) {
+    let years: Vec<u16> = members.iter().filter_map(|m| m.release_year).collect();
+    let Some(earliest) = years.iter().min().copied() else {
+        return;
+    };
+    // Only when years differ and one year is clearly first.
+    if years.iter().all(|y| *y == earliest) || years.iter().filter(|y| **y == earliest).count() > 1
+    {
+        return;
+    }
+    for member in members {
+        member.release = member.release_year.map(|y| {
+            if y == earliest {
+                Release::Earliest
+            } else {
+                Release::Later
+            }
+        });
+    }
+}
+
+fn order(members: &mut [Member], saved: Option<&str>, systems: &[String]) -> Preferred {
+    let automatic = |a: &Member, b: &Member| {
+        b.checked
+            .cmp(&a.checked)
+            .then(
+                a.release_year
+                    .unwrap_or(u16::MAX)
+                    .cmp(&b.release_year.unwrap_or(u16::MAX)),
+            )
+            .then(a.platform.cmp(&b.platform))
+            .then(a.entry.cmp(&b.entry))
+    };
+    let rank = |m: &Member| {
+        systems
+            .iter()
+            .position(|s| *s == m.platform)
+            .unwrap_or(usize::MAX)
+    };
+    members.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| automatic(a, b)));
+    let your_order = members.first().is_some_and(|m| rank(m) != usize::MAX);
+    if let Some(chosen) = saved
+        && let Some(at) = members.iter().position(|m| m.platform == chosen)
+    {
+        members[..=at].rotate_right(1);
+        return Preferred::Chosen;
+    }
+    if your_order {
+        Preferred::YourOrder
+    } else {
+        Preferred::Automatic
+    }
+}
+
+fn member(entry: Entry, f: &Facts) -> Member {
+    Member {
+        entry,
+        platform: f.platform.clone(),
+        lead: f.lead,
+        title: f.title.clone(),
+        release_year: f.release_year,
+        release: None,
+        checked: f.checked,
+    }
+}
+
+/// Builds the view: confirmed groups as they are now, then suggestions from
+/// RomM's IGDB ids that the person has not decided on, then what was kept
+/// apart and why.
+pub fn build(
+    index: &EditionIndex,
+    files: &[SystemFile],
+    romm: &HashMap<i64, RommFile>,
+    decisions: &Decisions,
+) -> SystemsView {
+    let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+    let all = facts(index, &by_id, romm);
+    let mut view = SystemsView::default();
+
+    // Confirmed groups first: a member stays in the first group naming it.
+    let mut taken: HashMap<Entry, usize> = HashMap::new();
+    for saved in &decisions.groups {
+        let mut members = Vec::new();
+        let mut absent = 0;
+        for reference in &saved.members {
+            match resolve(reference, &all) {
+                Some(entry) if !taken.contains_key(&entry) => {
+                    members.push(member(entry, &all[&entry]))
+                }
+                Some(_) => view.problems.push(format!(
+                    "{} on {} is in two groups; shown in the first",
+                    reference.title, reference.platform
+                )),
+                None => absent += 1,
+            }
+        }
+        if members.is_empty() {
+            view.problems.push(format!(
+                "None of the systems grouped as {} are in the library now; the group is kept",
+                saved.title
+            ));
+            continue;
+        }
+        label_releases(&mut members);
+        let preferred = order(
+            &mut members,
+            saved.preferred.as_deref(),
+            &decisions.preferred_systems,
+        );
+        let at = view.groups.len();
+        for m in &members {
+            taken.insert(m.entry, at);
+        }
+        view.groups.push(Group {
+            title: saved.title.clone(),
+            saved: saved.clone(),
+            members,
+            preferred,
+            absent,
+        });
+    }
+    view.by_entry = taken.clone();
+
+    // Suggestions by IGDB id.
+    let mut by_igdb: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
+    for (entry, f) in &all {
+        if f.igdbs.len() > 1 {
+            view.blocked.push(Blocked {
+                title: f.title.clone(),
+                reason: SPLIT_ENTRY,
+                platforms: vec![f.platform.clone()],
+            });
+            continue;
+        }
+        if let Some(igdb) = f.igdbs.first() {
+            by_igdb.entry(igdb.as_str()).or_default().push(*entry);
+        }
+    }
+    for (igdb, entries) in &by_igdb {
+        let platforms: BTreeSet<&str> = entries.iter().map(|e| all[e].platform.as_str()).collect();
+        let in_group: Option<usize> = entries.iter().find_map(|e| taken.get(e).copied());
+        if in_group.is_none() && platforms.len() < 2 {
+            continue;
+        }
+        if entries.iter().any(|e| all[e].conflict) {
+            if platforms.len() >= 2 && in_group.is_none() {
+                view.blocked.push(Blocked {
+                    title: all[&entries[0]].title.clone(),
+                    reason: CONFLICT,
+                    platforms: platforms.iter().map(|p| p.to_string()).collect(),
+                });
+            }
+            continue;
+        }
+        let (fresh, ambiguous): (Vec<Entry>, Vec<Entry>) = entries
+            .iter()
+            .copied()
+            .filter(|e| !taken.contains_key(e))
+            .filter(|e| !rejected(&decisions.rejections, igdb, *e, &all))
+            // Only what a saved group can find again: a member known only by
+            // its IGDB id must be the one entry on its system with that id.
+            .partition(|e| resolve(&member_ref(&all[e], Some(igdb), None), &all) == Some(*e));
+        if !ambiguous.is_empty() {
+            let mut platforms: Vec<String> =
+                ambiguous.iter().map(|e| all[e].platform.clone()).collect();
+            platforms.dedup();
+            view.blocked.push(Blocked {
+                title: all[&ambiguous[0]].title.clone(),
+                reason: AMBIGUOUS,
+                platforms,
+            });
+        }
+        let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
+        let checked = |m: &Member| m.checked;
+        match in_group {
+            // RomM found more systems for a confirmed group.
+            Some(group) => {
+                let have: BTreeSet<&str> = view.groups[group]
+                    .members
+                    .iter()
+                    .map(|m| m.platform.as_str())
+                    .collect();
+                members.retain(|m| !have.contains(m.platform.as_str()));
+                if members.is_empty() {
+                    continue;
+                }
+                let tier = if members.iter().all(checked)
+                    && view.groups[group].members.iter().all(checked)
+                {
+                    Tier::Strong
+                } else {
+                    Tier::Likely
+                };
+                label_releases(&mut members);
+                view.suggestions.push(Suggestion {
+                    igdb: igdb.to_string(),
+                    title: view.groups[group].title.clone(),
+                    tier,
+                    members,
+                    extends: Some(view.groups[group].saved.id.clone()),
+                });
+            }
+            None => {
+                let systems: BTreeSet<&str> = members.iter().map(|m| m.platform.as_str()).collect();
+                if systems.len() < 2 {
+                    continue;
+                }
+                let tier = if members.iter().all(checked) {
+                    Tier::Strong
+                } else {
+                    Tier::Likely
+                };
+                label_releases(&mut members);
+                order(&mut members, None, &decisions.preferred_systems);
+                view.suggestions.push(Suggestion {
+                    igdb: igdb.to_string(),
+                    title: members[0].title.clone(),
+                    tier,
+                    members,
+                    extends: None,
+                });
+            }
+        }
+    }
+
+    // Same title, different games: said once, never grouped.
+    let mut titles: BTreeMap<String, (BTreeSet<&str>, BTreeSet<String>, String)> = BTreeMap::new();
+    for f in all.values() {
+        if let Some(igdb) = f.igdbs.first() {
+            let key = normal_title(&f.title);
+            if key.is_empty() {
+                continue;
+            }
+            let slot = titles
+                .entry(key)
+                .or_insert_with(|| (BTreeSet::new(), BTreeSet::new(), f.title.clone()));
+            slot.0.insert(igdb.as_str());
+            slot.1.insert(f.platform.clone());
+        }
+    }
+    for (_, (igdbs, platforms, title)) in titles {
+        if igdbs.len() > 1 {
+            view.blocked.push(Blocked {
+                title,
+                reason: SAME_TITLE,
+                platforms: platforms.into_iter().collect(),
+            });
+        }
+    }
+    view.suggestions
+        .sort_by(|a, b| a.tier.cmp(&b.tier).then(a.title.cmp(&b.title)));
+    for rejection in decisions.rejections.iter().rev() {
+        let members: Vec<&MemberRef> = match &rejection.group {
+            Some(group) => group.members.iter().collect(),
+            None => rejection.members.iter().collect(),
+        };
+        let entries: Vec<Entry> = if members.is_empty() {
+            // An older decision about a whole IGDB id: every entry with it.
+            all.iter()
+                .filter(|(_, f)| f.igdbs.iter().any(|igdb| rejection.names(igdb)))
+                .map(|(entry, _)| *entry)
+                .collect()
+        } else {
+            members.iter().filter_map(|m| resolve(m, &all)).collect()
+        };
+        let title = rejection
+            .group
+            .as_ref()
+            .map(|g| g.title.clone())
+            .or_else(|| members.first().map(|m| m.title.clone()))
+            .or_else(|| entries.first().map(|e| all[e].title.clone()))
+            .unwrap_or_else(|| format!("IGDB game {}", rejection.igdb));
+        let mut platforms: Vec<String> = members.iter().map(|m| m.platform.clone()).collect();
+        if platforms.is_empty() {
+            platforms = entries.iter().map(|e| all[e].platform.clone()).collect();
+        }
+        platforms.sort();
+        platforms.dedup();
+        view.separated.push(Separated {
+            id: rejection.id.clone(),
+            igdb: rejection.igdb.clone(),
+            title,
+            platforms,
+            entries,
+            can_undo: !rejection.id.is_empty()
+                && (rejection.group.is_some() || rejection.from_group.is_some()),
+            created_at: rejection.created_at.clone(),
+        });
+    }
+    view
+}
+
+/// The saved form of a suggestion, to confirm it.
+pub fn to_saved(
+    suggestion: &Suggestion,
+    index: &EditionIndex,
+    files: &[SystemFile],
+    romm: &HashMap<i64, RommFile>,
+    batch: Option<&str>,
+) -> Vec<MemberRef> {
+    let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+    let all = facts(index, &by_id, romm);
+    suggestion
+        .members
+        .iter()
+        .filter_map(|m| all.get(&m.entry))
+        .map(|f| member_ref(f, Some(&suggestion.igdb), batch))
+        .collect()
+}
+
+/// The saved form of a member, for a group the person makes or edits.
+pub fn member_to_saved(
+    entry: Entry,
+    index: &EditionIndex,
+    files: &[SystemFile],
+    romm: &HashMap<i64, RommFile>,
+) -> Option<MemberRef> {
+    let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+    let all = facts(index, &by_id, romm);
+    let f = all.get(&entry)?;
+    Some(member_ref(f, f.igdbs.first().map(String::as_str), None))
+}
+
+/// A group to save: a confirmed suggestion, or one the person made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGroup {
+    pub title: String,
+    pub igdb: Option<String>,
+    pub tier: Tier,
+    pub members: Vec<MemberRef>,
+    /// Adds the members to this confirmed group instead.
+    pub extends: Option<String>,
+}
+
+impl NewGroup {
+    /// A suggestion as it would be saved.
+    pub fn from_suggestion(
+        suggestion: &Suggestion,
+        index: &EditionIndex,
+        files: &[SystemFile],
+        romm: &HashMap<i64, RommFile>,
+    ) -> Self {
+        Self {
+            title: suggestion.title.clone(),
+            igdb: Some(suggestion.igdb.clone()),
+            tier: suggestion.tier,
+            members: to_saved(suggestion, index, files, romm, None),
+            extends: suggestion.extends.clone(),
+        }
+    }
+}
+
+/// The suggestions a reviewed batch confirms. "Likely" ones only when the
+/// person turned that option on; known conflicts are never suggestions.
+pub fn batch_candidates(view: &SystemsView, include_likely: bool) -> Vec<&Suggestion> {
+    view.suggestions
+        .iter()
+        .filter(|suggestion| match suggestion.tier {
+            Tier::Strong => true,
+            Tier::Likely => include_likely,
+            Tier::Manual => false,
+        })
+        .collect()
+}
+
+fn same_member(left: &MemberRef, right: &MemberRef) -> bool {
+    left.platform == right.platform
+        && match (&left.work, &right.work) {
+            (Some(left), Some(right)) => left.same_work(right),
+            (None, None) => match (left.content.first(), right.content.first()) {
+                (Some(first), _) => right.content.contains(first),
+                (None, None) => left.igdb.is_some() && left.igdb == right.igdb,
+                (None, Some(_)) => false,
+            },
+            _ => false,
+        }
+}
+
+fn find_group<'a>(decisions: &'a mut Decisions, id: &str) -> Result<&'a mut SavedGroup, String> {
+    decisions
+        .groups
+        .iter_mut()
+        .find(|group| group.id == id)
+        .ok_or_else(|| {
+            "This group is no longer saved; it may have been changed in another window.".into()
+        })
+}
+
+/// Confirms groups. More than one, or `as_batch`, is one batch: one Undo
+/// takes all of it out again. Returns the saved choices; the batch, when
+/// there is one, is the last in [`Decisions::batches`].
+pub fn confirm_at(
+    path: &Path,
+    groups: &[NewGroup],
+    as_batch: bool,
+) -> Result<super::preferences::Saved, String> {
+    if groups.is_empty() {
+        return super::preferences::load_at(path);
+    }
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        let now = crate::database::now_utc_string();
+        let batch = (as_batch || groups.len() > 1).then(|| format!("batch-{generation}"));
+        let mut added = 0;
+        for (at, new) in groups.iter().enumerate() {
+            if new.members.len() < 2 && new.extends.is_none() {
+                return Err(format!(
+                    "{} needs at least two systems to group.",
+                    new.title
+                ));
+            }
+            let members: Vec<MemberRef> = new
+                .members
+                .iter()
+                .cloned()
+                .map(|mut member| {
+                    member.batch = batch.clone();
+                    member
+                })
+                .collect();
+            // A member stays in one group only.
+            if let Some(clash) = members.iter().find(|member| {
+                decisions
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.members)
+                    .any(|saved| same_member(saved, member))
+            }) {
+                return Err(format!(
+                    "{} on {} is already in a group.",
+                    clash.title, clash.platform
+                ));
+            }
+            added += members.len();
+            match &new.extends {
+                Some(id) => find_group(decisions, id)?.members.extend(members),
+                None => decisions.groups.push(SavedGroup {
+                    id: format!("group-{generation}-{at}"),
+                    title: new.title.clone(),
+                    members,
+                    igdb: new.igdb.clone(),
+                    tier: new.tier,
+                    preferred: None,
+                    batch: batch.clone(),
+                    created_at: now.clone(),
+                    other: Default::default(),
+                }),
+            }
+        }
+        if let Some(id) = batch {
+            decisions.batches.push(Batch {
+                id,
+                created_at: now,
+                groups: groups.len(),
+                members_added: added,
+                included_likely: groups.iter().any(|group| group.tier == Tier::Likely),
+            });
+        }
+        Ok(())
+    })
+}
+
+/// Ungroups a game: its systems show separately again, and are not
+/// suggested as one game again until the person undoes it or asks for
+/// suggestions again ([`undo_separation_at`], [`suggest_again_at`]).
+pub fn ungroup_at(path: &Path, group: &str) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        let removed = find_group(decisions, group)?.clone();
+        decisions.groups.retain(|saved| saved.id != group);
+        let mut igdbs: Vec<String> = removed
+            .igdb
+            .iter()
+            .cloned()
+            .chain(removed.members.iter().filter_map(|m| m.igdb.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let Some(first) = removed.igdb.clone() {
+            igdbs.retain(|igdb| *igdb != first);
+            igdbs.insert(0, first);
+        }
+        let Some((igdb, others)) = igdbs.split_first() else {
+            // A group without an id is never suggested again by itself.
+            return Ok(());
+        };
+        decisions.rejections.push(Rejection {
+            id: format!("separated-{generation}"),
+            igdb: igdb.clone(),
+            other_igdbs: others.to_vec(),
+            members: Vec::new(),
+            group: Some(removed),
+            from_group: None,
+            created_at: crate::database::now_utc_string(),
+        });
+        Ok(())
+    })
+}
+
+/// Takes one system out of a group; it is not suggested for that game again
+/// until the person undoes it or asks for suggestions again. A group left
+/// with one system is ungrouped (and Undo brings it back whole).
+pub fn remove_member_at(
+    path: &Path,
+    group: &str,
+    member: &MemberRef,
+) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        let saved = find_group(decisions, group)?;
+        let before = saved.clone();
+        saved.members.retain(|m| !same_member(m, member));
+        if saved.members.len() == before.members.len() {
+            return Err(format!(
+                "{} on {} is not in this group.",
+                member.title, member.platform
+            ));
+        }
+        let igdb = saved.igdb.clone().or_else(|| member.igdb.clone());
+        let dissolved = saved.members.len() < 2;
+        if dissolved {
+            decisions.groups.retain(|g| g.id != group);
+        }
+        if let Some(igdb) = igdb {
+            decisions.rejections.push(Rejection {
+                id: format!("separated-{generation}"),
+                igdb,
+                other_igdbs: Vec::new(),
+                members: vec![MemberRef {
+                    batch: None,
+                    ..member.clone()
+                }],
+                group: dissolved.then_some(before),
+                from_group: (!dissolved).then(|| group.to_string()),
+                created_at: crate::database::now_utc_string(),
+            });
+        }
+        Ok(())
+    })
+}
+
+/// Undoes an Ungroup or a "Not this game": the group, or the system in it,
+/// is back as it was, and the decision is forgotten. Refused when one of
+/// its systems has been put in another group since.
+pub fn undo_separation_at(path: &Path, id: &str) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let at = decisions
+            .rejections
+            .iter()
+            .position(|r| !id.is_empty() && r.id == id)
+            .ok_or("This decision is no longer saved; it may have been undone already.")?;
+        let rejection = decisions.rejections[at].clone();
+        let clash = |decisions: &Decisions, members: &[MemberRef]| {
+            members
+                .iter()
+                .find(|member| {
+                    decisions
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.members)
+                        .any(|saved| same_member(saved, member))
+                })
+                .map(|member| {
+                    format!(
+                        "{} on {} is in another group now.",
+                        member.title, member.platform
+                    )
+                })
+        };
+        match (&rejection.group, &rejection.from_group) {
+            (Some(group), _) => {
+                if decisions.groups.iter().any(|g| g.id == group.id) {
+                    return Err("This group is already back.".into());
+                }
+                if let Some(why) = clash(decisions, &group.members) {
+                    return Err(why);
+                }
+                decisions.groups.push(group.clone());
+            }
+            (None, Some(from)) => {
+                if let Some(why) = clash(decisions, &rejection.members) {
+                    return Err(why);
+                }
+                find_group(decisions, from)?
+                    .members
+                    .extend(rejection.members.iter().cloned());
+            }
+            (None, None) => {
+                return Err(
+                    "This decision was saved by an older EmuWiz; use Suggest again.".into(),
+                );
+            }
+        }
+        decisions.rejections.remove(at);
+        Ok(())
+    })
+}
+
+/// Forgets an Ungroup or a "Not this game" without grouping anything: the
+/// games can be suggested as one game again. `id` empty forgets the
+/// decisions an older EmuWiz saved for this IGDB id.
+pub fn suggest_again_at(
+    path: &Path,
+    id: &str,
+    igdb: &str,
+) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let before = decisions.rejections.len();
+        decisions.rejections.retain(|r| {
+            if id.is_empty() {
+                !(r.id.is_empty() && r.names(igdb))
+            } else {
+                r.id != id
+            }
+        });
+        if decisions.rejections.len() == before {
+            return Err("This decision is no longer saved.".into());
+        }
+        Ok(())
+    })
+}
+
+/// Undoes a batch: its groups and the members it added to other groups go.
+/// Changes the person made since (a preferred system, members added by
+/// hand) stay; a group left with one system goes.
+pub fn undo_batch_at(path: &Path, batch: &str) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        if !decisions.batches.iter().any(|b| b.id == batch) {
+            return Err("This batch is no longer saved; it may have been undone already.".into());
+        }
+        for group in &mut decisions.groups {
+            group
+                .members
+                .retain(|member| member.batch.as_deref() != Some(batch));
+        }
+        decisions.groups.retain(|group| group.members.len() >= 2);
+        decisions.batches.retain(|b| b.id != batch);
+        Ok(())
+    })
+}
+
+/// The person's system for one game; `None` goes back to the usual order.
+pub fn set_preferred_at(
+    path: &Path,
+    group: &str,
+    platform: Option<&str>,
+) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let saved = find_group(decisions, group)?;
+        if let Some(platform) = platform
+            && !saved.members.iter().any(|m| m.platform == platform)
+        {
+            return Err(format!("{platform} is not one of this game's systems."));
+        }
+        saved.preferred = platform.map(str::to_string);
+        Ok(())
+    })
+}
+
+/// The person's order of systems, for every game without its own choice.
+pub fn set_system_order_at(
+    path: &Path,
+    systems: &[String],
+) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let mut seen = BTreeSet::new();
+        decisions.preferred_systems = systems
+            .iter()
+            .filter(|system| seen.insert(system.as_str()))
+            .cloned()
+            .collect();
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[path = "systems_tests.rs"]
+mod tests;

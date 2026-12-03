@@ -1,0 +1,265 @@
+//! ES-DE gamelist relink tests. Scratch folders only.
+
+use super::*;
+
+const GAMELIST: &str = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old &amp; Name.sfc</path>\n\t\t<name>Old</name>\n\t\t<favorite>true</favorite>\n\t</game>\n\t<game>\n\t\t<path>./Other.sfc</path>\n\t\t<name>Other</name>\n\t</game>\n</gameList>\n";
+
+struct Scratch {
+    _temp: tempfile::TempDir,
+    es_de: PathBuf,
+    roms: PathBuf,
+    gamelist: PathBuf,
+}
+
+fn scratch(xml: &str) -> Scratch {
+    let temp = tempfile::tempdir().unwrap();
+    let es_de = temp.path().join("ES-DE");
+    let roms = temp.path().join("ROMs");
+    std::fs::create_dir_all(roms.join("snes")).unwrap();
+    let gamelist = es_de.join("gamelists/snes/gamelist.xml");
+    std::fs::create_dir_all(gamelist.parent().unwrap()).unwrap();
+    std::fs::write(&gamelist, xml).unwrap();
+    Scratch {
+        _temp: temp,
+        es_de,
+        roms,
+        gamelist,
+    }
+}
+
+fn one(from: &Path, to: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    BTreeMap::from([(from.to_path_buf(), to.to_path_buf())])
+}
+
+fn backups(gamelist: &Path) -> usize {
+    std::fs::read_dir(gamelist.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
+        .count()
+}
+
+/// Only the moved game's `<path>` text changes; every other byte (other
+/// entries, metadata, whitespace, the XML declaration) is kept, a backup is
+/// kept beside it, and the Undo direction points it back.
+#[test]
+fn a_rename_and_its_undo_change_only_that_path() {
+    let s = scratch(GAMELIST);
+    let old = s.roms.join("snes/Old & Name.sfc");
+    let new = s.roms.join("snes/New <Name>.sfc");
+    let roots = vec![s.roms.clone()];
+
+    let report = relink_gamelists_with(&s.es_de, &roots, &one(&old, &new), false);
+    assert_eq!(report.items, 1, "{report:?}");
+    assert_eq!(report.rewritten.len(), 1);
+    let after = std::fs::read_to_string(&s.gamelist).unwrap();
+    assert_eq!(
+        after,
+        GAMELIST.replace("./Old &amp; Name.sfc", "./New &lt;Name&gt;.sfc")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&report.rewritten[0].1).unwrap(),
+        GAMELIST,
+        "the backup is the file as it was"
+    );
+
+    let back = relink_gamelists_with(&s.es_de, &roots, &one(&new, &old), false);
+    assert_eq!(back.items, 1);
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+    assert_eq!(backups(&s.gamelist), 2, "every backup is kept");
+}
+
+/// A game moved out of its system's ROM folder, or to a name the gamelist
+/// already lists, is reported and its entry left as it was.
+#[test]
+fn entries_that_cannot_follow_are_left_and_reported() {
+    let s = scratch(GAMELIST);
+    let roots = vec![s.roms.clone()];
+    let old = s.roms.join("snes/Old & Name.sfc");
+
+    let away = relink_gamelists_with(
+        &s.es_de,
+        &roots,
+        &one(&old, &s.roms.join("nes/Old & Name.sfc")),
+        false,
+    );
+    assert_eq!(away.items, 0);
+    assert!(
+        away.skipped[0]
+            .1
+            .contains("moved out of the snes ROM folder")
+    );
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+
+    let taken = relink_gamelists_with(
+        &s.es_de,
+        &roots,
+        &one(&old, &s.roms.join("snes/Other.sfc")),
+        false,
+    );
+    assert_eq!(taken.items, 0);
+    assert!(
+        taken.skipped[0]
+            .1
+            .contains("already listed under its new name")
+    );
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+    assert_eq!(backups(&s.gamelist), 0, "nothing changed, nothing kept");
+}
+
+/// While ES-DE may be open nothing is written.
+#[test]
+fn nothing_is_written_while_es_de_may_be_open() {
+    let s = scratch(GAMELIST);
+    let old = s.roms.join("snes/Old & Name.sfc");
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &s.roms.join("snes/New.sfc")),
+        true,
+    );
+    assert!(report.retroarch_running);
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+    assert!(summary_line(&report).unwrap().contains("ES-DE may be open"));
+}
+
+/// ES-DE's AppImage shows as `AppRun`: its program path or command line
+/// decides, and when neither can be read it counts as possibly ES-DE.
+#[test]
+fn the_running_check_sees_the_appimage_and_fails_closed() {
+    assert_eq!(classify("es-de", None, None), Seen::EsDe);
+    assert_eq!(
+        classify("AppRun", Some("/tmp/.mount_ES-DE_x/AppRun"), None),
+        Seen::EsDe
+    );
+    assert_eq!(
+        classify(
+            "AppRun",
+            None,
+            Some("/home/u/Applications/ES-DE_x64.AppImage")
+        ),
+        Seen::EsDe
+    );
+    assert_eq!(classify("AppRun", None, None), Seen::Unsure);
+    assert_eq!(
+        classify("AppRun", Some("/tmp/.mount_Other/AppRun"), Some("other")),
+        Seen::NotEsDe
+    );
+    assert_eq!(
+        classify("bash", Some("/usr/bin/bash"), Some("bash")),
+        Seen::NotEsDe
+    );
+}
+
+/// The ROM folder may be reached through a link: an entry matched under the
+/// resolved folder is rewritten relative to it all the same.
+#[test]
+fn a_linked_rom_folder_matches_under_either_form() {
+    let s = scratch(GAMELIST);
+    let link = s.roms.parent().unwrap().join("ROMs-link");
+    std::os::unix::fs::symlink(&s.roms, &link).unwrap();
+    let roots = vec![link.clone(), s.roms.clone()];
+    let report = relink_gamelists_with(
+        &s.es_de,
+        &roots,
+        &one(
+            &s.roms.join("snes/Old & Name.sfc"),
+            &s.roms.join("snes/sub/New.sfc"),
+        ),
+        false,
+    );
+    assert_eq!(report.items, 1);
+    assert!(
+        std::fs::read_to_string(&s.gamelist)
+            .unwrap()
+            .contains("<path>./sub/New.sfc</path>")
+    );
+}
+
+/// A gamelist with no moved game is never touched or backed up.
+#[test]
+fn unrelated_gamelists_are_untouched() {
+    let s = scratch(GAMELIST);
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&s.roms.join("snes/Absent.sfc"), &s.roms.join("snes/B.sfc")),
+        false,
+    );
+    assert_eq!(report, RelinkReport::default());
+    assert_eq!(backups(&s.gamelist), 0);
+}
+
+/// A backup is staged and renamed in without replacing an earlier one.
+#[test]
+fn a_backup_never_replaces_an_earlier_one() {
+    let s = scratch(GAMELIST);
+    let first = keep_backup(&s.gamelist, b"one", 7).unwrap();
+    let second = keep_backup(&s.gamelist, b"two", 7).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), b"one");
+    assert_eq!(std::fs::read(&second).unwrap(), b"two");
+    let staging_left = std::fs::read_dir(s.gamelist.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("emuwiz-staging"));
+    assert!(!staging_left);
+}
+
+/// Codex P2 on #688: a `<path>` inside a comment (or CDATA) is not an
+/// entry and is never changed, so a new name containing `--` can never end
+/// up inside a comment and break the file. The real entry still follows.
+#[test]
+fn a_commented_entry_is_untouched_and_a_double_dash_name_keeps_valid_xml() {
+    let xml = "<?xml version=\"1.0\"?>\n<gameList>\n\t<!-- <game><path>./Old.zip</path></game> -->\n\t<game>\n\t\t<path>./Old.zip</path>\n\t\t<desc><![CDATA[<path>./Old.zip</path>]]></desc>\n\t</game>\n</gameList>\n";
+    let s = scratch(xml);
+    let old = s.roms.join("snes/Old.zip");
+    let new = s.roms.join("snes/New--Name.zip");
+    let (out, count, left) =
+        relink_text(xml, "snes", std::slice::from_ref(&s.roms), &one(&old, &new))
+            .unwrap()
+            .unwrap();
+    assert_eq!(count, 1);
+    assert!(left.is_empty());
+    assert_eq!(
+        out,
+        xml.replacen(
+            "\t\t<path>./Old.zip</path>",
+            "\t\t<path>./New--Name.zip</path>",
+            1
+        )
+    );
+    assert!(out.contains("<!-- <game><path>./Old.zip</path></game> -->"));
+    assert!(out.contains("<![CDATA[<path>./Old.zip</path>]]>"));
+    assert!(well_formed(&out));
+
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &new),
+        false,
+    );
+    assert_eq!(report.items, 1);
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), out);
+}
+
+/// A gamelist that is not well-formed is reported and never changed.
+#[test]
+fn a_malformed_gamelist_is_left_and_reported() {
+    let xml = "<gameList><game><path>./Old.zip</path></game>";
+    let s = scratch(xml);
+    let old = s.roms.join("snes/Old.zip");
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &s.roms.join("snes/New.zip")),
+        false,
+    );
+    assert_eq!(report.items, 0);
+    assert!(
+        report.skipped[0].1.contains("not well-formed XML"),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), xml);
+    assert_eq!(backups(&s.gamelist), 0);
+}

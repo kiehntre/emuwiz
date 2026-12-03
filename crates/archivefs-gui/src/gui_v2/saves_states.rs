@@ -652,6 +652,11 @@ fn ps1_card_save_serial_matches(
         == 1
 }
 
+/// The label for a save written during an observed Play with cheats session.
+fn cheat_label(origin: &archivefs_core::sram_provenance::SramOrigin) -> Option<&'static str> {
+    origin.made_with_cheats.then_some("Made with cheats")
+}
+
 pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game) -> bool {
     if record.state_type == PersistentStateType::NativeSave
         && record.emulator == StateEmulator::RetroArch
@@ -805,6 +810,10 @@ fn record_card(
                 archivefs_core::sram_provenance::OriginState::NeedsReview=>"Needs review · origin evidence changed",
             };
             ui.strong(label);
+            if let Some(label) = cheat_label(origin) {
+                ui.colored_label(theme::warning(ui), label)
+                    .on_hover_text("Written during an observed Play with cheats session, after the save was backed up. The save as it was before cheats is kept under Backups taken before cheats.");
+            }
             ui.label(&origin.explanation);
             ui.small(format!("Verified cartridge SHA-256: {}",origin.context.cartridge.sha256));
         } else if !record.game_identity.is_empty() {
@@ -1086,6 +1095,14 @@ mod tests {
         record.sram_origin.as_mut().unwrap().state = OriginState::NeedsReview;
         assert!(!record_belongs_to_game(&record, &game));
         record.sram_origin.as_mut().unwrap().state = OriginState::Associated;
+        // Only a save from an observed Play with cheats session is labelled.
+        assert_eq!(cheat_label(record.sram_origin.as_ref().unwrap()), None);
+        record.sram_origin.as_mut().unwrap().made_with_cheats = true;
+        assert_eq!(
+            cheat_label(record.sram_origin.as_ref().unwrap()),
+            Some("Made with cheats")
+        );
+        record.sram_origin.as_mut().unwrap().made_with_cheats = false;
         record.state_type = PersistentStateType::SaveState;
         assert!(!record_belongs_to_game(&record, &game));
     }

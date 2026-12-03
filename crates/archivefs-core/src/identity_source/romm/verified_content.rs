@@ -22,7 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dat::catalogue_selection::CatalogueRef;
-use crate::dat::configured_catalogues::{ConfiguredCatalogue, load_configured_catalogues_among};
+use crate::dat::configured_catalogues::{
+    ConfiguredCatalogue, configured_catalogue_inputs_among, load_configured_catalogues_among,
+};
 use crate::dat::library_identity_summary::DatVerificationState;
 use crate::dat::managed_sources::default_managed_dat_sources_config_path;
 use crate::dat::updates::{managed_dat_root, managed_dat_state_path};
@@ -83,6 +85,9 @@ pub struct RommVerifiedContent {
     dat_sources_config: Option<PathBuf>,
     catalogues: HashMap<String, ConfiguredCatalogue>,
     catalogues_read: HashSet<String>,
+    /// Files of wanted sources that did not load (missing or unreadable),
+    /// watched so a restored source is read again.
+    unloaded_inputs: Vec<PathBuf>,
     /// The database's `data_version` when `paths` and the catalogues were
     /// read.
     data_version: i64,
@@ -132,6 +137,7 @@ impl RommVerifiedContent {
             dat_sources_config,
             catalogues: HashMap::new(),
             catalogues_read: HashSet::new(),
+            unloaded_inputs: Vec::new(),
             data_version,
             catalogue_stamp: Vec::new(),
             managed: None,
@@ -158,6 +164,7 @@ impl RommVerifiedContent {
             self.paths = self.database.archive_path_lookup()?;
             self.catalogues.clear();
             self.catalogues_read.clear();
+            self.unloaded_inputs.clear();
             self.data_version = now;
             self.catalogue_stamp = self.catalogue_stamp_now();
             self.revision = self.revision.wrapping_add(1);
@@ -174,6 +181,7 @@ impl RommVerifiedContent {
         if let Some(managed) = &self.managed {
             paths.push(managed.config.clone());
         }
+        paths.extend(self.unloaded_inputs.iter().cloned());
         for catalogue in self.catalogues.values() {
             paths.push(catalogue.path.clone());
             if let (Some(managed), CatalogueRef::ManagedCurrent { source_id, .. }) =
@@ -247,8 +255,20 @@ impl RommVerifiedContent {
             return;
         }
         if let Some(config) = &self.dat_sources_config {
-            self.catalogues
-                .extend(load_configured_catalogues_among(config, Some(&unread)));
+            let loaded = load_configured_catalogues_among(config, Some(&unread));
+            let failed: HashSet<String> = unread
+                .iter()
+                .filter(|source| !loaded.contains_key(*source))
+                .cloned()
+                .collect();
+            if !failed.is_empty() {
+                // A source that is missing or unreadable now is watched by
+                // the files it would be read from, so restoring it changes
+                // the revision and it is read again.
+                self.unloaded_inputs
+                    .extend(configured_catalogue_inputs_among(config, &failed));
+            }
+            self.catalogues.extend(loaded);
         }
         self.catalogues_read.extend(unread);
         self.catalogue_stamp = self.catalogue_stamp_now();

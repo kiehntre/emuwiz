@@ -22,19 +22,23 @@ use crate::retroarch_playlist_relink::{
     RelinkReport, playlist_dirs, relink_playlists_with, retroarch_is_running,
 };
 
-/// Old path to new path for every entry this transaction moved.
+/// Old path to new path for every entry this transaction moved: applied,
+/// gone from its old path and present at its new one. An entry that left
+/// its file where it was (a linked library builds a link to it) moved
+/// nothing, so a playlist naming the old path is still right.
 pub fn applied_moves(transaction: &RenameTransaction) -> BTreeMap<PathBuf, PathBuf> {
     transaction
         .entries
         .iter()
         .filter(|entry| entry.state == EntryState::Applied)
         .filter(|entry| entry.source_path != entry.destination_path)
+        .filter(|entry| is_back(&entry.source_path, &entry.destination_path))
         .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
         .collect()
 }
 
-/// New path to old path for every entry an Undo put back: applied before the
-/// Undo, rolled back by it (the rollback engine checked the file is the one
+/// New path to old path for every entry an Undo put back: applied (or left
+/// by an earlier failed Undo) before this Undo, rolled back by it (the rollback engine checked the file is the one
 /// that was moved), back at its old path and gone from the new one. Only
 /// playlist items at exactly those new paths are pointed back, so an item
 /// added or changed elsewhere is never clobbered.
@@ -45,7 +49,7 @@ pub fn undone_moves(
     let applied: BTreeMap<(&Path, &Path), ()> = before
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| undo_can_move_back(entry.state))
         .map(|entry| {
             (
                 (
@@ -72,9 +76,35 @@ pub fn undone_moves(
         .collect()
 }
 
+/// Whether an entry in this state before the Undo may still be at its new
+/// path, so that this Undo can be the one that put it back: applied, or an
+/// earlier Undo that was interrupted or failed (for example on an occupied
+/// path) and is retried now. Already rolled back, skipped or never applied
+/// entries were not moved by this Undo.
+fn undo_can_move_back(state: EntryState) -> bool {
+    matches!(
+        state,
+        EntryState::Applied
+            | EntryState::Applying
+            | EntryState::RollingBack
+            | EntryState::RollbackFailed
+    )
+}
+
 /// The thing at `new` is gone and something is at `old` again.
 pub fn is_back(new: &Path, old: &Path) -> bool {
     std::fs::symlink_metadata(new).is_err() && std::fs::symlink_metadata(old).is_ok()
+}
+
+/// Which list a recorded change was made to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Target {
+    /// RetroArch playlists (records written before ES-DE support say nothing,
+    /// which reads as this).
+    #[default]
+    RetroArch,
+    /// ES-DE gamelists.
+    EsDe,
 }
 
 /// Which way a playlist change went.
@@ -89,11 +119,14 @@ pub enum FollowKind {
 /// One playlist change, as recorded for History.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistEvent {
+    /// RetroArch playlists or ES-DE gamelists.
+    #[serde(default)]
+    pub target: Target,
     pub kind: FollowKind,
     pub at_unix: u64,
     /// The paths followed (from, to).
     pub moves: Vec<(PathBuf, PathBuf)>,
-    /// Nothing was written: RetroArch was open.
+    /// Nothing was written: RetroArch (or, for gamelists, ES-DE) was open.
     pub retroarch_running: bool,
     /// Playlist entries re-pointed.
     pub items: usize,
@@ -172,10 +205,30 @@ pub fn record_event(
     moves: &BTreeMap<PathBuf, PathBuf>,
     report: &RelinkReport,
 ) -> Option<String> {
+    record_event_for(
+        Target::RetroArch,
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+        report,
+    )
+}
+
+/// [`record_event`] for either target.
+pub fn record_event_for(
+    target: Target,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    report: &RelinkReport,
+) -> Option<String> {
     if moves.is_empty() {
         return None;
     }
     let event = PlaylistEvent {
+        target,
         kind,
         at_unix: crate::dat::sources::now_unix(),
         moves: moves
@@ -194,7 +247,11 @@ pub fn record_event(
         .collect();
     (!failed.is_empty()).then(|| {
         format!(
-            "The RetroArch playlist change could not be recorded in History ({}); the backups beside each playlist remain.",
+            "The {} change could not be recorded in History ({}); the backups beside each file remain.",
+            match target {
+                Target::RetroArch => "RetroArch playlist",
+                Target::EsDe => "ES-DE gamelist",
+            },
             failed.join("; ")
         )
     })
@@ -221,9 +278,41 @@ pub fn follow_and_record(
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// [`follow_and_record`] for the person's own RetroArch (native and Flatpak
-/// playlists under `home`). `home` is `None` in tests, which never reach the
-/// person's own playlists.
+/// Follows `moves` in the ES-DE gamelists under `es_de_root` (paths relative
+/// to `rom_roots`), records the outcome under each History id, and returns
+/// the line for the outcome message.
+pub fn follow_gamelists_and_record(
+    es_de_root: &Path,
+    rom_roots: &[PathBuf],
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
+    if moves.is_empty() || !es_de_root.join("gamelists").is_dir() {
+        return None;
+    }
+    let report = es_de::relink_gamelists_with(es_de_root, rom_roots, moves, es_de_running);
+    let lines: Vec<String> = es_de::summary_line(&report)
+        .into_iter()
+        .chain(record_event_for(
+            Target::EsDe,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        ))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// [`follow_and_record`] and [`follow_gamelists_and_record`] for the
+/// person's own RetroArch (native and Flatpak playlists under `home`) and
+/// ES-DE (`~/ES-DE`). `home` is `None` in tests, which never reach the
+/// person's own playlists or gamelists.
 pub fn follow_in_home(
     home: Option<&Path>,
     journal_dir: &Path,
@@ -231,11 +320,13 @@ pub fn follow_in_home(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
     let home = home?;
     if moves.is_empty() {
         return None;
     }
-    follow_and_record(
+    let es_de_root = es_de::es_de_root(home);
+    let lines: Vec<String> = follow_and_record(
         &playlist_dirs(home),
         retroarch_is_running(),
         journal_dir,
@@ -243,6 +334,26 @@ pub fn follow_in_home(
         kind,
         moves,
     )
+    .into_iter()
+    .chain(
+        es_de_root
+            .join("gamelists")
+            .is_dir()
+            .then(|| {
+                follow_gamelists_and_record(
+                    &es_de_root,
+                    &es_de::rom_roots(home),
+                    es_de::es_de_may_be_running(),
+                    journal_dir,
+                    history_ids,
+                    kind,
+                    moves,
+                )
+            })
+            .flatten(),
+    )
+    .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 /// The person's home folder for [`follow_in_home`]; `None` when unknown.
@@ -285,3 +396,104 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
 }
 
 // Tested end to end with real renames in `game_rename_tests.rs`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dat::rename_apply::model::{
+        ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation, TransactionState,
+    };
+
+    fn entry(from: &Path, to: &Path, state: EntryState) -> TransactionEntry {
+        TransactionEntry {
+            source_path: from.to_path_buf(),
+            destination_path: to.to_path_buf(),
+            original_basename: "a".into(),
+            proposed_basename: "b".into(),
+            identity: ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 0,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation: TransactionOperation::RenameMove,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    fn transaction(entries: Vec<TransactionEntry>) -> RenameTransaction {
+        RenameTransaction {
+            transaction_id: "t".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: String::new(),
+            state: TransactionState::Applied,
+            entries,
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    /// Codex P2 on #669: an Undo that first failed (the old path was
+    /// occupied) and then succeeded on retry still points playlists back.
+    /// An entry already rolled back before this Undo, or never applied, is
+    /// not this Undo's to follow.
+    #[test]
+    fn a_retried_undo_after_a_failed_one_points_playlists_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        for name in ["retried-old", "earlier-old", "skipped-old"] {
+            std::fs::write(path(name), b"x").unwrap();
+        }
+        let before = transaction(vec![
+            entry(
+                &path("retried-old"),
+                &path("retried-new"),
+                EntryState::RollbackFailed,
+            ),
+            entry(
+                &path("earlier-old"),
+                &path("earlier-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("skipped-old"),
+                &path("skipped-new"),
+                EntryState::Skipped,
+            ),
+        ]);
+        let after = transaction(vec![
+            entry(
+                &path("retried-old"),
+                &path("retried-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("earlier-old"),
+                &path("earlier-new"),
+                EntryState::RolledBack,
+            ),
+            entry(
+                &path("skipped-old"),
+                &path("skipped-new"),
+                EntryState::RolledBack,
+            ),
+        ]);
+        let back = undone_moves(&before, &after);
+        assert_eq!(
+            back,
+            BTreeMap::from([(path("retried-new"), path("retried-old"))])
+        );
+    }
+}
