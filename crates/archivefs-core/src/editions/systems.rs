@@ -525,35 +525,59 @@ impl CatalogueTitle {
     }
 }
 
-/// Two catalogue titles name the same game: equal, equal but for spaces
-/// ("Blockout", "Block Out"), or one is the other plus a subtitle marked as
-/// one ("Street Fighter II" and "Street Fighter II - Special Champion
-/// Edition"). Anything else after a shared start - a sequel number, a Roman
-/// numeral, another word ("Sonic the Hedgehog 2") - does not match.
-fn titles_match(a: &CatalogueTitle, b: &CatalogueTitle) -> bool {
-    let joined = |t: &str| t.replace(' ', "");
-    joined(&a.full) == joined(&b.full)
-        || (a.has_subtitle() && joined(&a.main) == joined(&b.full))
-        || (b.has_subtitle() && joined(&b.main) == joined(&a.full))
+/// How two verified catalogue titles relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TitleMatch {
+    /// The same title, or the same but for spaces ("Blockout", "Block Out").
+    Same,
+    /// One is the other plus a subtitle marked as one ("Street Fighter II"
+    /// and "Street Fighter II: The World Warrior"). Also how a subtitled
+    /// sequel looks ("The Legend of Zelda - Link's Awakening"), so it is
+    /// never enough for a strong suggestion.
+    Subtitle,
+    /// Neither: a sequel number, a Roman numeral, another word or another
+    /// title altogether ("Sonic the Hedgehog 2").
+    Differs,
 }
 
-/// Two systems whose files were both verified against catalogues, under
-/// titles none of which match: a different verified identity.
-fn catalogues_differ(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> bool {
+fn title_match(a: &CatalogueTitle, b: &CatalogueTitle) -> TitleMatch {
+    let joined = |t: &str| t.replace(' ', "");
+    if joined(&a.full) == joined(&b.full) {
+        TitleMatch::Same
+    } else if (a.has_subtitle() && joined(&a.main) == joined(&b.full))
+        || (b.has_subtitle() && joined(&b.main) == joined(&a.full))
+    {
+        TitleMatch::Subtitle
+    } else {
+        TitleMatch::Differs
+    }
+}
+
+/// The weakest agreement between any two systems whose files were both
+/// verified against catalogues (each pair at its best-matching titles).
+/// `Same` when fewer than two systems are verified: nothing disagrees.
+fn catalogue_agreement(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> TitleMatch {
     let verified: Vec<&Facts> = entries
         .iter()
         .filter_map(|e| all.get(e))
         .filter(|f| !f.catalogue.is_empty())
         .collect();
-    verified.iter().enumerate().any(|(at, a)| {
-        verified[at + 1..].iter().any(|b| {
-            a.platform != b.platform
-                && !a
-                    .catalogue
-                    .iter()
-                    .any(|x| b.catalogue.iter().any(|y| titles_match(x, y)))
-        })
-    })
+    let mut weakest = TitleMatch::Same;
+    for (at, a) in verified.iter().enumerate() {
+        for b in &verified[at + 1..] {
+            if a.platform == b.platform {
+                continue;
+            }
+            let best = a
+                .catalogue
+                .iter()
+                .flat_map(|x| b.catalogue.iter().map(move |y| title_match(x, y)))
+                .min()
+                .unwrap_or(TitleMatch::Differs);
+            weakest = weakest.max(best);
+        }
+    }
+    weakest
 }
 
 fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberRef {
@@ -803,7 +827,9 @@ pub fn build(
         if let Some(group) = in_group {
             compared.extend(view.groups[group].members.iter().map(|m| m.entry));
         }
-        let differs = catalogues_differ(&compared, &all);
+        // A subtitle-only match can be a subtitled sequel: at most likely,
+        // so never in a batch unless the person includes likely ones.
+        let agreement = catalogue_agreement(&compared, &all);
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
         match in_group {
@@ -818,9 +844,10 @@ pub fn build(
                 if members.is_empty() {
                     continue;
                 }
-                let tier = if differs {
+                let tier = if agreement == TitleMatch::Differs {
                     Tier::Review
-                } else if members.iter().all(checked)
+                } else if agreement == TitleMatch::Same
+                    && members.iter().all(checked)
                     && view.groups[group].members.iter().all(checked)
                 {
                     Tier::Strong
@@ -841,9 +868,9 @@ pub fn build(
                 if systems.len() < 2 {
                     continue;
                 }
-                let tier = if differs {
+                let tier = if agreement == TitleMatch::Differs {
                     Tier::Review
-                } else if members.iter().all(checked) {
+                } else if agreement == TitleMatch::Same && members.iter().all(checked) {
                     Tier::Strong
                 } else {
                     Tier::Likely

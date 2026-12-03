@@ -808,13 +808,13 @@ fn differing_catalogue_titles_are_checked_one_game_at_a_time() {
     .romm(3, "3", HASH, None)
     .romm(4, "3", HASH, None);
     let view = lib.view(&Decisions::default());
-    let tiers: Vec<Tier> = view.suggestions.iter().map(|s| s.tier).collect();
-    assert_eq!(
-        tiers,
-        [Tier::Strong, Tier::Strong],
-        "{:#?}",
-        view.suggestions
-    );
+    let tiers: BTreeMap<&str, Tier> = view
+        .suggestions
+        .iter()
+        .map(|s| (s.igdb.as_str(), s.tier))
+        .collect();
+    assert_eq!(tiers.get("2"), Some(&Tier::Strong), "spacing only");
+    assert_eq!(tiers.get("3"), Some(&Tier::Likely), "a subtitle only");
 
     // A confirmed group is offered a differently verified system only as a
     // check.
@@ -916,29 +916,49 @@ fn not_the_same_game_for_an_addition_leaves_the_group_alone() {
 
 /// A sequel is not a subtitle: "Sonic the Hedgehog 2" and "Sonic the
 /// Hedgehog" share a start but name different games, so a shared IGDB id
-/// from RomM is only a check, never a batch. A marked subtitle still matches.
+/// from RomM is only a check. A marked subtitle matches, but only as likely,
+/// since it is also how a subtitled sequel looks ("The Legend of Zelda -
+/// Link's Awakening", "Star Wars: Rogue Squadron"): never in a batch unless
+/// likely ones are included, and always open to confirm one game at a time.
 #[test]
-fn a_sequel_number_is_not_a_subtitle() {
+fn a_sequel_number_is_not_a_subtitle_and_a_subtitle_is_only_likely() {
     let lib = Library::new(&[
         (1, "Mega Drive", "Sonic the Hedgehog 2", true),
         (2, "Master System", "Sonic the Hedgehog", true),
         (3, "SNES", "Final Fight", true),
         (4, "Mega Drive", "Final Fight II", true),
-        (5, "Game Boy", "Street Fighter II", true),
-        (6, "SNES", "Street Fighter II", true),
+        (5, "Game Boy", "Zelda", true),
+        (6, "NES", "Zelda", true),
+        (7, "Nintendo 64", "Star Wars", true),
+        (8, "Atari 2600", "Star Wars", true),
+        (9, "Game Boy", "Street Fighter II", true),
+        (10, "SNES", "Street Fighter II", true),
+        (11, "Mega Drive", "Columns", true),
+        (12, "Game Gear", "Columns", true),
     ])
     .catalogue(1, "Sonic the Hedgehog 2 (World)")
     .catalogue(2, "Sonic The Hedgehog (USA, Europe)")
     .catalogue(3, "Final Fight (USA)")
     .catalogue(4, "Final Fight II (Europe)")
-    .catalogue(5, "Street Fighter II (USA, Europe) (SGB Enhanced)")
-    .catalogue(6, "Street Fighter II: The World Warrior (Japan)")
-    .romm(1, "1", HASH, None)
-    .romm(2, "1", HASH, None)
-    .romm(3, "2", HASH, None)
-    .romm(4, "2", HASH, None)
-    .romm(5, "3", HASH, None)
-    .romm(6, "3", HASH, None);
+    .catalogue(5, "Legend of Zelda, The - Link's Awakening (USA, Europe)")
+    .catalogue(6, "Legend of Zelda, The (USA)")
+    .catalogue(7, "Star Wars: Rogue Squadron (USA)")
+    .catalogue(8, "Star Wars (1983)(Parker Brothers)")
+    .catalogue(9, "Street Fighter II (USA, Europe) (SGB Enhanced)")
+    .catalogue(10, "Street Fighter II: The World Warrior (Japan)")
+    .catalogue(11, "Columns (World)")
+    .catalogue(12, "Columns (USA, Europe)");
+    let pairs = [(1, "1"), (2, "1"), (3, "2"), (4, "2"), (5, "3"), (6, "3")]
+        .into_iter()
+        .chain([
+            (7, "4"),
+            (8, "4"),
+            (9, "5"),
+            (10, "5"),
+            (11, "6"),
+            (12, "6"),
+        ]);
+    let lib = pairs.fold(lib, |lib, (id, igdb)| lib.romm(id, igdb, HASH, None));
     let view = lib.view(&Decisions::default());
     let tiers: BTreeMap<&str, Tier> = view
         .suggestions
@@ -948,14 +968,22 @@ fn a_sequel_number_is_not_a_subtitle() {
     assert_eq!(
         tiers.get("1"),
         Some(&Tier::Review),
-        "{:#?}",
+        "Sonic: {:#?}",
         view.suggestions
     );
-    assert_eq!(tiers.get("2"), Some(&Tier::Review));
-    assert_eq!(tiers.get("3"), Some(&Tier::Strong), "a marked subtitle");
-    let batch: Vec<&str> = batch_candidates(&view, true)
-        .iter()
-        .map(|s| s.igdb.as_str())
-        .collect();
-    assert_eq!(batch, ["3"]);
+    assert_eq!(tiers.get("2"), Some(&Tier::Review), "Final Fight");
+    assert_eq!(tiers.get("3"), Some(&Tier::Likely), "Zelda");
+    assert_eq!(tiers.get("4"), Some(&Tier::Likely), "Star Wars");
+    assert_eq!(tiers.get("5"), Some(&Tier::Likely), "Street Fighter II");
+    assert_eq!(tiers.get("6"), Some(&Tier::Strong), "the same title");
+    let batch = |include| -> Vec<&str> {
+        batch_candidates(&view, include)
+            .iter()
+            .map(|s| s.igdb.as_str())
+            .collect()
+    };
+    assert_eq!(batch(false), ["6"], "only the same title by default");
+    let mut with_likely = batch(true);
+    with_likely.sort();
+    assert_eq!(with_likely, ["3", "4", "5", "6"], "checks never");
 }
