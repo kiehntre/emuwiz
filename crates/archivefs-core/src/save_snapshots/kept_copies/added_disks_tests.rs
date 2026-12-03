@@ -119,7 +119,7 @@ impl World {
         names
     }
     fn to_undo(&self, game: &Path) -> Option<AddedDisks> {
-        newest(&self.folders, game, &[])
+        newest(&self.folders, game, NO_HISTORY)
     }
 }
 
@@ -426,4 +426,90 @@ fn an_undo_that_stopped_part_way_can_be_done_again() {
     assert!(others.iter().all(|path| !path.exists()), "{others:?}");
     assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
     assert!(world.to_undo(&world.disk(1)).is_none());
+}
+
+/// Codex P1 on #735: every disk Undo takes back stays leased from its check
+/// to its removal. A program opening one to write in between (the emulator,
+/// starting) breaks the lease: nothing is removed, the journal stays, and
+/// the program's write lands on the disk, kept.
+#[test]
+fn a_disk_opened_by_another_program_while_undo_runs_is_never_removed() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let disk = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path
+        .clone();
+    let inode = fs::metadata(&disk).unwrap().ino();
+    let writer = std::cell::RefCell::new(None);
+    let between = || {
+        let disk = disk.clone();
+        *writer.borrow_mut() = Some(std::thread::spawn(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(&disk).unwrap();
+            file.write_all(b" saved").unwrap();
+        }));
+        let needle = format!(":{inode} ");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fs::read_to_string("/proc/locks")
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.contains("BREAKING") && line.contains(&needle))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "opening the disk to write never broke Undo's lease"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let refused = undo_added_disks_with(&world.folders, &added, &NoEmulator, &between).unwrap_err();
+    writer.take().unwrap().join().unwrap();
+    assert!(refused.contains("opened by another program"), "{refused}");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), "disk 3 saved");
+    assert_eq!(world.copies().len(), 3);
+    // Still offered for Undo, which now refuses: the game saved onto it.
+    let again = world.to_undo(&world.disk(1)).unwrap();
+    assert_eq!(again.journal, added.journal);
+    assert!(undo_added_disks(&world.folders, &again, &NoEmulator).is_err());
+    assert_eq!(world.copies().len(), 3);
+}
+
+/// Codex P2 on #735: an add made from one disk's page is the whole game's:
+/// its Undo is offered from every disk's page, and an add that never
+/// finished blocks another one started from any of them.
+#[test]
+fn an_add_made_from_one_disks_page_is_seen_from_every_disk_of_the_game() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    for n in [1, 2, 3] {
+        let seen = world.to_undo(&world.disk(n));
+        assert_eq!(
+            seen.map(|a| a.journal),
+            Some(added.journal.clone()),
+            "disk {n}"
+        );
+    }
+    let mut added = added;
+    added.status = AddedStatus::Started;
+    write(&added).unwrap();
+    fs::write(world.dir.path().join("Game (Disk 4).d64"), "disk 4").unwrap();
+    let blocked = world
+        .add_to(
+            &world.disk(2),
+            &world.dir.path().join("Game (Disk 4).d64"),
+            NO_DAT,
+            true,
+            &NoEmulator,
+        )
+        .unwrap_err();
+    assert!(blocked.contains("did not finish"), "{blocked}");
+    // Settled from another disk's page.
+    let to_undo = world.to_undo(&world.disk(2)).unwrap();
+    undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap();
+    assert_eq!(world.copies().len(), 2);
 }
