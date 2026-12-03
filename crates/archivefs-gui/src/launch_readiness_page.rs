@@ -2574,6 +2574,9 @@ pub(crate) fn cheat_tracking_warning(
     let (why, attention) = match tracking {
         CheatTracking::Verified => return None,
         CheatTracking::Unsupported(why) => (why, false),
+        // A save made before EmuWiz tracked it is information, like an
+        // unsupported emulator: nothing went wrong and nothing needs doing.
+        CheatTracking::Failed(why) if tracking.is_made_before_tracking() => (why, false),
         CheatTracking::Failed(why) => (why, true),
     };
     Some(CheatTrackingNote {

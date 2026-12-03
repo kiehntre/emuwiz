@@ -379,6 +379,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
     second_receipt.origins[0].artifact = second_artifact.clone();
     store.publish("second.json", &second_receipt).unwrap();
     protocol::check_probe_refusals(&ctx, &origin);
+    protocol::check_unrecorded_reads(&ctx, &origin);
     let mut probed = std::collections::BTreeMap::new();
     probed.insert(artifact.path.clone(), origin.clone());
     let probe = observe(t.path(), ctx.clone(), "probe", probed);
@@ -1338,4 +1339,87 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
             .unwrap_err()
             .contains("size limit")
     );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
+    // Owner 2026-12-03: cheat-tracking warnings are scoped to the affected
+    // game and say which emulator and when. Only Play with cheats sessions
+    // whose tracking failed are listed; plain-Play refusals and successful
+    // sessions are not.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let receipt = |session: &str, reason: Option<String>| Receipt {
+        version: 1,
+        session: session.into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason,
+    };
+    let failed = |why: &str| Some(capture::session_failure(true, why.into()));
+    let listed = failures_from(vec![
+        (
+            receipt("older", failed("Incomplete observed cartridge lifecycle")),
+            100,
+        ),
+        (
+            receipt(
+                "plain",
+                Some(capture::session_failure(false, "plain refusal".into())),
+            ),
+            300,
+        ),
+        (receipt("fine", None), 400),
+        (
+            receipt(
+                "newer",
+                failed("Launch settings changed during the session"),
+            ),
+            200,
+        ),
+        (
+            receipt(
+                "before",
+                Some(capture::session_failure(
+                    true,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            150,
+        ),
+        (
+            receipt(
+                "plain-before",
+                Some(capture::session_failure(
+                    false,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            160,
+        ),
+    ]);
+    let sessions: Vec<_> = listed.iter().map(|f| f.session.as_str()).collect();
+    assert_eq!(sessions, ["newer", "before", "older"]);
+    // A save made before tracking is its own kind of note, not a failure;
+    // a plain Play session with the same cause is not listed.
+    assert_eq!(listed[1].kind, CheatTrackingNotice::MadeBeforeTracking);
+    assert_eq!(listed[1].reason, CHEAT_TRACKING_BEFORE_TRACKING);
+    assert!(!listed[1].reason.starts_with(CHEAT_TRACKING_UNVERIFIED));
+    assert_eq!(listed[0].kind, CheatTrackingNotice::Failed);
+    assert!(CheatTracking::Failed(CHEAT_TRACKING_BEFORE_TRACKING.into()).is_made_before_tracking());
+    assert!(
+        !CheatTracking::Failed(format!("{CHEAT_TRACKING_UNVERIFIED}x")).is_made_before_tracking()
+    );
+    assert!(
+        !CheatTracking::Unsupported(CHEAT_TRACKING_BEFORE_TRACKING.into())
+            .is_made_before_tracking()
+    );
+    let newest = &listed[0];
+    assert_eq!(newest.game_sha256, ctx.cartridge.sha256);
+    assert_eq!(newest.cartridge_path, ctx.cartridge.path);
+    assert_eq!(newest.core, ctx.core.path);
+    assert_eq!(newest.when, 200);
+    assert_eq!(newest.reason, "Launch settings changed during the session");
 }
