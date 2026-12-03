@@ -1,0 +1,180 @@
+//! Which other libraries list the games a bulk rename or move would change.
+//! Read only: RetroArch playlists, ES-DE gamelists and the imported RomM
+//! records are read, never written, so the preview can say which entries will
+//! still name the old files. Nothing here decides what is applied.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use archivefs_core::emulator_environment::es_de_metadata;
+use archivefs_core::retroarch_playlist_relink as playlists;
+
+use super::RommTitles;
+
+/// Each previewed game's entries elsewhere, by a short label such as
+/// "RetroArch playlist Favourites" or "ES-DE gamelist snes".
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalListing {
+    by_game: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+impl ExternalListing {
+    /// Reads the playlists and gamelists under `home` and the RomM records
+    /// for `games`. ES-DE paths are tried against ES-DE's own ROM folder
+    /// (its setting, else `~/ROMs`) and the EmuWiz library folder.
+    pub(crate) fn read(
+        games: &BTreeSet<PathBuf>,
+        home: &Path,
+        library_root: Option<&Path>,
+        romm: &RommTitles,
+        stop: &dyn Fn() -> bool,
+    ) -> Self {
+        let mut listing = Self::default();
+        if games.is_empty() || stop() {
+            return listing;
+        }
+        for (game, files) in playlists::playlists_listing(&playlists::playlist_dirs(home), games) {
+            for file in files {
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                listing.add(&game, format!("RetroArch playlist {name}"));
+            }
+        }
+        if stop() {
+            return listing;
+        }
+        let es_de = home.join("ES-DE");
+        let mut rom_roots = vec![
+            es_de_metadata::configured_rom_directory(&es_de).unwrap_or_else(|| home.join("ROMs")),
+        ];
+        rom_roots.extend(library_root.map(Path::to_path_buf));
+        for (game, files) in es_de_metadata::gamelists_listing(&es_de, &rom_roots, games) {
+            for file in files {
+                let system = file
+                    .parent()
+                    .and_then(Path::file_name)
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                listing.add(&game, format!("ES-DE gamelist {system}"));
+            }
+        }
+        if stop() {
+            return listing;
+        }
+        for game in games {
+            if romm.lists(game) {
+                listing.add(game, ROMM.to_string());
+            }
+        }
+        listing
+    }
+
+    fn add(&mut self, game: &Path, label: String) {
+        self.by_game
+            .entry(game.to_path_buf())
+            .or_default()
+            .insert(label);
+    }
+
+    /// One line per playlist, gamelist and RomM, counting the approved games
+    /// each lists. Empty when none lists any of them.
+    pub(crate) fn lines(&self, approved: &BTreeSet<String>) -> Vec<String> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (game, labels) in &self.by_game {
+            if approved.contains(game.to_string_lossy().as_ref()) {
+                for label in labels {
+                    *counts.entry(label).or_default() += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(label, count)| {
+                let games = if count == 1 { "1 game" } else { "games" };
+                let count = if count == 1 { String::new() } else { format!("{count} ") };
+                if label == ROMM {
+                    format!("{label}: {count}{games} (it finds the new names at its next scan of the system)")
+                } else if label.starts_with(RETROARCH) {
+                    format!("{label}: {count}{games} ({RETROARCH_FOLLOWS})")
+                } else {
+                    format!("{label}: {count}{games} (EmuWiz does not edit it)")
+                }
+            })
+            .collect()
+    }
+}
+
+const ROMM: &str = "RomM";
+const RETROARCH: &str = "RetroArch playlist ";
+/// B15 (#663): RetroArch playlists follow the Apply (and its Undo).
+const RETROARCH_FOLLOWS: &str =
+    "updated to the new names unless RetroArch is open; a backup is kept";
+
+/// The heading above [`ExternalListing::lines`]: each line says whether
+/// EmuWiz updates that list or leaves it naming the old file names.
+pub(crate) const EXTERNAL_LISTING_HEADING: &str =
+    "These list the old file names of games in this change:";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner msg 41 follow-up (B5): the bulk preview names the playlists and
+    /// gamelists that will still list the old names, counting only the games
+    /// that are ticked, and reads them without writing.
+    #[test]
+    fn external_listing_names_the_playlists_and_gamelists_of_ticked_games() {
+        let home = tempfile::tempdir().unwrap();
+        let library = home.path().join("library");
+        let first = library.join("snes/First (USA).sfc");
+        let second = library.join("snes/Second (USA).sfc");
+        let lpl_dir = home.path().join(".config/retroarch/playlists");
+        std::fs::create_dir_all(&lpl_dir).unwrap();
+        let lpl = format!(
+            r#"{{"items":[{{"path":"{}"}},{{"path":"{}"}}]}}"#,
+            first.display(),
+            second.display()
+        );
+        std::fs::write(lpl_dir.join("Favourites.lpl"), &lpl).unwrap();
+        let gamelist = home.path().join("ES-DE/gamelists/snes/gamelist.xml");
+        std::fs::create_dir_all(gamelist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gamelist,
+            "<gameList><game><path>./First (USA).sfc</path></game></gameList>",
+        )
+        .unwrap();
+        let games = BTreeSet::from([first.clone(), second.clone()]);
+
+        // A RomM record without a title still lists the game.
+        let romm = RommTitles::listing_for_test(&[&second]);
+        let listing = ExternalListing::read(&games, home.path(), Some(&library), &romm, &|| false);
+        // Cancelled: nothing is read.
+        let cancelled = ExternalListing::read(&games, home.path(), Some(&library), &romm, &|| true);
+        assert_eq!(cancelled, ExternalListing::default());
+
+        let both: BTreeSet<String> = games
+            .iter()
+            .map(|g| g.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            listing.lines(&both),
+            [
+                "ES-DE gamelist snes: 1 game (EmuWiz does not edit it)",
+                "RetroArch playlist Favourites: 2 games (updated to the new names unless RetroArch is open; a backup is kept)",
+                "RomM: 1 game (it finds the new names at its next scan of the system)",
+            ]
+        );
+        let only_first = BTreeSet::from([first.to_string_lossy().into_owned()]);
+        assert_eq!(
+            listing.lines(&only_first),
+            [
+                "ES-DE gamelist snes: 1 game (EmuWiz does not edit it)",
+                "RetroArch playlist Favourites: 1 game (updated to the new names unless RetroArch is open; a backup is kept)"
+            ]
+        );
+        assert!(listing.lines(&BTreeSet::new()).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(lpl_dir.join("Favourites.lpl")).unwrap(),
+            lpl
+        );
+    }
+}

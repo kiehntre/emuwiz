@@ -39,6 +39,30 @@ use crate::dat::library_identity_summary::{
 use crate::game_identity::{GameIdentityReport, IdentityConfidence, IdentityKind, IdentityStatus};
 use crate::verified_identity_cache::{IdentityFactFreshness, PersistedIdentityFact};
 
+/// Kinds that name one release (a disc or package serial, product code or
+/// game id), read from the content itself. Shared so every consumer that
+/// asks "which release is this" means the same thing.
+pub const RELEASE_SERIAL_KINDS: &[IdentityKind] = &[
+    IdentityKind::Ps1Serial,
+    IdentityKind::Ps2Serial,
+    IdentityKind::PspDiscId,
+    IdentityKind::Ps3TitleId,
+    IdentityKind::Ps4TitleId,
+    IdentityKind::SaturnProductNumber,
+    IdentityKind::DreamcastProductCode,
+    IdentityKind::SegaCdProductCode,
+    IdentityKind::DolphinGameId,
+];
+
+/// Kinds that tell revisions, discs or regions of one release apart, read
+/// from the content itself. A serial alone is shared by every revision.
+pub const RELEASE_QUALIFIER_KINDS: &[IdentityKind] = &[
+    IdentityKind::DolphinRevision,
+    IdentityKind::DolphinDiscNumber,
+    IdentityKind::DolphinRegion,
+    IdentityKind::Pcsx2ExecutableCrc,
+];
+
 /// Whether a fact in the view can be relied on now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewFreshness {
@@ -256,6 +280,20 @@ impl GameIdentityView {
         out
     }
 
+    /// The current, non-conflicting revision/disc/region qualifiers of this
+    /// release, as stable `Kind=value` strings in a fixed order. Two files
+    /// with the same serial are the same release only when these are equal.
+    pub fn release_qualifiers(&self) -> Vec<String> {
+        RELEASE_QUALIFIER_KINDS
+            .iter()
+            .flat_map(|kind| {
+                self.verified_values(std::slice::from_ref(kind))
+                    .into_iter()
+                    .map(move |value| format!("{kind:?}={value}"))
+            })
+            .collect()
+    }
+
     /// Attaches lookup hashes from the first saved DAT row whose summary is
     /// a current, verified single match. Each pair is that row's summary and
     /// the persisted row itself.
@@ -275,6 +313,11 @@ impl GameIdentityView {
             {
                 return None;
             }
+            // A CHD matched track by track: the catalogue entry's checksums
+            // describe its first track, never the `.chd` file, so the file's
+            // own hashes and size are never offered with them.
+            let by_track = summary.hash_evidence.matched_algorithm.as_deref()
+                == Some(crate::dat::chd_track_audit::TRACK_SHA1);
             let scope = match &row.archive_member {
                 Some(member) => LookupScope::ArchiveMember {
                     member_name: member.member_name.clone(),
@@ -287,6 +330,7 @@ impl GameIdentityView {
             };
             let checksums = match (entry, &scope) {
                 (Some(checksums), _) => checksums,
+                (None, _) if by_track => return None,
                 (None, LookupScope::WholeFile) => {
                     let audited = &row.audited_hashes;
                     [
@@ -306,6 +350,7 @@ impl GameIdentityView {
                 (None, LookupScope::ArchiveMember { .. }) => return None,
             };
             let size_bytes = match scope {
+                LookupScope::WholeFile if by_track => None,
                 LookupScope::WholeFile => row.audited_hashes.size_bytes,
                 LookupScope::ArchiveMember { .. } => None,
             };

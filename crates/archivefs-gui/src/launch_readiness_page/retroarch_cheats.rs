@@ -515,6 +515,7 @@ fn protect_saves(
                 archivefs_core::persistent_state_inventory::StateEmulator::RetroArch,
                 path,
                 kind,
+                &archivefs_core::save_library::storage::Guard::default(),
             )
         },
     )

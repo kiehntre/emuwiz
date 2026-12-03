@@ -131,6 +131,13 @@ pub fn remembered_state_roots() -> Vec<PersistentStateRoot> {
 /// same remembered roots and SRAM-origin inventory the page uses. Refused when
 /// no record or more than one is that file, or the record has warnings.
 ///
+/// Storage is decided from the mount table first: the save must be on local
+/// storage, and only the remembered roots of `emulator` that contain it are
+/// read, each only when it is local with nothing else mounted inside. Other
+/// roots (remote, unavailable or simply unrelated) are never read, so Play
+/// with cheats cannot traverse or download remote saves or wait on a mount
+/// that is not there.
+///
 /// Save states are not listed by the Saves page (every state carries the
 /// inventory's version warning, and numbered `.stateN` files are not
 /// inventoried), so a state is named by the remembered root that contains it.
@@ -138,13 +145,43 @@ pub fn location_for_path(
     emulator: StateEmulator,
     path: &Path,
     artifact_type: SaveArtifactType,
+    guard: &Guard,
 ) -> Result<SaveLocation, String> {
-    let roots = remembered_state_roots();
+    location_for_path_among(
+        &remembered_state_roots(),
+        emulator,
+        path,
+        artifact_type,
+        guard,
+        &crate::sram_provenance::inventory_with_sram_origins,
+    )
+}
+
+/// [`location_for_path`] with the remembered roots and the inventory given.
+pub(crate) fn location_for_path_among(
+    roots: &[PersistentStateRoot],
+    emulator: StateEmulator,
+    path: &Path,
+    artifact_type: SaveArtifactType,
+    guard: &Guard,
+    inventory: &dyn Fn(&[PersistentStateRoot]) -> PersistentStateInventory,
+) -> Result<SaveLocation, String> {
+    guard.require_local(path)?;
+    let roots: Vec<PersistentStateRoot> = roots
+        .iter()
+        .filter(|root| root.emulator == emulator && path.starts_with(&root.path))
+        .cloned()
+        .collect();
+    for root in &roots {
+        guard.require_whole(&root.path)?;
+    }
     if artifact_type == SaveArtifactType::SaveState {
         return Ok(state_location(&roots, emulator, path));
     }
-    let inventory = crate::sram_provenance::inventory_with_sram_origins(&roots);
-    location_among(&inventory, emulator, path, artifact_type)
+    if roots.is_empty() {
+        return Err(format!("{}{NOT_LISTED}", path.display()));
+    }
+    location_among(&inventory(&roots), emulator, path, artifact_type)
 }
 
 /// The end of the refusal for a file that no save folder EmuWiz knows lists.

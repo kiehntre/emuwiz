@@ -4,8 +4,10 @@
 //! frames. Nothing here writes emulator memory, loads or saves a state, or
 //! changes a user setting. Results are stage 1 ("address found, not tested").
 
+pub mod banked;
 pub mod cheat_store;
 pub mod core_ram;
+pub mod disc_key;
 pub mod finder;
 pub mod kept_log;
 pub mod lane;
@@ -14,6 +16,7 @@ pub mod native_export;
 pub mod native_undo;
 pub mod play_protect;
 pub mod profiles;
+pub mod published;
 pub mod retroarch_stdin;
 pub mod running_guard;
 pub mod scratch_cleanup;

@@ -41,8 +41,20 @@ fn a_write_is_one_byte_inside_the_proved_span() {
         let last = b.base + b.proved_len - 1;
         assert!(m.write(b.base, 0).is_ok());
         assert!(m.write(last, 0xff).is_ok());
-        for bad in [0, b.base - 1, last + 1, u32::MAX, b.base ^ 0x8000_0000] {
+        let below = b.base.checked_sub(1);
+        for bad in [
+            below,
+            Some(last + 1),
+            Some(u32::MAX),
+            Some(b.base ^ 0x8000_0000),
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(m.write(bad, 1).is_err(), "{} {bad:#x}", b.profile_id);
+        }
+        if b.base > 0 {
+            assert!(m.write(0, 1).is_err(), "{}", b.profile_id);
         }
         // Save RAM is never in the span: not even its first byte.
         assert!(m.write(b.base + b.system_len, 1).is_err());
@@ -114,7 +126,9 @@ fn addresses_map_one_to_one_and_the_mega_drive_swaps_bytes_in_words() {
             let w = b.wire(u64::from(b.base + i)).unwrap() as usize;
             assert!(!std::mem::replace(&mut seen[w], true));
         }
-        assert_eq!(b.wire(u64::from(b.base) - 1), None);
+        if let Some(below) = u64::from(b.base).checked_sub(1) {
+            assert_eq!(b.wire(below), None);
+        }
         assert_eq!(b.wire(u64::from(b.base + b.system_len)), None);
         // Beyond 32 bits never wraps into memory.
         assert_eq!(b.wire((1 << 32) + u64::from(b.base)), None);
@@ -122,6 +136,111 @@ fn addresses_map_one_to_one_and_the_mega_drive_swaps_bytes_in_words() {
     }
     let md = binding("mega-drive-picodrive").unwrap();
     assert_eq!((md.wire(0xFF_0000), md.wire(0xFF_0001)), (Some(1), Some(0)));
+    // Nintendo 64: each 32-bit word reversed (measured on Super Mario 64).
+    let n64 = binding("nintendo-64-parallel-n64").unwrap();
+    let w: Vec<_> = (0x33_B21C..0x33_B220)
+        .map(|a| n64.wire(a).unwrap())
+        .collect();
+    assert_eq!(w, [0x33_B21F, 0x33_B21E, 0x33_B21D, 0x33_B21C]);
+    assert_eq!(n64.wire(0x80_0000), None, "save RAM is not work RAM");
+    let nds = binding("nintendo-ds-melonds").unwrap();
+    assert_eq!(
+        (nds.wire(0), nds.wire(0x3F_FFFF)),
+        (Some(0), Some(0x3F_FFFF))
+    );
+    assert_eq!(nds.wire(0x40_0000), None);
+}
+
+#[test]
+fn caliburn_rows_need_exactly_the_measured_registrations() {
+    let n64 = binding("nintendo-64-parallel-n64").unwrap();
+    // The real registration set (Super Mario 64, RetroArch 1.21.0).
+    let real = [
+        sys(0x80_0000, 0),
+        Row {
+            len: 0x4_8800,
+            kind: RegionKind::SaveRam,
+            start: 0x80_0000,
+        },
+    ];
+    assert!(RamMap::verify(n64, &real, 2).unwrap().exact());
+    // Without the save row: searchable, but no writes.
+    let m = RamMap::verify(n64, &real[..1], 1).unwrap();
+    assert!(!m.exact() && m.write(0x100, 1).is_err());
+    // A 4 MiB N64 (no Expansion Pak) is not the measured machine.
+    assert!(RamMap::verify(n64, &[sys(0x40_0000, 0)], 1).is_err());
+    for id in [
+        "nintendo-ds-melonds",
+        "nintendo-ds-noods",
+        "nintendo-ds-desmume2015",
+    ] {
+        let b = binding(id).unwrap();
+        assert!(
+            RamMap::verify(b, &[sys(0x40_0000, 0)], 1).unwrap().exact(),
+            "{id}"
+        );
+        // A DSi's 16 MiB is not.
+        assert!(RamMap::verify(b, &[sys(0x100_0000, 0)], 1).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn nintendo_64_and_ds_content_rules() {
+    let p = Path::new("game.bin");
+    let n64 = |first: [u8; 4], len: usize| {
+        let mut rom = vec![0u8; len];
+        rom[..4].copy_from_slice(&first);
+        ContentRule::Nintendo64.allows(p, &rom)
+    };
+    for first in [
+        [0x80, 0x37, 0x12, 0x40],
+        [0x37, 0x80, 0x40, 0x12],
+        [0x40, 0x12, 0x37, 0x80],
+    ] {
+        assert!(n64(first, 0x80_0000));
+        assert!(!n64(first, 0x80_0001), "not whole MiB");
+        assert!(!n64(first, 0x8_0000), "too small");
+        assert!(!n64(first, 0x800_0000), "beyond the cartridge space");
+    }
+    assert!(!n64([0xE8, 0x48, 0xD3, 0x16], 0x80_0000), "64DD disk");
+    assert!(!ContentRule::Nintendo64.allows(p, &[0x80, 0x37]));
+
+    let crc16 = |b: &[u8]| {
+        let mut c: u16 = 0xFFFF;
+        for &x in b {
+            c ^= u16::from(x);
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xA001
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        c
+    };
+    let nds = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut rom = vec![0u8; 0x1000];
+        rom[..12].copy_from_slice(b"NEW MARIO   ");
+        rom[0x15C..0x15E].copy_from_slice(&0xCF56u16.to_le_bytes());
+        let c = crc16(&rom[..0x15E]);
+        rom[0x15E..0x160].copy_from_slice(&c.to_le_bytes());
+        edit(&mut rom);
+        ContentRule::NintendoDs.allows(p, &rom)
+    };
+    assert!(nds(&|_| {}));
+    assert!(!nds(&|r| r[0] ^= 1), "header checksum");
+    assert!(!nds(&|r| r[0x15C] ^= 1), "logo checksum");
+    assert!(!nds(&|r| r.truncate(0x1FF)), "short");
+    assert!(!ContentRule::NintendoDs.allows(p, &[]));
+    // A DSi-only unit code is not a plain DS game, even with good checksums.
+    assert!(!nds(&|r| {
+        r[0x12] = 3;
+        let c = crc16(&r[..0x15E]);
+        r[0x15E..0x160].copy_from_slice(&c.to_le_bytes());
+    }));
+    // Neither rule takes the other's games.
+    assert!(!ContentRule::NintendoDs.allows(p, &[0x80, 0x37, 0x12, 0x40].repeat(0x4_0000)));
 }
 
 fn batch(write: &RamWrite) -> String {
@@ -426,4 +545,60 @@ fn only_plain_games_of_the_machine_may_change() {
     );
     card[0x1FFF] = 0xDF;
     assert!(!pce("a.pce", &card));
+}
+
+/// CALIBURN: a 16- or 32-bit value is ONE aligned run of RetroArch offsets,
+/// sent in RetroArch's order; anything else is refused, never split.
+#[test]
+fn a_wide_value_is_one_aligned_run_or_refused() {
+    // Identity (SNES, NDS): same order.
+    let snes = map("snes-snes9x");
+    let w = snes.write_bytes(0x7E_0010, &[0x34, 0x12]).unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 10 34 12\n");
+    assert_eq!(w.machine_order(&[0x34, 0x12]).unwrap(), [0x34, 0x12]);
+    let nds = map("nintendo-ds-melonds");
+    let w = nds
+        .write_bytes(0x13_ABCC, &[0x9F, 0x86, 0x01, 0x00])
+        .unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 13abcc 9f 86 01 00\n");
+    // Swap32 (N64): a big-endian word is reversed on the wire, as measured
+    // (Super Mario 64 health 0x0880 at 0x33B21E).
+    let n64 = map("nintendo-64-parallel-n64");
+    let w = n64.write_bytes(0x33_B21E, &[0x08, 0x80]).unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 33b21c 80 08\n");
+    assert_eq!(w.machine_order(&[0x80, 0x08]).unwrap(), [0x08, 0x80]);
+    let w = n64
+        .write_bytes(0x33_B21C, &[0x01, 0x02, 0x03, 0x04])
+        .unwrap();
+    assert_eq!(w.line(), "WRITE_CORE_RAM 33b21c 04 03 02 01\n");
+    assert_eq!(w.machine_order(&[4, 3, 2, 1]).unwrap(), [1, 2, 3, 4]);
+    // Swap16 (Mega Drive): a word is one reversed run, a long is not.
+    let md = map("mega-drive-genesis-plus-gx");
+    assert_eq!(
+        md.write_bytes(0xFF_0000, &[0x12, 0x34]).unwrap().line(),
+        "WRITE_CORE_RAM 0 34 12\n"
+    );
+    assert!(
+        md.write_bytes(0xFF_0000, &[1, 2, 3, 4]).is_err(),
+        "split run"
+    );
+    // Natural alignment, widths 1/2/4, inside the span.
+    assert!(snes.write_bytes(0x7E_0011, &[1, 2]).is_err());
+    assert!(nds.write_bytes(0x13_ABCE, &[1, 2, 3, 4]).is_err());
+    assert!(nds.write_bytes(0x13_ABCC, &[1, 2, 3]).is_err());
+    assert!(nds.write_bytes(0x13_ABCC, &[]).is_err());
+    assert!(nds.write_bytes(0x3F_FFFC, &[1, 2, 3, 4]).is_ok());
+    assert!(snes.write_bytes(0x7F_FFFE, &[1, 2]).is_ok());
+    assert!(snes.write_bytes(0x7F_FFFF, &[1]).is_ok());
+    // The batch reads every byte of the run and its two neighbours.
+    let w = nds.write_bytes(0x13_ABCC, &[1, 2, 3, 4]).unwrap();
+    let b = RamBatch::build(&nds, w).unwrap();
+    let at: Vec<u32> = b.reads().iter().map(|r| r.offset()).collect();
+    assert_eq!(
+        at,
+        [
+            0x13_ABCC, 0x13_ABCD, 0x13_ABCE, 0x13_ABCF, 0x13_ABCB, 0x13_ABD0
+        ]
+    );
+    check_batch_text(b.text(), &nds, &w).unwrap();
 }

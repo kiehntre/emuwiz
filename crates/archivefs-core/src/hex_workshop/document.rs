@@ -30,6 +30,15 @@ pub enum HexError {
     /// Something already exists where a copy or patch was to be created.
     DestinationExists(PathBuf),
     Patch(PatchExportError),
+    /// The original changed on disk while it was open (large files are read
+    /// in sections, so a change would mix old and new bytes).
+    Changed(PathBuf),
+    /// More changed bytes than the workshop keeps for one large file.
+    TooManyEdits,
+    /// Stopped at the user's request; nothing was kept.
+    Cancelled,
+    /// Something the workshop does not do, with the reason in plain words.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for HexError {
@@ -48,11 +57,28 @@ impl std::fmt::Display for HexError {
                 path.display()
             ),
             Self::Patch(error) => write!(f, "{error}"),
+            Self::Changed(path) => write!(
+                f,
+                "{} changed on disk while it was open; open it again to see the new bytes",
+                path.display()
+            ),
+            Self::TooManyEdits => f.write_str(
+                "too many changes for one large file: the Hex Workshop keeps up to 16 MiB of \
+                 changed bytes and 1 MiB per change; save a copy and continue on that",
+            ),
+            Self::Cancelled => f.write_str("stopped; nothing was kept"),
+            Self::Unsupported(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for HexError {}
+
+impl From<PatchExportError> for HexError {
+    fn from(error: PatchExportError) -> Self {
+        Self::Patch(error)
+    }
+}
 
 impl From<CardError> for HexError {
     fn from(error: CardError) -> Self {
@@ -198,14 +224,7 @@ impl HexDocument {
 }
 
 fn read_original(path: &Path, trusted: &TrustedRoots) -> Result<Vec<u8>, HexError> {
-    let file = open_bounded_read(path, trusted).map_err(|refusal| match refusal {
-        SafeReadRefusal::NotRegularFile
-        | SafeReadRefusal::SymlinkInPath(_)
-        | SafeReadRefusal::NoTrustedRoots
-        | SafeReadRefusal::SymlinkOutsideTrustedRoots
-        | SafeReadRefusal::TargetOutsideTrustedRoots => HexError::NotAFile(path.to_path_buf()),
-        other => HexError::Io(format!("{}: {}", path.display(), other.detail())),
-    })?;
+    let file = open_bounded_read(path, trusted).map_err(|refusal| open_refusal(path, refusal))?;
     if file.len() > MAX_DOCUMENT_BYTES {
         return Err(HexError::TooLarge(file.len()));
     }
@@ -218,6 +237,18 @@ fn read_original(path: &Path, trusted: &TrustedRoots) -> Result<Vec<u8>, HexErro
         return Err(HexError::TooLarge(bytes.len() as u64));
     }
     Ok(bytes)
+}
+
+/// What a safe-read refusal means to someone opening a file in the workshop.
+pub(super) fn open_refusal(path: &Path, refusal: SafeReadRefusal) -> HexError {
+    match refusal {
+        SafeReadRefusal::NotRegularFile
+        | SafeReadRefusal::SymlinkInPath(_)
+        | SafeReadRefusal::NoTrustedRoots
+        | SafeReadRefusal::SymlinkOutsideTrustedRoots
+        | SafeReadRefusal::TargetOutsideTrustedRoots => HexError::NotAFile(path.to_path_buf()),
+        other => HexError::Io(format!("{}: {}", path.display(), other.detail())),
+    }
 }
 
 #[cfg(test)]

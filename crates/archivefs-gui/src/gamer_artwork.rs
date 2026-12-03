@@ -1138,6 +1138,12 @@ pub(crate) struct RommCoverSource {
     server_id: String,
     /// Path to the record that claims it. Built once, so a lookup is a hash probe.
     by_path: HashMap<PathBuf, archivefs_core::identity_source::model::ExternalIdentityRecord>,
+    /// For a file RomM has no path for: the one RomM game holding the content
+    /// this game was verified to have. `None` when the library database could
+    /// not be opened.
+    content: Option<archivefs_core::identity_source::romm::verified_content::RommVerifiedContent>,
+    /// Content answers already worked out.
+    by_content: ContentAnswers,
     artwork: archivefs_core::identity_source::artwork::ArtworkCache,
     /// Validated lazily and at most once. A failure here degrades the list to
     /// cache-only rather than disabling it: covers already on disk still draw.
@@ -1201,9 +1207,76 @@ fn normalized_selected_path(path: &Path) -> PathBuf {
     normalized
 }
 
+type FileSeen = Option<archivefs_core::identity_source::hashing::FileFingerprint>;
+type CoverRecord = archivefs_core::identity_source::model::ExternalIdentityRecord;
+
+/// Content answers already worked out, each with the file as it was then, so
+/// a row asks once per library and file state. Forgotten whenever the
+/// library or a catalogue changes (a game verified, rescanned or added), and
+/// never reused for a file replaced or rewritten since.
+#[derive(Default)]
+struct ContentAnswers {
+    revision: u64,
+    answers: HashMap<PathBuf, (FileSeen, Option<CoverRecord>)>,
+}
+
+impl ContentAnswers {
+    /// The remembered answer for `path` at this library `revision` and with
+    /// the file as `file` sees it, or else `find`'s, remembered.
+    fn answer(
+        &mut self,
+        revision: u64,
+        path: PathBuf,
+        file: FileSeen,
+        find: impl FnOnce() -> Option<CoverRecord>,
+    ) -> Option<CoverRecord> {
+        if revision != self.revision {
+            self.answers.clear();
+            self.revision = revision;
+        }
+        if let Some((seen, known)) = self.answers.get(&path)
+            && *seen == file
+        {
+            return known.clone();
+        }
+        let record = find();
+        self.answers.insert(path, (file, record.clone()));
+        record
+    }
+
+    fn clear(&mut self) {
+        self.answers.clear();
+    }
+}
+
 impl RommCoverSource {
-    fn delivery(&self, generation: u64, local_path: &Path) -> Option<MediaDeliveryUpdate> {
-        let record = self.by_path.get(&normalized_selected_path(local_path))?;
+    /// RomM's record for this exact file, or else the single RomM game
+    /// holding this verified game's content. Duplicates in RomM supply
+    /// nothing.
+    fn record_for(
+        &mut self,
+        local_path: &Path,
+    ) -> Option<archivefs_core::identity_source::model::ExternalIdentityRecord> {
+        let key = normalized_selected_path(local_path);
+        if let Some(record) = self.by_path.get(&key) {
+            return Some(record.clone());
+        }
+        let content = self.content.as_mut()?;
+        let revision = content.revision().ok()?;
+        // The answer belongs to the file as it was: a file replaced or
+        // rewritten without a library change is looked up again.
+        let file = archivefs_core::identity_source::hashing::FileFingerprint::observe(local_path);
+        self.by_content.answer(revision, key, file, || {
+            content
+                .find(local_path)
+                .ok()
+                .and_then(|found| found.record_to_show().map(|shown| shown.hit.record.clone()))
+        })
+    }
+
+    fn delivery(&mut self, generation: u64, local_path: &Path) -> Option<MediaDeliveryUpdate> {
+        let record = self.record_for(local_path)?;
+        let record = &record;
         let platform = record
             .platform_candidate
             .as_deref()
@@ -1269,6 +1342,8 @@ impl RommCoverSource {
             settings,
             server_id,
             by_path: index_by_path(&cache),
+            content: crate::game_metadata::open_verified_content(&cache),
+            by_content: ContentAnswers::default(),
             artwork: ArtworkCache::new(&identity_root, IdentityProvider::Romm),
             source: None,
             transport: archivefs_core::identity_source::romm::client::UreqTransport::new(),
@@ -1307,11 +1382,7 @@ impl RommCoverSource {
             answer,
         };
 
-        let Some(record) = self
-            .by_path
-            .get(&normalized_selected_path(local_path))
-            .cloned()
-        else {
+        let Some(record) = self.record_for(local_path) else {
             return reply(None, None, CoverAnswer::None(NoCover::NoRommIdentity));
         };
         let game_id = record.provider_game_id.clone();
@@ -1565,6 +1636,8 @@ impl RommCoverSource {
             return false;
         };
         self.by_path = index_by_path(&cache);
+        self.content = crate::game_metadata::open_verified_content(&cache);
+        self.by_content.clear();
         // Settings can have moved with the import - a changed mapping is exactly the
         // kind of thing a re-import follows - so the server identity is re-read too.
         // A failure here leaves the previous one, which is still the one the cached

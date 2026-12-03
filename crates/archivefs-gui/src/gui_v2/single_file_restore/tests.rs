@@ -338,7 +338,17 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     };
     result.unwrap();
     assert_eq!(fs::read(&save).unwrap(), b"before cheats");
-    let found = undoable_receipt(&dirs(&w).receipt_root, &dirs(&w).backup_root, &save).unwrap();
+    // After a restart the Saves page has only the journal: a fresh listing of
+    // the backups taken before cheats finds the persisted Undo for that save.
+    let (receipts, backups) = (dirs(&w).receipt_root, dirs(&w).backup_root);
+    let relisted = super::super::save_snapshots::pre_cheat_backups(&root, &game, &[]);
+    let mut undo = super::super::save_snapshots::pre_cheat_undo(
+        &relisted,
+        Some((receipts.as_path(), backups.as_path())),
+    );
+    assert_eq!(undo.len(), 1);
+    let found = undo.remove(&save).expect("Undo found after restart");
+    assert!(super::super::save_snapshots::pre_cheat_undo(&relisted, None).is_empty());
     let Outcome::Undone { result, .. } = run_with(
         Job::Undo {
             receipt: found,
@@ -350,4 +360,12 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     };
     result.unwrap();
     assert_eq!(fs::read(&save).unwrap(), b"after cheats");
+    // An undone restore is not offered again.
+    assert!(
+        super::super::save_snapshots::pre_cheat_undo(
+            &relisted,
+            Some((receipts.as_path(), backups.as_path()))
+        )
+        .is_empty()
+    );
 }
