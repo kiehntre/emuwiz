@@ -130,6 +130,7 @@ struct Fake {
     sent: Vec<String>,
     replies: std::collections::VecDeque<String>,
     contentless: usize,
+    dead_after_toggle: bool,
 }
 
 impl Fake {
@@ -147,12 +148,16 @@ impl Fake {
             sent: Vec::new(),
             replies: Default::default(),
             contentless: 0,
+            dead_after_toggle: false,
         }
     }
 }
 
 impl Link for Fake {
     fn send(&mut self, command: &str) -> Result<(), String> {
+        if self.dead_after_toggle && self.sent.iter().any(|c| c == "CHEAT_TOGGLE") {
+            return Err("RetroArch stopped taking commands".into());
+        }
         self.sent.push(command.to_string());
         for (a, v, on) in &self.cheats {
             if *on {
@@ -191,6 +196,7 @@ impl Link for Fake {
                 self.replies.push_back(reply);
             }
             "CHEAT_INDEX_PLUS" => self.index += 1,
+            "CHEAT_INDEX_MINUS" => self.index -= 1,
             "CHEAT_TOGGLE" => self.cheats[self.index].2 ^= true,
             other => return Err(format!("unexpected command {other}")),
         }
@@ -236,6 +242,7 @@ fn the_cheats_are_turned_on_only_after_the_map_check_and_read_back() {
             "GET_STATUS",
             "READ_CORE_MEMORY",
             "CHEAT_INDEX_PLUS",
+            "CHEAT_INDEX_MINUS",
             "CHEAT_TOGGLE",
         ]
         .contains(&c.split(' ').next().unwrap())
@@ -243,7 +250,9 @@ fn the_cheats_are_turned_on_only_after_the_map_check_and_read_back() {
 }
 
 fn refused(mut fake: Fake, crc: u32) -> String {
-    let why = run(&mut fake, crc, &toggles()).unwrap_err();
+    let Failure::Off(why) = run(&mut fake, crc, &toggles()).unwrap_err() else {
+        panic!("nothing was turned on, so nothing may be on");
+    };
     assert!(
         !fake.sent.iter().any(|c| c.starts_with("CHEAT_")),
         "nothing is turned on: {why}"
@@ -268,6 +277,33 @@ fn another_game_or_map_turns_nothing_on() {
 fn a_toggle_that_does_not_read_back_is_reported() {
     let mut fake = Fake::new();
     fake.cheats[1].1 = 0x11; // RetroArch holds something else
-    let why = run(&mut fake, 0x1234, &toggles()).unwrap_err();
+    let Failure::Off(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+        panic!("it was turned back off");
+    };
     assert!(why.contains("Money"), "{why}");
+    assert!(fake.cheats.iter().skip(1).all(|c| !c.2), "turned back off");
+}
+
+/// Codex (#734): a failure part-way never leaves earlier entries running
+/// while the person is told the cheats are off.
+#[test]
+fn a_later_failure_turns_the_earlier_cheats_back_off() {
+    let mut fake = Fake::new();
+    fake.cheats[2].1 = 0x11; // the second bank-1 entry never reads back
+    let Failure::Off(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+        panic!("both were turned back off");
+    };
+    assert!(why.contains("Balls"), "{why}");
+    assert!(!fake.cheats[1].2 && !fake.cheats[2].2, "{:?}", fake.cheats);
+    assert!(fake.cheats[0].2, "the bank-0 cheat is untouched");
+}
+
+#[test]
+fn a_connection_lost_after_a_toggle_says_the_cheats_may_be_on() {
+    let mut fake = Fake::new();
+    fake.dead_after_toggle = true;
+    let Failure::MaybeOn(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+        panic!("its state is unknown, so it may be on");
+    };
+    assert!(why.contains("stopped"), "{why}");
 }

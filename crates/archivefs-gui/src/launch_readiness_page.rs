@@ -3037,6 +3037,7 @@ impl RetroArchLaunchState {
             .iter()
             .filter_map(|text| {
                 let attention = if text.starts_with(gb_bank1::LEFT_OFF_NOTE)
+                    || text.starts_with(gb_bank1::MAYBE_ON_NOTE)
                     || text == gb_bank1::OPTIONS_COPY_NOTE
                 {
                     true

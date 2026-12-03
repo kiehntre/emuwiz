@@ -16,6 +16,7 @@
 //!    (`CHEAT_INDEX_PLUS` to its index, `CHEAT_TOGGLE`) and read back at its
 //!    real address;
 //! 4. the connection is closed; RetroArch keeps holding the cheats.
+//!
 //! Anything not confirmed leaves those cheats off, with the reason; the
 //! launch and every other cheat are unaffected. Only `GET_STATUS`,
 //! `READ_CORE_MEMORY` and the two cheat commands are ever sent (CHRONOS: no
@@ -60,6 +61,9 @@ pub const OPTIONS_COPY_NOTE: &str = "Game Boy hardware was set to \"GB\" for thi
 /// The receipt note when the bank-1 cheats were turned on.
 pub const ON_NOTE: &str = "The Game Boy work RAM bank 1 cheats were turned on after checking \
      the game's memory map.";
+/// Start of the receipt note when some could not be turned back off.
+pub const MAYBE_ON_NOTE: &str = "Game Boy work RAM bank 1 cheats could not be confirmed, and some \
+     may still be on until the game is closed: ";
 /// Start of the receipt note when they were left off; the reason follows.
 pub const LEFT_OFF_NOTE: &str = "Game Boy work RAM bank 1 cheats were left off: ";
 
@@ -367,7 +371,7 @@ pub fn check_and_enable(
     channel: CommandChannel,
     content_crc32: u32,
     toggles: &[Toggle],
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut conn = Conn {
         stdin: channel.stdin,
         stdout: channel.stdout,
@@ -388,7 +392,7 @@ pub(crate) fn run(
     link: &mut impl Link,
     content_crc32: u32,
     toggles: &[Toggle],
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let start = Instant::now();
     let status = loop {
         match ask(link, "GET_STATUS", parse_status)? {
@@ -420,31 +424,72 @@ pub(crate) fn run(
         return Err(not_measured());
     }
     let mut at = 0u32;
-    for t in toggles {
-        if t.index < at {
-            return Err("the cheats are not in the launch file's order".into());
-        }
-        for _ in at..t.index {
-            link.send("CHEAT_INDEX_PLUS")?;
-        }
-        at = t.index;
-        link.send("CHEAT_TOGGLE")?;
-        // RetroArch applies a cheat on its next frame.
-        let end = Instant::now() + Duration::from_secs(2);
-        loop {
-            match read(link, t.real, 1)? {
-                MemoryReply::Bytes { bytes, .. } if bytes == [t.value] => break,
-                _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    return Err(format!(
-                        "\u{201c}{}\u{201d} could not be confirmed on",
-                        t.name
-                    ));
+    // Entries a CHEAT_TOGGLE was sent for: on (or possibly on) in RetroArch.
+    let mut toggled: Vec<u32> = Vec::new();
+    let result = (|| {
+        for t in toggles {
+            if t.index < at {
+                return Err("the cheats are not in the launch file's order".to_string());
+            }
+            for _ in at..t.index {
+                link.send("CHEAT_INDEX_PLUS")?;
+            }
+            at = t.index;
+            toggled.push(t.index);
+            link.send("CHEAT_TOGGLE")?;
+            // RetroArch applies a cheat on its next frame.
+            let end = Instant::now() + Duration::from_secs(2);
+            loop {
+                match read(link, t.real, 1)? {
+                    MemoryReply::Bytes { bytes, .. } if bytes == [t.value] => break,
+                    _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                    _ => {
+                        return Err(format!(
+                            "\u{201c}{}\u{201d} could not be confirmed on",
+                            t.name
+                        ));
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+    let Err(why) = result else {
+        return Ok(());
+    };
+    // Never leave part of a cheat running while saying it is off: every
+    // entry already toggled is toggled back (Codex, #734).
+    for index in toggled.into_iter().rev() {
+        let back = (index..at)
+            .try_for_each(|_| link.send("CHEAT_INDEX_MINUS"))
+            .and_then(|()| link.send("CHEAT_TOGGLE"));
+        if back.is_err() {
+            return Err(Failure::MaybeOn(why));
+        }
+        at = index;
     }
-    Ok(())
+    Err(Failure::Off(why))
+}
+
+/// Why the bank-1 cheats are not on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing was turned on, or everything turned on was turned back off.
+    Off(String),
+    /// Some entries were turned on and could not be turned back off.
+    MaybeOn(String),
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure::Off(why)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        Failure::Off(why.into())
+    }
 }
 
 /// The content file's CRC-32, as RetroArch reports it in `GET_STATUS`.

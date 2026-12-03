@@ -1188,19 +1188,28 @@ fn finish_gb_bank1(
     session: &mut CheatRuntimeSession<LaunchedRetroArchProcess>,
     bank1: Result<GbBank1, String>,
 ) {
-    let outcome = bank1.and_then(|b| {
+    let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
         if b.options_copy.is_some() {
             session.note(gb_bank1::OPTIONS_COPY_NOTE);
         }
         let channel = session
             .process_mut()
             .and_then(LaunchedRetroArchProcess::take_command_channel)
-            .ok_or("the short command connection to RetroArch could not be opened")?;
+            .ok_or_else(|| {
+                gb_bank1::Failure::Off(
+                    "the short command connection to RetroArch could not be opened".into(),
+                )
+            })?;
         gb_bank1::check_and_enable(channel, b.crc32, &b.toggles)
     });
     match outcome {
         Ok(()) => session.note(gb_bank1::ON_NOTE),
-        Err(why) => session.note(format!("{}{why}", gb_bank1::LEFT_OFF_NOTE)),
+        Err(gb_bank1::Failure::Off(why)) => {
+            session.note(format!("{}{why}", gb_bank1::LEFT_OFF_NOTE));
+        }
+        Err(gb_bank1::Failure::MaybeOn(why)) => {
+            session.note(format!("{}{why}", gb_bank1::MAYBE_ON_NOTE));
+        }
     }
 }
 
