@@ -30,6 +30,7 @@ use std::{
 mod capture;
 mod inventory;
 mod protocol;
+mod settings_check;
 mod store;
 pub(crate) use capture::prepare_attested;
 pub(crate) use capture::{not_observed, observation_supported};

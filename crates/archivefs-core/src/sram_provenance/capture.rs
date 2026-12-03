@@ -199,6 +199,12 @@ struct Prepared {
     /// That file, held open from its proof to the end of the session, so
     /// its bytes can be checked again even after the launch folder is gone.
     launch_file: File,
+    /// Its proved bytes, read once through `launch_file` and checked against
+    /// the proof, for the end-of-session comparison.
+    launch_bytes: Vec<u8>,
+    /// The HOME the launched RetroArch inherits, against which RetroArch
+    /// writes `~/` paths when it saves its settings on exit.
+    launch_home: Option<PathBuf>,
 }
 impl Prepared {
     fn new(
@@ -304,6 +310,15 @@ impl Prepared {
                 open_object(&ctx.scope.configuration.path)?,
             ),
         };
+        let launch_bytes = read_held(&launch_file, &launch_config)?;
+        if sha(&launch_bytes) != launch_config.sha256 {
+            return Err("Launch settings changed before the session started".into());
+        }
+        // The observed spawn keeps this process's environment (it adds only
+        // the observer's own variables), so RetroArch's HOME is this one.
+        let launch_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
         Ok(Self {
             ctx: ctx.clone(),
             _objects: vec![
@@ -315,6 +330,8 @@ impl Prepared {
             ],
             launch_config,
             launch_file,
+            launch_bytes,
+            launch_home,
             store,
             session,
             lease,
@@ -349,7 +366,12 @@ impl Prepared {
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
             current(&self.ctx.scope.configuration)?;
-            unchanged_since_launch(&self.launch_file, &self.launch_config)?;
+            unchanged_since_launch(
+                &self.launch_file,
+                &self.launch_config,
+                &self.launch_bytes,
+                self.launch_home.as_deref(),
+            )?;
             if discover_scope(crate::emulator_environment::retroarch::ProfileRef {
                 profile_kind: ProfileKind::Native,
                 scope: crate::emulator_environment::retroarch::ProfileScope::User,
@@ -470,27 +492,42 @@ pub(super) fn launch_settings(
     Ok(launch_config)
 }
 
-/// The launch settings, read again through the descriptor held since their
-/// proof, still have exactly the proved bytes.
-pub(super) fn unchanged_since_launch(file: &File, proved: &Object) -> Result<(), String> {
+/// The settings file's bytes through the descriptor held since its proof:
+/// one byte more than proved, so growth is seen; `object` bounded it.
+pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
-    // One byte more than proved, so growth is seen; `object` bounded it.
     let mut bytes = vec![0; proved.stamp.size.min(MAX_FILE) as usize + 1];
     let mut n = 0;
     loop {
         let read = file
             .read_at(&mut bytes[n..], n as u64)
             .map_err(|e| e.to_string())?;
-        if read == 0 || n + read >= bytes.len() {
-            n += read;
+        n += read;
+        if read == 0 || n >= bytes.len() {
             break;
         }
-        n += read;
     }
-    if sha(&bytes[..n]) != proved.sha256 {
-        return Err("Launch settings changed during the session; no new provenance".into());
+    bytes.truncate(n);
+    Ok(bytes)
+}
+
+/// The launch settings, read again through the descriptor held since their
+/// proof, still have exactly the proved bytes, or (owner 2026-12-03, Option
+/// B) RetroArch's own save-on-exit rewrite left every provenance-critical
+/// setting with the same meaning (see `settings_check`).
+pub(super) fn unchanged_since_launch(
+    file: &File,
+    proved: &Object,
+    launch: &[u8],
+    home: Option<&Path>,
+) -> Result<(), String> {
+    let now = read_held(file, proved)?;
+    if sha(&now) == proved.sha256 {
+        return Ok(());
     }
-    Ok(())
+    super::settings_check::equivalent(launch, &now, home).map_err(|why| {
+        format!("Launch settings changed during the session ({why}); no new provenance")
+    })
 }
 
 pub(super) fn attested_config(
