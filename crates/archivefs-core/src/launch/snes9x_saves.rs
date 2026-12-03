@@ -1033,9 +1033,25 @@ fn use_beside_item_with(
     } else {
         None
     };
-    let current = |path: &Path| read_capped(path, MAX_STATE_BYTES).ok();
-    let save_before = current(&pair.inside);
-    let clock_before = clock.as_ref().and_then(|(clock, _)| current(&clock.inside));
+    // What EmuWiz has now. Only a file that is not there counts as absent:
+    // anything EmuWiz cannot read (a link, a folder, permissions, too large)
+    // refuses the import before anything is written, so a save or clock is
+    // never replaced or left behind unkept.
+    let current = |path: &Path| -> Result<Option<Vec<u8>>, String> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(meta) if meta.is_file() => read_capped(path, MAX_STATE_BYTES).map(Some),
+            _ => Err(format!(
+                "EmuWiz could not read its own {}, so nothing was copied in.",
+                path.display()
+            )),
+        }
+    };
+    let save_before = current(&pair.inside)?;
+    let clock_before = match &clock {
+        Some((clock, _)) => current(&clock.inside)?,
+        None => None,
+    };
     // Everything EmuWiz is about to replace is kept first; nothing is written
     // unless every copy was made and verified.
     let kept = match save_before {
