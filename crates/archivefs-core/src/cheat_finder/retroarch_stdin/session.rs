@@ -66,8 +66,8 @@ use crate::cheat_finder::core_ram;
 use crate::cheat_finder::write::{
     ActiveEntry, Canary, MachineFact, Order, Refusal, SessionIdentity, SessionState, Span, Value,
     WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_game_boy_color,
-    content_is_original_game_boy, may_hold, profile_canary, profile_content_header,
-    profile_ram_fact, profile_system,
+    content_is_original_game_boy, game_boy_wram1_mapped, game_boy_wram1_refusal, may_hold,
+    profile_canary, profile_content_header, profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{
     GateInputs, RamProof, WriteOutcome, ram_write_once, write_once,
@@ -1515,6 +1515,9 @@ struct WriteBinding {
     /// Stage A: set for a core reached through the CORE_RAM commands; the
     /// canary and fact above are then empty and never used.
     ram: Option<RamBinding>,
+    /// Game Boy: work RAM bank 1 was discovered as the measured descriptor
+    /// ([`game_boy_wram1_mapped`]), so it may be written.
+    wram1: bool,
 }
 
 /// Stage A: what a CORE_RAM session is bound to besides the game.
@@ -1650,12 +1653,14 @@ impl FinderSession {
         }
         match self.read_binding(finder_session, profile_id) {
             Ok((identity, canary, fact)) => {
+                let wram1 = game_boy_wram1_mapped(self.backend.segments());
                 self.write_bound = Some(WriteBinding {
                     identity,
                     canary,
                     profile_id: profile_id.to_string(),
                     fact,
                     ram: None,
+                    wram1,
                 });
                 Ok(())
             }
@@ -1751,6 +1756,7 @@ impl FinderSession {
                 live,
                 proved: false,
             }),
+            wram1: false,
         })
     }
 
@@ -2167,6 +2173,10 @@ impl FinderSession {
             );
             ram.proved |= matches!(out, WriteOutcome::Written(_));
             return out;
+        }
+        let span = Span::of(request.address, request.value.width());
+        if let Some(why) = game_boy_wram1_refusal(&bound.profile_id, bound.wram1, &span) {
+            return WriteOutcome::Refused(Refusal(why.into()));
         }
         let core = self
             .core_identity

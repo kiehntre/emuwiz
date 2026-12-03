@@ -175,7 +175,12 @@ impl ExportRule {
         let inside = write_allowlist(self.profile)
             .iter()
             .any(|s| s.start <= address && u64::from(address) < s.end);
-        if !inside {
+        // An exported cheat runs in normal play, where the finder's Game Boy
+        // checks (hardware pin, measured map) are not made: work RAM bank 1
+        // stays a finder-only place.
+        let bank1 = self.profile == "game-boy-gambatte"
+            && super::write::GAME_BOY_WRAM1.contains(&super::write::Span::of(address, 1));
+        if !inside || bank1 {
             return None;
         }
         match core_ram::binding(self.profile) {
