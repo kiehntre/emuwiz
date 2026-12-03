@@ -1031,6 +1031,7 @@ impl App {
         &mut self,
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
     ) {
         let generation = self.saves_states.generation;
         let id = self.activity.queue(
@@ -1044,6 +1045,7 @@ impl App {
             Command::SaveSnapshotHistory {
                 root,
                 targets,
+                game_content,
                 generation,
             },
         ) {
