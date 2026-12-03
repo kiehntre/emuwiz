@@ -720,16 +720,31 @@ fn only_emuwiz_composed_cheat_settings_saving_to_the_real_folder_are_attested() 
     let real = "video_driver = \"gl\"\nsavefile_directory = \"/elsewhere\"\n";
     let saves = t.path().join("saves");
     let (scope, a) = cheat_launch(t.path(), real, &saves);
-    let attested =
-        |a: &CheatRunAttestation| capture::attested_config(&a.composed_config.clone(), &scope, a);
+    let held = |p: &Path| object(p).unwrap().0;
+    let attested = |a: &CheatRunAttestation| {
+        capture::attested_config(
+            &a.composed_config.clone(),
+            &held(&a.composed_config),
+            &scope,
+            a,
+        )
+    };
     attested(&a).unwrap();
     // Another file than the attested one.
     let other = a.launch_root.join("other.cfg");
     fs::copy(&a.composed_config, &other).unwrap();
-    assert!(capture::attested_config(&other, &scope, &a).is_err());
+    assert!(capture::attested_config(&other, &held(&other), &scope, &a).is_err());
     // Saves somewhere else than the real save folder.
     let (scope2, b) = cheat_launch(t.path(), real, &t.path().join("scratch-saves"));
-    assert!(capture::attested_config(&b.composed_config.clone(), &scope2, &b).is_err());
+    assert!(
+        capture::attested_config(
+            &b.composed_config.clone(),
+            &held(&b.composed_config),
+            &scope2,
+            &b
+        )
+        .is_err()
+    );
     // A copied setting that is not in the real settings.
     let mut text = fs::read_to_string(&a.composed_config).unwrap();
     text.insert_str(0, "input_driver = \"forged\"\n");
@@ -742,18 +757,42 @@ fn only_emuwiz_composed_cheat_settings_saving_to_the_real_folder_are_attested() 
     let mut text = fs::read_to_string(&c.composed_config).unwrap();
     text.push_str("#include \"/tmp/x.cfg\"\n");
     fs::write(&c.composed_config, &text).unwrap();
-    assert!(capture::attested_config(&c.composed_config.clone(), &scope, &c).is_err());
+    assert!(
+        capture::attested_config(
+            &c.composed_config.clone(),
+            &held(&c.composed_config),
+            &scope,
+            &c
+        )
+        .is_err()
+    );
     // Keeping saves beside the game.
     let (_, d) = cheat_launch(t.path(), real, &saves);
     let mut text = fs::read_to_string(&d.composed_config).unwrap();
     text.push_str("savefiles_in_content_dir = \"true\"\n");
     fs::write(&d.composed_config, &text).unwrap();
-    assert!(capture::attested_config(&d.composed_config.clone(), &scope, &d).is_err());
+    assert!(
+        capture::attested_config(
+            &d.composed_config.clone(),
+            &held(&d.composed_config),
+            &scope,
+            &d
+        )
+        .is_err()
+    );
     // A launch folder outside EmuWiz's launch roots.
     let mut e = a.clone();
     e.launch_root = t.path().to_path_buf();
     e.composed_config = t.path().join("retroarch.cfg");
-    assert!(capture::attested_config(&e.composed_config.clone(), &scope, &e).is_err());
+    assert!(
+        capture::attested_config(
+            &e.composed_config.clone(),
+            &held(&e.composed_config),
+            &scope,
+            &e
+        )
+        .is_err()
+    );
     for x in [a, b, c, d] {
         let _ = fs::remove_dir_all(x.launch_root);
     }
@@ -1050,6 +1089,14 @@ fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecyc
         &ctx.scope.configuration.stamp,
     );
     assert!(!wrong.complete());
+    assert!(
+        wrong
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        wrong.reason
+    );
     fs::write(&composed_path, b"test=true\ncheats=on\nchanged=1\n").unwrap();
     let changed = observe_config(
         t.path(),
@@ -1061,4 +1108,105 @@ fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecyc
         &composed.stamp,
     );
     assert!(!changed.complete());
+    assert!(
+        changed
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        changed.reason
+    );
+}
+
+#[test]
+fn only_the_proved_composed_settings_are_watched_and_rechecked() {
+    // Review of #704 (cb4ad212): the launch's settings choice, the bytes
+    // proved, and the end-of-session recheck, tested where they are made.
+    let t = tempfile::tempdir().unwrap();
+    let saves = t.path().join("saves");
+    let (scope, a) = cheat_launch(t.path(), "video_driver = \"gl\"\n", &saves);
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let composed = a.composed_config.to_str().unwrap().to_string();
+    let real = scope.configuration.path.to_str().unwrap().to_string();
+    let reason = |r: Result<Option<(Object, File)>, String>| r.err().unwrap_or_default();
+    // Plain Play: the real settings, nothing held besides them.
+    assert!(
+        capture::launch_settings(&args(&["core", "rom"]), &scope, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        capture::launch_settings(&args(&["--config", &real]), &scope, None)
+            .unwrap()
+            .is_none()
+    );
+    // Another settings file without a cheat attestation.
+    assert!(
+        reason(capture::launch_settings(
+            &args(&["--config", &composed]),
+            &scope,
+            None
+        ))
+        .contains("differs from discovered scope")
+    );
+    // The attested composed settings, held with exactly their bytes.
+    let (held, file) = capture::launch_settings(&args(&["--config", &composed]), &scope, Some(&a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.path, a.composed_config);
+    assert_eq!(held.sha256, object(&a.composed_config).unwrap().0.sha256);
+    // Two composed settings files, or extended configuration.
+    assert!(
+        reason(capture::launch_settings(
+            &args(&["--config", &composed, "--config", &composed]),
+            &scope,
+            Some(&a)
+        ))
+        .contains("More than one launch settings file")
+    );
+    for extended in [
+        "--appendconfig",
+        "--appendconfig=/tmp/x.cfg",
+        "--subsystem=x",
+    ] {
+        assert!(
+            reason(capture::launch_settings(
+                &args(&["--config", &composed, extended]),
+                &scope,
+                Some(&a)
+            ))
+            .contains("Extended launch configuration"),
+            "{extended}"
+        );
+    }
+    // Bytes other than the held ones are never proved.
+    let before = object(&a.composed_config).unwrap().0;
+    let mut text = fs::read_to_string(&a.composed_config).unwrap();
+    text.push_str("# later\n");
+    fs::write(&a.composed_config, &text).unwrap();
+    assert!(
+        capture::attested_config(&a.composed_config, &before, &scope, &a)
+            .unwrap_err()
+            .contains("changed while it was checked")
+    );
+    // End of session: unchanged bytes pass even once the launch folder is
+    // removed; bytes changed through the held file are refused.
+    let (held, file2) = capture::launch_settings(&args(&["--config", &composed]), &scope, Some(&a))
+        .unwrap()
+        .unwrap();
+    fs::remove_dir_all(&a.launch_root).unwrap();
+    capture::unchanged_since_launch(&file2, &held).unwrap();
+    drop(file);
+    let edited = t.path().join("edited.cfg");
+    fs::write(&edited, b"one\n").unwrap();
+    let (proved, f) = object(&edited).unwrap();
+    capture::unchanged_since_launch(&f, &proved).unwrap();
+    fs::write(&edited, b"two\n").unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved)
+            .unwrap_err()
+            .contains("changed during the session")
+    );
+    fs::write(&edited, b"one\nmore\n").unwrap();
+    assert!(capture::unchanged_since_launch(&f, &proved).is_err());
 }
