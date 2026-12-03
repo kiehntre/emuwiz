@@ -141,12 +141,44 @@ fn a_disk_put_beside_a_game_later_is_never_taken_into_its_copy_by_itself() {
     assert_eq!(world.played(&world.disk(2)).len(), 2);
     assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
     assert_eq!(world.found(&world.disk(1), NO_DAT, true).len(), 1);
-    // Started from it, the player chose it: it is taken in, nothing else changes.
-    assert_eq!(world.played(&world.disk(3)).len(), 3);
-    assert_eq!(world.copies().len(), 3);
+    // Started from it: refused, with where it is offered. Nothing was copied.
+    let mut arguments = vec![OsString::from(world.disk(3))];
+    let refused = redirect_loose_disks(
+        &world.folders.copies,
+        &world.disk(3),
+        &mut arguments,
+        NO_HISTORY,
+    );
+    assert_eq!(refused.unwrap_err(), game_working_copy::NOT_IN_COPY);
+    assert_eq!(world.copies().len(), 2);
+}
+
+/// Owner decision 2026-12-03: a game started from a disk not in its copy is
+/// added by the same step as on the Saves page (it is found from that disk
+/// too), backed up first and recorded for Undo; then it plays, with nothing
+/// else in the copy changed.
+#[test]
+fn a_game_started_from_a_new_disk_plays_once_that_disk_is_added_and_undo_takes_it_back() {
+    let world = World::new();
+    let started = world.disk(3);
+    let found = world.found(&started, NO_DAT, true);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].disk, started);
+    assert_eq!(found[0].found_by, FoundBy::Name);
+    // Found by name alone, it is not added unless such disks are offered.
+    let refused = world.add_to(&started, &started, NO_DAT, false, &NoEmulator);
+    assert!(refused.unwrap_err().contains("no longer the ones offered"));
+    let added = world
+        .add_to(&started, &started, NO_DAT, true, &NoEmulator)
+        .unwrap();
+    assert!(fs::read_dir(&world.folders.snapshots).unwrap().count() > 0);
+    let played = world.played(&started);
+    assert_eq!(played.len(), 3);
+    assert!(played[0].ends_with("Game (Disk 3).d64"), "{played:?}");
     let first = world.played(&world.disk(1))[0].clone();
     assert_eq!(fs::read_to_string(first).unwrap(), "saved on disk 1");
-    assert!(world.found(&world.disk(1), NO_DAT, true).is_empty());
+    undo_added_disks(&world.folders, &added, &NoEmulator).unwrap();
+    assert_eq!(world.copies().len(), 2);
 }
 
 #[test]

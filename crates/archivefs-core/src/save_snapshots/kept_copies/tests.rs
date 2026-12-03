@@ -1160,6 +1160,31 @@ fn a_disk_copied_again_leaves_no_progress_behind() {
     // The same game in two places has one copy.
     assert_eq!(played(&g, &game), g.play());
     fs::write(&game, "copied better").unwrap();
+    // Not in the copy: refused, until the player adds it (owner 2026-12-03:
+    // through the one step that adds found disks, then played).
+    let mut arguments = vec![game.as_os_str().to_owned()];
+    let refused = crate::launch::game_working_copy::redirect_loose_disks(
+        &g.folders.copies,
+        &game,
+        &mut arguments,
+        &|_| Ok(Vec::new()),
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        crate::launch::game_working_copy::NOT_IN_COPY
+    );
+    let added = add_found_disks_with(
+        &g.folders,
+        &game,
+        "Commodore 64",
+        &[game.clone()],
+        &|_| Vec::new(),
+        true,
+        &|_| Ok(Vec::new()),
+        &NoEmulator,
+    )
+    .unwrap();
+    assert_eq!(added.names(), ["Game (Disk 1).d64"]);
     let disks = played(&g, &game);
     let text: Vec<_> = disks
         .iter()

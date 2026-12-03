@@ -615,10 +615,12 @@ fn is_of_another_version(folder: &Path, content: &Path, disks: &[LooseDisk]) -> 
 /// `copy_names`: each disk is given by its copy, under the name the copy has,
 /// never by a link with the disk's name now.
 ///
-/// Once the game has a private copy, another disk found beside it since is
-/// not taken in by itself: the copy is never rebuilt without the player. Only
-/// the disk started (the player chose it) and the disks in `take_in` are
-/// ([`take_in_disks`]); nothing already in the copy changes either way.
+/// Once the game has a private copy, a disk found beside it since is not
+/// taken in by itself: the copy is never rebuilt without the player. Only the
+/// disks in `take_in` are ([`take_in_disks`], from the one step that adds
+/// found disks, with its preview, backup and Undo); a game started from a
+/// disk not in its copy is refused with [`NOT_IN_COPY`], and the game's page
+/// offers that step, then plays. Nothing already in the copy changes.
 fn keep_own_disks(
     root: &Path,
     content: &Path,
@@ -628,10 +630,13 @@ fn keep_own_disks(
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let (mut disks, of_another) = look_at_disks(root, content, history)?;
     if disks.iter().any(|d| !d.held.is_empty()) {
-        let started = disks.first().map(|d| d.source.clone());
-        disks.retain(|d| {
-            !d.held.is_empty() || take_in.contains(&d.source) || Some(&d.source) == started.as_ref()
-        });
+        if disks
+            .first()
+            .is_some_and(|d| d.held.is_empty() && !take_in.contains(&d.source))
+        {
+            return Err(NOT_IN_COPY.into());
+        }
+        disks.retain(|d| !d.held.is_empty() || take_in.contains(&d.source));
     }
     let holds = |folder: &Path| {
         disks
@@ -706,6 +711,10 @@ fn keep_own_disks(
     }
     Ok((kept, folders))
 }
+
+/// A game started from a disk found beside it after its private copy was made.
+pub const NOT_IN_COPY: &str = "this disk is not in the game's private copy yet. The game's page \
+    offers to add it, with a preview, a backup of the copy first and Undo, and then plays";
 
 /// The game's disks, where their copies are, and the kept folders that are
 /// another version's, which are left out.
@@ -805,6 +814,17 @@ pub(crate) fn other_disks_beside(
     }
     found.sort();
     Ok(found)
+}
+
+/// The kept folders that hold the disks of the game `content` is a disk of,
+/// whichever of them was played: also when `content` itself never was.
+/// Makes nothing.
+pub(crate) fn copy_folders(
+    root: &Path,
+    content: &Path,
+    history: History,
+) -> Result<Vec<PathBuf>, String> {
+    held_folders(root, content, history).map(|(_, folders)| folders)
 }
 
 /// The kept folders holding the game's disks now, `content`'s first. Makes
@@ -1910,6 +1930,9 @@ mod tests {
         fs::write(disk(3), "pristine 3").unwrap();
         assert_eq!(listed(&play(1)), first);
         assert_eq!(listed(&play(2)), second);
+        let mut arguments = vec![disk(3).into_os_string()];
+        let refused = redirect_loose_disks(&root, &disk(3), &mut arguments, &|_| Ok(Vec::new()));
+        assert_eq!(refused.unwrap_err(), NOT_IN_COPY);
         // Taken in when the player adds it, it changes nothing for the others.
         take_in_disks(
             &root,

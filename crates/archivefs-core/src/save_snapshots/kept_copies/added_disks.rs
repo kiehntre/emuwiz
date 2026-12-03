@@ -224,7 +224,7 @@ pub fn add_found_disks(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_found_disks_with(
+pub(super) fn add_found_disks_with(
     folders: &Folders,
     game: &Path,
     platform_id: &str,
@@ -249,8 +249,15 @@ fn add_found_disks_with(
     if disks.is_empty() || chosen.len() != disks.len() || chosen.iter().any(|d| !d.offered) {
         return Err("the disks to add are no longer the ones offered for this game".into());
     }
+    // The copy is the one holding the game's other disks: a disk it is
+    // started from that is not in it yet was never played from it.
     let earlier = history(game).unwrap_or_default();
-    let kept = kept_folders(folders, game, &earlier);
+    let mut kept = kept_folders(folders, game, &earlier);
+    for folder in game_working_copy::copy_folders(&folders.copies, game, history)? {
+        if !kept.contains(&folder) {
+            kept.push(folder);
+        }
+    }
     if kept.is_empty() {
         return Err("the game has no private copy".into());
     }

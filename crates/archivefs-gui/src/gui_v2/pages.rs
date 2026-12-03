@@ -3753,6 +3753,7 @@ impl App {
             self.go(route);
         }
         self.nkit_guidance(ui, &game, true);
+        super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
         let workflows = self
             .native_workflows

@@ -150,33 +150,53 @@ fn disks_found_beside_a_game_are_listed_with_why_and_name_only_ones_need_a_tick(
     assert!(step.is_none());
     assert!(text.contains(FOUND_HEADING), "{text}");
     assert!(text.contains("never rebuilt by itself"), "{text}");
-    let line = |text: &str, name: &str| {
-        text.lines()
-            .find(|l| l.contains(name))
-            .unwrap()
-            .to_string()
-    };
+    let line =
+        |text: &str, name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
     let side_c = line(&text, "Trinity (Side C)");
     assert!(side_c.contains("→ a disk of Trinity"), "{text}");
     assert!(side_c.contains("verified: tosec-c64"), "{text}");
     let side_d = line(&text, "Trinity (Side D)");
-    assert!(side_d.contains("found beside the game by its name"), "{text}");
+    assert!(
+        side_d.contains("found beside the game by its name"),
+        "{text}"
+    );
     assert!(side_d.contains("unverified suggestion"), "{text}");
     assert!(!side_d.contains("verified:"), "{text}");
     assert!(text.contains("added only if you tick it"), "{text}");
     // Not ticked: the preview copies only the verified disk.
     state.reviewing_add = true;
     let (text, _) = found_texts(&state);
-    assert!(text.contains("Copied into the private copy of Trinity:"), "{text}");
-    assert!(text.lines().any(|l| l.starts_with("• Trinity (Side C).d64")), "{text}");
-    assert!(!text.lines().any(|l| l.starts_with("• Trinity (Side D).d64")), "{text}");
+    assert!(
+        text.contains("Copied into the private copy of Trinity:"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("• Trinity (Side C).d64")),
+        "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.starts_with("• Trinity (Side D).d64")),
+        "{text}"
+    );
     assert!(text.contains("no disk there is overwritten"), "{text}");
-    assert!(text.contains("Confirm add") && text.contains("Cancel"), "{text}");
+    assert!(
+        text.contains("Confirm add") && text.contains("Cancel"),
+        "{text}"
+    );
     // Ticked: named in the preview, with what it is.
-    state.chosen_by_name.insert(PathBuf::from("/games/Trinity (Side D).d64"));
+    state
+        .chosen_by_name
+        .insert(PathBuf::from("/games/Trinity (Side D).d64"));
     let (text, _) = found_texts(&state);
     let previewed = line(
-        &text.lines().filter(|l| l.starts_with('•')).collect::<Vec<_>>().join("\n"),
+        &text
+            .lines()
+            .filter(|l| l.starts_with('•'))
+            .collect::<Vec<_>>()
+            .join("\n"),
         "Side D",
     );
     assert!(previewed.contains("unverified suggestion"), "{text}");
@@ -186,4 +206,62 @@ fn disks_found_beside_a_game_are_listed_with_why_and_name_only_ones_need_a_tick(
     state.reviewing_add = false;
     let (text, _) = found_texts(&state);
     assert!(!text.contains("Add to private copy"), "{text}");
+}
+
+fn offer_texts(found: &FoundDisk) -> String {
+    let context = egui::Context::default();
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            assert!(
+                !launch_offer_shown(ui, found, "Trinity", false),
+                "not clicked"
+            );
+        });
+    });
+    let mut text = String::new();
+    fn add(shape: &egui::Shape, found: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                found.push_str(text.galley.text());
+                found.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, found)),
+            _ => {}
+        }
+    }
+    for shape in &output.shapes {
+        add(&shape.shape, &mut text);
+    }
+    text
+}
+
+/// Owner decision 2026-12-03: started from a disk not in the copy, the game's
+/// page previews adding it (a name-only match said to be unverified), and
+/// one button adds it by the Saves page's step and plays.
+#[test]
+fn a_disk_not_in_the_copy_is_offered_on_the_games_page_to_add_and_play() {
+    let by_name = found_disk("Trinity (Side C).d64", kept_copies::FoundBy::Name, true);
+    let text = offer_texts(&by_name);
+    assert!(text.contains(NOT_IN_COPY_HEADING), "{text}");
+    assert!(text.contains("Trinity (Side C).d64"), "{text}");
+    assert!(text.contains("→ a disk of Trinity"), "{text}");
+    assert!(text.contains("unverified suggestion"), "{text}");
+    assert!(
+        text.contains("A backup of the copy is made first"),
+        "{text}"
+    );
+    assert!(text.contains("nothing already in it changes"), "{text}");
+    assert!(text.contains("Undo is on the game's Saves page"), "{text}");
+    assert!(text.contains("Add to private copy and play"), "{text}");
+    let verified = found_disk(
+        "Trinity (Side C).d64",
+        kept_copies::FoundBy::Dat {
+            game: "Trinity (1986)(Infocom)".into(),
+            catalogue: "tosec-c64".into(),
+        },
+        true,
+    );
+    let text = offer_texts(&verified);
+    assert!(text.contains("verified: tosec-c64"), "{text}");
+    assert!(!text.contains("unverified"), "{text}");
 }
