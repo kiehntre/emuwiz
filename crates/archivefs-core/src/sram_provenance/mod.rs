@@ -32,7 +32,9 @@ mod inventory;
 mod protocol;
 mod store;
 pub(crate) use capture::prepare_attested;
-pub use inventory::inventory_with_sram_origins;
+pub use inventory::{
+    discovered_native_save_root, inventory_with_sram_origins, with_native_save_root,
+};
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// How a Play with cheats session that could not be observed is explained:
 /// the game still plays, but its saves are not recorded as made with cheats.
