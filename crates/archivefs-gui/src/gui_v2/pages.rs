@@ -2162,18 +2162,21 @@ impl App {
         // not beside a promise that nothing is renamed here.
         ui.label("Read-only verification. Your original game files are never renamed, moved or deleted here. Verification is optional; you do not need it to play.");
         if self.check_platform.is_none() {
-            if ui
-                .button("Folder systems…")
-                .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
-                .clicked()
-            {
-                self.open_folder_systems(None);
-            }
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
-            ui.label(theme::card_title("Choose a platform"));
+            // On the title's own line, so the list starts where it did.
+            ui.horizontal(|ui| {
+                ui.label(theme::card_title("Choose a platform"));
+                if ui
+                    .button("Folder systems…")
+                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
+                    .clicked()
+                {
+                    self.open_folder_systems(None);
+                }
+            });
             // Arcade readiness is read from the saved DAT registry, the same
             // way the platform Check page decides whether it can verify
             // arcade sets. It used to be asserted for every Arcade row
