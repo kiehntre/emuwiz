@@ -19,7 +19,7 @@ use crate::chd_redump::{
     ChdRedumpError, ExpectedTrack, ObservedTrack, SubchannelState, TrackHashes,
     TrackVerificationStatus, compare_track_sets, verify_open_chd_with,
 };
-use crate::dat::audit::AuditVerdict;
+use crate::dat::audit::{AuditVerdict, DumpStatus};
 use crate::dat::index::DatIndex;
 use crate::dat::model::DatGameEntry;
 use crate::dat::sources::audit_run::AuditedFileHashes;
@@ -160,9 +160,16 @@ fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -
     if candidates.is_empty() {
         return AuditVerdict::NotInDat;
     }
-    let matched: Vec<&DatGameEntry> = candidates
+    // A disc whose catalogue entry marks any track as a bad dump or never
+    // dumped is not the game, whatever its hashes say.
+    let (verifiable, flagged): (Vec<&DatGameEntry>, Vec<&DatGameEntry>) = candidates
         .iter()
         .filter_map(|at| games.get(*at))
+        .partition(|game| {
+            track_roms(game).all(|rom| DumpStatus::of(rom.status.as_deref()).is_verifiable())
+        });
+    let matched: Vec<&DatGameEntry> = verifiable
+        .into_iter()
         .filter(|game| {
             let expected = expected_tracks(game);
             // Every track must be judged by SHA-1, as the identity says.
@@ -174,6 +181,11 @@ fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -
         })
         .collect();
     match matched.as_slice() {
+        [] if !flagged.is_empty() => AuditVerdict::Ambiguous {
+            detail:
+                "The disc matches a catalogue entry that marks a track as a bad dump or not dumped"
+                    .into(),
+        },
         [] => AuditVerdict::Ambiguous {
             detail: "The first track matches a catalogue disc, but the disc's other tracks do not"
                 .into(),

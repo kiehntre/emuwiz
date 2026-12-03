@@ -679,10 +679,11 @@ impl RetroArchStdinBackend {
         };
         let want = u64::from(len).min(end - address) as u32;
         let first = echoed - binding.base;
-        // Whole 16-bit words where the bytes of a word are swapped.
+        // Whole words where the bytes of a word are swapped.
         let (from, to) = match binding.layout {
             Layout::Identity => (first, first + want),
             Layout::Swap16 => (first & !1, (first + want + 1) & !1),
+            Layout::Swap32 => (first & !3, (first + want + 3) & !3),
         };
         let mut bytes = Vec::with_capacity((to - from) as usize);
         let mut at = from;
@@ -704,9 +705,17 @@ impl RetroArchStdinBackend {
             }
             at += read.len();
         }
-        if binding.layout == Layout::Swap16 {
-            for word in bytes.chunks_exact_mut(2) {
-                word.swap(0, 1);
+        match binding.layout {
+            Layout::Identity => {}
+            Layout::Swap16 => {
+                for word in bytes.chunks_exact_mut(2) {
+                    word.swap(0, 1);
+                }
+            }
+            Layout::Swap32 => {
+                for word in bytes.chunks_exact_mut(4) {
+                    word.reverse();
+                }
             }
         }
         let skip = (first - from) as usize;

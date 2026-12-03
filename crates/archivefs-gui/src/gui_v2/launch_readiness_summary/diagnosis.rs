@@ -38,6 +38,10 @@ pub(crate) struct Finding {
     pub(crate) title: &'static str,
     pub(crate) why: &'static str,
     pub(crate) fix: Option<ReadinessAction>,
+    /// Exactly what is missing, in plain words, when the plan names it (for
+    /// example "Missing RetroArch core: swanstation_libretro"). Shown under
+    /// the title; never changes the fix.
+    pub(crate) missing: Option<String>,
     /// Raw evidence for the Details disclosure only.
     pub(crate) technical: Vec<String>,
 }
@@ -264,6 +268,7 @@ pub(crate) fn single(cause: Cause) -> Vec<Finding> {
         title,
         why,
         fix,
+        missing: None,
         technical: Vec::new(),
     }]
 }
@@ -314,6 +319,19 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         );
     }
     by_cause.sort_by_key(|(cause, _, _)| *cause);
+    // The one missing thing the plan names exactly: the RetroArch core.
+    let missing_core = match &candidate.target {
+        LaunchTarget::RetroArchCore { core_stem, .. }
+            if candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == LaunchBlockerKind::CoreMissing)
+                && !core_stem.trim().is_empty() =>
+        {
+            Some(format!("Missing RetroArch core: {}", core_stem.trim()))
+        }
+        _ => None,
+    };
     by_cause
         .into_iter()
         .map(|(cause, wording, technical)| {
@@ -326,6 +344,9 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 title,
                 why,
                 fix,
+                missing: (cause == Cause::EmulatorSetupIncomplete)
+                    .then(|| missing_core.clone())
+                    .flatten(),
                 technical,
             }
         })

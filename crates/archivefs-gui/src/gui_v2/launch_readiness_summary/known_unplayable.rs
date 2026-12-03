@@ -217,6 +217,7 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
         title,
         why,
         fix: None,
+        missing: None,
         technical: vec![format!("File evidence: {kind:?}")],
     }];
 }

@@ -147,14 +147,68 @@ impl Settings {
         Ok(text.unwrap_or_default())
     }
 
+    /// The game's own options file, where RetroArch would read one: named
+    /// after the content started, in the core's folder.
+    pub(super) fn game_options(
+        &self,
+        core: &str,
+        started: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        self.specific_options(core, started.file_stem())
+    }
+
+    /// The options file for the folder the content was started from.
+    fn folder_options(&self, core: &str, started: &Path) -> Result<Option<PathBuf>, String> {
+        self.specific_options(core, started.parent().and_then(Path::file_name))
+    }
+
+    fn specific_options(
+        &self,
+        core: &str,
+        name: Option<&std::ffi::OsStr>,
+    ) -> Result<Option<PathBuf>, String> {
+        if !self.on("game_specific_options", true) {
+            return Ok(None);
+        }
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let mut file = name.to_os_string();
+        file.push(".opt");
+        Ok(Some(self.core_folder(core)?.join(file)))
+    }
+
+    /// The core options RetroArch reads for content started from `started`,
+    /// picked as RetroArch 1.22.2 does (runloop_init_core_options_path): the
+    /// game's own file, then its folder's (both only with
+    /// game_specific_options), then the core's, then the global one. Only
+    /// the first that is there is read, never a mix.
+    pub(super) fn options_in_use(&self, core: &str, started: &Path) -> Result<String, String> {
+        let specific = [
+            self.game_options(core, started)?,
+            self.folder_options(core, started)?,
+        ];
+        for file in specific.into_iter().flatten() {
+            if let Some(text) = read(&file)? {
+                return Ok(text);
+            }
+        }
+        self.core_options(core)
+    }
+
     /// The core's own value for `option`.
     pub(super) fn option(&self, core: &str, option: &str) -> Result<Option<String>, String> {
         Ok(value(&self.core_options(core)?, option))
     }
 
-    /// The core's options in use that start with `prefix`, without `option`,
-    /// a line each.
-    pub(super) fn options(&self, core: &str, prefix: &str, option: &str) -> Result<String, String> {
+    /// The core's options in use that start with `prefix`, without those in
+    /// `leaving_out`, a line each.
+    pub(super) fn options(
+        &self,
+        core: &str,
+        prefix: &str,
+        leaving_out: &[&str],
+    ) -> Result<String, String> {
         let text = self.core_options(core)?;
         Ok(text
             .strip_prefix('\u{feff}')
@@ -162,7 +216,7 @@ impl Settings {
             .lines()
             .filter(|line| {
                 line.split_once('=').is_some_and(|(name, _)| {
-                    name.trim().starts_with(prefix) && name.trim() != option
+                    name.trim().starts_with(prefix) && !leaving_out.contains(&name.trim())
                 })
             })
             .flat_map(|line| [line, "\n"])

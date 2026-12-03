@@ -778,3 +778,37 @@ fn neither_a_search_nor_a_session_choice_puts_a_missing_file_first() {
     app.filter.show_missing = true;
     assert!(rows(&mut app, &context).contains(&6));
 }
+
+#[test]
+fn same_serial_wording_never_claims_a_revision_or_completeness() {
+    use archivefs_core::editions::Work;
+    use archivefs_core::playing_library::one_per_game::Election;
+    let mut work = Work {
+        kind: WorkKind::SameSerial,
+        platform: "PSX".into(),
+        title: "Game".into(),
+        work_ref: None,
+        editions: Vec::new(),
+        election: Election {
+            winners: Vec::new(),
+            decided_by: None,
+            ruled_out_by: Vec::new(),
+        },
+        chosen: None,
+        revision_unverified: true,
+    };
+    assert!(badge_text(&work, false).starts_with("Same serial — revision not verified · "));
+    work.chosen = Some(0);
+    assert!(
+        badge_text(&work, false).contains("Same serial — revision not verified · "),
+        "the label stays when a version is chosen"
+    );
+    work.revision_unverified = false;
+    let badge = badge_text(&work, false);
+    assert!(badge.contains("Same serial · ") && !badge.contains("not verified"));
+    assert_eq!(
+        completeness_note(WorkKind::SameSerial),
+        Some("Playable — disc completeness unknown")
+    );
+    assert_eq!(completeness_note(WorkKind::Catalogue), None);
+}
