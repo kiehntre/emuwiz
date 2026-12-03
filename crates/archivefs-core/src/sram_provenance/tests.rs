@@ -241,6 +241,7 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
                 context: ctx.clone(),
                 artifact,
                 explanation: "isolated native witness".into(),
+                made_with_cheats: false,
             }],
             reason: None,
         });
@@ -314,6 +315,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         context: ctx.clone(),
         artifact: artifact.clone(),
         explanation: "witness".into(),
+        made_with_cheats: false,
     };
     let receipt = Receipt {
         version: 1,
@@ -644,4 +646,189 @@ int main(int argc,char**argv){void*h=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);if(!h)r
             "caller scope changed with preload={preload}"
         );
     }
+}
+
+/// A Play with cheats launch folder and its composed settings, built the way
+/// the cheat runtime composes them.
+fn cheat_launch(t: &Path, real: &str, generated_saves: &Path) -> (Scope, CheatRunAttestation) {
+    fs::write(t.join("retroarch.cfg"), real).unwrap();
+    let saves = t.join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    let s = Stamp::from_metadata(&fs::metadata(&saves).unwrap());
+    let scope = Scope {
+        selected_executable: t.join("host"),
+        selected_core: t.join("core.so"),
+        configuration: object(&t.join("retroarch.cfg")).unwrap().0,
+        saves: saves.clone(),
+        saves_identity: DirectoryIdentity {
+            device: s.device,
+            inode: s.inode,
+        },
+        profile: "Native/User".into(),
+    };
+    let approved = crate::launch::retroarch_resource_projection::approved_retroarch_launch_root();
+    fs::create_dir_all(&approved).unwrap();
+    let launch_root = tempfile::Builder::new()
+        .prefix("chronos-attest-test-")
+        .tempdir_in(&approved)
+        .unwrap()
+        .keep();
+    let config = launch_root.join("retroarch.cfg");
+    let (text, _) = crate::launch::cheat_runtime_retroarch::compose_base_config(
+        Some(real),
+        &format!(
+            "config_save_on_exit = \"false\"\nsavefile_directory = \"{}\"\n",
+            generated_saves.display()
+        ),
+    );
+    fs::write(&config, text).unwrap();
+    let attestation = CheatRunAttestation {
+        composed_config: config,
+        launch_root,
+        game_sha256: "abc".into(),
+        pre_cheat_snapshots: Vec::new(),
+    };
+    (scope, attestation)
+}
+
+#[test]
+fn only_emuwiz_composed_cheat_settings_saving_to_the_real_folder_are_attested() {
+    let t = tempfile::tempdir().unwrap();
+    let real = "video_driver = \"gl\"\nsavefile_directory = \"/elsewhere\"\n";
+    let saves = t.path().join("saves");
+    let (scope, a) = cheat_launch(t.path(), real, &saves);
+    let attested =
+        |a: &CheatRunAttestation| capture::attested_config(&a.composed_config.clone(), &scope, a);
+    attested(&a).unwrap();
+    // Another file than the attested one.
+    let other = a.launch_root.join("other.cfg");
+    fs::copy(&a.composed_config, &other).unwrap();
+    assert!(capture::attested_config(&other, &scope, &a).is_err());
+    // Saves somewhere else than the real save folder.
+    let (scope2, b) = cheat_launch(t.path(), real, &t.path().join("scratch-saves"));
+    assert!(capture::attested_config(&b.composed_config.clone(), &scope2, &b).is_err());
+    // A copied setting that is not in the real settings.
+    let mut text = fs::read_to_string(&a.composed_config).unwrap();
+    text.insert_str(0, "input_driver = \"forged\"\n");
+    fs::write(&a.composed_config, &text).unwrap();
+    assert!(attested(&a).is_err());
+    // Not composed by EmuWiz, or pulling in another file.
+    fs::write(&a.composed_config, "video_driver = \"gl\"\n").unwrap();
+    assert!(attested(&a).is_err());
+    let (_, c) = cheat_launch(t.path(), real, &saves);
+    let mut text = fs::read_to_string(&c.composed_config).unwrap();
+    text.push_str("#include \"/tmp/x.cfg\"\n");
+    fs::write(&c.composed_config, &text).unwrap();
+    assert!(capture::attested_config(&c.composed_config.clone(), &scope, &c).is_err());
+    // Keeping saves beside the game.
+    let (_, d) = cheat_launch(t.path(), real, &saves);
+    let mut text = fs::read_to_string(&d.composed_config).unwrap();
+    text.push_str("savefiles_in_content_dir = \"true\"\n");
+    fs::write(&d.composed_config, &text).unwrap();
+    assert!(capture::attested_config(&d.composed_config.clone(), &scope, &d).is_err());
+    // A launch folder outside EmuWiz's launch roots.
+    let mut e = a.clone();
+    e.launch_root = t.path().to_path_buf();
+    e.composed_config = t.path().join("retroarch.cfg");
+    assert!(capture::attested_config(&e.composed_config.clone(), &scope, &e).is_err());
+    for x in [a, b, c, d] {
+        let _ = fs::remove_dir_all(x.launch_root);
+    }
+}
+
+#[test]
+fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
+    use crate::save_snapshots::*;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("snapshots");
+    let save = t.path().join("game.srm");
+    fs::write(&save, b"before cheats").unwrap();
+    let sorted = t.path().join("Gambatte").join("game.srm");
+    fs::create_dir_all(sorted.parent().unwrap()).unwrap();
+    fs::write(&sorted, b"before cheats, per-core folder").unwrap();
+    let make_from = |path: &Path, id: &str, game: &str| {
+        create_snapshot(&SaveSnapshotRequest {
+            location: SaveLocation {
+                path: path.to_path_buf(),
+                emulator: Some("RetroArch".into()),
+                profile: None,
+                artifact_type: SaveArtifactType::Sram,
+                provenance: SaveProvenance::EmulatorProfile,
+            },
+            game_identity: Some(format!("LooseRomSha256:{game}")),
+            platform: None,
+            storage_root: root.clone(),
+            available_space_bytes: None,
+            snapshot_id: Some(id.into()),
+            now_unix_seconds: Some(1),
+            emulator_use: EmulatorUseStatus::NotDetected,
+        })
+        .unwrap()
+    };
+    let make = |id: &str, game: &str| make_from(&save, id, game);
+    let kept = make("pre-cheat-1-0", "abc");
+    make_from(&sorted, "pre-cheat-4-0", "abc");
+    make("pre-cheat-2-0", "def");
+    make("ordinary-3", "abc");
+    let attest = |ids: &[&str]| CheatRunAttestation {
+        composed_config: PathBuf::new(),
+        launch_root: PathBuf::new(),
+        game_sha256: "ABC".into(),
+        pre_cheat_snapshots: ids.iter().map(|s| s.to_string()).collect(),
+    };
+    capture::pre_cheat_backups_hold(&root, &attest(&[]), t.path()).unwrap();
+    capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).unwrap();
+    // Kept from another folder than the one this run saves to.
+    assert!(
+        capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), &t.path().join("x"))
+            .is_err()
+    );
+    // RetroArch's sorted per-core folder (saves/Gambatte/game.srm) is inside
+    // the folder this run saves to, as play_protect finds and capture
+    // observes it; a folder beside or beneath it is not.
+    capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-4-0"]), t.path()).unwrap();
+    capture::pre_cheat_backups_hold(
+        &root,
+        &attest(&["pre-cheat-1-0", "pre-cheat-4-0"]),
+        t.path(),
+    )
+    .unwrap();
+    assert!(
+        capture::pre_cheat_backups_hold(
+            &root,
+            &attest(&["pre-cheat-4-0"]),
+            &t.path().join("Gambatte").join("deeper")
+        )
+        .is_err()
+    );
+    let saves = Path::new("/run/saves");
+    assert!(capture::kept_inside(
+        Path::new("/run/saves/Gambatte/a.srm"),
+        saves
+    ));
+    for outside in [
+        "/run/saves",
+        "/run/savesX/a.srm",
+        "/run/saves/../a.srm",
+        "run/saves/a.srm",
+    ] {
+        assert!(
+            !capture::kept_inside(Path::new(outside), saves),
+            "{outside}"
+        );
+    }
+    // Another game's backup, a plain snapshot, or one that does not exist.
+    for id in ["pre-cheat-2-0", "ordinary-3", "pre-cheat-9-9"] {
+        assert!(
+            capture::pre_cheat_backups_hold(&root, &attest(&[id]), t.path()).is_err(),
+            "{id}"
+        );
+    }
+    // A named backup that no longer verifies.
+    let file = kept
+        .storage_path
+        .join("files")
+        .join(&kept.manifest.artifacts[0].relative_path);
+    fs::write(&file, b"tampered").unwrap();
+    assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).is_err());
 }

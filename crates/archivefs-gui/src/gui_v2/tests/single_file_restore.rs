@@ -94,6 +94,7 @@ impl World {
             },
             artifact: object,
             explanation: "witness".into(),
+            made_with_cheats: false,
         });
         Self {
             dir,
