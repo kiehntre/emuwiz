@@ -38,22 +38,31 @@ pub(super) struct Transcript {
     pub reason: Option<String>,
     open: BTreeMap<(u32, u64), Pending>,
     read_paths: BTreeSet<PathBuf>,
+    /// Saves opened for reading that no origin of this game names. Noted,
+    /// never evidence; observation continues so a later problem still shows.
+    unrecorded: BTreeSet<PathBuf>,
     read_verified: BTreeSet<PathBuf>,
     reads: BTreeMap<PathBuf, ReadEvidence>,
     read_bytes: usize,
     pub artifacts: BTreeMap<PathBuf, Object>,
 }
 impl Transcript {
-    /// Every save path opened for reading, refused or not.
-    pub(super) fn read_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.read_paths
+    /// Saves read that no origin of this game names.
+    pub(super) fn unrecorded(&self) -> &BTreeSet<PathBuf> {
+        &self.unrecorded
     }
-    fn refuse(&mut self, why: impl Into<String>) {
-        if self.reason.is_none() {
-            self.reason = Some(why.into());
-        }
+    /// Everything about the session was observed and proved, except that it
+    /// read saves no origin of this game names (Codex on #728: only then can
+    /// the session be "made before tracking"; any other problem is a failure).
+    pub(super) fn complete_but_unrecorded(&self) -> bool {
+        self.lifecycle_complete()
+            && self
+                .read_paths
+                .iter()
+                .all(|p| self.read_verified.contains(p) || self.unrecorded.contains(p))
+            && self.reason.is_none()
     }
-    pub fn complete(&self) -> bool {
+    fn lifecycle_complete(&self) -> bool {
         self.initialized
             && self.mapped
             && self.configured
@@ -62,6 +71,15 @@ impl Transcript {
             && self.ended
             && !self.active
             && self.open.is_empty()
+    }
+    fn refuse(&mut self, why: impl Into<String>) {
+        if self.reason.is_none() {
+            self.reason = Some(why.into());
+        }
+    }
+    pub fn complete(&self) -> bool {
+        self.lifecycle_complete()
+            && self.unrecorded.is_empty()
             && self.read_paths.is_subset(&self.read_verified)
             && self.reason.is_none()
     }
@@ -102,7 +120,9 @@ impl Transcript {
                 if flags & 1 != 0 {
                     self.read_paths.insert(path.clone());
                     match eligible.get(&path) {
-                        None => return Err(UNRECORDED_OPEN.into()),
+                        None => {
+                            self.unrecorded.insert(path.clone());
+                        }
                         Some(e) if e.artifact.stamp != stamp => {
                             return Err(
                                 "A recorded SRAM artifact was opened for reading after it changed"
@@ -128,6 +148,10 @@ impl Transcript {
                     .ok_or("Read without an observed descriptor open")?;
                 if p.path != path || !p.stamp.object(&stamp) {
                     return Err("Read descriptor identity changed".into());
+                }
+                if self.unrecorded.contains(&path) {
+                    // Never evidence: the session cannot record provenance.
+                    return Ok(());
                 }
                 let e = eligible
                     .get(&path)
@@ -428,7 +452,8 @@ fn read_exact(s: &mut UnixStream, mut b: &mut [u8], stop: &AtomicBool) -> Result
 pub(super) fn check_unrecorded_reads(ctx: &Context, origin: &SramOrigin) {
     use super::capture::made_before_tracking;
     use std::os::unix::ffi::OsStrExt;
-    fn open_event(origin: &SramOrigin) -> Vec<u8> {
+    // Descriptor 4, the read flag, token 1; the kind is passed to `file`.
+    fn event(origin: &SramOrigin) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend(4u32.to_le_bytes());
         out.extend(1u32.to_le_bytes());
@@ -454,32 +479,51 @@ pub(super) fn check_unrecorded_reads(ctx: &Context, origin: &SramOrigin) {
         out.extend(0u32.to_le_bytes());
         out
     }
+    // A session whose whole lifecycle was observed.
+    let observed = || Transcript {
+        initialized: true,
+        mapped: true,
+        configured: true,
+        loads: 1,
+        loaded: true,
+        ended: true,
+        ..Transcript::default()
+    };
+    let mut other = origin.clone();
+    other.artifact.path = origin.artifact.path.with_file_name("other-game.srm");
     let none = BTreeMap::new();
     let unclaimed = BTreeSet::new();
-    let claimed = BTreeSet::from([origin.artifact.path.clone()]);
-    // No record at all: made before tracking, unless another record (for
-    // any game) names the path.
-    let mut t = Transcript::default();
-    let refused = t.file(4, &open_event(origin), ctx, &none).unwrap_err();
-    assert_eq!(refused, UNRECORDED_OPEN);
-    t.reason = Some(refused);
-    assert!(made_before_tracking(&t, &none, &unclaimed));
-    assert!(!made_before_tracking(&t, &none, &claimed));
-    // A recorded save whose bytes changed is a failure, never "before".
+    let claimed = BTreeSet::from([other.artifact.path.clone()]);
+    // Only an unrecorded read (opened, read, closed): made before tracking,
+    // unless any record, for any game, names the path. Never complete.
+    let mut t = observed();
+    t.file(4, &event(&other), ctx, &none).unwrap();
+    t.file(10, &event(&other), ctx, &none).unwrap();
+    assert!(!t.complete());
+    assert!(t.reason.is_none());
+    assert!(made_before_tracking(&t, &unclaimed));
+    assert!(!made_before_tracking(&t, &claimed));
+    // Codex on #728: a later problem in the same session is still seen. An
+    // unrecorded read, then a recorded save opened after it changed: Failed.
     let mut stale = origin.clone();
     stale.artifact.stamp.size += 1;
     let recorded = BTreeMap::from([(origin.artifact.path.clone(), stale)]);
-    let mut t = Transcript::default();
-    let refused = t.file(4, &open_event(origin), ctx, &recorded).unwrap_err();
+    let mut t = observed();
+    t.file(4, &event(&other), ctx, &recorded).unwrap();
+    t.file(10, &event(&other), ctx, &recorded).unwrap();
+    let refused = t.file(4, &event(origin), ctx, &recorded).unwrap_err();
     assert!(refused.contains("after it changed"), "{refused}");
-    t.reason = Some(refused);
-    assert!(!made_before_tracking(&t, &recorded, &claimed));
-    assert!(!made_before_tracking(&t, &recorded, &unclaimed));
-    // Any other reason is never "before tracking".
+    t.refuse(refused);
+    assert!(!made_before_tracking(&t, &unclaimed));
+    // An unrecorded read in a session not fully observed: Failed.
     let mut t = Transcript::default();
-    t.read_paths.insert(origin.artifact.path.clone());
-    t.reason = Some("Incomplete native observer lifecycle".into());
-    assert!(!made_before_tracking(&t, &none, &unclaimed));
+    t.file(4, &event(&other), ctx, &none).unwrap();
+    t.file(10, &event(&other), ctx, &none).unwrap();
+    assert!(!made_before_tracking(&t, &unclaimed));
+    // An unrecorded read still open at the end: Failed.
+    let mut t = observed();
+    t.file(4, &event(&other), ctx, &none).unwrap();
+    assert!(!made_before_tracking(&t, &unclaimed));
 }
 
 #[cfg(test)]

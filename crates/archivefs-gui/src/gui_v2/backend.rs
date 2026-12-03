@@ -32,7 +32,9 @@ pub(super) struct Preferences {
     /// Play with cheats sessions whose "tracking could not be verified"
     /// notice was dismissed on the Saves page. Only the notice is hidden;
     /// the session's receipt is kept and nothing about its saves changes.
-    #[serde(default)]
+    /// Not written while empty, so a first start saves exactly
+    /// `FIRST_START_GUI_PREFERENCES_JSON`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
