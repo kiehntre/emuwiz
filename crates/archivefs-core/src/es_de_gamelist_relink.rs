@@ -595,7 +595,25 @@ pub fn system_of<'a>(
 /// Why ES-DE cannot follow a game into `folder`, naming where ES-DE reads
 /// that platform's games when EmuWiz's identities know it.
 fn not_read_by_es_de(folder: &Path, systems: &[EsDeSystem]) -> String {
-    let hint = folder
+    match es_de_alternative(systems, folder) {
+        Some((fullname, system)) => format!(
+            "ES-DE does not read games from {}: it reads {fullname} games from {} (or from the folder its custom systems file names)",
+            folder.display(),
+            system.display()
+        ),
+        None => format!("ES-DE does not read games from {}", folder.display()),
+    }
+}
+
+/// For a game folder ES-DE does not read, the folder beside it where ES-DE
+/// reads that platform's games (with ES-DE's name for the platform), found
+/// through EmuWiz's platform identities and the systems ES-DE reads. `None`
+/// when ES-DE reads `folder`, or the platform or its ES-DE system is unknown.
+pub fn es_de_alternative(systems: &[EsDeSystem], folder: &Path) -> Option<(&'static str, PathBuf)> {
+    if systems.iter().any(|system| system.folder == folder) {
+        return None;
+    }
+    folder
         .file_name()
         .and_then(|name| crate::platform::detect::platform_for_folder_name(&name.to_string_lossy()))
         .and_then(|platform| crate::launch::es_de_export::es_de_system_for_platform(platform.id))
@@ -603,16 +621,8 @@ fn not_read_by_es_de(folder: &Path, systems: &[EsDeSystem]) -> String {
             systems
                 .iter()
                 .find(|s| s.name == mapping.es_de_system && s.folder.parent() == folder.parent())
-                .map(|s| (mapping.es_de_fullname, s))
-        });
-    match hint {
-        Some((fullname, system)) => format!(
-            "ES-DE does not read games from {}: it reads {fullname} games from {} (or from the folder its custom systems file names)",
-            folder.display(),
-            system.folder.display()
-        ),
-        None => format!("ES-DE does not read games from {}", folder.display()),
-    }
+                .map(|s| (mapping.es_de_fullname, s.folder.clone()))
+        })
 }
 
 /// A move that crosses ES-DE systems: the old and new systems and the path
@@ -734,7 +744,7 @@ fn transfer(
             // Only worth reporting when the old system's gamelist lists it.
             if let Ok(Some((from, _))) = system_of(systems, old) {
                 let file = gamelists.join(&from.name).join("gamelist.xml");
-                if read_bounded_gamelist(&file).is_some_and(|bytes| {
+                if read_bounded_gamelist(&file).is_ok_and(|bytes| {
                     old.file_name().is_some_and(|name| {
                         String::from_utf8_lossy(&bytes).contains(&*encode(&name.to_string_lossy()))
                     })

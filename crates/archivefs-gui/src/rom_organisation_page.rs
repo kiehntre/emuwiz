@@ -11,7 +11,7 @@
 //! The page states loudly that planning changes nothing until the user
 //! approves, and never offers Apply for conflicts, blocked or unknown entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
@@ -979,6 +979,12 @@ impl RomOrganisationPageState {
                 &RommTitles::new(load_romm_cache().as_ref()),
                 &stop,
             );
+            let moves: BTreeMap<PathBuf, PathBuf> = plan
+                .suggested()
+                .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+                .collect();
+            self.external_listing
+                .add_es_de_folder_alternatives(&moves, &home);
             if stop() {
                 return false;
             }

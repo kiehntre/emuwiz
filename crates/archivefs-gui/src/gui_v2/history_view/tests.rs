@@ -1049,6 +1049,8 @@ fn history_shows_recorded_playlist_changes_read_only() {
         rewritten,
         skipped,
         planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
     };
     let record = Ok(PlaylistRecord {
         version: 1,
@@ -1101,6 +1103,8 @@ fn history_names_es_de_gamelist_changes_and_counts_backups() {
         rewritten,
         skipped: Vec::new(),
         planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
     };
     let kept = |name: &str| (PathBuf::from(name), PathBuf::from(format!("{name}.b")));
     let record = Ok(PlaylistRecord {

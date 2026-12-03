@@ -87,6 +87,46 @@ impl ExternalListing {
         listing
     }
 
+    /// For each game whose proposed folder ES-DE does not read, the folder
+    /// where ES-DE reads that platform's games, as an alternative the person
+    /// may choose. Their destination is never changed here, and ES-DE's
+    /// configuration is only read. Only for destinations in ES-DE's own ROM
+    /// folder, when ES-DE is set up under `home`.
+    pub(crate) fn add_es_de_folder_alternatives(
+        &mut self,
+        moves: &BTreeMap<PathBuf, PathBuf>,
+        home: &Path,
+    ) {
+        use archivefs_core::es_de_gamelist_relink as es_de;
+        let es_de_root = es_de::es_de_root(home);
+        if moves.is_empty() || !es_de_root.join("gamelists").is_dir() {
+            return;
+        }
+        let roots = es_de::rom_roots(home);
+        let systems = es_de::es_de_systems(&es_de_root, &roots);
+        for (game, destination) in moves {
+            let Some(folder) = destination.parent() else {
+                continue;
+            };
+            if folder
+                .parent()
+                .is_none_or(|parent| !roots.iter().any(|root| root == parent))
+            {
+                continue;
+            }
+            if let Some((fullname, alternative)) = es_de::es_de_alternative(&systems, folder) {
+                self.add(
+                    game,
+                    format!(
+                        "{ES_DE_FOLDER}{}: ES-DE reads {fullname} games from {}",
+                        folder.display(),
+                        alternative.display()
+                    ),
+                );
+            }
+        }
+    }
+
     fn add(&mut self, game: &Path, label: String) {
         self.by_game
             .entry(game.to_path_buf())
@@ -112,6 +152,8 @@ impl ExternalListing {
                 let count = if count == 1 { String::new() } else { format!("{count} ") };
                 if label == ROMM {
                     format!("{label}: {count}{games} (it finds the new names at its next scan of the system)")
+                } else if label.starts_with(ES_DE_FOLDER) {
+                    format!("{label} ({count}{games}). {ES_DE_FOLDER_CHOICE}")
                 } else if label.starts_with(ES_DE_ARTWORK) {
                     format!("{label}: {count}{games} ({ARTWORK_FOLLOWS})")
                 } else if label.starts_with(RETROARCH) {
@@ -134,6 +176,9 @@ const RETROARCH_FOLLOWS: &str =
 const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, and moved to the new system's gamelist when the game moves to another system ES-DE has; a backup is kept";
 /// B20: ES-DE's downloaded artwork is renamed with the game.
 const ES_DE_ARTWORK: &str = "ES-DE artwork ";
+/// A proposed folder ES-DE does not read, with the one it reads instead.
+const ES_DE_FOLDER: &str = "ES-DE does not read ";
+const ES_DE_FOLDER_CHOICE: &str = "Your folder is kept; ES-DE will not show these games there, and their ES-DE entries and artwork stay where they are. To use ES-DE's folder instead, create it before you preview again: Organise uses an existing folder it recognises for the platform. ES-DE's settings are not changed.";
 const ARTWORK_FOLLOWS: &str = "renamed with the game, and moved with it to another system ES-DE has, unless ES-DE may be open; never overwritten";
 
 /// The heading above [`ExternalListing::lines`]: each line says whether
@@ -203,5 +248,40 @@ mod tests {
             std::fs::read_to_string(lpl_dir.join("Favourites.lpl")).unwrap(),
             lpl
         );
+    }
+
+    /// Owner 2026-12-03: a proposed folder ES-DE does not read (Organise's
+    /// full platform name) is shown with ES-DE's folder as an alternative;
+    /// the destination itself is not changed and ES-DE's files are only read.
+    #[test]
+    fn a_folder_es_de_does_not_read_is_shown_with_its_es_de_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let roms = home.path().join("ROMs");
+        std::fs::create_dir_all(roms.join("snes")).unwrap();
+        std::fs::create_dir_all(home.path().join("ES-DE/gamelists/snes")).unwrap();
+        let game = roms.join("snes/Game.nes");
+        let moves = BTreeMap::from([
+            (
+                game.clone(),
+                roms.join("Nintendo Entertainment System/Game (USA).nes"),
+            ),
+            (roms.join("snes/Kept.sfc"), roms.join("snes/Kept (USA).sfc")),
+        ]);
+        let mut listing = ExternalListing::default();
+        listing.add_es_de_folder_alternatives(&moves, home.path());
+        let approved: BTreeSet<String> = moves
+            .keys()
+            .map(|g| g.to_string_lossy().into_owned())
+            .collect();
+        let lines = listing.lines(&approved);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("Nintendo Entertainment System games from"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains(&*roms.join("nes").to_string_lossy()));
+        assert!(lines[0].contains("Your folder is kept"));
+        assert!(!roms.join("nes").exists() && !home.path().join("ES-DE/custom_systems").exists());
     }
 }
