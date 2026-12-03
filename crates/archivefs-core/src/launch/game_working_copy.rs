@@ -58,13 +58,16 @@ fn has_extension(content: &Path, wanted: &str) -> bool {
 const COMMODORE_64: &str = "Commodore 64";
 
 /// Loose disk images the system's emulator writes a game's saves into, each
-/// kept by itself. VICE writes to all of these. Its tape formats are not here:
+/// kept by itself. VICE writes to all of these. Caprice32 (cap32) writes a
+/// CPC disk's changes beside it, in the copy's folder (see
+/// [`computer_play::saves_kept_with_copy`]), and never into the disk. Its tape formats are not here:
 /// VICE left a `.t64` and a `.tap` untouched even by a program saving to them,
 /// for its RetroArch core has no RECORD button.
 fn loose_disk_formats(platform_id: &str) -> &'static [&'static str] {
     match platform_id {
         COMMODORE_64 => &["d64", "g64", "d71", "d81", "d81ns"],
         "Commodore 128" => &["d64", "g64", "d71", "d81"],
+        "Amstrad CPC" => &["dsk"],
         _ => &[],
     }
 }
@@ -145,18 +148,23 @@ fn redirect_for_launch_at(
     }
     if is_loose_single_file(platform_id, content) {
         return if is_loose_disk(platform_id, content) {
-            let started = redirect_loose_disks(&root, content, arguments, &names_in_history)?;
+            let own_saves = computer_play::saves_kept_with_copy(platform_id);
+            let (started, home) =
+                redirect_loose_disks_home(&root, content, arguments, &names_in_history, own_saves)?;
             let store = computer_play::Store::of(&root, content, &digest_of(content)?)?;
             let play = store.play()?;
             // Nothing chosen is the controller's left stick for the joystick,
             // and that is never a reason not to play: the D-pad works anyway.
-            let chosen = play != computer_play::Play::default();
+            // Saves that cannot be kept with the copy are.
+            let chosen = play != computer_play::Play::default() || own_saves;
             let settings = match super::copy_settings::Settings::of(profile) {
                 Ok(settings) => settings,
                 Err(_) if !chosen => return Ok(()),
                 Err(error) => return Err(error),
             };
-            match computer_play::prepare(&settings, arguments, &started, &store, &play) {
+            match computer_play::prepare(
+                &settings, arguments, &started, &home, own_saves, &store, &play,
+            ) {
                 Err(_) if !chosen => Ok(()),
                 done => done,
             }
@@ -240,19 +248,43 @@ pub(crate) fn redirect_loose_into(
 
 /// Keeps every disk of the game `content` is a disk of. Several are started
 /// from a private playlist, which RetroArch swaps disks by.
+#[cfg(test)]
 pub(crate) fn redirect_loose_disks(
     root: &Path,
     content: &Path,
     arguments: &mut [OsString],
     history: History,
 ) -> Result<PathBuf, String> {
-    let kept = keep_loose_disks(root, content, history)?;
+    redirect_loose_disks_home(root, content, arguments, history, false).map(|(started, _)| started)
+}
+
+/// [`redirect_loose_disks`], and the game's own private folder, whose backups
+/// take in what is saved there.
+///
+/// With `saves_by_name` the emulator keeps a disk's saves beside it by the
+/// disk's file name (Caprice32): the disks are then started by their copies'
+/// own names, which an EmuWiz rename does not change, never by a link with
+/// the current name; and the folder is the same whichever disk is started,
+/// with the saves the game's other kept folders hold copied into it.
+fn redirect_loose_disks_home(
+    root: &Path,
+    content: &Path,
+    arguments: &mut [OsString],
+    history: History,
+    saves_by_name: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (kept, folders) = keep_loose_disks_home(root, content, history, saves_by_name)?;
+    let home = if saves_by_name {
+        saves_home(&folders)?
+    } else {
+        folders.first().cloned().ok_or("the game has no disk")?
+    };
     let started = match kept.as_slice() {
         [only] => only.clone(),
         several => disk_list(root, content, several, "m3u", "")?,
     };
     redirect_arguments(arguments, content, &started)?;
-    Ok(started)
+    Ok((started, home))
 }
 
 /// What the game `content` is played with. Makes no copy.
@@ -349,11 +381,151 @@ fn is_game_folder(folder: &Path) -> bool {
 ///
 /// The disks the player added to it come after its own.
 fn keep_loose_disks(root: &Path, content: &Path, history: History) -> Result<Vec<PathBuf>, String> {
-    let (mut kept, folders) = keep_own_disks(root, content, history)?;
+    keep_loose_disks_home(root, content, history, false).map(|(kept, _)| kept)
+}
+
+/// [`keep_loose_disks`], and the kept folders of the game's disks, the first
+/// disk's first. `copy_names`: see [`keep_own_disks`].
+fn keep_loose_disks_home(
+    root: &Path,
+    content: &Path,
+    history: History,
+    copy_names: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let (mut kept, folders) = keep_own_disks(root, content, history, copy_names)?;
+    if folders.is_empty() {
+        return Err("the game has no disk".into());
+    }
     for folder in &folders {
         kept.extend(added_disks(folder)?);
     }
-    Ok(kept)
+    Ok((kept, folders))
+}
+
+/// The most a save beside a disk may be to be copied between folders.
+const MAX_SAVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The folder a game's saves are kept in, whichever disk is started: the
+/// first, by path, of the kept folders holding its disks. A disk played by
+/// itself before it was known to be this game's has its own folder, and its
+/// saves there: each is copied into that folder, and checked, unless an equal
+/// one is there already. Nothing is moved or deleted. Two different saves for
+/// one disk refuse the launch, for only the player can say which to keep.
+///
+/// What was copied in is written down in the folder ([`TAKEN_IN`]), by the
+/// folder it came from and its SHA-256: once the game has saved over it
+/// there, the original left as it was is no conflict. An original that has
+/// changed since it was copied in is.
+fn saves_home(folders: &[PathBuf]) -> Result<PathBuf, String> {
+    let home = folders
+        .iter()
+        .min()
+        .cloned()
+        .ok_or("the game has no disk")?;
+    let noted = home.join(TAKEN_IN);
+    let mut taken_in: std::collections::BTreeMap<String, String> = match std::fs::read(&noted) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map_err(|e| format!("{} cannot be read: {e}", noted.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", noted.display())),
+    };
+    let before = taken_in.clone();
+    for other in folders.iter().filter(|folder| **folder != home) {
+        let from = other.file_name().unwrap_or_default().to_string_lossy();
+        for (relative, bytes) in saves_in(other)? {
+            let target = home.join(&relative);
+            let key = format!("{from}/{}", relative.display());
+            let digest = hex(&Sha256::digest(&bytes));
+            match std::fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    let same = std::fs::read(&target).ok().as_deref() == Some(bytes.as_slice());
+                    if same {
+                        taken_in.insert(key, digest);
+                    } else if taken_in.get(&key) != Some(&digest) {
+                        return Err(format!(
+                            "this game's disks were played separately before, and two different \
+                             saves are kept for {}: in {} and in {}. EmuWiz will not choose \
+                             between them. Back up both on the game's Saves page, then make them \
+                             the same, with the one you want to keep, and play again",
+                            relative.display(),
+                            home.display(),
+                            other.display(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    taken_in.insert(key, digest);
+                    if let Some(parent) = target.parent() {
+                        ensure_private_dir(parent)?;
+                    }
+                    create_whole(&target, &bytes)
+                        .map_err(|e| format!("a save could not be copied: {e}"))?;
+                    if std::fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
+                        return Err(format!(
+                            "a save copied to {} does not read back the same",
+                            target.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("{} cannot be checked: {e}", target.display())),
+            }
+        }
+    }
+    if taken_in != before {
+        let text = serde_json::to_vec_pretty(&taken_in).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(&home).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, &text).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(&noted)
+            .map_err(|e| format!("what was copied in could not be written down: {e}"))?;
+    }
+    Ok(home)
+}
+
+/// In a game's saves folder: the saves copied in from its other kept
+/// folders, `<folder>/<save>` to the SHA-256 they were copied with.
+const TAKEN_IN: &str = "emuwiz-saves-taken-in.json";
+
+/// The saves the emulator keeps beside a kept folder's disks, by path inside
+/// it: `*.sav` in the folder, or in a folder of the core's (RetroArch sorts
+/// saves by core). Never a disk's own folder or an added disk's.
+fn saves_in(folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let list = |dir: &Path| -> Result<Vec<std::fs::DirEntry>, String> {
+        std::fs::read_dir(dir)
+            .and_then(Iterator::collect)
+            .map_err(|e| format!("cannot look for saves in {}: {e}", dir.display()))
+    };
+    let is_save = |name: &str| name.ends_with(".sav") && !name.starts_with('.');
+    let mut found = Vec::new();
+    let mut take = |path: PathBuf, relative: PathBuf| -> Result<(), String> {
+        let about = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !about.is_file() {
+            return Err(format!("{} is not an ordinary file", path.display()));
+        }
+        if about.len() > MAX_SAVE_BYTES {
+            return Err(format!("{} is too large to be a save", path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        found.push((relative, bytes));
+        Ok(())
+    };
+    for entry in list(folder)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let is_disk_folder = name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if kind.is_dir() && !is_disk_folder && !name.starts_with(ADDED) {
+            for inner in list(&entry.path())? {
+                let inner_name = inner.file_name().to_string_lossy().into_owned();
+                if is_save(&inner_name) {
+                    take(inner.path(), Path::new(&name).join(&inner_name))?;
+                }
+            }
+        } else if is_save(&name) {
+            take(entry.path(), PathBuf::from(&name))?;
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// The disks in a game's folder that the player added, by name.
@@ -393,7 +565,7 @@ pub(crate) fn add_save_disk(
     let format = save_disk::format_for(platform_id, content)
         .ok_or("EmuWiz does not know a blank disk this game's emulator takes")?;
     let name = save_disk::checked_name(name)?;
-    let (_, folders) = keep_own_disks(root, content, history)?;
+    let (_, folders) = keep_own_disks(root, content, history, false)?;
     let file = format!("{name}.{format}");
     for folder in &folders {
         let taken = disks_in(folder);
@@ -440,10 +612,13 @@ fn is_of_another_version(folder: &Path, content: &Path, disks: &[LooseDisk]) -> 
 
 /// [`keep_loose_disks`] without what was added, and the folders they are in,
 /// `content`'s first.
+/// `copy_names`: each disk is given by its copy, under the name the copy has,
+/// never by a link with the disk's name now.
 fn keep_own_disks(
     root: &Path,
     content: &Path,
     history: History,
+    copy_names: bool,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut disks = Vec::new();
     for disk in loose_disk_set::disks_of(content)? {
@@ -521,7 +696,7 @@ fn keep_own_disks(
         note_played(&folder, content)?;
         note_played(&folder, &disk.source)?;
         let current = disk.source.file_name().ok_or("the disk has no name")?;
-        kept.push(if copy.file_name() == Some(current) {
+        kept.push(if copy_names || copy.file_name() == Some(current) {
             copy
         } else {
             named_link(root, &copy, current)?
@@ -810,6 +985,11 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`replace`] for other launch modules.
+pub(super) fn replace_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace(path, bytes)
+}
+
 /// [`replace`] for a file that must not be there yet.
 pub(super) fn create_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file = whole(path, bytes)?;
@@ -929,13 +1109,96 @@ fn redirect_set_as(
             true,
         ));
     }
+    let (set, disks) = keep_set(root, note, "RetroArch", staged, set_sha256)?;
+    // A PC-8801 game always starts from the set's own folder, which is what
+    // its disk writes are turned on for.
+    let started = if disks.len() == 1 && platform_id != floppy_set_stage::PC_8801 {
+        set.join(&disks[0].path)
+    } else {
+        let name = playlist.file_name().ok_or("the disk has no name")?;
+        let path = set.join(name);
+        replace(&path, list_of(&disks)?.as_bytes())
+            .map_err(|e| format!("cannot write the disk list: {e}"))?;
+        path
+    };
+    redirect_arguments(arguments, loaded, &started)?;
+    Ok(started)
+}
+
+fn list_of(disks: &[SetDisk]) -> Result<String, String> {
+    let mut list = String::new();
+    for disk in disks {
+        list.push_str(disk.path.to_str().ok_or("a disk name is not valid text")?);
+        list.push('\n');
+    }
+    Ok(list)
+}
+
+/// Keeps a staged set, boot disk first, for `emulator` and returns the kept
+/// disks in the same order. The same disks always get the same folder, so an
+/// emulator that remembers where a disk was (an FS-UAE save state names its
+/// disks' paths) finds it again after a restart; different sets never share
+/// one. The source archive is never written.
+pub(crate) fn keep_staged_disks(
+    system: &str,
+    emulator: &str,
+    source: &Path,
+    disks: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    keep_disks_in(&root()?, system, emulator, source, disks)
+}
+
+pub(crate) fn keep_disks_in(
+    root: &Path,
+    system: &str,
+    emulator: &str,
+    source: &Path,
+    disks: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let note = SourceNote {
+        system: system.to_string(),
+        source_path: source.to_path_buf(),
+        source_size: std::fs::metadata(source)
+            .map_err(|e| format!("cannot inspect the archive: {e}"))?
+            .len(),
+    };
+    let mut staged = Vec::with_capacity(disks.len());
+    let mut whole = Sha256::new();
+    for path in disks {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("the disk has no name")?
+            .to_string();
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {name}: {e}"))?;
+        let digest = hex(&Sha256::digest(&bytes));
+        whole.update(name.as_bytes());
+        whole.update([0]);
+        whole.update(digest.as_bytes());
+        staged.push((name, path.clone(), digest, false));
+    }
+    if staged.is_empty() {
+        return Err("there are no disks to keep".into());
+    }
+    let (set, kept) = keep_set(root, note, emulator, staged, hex(&whole.finalize()))?;
+    Ok(kept.iter().map(|disk| set.join(&disk.path)).collect())
+}
+
+/// Copies each disk into the set's folder once (never over an existing copy)
+/// and writes the set's receipt the first time.
+fn keep_set(
+    root: &Path,
+    note: SourceNote,
+    emulator: &str,
+    staged: Vec<(String, PathBuf, String, bool)>,
+    set_sha256: String,
+) -> Result<(PathBuf, Vec<SetDisk>), String> {
     ensure_private_dir(root)?;
     let set = root.join(&set_sha256[..24]);
     refuse_unsettled(&set)?;
     ensure_private_dir(&set)?;
     note_played(&set, &note.source_path)?;
     let mut disks = Vec::new();
-    let mut list = String::new();
     for (at, (name, path, digest, blank)) in staged.into_iter().enumerate() {
         // A folder per disk: two equal disks must stay two disks.
         let kept = small_working_copy_as(
@@ -947,8 +1210,6 @@ fn redirect_set_as(
             .strip_prefix(&set)
             .map_err(|e| e.to_string())?
             .to_path_buf();
-        list.push_str(relative.to_str().ok_or("a disk name is not valid text")?);
-        list.push('\n');
         disks.push(SetDisk {
             name,
             path: relative,
@@ -961,7 +1222,7 @@ fn redirect_set_as(
         let value = SetReceipt {
             format_version: 1,
             system: note.system,
-            emulator: "RetroArch".into(),
+            emulator: emulator.into(),
             source_path: note.source_path,
             source_size: note.source_size,
             set_sha256,
@@ -973,18 +1234,7 @@ fn redirect_set_as(
         let text = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         replace(&receipt, &text).map_err(|e| format!("cannot write the receipt: {e}"))?;
     }
-    // A PC-8801 game always starts from the set's own folder, which is what
-    // its disk writes are turned on for.
-    let started = if disks.len() == 1 && platform_id != floppy_set_stage::PC_8801 {
-        set.join(&disks[0].path)
-    } else {
-        let name = playlist.file_name().ok_or("the disk has no name")?;
-        let path = set.join(name);
-        replace(&path, list.as_bytes()).map_err(|e| format!("cannot write the disk list: {e}"))?;
-        path
-    };
-    redirect_arguments(arguments, loaded, &started)?;
-    Ok(started)
+    Ok((set, disks))
 }
 
 fn redirect_into(root: &Path, content: &Path, arguments: &mut [OsString]) -> Result<(), String> {
@@ -1117,6 +1367,54 @@ mod tests {
             fs::read(play()).unwrap(),
             b"cartridge with a save in its flash"
         );
+    }
+
+    /// FS-UAE's save states name their disks' paths: the same disks, staged
+    /// again into a new temporary folder, are kept at the same paths, and a
+    /// different set never shares them.
+    #[test]
+    fn the_same_disks_are_always_kept_at_the_same_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let source = dir.path().join("Game.zip");
+        fs::write(&source, b"zip").unwrap();
+        let stage = |folder: &str, disks: &[(&str, &[u8])]| {
+            let at = dir.path().join(folder);
+            fs::create_dir_all(&at).unwrap();
+            disks
+                .iter()
+                .map(|(name, bytes)| {
+                    fs::write(at.join(name), bytes).unwrap();
+                    at.join(name)
+                })
+                .collect::<Vec<_>>()
+        };
+        let set = [("Disk 1.ipf", &b"one"[..]), ("Disk 2.ipf", &b"two"[..])];
+        let first = keep_disks_in(&root, "Amiga", "FS-UAE", &source, &stage("a", &set)).unwrap();
+        let again = keep_disks_in(&root, "Amiga", "FS-UAE", &source, &stage("b", &set)).unwrap();
+        assert_eq!(first, again);
+        assert!(first.iter().all(|disk| disk.starts_with(&root)));
+        assert_eq!(fs::read(&first[1]).unwrap(), b"two");
+        let other = keep_disks_in(
+            &root,
+            "Amiga",
+            "FS-UAE",
+            &source,
+            &stage("c", &[("Disk 1.ipf", &b"another game"[..])]),
+        )
+        .unwrap();
+        assert_ne!(other[0].parent(), first[0].parent());
+        assert_eq!(
+            fs::read(&first[0]).unwrap(),
+            b"one",
+            "untouched by another set"
+        );
+        let receipt: SetReceipt = serde_json::from_slice(
+            &fs::read(first[0].ancestors().nth(3).unwrap().join(SET_RECEIPT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt.emulator, "FS-UAE");
+        assert_eq!(fs::read(&source).unwrap(), b"zip");
     }
 
     /// Codex review on #599: a cartridge taken out of a ZIP went the loose-file
@@ -1359,6 +1657,191 @@ mod tests {
     }
 
     #[test]
+    fn a_cpc_games_saves_folder_is_the_kept_folder_that_holds_its_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let disk = |side: &str| dir.path().join(format!("Game (Side {side}).dsk"));
+        for side in ["A", "B"] {
+            fs::write(disk(side), format!("pristine {side}")).unwrap();
+        }
+        let mut arguments = vec![disk("A").into_os_string()];
+        let (started, home) =
+            redirect_loose_disks_home(&root, &disk("A"), &mut arguments, &|_| Ok(Vec::new()), true)
+                .unwrap();
+        // Started from a list kept elsewhere; both disks are in `home`, which
+        // the game's backups take in whole.
+        assert!(started.ends_with("Game (Side A).m3u"));
+        assert!(!started.starts_with(&home));
+        let disks = listed(&started);
+        assert_eq!(disks.len(), 2);
+        for copy in &disks {
+            let real = fs::canonicalize(copy).unwrap();
+            assert!(
+                real.starts_with(fs::canonicalize(&home).unwrap()),
+                "{copy:?}"
+            );
+        }
+        // One disk alone: its own copy, in the same kind of folder.
+        let solo = dir.path().join("Solo.dsk");
+        fs::write(&solo, "solo").unwrap();
+        let mut arguments = vec![solo.clone().into_os_string()];
+        let (started, home) =
+            redirect_loose_disks_home(&root, &solo, &mut arguments, &|_| Ok(Vec::new()), true)
+                .unwrap();
+        assert!(started.starts_with(&home));
+        for side in ["A", "B"] {
+            assert_eq!(
+                fs::read_to_string(disk(side)).unwrap(),
+                format!("pristine {side}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_cpc_disk_renamed_by_emuwiz_is_still_started_by_the_name_its_saves_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let old = dir.path().join("Old.dsk");
+        fs::write(&old, "disk").unwrap();
+        let start = |path: &Path, history: History, by_name: bool| {
+            let mut arguments = vec![path.as_os_str().to_owned()];
+            redirect_loose_disks_home(&root, path, &mut arguments, history, by_name).unwrap()
+        };
+        let (first, home) = start(&old, &|_| Ok(Vec::new()), true);
+        assert!(first.ends_with("Old.dsk") && first.starts_with(&home));
+        // cap32 kept its changes by that name.
+        fs::write(home.join("Old.dsk.sav"), "progress").unwrap();
+        // Renamed through EmuWiz: the Rename History knows the old name.
+        let new = dir.path().join("New.dsk");
+        fs::rename(&old, &new).unwrap();
+        let was = old.clone();
+        let history = move |_: &Path| Ok(vec![was.clone()]);
+        let (again, home_again) = start(&new, &history, true);
+        assert_eq!(again, first, "the same copy, by the name its saves have");
+        assert_eq!(home_again, home);
+        assert!(home.join("Old.dsk.sav").exists());
+        // Without it (VICE writes into the disk), the current name is given.
+        let (named, _) = start(&new, &history, false);
+        assert!(named.ends_with("New.dsk"));
+    }
+
+    /// Codex on #695: once copied in, the game saves over it in its saves
+    /// folder; the original left in the other folder is then no conflict.
+    /// One changed there since it was copied in still is.
+    #[test]
+    fn a_save_copied_in_and_played_on_does_not_stop_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let side = |s: &str| dir.path().join(format!("Game (Side {s}).dsk"));
+        let away = dir.path().join("away A");
+        let start = |path: &Path| {
+            let mut arguments = vec![path.as_os_str().to_owned()];
+            redirect_loose_disks_home(&root, path, &mut arguments, &|_| Ok(Vec::new()), true)
+        };
+        fs::write(side("A"), "side a").unwrap();
+        let (_, folder_a) = start(&side("A")).unwrap();
+        fs::write(folder_a.join("Game (Side A).dsk.sav"), "a progress").unwrap();
+        fs::rename(side("A"), &away).unwrap();
+        fs::write(side("B"), "side b").unwrap();
+        let (_, folder_b) = start(&side("B")).unwrap();
+        fs::write(folder_b.join("Game (Side B).dsk.sav"), "b progress").unwrap();
+        fs::rename(&away, side("A")).unwrap();
+        // First launch together: each copied into the one saves folder.
+        let (_, home) = start(&side("A")).unwrap();
+        let other = if home == folder_a {
+            &folder_b
+        } else {
+            &folder_a
+        };
+        let moved_on = |name: &str| {
+            fs::write(home.join(name), "played on").unwrap();
+        };
+        // The game saves on, there, over both.
+        moved_on("Game (Side A).dsk.sav");
+        moved_on("Game (Side B).dsk.sav");
+        assert_eq!(start(&side("A")).unwrap().1, home);
+        assert_eq!(start(&side("B")).unwrap().1, home);
+        assert_eq!(
+            fs::read_to_string(home.join("Game (Side A).dsk.sav")).unwrap(),
+            "played on"
+        );
+        // The original changed since it was copied in: refused, nothing changed.
+        let original = fs::read_dir(other)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "sav"))
+            .unwrap();
+        fs::write(&original, "changed there").unwrap();
+        let refused = start(&side("A")).unwrap_err();
+        assert!(refused.contains("two different saves"), "{refused}");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "changed there");
+    }
+
+    #[test]
+    fn a_cpc_game_played_side_by_side_before_keeps_every_sides_saves_in_one_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let side = |s: &str| dir.path().join(format!("Game (Side {s}).dsk"));
+        let away = |s: &str| dir.path().join(format!("away {s}"));
+        let start = |path: &Path| {
+            let mut arguments = vec![path.as_os_str().to_owned()];
+            redirect_loose_disks_home(&root, path, &mut arguments, &|_| Ok(Vec::new()), true)
+        };
+        // Each side played by itself first: a folder each, a save each.
+        fs::write(side("A"), "side a").unwrap();
+        let (_, folder_a) = start(&side("A")).unwrap();
+        fs::write(folder_a.join("Game (Side A).dsk.sav"), "a progress").unwrap();
+        fs::rename(side("A"), away("A")).unwrap();
+        fs::write(side("B"), "side b").unwrap();
+        let (_, folder_b) = start(&side("B")).unwrap();
+        fs::create_dir(folder_b.join("cap32")).unwrap();
+        fs::write(folder_b.join("cap32/Game (Side B).dsk.sav"), "b progress").unwrap();
+        assert_ne!(folder_a, folder_b);
+        fs::rename(away("A"), side("A")).unwrap();
+        // Both there now: one folder, whichever side starts, with both saves.
+        let (_, from_a) = start(&side("A")).unwrap();
+        let (_, from_b) = start(&side("B")).unwrap();
+        assert_eq!(from_a, from_b);
+        let home = from_a;
+        let other = if home == folder_a {
+            &folder_b
+        } else {
+            &folder_a
+        };
+        assert_eq!(
+            fs::read_to_string(home.join("Game (Side A).dsk.sav")).unwrap(),
+            "a progress"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("cap32/Game (Side B).dsk.sav")).unwrap(),
+            "b progress"
+        );
+        // Copied, never moved: the other folder keeps what it had.
+        let kept_there = if other == &folder_a {
+            other.join("Game (Side A).dsk.sav")
+        } else {
+            other.join("cap32/Game (Side B).dsk.sav")
+        };
+        assert!(kept_there.exists());
+        // Two different saves for one disk: refused, nothing changed.
+        let clash = if other == &folder_a {
+            other.join("cap32/Game (Side B).dsk.sav")
+        } else {
+            other.join("Game (Side A).dsk.sav")
+        };
+        if let Some(parent) = clash.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&clash, "other progress").unwrap();
+        let refused = start(&side("A")).unwrap_err();
+        assert!(refused.contains("two different saves"), "{refused}");
+        assert_eq!(fs::read_to_string(&clash).unwrap(), "other progress");
+        assert!(home.join("Game (Side A).dsk.sav").exists());
+        assert_eq!(fs::read_to_string(side("A")).unwrap(), "side a");
+    }
+
+    #[test]
     fn every_disk_of_a_c64_game_is_kept_and_swapped_from_a_private_list() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
@@ -1452,6 +1935,11 @@ mod tests {
         }
         assert!(applies("Commodore 128", &disk(1)));
         assert!(!applies("Commodore Plus-4", &disk(1)));
+        // A CPC disk plays from a copy; the same file for another system
+        // that shares the container does not.
+        let cpc = dir.path().join("Game.dsk");
+        assert!(applies("Amstrad CPC", &cpc));
+        assert!(!applies("ZX Spectrum", &cpc));
     }
 
     /// A library game, renamed and renamed back by EmuWiz itself.

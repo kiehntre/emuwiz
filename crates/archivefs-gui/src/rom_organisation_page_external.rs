@@ -127,6 +127,31 @@ impl ExternalListing {
         }
     }
 
+    /// For each moved game RomM lists, what RomM is predicted to do with its
+    /// entry, from `cache` (EmuWiz's last import of RomM's records), in place
+    /// of the general RomM line. Nothing is sent to RomM.
+    pub(crate) fn add_romm_predictions(
+        &mut self,
+        moves: &BTreeMap<PathBuf, PathBuf>,
+        cache: &archivefs_core::identity_source::cache::IdentityCache,
+    ) {
+        use archivefs_core::identity_source::romm::continuity::{self, Outcome};
+        for prediction in continuity::predict(cache, moves) {
+            let what = match prediction.outcome {
+                Outcome::Continues => "keeps its entry",
+                Outcome::Ambiguous => "ambiguous match, a new entry",
+                Outcome::MissingHashes => "missing hashes, a new entry",
+                Outcome::CrossPlatform => "moves to another platform, a new entry",
+                Outcome::OutsideRomm => "outside RomM's platform folders",
+                Outcome::NameTaken => "name already in RomM",
+            };
+            if let Some(labels) = self.by_game.get_mut(&prediction.old) {
+                labels.remove(ROMM);
+            }
+            self.add(&prediction.old, format!("{ROMM_PREDICTED}{what}"));
+        }
+    }
+
     fn add(&mut self, game: &Path, label: String) {
         self.by_game
             .entry(game.to_path_buf())
@@ -152,6 +177,8 @@ impl ExternalListing {
                 let count = if count == 1 { String::new() } else { format!("{count} ") };
                 if label == ROMM {
                     format!("{label}: {count}{games} (it finds the new names at its next scan of the system)")
+                } else if label.starts_with(ROMM_PREDICTED) {
+                    format!("{label}: {count}{games} ({ROMM_PREDICTION_NOTE})")
                 } else if label.starts_with(ES_DE_FOLDER) {
                     format!("{label} ({count}{games}). {ES_DE_FOLDER_CHOICE}")
                 } else if label.starts_with(ES_DE_ARTWORK) {
@@ -167,6 +194,9 @@ impl ExternalListing {
 }
 
 const ROMM: &str = "RomM";
+/// What RomM is predicted to do at its next scan (never confirmed here).
+const ROMM_PREDICTED: &str = "RomM (predicted) ";
+const ROMM_PREDICTION_NOTE: &str = "from the last import of RomM's records; nothing is sent to RomM, and History confirms it after the next import; a new entry leaves the old one, with its notes, collections and saves, missing in RomM";
 const RETROARCH: &str = "RetroArch playlist ";
 /// B15 (#663): RetroArch playlists follow the Apply (and its Undo).
 const RETROARCH_FOLLOWS: &str =
@@ -185,6 +215,57 @@ const ARTWORK_FOLLOWS: &str = "renamed with the game, and moved with it to anoth
 /// EmuWiz updates that list or leaves it naming the old file names.
 pub(crate) const EXTERNAL_LISTING_HEADING: &str =
     "These list the old file names of games in this change:";
+
+/// RomM records for tests, as RomM 5.3.1 reports them (`roms/<slug>/<file>`
+/// with all three hashes), mapped to `library` (`roms` = `library`).
+#[cfg(test)]
+pub(crate) fn romm_test_cache(
+    library: &Path,
+    entries: &[(u64, u64, &str, &str)],
+    imported_at: i64,
+) -> archivefs_core::identity_source::cache::IdentityCache {
+    use archivefs_core::identity_source::cache::{CACHE_FORMAT_VERSION, IdentityCache};
+    use archivefs_core::identity_source::model::IdentityProvider;
+    use archivefs_core::identity_source::path_map::{PathMapping, PathMappings, ProviderPathKind};
+    use archivefs_core::identity_source::romm::normalise::{NormalisationReport, normalise_rom};
+    let mappings = PathMappings::validate(
+        &[PathMapping {
+            provider_prefix: "roms".into(),
+            archivefs_prefix: library.to_path_buf(),
+            provider_aliases: Vec::new(),
+        }],
+        &[],
+        ProviderPathKind::ProviderRelative,
+    )
+    .unwrap();
+    let records = entries
+        .iter()
+        .map(|(id, platform, slug, file)| {
+            let value = serde_json::json!({
+                "id": id, "platform_id": platform, "platform_slug": slug,
+                "platform_display_name": slug.to_uppercase(),
+                "fs_path": format!("roms/{slug}"), "fs_name": file, "fs_size_bytes": 4,
+                "name": "Game", "crc_hash": "4a3df3ca",
+                "md5_hash": format!("{id:032x}"), "sha1_hash": format!("{id:040x}"),
+            });
+            let mut report = NormalisationReport::default();
+            normalise_rom(&value, "server", &mappings, 1, &mut report).unwrap()
+        })
+        .collect();
+    IdentityCache {
+        format_version: CACHE_FORMAT_VERSION,
+        provider: IdentityProvider::Romm,
+        server_id: "server".into(),
+        server_version: None,
+        source_fingerprint: "test".into(),
+        imported_at_unix_seconds: imported_at,
+        platforms: Vec::new(),
+        records,
+        rejected_hashes: Vec::new(),
+        unknown_platforms: Vec::new(),
+        server_reported_total: None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -283,5 +364,51 @@ mod tests {
         assert!(lines[0].contains(&*roms.join("nes").to_string_lossy()));
         assert!(lines[0].contains("Your folder is kept"));
         assert!(!roms.join("nes").exists() && !home.path().join("ES-DE/custom_systems").exists());
+    }
+
+    /// Owner 2026-12-03 (B22): the Organise preview says, per outcome, what
+    /// RomM is predicted to do, in place of the general RomM line, and
+    /// labels it as a prediction.
+    #[test]
+    fn the_organise_preview_predicts_what_rom_m_does() {
+        let library = Path::new("/lib");
+        let cache = romm_test_cache(
+            library,
+            &[
+                (1, 10, "snes", "Kept.sfc"),
+                (2, 10, "snes", "Away.sfc"),
+                (3, 11, "nes", "Other.nes"),
+            ],
+            1,
+        );
+        let moves = BTreeMap::from([
+            (
+                library.join("snes/Kept.sfc"),
+                library.join("snes/Kept (USA).sfc"),
+            ),
+            (library.join("snes/Away.sfc"), library.join("nes/Away.nes")),
+        ]);
+        let mut listing = ExternalListing::default();
+        for game in moves.keys() {
+            listing.add(game, ROMM.to_string());
+        }
+        listing.add_romm_predictions(&moves, &cache);
+        let approved: BTreeSet<String> = moves
+            .keys()
+            .map(|g| g.to_string_lossy().into_owned())
+            .collect();
+        let lines = listing.lines(&approved);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("RomM (predicted) keeps its entry: 1 game"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("RomM (predicted) moves to another platform"))
+        );
+        assert!(lines.iter().all(|l| l.contains("History confirms it")));
     }
 }

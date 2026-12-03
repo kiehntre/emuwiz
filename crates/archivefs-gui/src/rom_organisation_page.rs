@@ -985,6 +985,9 @@ impl RomOrganisationPageState {
                 .collect();
             self.external_listing
                 .add_es_de_folder_alternatives(&moves, &home);
+            if let Some(cache) = load_romm_cache() {
+                self.external_listing.add_romm_predictions(&moves, &cache);
+            }
             if stop() {
                 return false;
             }
@@ -6572,7 +6575,7 @@ mod hint_gate;
 pub(crate) mod scope;
 
 #[path = "rom_organisation_page_external.rs"]
-mod external;
+pub(crate) mod external;
 
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]
