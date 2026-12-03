@@ -183,6 +183,7 @@ fn selection() -> RetroArchCheatSelection {
         additional_sources: Vec::new(),
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
+        gb_bank1_after_check: Vec::new(),
         expected_core: None,
         expected_executable: None,
         candidates: vec![candidate("lives", 0), candidate("ammo", 1)],

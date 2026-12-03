@@ -42,6 +42,10 @@ pub struct PlayCheats {
     pub included: Vec<SavedCheat>,
     /// Turned on but not used in this launch, with the reason in words.
     pub left_out: Vec<(SavedCheat, String)>,
+    /// The `.cht` (handler-1) addresses of `included` cheats in an original
+    /// Game Boy game's work RAM bank 1: the launch writes them turned off and
+    /// turns them on only after its own memory-map check (owner 2026-12-03).
+    pub gb_bank1_wires: Vec<u32>,
 }
 
 impl PlayCheats {
@@ -113,7 +117,12 @@ fn reason_left_out(
             "this game file is one EmuWiz may only search (for example, it has a save chip)".into(),
         );
     }
-    let chosen = native_export::choose(rule, std::slice::from_ref(c), Some(core_sha256));
+    let chosen = native_export::choose_in(
+        rule,
+        std::slice::from_ref(c),
+        Some(core_sha256),
+        native_export::Use::Play,
+    );
     chosen.left_out.into_iter().next().map(|(_, why)| why)
 }
 
@@ -143,6 +152,7 @@ pub fn prepare(
         source: None,
         included: Vec::new(),
         left_out: Vec::new(),
+        gb_bank1_wires: Vec::new(),
     };
     let mut rule_used: Option<&'static ExportRule> = None;
     for c in on {
@@ -165,6 +175,14 @@ pub fn prepare(
         }
     }
     if let Some(rule) = rule_used {
+        for c in &play.included {
+            let writes = native_export::cht_writes_in(rule, c, native_export::Use::Play)?;
+            // A cheat is turned on whole: all its writes wait for the check
+            // when any of them is in bank 1.
+            if !native_export::gb_bank1_wires(rule, &writes).is_empty() {
+                play.gb_bank1_wires.extend(writes.iter().map(|w| w.address));
+            }
+        }
         play.source = Some(write_source(store_root, &key, rule, &play.included)?);
     }
     Ok(Some(play))
@@ -181,7 +199,7 @@ fn write_source(
     real_dir(&dir)?;
     let target = dir.join(format!("{}.cht", key.sha_hex()));
     let temp = dir.join(format!(".{}.cht.tmp-{}", key.sha_hex(), std::process::id()));
-    let text = native_export::render_cht(rule, cheats);
+    let text = native_export::render_cht_in(rule, cheats, native_export::Use::Play);
     let io = |e: std::io::Error| format!("the cheats for Play could not be written: {e}");
     let _ = fs::remove_file(&temp);
     let mut f = OpenOptions::new()

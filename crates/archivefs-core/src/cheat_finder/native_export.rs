@@ -177,6 +177,14 @@ pub fn rule_for(profile: &str) -> Option<&'static ExportRule> {
 impl ExportRule {
     /// A handler-1 address, or `None` outside the machine's writable memory.
     fn cht_address(&self, address: u32) -> Option<u32> {
+        self.cht_address_in(address, Use::Folder)
+    }
+
+    /// [`Self::cht_address`] for one use: Play with cheats may also place an
+    /// original Game Boy game's work RAM bank 1 cheat ([`Use::Play`]); the
+    /// launch writes it turned off and turns it on only after its own
+    /// memory-map check (`launch::cheat_runtime_retroarch::gb_bank1`).
+    fn cht_address_in(&self, address: u32, to: Use) -> Option<u32> {
         let inside = write_allowlist(self.profile)
             .iter()
             .any(|s| s.start <= address && u64::from(address) < s.end);
@@ -185,7 +193,7 @@ impl ExportRule {
         // stays a finder-only place.
         let bank1 = self.profile == "game-boy-gambatte"
             && super::write::GAME_BOY_WRAM1.contains(&super::write::Span::of(address, 1));
-        if !inside || bank1 {
+        if !inside || (bank1 && to == Use::Folder) {
             return None;
         }
         match core_ram::binding(self.profile) {
@@ -306,7 +314,39 @@ pub struct ChtWrite {
 /// N64, a big-endian 16-bit value becomes a little-endian entry at the
 /// swapped offset). A run that is not one plain run is refused, never split.
 pub fn cht_writes(rule: &ExportRule, c: &SavedCheat) -> Result<Vec<ChtWrite>, String> {
-    place(rule, c, WIDE_MEASURED.contains(&rule.profile))
+    cht_writes_in(rule, c, Use::Folder)
+}
+
+/// Where a `.cht` is used: RetroArch's own cheat folder (normal play without
+/// EmuWiz), or EmuWiz's Play with cheats launch, which checks the memory map
+/// itself before a Game Boy work RAM bank 1 cheat is turned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Folder,
+    Play,
+}
+
+/// [`cht_writes`] for one [`Use`].
+pub fn cht_writes_in(rule: &ExportRule, c: &SavedCheat, to: Use) -> Result<Vec<ChtWrite>, String> {
+    place(rule, c, WIDE_MEASURED.contains(&rule.profile), to)
+}
+
+/// Play only: the handler-1 addresses among `writes` that are an original
+/// Game Boy game's work RAM bank 1, which the launch turns on only after
+/// its memory-map check.
+pub fn gb_bank1_wires(rule: &ExportRule, writes: &[ChtWrite]) -> Vec<u32> {
+    if rule.profile != "game-boy-gambatte" {
+        return Vec::new();
+    }
+    writes
+        .iter()
+        .map(|w| w.address)
+        .filter(|&a| {
+            a.checked_add(GAME_BOY_CHEAT_BASE).is_some_and(|real| {
+                super::write::GAME_BOY_WRAM1.contains(&super::write::Span::of(real, 1))
+            })
+        })
+        .collect()
 }
 
 /// Machines where RetroArch's own 16- and 32-bit handler-1 entries were
@@ -314,7 +354,12 @@ pub fn cht_writes(rule: &ExportRule, c: &SavedCheat) -> Result<Vec<ChtWrite>, St
 /// wider value is offered for no other machine.
 pub const WIDE_MEASURED: &[&str] = &["nintendo-64-parallel-n64", "nintendo-ds-melonds"];
 
-fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrite>, String> {
+fn place(
+    rule: &ExportRule,
+    c: &SavedCheat,
+    wide_ok: bool,
+    to: Use,
+) -> Result<Vec<ChtWrite>, String> {
     let max = super::write::profile_max_width(rule.profile);
     let map = core_ram::binding(rule.profile)
         .map(|b| core_ram::RamMap::verify(b, b.rows, b.rows.len() as u64));
@@ -328,7 +373,7 @@ fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrit
         }
         if width == 1 {
             let address = rule
-                .cht_address(o.address)
+                .cht_address_in(o.address, to)
                 .ok_or("its place is outside the work RAM that can be changed")?;
             out.push(ChtWrite {
                 address,
@@ -346,7 +391,7 @@ fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrit
             );
         }
         // Every byte must be writable, as for a one-byte change.
-        if (0..width).any(|i| rule.cht_address(o.address + i).is_none()) {
+        if (0..width).any(|i| rule.cht_address_in(o.address + i, to).is_none()) {
             return Err("its place is outside the work RAM that can be changed".into());
         }
         let map = match &map {
@@ -381,6 +426,16 @@ fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrit
 /// freeze, every change in writable work RAM ([`cht_writes`]), verified for
 /// RetroArch's own core (`target_core`, its SHA-256). Order is kept.
 pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str>) -> Chosen {
+    choose_in(rule, cheats, target_core, Use::Folder)
+}
+
+/// [`choose`] for one [`Use`].
+pub fn choose_in(
+    rule: &ExportRule,
+    cheats: &[SavedCheat],
+    target_core: Option<&str>,
+    to: Use,
+) -> Chosen {
     let mut chosen = Chosen::default();
     for c in cheats {
         let why = if c.profile != rule.profile {
@@ -391,7 +446,7 @@ pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str
             Some("its kind is not known".to_string())
         } else if c.stage != Stage::BehaviourVerified {
             Some("it is not verified here yet (try it, then answer)".to_string())
-        } else if let Err(why) = cht_writes(rule, c) {
+        } else if let Err(why) = cht_writes_in(rule, c, to) {
             Some(why)
         } else if !c.verified_for(target_core) {
             Some(
@@ -414,10 +469,15 @@ pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str
 /// ...; they are meant to be turned on and off together. Only chosen
 /// cheats are rendered ([`choose`]), so every one has its entries.
 pub fn render_cht(rule: &ExportRule, cheats: &[SavedCheat]) -> String {
+    render_cht_in(rule, cheats, Use::Folder)
+}
+
+/// [`render_cht`] for one [`Use`].
+pub fn render_cht_in(rule: &ExportRule, cheats: &[SavedCheat], to: Use) -> String {
     let entries: Vec<(String, ChtWrite)> = cheats
         .iter()
         .flat_map(|c| {
-            let writes = cht_writes(rule, c).unwrap_or_default();
+            let writes = cht_writes_in(rule, c, to).unwrap_or_default();
             let n = writes.len();
             writes.into_iter().enumerate().map(move |(i, w)| {
                 let name = if n == 1 {

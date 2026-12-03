@@ -78,6 +78,20 @@ pub enum OutputCapture {
     /// ahead and its output is handled exactly as
     /// [`OutputCapture::StderrStart`].
     Diagnostic,
+    /// A short command connection (Play with cheats, Game Boy work RAM
+    /// bank 1 only): standard input and standard output are each a pipe the
+    /// caller takes once ([`WatchedProcess::take_command_channel`]), for
+    /// RetroArch's stdin commands and their replies; standard error is kept
+    /// as with [`OutputCapture::StderrStart`]. The child ignores `SIGPIPE`,
+    /// so a caller that closes its ends early never stops it.
+    CommandChannel,
+}
+
+/// The two pipe ends of an [`OutputCapture::CommandChannel`] launch.
+#[derive(Debug)]
+pub struct CommandChannel {
+    pub stdin: std::process::ChildStdin,
+    pub stdout: std::process::ChildStdout,
 }
 
 /// Opens `path` for reading without ever blocking or following a link, and
@@ -231,6 +245,8 @@ pub struct WatchedProcess {
     /// SIGTERMs sent so far: 0, 1 ([`Self::request_graceful_stop`]) or 2
     /// ([`Self::request_second_stop`]). Never more.
     stop_signals_sent: u8,
+    /// [`OutputCapture::CommandChannel`] only, until taken.
+    command_channel: Option<CommandChannel>,
 }
 
 /// The caller must explicitly choose the scope of a stop request.
@@ -321,6 +337,12 @@ enum OwnedChildIdentity {
 }
 
 impl WatchedProcess {
+    /// The command connection of an [`OutputCapture::CommandChannel`]
+    /// launch, once; `None` for every other launch or when already taken.
+    pub fn take_command_channel(&mut self) -> Option<CommandChannel> {
+        self.command_channel.take()
+    }
+
     /// Non-blocking: returns the exit report once the background watcher
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
@@ -788,7 +810,12 @@ fn spawn_watched_process_inner(
             process.env_clear();
         }
         process.envs(environment.iter().map(|(key, value)| (key, value)));
-        process.stdin(Stdio::null());
+        let channel = capture == OutputCapture::CommandChannel;
+        process.stdin(if channel {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         shared_output = None;
         match (capture == OutputCapture::Diagnostic)
             .then(shared_output_pipe)
@@ -803,6 +830,11 @@ fn spawn_watched_process_inner(
                 process.stderr(for_stderr);
                 survive_a_lost_reader(&mut process);
                 shared_output = Some(reader);
+            }
+            None if channel => {
+                process.stdout(Stdio::piped());
+                process.stderr(Stdio::piped());
+                survive_a_lost_reader(&mut process);
             }
             None => {
                 process.stdout(Stdio::null());
@@ -863,6 +895,10 @@ fn spawn_watched_process_inner(
         on_start(pid);
     }
     let stderr = child.stderr.take();
+    let command_channel = match (child.stdin.take(), child.stdout.take()) {
+        (Some(stdin), Some(stdout)) => Some(CommandChannel { stdin, stdout }),
+        _ => None,
+    };
 
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -892,6 +928,7 @@ fn spawn_watched_process_inner(
         exit_report: None,
         stop_identity,
         stop_signals_sent: 0,
+        command_channel,
     })
 }
 

@@ -102,6 +102,9 @@ pub(super) struct Choice {
     pub(super) file: PathBuf,
     pub(super) rows: Vec<Row>,
     pub(super) excluded: Vec<ExcludedCheat>,
+    /// EmuWiz library cheats only: see
+    /// `RetroArchCheatSelection::gb_bank1_after_check`.
+    pub(super) gb_bank1_wires: Vec<u32>,
 }
 
 impl Choice {
@@ -177,6 +180,7 @@ impl Choice {
                 })
                 .collect(),
             excluded: found.excluded,
+            gb_bank1_wires: Vec::new(),
         })
     }
 
@@ -197,6 +201,7 @@ impl Choice {
             file: file.to_path_buf(),
             rows,
             excluded,
+            gb_bank1_wires: Vec::new(),
         }
     }
 
@@ -389,6 +394,7 @@ pub(super) fn launch_protected(
             additional_sources: Vec::new(),
             start_from_snapshot: false,
             pre_cheat_snapshots: Vec::new(),
+            gb_bank1_after_check: choice.gb_bank1_wires.clone(),
         },
         probe,
         environment,
@@ -408,6 +414,7 @@ pub(super) fn empty_selection() -> RetroArchCheatSelection {
         additional_sources: Vec::new(),
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
+        gb_bank1_after_check: Vec::new(),
     }
 }
 

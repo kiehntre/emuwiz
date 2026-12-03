@@ -593,7 +593,7 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
         value: 0x1234,
     }];
     let snes = rule_for("snes-snes9x").unwrap();
-    assert!(place(snes, &c, true).unwrap_err().contains("wider"));
+    assert!(place(snes, &c, true, Use::Folder).unwrap_err().contains("wider"));
     assert!(cht_writes(snes, &c).is_err());
     let mut md = c.clone();
     md.profile = "mega-drive-genesis-plus-gx".into();
@@ -604,7 +604,7 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
         value: 0x1234,
     };
     let md_rule = rule_for("mega-drive-genesis-plus-gx").unwrap();
-    assert!(place(md_rule, &md, true).is_err());
+    assert!(place(md_rule, &md, true, Use::Folder).is_err());
     // Unaligned: refused, never split.
     n64.more[0].address = 0x33_B219;
     assert!(cht_writes(rule, &n64).is_err());
@@ -713,4 +713,21 @@ fn game_boy_bank_1_never_gets_a_cht_address() {
             "{address:#x}"
         );
     }
+}
+
+#[test]
+fn play_with_cheats_places_bank_1_written_off_for_the_launch_check() {
+    let rule = gb_rule();
+    assert_eq!(rule.cht_address_in(0xD348, Use::Play), Some(0x1348));
+    assert_eq!(rule.cht_address_in(0xE000, Use::Play), None);
+    let money = gb("Money", KIND_FREEZE, 0xD348, 0x99);
+    let lives = gb("Lives", KIND_FREEZE, 0xC100, 9);
+    let chosen = choose_in(rule, &[money.clone(), lives.clone()], core(), Use::Play);
+    assert_eq!(chosen.included.len(), 2, "{:?}", chosen.left_out);
+    let writes = cht_writes_in(rule, &money, Use::Play).unwrap();
+    assert_eq!(gb_bank1_wires(rule, &writes), vec![0x1348]);
+    let writes = cht_writes_in(rule, &lives, Use::Play).unwrap();
+    assert!(gb_bank1_wires(rule, &writes).is_empty());
+    // RetroArch's own cheat folder still never gets it.
+    assert!(choose(rule, &[money], core()).included.is_empty());
 }
