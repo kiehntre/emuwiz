@@ -39,6 +39,9 @@ const RECORD: &str = "sync.json";
 const KEPT: &str = "kept";
 /// Inside `kept/`: damaged backups the person set aside, never deleted.
 const DAMAGED: &str = "damaged";
+/// Marks an unreadable canonical copy in [`DamagedBackup::name`]; kept
+/// copies are named `<16 hex>-<disk>`, so the two never meet.
+const CANONICAL_PREFIX: &str = "progress:";
 /// A larger overlay is not a floppy's.
 const MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024;
 /// The overlay formats FS-UAE writes (UAE extended ADF, MFM or sector).
@@ -134,21 +137,33 @@ pub struct DamagedBackup {
 /// following links, or whose SHA-256 does not start with the digest their
 /// name records. Read only.
 pub fn damaged_backups(states_root: &Path, game_key: &str) -> Vec<DamagedBackup> {
-    let kept = progress_folder(states_root, game_key).join(KEPT);
-    let Ok(entries) = std::fs::read_dir(&kept) else {
-        return Vec::new();
-    };
-    let mut damaged: Vec<DamagedBackup> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            if name == DAMAGED {
-                return None;
-            }
-            let path = entry.path();
-            (!kept_entry_verifies(&path, &name)).then_some(DamagedBackup { name, path })
+    let folder = progress_folder(states_root, game_key);
+    let kept = folder.join(KEPT);
+    let mut damaged: Vec<DamagedBackup> = read_record(&folder)
+        .map(|record| record.disks.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|disk| {
+            let path = folder.join(&disk);
+            (std::fs::symlink_metadata(&path).is_ok() && read_overlay(&path).is_none()).then(|| {
+                DamagedBackup {
+                    name: format!("{CANONICAL_PREFIX}{disk}"),
+                    path,
+                }
+            })
         })
         .collect();
+    let Ok(entries) = std::fs::read_dir(&kept) else {
+        return damaged;
+    };
+    damaged.extend(entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_str()?.to_string();
+        if name == DAMAGED {
+            return None;
+        }
+        let path = entry.path();
+        (!kept_entry_verifies(&path, &name)).then_some(DamagedBackup { name, path })
+    }));
     damaged.sort_by(|a, b| a.name.cmp(&b.name));
     damaged
 }
@@ -176,7 +191,10 @@ pub fn set_aside_damaged_backup(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let target = aside.join(format!("{stamp}-{name}"));
+    let target = aside.join(format!(
+        "{stamp}-{}",
+        name.strip_prefix(CANONICAL_PREFIX).unwrap_or(name)
+    ));
     rename_no_replace(&backup.path, &target).map_err(|error| {
         format!(
             "The damaged backup could not be set aside ({error}); it is still at {}. Nothing was changed.",
@@ -241,6 +259,15 @@ fn take_in(states_root: &Path, game_key: &str) -> Result<Vec<ProgressConflict>, 
         let entry = record.disks.entry(name.clone()).or_default();
         if entry.conflict.is_some() {
             continue;
+        }
+        // Something is there but cannot be read as an overlay (unreadable,
+        // too large, a link or a folder): it cannot be backed up, so it is
+        // never replaced. Game details offers to set it aside.
+        if canonical.is_none() && std::fs::symlink_metadata(folder.join(&name)).is_ok() {
+            return Err(format!(
+                "EmuWiz's copy of the disk progress for {name} cannot be read, so it cannot be backed up before it would be replaced; nothing was changed. It is at {}. In Game details, choose \"Set the damaged backup aside and continue\", then press Play again.",
+                folder.join(&name).display()
+            ));
         }
         // An earlier take-in that wrote the canonical copy but stopped before
         // `sync.json` was saved: adopt the copy it wrote, so no version is

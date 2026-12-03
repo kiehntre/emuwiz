@@ -436,3 +436,53 @@ fn progress_made_after_an_interrupted_save_is_offered_not_lost() {
     lab.launch("3.1.66").unwrap();
     assert_eq!(lab.on_disk("3.1.66"), overlay("level 6"));
 }
+
+/// Codex review on #724: an existing canonical copy that cannot be read
+/// (here too large, or a folder) was treated like a missing one and replaced
+/// without a backup. It is never replaced; it can be set aside, after which
+/// the progress continues through the usual choice.
+#[test]
+fn an_unreadable_canonical_copy_is_never_replaced_without_a_backup() {
+    for damage in ["oversized", "directory"] {
+        let lab = Lab::new();
+        lab.launch("3.1.66").unwrap();
+        lab.play("3.1.66", "level 2");
+        save_after_exit(&lab.root, KEY).unwrap();
+        let canonical = progress_folder(&lab.root, KEY).join(DISK);
+        std::fs::remove_file(&canonical).unwrap();
+        if damage == "oversized" {
+            let mut big = overlay("level 2");
+            big.resize(MAX_OVERLAY_BYTES as usize + 1, 0);
+            std::fs::write(&canonical, &big).unwrap();
+        } else {
+            std::fs::create_dir(&canonical).unwrap();
+        }
+        lab.play("3.1.66", "level 3");
+
+        let error = save_after_exit(&lab.root, KEY).unwrap_err();
+        assert!(error.contains("cannot be read"), "{damage}: {error}");
+        assert!(lab.launch("3.2.0").is_err(), "{damage}");
+        let meta = std::fs::symlink_metadata(&canonical).unwrap();
+        if damage == "oversized" {
+            assert_eq!(meta.len(), MAX_OVERLAY_BYTES + 1, "not replaced");
+        } else {
+            assert!(meta.is_dir(), "not replaced");
+        }
+
+        let damaged = damaged_backups(&lab.root, KEY);
+        assert_eq!(damaged.len(), 1, "{damage}");
+        assert_eq!(damaged[0].path, canonical);
+        let aside = set_aside_damaged_backup(&lab.root, KEY, &damaged[0].name).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&aside).is_ok(),
+            "{damage}: kept aside"
+        );
+        // With EmuWiz's copy gone, the version's progress is offered.
+        let offered = conflicts(&lab.root, KEY);
+        let level3 = hex(&Sha256::digest(overlay("level 3")));
+        assert!(offered[0].candidates.iter().any(|c| c.sha256 == level3));
+        choose(&lab.root, KEY, DISK, &level3).unwrap();
+        lab.launch("3.2.0").unwrap();
+        assert_eq!(lab.on_disk("3.2.0"), overlay("level 3"), "{damage}");
+    }
+}
