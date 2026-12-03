@@ -66,8 +66,8 @@ use crate::cheat_finder::core_ram;
 use crate::cheat_finder::write::{
     ActiveEntry, Canary, MachineFact, Order, Refusal, SessionIdentity, SessionState, Span, Value,
     WriteKind, WriteLock, WriteRequest, content_fixes_48k, content_is_game_boy_color,
-    content_is_original_game_boy, game_boy_wram1_mapped, game_boy_wram1_refusal, may_hold,
-    profile_canary, profile_content_header, profile_ram_fact, profile_system,
+    content_is_original_game_boy, game_boy_wram1_mapped, may_hold, profile_canary,
+    profile_content_header, profile_ram_fact, profile_system,
 };
 use crate::cheat_finder::write_op::{
     GateInputs, RamProof, WriteOutcome, ram_write_once, write_once,
@@ -2173,6 +2173,7 @@ impl FinderSession {
                 byte_order,
                 active,
                 pause_confirmed,
+                wram1: false,
             };
             let Some((link, map, log)) = self.backend.ram_parts() else {
                 return WriteOutcome::Refused(Refusal("the game's memory was not verified".into()));
@@ -2193,10 +2194,6 @@ impl FinderSession {
             ram.proved |= matches!(out, WriteOutcome::Written(_));
             return out;
         }
-        let span = Span::of(request.address, request.value.width());
-        if let Some(why) = game_boy_wram1_refusal(&bound.profile_id, bound.wram1, &span) {
-            return WriteOutcome::Refused(Refusal(why.into()));
-        }
         let core = self
             .core_identity
             .as_ref()
@@ -2210,6 +2207,7 @@ impl FinderSession {
             byte_order,
             active,
             pause_confirmed,
+            wram1: bound.wram1,
         };
         write_once(
             self.backend.link_mut(),
