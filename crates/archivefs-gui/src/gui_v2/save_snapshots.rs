@@ -69,6 +69,11 @@ pub(super) struct SnapshotReport {
         archivefs_core::save_snapshots::SaveSnapshot,
         archivefs_core::save_library::pre_cheat::BackupMatch,
     )>,
+    /// The persisted Undo for a save a backup taken before cheats was
+    /// restored onto, keyed by that save's path, so Undo is still offered
+    /// after the app restarts.
+    pub(super) pre_cheat_undo:
+        BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
 }
 
 #[derive(Default)]
@@ -255,6 +260,7 @@ pub(super) fn load_history(
         records,
         warnings: listing.warnings,
         pre_cheat: Vec::new(),
+        pre_cheat_undo: BTreeMap::new(),
     }
 }
 
@@ -352,6 +358,34 @@ pub(super) fn pre_cheat_backups(
         .collect()
 }
 
+/// Worker: the still-undoable restore receipt for each save that `backups`
+/// were kept from, read from the restore journal (`receipt_roots` are the
+/// receipt and backup folders), as for the live saves above.
+pub(super) fn pre_cheat_undo(
+    backups: &[(
+        archivefs_core::save_snapshots::SaveSnapshot,
+        archivefs_core::save_library::pre_cheat::BackupMatch,
+    )],
+    receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
+) -> BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>> {
+    let Some((receipts, backup_root)) = receipt_roots else {
+        return BTreeMap::new();
+    };
+    let mut undo = BTreeMap::new();
+    for (snapshot, _) in backups {
+        let path = &snapshot.manifest.original_save_path;
+        if undo.contains_key(path) {
+            continue;
+        }
+        if let Some(receipt) =
+            super::single_file_restore::undoable_receipt(receipts, backup_root, path)
+        {
+            undo.insert(path.clone(), receipt);
+        }
+    }
+    undo
+}
+
 /// The restore target for a backup taken before cheats: the place and game
 /// it was kept for, with its current owner unproved.
 pub(super) fn backup_target(
@@ -369,13 +403,13 @@ pub(super) fn backup_target(
 /// "Backups taken before cheats" on a game page: each can be restored to the
 /// place it was kept from, with the unproved-owner warning and confirm.
 pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
-    let Some(backups) = app
+    let Some((backups, undo)) = app
         .saves_states
         .snapshots
         .report
         .as_ref()
-        .map(|report| report.pre_cheat.clone())
-        .filter(|backups| !backups.is_empty())
+        .map(|report| (report.pre_cheat.clone(), report.pre_cheat_undo.clone()))
+        .filter(|(backups, _)| !backups.is_empty())
     else {
         return;
     };
@@ -386,6 +420,8 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
     let busy = app.saves_states.snapshots.history_job.is_some()
         || app.saves_states.single_file.job.is_some();
     let mut chosen = None;
+    let mut undo_chosen = None;
+    let mut undo_offered = std::collections::BTreeSet::new();
     for (snapshot, matched) in &backups {
         ui.push_id(&snapshot.storage_path, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -412,8 +448,32 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
                     chosen = Some(snapshot.clone());
                 }
             });
-            super::single_file_restore::show_flow(ui, app, &snapshot.manifest.original_save_path);
+            let path = &snapshot.manifest.original_save_path;
+            let idle = matches!(
+                app.saves_states.single_file.flow,
+                super::single_file_restore::Flow::Idle
+            );
+            if idle
+                && undo_offered.insert(path.clone())
+                && let Some(receipt) = undo.get(path)
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Undo last restore"))
+                    .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
+                    .clicked()
+            {
+                undo_chosen = Some((receipt.clone(), backup_target(snapshot)));
+            }
+            super::single_file_restore::show_flow(ui, app, path);
         });
+    }
+    if let Some((receipt, target)) = undo_chosen {
+        app.start_single_file_restore(
+            "Undoing a save restore",
+            super::single_file_restore::Job::Undo {
+                receipt,
+                target: Box::new(target),
+            },
+        );
     }
     if let Some(snapshot) = chosen {
         let target = backup_target(&snapshot);

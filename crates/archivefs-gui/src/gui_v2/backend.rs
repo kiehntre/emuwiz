@@ -1190,18 +1190,22 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             game_content,
             generation,
         } => {
+            let restore_roots =
+                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
+            let receipt_roots = restore_roots
+                .as_ref()
+                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
             let mut report = super::save_snapshots::load_history(
                 &root,
                 &targets,
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                archivefs_core::save_snapshots::default_single_file_restore_roots()
-                    .ok()
-                    .as_ref()
-                    .map(|(backups, receipts)| (receipts.as_path(), backups.as_path())),
+                receipt_roots,
             );
             if let Some(content) = &game_content {
                 report.pre_cheat =
                     super::save_snapshots::pre_cheat_backups(&root, content, &targets);
+                report.pre_cheat_undo =
+                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
             }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }

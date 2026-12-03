@@ -525,7 +525,7 @@ pub(super) fn pre_cheat_backups_hold(
             &s.manifest.snapshot_id == id
                 && crate::save_library::pre_cheat::is_pre_cheat(s)
                 && (s.manifest.artifact_type != crate::save_snapshots::SaveArtifactType::Sram
-                    || s.manifest.original_save_path.parent() == Some(saves))
+                    || kept_inside(&s.manifest.original_save_path, saves))
                 && s.manifest
                     .game_identity
                     .as_deref()
@@ -539,6 +539,19 @@ pub(super) fn pre_cheat_backups_hold(
         }
     }
     Ok(())
+}
+
+/// `save` lies strictly inside the save folder `saves`, directly or in a
+/// subfolder such as RetroArch's per-core `saves/Gambatte/`, which capture
+/// also observes. Paths with `..` components are never inside.
+pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
+    use std::path::Component;
+    save.is_absolute()
+        && save != saves
+        && save.starts_with(saves)
+        && save
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
 /// Prepares observation of a native RetroArch launch; `cheats` is a Play

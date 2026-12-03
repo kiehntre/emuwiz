@@ -743,10 +743,13 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
     let root = t.path().join("snapshots");
     let save = t.path().join("game.srm");
     fs::write(&save, b"before cheats").unwrap();
-    let make = |id: &str, game: &str| {
+    let sorted = t.path().join("Gambatte").join("game.srm");
+    fs::create_dir_all(sorted.parent().unwrap()).unwrap();
+    fs::write(&sorted, b"before cheats, per-core folder").unwrap();
+    let make_from = |path: &Path, id: &str, game: &str| {
         create_snapshot(&SaveSnapshotRequest {
             location: SaveLocation {
-                path: save.clone(),
+                path: path.to_path_buf(),
                 emulator: Some("RetroArch".into()),
                 profile: None,
                 artifact_type: SaveArtifactType::Sram,
@@ -762,7 +765,9 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         })
         .unwrap()
     };
+    let make = |id: &str, game: &str| make_from(&save, id, game);
     let kept = make("pre-cheat-1-0", "abc");
+    make_from(&sorted, "pre-cheat-4-0", "abc");
     make("pre-cheat-2-0", "def");
     make("ordinary-3", "abc");
     let attest = |ids: &[&str]| CheatRunAttestation {
@@ -778,6 +783,40 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), &t.path().join("x"))
             .is_err()
     );
+    // RetroArch's sorted per-core folder (saves/Gambatte/game.srm) is inside
+    // the folder this run saves to, as play_protect finds and capture
+    // observes it; a folder beside or beneath it is not.
+    capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-4-0"]), t.path()).unwrap();
+    capture::pre_cheat_backups_hold(
+        &root,
+        &attest(&["pre-cheat-1-0", "pre-cheat-4-0"]),
+        t.path(),
+    )
+    .unwrap();
+    assert!(
+        capture::pre_cheat_backups_hold(
+            &root,
+            &attest(&["pre-cheat-4-0"]),
+            &t.path().join("Gambatte").join("deeper")
+        )
+        .is_err()
+    );
+    let saves = Path::new("/run/saves");
+    assert!(capture::kept_inside(
+        Path::new("/run/saves/Gambatte/a.srm"),
+        saves
+    ));
+    for outside in [
+        "/run/saves",
+        "/run/savesX/a.srm",
+        "/run/saves/../a.srm",
+        "run/saves/a.srm",
+    ] {
+        assert!(
+            !capture::kept_inside(Path::new(outside), saves),
+            "{outside}"
+        );
+    }
     // Another game's backup, a plain snapshot, or one that does not exist.
     for id in ["pre-cheat-2-0", "ordinary-3", "pre-cheat-9-9"] {
         assert!(
