@@ -639,3 +639,12 @@ fn a_linked_state_beside_the_game_is_not_followed() {
     assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
     assert!(use_beside_item(&f.rom, "snes:abc", &f.roots, "Game (USA).002").is_err());
 }
+
+/// The unix port keeps its own saves in ~/.snes9x: nothing beside the game is
+/// offered to it or blocks it. gtk and qt get EmuWiz's folder.
+#[test]
+fn only_snes9x_gtk_and_qt_keep_private_saves() {
+    assert!(keeps_private_saves(Path::new("/usr/bin/snes9x-gtk")));
+    assert!(keeps_private_saves(Path::new("/opt/snes9x-qt")));
+    assert!(!keeps_private_saves(Path::new("/usr/bin/snes9x")));
+}

@@ -120,6 +120,13 @@ impl Snes9xSaveRoots {
     }
 }
 
+/// Whether EmuWiz gives this Snes9x a private save folder (gtk and qt). The
+/// unix port keeps its own saves under `$HOME/.snes9x`, so nothing beside the
+/// game is offered for import or blocks its launch.
+pub fn keeps_private_saves(executable: &Path) -> bool {
+    Snes9xPort::of(executable).config_file_name().is_some()
+}
+
 /// Prepares the private config and save folder for one launch. `None` for
 /// the unix port, which needs nothing.
 pub fn prepare_snes9x_saves(
