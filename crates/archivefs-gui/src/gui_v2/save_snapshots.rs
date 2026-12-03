@@ -136,7 +136,17 @@ pub(super) fn snapshot_target(
             );
         }
     };
-    if !record.warnings.is_empty() {
+    // A Snes9x state slot carries only the general "states are version
+    // bound" warning; its restore stays compatibility Unknown (shown at the
+    // confirm), so that one warning does not block it.
+    let snes9x_slot = record.emulator == StateEmulator::Snes9x
+        && artifact_type == SaveArtifactType::SaveState
+        && archivefs_core::launch::snes9x_saves::is_state_slot(&record.path);
+    let blocking = record.warnings.iter().any(|warning| {
+        !(snes9x_slot
+            && warning == archivefs_core::persistent_state_inventory::SAVE_STATE_VERSION_WARNING)
+    });
+    if blocking {
         return Err(
             "This save location needs review first. Check the warnings in Advanced details.",
         );

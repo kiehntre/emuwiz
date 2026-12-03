@@ -55,6 +55,10 @@ pub enum StatePathOrigin {
     Configured,
 }
 
+/// The warning every save state carries: compatibility is never claimed.
+pub const SAVE_STATE_VERSION_WARNING: &str =
+    "savestate is emulator/core/version bound; no cross-version portability is claimed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateEmulator {
@@ -328,10 +332,7 @@ fn inspect_path(
         );
     }
     if state_type == PersistentStateType::SaveState {
-        warnings.push(
-            "savestate is emulator/core/version bound; no cross-version portability is claimed"
-                .into(),
-        );
+        warnings.push(SAVE_STATE_VERSION_WARNING.into());
     }
     add_record(root, path, container_path, state_type, warnings, inventory)
 }

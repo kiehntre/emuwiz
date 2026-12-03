@@ -590,6 +590,22 @@ pub fn snes9x_state_level(bytes: &[u8]) -> StateLevel {
     }
 }
 
+/// Whether `path` names a Snes9x state slot (`<stem>.000`-`.009`).
+pub fn is_state_slot(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(|e| e.parse::<u16>().ok().filter(|_| e.len() == 3))
+        .is_some_and(|slot| STATE_SLOTS.contains(&slot))
+}
+
+/// A restorable Snes9x state: a regular file (no link) within the size cap
+/// with the Snes9x state header. Compatibility stays Unknown: the header
+/// never proves this Snes9x loads it.
+pub(crate) fn is_restorable_state(path: &Path) -> bool {
+    read_capped(path, MAX_STATE_BYTES)
+        .is_ok_and(|bytes| snes9x_state_level(&bytes) == StateLevel::Unknown)
+}
+
 /// A regular file's bytes, opened without following a link, up to `cap`.
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::OpenOptionsExt;

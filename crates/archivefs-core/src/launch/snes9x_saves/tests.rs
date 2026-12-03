@@ -648,3 +648,147 @@ fn only_snes9x_gtk_and_qt_keep_private_saves() {
     assert!(keeps_private_saves(Path::new("/opt/snes9x-qt")));
     assert!(!keeps_private_saves(Path::new("/usr/bin/snes9x")));
 }
+
+/// A Snes9x state with the real on-disk shape (gzip, `#!s9xsnp:` header).
+fn state_bytes(progress: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(format!("#!s9xsnp:0011\nNAM:000013:Game (USA)\n{progress}").as_bytes())
+        .unwrap();
+    gz.finish().unwrap()
+}
+
+/// Owner 2026-12-03: replace a state slot from beside the game, then put
+/// EmuWiz's state back through CHRONOS's guarded single-file restore, then
+/// Undo that restore. Refused while Snes9x runs; a snapshot without the
+/// Snes9x state header is never restored.
+#[test]
+fn a_replaced_snes9x_state_is_restored_and_undone_through_the_saves_route() {
+    use crate::persistent_state_inventory::StateEmulator;
+    use crate::save_snapshots::{
+        SaveRestoreApplyOptions, SaveRestoreError, SaveRestoreRefusal, SaveTargetBinding,
+        build_single_file_restore_preflight, history, list_single_file_restore_receipts,
+        single_file_guard::{restore_single_file_guarded, undo_single_file_guarded},
+    };
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    let slot = inside.with_extension("003");
+    let emuwiz = state_bytes("level 5, 3 lives");
+    let outside = state_bytes("level 2, 9 lives");
+    fs::write(&slot, &emuwiz).unwrap();
+    fs::write(f.rom.with_extension("003"), &outside).unwrap();
+
+    // Replace: EmuWiz's state is kept as a snapshot first.
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, "Game (USA).003", &closed(&f))
+        .unwrap()
+        .expect("EmuWiz's state was kept first");
+    assert_eq!(fs::read(&slot).unwrap(), outside);
+
+    // The Saves page finds it for this slot and verified cartridge.
+    let snapshots = f.roots.data_dir.join("snapshots");
+    let location = snapshot_location(
+        "snes:abc",
+        &f.roots,
+        &slot,
+        crate::save_snapshots::SaveArtifactType::SaveState,
+        &crate::save_library::storage::Guard::default(),
+    )
+    .unwrap();
+    let history = history::history_for_location(
+        &history::list_snapshots(&snapshots),
+        &location,
+        "LooseRomSha256:snes:abc",
+    );
+    assert_eq!(history.len(), 1);
+    let snapshot = history[0].snapshot.clone();
+    let binding = SaveTargetBinding::from_snapshot(&snapshot);
+    let options = SaveRestoreApplyOptions {
+        backup_root: f.root.join("restore-backups"),
+        receipt_root: f.root.join("restore-receipts"),
+        now_unix_seconds: 1,
+    };
+    let preview =
+        |observer: &dyn crate::save_snapshots::tree_restore::safety::QuiescenceProvider| {
+            build_single_file_restore_preflight(
+                &snapshot,
+                &binding,
+                crate::save_snapshots::history::restore_quiescence(
+                    StateEmulator::Snes9x,
+                    &slot,
+                    observer,
+                ),
+            )
+        };
+
+    // Refused while Snes9x runs; nothing changes.
+    let running = preview(&snes9x_running(&f));
+    assert!(
+        running
+            .refusals
+            .contains(&SaveRestoreRefusal::EmulatorRunning)
+    );
+    assert!(matches!(
+        restore_single_file_guarded(
+            &snapshot,
+            &running,
+            StateEmulator::Snes9x,
+            &snes9x_running(&f),
+            &options
+        ),
+        Err(SaveRestoreError::Refused(_))
+    ));
+    assert_eq!(fs::read(&slot).unwrap(), outside);
+
+    // Restore: EmuWiz's state is back in slot 3; the replaced one is kept.
+    let ready = preview(&closed(&f));
+    assert!(ready.ready(), "{:?}", ready.refusals);
+    restore_single_file_guarded(
+        &snapshot,
+        &ready,
+        StateEmulator::Snes9x,
+        &closed(&f),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&slot).unwrap(), emuwiz);
+
+    // Undo is offered for it, and puts the state from beside the game back.
+    let receipts = list_single_file_restore_receipts(&options.receipt_root, &options.backup_root);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].target_binding.target_path, slot);
+    undo_single_file_guarded(&receipts[0], StateEmulator::Snes9x, &closed(&f)).unwrap();
+    assert_eq!(fs::read(&slot).unwrap(), outside);
+
+    // A snapshot of a file that is not a Snes9x state is never restored.
+    let other = inside.with_extension("004");
+    fs::write(&other, b"not a state").unwrap();
+    let request = crate::save_snapshots::SaveSnapshotRequest {
+        location: snapshot_location(
+            "snes:abc",
+            &f.roots,
+            &other,
+            crate::save_snapshots::SaveArtifactType::SaveState,
+            &crate::save_library::storage::Guard::default(),
+        )
+        .unwrap(),
+        game_identity: Some("LooseRomSha256:snes:abc".into()),
+        platform: Some("SNES".into()),
+        storage_root: snapshots.clone(),
+        available_space_bytes: None,
+        snapshot_id: Some("test-not-a-state".into()),
+        now_unix_seconds: Some(2),
+        emulator_use: crate::save_snapshots::EmulatorUseStatus::Unknown,
+    };
+    let junk =
+        history::create_snapshot_observed(StateEmulator::Snes9x, request, &closed(&f)).unwrap();
+    let refused = build_single_file_restore_preflight(
+        &junk,
+        &SaveTargetBinding::from_snapshot(&junk),
+        crate::save_snapshots::SaveQuiescenceRequirement::ConfirmedClosed,
+    );
+    assert!(
+        refused
+            .refusals
+            .contains(&SaveRestoreRefusal::SaveStateRestoreNotSupported)
+    );
+}

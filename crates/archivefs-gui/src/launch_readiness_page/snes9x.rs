@@ -452,19 +452,17 @@ pub(crate) fn answer_beside(
     }
 }
 
-/// What "use the one beside the game" did. A battery save that replaced
-/// EmuWiz's is restorable (with Undo) from the Saves page. The Saves page
-/// does not restore save states, so a replaced state's kept copy is named
-/// instead of promising an Undo there.
+/// What "use the one beside the game" did. EmuWiz's replaced battery save
+/// or state is a snapshot the Saves page restores (with Undo); a state stays
+/// compatibility Unknown.
 fn used_message(name: &str, kept: Option<&Path>) -> String {
     let battery = Path::new(name).extension().is_some_and(|e| e == "srm");
     match kept {
         Some(_) if battery => format!(
             "{name} copied in. EmuWiz's earlier one was kept as a snapshot: restore it (with Undo) from this game's Saves page."
         ),
-        Some(copy) => format!(
-            "{name} copied in. EmuWiz's earlier state in that slot was kept as a verified copy in {}. The Saves page does not restore save states, so copy it back by hand if you want it.",
-            copy.display()
+        Some(_) => format!(
+            "{name} copied in. EmuWiz's earlier state in that slot was kept as a snapshot: restore it (with Undo) from this game's Saves page. Whether your Snes9x loads a restored state is not proven."
         ),
         None => format!("{name} copied in. The file beside the game was not changed."),
     }
@@ -627,15 +625,17 @@ mod tests {
         );
     }
 
-    /// A replaced state's kept copy is named; only a battery save promises
-    /// Undo from the Saves page (which restores SRAM, not states).
+    /// A replaced battery save or state is restorable (with Undo) from the
+    /// Saves page; a state also says its compatibility is not proven.
     #[test]
-    fn only_a_replaced_battery_save_promises_undo_from_the_saves_page() {
+    fn a_replaced_snes9x_save_or_state_points_to_its_undo() {
         let copy = Path::new("/data/snapshots/save-choice-1-0");
         assert!(used_message("Game.srm", Some(copy)).contains("(with Undo)"));
         let state = used_message("Game.003", Some(copy));
-        assert!(!state.contains("Undo"), "{state}");
-        assert!(state.contains("/data/snapshots/save-choice-1-0"), "{state}");
+        assert!(
+            state.contains("(with Undo)") && state.contains("not proven"),
+            "{state}"
+        );
         assert!(!used_message("Game.003", None).contains("Undo"));
     }
 
