@@ -1100,15 +1100,14 @@ pub fn export_save(
     roots: &Snes9xSaveRoots,
     folder: &Path,
 ) -> Result<PathBuf, String> {
-    let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
+    named(rom, "srm").ok_or("This game has no save name.")?;
+    let save_dir = save_folder(game_key, roots);
     let names: Vec<OsString> = BATTERY_FILES
         .iter()
         .map(|extension| named(rom, extension))
         .chain(STATE_SLOTS.map(|slot| named(rom, &format!("{slot:03}"))))
         .flatten()
-        .filter(|name| {
-            fs::symlink_metadata(pair.save_dir.join(name)).is_ok_and(|meta| meta.is_file())
-        })
+        .filter(|name| fs::symlink_metadata(save_dir.join(name)).is_ok_and(|meta| meta.is_file()))
         .collect();
     if names.is_empty() {
         return Err("EmuWiz has no save for this game yet.".into());
@@ -1132,7 +1131,7 @@ pub fn export_save(
         .map_err(|error| format!("Could not create {}: {error}", export.display()))?;
     for name in names {
         crate::save_library::preserve::export_copy(
-            &pair.save_dir.join(&name),
+            &save_dir.join(&name),
             &export,
             &protected,
             &crate::save_library::storage::Guard::default(),

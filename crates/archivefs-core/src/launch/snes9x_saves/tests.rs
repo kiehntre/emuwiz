@@ -1098,7 +1098,9 @@ fn a_chosen_battery_save_and_its_clock_are_kept_and_imported_together() {
     assert_eq!(fs::read(&inside_srm).unwrap(), b"v3");
     assert!(!inside_rtc.exists());
     assert_eq!(
-        crate::save_snapshots::history::list_snapshots(&snapshots).snapshots.len(),
+        crate::save_snapshots::history::list_snapshots(&snapshots)
+            .snapshots
+            .len(),
         4
     );
     assert_eq!(
