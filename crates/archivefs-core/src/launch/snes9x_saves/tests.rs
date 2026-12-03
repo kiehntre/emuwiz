@@ -1312,3 +1312,22 @@ fn a_clock_kept_and_taken_out_is_listed_for_its_cartridge() {
         "never for another cartridge"
     );
 }
+
+/// Codex on #738: EmuWiz's clock that cannot be read (here a link) is never
+/// taken for "no clock": the import is refused before anything is written.
+#[test]
+fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
+    let f = Fixture::new();
+    let (srm, inside) = seeded(&f);
+    let elsewhere = f.root.join("elsewhere.rtc");
+    fs::write(&elsewhere, b"clock").unwrap();
+    let inside_rtc = inside.with_extension("rtc");
+    std::os::unix::fs::symlink(&elsewhere, &inside_rtc).unwrap();
+    fs::write(&srm, b"v2").unwrap();
+
+    let error = use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap_err();
+    assert!(error.contains("could not read"), "{error}");
+    assert_eq!(fs::read(&inside).unwrap(), b"v1", "nothing written");
+    assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"clock");
+}

@@ -508,7 +508,7 @@ fn take_back(
 ) -> Result<(), String> {
     let gone = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     for file in added.files.iter().filter(|file| gone(&file.path)) {
-        finish_held(added, file)?;
+        finish_held(added, file, between)?;
     }
     let mut leased = Vec::new();
     for file in added.files.iter().filter(|file| !gone(&file.path)) {
@@ -671,23 +671,55 @@ fn held_as(hold: &Path, file: &AddedFile) -> PathBuf {
 }
 
 /// A file an Undo that stopped had already moved into its holding folder,
-/// still the one it checked (inode and content): removed now.
-fn finish_held(added: &AddedDisks, file: &AddedFile) -> Result<(), String> {
+/// still the one it checked: removed now, as on the first try. It is leased
+/// before it is checked (inode as in the journal, then content) and stays
+/// leased until it is removed; it is moved aside (never over anything) and
+/// only what arrives with the leased inode, lease unbroken, is removed.
+/// Anything else refuses and is left for another Undo. `between`: run after
+/// it is checked, before it is removed (tests).
+fn finish_held(added: &AddedDisks, file: &AddedFile, between: &dyn Fn()) -> Result<(), String> {
     let Some(folder) = added.folders.iter().find(|f| file.path.starts_with(f)) else {
         return Ok(());
     };
     let held = held_as(&holding(added, folder), file);
-    let Ok(about) = std::fs::symlink_metadata(&held) else {
+    if std::fs::symlink_metadata(&held).is_err() {
         return Ok(());
-    };
-    if about.is_file()
-        && (about.dev(), about.ino()) == (file.device, file.inode)
-        && sha256_of(&held).as_deref() == Some(file.sha256.as_str())
-    {
-        std::fs::remove_file(&held)
-            .map_err(|e| format!("{} could not be removed: {e}", held.display()))?;
     }
-    Ok(())
+    let refused = |why: &str| {
+        format!(
+            "{} {why}. It is left as it is; close the emulator and Undo again",
+            held.display()
+        )
+    };
+    let lease = match CardWriteLease::acquire(&held, None) {
+        CardLeaseAttempt::Held(lease) => lease,
+        CardLeaseAttempt::Writers => return Err(refused("is open in another program")),
+        CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
+            return Err(refused("cannot be protected while it is taken back"));
+        }
+    };
+    let about = std::fs::symlink_metadata(&held).map_err(|e| refused(&e.to_string()))?;
+    if !about.is_file()
+        || lease.inode() != Some((file.device, file.inode))
+        || (about.dev(), about.ino()) != (file.device, file.inode)
+        || sha256_of(&held).as_deref() != Some(file.sha256.as_str())
+    {
+        return Err(refused("is not the disk that was being taken back"));
+    }
+    between();
+    if !lease.intact() {
+        return Err(refused("was opened by another program"));
+    }
+    let removing = held.with_extension("removing");
+    rename_noreplace(&held, &removing).map_err(|e| refused(&e.to_string()))?;
+    let arrived = std::fs::symlink_metadata(&removing).map_err(|e| refused(&e.to_string()))?;
+    if arrived.is_file() && Some((arrived.dev(), arrived.ino())) == lease.inode() && lease.intact()
+    {
+        return std::fs::remove_file(&removing)
+            .map_err(|e| format!("{} could not be removed: {e}", removing.display()));
+    }
+    let _ = rename_noreplace(&removing, &held);
+    Err(refused("changed while it was being taken back"))
 }
 
 /// Renames `from` to `to`, never over something already at `to`.
