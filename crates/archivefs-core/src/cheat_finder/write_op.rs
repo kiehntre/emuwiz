@@ -24,8 +24,8 @@ use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::registrations::ErrorLog;
 use crate::cheat_finder::write::{
     ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, MachineFact, Order, Refusal,
-    SeriousFailure, SessionIdentity, SessionState, Value, WriteGate, WriteKind, WriteLock,
-    WriteRequest, profile_content_header, profile_ram_fact,
+    SeriousFailure, SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest,
+    profile_content_header, profile_ram_fact,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
@@ -322,17 +322,23 @@ pub(crate) fn ram_write_once(
     if let Err(r) = gate.check(request) {
         return WriteOutcome::Refused(r);
     }
-    let Value::U8(value) = request.value else {
-        return refused("this machine changes single bytes only");
-    };
-    let batch = match proof
+    // CALIBURN: 1, 2 or 4 bytes in the machine's order, written as ONE
+    // contiguous run (refused, never split, where the layout splits it).
+    let machine = request.value.bytes();
+    let (batch, run_read) = match proof
         .map
-        .write(request.address, value)
-        .and_then(|w| RamBatch::build(proof.map, w))
-    {
+        .write_bytes(request.address, &machine)
+        .and_then(|w| {
+            Ok((
+                RamBatch::build(proof.map, w)?,
+                proof.map.read(w.offset(), w.len())?,
+            ))
+        }) {
         Ok(b) => b,
         Err(r) => return WriteOutcome::Refused(r),
     };
+    let write = batch.write();
+    let value = write.wire_bytes().to_vec();
     let need_pause = request.kind != WriteKind::FreezeTick;
     let timeout = timeout.min(BATCH_TIMEOUT);
     let mut replies = Vec::new();
@@ -340,7 +346,7 @@ pub(crate) fn ram_write_once(
         link,
         &proof,
         &identity,
-        batch.reads()[0],
+        run_read,
         need_pause,
         timeout,
         &mut replies,
@@ -358,6 +364,7 @@ pub(crate) fn ram_write_once(
         );
     }
     let command_text = batch.text().to_string();
+    let old_machine = write.machine_order(&old).unwrap_or_default();
     let mut raw = Vec::new();
     let exchange = link.exchange_ram(batch, timeout, &mut raw);
     // After the replies, or whatever became of them.
@@ -366,7 +373,10 @@ pub(crate) fn ram_write_once(
         .map_err(|e| format!("the replies did not complete: {e}"))
         .and_then(|r| {
             memory?;
-            judge_ram(&r, &identity, need_pause, old, value, proof.proved)
+            judge_ram(&r, &identity, need_pause, &old, &value, proof.proved).map(|mut ok| {
+                ok.before = write.machine_order(&ok.before).unwrap_or_default();
+                ok
+            })
         });
     let reason = match judged {
         Ok(ok) => return WriteOutcome::Written(ok),
@@ -382,7 +392,7 @@ pub(crate) fn ram_write_once(
         replies: raw.join("\n"),
         canary: Canary {
             address: request.address,
-            bytes: vec![old],
+            bytes: old_machine,
         },
         reason: reason.clone(),
     });
@@ -421,7 +431,7 @@ fn ram_check(
     need_pause: bool,
     timeout: Duration,
     seen: &mut Vec<String>,
-) -> Result<u8, String> {
+) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     same_memory(&proof.log.barrier(), proof.map.lines())?;
@@ -437,8 +447,8 @@ fn ram_check(
     seen.push(format!("{:#x} {bytes:02x?}", read.offset()));
     same_memory(&proof.log.barrier(), proof.map.lines())?;
     this_game(&status, identity, need_pause)?;
-    match bytes.as_deref() {
-        Some([byte]) => Ok(*byte),
+    match bytes {
+        Some(b) if b.len() == read.len() as usize => Ok(b),
         _ => Err("the value could not be read".into()),
     }
 }
@@ -447,28 +457,29 @@ fn judge_ram(
     replies: &RamReplies,
     identity: &SessionIdentity,
     need_pause: bool,
-    checked: u8,
-    value: u8,
+    checked: &[u8],
+    value: &[u8],
     proved: bool,
 ) -> Result<BatchOk, String> {
     let paused = this_game(&replies.status_before, identity, need_pause)
         .map_err(|e| format!("status before: {e}"))?;
     this_game(&replies.status_after, identity, need_pause)
         .map_err(|e| format!("status after: {e}"))?;
-    let (Some((before, near)), Some((after, near_after))) =
-        (replies.before.split_first(), replies.after.split_first())
-    else {
+    let n = value.len();
+    if n == 0 || replies.before.len() < n || replies.after.len() != replies.before.len() {
         return Err("the replies are incomplete".into());
-    };
+    }
+    let (before, near) = replies.before.split_at(n);
+    let (after, near_after) = replies.after.split_at(n);
     // A paused game changes nothing by itself.
-    if need_pause && *before != checked {
+    if need_pause && before != checked {
         return Err(format!(
-            "pre-read: {before:#04x}, not the {checked:#04x} of the check just before"
+            "pre-read: {before:02x?}, not the {checked:02x?} of the check just before"
         ));
     }
-    if *after != value {
+    if after != value {
         return Err(format!(
-            "read-back: {after:#04x}, not the written {value:#04x}"
+            "read-back: {after:02x?}, not the written {value:02x?}"
         ));
     }
     if near != near_after {
@@ -476,11 +487,11 @@ fn judge_ram(
             "the bytes beside it changed: {near:02x?}, then {near_after:02x?}"
         ));
     }
-    if !proved && *before == value {
+    if !proved && before == value {
         return Err("the first change of a session changed nothing".into());
     }
     Ok(BatchOk {
-        before: vec![*before],
+        before: before.to_vec(),
         paused,
     })
 }

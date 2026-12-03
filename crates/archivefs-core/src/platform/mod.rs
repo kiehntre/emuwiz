@@ -880,7 +880,7 @@ pub const PLATFORMS: &[Platform] = &[
         ],
         filename_aliases: &[],
         strong_extensions: &["t64", "crt", "g64", "d81ns"],
-        weak_extensions: &["tap", "cas", "bin", "zip", "prg"],
+        weak_extensions: &["tap", "cas", "bin", "zip", "prg", "d64", "d71", "d81"],
         magic: &[],
         layout: &[],
         conflicts_with: &[
@@ -890,7 +890,7 @@ pub const PLATFORMS: &[Platform] = &[
             "Commodore Plus-4",
         ],
         preferred_emulator: None,
-        explanation: "`.d64`/`.t64`/`.crt` are Commodore-specific but shared across the 8-bit Commodore range, so folder evidence is what separates C64 from C128 and VIC-20.",
+        explanation: "`.d64`/`.t64`/`.crt` are Commodore-specific but shared across the 8-bit Commodore range, so folder evidence is what separates C64 from C128 and VIC-20. A C64 reads `.d71`/`.d81` disks through a 1571/1581 drive, so they are weak evidence here and strong only for the C128.",
     },
     Platform {
         id: "Amiga",

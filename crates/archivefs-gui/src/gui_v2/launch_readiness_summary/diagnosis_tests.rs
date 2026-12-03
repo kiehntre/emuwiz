@@ -793,3 +793,36 @@ fn a_refused_cheat_launch_offers_play_without_cheats() {
     };
     assert_eq!(other.fix(), ReadinessAction::SetUpEmulator);
 }
+
+#[test]
+fn a_missing_retroarch_core_is_named_and_keeps_its_fix() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    let mut candidate = blocked(
+        &[LaunchBlockerKind::CoreMissing],
+        Some("/g/game.bin"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Native,
+            scope: ProfileScope::User,
+        },
+        core_stem: "swanstation_libretro".into(),
+        platform_id: "PSX",
+    };
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    let finding = &summary.findings[0];
+    assert_eq!(finding.cause, Cause::EmulatorSetupIncomplete);
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some("Missing RetroArch core: swanstation_libretro")
+    );
+    assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+    assert!(text_of(&summary).contains("Missing RetroArch core: swanstation_libretro"));
+    // Other causes never claim a core.
+    assert_eq!(
+        summary_for(&[LaunchBlockerKind::CoreMissing]).findings[0].missing,
+        None,
+        "a standalone emulator names no RetroArch core"
+    );
+}

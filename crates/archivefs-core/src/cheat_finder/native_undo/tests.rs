@@ -20,6 +20,7 @@ fn gb(name: &str, address: u32, value: u32) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 

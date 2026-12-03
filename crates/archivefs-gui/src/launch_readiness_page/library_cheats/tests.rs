@@ -119,6 +119,7 @@ fn saved(name: &str) -> archivefs_core::cheat_finder::cheat_store::SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 

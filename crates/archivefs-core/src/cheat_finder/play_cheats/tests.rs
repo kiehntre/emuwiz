@@ -49,6 +49,7 @@ fn clock(f: &Fixture, name: &str, kind: &str) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 

@@ -777,10 +777,12 @@ impl Search {
             | Command::RestoreState
             | Command::Saved
             | Command::Apply(_)
+            | Command::Release(_)
             | Command::Rename { .. }
             | Command::Delete(_)
             | Command::Export { .. }
             | Command::Import(_)
+            | Command::Code { .. }
             | Command::RetroArchCht(_)
             | Command::Pick { .. }
             | Command::AllowFreezes
@@ -1048,8 +1050,11 @@ impl Search {
             };
             let _ = writeln!(
                 lines,
-                "  {:#06x} ({}, {}){}: now {}{}{}",
-                c.address,
+                "  {} ({}, {}){}: now {}{}{}",
+                u32::try_from(c.address).map_or_else(
+                    |_| format!("{:#06x}", c.address),
+                    |a| super::published::label(self.profile.id, a)
+                ),
                 plural(spec.value_type.width() as u64, "byte", "bytes"),
                 area,
                 if known { "" } else { ", bank unknown" },
@@ -1061,6 +1066,10 @@ impl Search {
             );
             shown.push(json!({
                 "address": format!("{:#06x}", c.address),
+                "published": u32::try_from(c.address).ok().and_then(|a| {
+                    let p = super::published::for_profile(self.profile.id)?;
+                    Some(format!("{:08X}", p.published(a)?))
+                }),
                 "region": area,
                 "domain": domain_name(region.domain.value),
                 "bank_known": known,

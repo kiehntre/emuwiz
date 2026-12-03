@@ -2161,6 +2161,7 @@ impl App {
         if self.check_platform.is_none() {
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
+            self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             ui.label(theme::card_title("Choose a platform"));
             // Arcade readiness is read from the saved DAT registry, the same
