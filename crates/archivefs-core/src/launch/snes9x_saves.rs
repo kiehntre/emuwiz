@@ -428,19 +428,27 @@ fn seen_key(rom: &Path, outside: &Path) -> String {
 }
 
 /// The one battery save of the person's to copy in on first use, when every
-/// copy they have is the same; `Err` when they differ (they are offered).
+/// copy they have is the same, clock included (a missing `.rtc` differs from
+/// a present one); `Err` when they differ (they are offered).
 fn battery_source(rom: &Path, roots: &Snes9xSaveRoots) -> Result<Option<PathBuf>, ()> {
-    let Some(name) = named(rom, "srm") else {
+    let (Some(name), Some(clock)) = (named(rom, "srm"), named(rom, "rtc")) else {
         return Ok(None);
     };
-    let mut first: Option<(PathBuf, Vec<u8>)> = None;
+    let mut first: Option<(PathBuf, (Vec<u8>, Option<Vec<u8>>))> = None;
     for path in candidates(rom, roots, &name) {
         let Ok(bytes) = read_small(&path) else {
             continue;
         };
+        let beside = path.with_file_name(&clock);
+        let clock_bytes = match fs::symlink_metadata(&beside) {
+            Ok(meta) if meta.is_file() => Some(read_small(&beside).map_err(|_| ())?),
+            Ok(_) => return Err(()),
+            Err(_) => None,
+        };
+        let pair = (bytes, clock_bytes);
         match &first {
-            None => first = Some((path, bytes)),
-            Some((_, seen)) if *seen == bytes => {}
+            None => first = Some((path, pair)),
+            Some((_, seen)) if *seen == pair => {}
             Some(_) => return Err(()),
         }
     }

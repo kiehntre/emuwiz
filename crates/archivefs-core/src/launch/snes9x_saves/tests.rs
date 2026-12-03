@@ -1109,3 +1109,69 @@ fn a_chosen_battery_save_and_its_clock_are_kept_and_imported_together() {
         "the person's file is only read"
     );
 }
+
+/// Codex on #628 (batch #730): copies agree only when the battery save and
+/// its clock both match; a different or missing `.rtc` is offered as a
+/// choice, never imported unasked.
+#[test]
+fn copies_whose_clocks_differ_are_offered_never_chosen() {
+    for clock_in_folder in [Some(&b"clock B"[..]), None] {
+        let f = Fixture::new();
+        let sram = f.root.join("my-sram");
+        fs::create_dir_all(&sram).unwrap();
+        fs::write(
+            f.root.join("user-config/snes9x/snes9x.conf"),
+            format!("[Files]\nSRAMDirectory={}\n", sram.display()),
+        )
+        .unwrap();
+        fs::write(f.rom.with_extension("srm"), b"same battery").unwrap();
+        fs::write(f.rom.with_extension("rtc"), b"clock A").unwrap();
+        fs::write(sram.join("Game (USA).srm"), b"same battery").unwrap();
+        if let Some(clock) = clock_in_folder {
+            fs::write(sram.join("Game (USA).rtc"), clock).unwrap();
+        }
+        let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !saves.save_dir.join("Game (USA).srm").exists(),
+            "not chosen"
+        );
+        assert!(
+            !saves.save_dir.join("Game (USA).rtc").exists(),
+            "not chosen"
+        );
+        let items = beside_game_items(&f.rom, "snes:abc", &f.roots);
+        assert_eq!(items.len(), 2, "{items:?}");
+
+        use_beside_item(&f.rom, "snes:abc", &f.roots, &sram.join("Game (USA).srm")).unwrap();
+        assert_eq!(
+            fs::read(saves.save_dir.join("Game (USA).rtc"))
+                .ok()
+                .as_deref(),
+            clock_in_folder,
+            "the chosen folder's clock, or none"
+        );
+    }
+    // Matching save and clock in both places: copied in, nothing asked.
+    let f = Fixture::new();
+    let sram = f.root.join("my-sram");
+    fs::create_dir_all(&sram).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory={}\n", sram.display()),
+    )
+    .unwrap();
+    for folder in [f.rom.parent().unwrap(), sram.as_path()] {
+        fs::write(folder.join("Game (USA).srm"), b"same battery").unwrap();
+        fs::write(folder.join("Game (USA).rtc"), b"same clock").unwrap();
+    }
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(saves.save_dir.join("Game (USA).rtc")).unwrap(),
+        b"same clock"
+    );
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+}
