@@ -120,6 +120,15 @@ impl Snes9xSaveRoots {
     }
 }
 
+/// The person's settings file for this Snes9x when it is a link (a dotfile
+/// manager's, say). EmuWiz never replaces a link, so settings changed while
+/// playing are kept in EmuWiz's data folder instead; Play says so first.
+pub fn linked_settings_file(executable: &Path, roots: &Snes9xSaveRoots) -> Option<PathBuf> {
+    let name = Snes9xPort::of(executable).config_file_name()?;
+    user_config_file(roots, name)
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
+}
+
 /// Whether EmuWiz gives this Snes9x a private save folder (gtk and qt). The
 /// unix port keeps its own saves under `$HOME/.snes9x`, so nothing beside the
 /// game is offered for import or blocks its launch.
@@ -300,28 +309,39 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("Could not write {}: {error}", path.display()))
 }
 
-/// Copies `<rom stem>.srm` from beside the ROM into the save folder once,
-/// when the save folder has none yet. The original is only read.
+/// The battery save and its real-time-clock sidecar travel together.
+const BATTERY_FILES: [&str; 2] = ["srm", "rtc"];
+
+/// Copies `<rom stem>.srm` and `<rom stem>.rtc` from beside the ROM into the
+/// save folder once, when the save folder has neither yet, so a game's clock
+/// never pairs with another copy's battery save. The originals are only read.
 fn seed_battery_save(rom: &Path, save_dir: &Path) -> Result<(), String> {
-    let (Some(folder), Some(stem)) = (rom.parent(), rom.file_stem()) else {
+    let Some(folder) = rom.parent() else {
         return Ok(());
     };
-    let mut name = stem.to_os_string();
-    name.push(".srm");
-    let target = save_dir.join(&name);
-    if fs::symlink_metadata(&target).is_ok() {
+    let names: Vec<OsString> = BATTERY_FILES
+        .iter()
+        .filter_map(|extension| named(rom, extension))
+        .collect();
+    if names
+        .iter()
+        .any(|name| fs::symlink_metadata(save_dir.join(name)).is_ok())
+    {
         return Ok(());
     }
-    let source = folder.join(&name);
-    let Ok(meta) = fs::symlink_metadata(&source) else {
-        return Ok(());
-    };
-    if !meta.is_file() || meta.len() > MAX_SRAM_BYTES {
-        return Ok(());
+    for name in names {
+        let source = folder.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&source) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SRAM_BYTES {
+            continue;
+        }
+        let bytes = read_small(&source)?;
+        write_private(&save_dir.join(&name), &bytes)?;
+        remember(save_dir, &name, &bytes)?;
     }
-    let bytes = read_small(&source)?;
-    write_private(&target, &bytes)?;
-    remember(save_dir, &name, &bytes)
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -903,7 +923,9 @@ pub fn export_save(
     folder: &Path,
 ) -> Result<PathBuf, String> {
     let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
-    let names: Vec<OsString> = std::iter::once(named(rom, "srm"))
+    let names: Vec<OsString> = BATTERY_FILES
+        .iter()
+        .map(|extension| named(rom, extension))
         .chain(STATE_SLOTS.map(|slot| named(rom, &format!("{slot:03}"))))
         .flatten()
         .filter(|name| {
@@ -1077,12 +1099,28 @@ impl SettingsWriteBack {
             .zip(user.lines().chain(std::iter::repeat("")))
             .filter(|(a, b)| a != b)
             .count();
+        let link = fs::symlink_metadata(&self.user).is_ok_and(|meta| meta.is_symlink());
+        if link {
+            // Replacing it would put a plain file where the person's link was
+            // (a dotfile manager's, say). Keep the session's settings instead.
+            private_dir(&self.backups)?;
+            let name = self.user.file_name().unwrap_or_default().to_string_lossy();
+            let kept = crate::save_library::preserve::unused(
+                &self.backups,
+                &format!("{}-{name}.session", unix_seconds()),
+                "",
+            );
+            write_private(&kept, exited.as_bytes())?;
+            return Err(format!(
+                "{} is a link, so EmuWiz left it unchanged. The settings changed while \
+                 playing are kept in {}.",
+                self.user.display(),
+                kept.display()
+            ));
+        }
         if fs::symlink_metadata(&self.user).is_ok() {
             private_dir(&self.backups)?;
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default();
+            let seconds = unix_seconds();
             let name = self.user.file_name().unwrap_or_default().to_string_lossy();
             let backup = crate::save_library::preserve::unused(
                 &self.backups,
@@ -1097,6 +1135,13 @@ impl SettingsWriteBack {
         replace_keeping_mode(&self.user, merged.as_bytes())?;
         Ok(count)
     }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 /// Replaces the person's own file in one step, keeping its permissions.

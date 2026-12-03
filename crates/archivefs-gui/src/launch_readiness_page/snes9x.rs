@@ -316,6 +316,13 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             note(ui, result);
         }
     }
+    if let Some(linked) = request.executable().and_then(|executable| {
+        Snes9xSaveRoots::from_environment().ok().and_then(|roots| {
+            archivefs_core::launch::snes9x_saves::linked_settings_file(&executable, &roots)
+        })
+    }) {
+        ui.small(linked_settings_message(&linked));
+    }
     if let Some(cheats) = &facts.notes.cheats {
         ui.small(format!(
             "Snes9x's own cheat file {} is not used when EmuWiz starts Snes9x. Nothing was copied or switched on.",
@@ -455,6 +462,14 @@ pub(crate) fn answer_beside(
 /// What "use the one beside the game" did. EmuWiz's replaced battery save
 /// or state is a snapshot the Saves page restores (with Undo); a state stays
 /// compatibility Unknown.
+fn linked_settings_message(linked: &Path) -> String {
+    format!(
+        "{} is a link, so EmuWiz will not change it. Settings changed while playing are kept in \
+         EmuWiz's snes9x-settings-backups folder instead.",
+        linked.display()
+    )
+}
+
 fn used_message(name: &str, kept: Option<&Path>) -> String {
     let battery = Path::new(name).extension().is_some_and(|e| e == "srm");
     match kept {

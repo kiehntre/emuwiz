@@ -817,3 +817,86 @@ fn a_replaced_snes9x_state_is_restored_and_undone_through_the_saves_route() {
             .contains(&SaveRestoreRefusal::SaveStateRestoreNotSupported)
     );
 }
+
+/// Codex on #628: a game's real-time clock (`.rtc`) belongs with its
+/// battery save. It is copied in with the `.srm`, never on its own over a
+/// save EmuWiz already keeps, and it is exported.
+#[test]
+fn a_games_clock_file_moves_and_exports_with_its_battery_save() {
+    let f = Fixture::new();
+    let srm = f.rom.with_extension("srm");
+    let rtc = f.rom.with_extension("rtc");
+    fs::write(&srm, b"battery").unwrap();
+    fs::write(&rtc, b"clock").unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    let inside_srm = saves.save_dir.join("Game (USA).srm");
+    let inside_rtc = saves.save_dir.join("Game (USA).rtc");
+    assert_eq!(fs::read(&inside_srm).unwrap(), b"battery");
+    assert_eq!(fs::read(&inside_rtc).unwrap(), b"clock");
+
+    // Newer clock and save in EmuWiz's folder are never replaced.
+    fs::write(&inside_rtc, b"clock later").unwrap();
+    fs::write(&rtc, b"clock beside changed").unwrap();
+    prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots).unwrap();
+    assert_eq!(fs::read(&inside_rtc).unwrap(), b"clock later");
+    assert_eq!(fs::read(&rtc).unwrap(), b"clock beside changed");
+
+    let export = export_save(&f.rom, "snes:abc", &f.roots, &f.root.join("exports")).unwrap();
+    assert_eq!(fs::read(export.join("Game (USA).srm")).unwrap(), b"battery");
+    assert_eq!(
+        fs::read(export.join("Game (USA).rtc")).unwrap(),
+        b"clock later"
+    );
+
+    // A clock beside the game never joins a battery save EmuWiz already has.
+    let g = Fixture::new();
+    fs::write(g.rom.with_extension("srm"), b"first").unwrap();
+    let saves = prepare_snes9x_saves(&g.exe("snes9x-gtk"), &g.rom, "snes:abc", &g.roots)
+        .unwrap()
+        .unwrap();
+    fs::write(g.rom.with_extension("rtc"), b"stranger's clock").unwrap();
+    prepare_snes9x_saves(&g.exe("snes9x-gtk"), &g.rom, "snes:abc", &g.roots).unwrap();
+    assert!(!saves.save_dir.join("Game (USA).rtc").exists());
+}
+
+/// Codex on #628: a settings file that is a link (a dotfile manager's)
+/// is never replaced by a plain file. The link and its target stay exactly
+/// as they were; the session's settings are kept and the reason is given.
+#[test]
+fn a_linked_settings_file_is_left_alone_and_the_sessions_settings_are_kept() {
+    let f = Fixture::new();
+    let real = f.root.join("dotfiles/snes9x.conf");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "[Display]\nFullscreen = false\n").unwrap();
+    let user = f.root.join("user-config/snes9x/snes9x.conf");
+    assert_eq!(linked_settings_file(&f.exe("snes9x-gtk"), &f.roots), None);
+    std::os::unix::fs::symlink(&real, &user).unwrap();
+    assert_eq!(
+        linked_settings_file(&f.exe("snes9x-gtk"), &f.roots),
+        Some(user.clone()),
+        "Play says so before launch"
+    );
+    assert_eq!(linked_settings_file(&f.exe("snes9x"), &f.roots), None);
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    let private = fs::read_to_string(&saves.settings.private).unwrap();
+    assert!(private.contains("Fullscreen = false"), "the link was read");
+    let changed = private.replace("Fullscreen = false", "Fullscreen = true");
+    fs::write(&saves.settings.private, &changed).unwrap();
+
+    let error = saves.settings.apply().unwrap_err();
+    assert!(error.contains("is a link"), "{error}");
+    assert!(fs::symlink_metadata(&user).unwrap().is_symlink());
+    assert_eq!(fs::read_link(&user).unwrap(), real);
+    assert_eq!(
+        fs::read_to_string(&real).unwrap(),
+        "[Display]\nFullscreen = false\n"
+    );
+    let kept = walk(&saves.settings.backups);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read_to_string(&kept[0]).unwrap(), changed);
+    assert!(error.contains(&kept[0].display().to_string()), "{error}");
+}
