@@ -582,9 +582,10 @@ pub enum FinderStartError {
     /// cannot be used ([`resolve_core_info`]). Found before anything is
     /// created or started.
     CoreInfo(String),
-    /// TEMPORARY: the game is a prepared copy
-    /// ([`crate::recovery::prepared_media::finder_refusal`]). Found before
-    /// anything is created or started.
+    /// The game is in a prepared-copy folder and may not be started: not a
+    /// verified copy's launch file, or its ZIP changed
+    /// ([`crate::recovery::prepared_media::finder_refusal`], as for Play).
+    /// Found before anything is created or started.
     PreparedCopy(String),
     /// The game is a kind of file the finder does not start with this core
     /// (see [`PUAE_SINGLE_FILES`]). Found before anything is created.

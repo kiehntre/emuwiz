@@ -2700,11 +2700,6 @@ pub fn is_prepared_launch(content: &Path) -> bool {
     })
 }
 
-/// What Cheat Finder says about a prepared copy.
-pub const FINDER_REFUSAL: &str = "This game is a copy EmuWiz prepared from a ZIP. Cheat Finder \
-     cannot yet check that the ZIP is unchanged before it starts a game, so it does not start \
-     prepared copies. Nothing was started. Play the game normally instead.";
-
 #[cfg(test)]
 thread_local! {
     /// Test-only: the ZIPs a launch's source check looked at, in order.
@@ -2726,28 +2721,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// TEMPORARY, until Cheat Finder asks [`source_refusal`] itself: refuses any
-/// file that is in (or links into) a folder of prepared copies. Every Cheat
-/// Finder session asks this before it does anything; normal launches do not.
+/// Why Cheat Finder must not start `content`: the same two checks as Play,
+/// [`launch_refusal`] (a file in a prepared-copy folder that is not the launch
+/// file of a verified copy, or a folder that can no longer be trusted) and,
+/// at the moment of starting, [`source_refusal`] (the ZIP the copy came from
+/// is no longer that disc). Asked of the path as given and of the file it
+/// resolves to, so a link into a store is judged as the file it reaches. A
+/// verified prepared copy whose source is unchanged starts; nothing is granted
+/// to a file outside the stores.
 pub fn finder_refusal(content: &Path) -> Option<String> {
-    let resolved = fs::canonicalize(content).ok();
-    let inside = |path: &Path| {
+    let check = |path: &Path| {
         #[cfg(test)]
         if let Some(stores) = FINDER_STORES.with(|stores| stores.borrow().clone()) {
-            return finder_refusal_in(&stores, path);
+            return launch_refusal_in(&stores, path).or_else(|| source_refusal_in(&stores, path));
         }
-        launch_refusal(path).is_some() || is_prepared_launch(path)
+        launch_refusal(path).or_else(|| source_refusal(path))
     };
-    (inside(content) || resolved.as_deref().is_some_and(inside)).then(|| FINDER_REFUSAL.into())
-}
-
-#[cfg(test)]
-fn finder_refusal_in(stores: &[PreparedMediaStore], content: &Path) -> bool {
-    stores.iter().any(|store| {
-        !matches!(
-            store.check_launch_path(content),
-            LaunchPathCheck::NotPreparedMedia
-        )
+    check(content).or_else(|| {
+        fs::canonicalize(content)
+            .ok()
+            .filter(|resolved| resolved != content)
+            .and_then(|resolved| check(&resolved))
     })
 }
 

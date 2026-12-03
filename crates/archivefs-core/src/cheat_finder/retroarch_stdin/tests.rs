@@ -2081,52 +2081,83 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
     }
 }
 
-/// TEMPORARY (see `finder_refusal`): no session starts on a prepared copy, by
-/// any of its files or a link to one, and nothing is created; a game of the
-/// same kind elsewhere gets past this to the next check.
+/// A session for `content`, in a fresh empty scratch folder.
+fn start_in(
+    root: &Path,
+    content: &Path,
+) -> (
+    Result<super::session::FinderSession, super::session::FinderStartError>,
+    PathBuf,
+) {
+    let scratch = root.join("s");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root, &scratch, None);
+    launch.content = content.to_path_buf();
+    (super::session::FinderSession::start(launch), scratch)
+}
+
+/// Owner 2026-12-03: Cheat Finder works with a safely prepared copy (here a
+/// CD32 disc prepared from a ZIP), by its launch file or a link to it, with
+/// exactly Play's checks: it gets past them to the next check (the missing
+/// runtime folder of this test), as a game outside the stores does.
 #[test]
-fn a_session_is_refused_for_a_prepared_copy_only() {
-    use super::session::{FinderSession, FinderStartError};
-    use crate::recovery::prepared_media::{FINDER_REFUSAL, FINDER_STORES};
+fn a_verified_prepared_copy_can_be_used_by_cheat_finder() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::{FINDER_STORES, launch_refusal_in, source_refusal_in};
     let (_lab, store, cue) = crate::recovery::prepared_copy_for_tests();
+    assert_eq!(launch_refusal_in(std::slice::from_ref(&store), &cue), None);
+    assert_eq!(source_refusal_in(std::slice::from_ref(&store), &cue), None);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("linked.cue");
+    std::os::unix::fs::symlink(&cue, &link).unwrap();
+    for content in [&cue, &link] {
+        let (started, _) = start_in(root.path(), content);
+        assert!(
+            matches!(started, Err(FinderStartError::Bus(_))),
+            "{}: {:?}",
+            content.display(),
+            started.err().map(|e| e.to_string())
+        );
+    }
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
+}
+
+/// What stays refused, before anything is created: a file of a prepared copy
+/// that is not its launch file (directly or through a link), and a prepared
+/// copy whose ZIP changed since it was prepared. The original ZIP is only read.
+#[test]
+fn an_unsafe_prepared_source_is_still_refused_and_nothing_is_created() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::FINDER_STORES;
+    let (_lab, store, cue, zip) = crate::recovery::prepared_copy_with_source_for_tests();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
     let track = std::fs::read_dir(cue.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| *path != cue)
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let link = root.path().join("linked.bin");
     std::os::unix::fs::symlink(&track, &link).unwrap();
-    for content in [&cue, &track, &link] {
-        let scratch = root.path().join("s");
-        std::fs::create_dir(&scratch).unwrap();
-        let mut launch = test_launch(root.path(), &scratch, None);
-        launch.content = content.clone();
-        match FinderSession::start(launch) {
-            Err(FinderStartError::PreparedCopy(why)) => assert_eq!(why, FINDER_REFUSAL),
+    let refused = |content: &Path| {
+        let (started, scratch) = start_in(root.path(), content);
+        match started {
+            Err(FinderStartError::PreparedCopy(why)) => assert!(!why.is_empty()),
             Err(other) => panic!("{}: {other}", content.display()),
             Ok(_) => panic!("{} was started", content.display()),
         }
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
-        std::fs::remove_dir(&scratch).unwrap();
-    }
-    // Not a prepared copy: past this check, to the missing runtime folder.
-    let scratch = root.path().join("s");
-    std::fs::create_dir(&scratch).unwrap();
-    let launch = test_launch(root.path(), &scratch, None);
-    assert!(matches!(
-        FinderSession::start(launch),
-        Err(FinderStartError::Bus(_))
-    ));
-    // And Play itself is not asked this.
-    assert_eq!(
-        crate::recovery::prepared_media::launch_refusal_in(
-            &FINDER_STORES.with(|stores| stores.borrow().clone().unwrap()),
-            &cue,
-        ),
-        None
-    );
+    };
+    refused(&track);
+    refused(&link);
+    // The ZIP is replaced by another one (a different disc): the copy no
+    // longer stands for it, so neither Play nor Cheat Finder starts it.
+    let mut bytes = std::fs::read(&zip).unwrap();
+    bytes.extend_from_slice(b"another disc");
+    std::fs::write(&zip, bytes).unwrap();
+    refused(&cue);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
 }
 
