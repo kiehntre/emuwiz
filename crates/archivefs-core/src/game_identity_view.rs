@@ -108,6 +108,12 @@ pub enum LookupScope {
     WholeFile,
     /// One member inside an archive (the archive's own hashes differ).
     ArchiveMember { member_name: String },
+    /// The stored file exactly as it is on disk, e.g. a compressed `.chd`
+    /// disc image whose Redump identity was verified track by track. These
+    /// are the file's own hashes, never a catalogue's: they find only a
+    /// copy of the same file (RomM hashes the files it stores) and are never
+    /// shown or used as the game's catalogue hashes.
+    ContainerFile,
 }
 
 /// Hashes to look a game up by in another catalogue. Lookup input only.
@@ -314,10 +320,35 @@ impl GameIdentityView {
                 return None;
             }
             // A CHD matched track by track: the catalogue entry's checksums
-            // describe its first track, never the `.chd` file, so the file's
-            // own hashes and size are never offered with them.
-            let by_track = summary.hash_evidence.matched_algorithm.as_deref()
-                == Some(crate::dat::chd_track_audit::TRACK_SHA1);
+            // describe its first track, not the `.chd` file, and are never
+            // offered. The file's own audited hashes are, marked as such, for
+            // finding the same stored file (RomM indexes whole files).
+            if summary.hash_evidence.matched_algorithm.as_deref()
+                == Some(crate::dat::chd_track_audit::TRACK_SHA1)
+            {
+                if row.archive_member.is_some() {
+                    return None;
+                }
+                let audited = &row.audited_hashes;
+                let checksums: Vec<(String, String)> = [
+                    ("CRC32", &audited.crc32),
+                    ("MD5", &audited.md5),
+                    ("SHA-1", &audited.sha1),
+                    ("SHA-256", &audited.sha256),
+                ]
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .as_deref()
+                        .map(|value| (name.to_string(), value.to_ascii_lowercase()))
+                })
+                .collect();
+                return (!checksums.is_empty()).then_some(LookupHashes {
+                    checksums,
+                    size_bytes: audited.size_bytes,
+                    scope: LookupScope::ContainerFile,
+                });
+            }
             let scope = match &row.archive_member {
                 Some(member) => LookupScope::ArchiveMember {
                     member_name: member.member_name.clone(),
@@ -330,7 +361,6 @@ impl GameIdentityView {
             };
             let checksums = match (entry, &scope) {
                 (Some(checksums), _) => checksums,
-                (None, _) if by_track => return None,
                 (None, LookupScope::WholeFile) => {
                     let audited = &row.audited_hashes;
                     [
@@ -347,12 +377,11 @@ impl GameIdentityView {
                     })
                     .collect()
                 }
-                (None, LookupScope::ArchiveMember { .. }) => return None,
+                (None, _) => return None,
             };
             let size_bytes = match scope {
-                LookupScope::WholeFile if by_track => None,
                 LookupScope::WholeFile => row.audited_hashes.size_bytes,
-                LookupScope::ArchiveMember { .. } => None,
+                _ => None,
             };
             (!checksums.is_empty()).then_some(LookupHashes {
                 checksums,
