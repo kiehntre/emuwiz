@@ -808,13 +808,13 @@ fn differing_catalogue_titles_are_checked_one_game_at_a_time() {
     .romm(3, "3", HASH, None)
     .romm(4, "3", HASH, None);
     let view = lib.view(&Decisions::default());
-    let tiers: Vec<Tier> = view.suggestions.iter().map(|s| s.tier).collect();
-    assert_eq!(
-        tiers,
-        [Tier::Strong, Tier::Strong],
-        "{:#?}",
-        view.suggestions
-    );
+    let tiers: BTreeMap<&str, Tier> = view
+        .suggestions
+        .iter()
+        .map(|s| (s.igdb.as_str(), s.tier))
+        .collect();
+    assert_eq!(tiers.get("2"), Some(&Tier::Strong), "spacing only");
+    assert_eq!(tiers.get("3"), Some(&Tier::Review), "a subtitle only");
 
     // A confirmed group is offered a differently verified system only as a
     // check.
@@ -912,4 +912,77 @@ fn not_the_same_game_for_an_addition_leaves_the_group_alone() {
     assert!(after.suggestions.is_empty());
     assert_eq!(after.groups.len(), 1);
     assert_eq!(platforms(&after.groups[0].members).len(), 2);
+}
+
+/// A sequel is not a subtitle: "Sonic the Hedgehog 2" and "Sonic the
+/// Hedgehog" share a start but name different games, so a shared IGDB id
+/// from RomM is only a check. A title matching only up to a marked subtitle
+/// is a check too, since it is also how a subtitled sequel looks ("The
+/// Legend of Zelda - Link's Awakening", "Star Wars: Rogue Squadron"): never
+/// in a batch, even with likely ones included, and always open to confirm
+/// one game at a time.
+#[test]
+fn sequels_and_subtitle_only_matches_are_checked_one_game_at_a_time() {
+    let lib = Library::new(&[
+        (1, "Mega Drive", "Sonic the Hedgehog 2", true),
+        (2, "Master System", "Sonic the Hedgehog", true),
+        (3, "SNES", "Final Fight", true),
+        (4, "Mega Drive", "Final Fight II", true),
+        (5, "Game Boy", "Zelda", true),
+        (6, "NES", "Zelda", true),
+        (7, "Nintendo 64", "Star Wars", true),
+        (8, "Atari 2600", "Star Wars", true),
+        (9, "Game Boy", "Street Fighter II", true),
+        (10, "SNES", "Street Fighter II", true),
+        (11, "Mega Drive", "Columns", true),
+        (12, "Game Gear", "Columns", true),
+    ])
+    .catalogue(1, "Sonic the Hedgehog 2 (World)")
+    .catalogue(2, "Sonic The Hedgehog (USA, Europe)")
+    .catalogue(3, "Final Fight (USA)")
+    .catalogue(4, "Final Fight II (Europe)")
+    .catalogue(5, "Legend of Zelda, The - Link's Awakening (USA, Europe)")
+    .catalogue(6, "Legend of Zelda, The (USA)")
+    .catalogue(7, "Star Wars: Rogue Squadron (USA)")
+    .catalogue(8, "Star Wars (1983)(Parker Brothers)")
+    .catalogue(9, "Street Fighter II (USA, Europe) (SGB Enhanced)")
+    .catalogue(10, "Street Fighter II: The World Warrior (Japan)")
+    .catalogue(11, "Columns (World)")
+    .catalogue(12, "Columns (USA, Europe)");
+    let pairs = [(1, "1"), (2, "1"), (3, "2"), (4, "2"), (5, "3"), (6, "3")]
+        .into_iter()
+        .chain([
+            (7, "4"),
+            (8, "4"),
+            (9, "5"),
+            (10, "5"),
+            (11, "6"),
+            (12, "6"),
+        ]);
+    let lib = pairs.fold(lib, |lib, (id, igdb)| lib.romm(id, igdb, HASH, None));
+    let view = lib.view(&Decisions::default());
+    let tiers: BTreeMap<&str, Tier> = view
+        .suggestions
+        .iter()
+        .map(|s| (s.igdb.as_str(), s.tier))
+        .collect();
+    assert_eq!(
+        tiers.get("1"),
+        Some(&Tier::Review),
+        "Sonic: {:#?}",
+        view.suggestions
+    );
+    assert_eq!(tiers.get("2"), Some(&Tier::Review), "Final Fight");
+    assert_eq!(tiers.get("3"), Some(&Tier::Review), "Zelda");
+    assert_eq!(tiers.get("4"), Some(&Tier::Review), "Star Wars");
+    assert_eq!(tiers.get("5"), Some(&Tier::Review), "Street Fighter II");
+    assert_eq!(tiers.get("6"), Some(&Tier::Strong), "the same title");
+    let batch = |include| -> Vec<&str> {
+        batch_candidates(&view, include)
+            .iter()
+            .map(|s| s.igdb.as_str())
+            .collect()
+    };
+    assert_eq!(batch(false), ["6"], "only the same title");
+    assert_eq!(batch(true), ["6"], "not even with likely ones included");
 }
