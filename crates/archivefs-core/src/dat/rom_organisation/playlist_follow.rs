@@ -96,6 +96,17 @@ pub fn is_back(new: &Path, old: &Path) -> bool {
     std::fs::symlink_metadata(new).is_err() && std::fs::symlink_metadata(old).is_ok()
 }
 
+/// Which list a recorded change was made to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Target {
+    /// RetroArch playlists (records written before ES-DE support say nothing,
+    /// which reads as this).
+    #[default]
+    RetroArch,
+    /// ES-DE gamelists.
+    EsDe,
+}
+
 /// Which way a playlist change went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FollowKind {
@@ -108,11 +119,14 @@ pub enum FollowKind {
 /// One playlist change, as recorded for History.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistEvent {
+    /// RetroArch playlists or ES-DE gamelists.
+    #[serde(default)]
+    pub target: Target,
     pub kind: FollowKind,
     pub at_unix: u64,
     /// The paths followed (from, to).
     pub moves: Vec<(PathBuf, PathBuf)>,
-    /// Nothing was written: RetroArch was open.
+    /// Nothing was written: RetroArch (or, for gamelists, ES-DE) was open.
     pub retroarch_running: bool,
     /// Playlist entries re-pointed.
     pub items: usize,
@@ -191,10 +205,30 @@ pub fn record_event(
     moves: &BTreeMap<PathBuf, PathBuf>,
     report: &RelinkReport,
 ) -> Option<String> {
+    record_event_for(
+        Target::RetroArch,
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+        report,
+    )
+}
+
+/// [`record_event`] for either target.
+pub fn record_event_for(
+    target: Target,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    report: &RelinkReport,
+) -> Option<String> {
     if moves.is_empty() {
         return None;
     }
     let event = PlaylistEvent {
+        target,
         kind,
         at_unix: crate::dat::sources::now_unix(),
         moves: moves
@@ -213,7 +247,11 @@ pub fn record_event(
         .collect();
     (!failed.is_empty()).then(|| {
         format!(
-            "The RetroArch playlist change could not be recorded in History ({}); the backups beside each playlist remain.",
+            "The {} change could not be recorded in History ({}); the backups beside each file remain.",
+            match target {
+                Target::RetroArch => "RetroArch playlist",
+                Target::EsDe => "ES-DE gamelist",
+            },
             failed.join("; ")
         )
     })
@@ -240,9 +278,41 @@ pub fn follow_and_record(
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// [`follow_and_record`] for the person's own RetroArch (native and Flatpak
-/// playlists under `home`). `home` is `None` in tests, which never reach the
-/// person's own playlists.
+/// Follows `moves` in the ES-DE gamelists under `es_de_root` (paths relative
+/// to `rom_roots`), records the outcome under each History id, and returns
+/// the line for the outcome message.
+pub fn follow_gamelists_and_record(
+    es_de_root: &Path,
+    rom_roots: &[PathBuf],
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
+    if moves.is_empty() || !es_de_root.join("gamelists").is_dir() {
+        return None;
+    }
+    let report = es_de::relink_gamelists_with(es_de_root, rom_roots, moves, es_de_running);
+    let lines: Vec<String> = es_de::summary_line(&report)
+        .into_iter()
+        .chain(record_event_for(
+            Target::EsDe,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        ))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// [`follow_and_record`] and [`follow_gamelists_and_record`] for the
+/// person's own RetroArch (native and Flatpak playlists under `home`) and
+/// ES-DE (`~/ES-DE`). `home` is `None` in tests, which never reach the
+/// person's own playlists or gamelists.
 pub fn follow_in_home(
     home: Option<&Path>,
     journal_dir: &Path,
@@ -250,11 +320,13 @@ pub fn follow_in_home(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
     let home = home?;
     if moves.is_empty() {
         return None;
     }
-    follow_and_record(
+    let es_de_root = es_de::es_de_root(home);
+    let lines: Vec<String> = follow_and_record(
         &playlist_dirs(home),
         retroarch_is_running(),
         journal_dir,
@@ -262,6 +334,26 @@ pub fn follow_in_home(
         kind,
         moves,
     )
+    .into_iter()
+    .chain(
+        es_de_root
+            .join("gamelists")
+            .is_dir()
+            .then(|| {
+                follow_gamelists_and_record(
+                    &es_de_root,
+                    &es_de::rom_roots(home),
+                    es_de::es_de_may_be_running(),
+                    journal_dir,
+                    history_ids,
+                    kind,
+                    moves,
+                )
+            })
+            .flatten(),
+    )
+    .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 /// The person's home folder for [`follow_in_home`]; `None` when unknown.

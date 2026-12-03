@@ -751,6 +751,8 @@ pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
 pub mod confirmed_folders;
+/// Re-points ES-DE gamelist entries at games EmuWiz moved.
+pub mod es_de_gamelist_relink;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
