@@ -71,8 +71,9 @@ pub struct SettingsWriteback {
     pub launch_root: PathBuf,
     /// Where the backup of the person's file goes.
     pub backup_dir: PathBuf,
-    /// The launch's home folder: RetroArch saves paths under it as `~/…`,
-    /// which names the same folder and is not a change.
+    /// The launch's home folder (absolute, or `None` when unknown): RetroArch
+    /// saves paths under it as `~/…`, which names the same folder and is not
+    /// a change.
     pub home: Option<PathBuf>,
 }
 
@@ -181,6 +182,9 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
                 && !NEVER_WRITTEN.contains(&k.as_str())
                 && !v.contains(root.as_ref())
                 && !expanded(v, w.home.as_deref()).contains(root.as_ref())
+                // `~` with no known home could name any folder, the launch's
+                // own included: never written.
+                && (w.home.is_some() || !v.starts_with('~'))
                 && !v.contains('"')
                 && !v.contains('\n')
         })

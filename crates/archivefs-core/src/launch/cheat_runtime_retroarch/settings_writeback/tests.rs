@@ -286,3 +286,29 @@ fn no_cheat_setting_ever_reaches_the_players_file() {
     assert_eq!(write_back(&w), Writeback::NothingChanged);
     assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
 }
+
+/// Review of Option B (2026-12-03): a `~/` path into the launch's own folder is
+/// that folder and is never written; with the home unknown, no `~` value is.
+#[test]
+fn a_tilde_path_into_the_launch_folder_or_with_no_known_home_is_never_written() {
+    let c = case();
+    let real = format!("{REAL}video_shader_dir = \"/elsewhere/shaders\"\n");
+    fs::write(&c.w.real, &real).unwrap();
+    let parent = c.w.launch_root.parent().unwrap().to_path_buf();
+    for (home, value) in [
+        (Some(parent), "~/launch/profile/shaders"),
+        (None, "~/shaders"),
+    ] {
+        let w = SettingsWriteback {
+            launched: real.clone(),
+            real_sha256: sha256(real.as_bytes()),
+            home,
+            ..c.w.clone()
+        };
+        let now = real.replace("/elsewhere/shaders", value);
+        fs::write(&w.copy, &now).unwrap();
+        assert_eq!(changed(&w, &now, &real), Vec::new(), "{value}");
+        assert_eq!(write_back(&w), Writeback::NothingChanged, "{value}");
+        assert_eq!(fs::read_to_string(&w.real).unwrap(), real);
+    }
+}
