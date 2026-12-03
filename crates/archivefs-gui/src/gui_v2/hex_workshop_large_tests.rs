@@ -294,7 +294,7 @@ fn copies_patches_and_checksums_stream_through_the_file() {
     scene.large.set(&ctx);
     wait(&mut scene);
     let copy = scene.dir.path().join("copy.bin");
-    scene.large.write(&ctx, copy.clone(), None);
+    scene.large.write(&ctx, copy.clone(), Output::Copy);
     wait(&mut scene);
     assert!(!scene.large.unsaved());
     let mut expected = fs::read(&scene.path).unwrap();
@@ -302,18 +302,80 @@ fn copies_patches_and_checksums_stream_through_the_file() {
     assert_eq!(fs::read(&copy).unwrap(), expected);
 
     let patch = scene.dir.path().join("copy.bps");
-    scene.large.write(&ctx, patch.clone(), Some(PatchKind::Bps));
+    scene
+        .large
+        .write(&ctx, patch.clone(), Output::Patch(PatchKind::Bps));
     wait(&mut scene);
     assert!(patch.exists());
 
     // An existing file is never replaced.
-    scene.large.write(&ctx, scene.path.clone(), None);
+    scene.large.write(&ctx, scene.path.clone(), Output::Copy);
     wait(&mut scene);
     assert!(matches!(&scene.large.message, Some((false, why)) if why.contains("already exists")));
 
     scene.large.sums(&ctx, false);
     wait(&mut scene);
     assert_eq!(scene.large.working_sums, Some(checksums::of(&expected)));
+}
+
+#[test]
+fn a_patch_applies_to_a_new_copy_and_xdelta_exports_back() {
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    let page = visible(&mut scene);
+    assert!(page.contains("Apply a patch to a copy"), "{page}");
+    assert!(
+        page.contains("Free space is checked before writing"),
+        "{page}"
+    );
+    assert!(page.contains("512 MiB"), "{page}");
+    let original = fs::read(&scene.path).unwrap();
+    scene.large.offset = "20".into();
+    scene.large.bytes = "AB CD".into();
+    scene.large.set(&ctx);
+    wait(&mut scene);
+    let mut expected = original.clone();
+    expected[0x20..0x22].copy_from_slice(&[0xAB, 0xCD]);
+
+    let mut outputs = vec![("edits.bps", Output::Patch(PatchKind::Bps))];
+    if scene.large.xdelta {
+        assert!(visible(&mut scene).contains("Export xdelta patch"));
+        outputs.push(("edits.xdelta", Output::Xdelta));
+    }
+    for (name, output) in outputs {
+        let patch = scene.dir.path().join(name);
+        scene.large.write(&ctx, patch.clone(), output);
+        wait(&mut scene);
+        assert!(
+            matches!(&scene.large.message, Some((true, _))),
+            "{:?}",
+            scene.large.message
+        );
+        let copy = scene.dir.path().join(format!("{name}.bin"));
+        scene.large.apply_patch(&ctx, patch, copy.clone());
+        wait(&mut scene);
+        match &scene.large.message {
+            Some((true, said)) => {
+                assert!(said.contains("The original is unchanged"), "{said}");
+                assert!(said.contains(&checksums::of(&expected).sha256), "{said}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&copy).unwrap(), expected);
+        // An existing name is refused and kept.
+        scene
+            .large
+            .apply_patch(&ctx, scene.dir.path().join(name), copy.clone());
+        wait(&mut scene);
+        assert!(
+            matches!(&scene.large.message, Some((false, why)) if why.contains("already exists"))
+        );
+    }
+    assert_eq!(
+        fs::read(&scene.path).unwrap(),
+        original,
+        "the original was changed"
+    );
 }
 
 #[test]

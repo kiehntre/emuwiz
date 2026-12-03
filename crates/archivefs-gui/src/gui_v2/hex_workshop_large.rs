@@ -9,6 +9,7 @@ use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, card
 use archivefs_core::hex_workshop::checksums::Checksums;
 use archivefs_core::hex_workshop::document::HexError;
 use archivefs_core::hex_workshop::input::parse_bytes;
+use archivefs_core::hex_workshop::large_patch::{self, MAX_APPLY_BYTES};
 use archivefs_core::hex_workshop::patch_export::PatchKind;
 use archivefs_core::hex_workshop::sectioned::{
     ByteSource, FileSource, MAX_LISTED_RANGES, MAX_OVERLAY_BYTES, Originals, Progress,
@@ -35,6 +36,16 @@ enum Done {
     Wrote(u64, Result<String, String>),
     /// The original bytes under a change, read ahead.
     Prepared(Edit, Result<Originals, HexError>),
+    /// A patch applied to a new copy of the original.
+    Applied(Result<String, String>),
+}
+
+/// What a new file holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Copy,
+    Patch(PatchKind),
+    Xdelta,
 }
 
 /// A change whose original bytes are read on the worker, then made in
@@ -118,6 +129,8 @@ pub(super) struct Large {
     original_sums: Option<Checksums>,
     working_sums: Option<Checksums>,
     compared: Option<Compared>,
+    /// Whether xdelta3 was found when the file was opened.
+    xdelta: bool,
 }
 
 impl Large {
@@ -145,6 +158,7 @@ impl Large {
             original_sums: None,
             working_sums: None,
             compared: None,
+            xdelta: large_patch::xdelta_available(),
         }
     }
 
@@ -231,6 +245,9 @@ impl Large {
                     }
                     Err(why) => (false, why),
                 })
+            }
+            Done::Applied(result) => {
+                self.message = Some((result.is_ok(), result.unwrap_or_else(|why| why)))
             }
             Done::Prepared(edit, Ok(originals)) => {
                 self.pending = Some((edit, originals));
@@ -452,12 +469,17 @@ impl Large {
         );
     }
 
-    fn write(&mut self, ctx: &egui::Context, destination: PathBuf, patch: Option<PatchKind>) {
+    fn write(&mut self, ctx: &egui::Context, destination: PathBuf, output: Output) {
         let revision = self.revision;
-        self.start_job(ctx, "Writing a new file…", move |document, progress| {
-            let result = match patch {
-                Some(kind) => document.export_patch(kind, &destination, progress),
-                None => document.save_copy(&destination, progress),
+        let what = match output {
+            Output::Xdelta => "Writing an xdelta patch, then checking it against your changes…",
+            _ => "Writing a new file…",
+        };
+        self.start_job(ctx, what, move |document, progress| {
+            let result = match output {
+                Output::Patch(kind) => document.export_patch(kind, &destination, progress),
+                Output::Xdelta => document.export_xdelta(&destination, progress),
+                Output::Copy => document.save_copy(&destination, progress),
             };
             Done::Wrote(
                 revision,
@@ -466,6 +488,39 @@ impl Large {
                     .map_err(|error| failed(&error)),
             )
         });
+    }
+
+    /// Applies a BPS or xdelta patch to the original on disk, writing the
+    /// result as a new file. Changes made here are not part of it.
+    fn apply_patch(&mut self, ctx: &egui::Context, patch: PathBuf, destination: PathBuf) {
+        let Some(base) = self.document.source().map(Path::to_path_buf) else {
+            return;
+        };
+        let trusted = self.trusted.clone();
+        self.start_job(
+            ctx,
+            "Applying the patch to a new copy…",
+            move |_, progress| {
+                let result = FileSource::open(&base, &trusted).and_then(|base| {
+                    large_patch::apply_to_copy(&base, &patch, &trusted, &destination, progress)
+                });
+                Done::Applied(
+                    result
+                        .map(|applied| {
+                            format!(
+                                "Applied the {} patch to a new copy, {} ({} bytes, CRC-32 {}, \
+                                 SHA-256 {}). The original is unchanged.",
+                                applied.format.name(),
+                                destination.display(),
+                                applied.length,
+                                applied.sums.crc32,
+                                applied.sums.sha256
+                            )
+                        })
+                        .map_err(|error| failed(&error)),
+                )
+            },
+        );
     }
 
     /// The next listed difference after the section's first row.
@@ -551,6 +606,25 @@ fn suggested_name(path: Option<&Path>, suffix: &str) -> String {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "edited".into());
     format!("{stem}{suffix}")
+}
+
+/// What the large-file actions can and cannot do, in words.
+fn limits_text(xdelta: bool) -> String {
+    format!(
+        "A copy, patch or patched copy is always a new file; an existing file is never replaced \
+         and the original is never changed. Free space is checked before writing. BPS and \
+         xdelta patches cover files up to 4 GiB; a patch itself may be up to 128 MiB. Applying \
+         a patch uses the file on disk, not unsaved changes made here. IPS cannot reach past \
+         16 MiB, so it is offered only for smaller files; IPS, UPS and PPF patches apply on the \
+         Patches page, to files up to {} MiB. {}",
+        MAX_APPLY_BYTES >> 20,
+        if xdelta {
+            "xdelta3 checks each part of its result; an xdelta patch does not record which file \
+             it was made for."
+        } else {
+            "xdelta needs the xdelta3 program, which was not found."
+        }
+    )
 }
 
 fn mib(bytes: u64) -> String {
@@ -749,7 +823,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                     .set_title("Save the edited copy as a new file")
                     .set_file_name(suggested_name(source, "-edited.bin"))
                     .save_file()
-                    .map(|path| (path, None));
+                    .map(|path| (path, Output::Copy));
             }
             for kind in [PatchKind::Bps, PatchKind::Ips] {
                 let possible = kind == PatchKind::Bps || length <= IPS_LIMIT;
@@ -760,8 +834,42 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                         .set_title("Export the changes as a patch")
                         .set_file_name(suggested_name(source, &format!(".{}", kind.extension())))
                         .save_file()
-                        .map(|path| (path, Some(kind)));
+                        .map(|path| (path, Output::Patch(kind)));
                 }
+            }
+            if action_button(
+                ui,
+                "Export xdelta patch…",
+                ActionStyle::Secondary,
+                can_write && large.xdelta,
+            )
+            .clicked()
+            {
+                actions.write = rfd::FileDialog::new()
+                    .set_title("Export the changes as an xdelta patch")
+                    .set_file_name(suggested_name(source, ".xdelta"))
+                    .save_file()
+                    .map(|path| (path, Output::Xdelta));
+            }
+            if action_button(
+                ui,
+                "Apply a patch to a copy…",
+                ActionStyle::Quiet,
+                idle && source.is_some(),
+            )
+            .clicked()
+            {
+                actions.apply = rfd::FileDialog::new()
+                    .set_title("Choose a BPS or xdelta patch for this file")
+                    .add_filter("BPS or xdelta patch", &["bps", "xdelta", "vcdiff", "delta"])
+                    .pick_file()
+                    .and_then(|patch| {
+                        rfd::FileDialog::new()
+                            .set_title("Save the patched copy as a new file")
+                            .set_file_name(suggested_name(source, "-patched.bin"))
+                            .save_file()
+                            .map(|destination| (patch, destination))
+                    });
             }
             if action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked()
             {
@@ -770,11 +878,7 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
                     .pick_file();
             }
         });
-        ui.label(
-            "A copy or patch is always a new file; an existing file is never replaced. BPS patches \
-             cover files up to 4 GiB. IPS cannot reach past 16 MiB, so it is offered only for \
-             smaller files. xdelta export is not available yet: save a copy and use xdelta3 on it.",
-        );
+        ui.label(limits_text(large.xdelta));
     });
     if large.compared.is_some() {
         let start = large.start;
@@ -867,7 +971,9 @@ struct Actions {
     sums: Option<bool>,
     compare: Option<PathBuf>,
     forget_comparison: bool,
-    write: Option<(PathBuf, Option<PatchKind>)>,
+    write: Option<(PathBuf, Output)>,
+    /// A patch, and where its patched copy goes.
+    apply: Option<(PathBuf, PathBuf)>,
 }
 
 impl Actions {
@@ -910,8 +1016,11 @@ impl Actions {
         if let Some(path) = self.compare {
             large.compare_with(ctx, path);
         }
-        if let Some((path, patch)) = self.write {
-            large.write(ctx, path, patch);
+        if let Some((path, output)) = self.write {
+            large.write(ctx, path, output);
+        }
+        if let Some((patch, destination)) = self.apply {
+            large.apply_patch(ctx, patch, destination);
         }
     }
 }
