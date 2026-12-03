@@ -595,11 +595,11 @@ impl App {
                 let mut moved = None;
                 for (at, system) in order.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(idle && at > 0, egui::Button::new("↑").small()).clicked() {
+                        if ui.add_enabled(idle && at > 0, egui::Button::new("Move up").small()).clicked() {
                             moved = Some((at, at - 1));
                         }
                         if ui
-                            .add_enabled(idle && at + 1 < order.len(), egui::Button::new("↓").small())
+                            .add_enabled(idle && at + 1 < order.len(), egui::Button::new("Move down").small())
                             .clicked()
                         {
                             moved = Some((at, at + 1));

@@ -297,6 +297,30 @@ fn two_catalogue_discs_with_the_same_tracks_are_not_one_identity() {
         crate::dat::audit::AuditVerdict::ExactMultipleCandidates { count: 2, .. }
     ));
     assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+    // Every track matched, but two catalogue discs: neither the saved row
+    // nor the audit establishes a system.
+    let mut outcome = lib.audit();
+    let archive = lib
+        .database
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.absolute_path == lib.chd)
+        .unwrap();
+    if let Some(row) = lib
+        .database
+        .library_dat_identity_for_item(archive.id, SOURCE)
+        .unwrap()
+    {
+        assert!(!crate::dat::identity::identifies_system(&row));
+    }
+    outcome.platform = Some("PSX".into());
+    assert!(
+        crate::platform::identity::PlatformIdentityEvidence::from_verified_dat(
+            &outcome, &lib.chd, 1
+        )
+        .is_none()
+    );
 }
 
 #[test]
