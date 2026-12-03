@@ -205,3 +205,61 @@ fn a_backup_never_replaces_an_earlier_one() {
         .any(|e| e.file_name().to_string_lossy().contains("emuwiz-staging"));
     assert!(!staging_left);
 }
+
+/// Codex P2 on #688: a `<path>` inside a comment (or CDATA) is not an
+/// entry and is never changed, so a new name containing `--` can never end
+/// up inside a comment and break the file. The real entry still follows.
+#[test]
+fn a_commented_entry_is_untouched_and_a_double_dash_name_keeps_valid_xml() {
+    let xml = "<?xml version=\"1.0\"?>\n<gameList>\n\t<!-- <game><path>./Old.zip</path></game> -->\n\t<game>\n\t\t<path>./Old.zip</path>\n\t\t<desc><![CDATA[<path>./Old.zip</path>]]></desc>\n\t</game>\n</gameList>\n";
+    let s = scratch(xml);
+    let old = s.roms.join("snes/Old.zip");
+    let new = s.roms.join("snes/New--Name.zip");
+    let (out, count, left) =
+        relink_text(xml, "snes", std::slice::from_ref(&s.roms), &one(&old, &new))
+            .unwrap()
+            .unwrap();
+    assert_eq!(count, 1);
+    assert!(left.is_empty());
+    assert_eq!(
+        out,
+        xml.replacen(
+            "\t\t<path>./Old.zip</path>",
+            "\t\t<path>./New--Name.zip</path>",
+            1
+        )
+    );
+    assert!(out.contains("<!-- <game><path>./Old.zip</path></game> -->"));
+    assert!(out.contains("<![CDATA[<path>./Old.zip</path>]]>"));
+    assert!(well_formed(&out));
+
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &new),
+        false,
+    );
+    assert_eq!(report.items, 1);
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), out);
+}
+
+/// A gamelist that is not well-formed is reported and never changed.
+#[test]
+fn a_malformed_gamelist_is_left_and_reported() {
+    let xml = "<gameList><game><path>./Old.zip</path></game>";
+    let s = scratch(xml);
+    let old = s.roms.join("snes/Old.zip");
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(&old, &s.roms.join("snes/New.zip")),
+        false,
+    );
+    assert_eq!(report.items, 0);
+    assert!(
+        report.skipped[0].1.contains("not well-formed XML"),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), xml);
+    assert_eq!(backups(&s.gamelist), 0);
+}

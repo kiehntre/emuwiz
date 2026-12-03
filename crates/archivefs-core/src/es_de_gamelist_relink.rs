@@ -132,21 +132,61 @@ fn encode(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Each `<path>` element's text span (byte range) in `xml`.
-fn path_spans(xml: &str) -> Vec<(usize, usize)> {
-    const OPEN: &str = "<path>";
-    const CLOSE: &str = "</path>";
+/// The text span (byte range) of each game's `<path>`: a `<path>` element
+/// directly inside a `<game>` or `<folder>` of the root, found by XML
+/// tokenising, so a `<path>` inside a comment, CDATA section or processing
+/// instruction is never taken for one. A `<path>` holding anything but
+/// plain text and entity references is left out. `None` when the text is
+/// not well-formed XML.
+fn path_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    // Where the open `<path>`'s text starts, and whether it is plain text.
+    let mut open: Option<(usize, bool)> = None;
     let mut spans = Vec::new();
-    let mut from = 0;
-    while let Some(open) = xml[from..].find(OPEN) {
-        let start = from + open + OPEN.len();
-        let Some(close) = xml[start..].find(CLOSE) else {
-            break;
-        };
-        spans.push((start, start + close));
-        from = start + close + CLOSE.len();
+    loop {
+        let before = usize::try_from(reader.buffer_position()).ok()?;
+        match reader.read_event().ok()? {
+            Event::Start(element) => {
+                if let Some((_, plain)) = &mut open {
+                    *plain = false;
+                }
+                let name = element.name().as_ref().to_vec();
+                if open.is_none()
+                    && name == b"path"
+                    && stack.len() == 2
+                    && matches!(stack[1].as_slice(), b"game" | b"folder")
+                {
+                    open = Some((usize::try_from(reader.buffer_position()).ok()?, true));
+                }
+                stack.push(name);
+            }
+            Event::End(element) => {
+                if stack.len() == 3
+                    && element.name().as_ref() == b"path"
+                    && let Some((start, plain)) = open.take()
+                    && plain
+                {
+                    spans.push((start, before));
+                }
+                stack.pop();
+            }
+            Event::Empty(_) | Event::CData(_) | Event::Comment(_) | Event::PI(_) => {
+                if let Some((_, plain)) = &mut open {
+                    *plain = false;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
     }
-    spans
+    stack.is_empty().then_some(spans)
+}
+
+/// Whether `xml` is well-formed (read to the end without an error).
+fn well_formed(xml: &str) -> bool {
+    path_spans(xml).is_some()
 }
 
 /// The new path for `game` if it, or the game folder it sits in, moved.
@@ -161,16 +201,17 @@ fn moved_to(game: &Path, moves: &BTreeMap<PathBuf, PathBuf>) -> Option<PathBuf> 
     })
 }
 
-/// One gamelist's new text: `None` when no entry refers to a moved game.
+/// One gamelist's new text: `Ok(None)` when no entry refers to a moved game.
 /// Returns the text, the entries re-pointed and why any were left as they
-/// were.
+/// were. `Err` when the gamelist, or the text it would become, is not
+/// well-formed XML.
 pub fn relink_text(
     xml: &str,
     system: &str,
     roots: &[PathBuf],
     moves: &BTreeMap<PathBuf, PathBuf>,
-) -> Option<(String, usize, Vec<String>)> {
-    let spans = path_spans(xml);
+) -> Result<Option<(String, usize, Vec<String>)>, String> {
+    let spans = path_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
     // Every game the gamelist names, under each form of the ROM folder.
     let listed: BTreeSet<PathBuf> = spans
         .iter()
@@ -227,10 +268,13 @@ pub fn relink_text(
         changed += 1;
     }
     if !touched {
-        return None;
+        return Ok(None);
     }
     out.push_str(&xml[last..]);
-    Some((out, changed, left))
+    if !well_formed(&out) {
+        return Err("the updated text would not be well-formed XML, so it was not changed".into());
+    }
+    Ok(Some((out, changed, left)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,8 +388,19 @@ pub fn relink_gamelists_with(
             report.skipped.push((file, "not UTF-8 text".into()));
             continue;
         };
-        let Some((new_text, count, left)) = relink_text(text, &system, roots, moves) else {
-            continue;
+        let (new_text, count, left) = match relink_text(text, &system, roots, moves) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(why) => {
+                // Only worth reporting when the file mentions a moved game.
+                if moves.keys().any(|old| {
+                    old.file_name()
+                        .is_some_and(|name| text.contains(&*name.to_string_lossy()))
+                }) {
+                    report.skipped.push((file, why));
+                }
+                continue;
+            }
         };
         for why in left {
             report.skipped.push((file.clone(), why));
