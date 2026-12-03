@@ -785,7 +785,33 @@ impl RetroArchStdinBackend {
         let mut pieces: Vec<(u64, u64, bool)> = Vec::new(); // (start, len, ended short)
         for hit in hits {
             if hit < covered {
-                continue;
+                // A probe point inside what a run's reads returned must
+                // answer a read of its own the same way. RetroArch answers a
+                // read from the first descriptor holding its start address,
+                // so a large descriptor can run over others: Gambatte
+                // publishes 32 KiB of cart RAM at 0xA000, and a read there
+                // returns all of it, while 0xC000 on its own is work RAM.
+                // Where the lengths disagree, the run is cut at the probe
+                // point and a new run starts there.
+                let Some(i) = pieces
+                    .iter()
+                    .rposition(|&(s, l, _)| s <= hit && hit < s + l)
+                else {
+                    continue;
+                };
+                let (start, len, short) = pieces[i];
+                let want = (start + len - hit).min(u64::from(cap));
+                let ask = u32::try_from((want + 1).min(u64::from(cap))).unwrap_or(cap);
+                let got = match self.raw_read(hit, ask)? {
+                    MemoryReply::Bytes { bytes, .. } => bytes.len() as u64,
+                    _ => 0,
+                };
+                if got == want || (!short && got > want) {
+                    continue;
+                }
+                pieces.truncate(i);
+                pieces.push((start, hit - start, true));
+                covered = hit;
             }
             let floor = covered.max(hit.saturating_sub(plan.step - 1));
             let mut addr = self.run_start(floor, hit)?;

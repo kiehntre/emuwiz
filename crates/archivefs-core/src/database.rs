@@ -74,6 +74,7 @@ mod collections_tests;
 #[cfg(test)]
 #[path = "database/collections_upgrade_tests.rs"]
 mod collections_upgrade_tests;
+pub mod confirmed_folders;
 mod discovery_import;
 mod skip_counts;
 #[cfg(test)]
@@ -4279,6 +4280,9 @@ pub const MANUAL_PLATFORM_SOURCE: &str = "manual";
 /// wins) - see [`provenance_priority`].
 pub const CUSTOM_FOLDER_ALIAS_SOURCE: &str = "custom_folder_alias";
 pub const SOURCE_PLATFORM_ASSIGNMENT_SOURCE: &str = "source_assignment";
+/// A system the person confirmed for every game in one folder
+/// ([`crate::confirmed_folders`]): their choice, never identity.
+pub const CONFIRMED_FOLDER_SOURCE: &str = "confirmed_folder";
 /// Automatic platform identity established by a usable, canonically mapped
 /// RomM record.
 pub const ROMM_PLATFORM_SOURCE: &str = "romm";
@@ -4312,7 +4316,9 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 ///    for how a stale current assignment sourced from a since-removed
 ///    alias is un-stuck, which `provenance_priority` alone cannot do.
 /// 4. [`SOURCE_PLATFORM_ASSIGNMENT_SOURCE`] - an explicit default saved
-///    for one source folder.
+///    for one source folder; above it, [`CONFIRMED_FOLDER_SOURCE`], a system
+///    the person confirmed for one folder, which still never replaces the
+///    evidence ranked above it.
 /// 5. `"header_identity"` - bounded exact format/header evidence.
 /// 6. [`MANUAL_PLATFORM_SOURCE`] - strongest: a deliberate per-entry choice.
 ///    Nothing in tiers 1-5 can ever silently replace it; only another
@@ -4323,10 +4329,11 @@ fn provenance_priority(source: &str) -> u8 {
         CUSTOM_FOLDER_ALIAS_SOURCE => 2,
         ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
         SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        "header_identity" => 4,
-        ROMM_PLATFORM_SOURCE => 5,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 6,
-        MANUAL_PLATFORM_SOURCE => 7,
+        CONFIRMED_FOLDER_SOURCE => 4,
+        "header_identity" => 5,
+        ROMM_PLATFORM_SOURCE => 6,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
+        MANUAL_PLATFORM_SOURCE => 8,
         _ => 1,
     }
 }
@@ -10878,6 +10885,14 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
                 && let Err(error) = crate::manual_platform_choices::restore(database, &store)
             {
                 eprintln!("emuwiz: remembered system choices not restored: {error}");
+            }
+            // Systems confirmed for whole folders reach games found since,
+            // after each game's own remembered choice.
+            let store = crate::confirmed_folders::store_path(database.path());
+            if store.exists()
+                && let Err(error) = crate::confirmed_folders::apply(database, &store)
+            {
+                eprintln!("emuwiz: confirmed system folders not applied: {error}");
             }
             Ok(summary)
         }

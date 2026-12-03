@@ -173,6 +173,10 @@ pub(super) enum Command {
         archive_path: PathBuf,
         platform: String,
     },
+    /// Read, confirm or undo systems confirmed for whole folders.
+    FolderSystems {
+        action: super::confirmed_folders_page::FolderAction,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -328,6 +332,7 @@ pub(super) enum Payload {
     SystemAssigned {
         archive_id: i64,
     },
+    FolderSystems(super::confirmed_folders_page::FolderSystems),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -929,6 +934,10 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
+        }
+        Command::FolderSystems { action } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
         }
         Command::ClearSystem {
             archive_id,

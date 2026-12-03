@@ -1,0 +1,226 @@
+//! Assignment rows for systems confirmed for a whole folder
+//! ([`crate::confirmed_folders`]). A confirmed folder is the person's choice,
+//! never identity: it ranks above folder-name guesses and a source folder's
+//! default, below header, RomM, verified-catalogue evidence and a game's own
+//! manual choice, so contradicting evidence always wins and is reported.
+
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{OptionalExtension, params};
+
+use super::{
+    CONFIRMED_FOLDER_SOURCE, Database, MANUAL_PLATFORM_SOURCE, db_error, provenance_priority,
+};
+use crate::Result;
+
+/// A present game in the library, with its current system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderGame {
+    pub archive_id: i64,
+    pub path: PathBuf,
+    /// The folder the scan started from.
+    pub source_root: PathBuf,
+    /// Played straight from the file (not from inside an archive).
+    pub direct: bool,
+    /// The current system and where it came from.
+    pub current: Option<(String, String)>,
+}
+
+/// What confirming one game's system did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    /// Now confirmed for this folder.
+    Confirmed,
+    /// Already confirmed, or the same system from stronger evidence.
+    Already,
+    /// The person chose a system for this game itself: it stays.
+    OwnChoice,
+    /// Stronger evidence says another system: it stays, and is reported.
+    Conflict { platform: String, source: String },
+}
+
+impl Database {
+    /// Present games whose path is inside `folder` (any depth).
+    pub fn games_in_folder(&self, folder: &Path) -> Result<Vec<FolderGame>> {
+        let mut prefix = folder.as_os_str().as_bytes().to_vec();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        self.folder_games(Some(&prefix), false)
+    }
+
+    /// [`Self::games_in_folder`], with games marked missing too.
+    pub fn games_in_folder_with_missing(&self, folder: &Path) -> Result<Vec<FolderGame>> {
+        let mut prefix = folder.as_os_str().as_bytes().to_vec();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        self.folder_games(Some(&prefix), true)
+    }
+
+    /// Every present game whose current system came from a folder: a folder
+    /// name, a person's own folder name, or a source folder's default.
+    pub fn games_with_folder_systems(&self) -> Result<Vec<FolderGame>> {
+        Ok(self
+            .folder_games(None, false)?
+            .into_iter()
+            .filter(|game| {
+                game.current.as_ref().is_some_and(|(_, source)| {
+                    matches!(
+                        source.as_str(),
+                        "folder_alias"
+                            | super::CUSTOM_FOLDER_ALIAS_SOURCE
+                            | super::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
+                            | CONFIRMED_FOLDER_SOURCE
+                    )
+                })
+            })
+            .collect())
+    }
+
+    fn folder_games(&self, prefix: Option<&[u8]>, with_missing: bool) -> Result<Vec<FolderGame>> {
+        let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source \
+             FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
+             LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
+             WHERE (?2 OR a.last_verified_missing_at IS NULL) \
+             AND (?1 IS NULL OR substr(a.absolute_path_cached, 1, length(?1)) = ?1) \
+             ORDER BY a.id";
+        let mut statement = self
+            .connection
+            .prepare(sql)
+            .map_err(|error| db_error("failed to prepare folder game lookup", error))?;
+        let rows = statement
+            .query_map(params![prefix, with_missing], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    path_column(row, 1)?,
+                    path_column(row, 2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|error| db_error("failed to look up games in a folder", error))?;
+        let mut games = Vec::new();
+        for row in rows {
+            let (archive_id, path, root, kind, platform, source) =
+                row.map_err(|error| db_error("failed to read a game in a folder", error))?;
+            games.push(FolderGame {
+                archive_id,
+                path,
+                source_root: root,
+                direct: kind == "direct_game_image",
+                current: platform.zip(source),
+            });
+        }
+        Ok(games)
+    }
+
+    /// Records `platform` as confirmed for this game's folder, unless the
+    /// person chose a system for the game itself or stronger evidence says
+    /// otherwise. Never replaces a stronger row.
+    pub fn confirm_folder_platform(
+        &mut self,
+        archive_id: i64,
+        platform: &str,
+    ) -> Result<ConfirmOutcome> {
+        let current = self.current_platform_assignment(archive_id)?;
+        if let Some((current_platform, source)) = &current {
+            if source == MANUAL_PLATFORM_SOURCE {
+                return Ok(ConfirmOutcome::OwnChoice);
+            }
+            // Another folder's confirmation is replaced: only the nearest
+            // confirmed folder is applied to a game.
+            if source == CONFIRMED_FOLDER_SOURCE && current_platform == platform {
+                return Ok(ConfirmOutcome::Already);
+            }
+            if source != CONFIRMED_FOLDER_SOURCE
+                && provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE)
+            {
+                return Ok(if current_platform == platform {
+                    ConfirmOutcome::Already
+                } else {
+                    ConfirmOutcome::Conflict {
+                        platform: current_platform.clone(),
+                        source: source.clone(),
+                    }
+                });
+            }
+        }
+        self.replace_current_platform(archive_id, platform, CONFIRMED_FOLDER_SOURCE)?;
+        Ok(ConfirmOutcome::Confirmed)
+    }
+
+    /// Takes a folder confirmation back for one game: what it was before
+    /// becomes current again, and no confirmed row is left in its history to
+    /// come back later. A system the person chose for the game stays.
+    /// Returns whether the game's current system changed.
+    pub fn unconfirm_folder_platform(&mut self, archive_id: i64) -> Result<bool> {
+        let current = self.current_platform_assignment(archive_id)?;
+        let was_confirmed = current
+            .as_ref()
+            .is_some_and(|(_, source)| source == CONFIRMED_FOLDER_SOURCE);
+        let tx = self
+            .connection
+            .savepoint()
+            .map_err(|error| db_error("failed to start unconfirm transaction", error))?;
+        // The confirmed rows go first: only one row of a game is current.
+        tx.execute(
+            "DELETE FROM platform_assignments WHERE archive_id = ?1 AND source = ?2",
+            params![archive_id, CONFIRMED_FOLDER_SOURCE],
+        )
+        .map_err(|error| db_error("failed to remove a folder confirmation", error))?;
+        if was_confirmed {
+            let earlier: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM platform_assignments WHERE archive_id = ?1 \
+                     AND source NOT IN (?2, ?3) ORDER BY id DESC LIMIT 1",
+                    params![archive_id, MANUAL_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| db_error("failed to find the earlier system", error))?;
+            if let Some(id) = earlier {
+                tx.execute(
+                    "UPDATE platform_assignments SET is_current = 1 WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|error| db_error("failed to restore the earlier system", error))?;
+            }
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit unconfirm", error))?;
+        Ok(was_confirmed)
+    }
+}
+
+/// A path stored as bytes, or as text by older versions.
+fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBuf> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            "path".into(),
+            other.data_type(),
+        )),
+    }
+}
+
+/// Whether a file stored as it is uses a format the system's registry entry
+/// lists; games inside archives and systems the registry does not know are
+/// never second-guessed. The same rule as a source folder's default.
+pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
+    if !direct {
+        return true;
+    }
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    match crate::platform::platform_by_id(platform) {
+        Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
+        None => true,
+    }
+}

@@ -92,6 +92,10 @@ pub struct MockRetroArch {
     log: Option<PipeWriter>,
     /// `(start, bytes)` descriptors.
     descriptors: Vec<(u32, Vec<u8>)>,
+    /// `(start, end)` addresses no descriptor answers for, although a read
+    /// starting before them may return bytes past them (RetroArch resolves
+    /// the start address only).
+    unresolved: Vec<(u32, u32)>,
     paused: bool,
     frames: u64,
     old_pause: bool,
@@ -130,6 +134,7 @@ impl MockRetroArch {
             registered: false,
             log: None,
             descriptors,
+            unresolved: Vec::new(),
             paused: false,
             frames: 0,
             old_pause: false,
@@ -141,6 +146,32 @@ impl MockRetroArch {
             last_quit: None,
             paused_once: false,
         }
+    }
+
+    /// Gambatte's Game Boy map for a cartridge with 32 KiB of cart RAM, in
+    /// its order (work RAM first): the cart RAM descriptor at 0xA000 runs
+    /// over work RAM, and a read is answered by the first descriptor holding
+    /// its start.
+    pub fn game_boy_big_cart_ram() -> Self {
+        let fill = |start: u32, len: u32, salt: u32| -> (u32, Vec<u8>) {
+            (
+                start,
+                (0..len).map(|j| ((start + j + salt) % 249) as u8).collect(),
+            )
+        };
+        let mut m = Self::spectrum();
+        m.descriptors = vec![
+            fill(0xC000, 0x1000, 0),
+            fill(0xD000, 0x1000, 0),
+            fill(0x8000, 0x2000, 0),
+            fill(0x0000, 0x4000, 0),
+            fill(0x4000, 0x4000, 0),
+            fill(0xA000, 0x8000, 7),
+        ];
+        // Measured: a read at 0xA000 returns all 32 KiB, but from 0xE000 on
+        // RetroArch answers "no descriptor for address".
+        m.unresolved = vec![(0xE000, 0x1_2000)];
+        m
     }
 
     pub fn with_faults(mut self, faults: MockFaults) -> Self {
@@ -312,6 +343,10 @@ impl MockRetroArch {
 
     fn read_reply(&self, addr: u32, n: u32) -> String {
         let mut out = format!("READ_CORE_MEMORY {addr:x}");
+        if self.unresolved.iter().any(|&(s, e)| (s..e).contains(&addr)) {
+            out.push_str(" -1 no descriptor for address\n");
+            return out;
+        }
         let Some((start, bytes)) = self
             .descriptors
             .iter()
