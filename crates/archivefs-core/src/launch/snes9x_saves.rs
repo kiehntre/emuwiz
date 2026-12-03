@@ -1,0 +1,1181 @@
+//! Keeps Snes9x's saves out of the game's own folder (#367).
+//!
+//! Upstream snes9x-gtk and snes9x-qt put battery saves (`.srm`), save states,
+//! cheats, patches and exports in the ROM's folder unless their config names
+//! other folders (gtk `S9xGetDirectory` falls back to the ROM folder;
+//! qt defaults every `*Location` to `ROMDirectory`). EmuWiz treats that folder
+//! as read-only source data, so each launch gets:
+//!
+//! * a private `XDG_CONFIG_HOME` holding a copy of the user's own Snes9x
+//!   config (controllers, display and sound stay as the user set them) whose
+//!   `[Files]` section is replaced so every folder points at
+//! * one persistent save folder per game under EmuWiz's data directory,
+//!   named by a digest of the verified game key.
+//!
+//! A battery save already beside the ROM (from earlier launches) is copied in
+//! once, so progress carries over; the original is never changed. Its
+//! fingerprint is kept: when the file beside the ROM later changes (Snes9x
+//! started on its own), [`outside_save_change`] reports it and the person
+//! chooses - [`use_outside_save`] (EmuWiz's copy is backed up first) or
+//! [`keep_emuwiz_save`]. Nothing is ever copied either way without that
+//! choice. [`export_save`] gives a copy for standalone use.
+//!
+//! Settings changed during the game (controls, display, sound, shaders,
+//! fullscreen) are kept: when Snes9x exits, every setting outside `[Files]`
+//! that changed during the session is written into the person's own Snes9x
+//! settings (backed up first). EmuWiz's folder settings are never written
+//! there.
+//!
+//! The unix `snes9x` port already keeps everything under `$HOME/.snes9x`, so
+//! it is launched exactly as before. A Qt copy in portable mode (its config
+//! beside the program) ignores `XDG_CONFIG_HOME`; it is refused rather than
+//! allowed to write beside the game.
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::save_snapshots::history::default_closure_observer;
+use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
+
+/// The largest user config copied (a real one is a few KiB).
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// The largest battery save copied in (SNES SRAM is at most 128 KiB).
+const MAX_SRAM_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Snes9xPort {
+    Gtk,
+    Qt,
+    /// The command-line unix port: saves under `$HOME/.snes9x` already.
+    Unix,
+}
+
+impl Snes9xPort {
+    /// The port, from the executable's file name as discovery accepts it.
+    pub fn of(executable: &Path) -> Self {
+        match executable.file_name().and_then(|name| name.to_str()) {
+            Some("snes9x-gtk") => Self::Gtk,
+            Some("snes9x-qt") => Self::Qt,
+            _ => Self::Unix,
+        }
+    }
+
+    fn config_file_name(self) -> Option<&'static str> {
+        match self {
+            Self::Gtk => Some("snes9x.conf"),
+            Self::Qt => Some("snes9x-qt.conf"),
+            Self::Unix => None,
+        }
+    }
+}
+
+/// What a launch adds: the child's environment and the game's save folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snes9xSaves {
+    pub environment: Vec<(OsString, OsString)>,
+    pub save_dir: PathBuf,
+    /// Applied when Snes9x exits.
+    pub settings: SettingsWriteBack,
+}
+
+/// Carries settings changed during a session back to the person's own file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsWriteBack {
+    /// The private copy Snes9x read and writes back on exit.
+    pub private: PathBuf,
+    /// The person's own settings file (empty when there is no home).
+    pub user: PathBuf,
+    /// The private copy as EmuWiz wrote it.
+    pub launched: String,
+    /// Where the person's file is copied before it is changed.
+    pub backups: PathBuf,
+}
+
+/// Where things are read from and written to; `from_environment` in real
+/// launches, explicit folders in tests.
+#[derive(Debug, Clone)]
+pub struct Snes9xSaveRoots {
+    /// EmuWiz's data directory.
+    pub data_dir: PathBuf,
+    /// The user's own config home (`$XDG_CONFIG_HOME` or `~/.config`).
+    pub user_config_home: Option<PathBuf>,
+}
+
+impl Snes9xSaveRoots {
+    pub fn from_environment() -> Result<Self, String> {
+        let data_dir = crate::app_dirs::data_dir()
+            .map_err(|error| format!("EmuWiz's data folder is unavailable: {error}"))?;
+        let user_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        Ok(Self {
+            data_dir,
+            user_config_home,
+        })
+    }
+}
+
+/// The person's settings file for this Snes9x when it is a link (a dotfile
+/// manager's, say). EmuWiz never replaces a link, so settings changed while
+/// playing are kept in EmuWiz's data folder instead; Play says so first.
+pub fn linked_settings_file(executable: &Path, roots: &Snes9xSaveRoots) -> Option<PathBuf> {
+    let name = Snes9xPort::of(executable).config_file_name()?;
+    user_config_file(roots, name)
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
+}
+
+/// Whether EmuWiz gives this Snes9x a private save folder (gtk and qt). The
+/// unix port keeps its own saves under `$HOME/.snes9x`, so nothing beside the
+/// game is offered for import or blocks its launch.
+pub fn keeps_private_saves(executable: &Path) -> bool {
+    Snes9xPort::of(executable).config_file_name().is_some()
+}
+
+/// Prepares the private config and save folder for one launch. `None` for
+/// the unix port, which needs nothing.
+pub fn prepare_snes9x_saves(
+    executable: &Path,
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+) -> Result<Option<Snes9xSaves>, String> {
+    let port = Snes9xPort::of(executable);
+    let Some(config_name) = port.config_file_name() else {
+        return Ok(None);
+    };
+    if port == Snes9xPort::Qt
+        && executable
+            .parent()
+            .is_some_and(|dir| dir.join(config_name).exists())
+    {
+        return Err(
+            "This Snes9x keeps its settings beside the program, so EmuWiz cannot keep its saves \
+             out of your game folder. Nothing was started."
+                .into(),
+        );
+    }
+    let digest = hex(&Sha256::digest(game_key.as_bytes()));
+    let save_dir = save_folder(game_key, roots);
+    let config_home = roots.data_dir.join("snes9x-config").join(&digest);
+    let config_dir = config_home.join("snes9x");
+    for dir in [&save_dir, &config_dir] {
+        private_dir(dir)?;
+    }
+    let folder = config_value(&save_dir)?;
+
+    let user_file = user_config_file(roots, config_name);
+    let user_config = match &user_file {
+        Some(path) => read_user_config(path)?,
+        None => String::new(),
+    };
+    let config = with_files_section(&user_config, port, &folder);
+    let private = config_dir.join(config_name);
+    write_private(&private, config.as_bytes())?;
+    seed_battery_save(rom, &save_dir)?;
+
+    Ok(Some(Snes9xSaves {
+        environment: vec![("XDG_CONFIG_HOME".into(), config_home.into_os_string())],
+        save_dir,
+        settings: SettingsWriteBack {
+            private,
+            user: user_file.unwrap_or_default(),
+            launched: config,
+            backups: roots.data_dir.join("snes9x-settings-backups"),
+        },
+    }))
+}
+
+/// A folder only the user can open. Symlinks are refused.
+fn private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a plain folder.", path.display()));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("Could not protect {}: {error}", path.display()))
+}
+
+/// The save folder as a config value: refused if it holds a character either
+/// config reader would split, unquote or treat as a comment.
+fn config_value(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{} is not valid text.", path.display()))?;
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\' | '#' | ';' | ','))
+    {
+        return Err(format!(
+            "EmuWiz's save folder {text} has a character Snes9x's settings cannot hold. Nothing \
+             was started."
+        ));
+    }
+    Ok(text.to_string())
+}
+
+/// The user's own config, or nothing when there is none. Never follows a
+/// symlink to something that is not a small regular file.
+fn read_user_config(path: &Path) -> Result<String, String> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{} is not a Snes9x settings file EmuWiz can copy. Nothing was started.",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_CONFIG_BYTES).read_to_string(&mut text))
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    Ok(text)
+}
+
+/// The user's config with its `[Files]` section replaced by one that sends
+/// every folder to `folder`.
+pub(crate) fn with_files_section(user: &str, port: Snes9xPort, folder: &str) -> String {
+    let mut out = String::new();
+    let mut in_files = false;
+    for line in user.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_files = trimmed[1..trimmed.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("Files");
+        }
+        if !in_files {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n[Files]\n");
+    let keys: &[&str] = match port {
+        Snes9xPort::Gtk => &[
+            "SRAMDirectory",
+            "SaveStateDirectory",
+            "CheatDirectory",
+            "PatchDirectory",
+            "ExportDirectory",
+        ],
+        Snes9xPort::Qt => {
+            for kind in ["SRAM", "State", "Cheat", "Patch", "Export"] {
+                out.push_str(&format!("{kind}Location=Custom\n"));
+            }
+            &[
+                "SRAMFolder",
+                "StateFolder",
+                "CheatFolder",
+                "PatchFolder",
+                "ExportFolder",
+            ]
+        }
+        Snes9xPort::Unix => &[],
+    };
+    for key in keys {
+        out.push_str(&format!("{key}=\"{folder}\"\n"));
+    }
+    out
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!("{} is not a plain file.", path.display()));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+/// The battery save and its real-time-clock sidecar travel together.
+const BATTERY_FILES: [&str; 2] = ["srm", "rtc"];
+
+/// Copies `<rom stem>.srm` and `<rom stem>.rtc` from beside the ROM into the
+/// save folder once, when the save folder has neither yet, so a game's clock
+/// never pairs with another copy's battery save. The originals are only read.
+fn seed_battery_save(rom: &Path, save_dir: &Path) -> Result<(), String> {
+    let Some(folder) = rom.parent() else {
+        return Ok(());
+    };
+    let names: Vec<OsString> = BATTERY_FILES
+        .iter()
+        .filter_map(|extension| named(rom, extension))
+        .collect();
+    if names
+        .iter()
+        .any(|name| fs::symlink_metadata(save_dir.join(name)).is_ok())
+    {
+        return Ok(());
+    }
+    for name in names {
+        let source = folder.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&source) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SRAM_BYTES {
+            continue;
+        }
+        let bytes = read_small(&source)?;
+        write_private(&save_dir.join(&name), &bytes)?;
+        remember(save_dir, &name, &bytes)?;
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// This game's EmuWiz save folder (it may not exist yet).
+pub fn save_folder(game_key: &str, roots: &Snes9xSaveRoots) -> PathBuf {
+    roots
+        .data_dir
+        .join("snes9x-saves")
+        .join(hex(&Sha256::digest(game_key.as_bytes())))
+}
+
+/// The profile id EmuWiz's own Snes9x saves are listed under.
+pub const EMUWIZ_SNES9X_PROFILE: &str = "snes9x:emuwiz";
+
+/// The Saves page's roots for EmuWiz's own Snes9x saves: one per game whose
+/// folder exists, tied to that game's verified cartridge SHA-256 (the
+/// `game_key`). A folder is named by the key's hash, so it is found only from
+/// a verified key, never from a file or folder name.
+pub fn state_roots(
+    roots: &Snes9xSaveRoots,
+    game_keys: impl IntoIterator<Item = String>,
+) -> Vec<crate::persistent_state_inventory::PersistentStateRoot> {
+    use crate::game_identity::{
+        IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
+    };
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, StateEmulator, StateInstallation,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    game_keys
+        .into_iter()
+        .filter(|key| seen.insert(key.clone()))
+        .filter_map(|key| {
+            let folder = save_folder(&key, roots);
+            let is_dir = fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
+            is_dir.then(|| {
+                let mut root =
+                    PersistentStateRoot::configured(StateEmulator::Snes9x, &folder, None);
+                root.installation = Some(StateInstallation {
+                    installation_id: EMUWIZ_SNES9X_PROFILE.into(),
+                    executable: None,
+                    version: None,
+                    profile: None,
+                    firmware_context: None,
+                    selected: true,
+                });
+                root.identity_evidence = vec![IdentityEvidence {
+                    kind: IdentityKind::LooseRomSha256,
+                    status: IdentityStatus::Verified,
+                    value: Some(key),
+                    confidence: IdentityConfidence::ExactBytes,
+                    provenance: IdentityProvenance {
+                        archive_path: folder.clone(),
+                        member_path: None,
+                        member_index: None,
+                        method: "EmuWiz's Snes9x save folder for this verified cartridge".into(),
+                    },
+                    diagnostic: "folder named by the verified cartridge SHA-256".into(),
+                }];
+                root
+            })
+        })
+        .collect()
+}
+
+/// The snapshot location of one file in this game's EmuWiz save folder, as
+/// the Saves page lists it: CHRONOS's guarded lookup over this game's root
+/// (storage that is remote or not whole is refused before anything is read).
+fn snapshot_location(
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    path: &Path,
+    artifact_type: crate::save_snapshots::SaveArtifactType,
+    guard: &crate::save_library::storage::Guard,
+) -> Result<crate::save_snapshots::SaveLocation, String> {
+    crate::save_library::pre_cheat::location_for_path_among(
+        &state_roots(roots, [game_key.to_string()]),
+        crate::persistent_state_inventory::StateEmulator::Snes9x,
+        path,
+        artifact_type,
+        guard,
+        &crate::sram_provenance::inventory_with_sram_origins,
+    )
+}
+
+fn user_config_file(roots: &Snes9xSaveRoots, name: &str) -> Option<PathBuf> {
+    roots
+        .user_config_home
+        .as_ref()
+        .map(|home| home.join("snes9x").join(name))
+}
+
+/// A small regular file's bytes; symlinks and large files are refused.
+fn read_small(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_SRAM_BYTES {
+        return Err(format!("{} is not a save EmuWiz can copy.", path.display()));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_SRAM_BYTES).read_to_end(&mut bytes))
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Fingerprints of the saves beside the ROM that were copied in or
+/// deliberately kept out, by file name.
+const SEEN_RECORD: &str = "seen-beside-game.json";
+
+fn seen(save_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    fs::read(save_dir.join(SEEN_RECORD))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn remember(save_dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<(), String> {
+    let mut record = seen(save_dir);
+    record.insert(
+        name.to_string_lossy().into_owned(),
+        hex(&Sha256::digest(bytes)),
+    );
+    let text = serde_json::to_vec_pretty(&record)
+        .map_err(|error| format!("Could not record the save: {error}"))?;
+    replace_private(&save_dir.join(SEEN_RECORD), &text)
+}
+
+/// Writes through a temporary file and a rename, so a reader never sees half.
+fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".emuwiz-new");
+    let temporary = PathBuf::from(temporary);
+    let _ = fs::remove_file(&temporary);
+    write_private(&temporary, bytes)?;
+    fs::rename(&temporary, path)
+        .map_err(|error| format!("Could not replace {}: {error}", path.display()))
+}
+
+/// The save beside the ROM and EmuWiz's copy of it.
+struct Pair {
+    name: OsString,
+    outside: PathBuf,
+    inside: PathBuf,
+    save_dir: PathBuf,
+}
+
+fn pair(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) -> Option<Pair> {
+    let mut name = rom.file_stem()?.to_os_string();
+    name.push(".srm");
+    let save_dir = save_folder(game_key, roots);
+    Some(Pair {
+        outside: rom.parent()?.join(&name),
+        inside: save_dir.join(&name),
+        name,
+        save_dir,
+    })
+}
+
+/// A save beside the game that changed after EmuWiz copied it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideChange {
+    /// The save beside the game.
+    pub outside: PathBuf,
+    /// EmuWiz's copy.
+    pub inside: PathBuf,
+    pub outside_modified_unix: Option<i64>,
+    pub inside_modified_unix: Option<i64>,
+}
+
+fn modified(path: &Path) -> Option<i64> {
+    let time = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+/// Whether the save beside the game differs both from what was last copied
+/// in (or kept out) and from EmuWiz's copy. Only reads.
+pub fn outside_save_change(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+) -> Option<OutsideChange> {
+    let pair = pair(rom, game_key, roots)?;
+    let outside = read_small(&pair.outside).ok()?;
+    let inside = read_small(&pair.inside).ok()?;
+    let digest = hex(&Sha256::digest(&outside));
+    let known = seen(&pair.save_dir);
+    if outside == inside || known.get(&*pair.name.to_string_lossy()) == Some(&digest) {
+        return None;
+    }
+    Some(OutsideChange {
+        outside_modified_unix: modified(&pair.outside),
+        inside_modified_unix: modified(&pair.inside),
+        outside: pair.outside,
+        inside: pair.inside,
+    })
+}
+
+/// The person chose the save beside the game: EmuWiz's copy is backed up,
+/// then replaced by it. The file beside the game is only read.
+pub fn use_outside_save(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+) -> Result<PathBuf, String> {
+    use_outside_save_with(rom, game_key, roots, &default_closure_observer())
+}
+
+fn use_outside_save_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    observer: &dyn QuiescenceProvider,
+) -> Result<PathBuf, String> {
+    let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
+    let bytes = read_small(&pair.outside)?;
+    let backup = keep_a_copy(&pair, game_key, roots, observer)?;
+    replace_private(&pair.inside, &bytes)?;
+    remember(&pair.save_dir, &pair.name, &bytes)?;
+    Ok(backup)
+}
+
+/// The person chose EmuWiz's save: the one beside the game is not asked
+/// about again until it changes again. Nothing is copied.
+pub fn keep_emuwiz_save(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) -> Result<(), String> {
+    let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
+    let bytes = read_small(&pair.outside)?;
+    remember(&pair.save_dir, &pair.name, &bytes)
+}
+
+/// Largest Snes9x state read (they are a few hundred KiB).
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// The slots Snes9x's own menus and hotkeys use (`<stem>.000`-`.009`).
+const STATE_SLOTS: std::ops::RangeInclusive<u16> = 0..=9;
+
+/// What EmuWiz can say about a save state made outside it. Never Verified:
+/// that needs a record of the run that made it (CHRONOS's state origin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLevel {
+    /// A Snes9x state; whether this Snes9x loads it is not proven.
+    Unknown,
+    /// Not a Snes9x state, so it is not imported.
+    Incompatible(String),
+}
+
+/// `#!s9xsnp` at the start, plain or inside gzip (Snes9x compresses by
+/// default). Only the first bytes are decompressed.
+pub fn snes9x_state_level(bytes: &[u8]) -> StateLevel {
+    const MAGIC: &[u8] = b"#!s9xsnp";
+    let mut head = [0_u8; 8];
+    let found = if bytes.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::GzDecoder::new(bytes)
+            .read_exact(&mut head)
+            .is_ok()
+            && head == MAGIC
+    } else {
+        bytes.starts_with(MAGIC)
+    };
+    if found {
+        StateLevel::Unknown
+    } else {
+        StateLevel::Incompatible("not a Snes9x save state".into())
+    }
+}
+
+/// Whether `path` names a Snes9x state slot (`<stem>.000`-`.009`).
+pub fn is_state_slot(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(|e| e.parse::<u16>().ok().filter(|_| e.len() == 3))
+        .is_some_and(|slot| STATE_SLOTS.contains(&slot))
+}
+
+/// A restorable Snes9x state: a regular file (no link) within the size cap
+/// with the Snes9x state header. Compatibility stays Unknown: the header
+/// never proves this Snes9x loads it.
+pub(crate) fn is_restorable_state(path: &Path) -> bool {
+    read_capped(path, MAX_STATE_BYTES)
+        .is_ok_and(|bytes| snes9x_state_level(&bytes) == StateLevel::Unknown)
+}
+
+/// A regular file's bytes, opened without following a link, up to `cap`.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err(format!("{} is not a save EmuWiz can copy.", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    Ok(bytes)
+}
+
+/// What a save beside the game is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BesideKind {
+    /// `<stem>.srm`, the game's own battery save.
+    BatterySave,
+    /// `<stem>.NNN`, a Snes9x state slot.
+    State(u16),
+}
+
+/// A save beside the game that waits for the person: never copied in, or
+/// changed since it was last copied in or kept out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BesideItem {
+    pub name: String,
+    pub kind: BesideKind,
+    pub outside: PathBuf,
+    pub inside: PathBuf,
+    /// EmuWiz already has its own save of that name (a different one).
+    pub replaces: bool,
+    /// For a state: why it cannot be used, if it cannot.
+    pub incompatible: Option<String>,
+    pub outside_modified_unix: Option<i64>,
+    pub inside_modified_unix: Option<i64>,
+}
+
+/// Files beside the game that are only reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BesideNotes {
+    /// `<stem>.undo`: Snes9x's copy of a state before it was loaded.
+    pub undo: Option<PathBuf>,
+    /// `<stem>.cht`: Snes9x's own cheats, not loaded when EmuWiz starts it.
+    pub cheats: Option<PathBuf>,
+}
+
+fn named(rom: &Path, extension: &str) -> Option<OsString> {
+    let mut name = rom.file_stem()?.to_os_string();
+    name.push(".");
+    name.push(extension);
+    Some(name)
+}
+
+fn item_pair(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots, name: &OsStr) -> Option<Pair> {
+    let save_dir = save_folder(game_key, roots);
+    Some(Pair {
+        outside: rom.parent()?.join(name),
+        inside: save_dir.join(name),
+        name: name.to_os_string(),
+        save_dir,
+    })
+}
+
+/// The saves beside the game waiting for a choice, battery save first, then
+/// state slots in order. Only reads, a fixed set of names; no listing.
+pub fn beside_game_items(rom: &Path, game_key: &str, roots: &Snes9xSaveRoots) -> Vec<BesideItem> {
+    let mut items = Vec::new();
+    if let Some(change) = outside_save_change(rom, game_key, roots)
+        && let Some(name) = change.outside.file_name()
+    {
+        items.push(BesideItem {
+            name: name.to_string_lossy().into_owned(),
+            kind: BesideKind::BatterySave,
+            replaces: true,
+            incompatible: None,
+            outside: change.outside,
+            inside: change.inside,
+            outside_modified_unix: change.outside_modified_unix,
+            inside_modified_unix: change.inside_modified_unix,
+        });
+    }
+    let save_dir = save_folder(game_key, roots);
+    let known = seen(&save_dir);
+    for slot in STATE_SLOTS {
+        let Some(name) = named(rom, &format!("{slot:03}")) else {
+            break;
+        };
+        let Some(pair) = item_pair(rom, game_key, roots, &name) else {
+            break;
+        };
+        let Ok(outside) = read_capped(&pair.outside, MAX_STATE_BYTES) else {
+            continue;
+        };
+        let digest = hex(&Sha256::digest(&outside));
+        let inside = read_capped(&pair.inside, MAX_STATE_BYTES).ok();
+        if known.get(&*name.to_string_lossy()) == Some(&digest)
+            || inside.as_deref() == Some(&outside[..])
+        {
+            continue;
+        }
+        items.push(BesideItem {
+            name: name.to_string_lossy().into_owned(),
+            kind: BesideKind::State(slot),
+            replaces: inside.is_some(),
+            incompatible: match snes9x_state_level(&outside) {
+                StateLevel::Unknown => None,
+                StateLevel::Incompatible(why) => Some(why),
+            },
+            outside_modified_unix: modified(&pair.outside),
+            inside_modified_unix: inside.and_then(|_| modified(&pair.inside)),
+            outside: pair.outside,
+            inside: pair.inside,
+        });
+    }
+    items
+}
+
+/// `.undo` and `.cht` beside the game, reported only.
+pub fn beside_game_notes(rom: &Path) -> BesideNotes {
+    let present = |extension: &str| {
+        let path = rom.parent()?.join(named(rom, extension)?);
+        fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file())
+            .then_some(path)
+    };
+    BesideNotes {
+        undo: present("undo"),
+        cheats: present("cht"),
+    }
+}
+
+fn beside_name(rom: &Path, name: &str) -> Result<OsString, String> {
+    let wanted = OsStr::new(name);
+    let allowed = std::iter::once(named(rom, "srm"))
+        .chain(STATE_SLOTS.map(|slot| named(rom, &format!("{slot:03}"))))
+        .flatten()
+        .any(|candidate| candidate == wanted);
+    if allowed {
+        Ok(wanted.to_os_string())
+    } else {
+        Err(format!("{name} is not one of this game's Snes9x saves."))
+    }
+}
+
+/// Use the save beside the game: copied in (slot number kept). If EmuWiz
+/// had its own save of that name, that one is kept first; the path of that
+/// copy is returned. The file beside the game is only read.
+pub fn use_beside_item(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    use_beside_item_with(rom, game_key, roots, name, &default_closure_observer())
+}
+
+fn use_beside_item_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    name: &str,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Option<PathBuf>, String> {
+    let name = beside_name(rom, name)?;
+    let pair = item_pair(rom, game_key, roots, &name).ok_or("This game has no save name.")?;
+    let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
+    let is_battery = Some(&name) == named(rom, "srm").as_ref();
+    if !is_battery && let StateLevel::Incompatible(why) = snes9x_state_level(&bytes) {
+        return Err(format!(
+            "{} was not imported: {why}.",
+            pair.outside.display()
+        ));
+    }
+    private_dir(&pair.save_dir)?;
+    let kept = match fs::symlink_metadata(&pair.inside) {
+        Ok(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
+        Err(_) => None,
+    };
+    replace_private(&pair.inside, &bytes)?;
+    remember(&pair.save_dir, &pair.name, &bytes)?;
+    Ok(kept)
+}
+
+/// Keep EmuWiz's save (or, for a state EmuWiz does not have, leave it out):
+/// not asked about again until the file beside the game changes. Nothing is
+/// copied.
+pub fn keep_emuwiz_item(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    name: &str,
+) -> Result<(), String> {
+    let name = beside_name(rom, name)?;
+    let pair = item_pair(rom, game_key, roots, &name).ok_or("This game has no save name.")?;
+    let bytes = read_capped(&pair.outside, MAX_STATE_BYTES)?;
+    private_dir(&pair.save_dir)?;
+    remember(&pair.save_dir, &pair.name, &bytes)
+}
+
+/// Folders a copy must never be written into: EmuWiz's Snes9x saves and the
+/// game's own folder.
+fn protected(pair: &Pair, roots: &Snes9xSaveRoots) -> Vec<PathBuf> {
+    let mut folders = vec![roots.data_dir.join("snes9x-saves")];
+    folders.extend(pair.outside.parent().map(Path::to_path_buf));
+    folders
+}
+
+/// Snapshot ids of saves kept by a save choice.
+pub const SAVE_CHOICE_SNAPSHOT_PREFIX: &str = "save-choice-";
+
+/// Keeps EmuWiz's copy before it is replaced: a CHRONOS save snapshot, listed
+/// on the game's Saves page where it can be restored (with Undo). It must be
+/// made and verify, and Snes9x must be proved closed; otherwise nothing is
+/// replaced. Returns the snapshot's folder.
+fn keep_a_copy(
+    pair: &Pair,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    observer: &dyn QuiescenceProvider,
+) -> Result<PathBuf, String> {
+    use crate::save_snapshots::{
+        EmulatorUseStatus, SaveArtifactType, SaveSnapshotError, SaveSnapshotRequest,
+    };
+    let refused =
+        |why: String| format!("EmuWiz's save was not kept first, so nothing was changed: {why}");
+    let is_battery = Path::new(&pair.name)
+        .extension()
+        .is_some_and(|e| e == "srm");
+    let artifact_type = if is_battery {
+        SaveArtifactType::Sram
+    } else {
+        SaveArtifactType::SaveState
+    };
+    let guard = crate::save_library::storage::Guard::default();
+    let storage_root = roots.data_dir.join("snapshots");
+    let location =
+        snapshot_location(game_key, roots, &pair.inside, artifact_type, &guard).map_err(refused)?;
+    guard
+        .require_local_destination(&storage_root)
+        .map_err(refused)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    // A second choice in the same second gets the next number.
+    for n in 0..100u32 {
+        let request = SaveSnapshotRequest {
+            location: location.clone(),
+            game_identity: Some(format!("LooseRomSha256:{game_key}")),
+            platform: Some("SNES".into()),
+            storage_root: storage_root.clone(),
+            available_space_bytes: None,
+            snapshot_id: Some(format!("{SAVE_CHOICE_SNAPSHOT_PREFIX}{now}-{n}")),
+            now_unix_seconds: Some(now),
+            // Decided by the observer, under a kernel lease where possible.
+            emulator_use: EmulatorUseStatus::Unknown,
+        };
+        match crate::save_snapshots::history::create_snapshot_observed(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            request,
+            observer,
+        ) {
+            Ok(snapshot) => {
+                crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {
+                    refused(format!("the new snapshot did not verify: {error}"))
+                })?;
+                return Ok(snapshot.storage_path);
+            }
+            Err(SaveSnapshotError::InvalidPath { detail, .. })
+                if detail == "snapshot id already exists" => {}
+            Err(error) => return Err(refused(crate::save_library::pre_cheat::explain(&error))),
+        }
+    }
+    Err(refused(
+        "too many snapshots were made for this save in one second".into(),
+    ))
+}
+
+/// EmuWiz's saves of this game (battery save and state slots) copied for
+/// standalone Snes9x into a new folder inside `folder`, each under the exact
+/// name Snes9x looks for. Nothing anywhere is overwritten; the new folder is
+/// returned.
+pub fn export_save(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folder: &Path,
+) -> Result<PathBuf, String> {
+    let pair = pair(rom, game_key, roots).ok_or("This game has no save name.")?;
+    let names: Vec<OsString> = BATTERY_FILES
+        .iter()
+        .map(|extension| named(rom, extension))
+        .chain(STATE_SLOTS.map(|slot| named(rom, &format!("{slot:03}"))))
+        .flatten()
+        .filter(|name| {
+            fs::symlink_metadata(pair.save_dir.join(name)).is_ok_and(|meta| meta.is_file())
+        })
+        .collect();
+    if names.is_empty() {
+        return Err("EmuWiz has no save for this game yet.".into());
+    }
+    let protected = protected(&pair, roots);
+    if protected.iter().any(|root| {
+        let resolve = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        resolve(folder).starts_with(resolve(root))
+    }) {
+        return Err("That folder is EmuWiz's own or the game's; choose another.".into());
+    }
+    fs::create_dir_all(folder)
+        .map_err(|error| format!("Could not create {}: {error}", folder.display()))?;
+    let stem = rom
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "game".into());
+    let export =
+        crate::save_library::preserve::unused(folder, &format!("{stem} (Snes9x saves)"), "");
+    fs::create_dir(&export)
+        .map_err(|error| format!("Could not create {}: {error}", export.display()))?;
+    for name in names {
+        crate::save_library::preserve::export_copy(
+            &pair.save_dir.join(&name),
+            &export,
+            &protected,
+            &crate::save_library::storage::Guard::default(),
+        )
+        .map_err(|error| format!("The save was not exported: {error:?}"))?;
+    }
+    Ok(export)
+}
+
+/// `(section, key)` of a settings line, sections compared without case.
+fn settings_lines(text: &str) -> Vec<(Option<(String, String)>, &str)> {
+    let mut section = String::new();
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+                return (None, line);
+            }
+            if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                return (None, line);
+            }
+            match trimmed.split_once('=') {
+                Some((key, _)) if !key.trim().is_empty() => {
+                    (Some((section.clone(), key.trim().to_string())), line)
+                }
+                _ => (None, line),
+            }
+        })
+        .collect()
+}
+
+fn section_name(text: &str, wanted: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let trimmed = line.trim();
+        (trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && trimmed[1..trimmed.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case(wanted))
+        .then(|| trimmed[1..trimmed.len() - 1].trim().to_string())
+    })
+}
+
+/// `user` with every setting outside `[Files]` that differs between
+/// `launched` and `exited` taken from `exited`. Settings nobody changed stay
+/// exactly as in `user`. `None` when nothing changed.
+pub(crate) fn merged_settings(user: &str, launched: &str, exited: &str) -> Option<String> {
+    let before: std::collections::BTreeMap<_, _> = settings_lines(launched)
+        .into_iter()
+        .filter_map(|(key, line)| Some((key?, line.trim().to_string())))
+        .collect();
+    let mut changed: Vec<((String, String), String)> = Vec::new();
+    for (key, line) in settings_lines(exited) {
+        let Some(key) = key else { continue };
+        if key.0 == "files" || before.get(&key) == Some(&line.trim().to_string()) {
+            continue;
+        }
+        changed.retain(|(k, _)| k != &key);
+        changed.push((key, line.trim().to_string()));
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    let mut pending = changed.clone();
+    let mut out: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let flush =
+        |out: &mut Vec<String>, pending: &mut Vec<((String, String), String)>, section: &str| {
+            let mut rest = Vec::new();
+            for (key, line) in pending.drain(..) {
+                if key.0 == section {
+                    out.push(line);
+                } else {
+                    rest.push((key, line));
+                }
+            }
+            *pending = rest;
+        };
+    for (key, line) in settings_lines(user) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            // New keys of the section just ended go at its end.
+            while out.last().is_some_and(|l: &String| l.trim().is_empty()) {
+                out.pop();
+            }
+            flush(&mut out, &mut pending, &section);
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            out.push(line.to_string());
+            continue;
+        }
+        match key.and_then(|key| changed.iter().find(|(k, _)| *k == key).cloned()) {
+            Some((key, new)) => {
+                out.push(new);
+                pending.retain(|(k, _)| *k != key);
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    flush(&mut out, &mut pending, &section);
+    // Sections the person's file does not have yet.
+    let mut sections: Vec<String> = Vec::new();
+    for ((name, _), _) in &pending {
+        if !sections.contains(name) {
+            sections.push(name.clone());
+        }
+    }
+    for name in sections {
+        let header = section_name(exited, &name).unwrap_or(name.clone());
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("[{header}]"));
+        for (key, line) in &pending {
+            if key.0 == name {
+                out.push(line.clone());
+            }
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    Some(text)
+}
+
+impl SettingsWriteBack {
+    /// After Snes9x exits: keeps the settings changed during the session in
+    /// the person's own file (copied first). Returns how many lines changed.
+    pub fn apply(&self) -> Result<usize, String> {
+        if self.user.as_os_str().is_empty() {
+            return Ok(0);
+        }
+        let exited = read_user_config(&self.private)?;
+        let user = read_user_config(&self.user)?;
+        let Some(merged) = merged_settings(&user, &self.launched, &exited) else {
+            return Ok(0);
+        };
+        let count = merged
+            .lines()
+            .zip(user.lines().chain(std::iter::repeat("")))
+            .filter(|(a, b)| a != b)
+            .count();
+        let link = fs::symlink_metadata(&self.user).is_ok_and(|meta| meta.is_symlink());
+        if link {
+            // Replacing it would put a plain file where the person's link was
+            // (a dotfile manager's, say). Keep the session's settings instead.
+            private_dir(&self.backups)?;
+            let name = self.user.file_name().unwrap_or_default().to_string_lossy();
+            let kept = crate::save_library::preserve::unused(
+                &self.backups,
+                &format!("{}-{name}.session", unix_seconds()),
+                "",
+            );
+            write_private(&kept, exited.as_bytes())?;
+            return Err(format!(
+                "{} is a link, so EmuWiz left it unchanged. The settings changed while \
+                 playing are kept in {}.",
+                self.user.display(),
+                kept.display()
+            ));
+        }
+        if fs::symlink_metadata(&self.user).is_ok() {
+            private_dir(&self.backups)?;
+            let seconds = unix_seconds();
+            let name = self.user.file_name().unwrap_or_default().to_string_lossy();
+            let backup = crate::save_library::preserve::unused(
+                &self.backups,
+                &format!("{seconds}-{name}"),
+                "",
+            );
+            write_private(&backup, user.as_bytes())?;
+        } else if let Some(parent) = self.user.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+        }
+        replace_keeping_mode(&self.user, merged.as_bytes())?;
+        Ok(count)
+    }
+}
+
+/// Settings that could not go back to the person's own file when Snes9x
+/// exited. The write-back runs in the exit watcher, so the GUI collects
+/// these and shows each in Activity; they never stay only in a log.
+static SETTINGS_NOT_KEPT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Records why a session's settings were not written back.
+pub fn report_settings_not_kept(reason: String) {
+    log::warn!("Snes9x settings were not kept: {reason}");
+    if let Ok(mut notices) = SETTINGS_NOT_KEPT.lock() {
+        notices.push(reason);
+    }
+}
+
+/// Takes every notice recorded since the last call.
+pub fn take_settings_notices() -> Vec<String> {
+    SETTINGS_NOT_KEPT
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Replaces the person's own file in one step, keeping its permissions.
+fn replace_keeping_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    replace_private(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("Could not set {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+#[path = "snes9x_saves/tests.rs"]
+mod tests;

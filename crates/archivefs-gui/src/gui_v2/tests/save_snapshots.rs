@@ -84,6 +84,44 @@ fn snapshot_target_requires_shared_verified_identity_and_a_game_save_type() {
     assert!(snapshot_target(&warned, &game).is_err());
 }
 
+/// #367: EmuWiz's own Snes9x battery save is an SRAM target for its
+/// verified cartridge (so a save-choice snapshot restores from the Saves
+/// page); another cartridge's digest never matches.
+#[test]
+fn an_emuwiz_snes9x_battery_save_is_an_sram_target_for_its_verified_cartridge() {
+    let digest = "ab".repeat(32);
+    let sha = |value: &str| IdentityEvidence {
+        kind: IdentityKind::LooseRomSha256,
+        ..serial(value)
+    };
+    let mut archive = archive(302, "Synthetic SNES Game", Some("SNES"));
+    archive.identity_report = Some(GameIdentityReport {
+        archive_path: archive.absolute_path.clone(),
+        platform: IdentityPlatform::Snes,
+        format: IdentityImageFormat::LooseCartridgeRom,
+        evidence: vec![sha(&digest)],
+        warnings: vec![],
+        bytes_read: 0,
+        archive_members_inspected: 0,
+        metadata_paths_inspected: 0,
+        nested_container_depth: 0,
+        complete: true,
+    });
+    let game = Game::from_archive(archive);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::Snes9x);
+    record.path = "/data/snes9x-saves/f00d/Game (USA).srm".into();
+    record.game_identity = vec![sha(&digest)];
+    let target = snapshot_target(&record, &game).unwrap();
+    assert_eq!(
+        target.location.artifact_type,
+        archivefs_core::save_snapshots::SaveArtifactType::Sram
+    );
+    assert_eq!(target.game_identity, format!("LooseRomSha256:{digest}"));
+    assert_eq!(target.emulator, StateEmulator::Snes9x);
+    record.game_identity = vec![sha(&"cd".repeat(32))];
+    assert!(snapshot_target(&record, &game).is_err());
+}
+
 #[test]
 fn supported_closure_creates_a_verified_snapshot_and_history_shows_it() {
     let dir = tempfile::tempdir().unwrap();

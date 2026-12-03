@@ -83,6 +83,33 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
     configured_roots_from_environment()
 }
 
+/// EmuWiz's own Snes9x save folders, found from the library's verified
+/// cartridge SHA-256s (a folder is named by that key's hash).
+pub(super) fn emuwiz_snes9x_roots(games: &[Game]) -> Vec<PersistentStateRoot> {
+    #[cfg(test)]
+    {
+        let _ = games;
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+        let Ok(roots) = archivefs_core::launch::snes9x_saves::Snes9xSaveRoots::from_environment()
+        else {
+            return Vec::new();
+        };
+        let keys = games
+            .iter()
+            .filter_map(|game| game.archive.identity_report.as_ref())
+            .flat_map(|report| report.evidence.iter())
+            .filter(|e| {
+                e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
+            })
+            .filter_map(|e| e.value.clone());
+        archivefs_core::launch::snes9x_saves::state_roots(&roots, keys)
+    }
+}
+
 #[cfg(not(test))]
 fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     // The same roots Cheat Finder's pre-cheat protection looks in.
@@ -905,6 +932,7 @@ fn emulator_platform_artwork(emulator: StateEmulator) -> Option<&'static str> {
         | StateEmulator::Xenia
         | StateEmulator::Cemu
         | StateEmulator::Vita3k
+        | StateEmulator::Snes9x
         | StateEmulator::Unknown => None,
     }
 }
