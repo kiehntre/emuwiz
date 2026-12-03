@@ -245,7 +245,11 @@ fn only_measured_profiles_write_and_only_into_their_ram() {
         assert!(profile_ram_fact(id).is_none(), "{id}");
     }
     assert!(write_allowlist("spectrum-128k-fuse").is_empty());
-    assert_eq!(write_allowlist("game-boy-gambatte").len(), 1);
+    // Work RAM bank 0 and (original Game Boy, measured map only) bank 1.
+    assert_eq!(
+        write_allowlist("game-boy-gambatte"),
+        [Span::of(0xC000, 0x1000), Span::of(0xD000, 0x1000)]
+    );
 }
 
 /// W7 (owner 2026-11-28): the original Game Boy on gambatte writes single
