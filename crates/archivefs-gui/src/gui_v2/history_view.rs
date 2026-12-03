@@ -19,7 +19,7 @@
 //! never during paint, and never mutates anything.
 
 use archivefs_core::dat::rom_organisation::playlist_follow::{
-    self, FollowKind, PlaylistRecord, Target,
+    self, FollowKind, PlaylistEvent, PlaylistRecord, Target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1920,7 +1920,7 @@ fn show_row(
             }
 
             if let Some(record) = &entry.playlists {
-                ui.collapsing("RetroArch playlists and ES-DE gamelists", |ui| {
+                ui.collapsing("RetroArch playlists and ES-DE", |ui| {
                     for line in playlist_lines(record) {
                         ui.label(line);
                     }
@@ -1959,9 +1959,13 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
             FollowKind::Follow => "With the change",
             FollowKind::Undo => "With its Undo",
         };
+        if event.target == Target::EsDeMedia {
+            artwork_lines(event, with, &when, &mut lines);
+            continue;
+        }
         let (app, list) = match event.target {
             Target::RetroArch => ("RetroArch was open", "playlist"),
-            Target::EsDe => ("ES-DE may have been open", "ES-DE gamelist"),
+            _ => ("ES-DE may have been open", "ES-DE gamelist"),
         };
         if event.retroarch_running {
             lines.push(format!("{with} ({when}): {app}, so no {list} was changed."));
@@ -1974,21 +1978,28 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
             event.rewritten.len(),
             if event.rewritten.len() == 1 { "" } else { "s" },
         ));
-        if event.target == Target::EsDe && event.items > 0 {
-            lines.push("ES-DE covers and screenshots keep the previous file name.".into());
-        }
         for (playlist, backup) in &event.rewritten {
-            lines.push(format!(
-                "Changed {} (backup kept: {})",
-                playlist.display(),
-                backup.display()
-            ));
+            lines.push(if backup.as_os_str().is_empty() {
+                format!("Created {}", playlist.display())
+            } else {
+                format!(
+                    "Changed {} (backup kept: {})",
+                    playlist.display(),
+                    backup.display()
+                )
+            });
         }
         for (playlist, why) in &event.skipped {
             lines.push(format!("Not changed {}: {why}", playlist.display()));
         }
     }
-    let backups: usize = record.events.iter().map(|e| e.rewritten.len()).sum();
+    let backups: usize = record
+        .events
+        .iter()
+        .filter(|e| e.target != Target::EsDeMedia)
+        .flat_map(|e| &e.rewritten)
+        .filter(|(_, backup)| !backup.as_os_str().is_empty())
+        .count();
     if backups > 0 {
         lines.push(format!(
             "{backups} backup{} kept beside the files (EmuWiz never removes them).",
@@ -1996,6 +2007,36 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
         ));
     }
     lines
+}
+
+/// History lines for one ES-DE artwork event: the renames planned (recorded
+/// before any was made), or made, and the files left with their name.
+fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<String>) {
+    if event.planned {
+        lines.push(format!(
+            "{with} ({when}): {} ES-DE artwork rename{} planned (recorded before any was made).",
+            event.rewritten.len(),
+            if event.rewritten.len() == 1 { "" } else { "s" },
+        ));
+        return;
+    }
+    if event.retroarch_running {
+        lines.push(format!(
+            "{with} ({when}): ES-DE may have been open, so no artwork was renamed."
+        ));
+        return;
+    }
+    lines.push(format!(
+        "{with} ({when}): {} ES-DE artwork file{} renamed.",
+        event.items,
+        if event.items == 1 { "" } else { "s" },
+    ));
+    for (from, to) in &event.rewritten {
+        lines.push(format!("Renamed {} to {}", from.display(), to.display()));
+    }
+    for (file, why) in &event.skipped {
+        lines.push(format!("Left {}: {why}", file.display()));
+    }
 }
 
 /// What History says, beyond the status label, about a ROM Organisation

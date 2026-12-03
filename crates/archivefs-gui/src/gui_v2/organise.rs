@@ -691,15 +691,30 @@ fn apply_plans(
         // ES-DE's gamelists follow too (never the person's own in tests).
         if !cfg!(test) {
             use archivefs_core::es_de_gamelist_relink as es_de;
-            report.es_de = follow::follow_gamelists_and_record(
-                &es_de::es_de_root(&home),
-                &es_de::rom_roots(&home),
-                es_de::es_de_may_be_running(),
+            let es_de_root = es_de::es_de_root(&home);
+            let roots = es_de::rom_roots(&home);
+            let running = es_de::es_de_may_be_running();
+            let gamelists = follow::follow_gamelists_and_record(
+                &es_de_root,
+                &roots,
+                running,
                 &journal,
                 &ids,
                 follow::FollowKind::Follow,
                 &moves,
             );
+            let artwork = follow::follow_media_and_record(
+                &archivefs_core::es_de_media_follow::media_root(&home),
+                &es_de_root.join("gamelists"),
+                &roots,
+                running,
+                &journal,
+                &ids,
+                follow::FollowKind::Follow,
+                &moves,
+            );
+            let lines: Vec<String> = gamelists.into_iter().chain(artwork).collect();
+            report.es_de = (!lines.is_empty()).then(|| lines.join(" "));
         }
     }
     (report, transactions, records)
