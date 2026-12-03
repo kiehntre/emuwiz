@@ -35,6 +35,7 @@ pub mod associate;
 pub mod catalogue;
 pub mod disc_check;
 pub(crate) mod path_text;
+pub mod pre_cheat;
 pub mod preserve;
 pub mod states;
 pub mod storage;

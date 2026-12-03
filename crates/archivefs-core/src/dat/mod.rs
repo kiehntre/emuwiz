@@ -93,3 +93,4 @@ pub mod updates;
 pub use mame_input_metadata::{MameControlMetadata, MameInputMetadata};
 
 pub mod configured_catalogues;
+pub mod current_dat_identity;

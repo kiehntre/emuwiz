@@ -83,7 +83,60 @@ are refused; local ones never are.
 
 Every copy is read back and compared, and the original is read again afterwards: if it changed
 meanwhile, nothing is kept. Nothing is overwritten. A destination inside an emulator's save
-folder is refused, also through a link. There is no restore, import, rename or delete here.
+folder is refused, also through a link. There is no import, rename or delete here.
+
+### Restoring a whole card
+
+A card's backup (PS1 raw, PS2 with or without ECC) is put back with **Restore…** (where the card
+was) or **Restore to…** (a place the person chooses). Engine: `memory_card_manager::restore` on
+the journalled guard in `memory_card_inventory::restore_guard`.
+
+| At the place | What happens |
+|---|---|
+| A card of the same kind and size | backed up, then replaced |
+| A damaged or cut short card, at its own place | backed up byte for byte, then replaced |
+| A damaged card or another kind of file, elsewhere | refused |
+| Nothing | the card is put there; a file that appears meanwhile is never overwritten |
+| Not even the folder, at the card's own place | the folder is made again, only when confirmed |
+
+The backup is checked against its SHA-256 and read as a card before anything is written. The page
+shows the full path and what comes back and what goes. All of this is checked again at the moment
+of writing, and the result is read back.
+
+- **Closed emulators only.** Refused while any emulator that may hold the card runs, or when that
+  cannot be told, and while any program has the card open. Undo is held to the same rule.
+- **The right drive.** A backup records the mount point of the card and, on ext4, the filesystem's
+  identity. A drive that is gone, or another one at that place, is refused, so an unmounted mount
+  point is never written into. Where the identity cannot be told (another filesystem, or an older
+  backup), the place has to be chosen with Restore to…, and no folder is made again.
+- **Undo** returns the earlier card byte for byte, or the place to having none. A card changed
+  since is kept. Folders that were made, and anything else put in them, are left alone.
+- **Interrupted changes** are recovered from the journal, which never takes a card that was opened
+  or changed since.
+
+Known limits: folder cards, save states, DexDrive/VGS/`.vmp` cards and single saves are not
+restored; an emulator EmuWiz does not know is noticed only by its having the card open.
+
+## Before cheats
+
+`save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
+shared mechanism for this. The RetroArch cheat launch (Play with cheats) calls it through
+`cheat_finder::play_protect` before RetroArch starts: this game's saves and states in the
+launch's own save and state folders are kept first, and if that fails the game is not started
+with cheats (the page says why and offers Play without cheats). The Saves page shows and restores
+what it keeps. Cheat Finder's own search sessions run on a private copy and never touch real
+saves.
+
+- Each save is kept as an ordinary save snapshot whose id starts with `pre-cheat-`. The Saves
+  page marks it **Before cheats**, and its button reads **Restore pre-cheat save…**.
+- Storage that is remote, or has other storage mounted inside it, is refused before the save is
+  read. The emulator must be proved closed, under a kernel lease where possible. An unchanged
+  save reuses the newest verified pre-cheat snapshot instead of being copied again.
+- A restore goes through the reviewed single-file guard. The current save is backed up first,
+  the write is atomic and read back, and a receipt makes it undoable from the Saves page.
+- Nothing is restored automatically: progress made while playing, with or without cheats, stays
+  saved. Pre-cheat snapshots are never pruned automatically.
+- Save states are kept, but their restore is still refused by the guard.
 
 ## Licences
 

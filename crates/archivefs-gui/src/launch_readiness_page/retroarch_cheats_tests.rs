@@ -854,3 +854,175 @@ fn a_cheat_launch_that_exits_normally_after_a_failed_save_warns_about_the_save()
     );
     assert_eq!(kept_output(&mut state), 0);
 }
+
+/// A fake process table: `comm` running, or only a shell.
+fn processes(
+    world: &World,
+    name: &str,
+    comm: &str,
+) -> archivefs_core::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    let root = world.root.join(name);
+    let p = root.join("10");
+    fs::create_dir_all(p.join("fd")).unwrap();
+    fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+    fs::write(p.join("cmdline"), format!("/usr/bin/{comm}\0")).unwrap();
+    fs::write(p.join("status"), "State:\tS (sleeping)\n").unwrap();
+    archivefs_core::memory_card_inventory::restore_guard::ProcScanQuiescence::with_root(root)
+}
+
+/// The Play-with-cheats flow with the real protection step, over this test's
+/// own snapshot folder and process table; locations as the Saves page names
+/// them for a remembered RetroArch profile.
+fn launch_protecting(
+    world: &World,
+    choice: &Choice,
+    observer: &archivefs_core::memory_card_inventory::restore_guard::ProcScanQuiescence,
+) -> Result<RetroArchCheatLaunch, String> {
+    use archivefs_core::save_library::storage::Guard;
+    use archivefs_core::save_snapshots::{SaveArtifactType, SaveLocation, SaveProvenance};
+    let snapshots = world.root.join("snapshots");
+    let locate = |path: &Path, kind: SaveArtifactType| -> Result<SaveLocation, String> {
+        Ok(SaveLocation {
+            path: path.to_path_buf(),
+            emulator: Some("RetroArch".into()),
+            profile: Some("retroarch-native".into()),
+            artifact_type: kind,
+            provenance: SaveProvenance::ConfiguredPath,
+        })
+    };
+    super::retroarch_cheats::launch_protected(
+        &world.request,
+        choice,
+        &TestProbe,
+        &world.environment,
+        &|request, command, facts, core, overrides| {
+            super::retroarch_cheats::protect_saves_in(
+                request,
+                command,
+                facts,
+                core,
+                overrides,
+                &snapshots,
+                &Guard::default(),
+                observer,
+                &locate,
+            )
+        },
+    )
+}
+
+#[test]
+fn play_with_cheats_keeps_the_saves_first_and_leaves_them_as_they_were() {
+    let world = World::new("Genesis Plus GX");
+    let save = world.root.join("saves/game.srm");
+    let state = world.root.join("states/game.state1");
+    fs::write(&save, b"hard mode, level 4").unwrap();
+    fs::write(&state, b"state before cheats").unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let closed = processes(&world, "proc-closed", "bash");
+    let mut launched = launch_protecting(&world, &choice, &closed).expect("launch");
+    finish(&mut launched);
+    // RetroArch started, after both were kept as verified pre-cheat snapshots
+    // of this game; the saves themselves were only read.
+    assert!(world.args().exists());
+    let listing =
+        archivefs_core::save_snapshots::history::list_snapshots(&world.root.join("snapshots"));
+    assert_eq!(listing.snapshots.len(), 2, "{:?}", listing.warnings);
+    let identity = format!("LooseRomSha256:{}", world.request.expected_game_key);
+    for snapshot in &listing.snapshots {
+        assert!(archivefs_core::save_library::pre_cheat::is_pre_cheat(
+            snapshot
+        ));
+        assert_eq!(
+            snapshot.manifest.game_identity.as_deref(),
+            Some(identity.as_str())
+        );
+        archivefs_core::save_snapshots::verify_snapshot(snapshot).unwrap();
+    }
+    assert_eq!(fs::read(&save).unwrap(), b"hard mode, level 4");
+    assert_eq!(fs::read(&state).unwrap(), b"state before cheats");
+}
+
+#[test]
+fn when_the_saves_cannot_be_kept_the_game_is_not_started_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let save = world.root.join("saves/game.srm");
+    fs::write(&save, b"hard mode, level 4").unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    // A RetroArch is already running: nothing can be kept, so nothing starts.
+    let running = processes(&world, "proc-running", "retroarch");
+    let error = launch_protecting(&world, &choice, &running)
+        .err()
+        .expect("must be refused");
+    assert!(
+        error.contains(super::retroarch_cheats::PROTECTION_FAILED)
+            && error.contains("You can play without cheats"),
+        "{error}"
+    );
+    assert!(!world.args().exists(), "RetroArch must not have started");
+    assert!(!world.root.join("snapshots").exists());
+    assert_eq!(fs::read(&save).unwrap(), b"hard mode, level 4");
+}
+
+#[test]
+fn a_linked_save_is_not_left_out_and_the_game_is_not_started_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let real = world.root.join("saves/other.bin");
+    fs::write(&real, b"hard mode, level 4").unwrap();
+    symlink(&real, world.root.join("saves/game.srm")).unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let closed = processes(&world, "proc-closed", "bash");
+    let error = launch_protecting(&world, &choice, &closed)
+        .err()
+        .expect("must be refused");
+    assert!(
+        error.contains(super::retroarch_cheats::PROTECTION_FAILED) && error.contains("link"),
+        "{error}"
+    );
+    assert!(!world.args().exists(), "RetroArch must not have started");
+    assert_eq!(fs::read(&real).unwrap(), b"hard mode, level 4");
+}
+
+#[test]
+fn a_save_kept_beside_the_game_is_backed_up_before_play_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let mut config = fs::read_to_string(world.real_config()).unwrap();
+    config.push_str("savefiles_in_content_dir = \"true\"\n");
+    fs::write(world.real_config(), config).unwrap();
+    let beside = world
+        .request
+        .selected_content_path
+        .with_file_name("game.srm");
+    fs::write(&beside, b"hard mode, level 4").unwrap();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let closed = processes(&world, "proc-closed", "bash");
+    let mut launched = launch_protecting(&world, &choice, &closed).expect("launch");
+    finish(&mut launched);
+    let listing =
+        archivefs_core::save_snapshots::history::list_snapshots(&world.root.join("snapshots"));
+    assert!(
+        listing
+            .snapshots
+            .iter()
+            .any(|s| s.manifest.original_save_path == beside),
+        "{:?}",
+        listing.snapshots
+    );
+    assert_eq!(fs::read(&beside).unwrap(), b"hard mode, level 4");
+    // Reachable afterwards: listed under the game it was kept for.
+    // Kept under the launch's key, and found by the Saves page from the
+    // catalogue's names alone.
+    let key = archivefs_core::save_library::pre_cheat::game_key_of_content(
+        &world.request.selected_content_path,
+    )
+    .unwrap();
+    let backups = archivefs_core::save_library::pre_cheat::backups_for_game(
+        &world.root.join("snapshots"),
+        &key,
+    );
+    assert!(
+        backups
+            .iter()
+            .any(|s| s.manifest.original_save_path == beside)
+    );
+}

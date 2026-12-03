@@ -25,12 +25,13 @@ not linked into EmuWiz.
 
 ## game-tools-collection (Save Editor field tables)
 
-The Nintendo 64, Super Nintendo and Game Boy Advance game definitions in
-`crates/archivefs-core/src/save_editor/games_*.rs` contain field names, offsets
-and checksum rules ported from
+The Nintendo 64, Super Nintendo, Game Boy, Game Boy Color and Game Boy Advance
+game definitions in `crates/archivefs-core/src/save_editor/games_*.rs` contain
+field names, offsets and checksum rules ported from
 [game-tools-collection](https://github.com/RyudoSynbios/game-tools-collection)
 (commit `ea24938c403e5e6b54a14d701b791f654080faa5`). No artwork, ROM tools or
-other assets were taken. Its licence:
+other assets were taken; its sample saves were used only to test locally and
+are not part of EmuWiz. Its licence:
 
 ```text
 The MIT License (MIT)

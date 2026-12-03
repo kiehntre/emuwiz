@@ -25,6 +25,7 @@
 //! formats without a launch route stay unsupported (the format must be one
 //! the system lists; the planner still needs a real installed route).
 
+use super::media_checks::{self, Checked};
 use std::path::Path;
 
 use archivefs_core::game_identity::IdentityPlatform;
@@ -63,6 +64,11 @@ pub(crate) enum Outcome {
     },
     /// Not a case this lane handles; the existing review block applies.
     NotApplicable,
+    /// The file is still being read in the background: nothing is allowed,
+    /// refused or forgotten yet.
+    Checking,
+    /// The file could not be checked (why); nothing is allowed.
+    NotChecked(&'static str),
 }
 
 /// What is known about exactly this file besides its recorded system.
@@ -247,8 +253,11 @@ fn resolve_for(
     // this system does not list (a C64 cartridge filed under VIC-20): the
     // conflict is explained instead of a generic review. Refusing is never
     // a launch permission.
-    let media =
-        archivefs_core::launch::unverified_media::media_system_evidence_cached(path, platform);
+    let media = match media_checks::system(path, platform) {
+        Checked::Known(media) => media,
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
+    };
     if let MediaSystemEvidence::Contradicts(other) = media {
         return Outcome::Contradicted {
             recorded: platform,
@@ -256,8 +265,11 @@ fn resolve_for(
         };
     }
     // An archive Play would mount must hold exactly one game of this system.
-    if archivefs_core::archive_mount_stage::mounted_member_fits(path, platform) == Some(false) {
-        return Outcome::NotApplicable;
+    match media_checks::mounted(path, platform) {
+        Checked::Known(Some(false)) => return Outcome::NotApplicable,
+        Checked::Known(_) => {}
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
     }
     // A zipped BBC disc is read off the drawing thread first.
     if super::archive_member::is_bbc_zip(path, platform)
@@ -266,10 +278,11 @@ fn resolve_for(
         return Outcome::NotApplicable;
     }
     // The format must be one this system lists; otherwise nothing is offered.
-    let Some(identity) =
-        archivefs_core::launch::unverified_media::platform_media_identity(path, platform)
-    else {
-        return Outcome::NotApplicable;
+    let identity = match media_checks::identity(path, platform) {
+        Checked::Known(Some(identity)) => identity,
+        Checked::Known(None) => return Outcome::NotApplicable,
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
     };
     // A ZX tape that passed the strict structural validator is media evidence.
     let zx_tape = platform == archivefs_core::launch::unverified_media::ZX_PLATFORM
@@ -305,16 +318,28 @@ fn resolve_for(
 /// - when the file's own bytes or a format only some systems use point at
 ///   particular systems ([`MediaSystemEvidence::Agrees`]), only those.
 ///
-/// Display order otherwise follows the registry.
+/// Display order otherwise follows the registry. Empty until every candidate
+/// has been checked.
 pub(crate) fn trial_systems(
     path: &Path,
     recorded: Option<&str>,
     has_route: &dyn Fn(&str) -> bool,
 ) -> Vec<&'static str> {
+    checked_trial_systems(path, recorded, has_route).unwrap_or_default()
+}
+
+/// [`trial_systems`], or the [`Outcome::Checking`] or [`Outcome::NotChecked`]
+/// that leaves the list undecided.
+pub(crate) fn checked_trial_systems(
+    path: &Path,
+    recorded: Option<&str>,
+    has_route: &dyn Fn(&str) -> bool,
+) -> Result<Vec<&'static str>, Outcome> {
     let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let recorded = recorded.and_then(archivefs_core::canonical_platform_for_alias);
+    let undecided = std::cell::RefCell::new(None);
     let mut systems: Vec<(&'static str, bool)> = archivefs_core::platform::PLATFORMS
         .iter()
         .map(|p| p.id)
@@ -325,6 +350,13 @@ pub(crate) fn trial_systems(
                 || crate::emulator_setup::archive_member::is_bbc_disc(path, id)
         })
         .filter(|id| has_route(id))
+        .filter(|id| match decided(media_checks::mounted(path, id)) {
+            Ok(_) => true,
+            Err(pending) => {
+                undecided.borrow_mut().get_or_insert(pending);
+                false
+            }
+        })
         // A format the system's route explicitly does not start (Amiga IPF
         // and HDF, unsupported archives or cartridge formats) is never offered:
         // trying cannot manufacture launch support (owner rule 7).
@@ -341,19 +373,26 @@ pub(crate) fn trial_systems(
                     | crate::launch_readiness_page::IdentityUnknownReason::UnsupportedFormat(_)
             )
         })
-        .filter(|id| {
-            matches!(
-                resolve_for(path, id, None, None, Some(id), Established::default()),
-                Outcome::Allowed(..)
-            )
-        })
+        .filter(
+            |id| match resolve_for(path, id, None, None, Some(id), Established::default()) {
+                Outcome::Allowed(..) => true,
+                // Every candidate is still asked about, so one worker reads them all.
+                pending @ (Outcome::Checking | Outcome::NotChecked(_)) => {
+                    undecided.borrow_mut().get_or_insert(pending);
+                    false
+                }
+                _ => false,
+            },
+        )
         .map(|id| {
             let agrees =
-                archivefs_core::launch::unverified_media::media_system_evidence_cached(path, id)
-                    == MediaSystemEvidence::Agrees;
+                media_checks::system(path, id) == Checked::Known(MediaSystemEvidence::Agrees);
             (id, agrees)
         })
         .collect();
+    if let Some(undecided) = undecided.into_inner() {
+        return Err(undecided);
+    }
     if systems.iter().any(|(_, agrees)| *agrees) {
         systems.retain(|(_, agrees)| *agrees);
     }
@@ -363,8 +402,11 @@ pub(crate) fn trial_systems(
     // refuse it at launch anyway.
     let zipped: Vec<Option<bool>> = systems
         .iter()
-        .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
-        .collect();
+        .map(|(id, _)| decided(media_checks::cartridge(path, id)))
+        // Every candidate is asked about before the first undecided one ends this.
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<_, _>>()?;
     // A home computer's cartridge (`.rom`, `.crt`) shares its extension with
     // other systems, so it fits without ruling any of them out.
     let only_fitting = systems.iter().zip(&zipped).any(|((id, _), fits)| {
@@ -379,14 +421,12 @@ pub(crate) fn trial_systems(
         None => {
             !only_fitting
                 || recorded == Some(*id)
-                || archivefs_core::archive_mount_stage::mounted_member_fits(path, id) == Some(true)
+                || media_checks::mounted(path, id) == Checked::Known(Some(true))
         }
     });
     // A mounted archive's file name says less (a cue sheet or `.bin` names no
     // system): it only rules out a system that would refuse it.
-    systems.retain(|(id, _)| {
-        archivefs_core::archive_mount_stage::mounted_member_fits(path, id) != Some(false)
-    });
+    systems.retain(|(id, _)| media_checks::mounted(path, id) != Checked::Known(Some(false)));
     let mut systems: Vec<&'static str> = systems.into_iter().map(|(id, _)| id).collect();
     // The system a folder suggests is listed first (a hint orders, never
     // decides); a recorded system still comes before it.
@@ -402,14 +442,29 @@ pub(crate) fn trial_systems(
         let first = systems.remove(index);
         systems.insert(0, first);
     }
-    systems
+    Ok(systems)
 }
 
 /// Whether the one game in this archive is one `system` would start, by
-/// extraction or by mounting; `None` when neither applies.
+/// extraction or by mounting; `None` when neither applies. While it is being
+/// read the answer is yes, so no note says the archive cannot be opened.
 pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
-    archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
-        .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
+    match media_checks::cartridge(path, system) {
+        Checked::Known(None) => match media_checks::mounted(path, system) {
+            Checked::Known(fits) => fits,
+            Checked::Checking | Checked::Failed(_) => Some(true),
+        },
+        Checked::Known(fits) => fits,
+        Checked::Checking | Checked::Failed(_) => Some(true),
+    }
+}
+
+fn decided<T>(checked: Checked<T>) -> Result<T, Outcome> {
+    match checked {
+        Checked::Known(answer) => Ok(answer),
+        Checked::Checking => Err(Outcome::Checking),
+        Checked::Failed(reason) => Err(Outcome::NotChecked(reason)),
+    }
 }
 
 /// Shown once a system is settled, when Play cannot open the game's archive.
@@ -430,7 +485,7 @@ pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'stat
             .iter()
             .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
         && archive_member_fits(path, system) != Some(true)
-        && !archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(path, system)
+        && media_checks::cartridge_may_fit(path, system) == Checked::Known(false)
         && crate::emulator_setup::prepared_media::for_game(path, Some(system)).is_none())
     .then_some(ARCHIVE_PLAY_NOTE)
 }
@@ -594,8 +649,7 @@ pub(crate) fn apply_warning(plan: &mut LaunchPlan, basis: SystemBasis, path: Opt
         .and_then(|path| folder_hint_caution(path, &platform_id))
         .unwrap_or_default();
     let header_agrees = path.is_some_and(|path| {
-        archivefs_core::launch::unverified_media::media_system_evidence_cached(path, &platform_id)
-            == MediaSystemEvidence::Agrees
+        media_checks::system(path, &platform_id) == Checked::Known(MediaSystemEvidence::Agrees)
     });
     for candidate in &mut plan.candidates {
         // Only the RetroArch route was approved for an unconfirmed system: its
@@ -987,6 +1041,47 @@ mod tests {
             !systems.contains(&"SNES") && !systems.contains(&"NES"),
             "{systems:?}"
         );
+    }
+
+    /// While the file is being read nothing is allowed, refused or offered,
+    /// and neither a try nor a remembered choice is used up.
+    #[test]
+    fn a_pending_check_keeps_the_try_and_the_remembered_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let chd = write(&dir, "Jet Set Radio.chd", &[0u8; 4096]);
+        let zip = zip_one(
+            dir.path(),
+            "Game (USA).zip",
+            "Game (USA).sfc",
+            &[0u8; 1024 * 1024],
+        );
+        let context = eframe::egui::Context::default();
+        media_checks::poll(&context);
+        let remembered = || resolve(&chd, "Dreamcast", FOLDER, None, None, Some("Dreamcast"));
+        let tried = || resolve5(&chd, "PC Engine CD", FOLDER, None, Some("Dreamcast"));
+        let offered = || checked_trial_systems(&zip, Some("SNES"), &|_| true);
+        for _ in 0..3 {
+            assert_eq!(remembered(), Outcome::Checking);
+            assert_eq!(tried(), Outcome::Checking);
+            assert_eq!(offered(), Err(Outcome::Checking));
+            assert!(trial_systems(&zip, Some("SNES"), &|_| true).is_empty());
+        }
+        let mut settled = false;
+        for _ in 0..500 {
+            media_checks::poll(&context);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settled = [remembered(), tried()]
+                .iter()
+                .all(|o| *o != Outcome::Checking)
+                && offered() != Err(Outcome::Checking);
+            if settled {
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(allowed(&remembered()), Some(SystemBasis::Remembered));
+        assert_eq!(allowed(&tried()), Some(SystemBasis::Trial));
+        assert_eq!(offered().unwrap().first(), Some(&"SNES"));
     }
 
     #[test]

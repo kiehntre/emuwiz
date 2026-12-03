@@ -25,6 +25,36 @@ fn frame(
     )
 }
 
+/// The first frame drawn after the file's own checks, read on workers, have
+/// answered.
+///
+/// The answer is read before the frame is drawn, never after: `launch_input`
+/// builds afresh, so an answer arriving while a frame is drawn would make a
+/// later read disagree with what that frame showed (main 4e77de55, run
+/// 46844155451). An answer never goes back to checking, so a frame drawn
+/// after it is answered shows it.
+fn until_checked(
+    context: &egui::Context,
+    workflows: &mut NativeWorkflows,
+    path: &Path,
+) -> egui::FullOutput {
+    for _ in 0..500 {
+        crate::emulator_setup::media_checks::poll(context);
+        workflows.launch_input_memo.forget();
+        let answered = !matches!(
+            workflows.launch_input(),
+            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        );
+        workflows.launch_input_memo.forget();
+        let output = frame(context, workflows, path, Vec::new());
+        if answered {
+            return output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the file's checks never answered");
+}
+
 fn text_center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
     match shape {
         egui::epaint::Shape::Text(text) if text.galley.text() == label => {
@@ -74,7 +104,7 @@ fn retry_current_bytes(repair: bool) {
         hasheous: HasheousState::Idle,
     };
     frame(&context, &mut workflows, &path, Vec::new());
-    let output = frame(&context, &mut workflows, &path, Vec::new());
+    let output = until_checked(&context, &mut workflows, &path);
     assert!(matches!(
         workflows.launch_input(),
         launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -193,10 +223,21 @@ fn cached_dual_cartridge(context: &egui::Context, path: &Path) -> NativeWorkflow
         report: Box::new(report),
         hasheous: HasheousState::Idle,
     };
+    // Nothing is offered until the file's own bytes have been checked, off
+    // this thread; then the plan appears by itself.
     assert!(matches!(
         workflows.launch_input(),
-        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
     ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(
+        workflows.launch_input(),
+        launch_readiness_page::LaunchReadinessInput::Plan { .. }
+    ) {
+        assert!(std::time::Instant::now() < deadline, "never checked");
+        crate::emulator_setup::media_checks::poll(context);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     workflows
 }
 
@@ -370,6 +411,8 @@ fn blue_and_gold_dosbox_folder_review_is_reachable_without_release_identity() {
             launch_readiness_page::LaunchReadinessInput::DosBoxReview
         )
     {
+        crate::emulator_setup::media_checks::poll(&context);
+        workflows.launch_input_memo.forget();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(matches!(

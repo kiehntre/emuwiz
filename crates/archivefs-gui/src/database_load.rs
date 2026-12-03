@@ -372,22 +372,25 @@ pub(crate) fn load_snapshot_with_catalogues(
     let mut disc_members = HashMap::new();
     let mut disc_recheck = HashMap::new();
     for archive in &archives {
-        let persisted = database
-            .library_dat_identities_for_item(archive.id)
-            .map_err(to_failed)?;
-        let mut summaries = Vec::with_capacity(persisted.len());
-        for identity in persisted {
+        // The one shared freshness rule (core), also used outside Blue.
+        let current = archivefs_core::dat::current_dat_identity::current_dat_identities(
+            database,
+            archive.id,
+            &archive.absolute_path,
+            configured_dat_sources,
+        )
+        .map_err(to_failed)?;
+        let mut summaries = Vec::with_capacity(current.len());
+        for item in current {
             use archivefs_core::dat::library_identity_summary::{
-                DatProvenanceFreshness, DiscFileState,
+                DatProvenanceFreshness, DatVerificationState,
             };
-            let file_state = identity.file_state_for_path(&archive.absolute_path);
-            let current_hashes =
-                (file_state == DiscFileState::Unchanged).then(|| identity.audited_hashes.clone());
-            if configured_dat_sources.contains_key(&identity.source.source_id)
+            let identity = item.persisted;
+            if item.source_configured
                 && !identity.disc_members.is_empty()
                 && matches!(
                     identity.verification_state,
-                    archivefs_core::dat::library_identity_summary::DatVerificationState::VerifiedSingleMatch { .. }
+                    DatVerificationState::VerifiedSingleMatch { .. }
                 )
                 && let Some(reason) = identity.disc_files_state().reason()
             {
@@ -400,36 +403,12 @@ pub(crate) fn load_snapshot_with_catalogues(
                     },
                 );
             }
-            let members = identity.disc_members;
-            let source_id = identity.source.source_id;
-            let configured_source = configured_dat_sources.get(&source_id);
-            let current_source_revision =
-                configured_source.and_then(|source| source.revision.as_deref());
-            if let Some(mut summary) = database
-                .library_dat_identity_summary_for_item(
-                    archive.id,
-                    &source_id,
-                    current_hashes.as_ref(),
-                    current_source_revision,
-                    configured_source.is_some(),
-                )
-                .map_err(to_failed)?
-            {
-                if matches!(
-                    file_state,
-                    DiscFileState::Changed(_) | DiscFileState::Missing(_)
-                ) {
-                    summary.provenance_freshness = DatProvenanceFreshness::Stale;
-                }
-                if let Some(source) = configured_source {
-                    source.check_saved_identity(&mut summary);
-                }
+            if let Some(summary) = item.summary {
                 if summary.is_verified()
-                    && summary.provenance_freshness
-                        == archivefs_core::dat::library_identity_summary::DatProvenanceFreshness::Current
-                    && !members.is_empty()
+                    && summary.provenance_freshness == DatProvenanceFreshness::Current
+                    && !identity.disc_members.is_empty()
                 {
-                    disc_members.insert(archive.absolute_path.clone(), members);
+                    disc_members.insert(archive.absolute_path.clone(), identity.disc_members);
                 }
                 summaries.push(summary);
             }
