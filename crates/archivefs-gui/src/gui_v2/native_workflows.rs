@@ -808,7 +808,8 @@ impl NativeWorkflows {
     /// game keeps running). Unsupported tracking is information only and is
     /// shown on Game Details, never as needing attention.
     fn observe_cheat_tracking(&mut self, activity: &mut Activity) {
-        if self.launch_tracking_reported || self.launch_kind != Some(LaunchKind::RetroArch) {
+        if self.launch_tracking_reported || !matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+        {
             return;
         }
         if let Some(note) = self.app.launch_retroarch.tracked_cheat_tracking_warning() {
