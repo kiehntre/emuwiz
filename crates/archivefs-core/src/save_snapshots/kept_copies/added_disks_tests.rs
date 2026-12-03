@@ -581,3 +581,91 @@ fn of_two_adds_in_one_second_the_later_unfinished_one_still_blocks() {
     let to_undo = world.to_undo(&world.disk(1)).unwrap();
     assert_eq!(to_undo.journal, later.journal);
 }
+
+/// Codex P1 on #738: a disk an interrupted Undo had already moved into its
+/// holding folder is leased on the retry from its check to its removal: a
+/// program opening it to write in between keeps it, and its write.
+#[test]
+fn a_held_disk_opened_by_another_program_while_undo_finishes_is_never_removed() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let file = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .clone();
+    // As if the first Undo moved it into its holding folder and then stopped.
+    let folder = added
+        .folders
+        .iter()
+        .find(|f| file.path.starts_with(f))
+        .unwrap();
+    let hold = holding(&added, folder);
+    fs::create_dir(&hold).unwrap();
+    let held = held_as(&hold, &file);
+    fs::rename(&file.path, &held).unwrap();
+    let inode = fs::metadata(&held).unwrap().ino();
+    let writer = std::cell::RefCell::new(None);
+    let between = || {
+        if writer.borrow().is_some() {
+            return;
+        }
+        let held = held.clone();
+        *writer.borrow_mut() = Some(std::thread::spawn(move || {
+            let mut opened = fs::OpenOptions::new().append(true).open(&held).unwrap();
+            opened.write_all(b" saved").unwrap();
+        }));
+        let needle = format!(":{inode} ");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fs::read_to_string("/proc/locks")
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.contains("BREAKING") && line.contains(&needle))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "opening the held disk to write never broke the lease"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let refused = undo_added_disks_with(&world.folders, &added, &NoEmulator, &between).unwrap_err();
+    writer.take().unwrap().join().unwrap();
+    assert!(refused.contains("opened by another program"), "{refused}");
+    assert_eq!(fs::read_to_string(&held).unwrap(), "disk 3 saved");
+    assert_eq!(
+        world.to_undo(&world.disk(1)).unwrap().journal,
+        added.journal
+    );
+    // Changed since: the next Undo leaves it too.
+    assert!(undo_added_disks(&world.folders, &added, &NoEmulator).is_err());
+    assert_eq!(fs::read_to_string(&held).unwrap(), "disk 3 saved");
+}
+
+/// The same disk, not opened: the retry removes it and the add is undone.
+#[test]
+fn a_held_disk_left_by_an_interrupted_undo_is_removed_on_the_retry() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let file = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .clone();
+    let folder = added
+        .folders
+        .iter()
+        .find(|f| file.path.starts_with(f))
+        .unwrap();
+    let hold = holding(&added, folder);
+    fs::create_dir(&hold).unwrap();
+    let held = held_as(&hold, &file);
+    fs::rename(&file.path, &held).unwrap();
+    undo_added_disks(&world.folders, &added, &NoEmulator).unwrap();
+    assert!(!held.exists() && !hold.exists());
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+}
