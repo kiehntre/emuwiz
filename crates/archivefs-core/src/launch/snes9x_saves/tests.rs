@@ -306,6 +306,7 @@ fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
         &f.roots,
         &inside,
         crate::save_snapshots::SaveArtifactType::Sram,
+        &crate::save_library::storage::Guard::default(),
     )
     .unwrap();
     let listing =

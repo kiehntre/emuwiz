@@ -384,41 +384,23 @@ pub fn state_roots(
 }
 
 /// The snapshot location of one file in this game's EmuWiz save folder, as
-/// the Saves page lists it (CHRONOS's `pre_cheat::location_for`).
+/// the Saves page lists it: CHRONOS's guarded lookup over this game's root
+/// (storage that is remote or not whole is refused before anything is read).
 fn snapshot_location(
     game_key: &str,
     roots: &Snes9xSaveRoots,
     path: &Path,
     artifact_type: crate::save_snapshots::SaveArtifactType,
+    guard: &crate::save_library::storage::Guard,
 ) -> Result<crate::save_snapshots::SaveLocation, String> {
-    let inventory = crate::persistent_state_inventory::inventory_persistent_state(&state_roots(
-        roots,
-        [game_key.to_string()],
-    ));
-    let record = inventory
-        .records
-        .iter()
-        .find(|record| record.path == path)
-        .ok_or_else(|| {
-            format!(
-                "{}{}",
-                path.display(),
-                crate::save_library::pre_cheat::NOT_LISTED
-            )
-        })?;
-    if !record.warnings.is_empty()
-        && artifact_type != crate::save_snapshots::SaveArtifactType::SaveState
-    {
-        return Err(format!(
-            "{} cannot be kept first: {}",
-            path.display(),
-            record.warnings.join("; ")
-        ));
-    }
-    Ok(crate::save_library::pre_cheat::location_for(
-        record,
+    crate::save_library::pre_cheat::location_for_path_among(
+        &state_roots(roots, [game_key.to_string()]),
+        crate::persistent_state_inventory::StateEmulator::Snes9x,
+        path,
         artifact_type,
-    ))
+        guard,
+        &crate::sram_provenance::inventory_with_sram_origins,
+    )
 }
 
 fn user_config_file(roots: &Snes9xSaveRoots, name: &str) -> Option<PathBuf> {
@@ -843,8 +825,13 @@ fn keep_a_copy(
     } else {
         SaveArtifactType::SaveState
     };
+    let guard = crate::save_library::storage::Guard::default();
+    let storage_root = roots.data_dir.join("snapshots");
     let location =
-        snapshot_location(game_key, roots, &pair.inside, artifact_type).map_err(refused)?;
+        snapshot_location(game_key, roots, &pair.inside, artifact_type, &guard).map_err(refused)?;
+    guard
+        .require_local_destination(&storage_root)
+        .map_err(refused)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -854,7 +841,7 @@ fn keep_a_copy(
             location: location.clone(),
             game_identity: Some(format!("LooseRomSha256:{game_key}")),
             platform: Some("SNES".into()),
-            storage_root: roots.data_dir.join("snapshots"),
+            storage_root: storage_root.clone(),
             available_space_bytes: None,
             snapshot_id: Some(format!("{SAVE_CHOICE_SNAPSHOT_PREFIX}{now}-{n}")),
             now_unix_seconds: Some(now),
