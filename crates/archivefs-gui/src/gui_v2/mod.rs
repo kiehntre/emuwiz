@@ -1374,6 +1374,7 @@ impl App {
                 &self.playing_library,
             ),
             welcome_dismissed: self.welcome_dismissed,
+            cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
             auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
@@ -1389,6 +1390,7 @@ impl App {
 
     fn restore_preferences(&mut self, mut preferences: Preferences) {
         self.welcome_dismissed = preferences.welcome_dismissed;
+        self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
@@ -2289,6 +2291,7 @@ impl App {
                                 }
                                 Payload::PersistentStateInventory {
                                     inventory,
+                                    cheat_failures,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2297,6 +2300,7 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.cheat_failures = cheat_failures;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),

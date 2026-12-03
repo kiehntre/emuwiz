@@ -38,6 +38,63 @@ pub use inventory::{
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// How a Play with cheats session that could not be observed is explained:
 /// the game still plays, but its saves are not recorded as made with cheats.
+/// A Play with cheats session whose tracking could not be verified, as its
+/// sealed receipt records it. Its saves are neither recorded as made with
+/// cheats nor as made without; the receipt itself is the evidence and is
+/// never changed by showing or dismissing this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatTrackingFailure {
+    pub session: String,
+    /// SHA-256 of the cartridge the session ran: the key the Saves page
+    /// joins to a library game's verified content.
+    pub game_sha256: String,
+    pub cartridge_path: PathBuf,
+    /// The emulator core file the session ran.
+    pub core: PathBuf,
+    /// When the receipt was written, in seconds since the epoch.
+    pub when: i64,
+    /// Why tracking could not be verified.
+    pub reason: String,
+}
+
+/// Every Play with cheats session whose tracking could not be verified,
+/// newest first. Empty when there are no receipts or they cannot be read
+/// (the inventory reports that separately).
+pub fn cheat_tracking_failures() -> Vec<CheatTrackingFailure> {
+    let Ok(root) = catalogue_root() else {
+        return Vec::new();
+    };
+    if !root.exists() {
+        return Vec::new();
+    }
+    store::Store::open(&root, false)
+        .and_then(|s| s.receipts_dated())
+        .map(failures_from)
+        .unwrap_or_default()
+}
+
+fn failures_from(receipts: Vec<(Receipt, i64)>) -> Vec<CheatTrackingFailure> {
+    let mut failures: Vec<_> = receipts
+        .into_iter()
+        .filter_map(|(receipt, when)| {
+            let reason = receipt
+                .reason?
+                .strip_prefix(CHEAT_TRACKING_UNVERIFIED)?
+                .to_string();
+            Some(CheatTrackingFailure {
+                session: receipt.session,
+                game_sha256: receipt.context.cartridge.sha256.clone(),
+                cartridge_path: receipt.context.cartridge.path.clone(),
+                core: receipt.context.core.path.clone(),
+                when,
+                reason,
+            })
+        })
+        .collect();
+    failures.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.session.cmp(&b.session)));
+    failures
+}
+
 pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {

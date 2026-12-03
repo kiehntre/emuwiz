@@ -19,6 +19,7 @@ use archivefs_core::persistent_state_inventory::{
     PersistentStateInventory, PersistentStateRecord, PersistentStateRoot, PersistentStateType,
     PortabilityClass,
 };
+use archivefs_core::sram_provenance::CheatTrackingFailure;
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +51,11 @@ pub(super) struct SavesStatesState {
     pub(super) kept: Box<super::kept_copies::State>,
     pub(super) play: Box<super::computer_play::State>,
     pub(super) compatibility: super::save_compatibility::Panel,
+    /// Play with cheats sessions whose tracking could not be verified, from
+    /// the last inventory.
+    pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
+    /// Sessions whose notice was dismissed (kept in the preferences).
+    pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
 }
 
 impl SavesStatesState {
@@ -444,16 +450,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .map(|record| super::card_restore::card_location(record, &inventory.records))
         .collect();
     let records: Vec<PersistentStateRecord> = records.into_iter().cloned().collect();
-    let (cheat_notices, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    // Cheat-tracking failures are shown per game below; the rest are
+    // location warnings.
+    let (_, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
     // A Play with cheats session whose tracking could not be verified stays
-    // in view, above the list, for as long as its receipt exists: its saves
-    // are neither labelled made with cheats nor treated as cheat-free.
-    if !cheat_notices.is_empty() {
-        ui.colored_label(theme::warning(ui), CHEAT_TRACKING_NOTICE);
-        for notice in &cheat_notices {
-            ui.label(notice);
-        }
-    }
+    // in view, above the list, until dismissed: its saves are neither
+    // labelled made with cheats nor treated as cheat-free.
+    cheat_tracking_notices(ui, app, selected_game.as_ref());
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -510,6 +513,129 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 }
 
 pub(super) const CHEAT_TRACKING_NOTICE: &str = "Cheat-save tracking could not be verified for a Play with cheats session. Saves it wrote are not marked as made with cheats, and are not treated as cheat-free either; they stay playable and their backups are kept.";
+
+/// The failed Play with cheats sessions to show: on a game's page only that
+/// game's, otherwise all; never a dismissed session.
+pub(super) fn cheat_notices<'a>(
+    failures: &'a [CheatTrackingFailure],
+    dismissed: &std::collections::BTreeSet<String>,
+    game: Option<&Game>,
+) -> Vec<&'a CheatTrackingFailure> {
+    failures
+        .iter()
+        .filter(|f| !dismissed.contains(&f.session))
+        .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
+        .collect()
+}
+
+/// The same join as a save's origin: the game's own verified content
+/// SHA-256, or its own file when no recorded hash disagrees. No title or
+/// file name is used.
+pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Game) -> bool {
+    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    let digest = failure.game_sha256.as_str();
+    let cached: Vec<&str> = game
+        .dat_exact_hashes
+        .as_ref()
+        .and_then(|h| h.sha256.as_deref())
+        .into_iter()
+        .chain(
+            game.archive
+                .identity_report
+                .as_ref()
+                .into_iter()
+                .flat_map(|r| r.evidence.iter())
+                .filter(|e| {
+                    e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
+                })
+                .filter_map(|e| e.value.as_deref()),
+        )
+        .collect();
+    if cached.iter().any(|v| !v.eq_ignore_ascii_case(digest)) {
+        return false;
+    }
+    !cached.is_empty() || failure.cartridge_path == game.archive.absolute_path
+}
+
+/// "zelda · RetroArch · gambatte · 2026-12-03 11:46 UTC".
+pub(super) fn cheat_notice_heading(failure: &CheatTrackingFailure, games: &[Game]) -> String {
+    let title = games
+        .iter()
+        .find(|g| failure_belongs_to_game(failure, g))
+        .map(|g| g.title.clone())
+        .unwrap_or_else(|| {
+            let file = failure
+                .cartridge_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("{file} (not in the library)")
+        });
+    let core = failure
+        .core
+        .file_stem()
+        .map(|n| {
+            n.to_string_lossy()
+                .trim_end_matches("_libretro")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let when = super::history_view::format_time(u64::try_from(failure.when).unwrap_or(0));
+    format!("{title} · RetroArch · {core} · {when}")
+}
+
+fn cheat_tracking_notices(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>) {
+    let state = &app.saves_states;
+    let shown: Vec<CheatTrackingFailure> =
+        cheat_notices(&state.cheat_failures, &state.cheat_tracking_dismissed, game)
+            .into_iter()
+            .cloned()
+            .collect();
+    let hidden = state
+        .cheat_failures
+        .iter()
+        .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
+        .count()
+        - shown.len();
+    if !shown.is_empty() {
+        ui.colored_label(theme::warning(ui), CHEAT_TRACKING_NOTICE);
+    }
+    let mut dismiss = None;
+    for failure in &shown {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(cheat_notice_heading(failure, &app.library.games));
+            if ui
+                .small_button("Dismiss")
+                .on_hover_text(
+                    "Hides this notice. The session's record is kept, and its saves stay unmarked.",
+                )
+                .clicked()
+            {
+                dismiss = Some(failure.session.clone());
+            }
+        });
+        ui.label(format!("Why: {}", failure.reason));
+    }
+    if hidden > 0
+        && ui
+            .small_button(format!("Show {hidden} dismissed cheat-tracking notice(s)"))
+            .clicked()
+    {
+        let sessions: Vec<String> = app
+            .saves_states
+            .cheat_failures
+            .iter()
+            .filter(|f| game.is_none_or(|g| failure_belongs_to_game(f, g)))
+            .map(|f| f.session.clone())
+            .collect();
+        for session in sessions {
+            app.saves_states.cheat_tracking_dismissed.remove(&session);
+        }
+    }
+    if let Some(session) = dismiss {
+        app.saves_states.cheat_tracking_dismissed.insert(session);
+    }
+}
 
 /// Inventory warnings split into Play with cheats sessions whose tracking
 /// could not be verified (shown in view) and everything else (save locations
@@ -1429,6 +1555,126 @@ mod tests {
             archivefs_core::game_identity::IdentityStatus::Candidate,
         )];
         record
+    }
+
+    fn gb_game(id: i64, title: &str, path: &str, verified_sha: Option<&str>) -> Game {
+        use archivefs_core::game_identity::*;
+        let mut archive = super::super::tests::archive(id, title, Some("GB"));
+        archive.absolute_path = path.into();
+        if let Some(sha) = verified_sha {
+            archive.identity_report = Some(GameIdentityReport {
+                archive_path: archive.absolute_path.clone(),
+                platform: IdentityPlatform::Unknown,
+                format: IdentityImageFormat::Unknown,
+                evidence: vec![IdentityEvidence {
+                    kind: IdentityKind::LooseRomSha256,
+                    status: IdentityStatus::Verified,
+                    value: Some(sha.into()),
+                    confidence: IdentityConfidence::StructuredMetadata,
+                    provenance: IdentityProvenance {
+                        archive_path: path.into(),
+                        member_path: None,
+                        member_index: None,
+                        method: "fixture".into(),
+                    },
+                    diagnostic: String::new(),
+                }],
+                warnings: vec![],
+                bytes_read: 0,
+                archive_members_inspected: 0,
+                metadata_paths_inspected: 0,
+                nested_container_depth: 0,
+                complete: true,
+            });
+        }
+        Game::from_archive(archive)
+    }
+
+    fn failure(session: &str, sha: &str, cartridge: &str, when: i64) -> CheatTrackingFailure {
+        CheatTrackingFailure {
+            session: session.into(),
+            game_sha256: sha.into(),
+            cartridge_path: cartridge.into(),
+            core: "/usr/lib/libretro/gambatte_libretro.so".into(),
+            when,
+            reason: "Incomplete observed cartridge lifecycle".into(),
+        }
+    }
+
+    #[test]
+    fn cheat_tracking_notices_are_scoped_to_their_game_and_dismissable() {
+        // Owner 2026-12-03: a game's Saves page shows only that game's
+        // failed cheat sessions; the full inventory names the game, the
+        // emulator and the date; a notice can be dismissed without touching
+        // its evidence, and a later failure shows again.
+        let zelda = gb_game(1, "zelda", "/lib/zelda.gb", None);
+        let pokemon = gb_game(2, "pokemon", "/lib/pokemon.gb", Some("bb"));
+        // The same cartridge content kept elsewhere, verified by its hash.
+        let zelda_copy = gb_game(3, "zelda (copy)", "/other/zelda.gb", Some("aa"));
+        // A verified hash that disagrees overrides a matching path.
+        let impostor = gb_game(4, "not zelda", "/lib/zelda.gb", Some("cc"));
+        let games = vec![
+            zelda.clone(),
+            pokemon.clone(),
+            zelda_copy.clone(),
+            impostor.clone(),
+        ];
+        let failures = vec![
+            failure("s-zelda", "aa", "/lib/zelda.gb", 1_764_762_360),
+            failure("s-gone", "dd", "/removed/tetris.gb", 1_764_762_000),
+        ];
+        let none = std::collections::BTreeSet::new();
+        let sessions = |v: Vec<&CheatTrackingFailure>| {
+            v.into_iter().map(|f| f.session.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sessions(cheat_notices(&failures, &none, Some(&zelda))),
+            ["s-zelda"]
+        );
+        assert_eq!(
+            sessions(cheat_notices(&failures, &none, Some(&zelda_copy))),
+            ["s-zelda"]
+        );
+        assert!(cheat_notices(&failures, &none, Some(&pokemon)).is_empty());
+        assert!(cheat_notices(&failures, &none, Some(&impostor)).is_empty());
+        assert_eq!(
+            sessions(cheat_notices(&failures, &none, None)),
+            ["s-zelda", "s-gone"]
+        );
+        // Named by game, emulator and date; an unknown cartridge says so.
+        let heading = cheat_notice_heading(&failures[0], &games);
+        assert!(
+            heading.starts_with("zelda · RetroArch · gambatte · "),
+            "{heading}"
+        );
+        assert!(heading.ends_with(" UTC"), "{heading}");
+        assert!(
+            cheat_notice_heading(&failures[1], &games)
+                .starts_with("tetris.gb (not in the library) · RetroArch · gambatte")
+        );
+        // Dismissed: hidden everywhere, the failures themselves untouched.
+        let dismissed: std::collections::BTreeSet<String> = ["s-zelda".to_string()].into();
+        assert!(cheat_notices(&failures, &dismissed, Some(&zelda)).is_empty());
+        assert_eq!(
+            sessions(cheat_notices(&failures, &dismissed, None)),
+            ["s-gone"]
+        );
+        assert_eq!(failures.len(), 2);
+        // A new failure for the same game is a new session and shows again.
+        let mut later = failures.clone();
+        later.push(failure("s-zelda-2", "aa", "/lib/zelda.gb", 1_764_763_000));
+        assert_eq!(
+            sessions(cheat_notices(&later, &dismissed, Some(&zelda))),
+            ["s-zelda-2"]
+        );
+        // The dismissal lives only in the preferences and survives a reload.
+        let saved = super::super::backend::Preferences {
+            cheat_tracking_dismissed: dismissed.clone(),
+            ..Default::default()
+        };
+        let reloaded: super::super::backend::Preferences =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(reloaded.cheat_tracking_dismissed, dismissed);
     }
 
     #[test]

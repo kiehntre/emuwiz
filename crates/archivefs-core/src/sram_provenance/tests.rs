@@ -1135,3 +1135,52 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
     fs::write(&edited, b"one\nmore\n").unwrap();
     assert!(capture::unchanged_since_launch(&f, &proved).is_err());
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
+    // Owner 2026-12-03: cheat-tracking warnings are scoped to the affected
+    // game and say which emulator and when. Only Play with cheats sessions
+    // whose tracking failed are listed; plain-Play refusals and successful
+    // sessions are not.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let receipt = |session: &str, reason: Option<String>| Receipt {
+        version: 1,
+        session: session.into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason,
+    };
+    let failed = |why: &str| Some(capture::session_failure(true, why.into()));
+    let listed = failures_from(vec![
+        (
+            receipt("older", failed("Incomplete observed cartridge lifecycle")),
+            100,
+        ),
+        (
+            receipt(
+                "plain",
+                Some(capture::session_failure(false, "plain refusal".into())),
+            ),
+            300,
+        ),
+        (receipt("fine", None), 400),
+        (
+            receipt(
+                "newer",
+                failed("Launch settings changed during the session"),
+            ),
+            200,
+        ),
+    ]);
+    let sessions: Vec<_> = listed.iter().map(|f| f.session.as_str()).collect();
+    assert_eq!(sessions, ["newer", "older"]);
+    let newest = &listed[0];
+    assert_eq!(newest.game_sha256, ctx.cartridge.sha256);
+    assert_eq!(newest.cartridge_path, ctx.cartridge.path);
+    assert_eq!(newest.core, ctx.core.path);
+    assert_eq!(newest.when, 200);
+    assert_eq!(newest.reason, "Launch settings changed during the session");
+}

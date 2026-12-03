@@ -29,6 +29,11 @@ pub(super) struct Preferences {
     pub playing_library: crate::playing_library_page::preferences::SavedPreferences,
     #[serde(default)]
     pub welcome_dismissed: bool,
+    /// Play with cheats sessions whose "tracking could not be verified"
+    /// notice was dismissed on the Saves page. Only the notice is hidden;
+    /// the session's receipt is kept and nothing about its saves changes.
+    #[serde(default)]
+    pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
     /// Automatic background identification against the installed
@@ -97,6 +102,7 @@ impl Default for Preferences {
             filter: Filter::default(),
             playing_library: Default::default(),
             welcome_dismissed: false,
+            cheat_tracking_dismissed: Default::default(),
             beginner_hints_enabled: true,
             auto_identify: true,
             document_roots: Vec::new(),
@@ -402,6 +408,7 @@ pub(super) enum Payload {
     },
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
+        cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -1207,6 +1214,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory { roots, generation } => {
             Ok(Payload::PersistentStateInventory {
                 inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 generation,
             })
         }
