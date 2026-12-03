@@ -1307,12 +1307,39 @@ fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
     );
     // A config outside the launch folder, or none at all, is not attested.
     let outside = world.root.join("elsewhere/retroarch.cfg");
-    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_none());
-    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_none());
+    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_err());
+    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_err());
     let mut no_config = argv(&config);
     no_config.truncate(4);
-    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_none());
+    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_err());
     // A game file that cannot be read is not attested either.
     let missing = world.root.join("content/missing.md");
-    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_none());
+    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_err());
+}
+
+/// Owner 2026-12-03: a cheat launch that cannot be witnessed still plays,
+/// but says why its saves are not recorded as made with cheats.
+#[test]
+fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("gone.gb");
+    let config = root.path().join("cheats-1").join("retroarch.cfg");
+    let ids = vec!["pre-cheat-1".to_string()];
+    let why = cheat_run_attestation(&[], root.path(), &missing, &ids).unwrap_err();
+    assert_eq!(why, "the launch has no settings file of its own");
+    let args = vec![
+        std::ffi::OsString::from("--config"),
+        config.into_os_string(),
+    ];
+    let why = cheat_run_attestation(&args, root.path(), &missing, &ids).unwrap_err();
+    assert_eq!(why, "the game file's fingerprint could not be read");
+    let shown = unwitnessed(why);
+    assert!(
+        shown.starts_with(crate::sram_provenance::CHEAT_TRACKING_UNVERIFIED),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("the game file's fingerprint could not be read."),
+        "{shown}"
+    );
 }

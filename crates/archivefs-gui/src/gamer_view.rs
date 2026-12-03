@@ -741,6 +741,9 @@ fn featured_retroarch_launch_action(
     if let Some(note) = launch_state.cheats_left_out_for(request) {
         ui.colored_label(ui.visuals().warn_fg_color, note);
     }
+    if let Some(warning) = launch_state.cheat_tracking_warning_for(request) {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
     launch_state.show_stop_control(ui);
     // Integration: the executor state machine, polling and running/closed/
     // error presentation are 934c9ec's; the plain beginner label is

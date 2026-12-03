@@ -2516,6 +2516,20 @@ pub(crate) enum RetroArchLaunchDisplay {
 /// [`Self::poll`] always advances whatever is tracked so a running process
 /// is reaped even after the user selects a different game; rendering only
 /// ever shows it when the currently displayed candidate's key matches.
+/// The words for a cheat session's tracking result: nothing when it is
+/// witnessed; otherwise the reason, and while it runs that the game is fine.
+pub(crate) fn cheat_tracking_warning(
+    tracking: &Result<(), String>,
+    running: bool,
+) -> Option<String> {
+    let why = tracking.as_ref().err()?;
+    Some(if running {
+        format!("{why} The game is running normally.")
+    } else {
+        why.clone()
+    })
+}
+
 /// What the worker said about turned-on cheats it left out.
 enum CheatsLeftOut {
     Waiting(mpsc::Receiver<String>),
@@ -2894,6 +2908,26 @@ impl RetroArchLaunchState {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Owner 2026-12-03: when this game's Play with cheats session is not
+    /// witnessed by the save observer, why, so its saves are never silently
+    /// left unrecorded as made with cheats. `None` when it is witnessed, for
+    /// plain Play, and for another game's launch.
+    pub(crate) fn cheat_tracking_warning_for(
+        &self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<String> {
+        let (key, stage) = self.tracked.as_ref()?;
+        if *key != RetroArchLaunchKey::from_request(request) {
+            return None;
+        }
+        let (session, running) = match stage {
+            RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
+            RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
+            _ => return None,
+        };
+        cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
     }
 
     /// Stage B: which turned-on cheats this game's last Play with cheats
@@ -6970,6 +7004,9 @@ fn show_launch_action(
     }
     let display = launch_state.display_for(&request);
     show_retroarch_launch_feedback(ui, &display);
+    if let Some(warning) = launch_state.cheat_tracking_warning_for(&request) {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
     for line in launch_state.cheat_lines(&request) {
         ui.small(line);
     }

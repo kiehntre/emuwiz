@@ -722,30 +722,42 @@ pub fn preflight_and_launch_retroarch_with_cheats(
 /// What this Play with cheats launch states about itself for the save
 /// observer (CHRONOS #670): the exact `--config` it passes, the launch
 /// folder that config was generated in, the launched file's SHA-256 and the
-/// pre-cheat snapshots taken just before. `None` when any is unavailable;
-/// the launch then goes ahead unwitnessed, exactly as before.
+/// pre-cheat snapshots taken just before. `Err` names the detail that is
+/// unavailable; the launch then goes ahead unwitnessed and says so (owner
+/// 2026-12-03: never silently).
 fn cheat_run_attestation(
     arguments: &[OsString],
     launch_root: &Path,
     content: &Path,
     pre_cheat_snapshots: &[String],
-) -> Option<crate::sram_provenance::CheatRunAttestation> {
+) -> Result<crate::sram_provenance::CheatRunAttestation, &'static str> {
     let mut arguments = arguments.iter();
     let config = arguments
         .by_ref()
         .position(|argument| argument == "--config")
         .and_then(|_| arguments.next())
-        .map(PathBuf::from)?;
+        .map(PathBuf::from)
+        .ok_or("the launch has no settings file of its own")?;
     if config == launch_root || !config.starts_with(launch_root) {
-        return None;
+        return Err("the launch's settings file is not in its own launch folder");
     }
-    let game_sha256 = crate::save_library::pre_cheat::game_key_of_content(content).ok()?;
-    Some(crate::sram_provenance::CheatRunAttestation {
+    let game_sha256 = crate::save_library::pre_cheat::game_key_of_content(content)
+        .map_err(|_| "the game file's fingerprint could not be read")?;
+    Ok(crate::sram_provenance::CheatRunAttestation {
         composed_config: config,
         launch_root: launch_root.to_path_buf(),
         game_sha256,
         pre_cheat_snapshots: pre_cheat_snapshots.to_vec(),
     })
+}
+
+/// Why a Play with cheats session is not recorded as made with cheats, when
+/// the launch could not state a detail the save observer needs.
+fn unwitnessed(missing: &str) -> String {
+    format!(
+        "{}{missing}.",
+        crate::sram_provenance::CHEAT_TRACKING_UNVERIFIED
+    )
 }
 
 /// The composition after preflight and root selection, separate so it can be
@@ -975,10 +987,16 @@ pub fn launch_prepared_command(
                 &request.selected_content_path,
                 &cheats.pre_cheat_snapshots,
             ) {
-                Some(attestation) => {
+                Ok(attestation) => {
                     super::execution::spawn_retroarch_attested(command, &attestation, verify)
                 }
-                None => super::execution::spawn_retroarch_guarded(command, verify),
+                // Not witnessed: the game still runs, and the player is told.
+                Err(missing) => {
+                    super::execution::spawn_retroarch_guarded(command, verify).map(|mut process| {
+                        process.cheat_tracking = Some(Err(unwitnessed(missing)));
+                        process
+                    })
+                }
             }
             .map_err(|e| format!("{e:?}"))
         },

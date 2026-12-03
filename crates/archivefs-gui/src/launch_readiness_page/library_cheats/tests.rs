@@ -161,3 +161,21 @@ fn play_names_every_turned_on_cheat_it_left_out_and_why() {
             .starts_with("Plays with 1 cheat on; 2 cannot be used")
     );
 }
+
+/// Owner 2026-12-03: a cheat session that is not witnessed says why (and,
+/// while it runs, that the game is fine); a witnessed one says nothing.
+#[test]
+fn an_unwitnessed_cheat_session_is_explained_and_a_witnessed_one_is_quiet() {
+    use crate::launch_readiness_page::cheat_tracking_warning;
+    use archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED;
+    assert_eq!(cheat_tracking_warning(&Ok(()), true), None);
+    assert_eq!(cheat_tracking_warning(&Ok(()), false), None);
+    let why = format!("{CHEAT_TRACKING_UNVERIFIED}the game file's fingerprint could not be read.");
+    let running = cheat_tracking_warning(&Err(why.clone()), true).unwrap();
+    assert!(running.starts_with(CHEAT_TRACKING_UNVERIFIED), "{running}");
+    assert!(
+        running.ends_with("The game is running normally."),
+        "{running}"
+    );
+    assert_eq!(cheat_tracking_warning(&Err(why.clone()), false), Some(why));
+}
