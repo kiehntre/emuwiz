@@ -3013,6 +3013,43 @@ impl RetroArchLaunchState {
         left_out
             .into_iter()
             .chain(self.tracked_cheat_tracking_warning())
+            .chain(self.tracked_game_boy_bank1_notes())
+            .collect()
+    }
+
+    /// Game Boy work RAM bank 1 (CALIBURN, owner 2026-12-03): whether those
+    /// cheats were turned on or left off and why, and that core option
+    /// changes in a session that used the launch's own options copy are not
+    /// kept. Said from the start of play, while the launch is tracked.
+    fn tracked_game_boy_bank1_notes(&self) -> Vec<CheatTrackingNote> {
+        use archivefs_core::launch::cheat_runtime_retroarch::gb_bank1;
+        let Some((_, stage)) = self.tracked.as_ref() else {
+            return Vec::new();
+        };
+        let session = match stage {
+            RetroArchLaunchStage::RunningCheats { session, .. }
+            | RetroArchLaunchStage::ExitedCheats { session, .. } => session,
+            _ => return Vec::new(),
+        };
+        session
+            .receipt()
+            .notes
+            .iter()
+            .filter_map(|text| {
+                let attention = if text.starts_with(gb_bank1::LEFT_OFF_NOTE)
+                    || text == gb_bank1::OPTIONS_COPY_NOTE
+                {
+                    true
+                } else if text == gb_bank1::ON_NOTE {
+                    false
+                } else {
+                    return None;
+                };
+                Some(CheatTrackingNote {
+                    text: text.clone(),
+                    attention,
+                })
+            })
             .collect()
     }
 
