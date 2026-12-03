@@ -58,6 +58,8 @@ pub(super) struct Report {
     /// Destination folders that the run created.
     pub created_folders: Vec<PathBuf>,
     pub retroarch: RelinkReport,
+    /// What happened to ES-DE's gamelists, if they were involved.
+    pub es_de: Option<String>,
     /// Systems RomM should rescan (old and new folders).
     pub romm_platforms: BTreeSet<String>,
     pub transactions: Vec<String>,
@@ -130,6 +132,7 @@ impl Report {
                 file.display()
             ));
         }
+        lines.extend(self.es_de.clone());
         if !self.romm_platforms.is_empty() && self.organised + self.to_unknown > 0 {
             lines.push(format!(
                 "RomM: run a Quick scan of {} so it sees the new locations. EmuWiz never edits RomM's database.",
@@ -684,6 +687,19 @@ fn apply_plans(
             &report.retroarch,
         ) {
             report.failed.push(problem);
+        }
+        // ES-DE's gamelists follow too (never the person's own in tests).
+        if !cfg!(test) {
+            use archivefs_core::es_de_gamelist_relink as es_de;
+            report.es_de = follow::follow_gamelists_and_record(
+                &es_de::es_de_root(&home),
+                &es_de::rom_roots(&home),
+                es_de::es_de_may_be_running(),
+                &journal,
+                &ids,
+                follow::FollowKind::Follow,
+                &moves,
+            );
         }
     }
     (report, transactions, records)

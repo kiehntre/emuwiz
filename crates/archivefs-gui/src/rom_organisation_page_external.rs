@@ -96,7 +96,7 @@ impl ExternalListing {
                 } else if label.starts_with(RETROARCH) {
                     format!("{label}: {count}{games} ({RETROARCH_FOLLOWS})")
                 } else {
-                    format!("{label}: {count}{games} (EmuWiz does not edit it)")
+                    format!("{label}: {count}{games} ({ES_DE_FOLLOWS})")
                 }
             })
             .collect()
@@ -108,6 +108,9 @@ const RETROARCH: &str = "RetroArch playlist ";
 /// B15 (#663): RetroArch playlists follow the Apply (and its Undo).
 const RETROARCH_FOLLOWS: &str =
     "updated to the new names unless RetroArch is open; a backup is kept";
+
+/// Step 2: ES-DE gamelists follow too, within the system's ROM folder.
+const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names";
 
 /// The heading above [`ExternalListing::lines`]: each line says whether
 /// EmuWiz updates that list or leaves it naming the old file names.
@@ -158,7 +161,7 @@ mod tests {
         assert_eq!(
             listing.lines(&both),
             [
-                "ES-DE gamelist snes: 1 game (EmuWiz does not edit it)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names)",
                 "RetroArch playlist Favourites: 2 games (updated to the new names unless RetroArch is open; a backup is kept)",
                 "RomM: 1 game (it finds the new names at its next scan of the system)",
             ]
@@ -167,7 +170,7 @@ mod tests {
         assert_eq!(
             listing.lines(&only_first),
             [
-                "ES-DE gamelist snes: 1 game (EmuWiz does not edit it)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept; covers keep the old names)",
                 "RetroArch playlist Favourites: 1 game (updated to the new names unless RetroArch is open; a backup is kept)"
             ]
         );

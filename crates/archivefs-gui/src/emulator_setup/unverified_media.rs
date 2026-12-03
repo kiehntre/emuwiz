@@ -9,7 +9,9 @@
 //! 1. The file's own header, signature or a format only this system uses
 //!    establishes the system ([`SystemBasis::Media`]): launch with a visible
 //!    "game not identified" warning.
-//! 2. The person chose the system ([`SystemBasis::Chosen`]): the same.
+//! 2. The person chose the system ([`SystemBasis::Chosen`]), or confirmed it
+//!    for the folder the game is in ([`SystemBasis::ConfirmedFolder`]): the
+//!    same. A confirmed folder is the person's choice, never identity.
 //! 3. Only the folder (or another automatic hint) says so and the format is
 //!    shared: [`Outcome::NeedsConfirmation`]. The person may either press
 //!    "Try anyway" - a one-launch, in-memory trial ([`SystemBasis::Trial`])
@@ -44,6 +46,9 @@ pub(crate) enum SystemBasis {
     Verified,
     /// The person's own (saved) system choice.
     Chosen,
+    /// The person confirmed this system for every game in the folder this
+    /// game is in (`crate::confirmed_folders`). Their choice, never identity.
+    ConfirmedFolder,
     /// A one-launch "Try anyway" for a system the person picked on the
     /// Launch page. Held in memory only; nothing is saved.
     Trial,
@@ -127,6 +132,9 @@ pub(crate) fn warning_text_with_header(
         ),
         SystemBasis::Chosen => format!(
             "Game not identified: you chose {name} for this file, and EmuWiz could not confirm which game it is. It will still play; your choice is not catalogue (DAT) verification."
+        ),
+        SystemBasis::ConfirmedFolder => format!(
+            "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
         ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."
@@ -298,6 +306,19 @@ fn resolve_for(
     }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
         return Outcome::Allowed(identity, SystemBasis::Chosen);
+    }
+    // The library row says what the last scan saw. The folder must still be
+    // the one confirmed, on the same storage; otherwise the other checks
+    // decide, as for any game.
+    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+        match media_checks::confirmed(path, platform) {
+            Checked::Known(true) => {
+                return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);
+            }
+            Checked::Known(false) => {}
+            Checked::Checking => return Outcome::Checking,
+            Checked::Failed(reason) => return Outcome::NotChecked(reason),
+        }
     }
     if zx_tape
         || media == MediaSystemEvidence::Agrees
@@ -794,6 +815,105 @@ mod tests {
             resolve5(&chd, "Dreamcast", None, None, None),
             Outcome::NeedsConfirmation("Dreamcast")
         );
+    }
+
+    /// A system confirmed for the folder plays like the person's own choice,
+    /// is never called verified, and still loses to content naming another
+    /// system.
+    #[test]
+    fn a_folder_confirmed_system_plays_as_the_persons_choice_never_as_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let confirmed = Some(archivefs_core::CONFIRMED_FOLDER_SOURCE);
+        let chd = write(&dir, "The 7th Guest (Europe).chd", &[0u8; 4096]);
+        let zip = write(&dir, "Game (USA).zip", b"PK\x03\x04rest-of-archive");
+        let (_library, folder) =
+            confirmed_folder(&dir, &[("Philips CD-i", "cdi"), ("SNES", "snes")]);
+        let in_folder = |path: &Path, name: &str| {
+            let moved = folder.join(name);
+            std::fs::rename(path, &moved).unwrap();
+            moved
+        };
+        let chd = in_folder(&chd, "cdi/The 7th Guest (Europe).chd");
+        let zip = in_folder(&zip, "snes/Game (USA).zip");
+        assert_eq!(
+            allowed(&resolve5(&chd, "Philips CD-i", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        assert_eq!(
+            allowed(&resolve5(&zip, "SNES", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        assert!(matches!(
+            resolve5(
+                &chd,
+                "Philips CD-i",
+                confirmed,
+                Some(IdentityPlatform::PlayStation2),
+                None
+            ),
+            Outcome::Contradicted { .. }
+        ));
+        let text = warning_text("SNES", SystemBasis::ConfirmedFolder);
+        assert!(text.contains("you confirmed"), "{text}");
+        assert!(!text.to_lowercase().contains("verified by"), "{text}");
+    }
+
+    /// A library row still saying "confirmed folder" counts only while the
+    /// folder is the one confirmed, on the same storage: replaced, or another
+    /// drive at its path, the game needs its system again.
+    #[test]
+    fn a_confirmed_folder_replaced_since_the_scan_no_longer_lets_its_games_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let confirmed = Some(archivefs_core::CONFIRMED_FOLDER_SOURCE);
+        let (_library, folder) = confirmed_folder(&dir, &[("SNES", "snes")]);
+        let zip = folder.join("snes/Game (USA).zip");
+        std::fs::write(&zip, b"PK\x03\x04rest-of-archive").unwrap();
+        assert_eq!(
+            allowed(&resolve5(&zip, "SNES", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        // The row is unchanged; the folder is not the one confirmed.
+        let away = folder.join("snes-away");
+        std::fs::rename(folder.join("snes"), &away).unwrap();
+        std::fs::create_dir(folder.join("snes")).unwrap();
+        std::fs::copy(away.join("Game (USA).zip"), &zip).unwrap();
+        assert_eq!(
+            resolve5(&zip, "SNES", confirmed, None, None),
+            Outcome::NeedsConfirmation("SNES")
+        );
+        // Confirmed for another system: no permission for this one either.
+        let (_other, other) = confirmed_folder(&dir, &[("MegaDrive", "md")]);
+        let rom = other.join("md/Game (USA).zip");
+        std::fs::write(&rom, b"PK\x03\x04rest-of-archive").unwrap();
+        assert_eq!(
+            resolve5(&rom, "SNES", confirmed, None, None),
+            Outcome::NeedsConfirmation("SNES")
+        );
+        media_checks::use_confirmed_store(None);
+    }
+
+    /// A library in `dir` whose folders `<root>/<sub>` are confirmed for
+    /// their systems, with this thread's checks pointed at its store.
+    fn confirmed_folder(
+        dir: &tempfile::TempDir,
+        folders: &[(&str, &str)],
+    ) -> (archivefs_core::Database, std::path::PathBuf) {
+        let root = dir.path().join(format!("library-{}", folders[0].1));
+        let database_path = root.join("library.sqlite3");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut database = archivefs_core::Database::open_or_create(&database_path).unwrap();
+        let store = archivefs_core::confirmed_folders::store_path(&database_path);
+        let chosen: Vec<(std::path::PathBuf, String)> = folders
+            .iter()
+            .map(|(platform, sub)| {
+                let folder = root.join(sub);
+                std::fs::create_dir_all(&folder).unwrap();
+                (folder, platform.to_string())
+            })
+            .collect();
+        archivefs_core::confirmed_folders::confirm(&mut database, &store, &chosen).unwrap();
+        media_checks::use_confirmed_store(Some(store));
+        (database, root)
     }
 
     #[test]
