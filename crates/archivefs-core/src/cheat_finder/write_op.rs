@@ -24,8 +24,8 @@ use crate::cheat_finder::retroarch_stdin::link::{BATCH_TIMEOUT, Link};
 use crate::cheat_finder::retroarch_stdin::registrations::ErrorLog;
 use crate::cheat_finder::write::{
     ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, MachineFact, Order, Refusal,
-    SeriousFailure, SessionIdentity, SessionState, WriteGate, WriteKind, WriteLock, WriteRequest,
-    profile_content_header, profile_ram_fact,
+    SeriousFailure, SessionIdentity, SessionState, Span, WriteGate, WriteKind, WriteLock,
+    WriteRequest, game_boy_wram1_refusal, profile_content_header, profile_ram_fact,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
@@ -39,6 +39,10 @@ pub(crate) struct GateInputs<'a> {
     pub byte_order: Option<Order>,
     pub active: &'a [ActiveEntry],
     pub pause_confirmed: bool,
+    /// Game Boy: discovery measured work RAM bank 1 as its own descriptor
+    /// ([`crate::cheat_finder::write::game_boy_wram1_mapped`]); without it
+    /// 0xD000-0xDFFF is refused.
+    pub wram1: bool,
 }
 
 #[derive(Debug)]
@@ -89,6 +93,11 @@ pub(crate) fn write_once(
         return WriteOutcome::Refused(Refusal(format!(
             "the command channel is no longer trusted ({why}), so nothing is written"
         )));
+    }
+    // Bank 1 only with the measured map (owner 2026-12-03), before the gate.
+    let span = Span::of(request.address, request.value.width());
+    if let Some(why) = game_boy_wram1_refusal(inputs.profile_id, inputs.wram1, &span) {
+        return WriteOutcome::Refused(Refusal(why.into()));
     }
     let approved = {
         let gate = WriteGate {
