@@ -523,49 +523,40 @@ fn controls(
              Configuration File > \"Save Current Configuration\")",
         ));
     }
-    // Whoever made the file, it must send the saves to the copy.
-    let text = read(&target)?.unwrap_or_default();
-    match value(&text, SAVES) {
-        Some(set) if Path::new(&set) == home => {}
-        _ => {
-            return Err(saves_refused(&format!(
-                "{} does not send them to the game's private copy. EmuWiz leaves that file as it \
-                 is; remove it to let EmuWiz set it up again",
-                target.display()
-            )));
+    // What RetroArch will use: its own settings, then each override file
+    // over them in its order (the core's, the copy's folder's, the game's),
+    // the last that sets one winning. Every setting that decides where a
+    // save goes must leave it in the copy, whichever file sets it.
+    let layers = super::retroarch_overrides::override_layers(core_folder, core, started)
+        .map_err(|why| saves_refused(&format!("{why}. EmuWiz leaves it as it is")))?;
+    let in_use = |setting: &str| -> (Option<String>, Option<PathBuf>) {
+        let mut found = (settings.value(setting), None);
+        for (path, text) in &layers {
+            if let Some(set) = text.as_deref().and_then(|text| value(text, setting)) {
+                found = (Some(set), Some(path.clone()));
+            }
         }
-    }
-    // RetroArch reads settings for a game's name after its folder's, and
-    // they come first: one sending saves elsewhere would win.
-    let game = started
-        .file_stem()
-        .map(|stem| core_folder.join(format!("{}.cfg", stem.to_string_lossy())));
-    let for_name = match &game {
-        Some(game) => read(game)?,
-        None => None,
+        found
     };
-    if let (Some(game), Some(text)) = (&game, &for_name)
-        && value(text, SAVES).is_some_and(|set| Path::new(&set) != home)
-    {
+    let (folder, from) = in_use(SAVES);
+    if folder.as_deref().map(Path::new) != Some(home) {
+        let from = from.unwrap_or_else(|| target.clone());
         return Err(saves_refused(&format!(
-            "RetroArch's settings for games of this name, {}, send them elsewhere, and RetroArch \
-             reads those last. EmuWiz leaves that file as it is",
-            game.display()
+            "{} does not send them to the game's private copy, and RetroArch would use it. \
+             EmuWiz leaves that file as it is; remove it, or what in it sends the saves \
+             elsewhere, to let EmuWiz set it up again",
+            from.display()
         )));
     }
     // Where in the save folder: by core is in the copy, and read there; by
     // the game's folder or into it is not (each disk played by itself and a
     // set's list are in different folders, a list outside the copy).
     for (setting, called) in SAVES_ELSEWHERE {
-        let on = [for_name.as_deref(), Some(text.as_str())]
-            .into_iter()
-            .flatten()
-            .find_map(|text| value(text, setting))
-            .map_or_else(|| settings.on(setting, false), |set| set == "true");
-        if on {
+        if in_use(setting).0.as_deref() == Some("true") {
             return Err(saves_refused(&format!(
                 "RetroArch is set to {called}, which puts them outside the game's private copy. \
-                 Turn that off (Settings > Saving)"
+                 Turn that off (Settings > Saving), and in RetroArch's settings for this core or \
+                 game if they set it"
             )));
         }
     }
@@ -573,7 +564,9 @@ fn controls(
 }
 
 /// RetroArch settings that put a game's saves somewhere by its content's
-/// folder, and what RetroArch calls them.
+/// folder, and what RetroArch calls them. With [`SAVES`] these are all that
+/// decide where a core's save file goes (RetroArch 1.22
+/// `path_set_redirect`); sorting by core keeps it inside the folder.
 const SAVES_ELSEWHERE: [(&str, &str); 2] = [
     (
         "sort_savefiles_by_content_enable",
@@ -1263,7 +1256,10 @@ mod tests {
         fs::create_dir_all(named.parent().unwrap()).unwrap();
         fs::write(&named, "savefile_directory = \"/elsewhere\"\n").unwrap();
         let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
-        assert!(refused.contains("games of this name"), "{refused}");
+        assert!(
+            refused.contains("Side A.cfg does not send them"),
+            "{refused}"
+        );
         assert_eq!(
             fs::read_to_string(&named).unwrap(),
             "savefile_directory = \"/elsewhere\"\n"
@@ -1278,6 +1274,77 @@ mod tests {
             fs::read_to_string(player.cpc_file()).unwrap(),
             "video_scale = \"3\"\n"
         );
+    }
+
+    /// Codex P1 on #709 (and #695, #698, #700 before it): every setting that
+    /// decides where a CPC game's save goes, set in every file RetroArch
+    /// reads for it, in RetroArch's order (its settings, then the core's,
+    /// the copy's folder's and the game's override, the last winning).
+    #[test]
+    fn where_a_cpc_save_goes_is_decided_over_every_retroarch_settings_file() {
+        let elsewhere = "savefile_directory = \"/elsewhere\"\n";
+        let content_dir = "savefiles_in_content_dir = \"true\"\n";
+        let by_content = "sort_savefiles_by_content_enable = \"true\"\n";
+        // (layer, line, started): a save folder set before the copy's own
+        // file is overridden by it; anything after it, or moving saves by the
+        // content's folder anywhere, refuses.
+        let cases: [(&str, &str, bool); 12] = [
+            ("base", elsewhere, true),
+            ("core", elsewhere, true),
+            ("copy", elsewhere, false),
+            ("game", elsewhere, false),
+            ("base", content_dir, false),
+            ("core", content_dir, false),
+            ("copy", content_dir, false),
+            ("game", content_dir, false),
+            ("base", by_content, false),
+            ("core", by_content, false),
+            ("copy", by_content, false),
+            ("game", by_content, false),
+        ];
+        let layer = |player: &Player, layer: &str| match layer {
+            "core" => player.dir.path().join("config/cap32/cap32.cfg"),
+            "copy" => player.cpc_file(),
+            "game" => player.dir.path().join("config/cap32/Side A.cfg"),
+            _ => player.dir.path().join("retroarch.cfg"),
+        };
+        for (at, line, started) in cases {
+            let player = Player::new(CPC_NAMED);
+            player.launch_cpc("cpc", "cap32").unwrap();
+            let file = layer(&player, at);
+            let was = fs::read_to_string(&file).unwrap_or_default();
+            // Put first: within one file RetroArch keeps the first of a name.
+            fs::write(&file, format!("{line}{was}")).unwrap();
+            let launched = player.launch_cpc("cpc", "cap32");
+            assert_eq!(launched.is_ok(), started, "{at}: {line}{launched:?}");
+            if let Err(refused) = launched {
+                assert!(refused.contains("saves could not be kept"), "{refused}");
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), format!("{line}{was}"));
+        }
+        // Turned on early and off later: the later file wins, and it starts.
+        for setting in [content_dir, by_content] {
+            let off = setting.replace("true", "false");
+            for (on_at, off_at) in [("base", "core"), ("core", "copy"), ("copy", "game")] {
+                let player = Player::new(CPC_NAMED);
+                player.launch_cpc("cpc", "cap32").unwrap();
+                let on_file = layer(&player, on_at);
+                let was = fs::read_to_string(&on_file).unwrap_or_default();
+                fs::write(&on_file, format!("{setting}{was}")).unwrap();
+                let off_file = layer(&player, off_at);
+                let was = fs::read_to_string(&off_file).unwrap_or_default();
+                fs::write(&off_file, format!("{off}{was}")).unwrap();
+                let launched = player.launch_cpc("cpc", "cap32");
+                assert!(launched.is_ok(), "{on_at} on, {off_at} off: {launched:?}");
+            }
+        }
+        // A settings file RetroArch reads that cannot be read safely refuses.
+        let player = Player::new(CPC_NAMED);
+        player.launch_cpc("cpc", "cap32").unwrap();
+        let core = layer(&player, "core");
+        std::os::unix::fs::symlink(player.dir.path().join("elsewhere.cfg"), &core).unwrap();
+        let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+        assert!(refused.contains("could not be read safely"), "{refused}");
     }
 
     /// Codex P1 on #700: with saves sorted by the content's folder, or
