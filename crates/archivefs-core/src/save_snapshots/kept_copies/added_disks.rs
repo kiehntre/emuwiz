@@ -19,6 +19,7 @@ use super::{
 };
 use crate::game_identity_view::ViewDatMatch;
 use crate::launch::game_working_copy::{self, History, names_in_history};
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -180,6 +181,10 @@ pub struct AddedDisks {
     pub format_version: u32,
     pub game: PathBuf,
     pub unix_seconds: u64,
+    /// Order among adds: one more than any journal before it, given under
+    /// the turn lock. Undo and "unfinished" go by it, never by the name.
+    #[serde(default)]
+    pub sequence: u64,
     pub status: AddedStatus,
     /// The disks added, by name, and the SHA-256 each was read with.
     pub disks: Vec<(String, String)>,
@@ -282,6 +287,11 @@ pub(super) fn add_found_disks_with(
         format_version: 1,
         game: game.to_path_buf(),
         unix_seconds: now(),
+        sequence: all_journals(folders)
+            .iter()
+            .map(|added| added.sequence)
+            .max()
+            .map_or(1, |last| last + 1),
         status: AddedStatus::Started,
         disks: digests,
         before: listing(&kept)?,
@@ -322,7 +332,7 @@ pub(super) fn add_found_disks_with(
             let taken_back = made_by(&record).and_then(|(files, made_folders)| {
                 record.files = files;
                 record.made_folders = made_folders;
-                take_back(&record, false)
+                take_back(&record, false, observer, &|| {})
             });
             Err(match taken_back {
                 Ok(()) => format!("no disk was added: {why}. The copy is as it was"),
@@ -360,18 +370,26 @@ fn add_chosen(
 /// The newest add of disks to the game at `game`'s copy that Undo can take
 /// back, or that never finished.
 pub fn added_disks_to_undo(folders: &Folders, game: &Path) -> Option<AddedDisks> {
-    let earlier = names_in_history(game).unwrap_or_default();
-    newest(folders, game, &earlier)
+    newest(folders, game, &names_in_history)
 }
 
+/// The newest of the game's adds that never finished, looking at all of them,
+/// not only the newest add.
 fn unfinished(folders: &Folders, game: &Path, history: History) -> Option<AddedDisks> {
-    let earlier = history(game).unwrap_or_default();
-    newest(folders, game, &earlier).filter(|added| added.status == AddedStatus::Started)
+    games_adds(folders, game, history)
+        .into_iter()
+        .rfind(|added| added.status == AddedStatus::Started)
 }
 
-fn newest(folders: &Folders, game: &Path, earlier: &[PathBuf]) -> Option<AddedDisks> {
-    let mut found: Vec<AddedDisks> = std::fs::read_dir(journals(folders))
-        .ok()?
+fn newest(folders: &Folders, game: &Path, history: History) -> Option<AddedDisks> {
+    games_adds(folders, game, history).pop()
+}
+
+/// Every journal of an add, as read.
+fn all_journals(folders: &Folders) -> Vec<AddedDisks> {
+    std::fs::read_dir(journals(folders))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -379,17 +397,36 @@ fn newest(folders: &Folders, game: &Path, earlier: &[PathBuf]) -> Option<AddedDi
             added.journal = path;
             Some(added)
         })
+        .collect()
+}
+
+/// The game's adds not undone, oldest first by their sequence. An add is the
+/// game's when it was made from any of its disks: it was made to the
+/// private copy that holds them, whichever disk's page it was made from (or
+/// the game's own path or an earlier name of it).
+fn games_adds(folders: &Folders, game: &Path, history: History) -> Vec<AddedDisks> {
+    let earlier = history(game).unwrap_or_default();
+    let mut copy = kept_folders(folders, game, &earlier);
+    copy.extend(
+        game_working_copy::copy_folders(&folders.copies, game, history).unwrap_or_default(),
+    );
+    let mut found: Vec<AddedDisks> = all_journals(folders)
+        .into_iter()
         .filter(|added| {
             added.status != AddedStatus::Undone
-                && (added.game == game || earlier.contains(&added.game))
+                && (added.game == game
+                    || earlier.contains(&added.game)
+                    || added.folders.iter().any(|folder| copy.contains(folder)))
                 && added
                     .folders
                     .iter()
                     .all(|f| is_kept_folder(&folders.copies, f) || !f.exists())
         })
         .collect();
-    found.sort_by(|a, b| (a.unix_seconds, &a.journal).cmp(&(b.unix_seconds, &b.journal)));
-    found.pop()
+    found.sort_by(|a, b| {
+        (a.sequence, a.unix_seconds, &a.journal).cmp(&(b.sequence, b.unix_seconds, &b.journal))
+    });
+    found
 }
 
 /// Takes back what an add made, only while every file is as it was made.
@@ -398,6 +435,16 @@ pub fn undo_added_disks(
     folders: &Folders,
     added: &AddedDisks,
     observer: &dyn QuiescenceProvider,
+) -> Result<Vec<String>, String> {
+    undo_added_disks_with(folders, added, observer, &|| {})
+}
+
+/// `between`: run after every file is checked, before any is removed (tests).
+fn undo_added_disks_with(
+    folders: &Folders,
+    added: &AddedDisks,
+    observer: &dyn QuiescenceProvider,
+    between: &dyn Fn(),
 ) -> Result<Vec<String>, String> {
     let _turn = turn(folders)?;
     let mut fresh: AddedDisks = std::fs::read(&added.journal)
@@ -420,7 +467,7 @@ pub fn undo_added_disks(
         fresh.files = files;
         fresh.made_folders = made_folders;
     }
-    take_back(&fresh, checked)?;
+    take_back(&fresh, checked, observer, between)?;
     Ok(fresh.names())
 }
 
@@ -447,16 +494,47 @@ fn made_by(added: &AddedDisks) -> Result<(Vec<AddedFile>, Vec<PathBuf>), String>
 /// content), not only the same content. A file already gone counts as taken
 /// back, so an Undo that stopped part way (a crash, a later file that could
 /// not be removed) can be done again; every file still there is checked.
-fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
+///
+/// Each file still there is leased before it is checked and stays leased
+/// until it is removed: a program (the emulator) opening one to write in
+/// between breaks its lease, and what is left is then left as it is. The
+/// emulator is looked for under those leases too. A file that cannot be
+/// leased refuses, as the other private-copy steps do.
+fn take_back(
+    added: &AddedDisks,
+    checked: bool,
+    observer: &dyn QuiescenceProvider,
+    between: &dyn Fn(),
+) -> Result<(), String> {
     let gone = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    for file in added.files.iter().filter(|file| gone(&file.path)) {
+        finish_held(added, file)?;
+    }
+    let mut leased = Vec::new();
     for file in added.files.iter().filter(|file| !gone(&file.path)) {
+        let lease = match CardWriteLease::acquire(&file.path, None) {
+            CardLeaseAttempt::Held(lease) => lease,
+            CardLeaseAttempt::Writers => {
+                return Err(format!(
+                    "{} is open in another program. Close the emulator first. Nothing was \
+                     removed",
+                    file.path.display()
+                ));
+            }
+            CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
+                return Err(format!(
+                    "{} cannot be protected while it is taken back. Nothing was removed",
+                    file.path.display()
+                ));
+            }
+        };
+        let same_file = lease.inode() == Some((file.device, file.inode));
         let about = std::fs::symlink_metadata(&file.path).map_err(|e| {
             format!(
                 "{} cannot be checked ({e}). Nothing was removed",
                 file.path.display()
             )
         })?;
-        let same_file = about.dev() == file.device && about.ino() == file.inode;
         if !about.is_file()
             || (checked && !same_file)
             || sha256_of(&file.path).as_deref() != Some(file.sha256.as_str())
@@ -467,14 +545,42 @@ fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
                 file.path.display()
             ));
         }
+        leased.push((file, lease));
     }
-    for file in &added.files {
-        match std::fs::remove_file(&file.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{} could not be removed: {e}", file.path.display()));
+    if let Some((_, lease)) = leased.first() {
+        for folder in added.folders.iter().filter(|f| f.exists()) {
+            if observer.observe_under_card_lease(&binding(folder), lease)
+                != EmulatorQuiescence::Closed
+            {
+                return Err("close the emulator first. Nothing was removed".into());
             }
-            _ => {}
         }
+    }
+    let intact =
+        |leased: &[(&AddedFile, CardWriteLease)]| leased.iter().all(|(_, lease)| lease.intact());
+    if !intact(&leased) {
+        return Err(
+            "a disk being taken back was opened by another program. Close the \
+                    emulator first. Nothing was removed"
+                .into(),
+        );
+    }
+    between();
+    for (file, lease) in &leased {
+        // Every lease still unbroken right before each removal: anything
+        // opened since is left, with the rest, for another Undo.
+        if !intact(&leased) {
+            return Err(format!(
+                "a disk being taken back was opened by another program, so {} and what is \
+                 left were not removed. Close the emulator and Undo again",
+                file.path.display()
+            ));
+        }
+        remove_leased(added, file, lease)?;
+    }
+    drop(leased);
+    for folder in &added.folders {
+        let _ = std::fs::remove_dir(holding(added, folder));
     }
     let mut made = added.made_folders.clone();
     made.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
@@ -485,6 +591,128 @@ fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
     let mut done = added.clone();
     done.status = AddedStatus::Undone;
     write(&done)
+}
+
+/// The folder in `folder` (a kept folder of the add) that Undo moves a file
+/// into before removing it: on the same drive, named after the journal.
+fn holding(added: &AddedDisks, folder: &Path) -> PathBuf {
+    let journal = added
+        .journal
+        .file_stem()
+        .map_or_else(|| "undo".into(), |stem| stem.to_string_lossy());
+    folder.join(format!(".emuwiz-undo-{journal}"))
+}
+
+/// Removes the file `file` was checked as, never another file put at its
+/// path since: it is moved (never over anything) into the holding folder,
+/// and only what arrives there with the leased file's inode is removed.
+/// Anything else is moved back, or left in the holding folder if that
+/// cannot be done, and Undo stops; it can be done again.
+fn remove_leased(
+    added: &AddedDisks,
+    file: &AddedFile,
+    lease: &CardWriteLease,
+) -> Result<(), String> {
+    let folder = added
+        .folders
+        .iter()
+        .find(|folder| file.path.starts_with(folder))
+        .ok_or_else(|| format!("{} is not in the game's private copy", file.path.display()))?;
+    let hold = holding(added, folder);
+    match std::fs::create_dir(&hold) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("{} could not be made: {e}", hold.display()));
+        }
+        _ => {}
+    }
+    let about = std::fs::symlink_metadata(&hold).map_err(|e| e.to_string())?;
+    if !about.is_dir() || about.file_type().is_symlink() {
+        return Err(format!("{} is not a folder EmuWiz made", hold.display()));
+    }
+    let held = held_as(&hold, file);
+    match rename_noreplace(&file.path, &held) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "{} could not be taken back: {e}",
+                file.path.display()
+            ));
+        }
+        Ok(()) => {}
+    }
+    let arrived = std::fs::symlink_metadata(&held).map_err(|e| e.to_string())?;
+    let leased = lease.inode();
+    if arrived.is_file() && Some((arrived.dev(), arrived.ino())) == leased && lease.intact() {
+        return std::fs::remove_file(&held)
+            .map_err(|e| format!("{} could not be removed: {e}", file.path.display()));
+    }
+    // Not the file that was checked: put back as it was.
+    let back = rename_noreplace(&held, &file.path);
+    Err(match back {
+        Ok(()) => format!(
+            "{} was replaced after it was checked. It is left as it is; Undo again",
+            file.path.display()
+        ),
+        Err(e) => format!(
+            "{} was replaced after it was checked and could not be put back ({e}); it is in {}",
+            file.path.display(),
+            hold.display()
+        ),
+    })
+}
+
+/// Where `file` is put in the holding folder `hold`.
+fn held_as(hold: &Path, file: &AddedFile) -> PathBuf {
+    let name = file
+        .path
+        .file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy());
+    hold.join(format!("{}-{name}", file.inode))
+}
+
+/// A file an Undo that stopped had already moved into its holding folder,
+/// still the one it checked (inode and content): removed now.
+fn finish_held(added: &AddedDisks, file: &AddedFile) -> Result<(), String> {
+    let Some(folder) = added.folders.iter().find(|f| file.path.starts_with(f)) else {
+        return Ok(());
+    };
+    let held = held_as(&holding(added, folder), file);
+    let Ok(about) = std::fs::symlink_metadata(&held) else {
+        return Ok(());
+    };
+    if about.is_file()
+        && (about.dev(), about.ino()) == (file.device, file.inode)
+        && sha256_of(&held).as_deref() == Some(file.sha256.as_str())
+    {
+        std::fs::remove_file(&held)
+            .map_err(|e| format!("{} could not be removed: {e}", held.display()))?;
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to`, never over something already at `to`.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in name"))
+    };
+    let (from, to) = (name(from)?, name(to)?);
+    // SAFETY: both are valid NUL-terminated paths; RENAME_NOREPLACE makes
+    // the kernel refuse (EEXIST) rather than replace a file at `to`.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The files and folders in `folders` now that were not there before.
