@@ -43,7 +43,7 @@ pub struct SourceRootBinding {
 impl SourceRootBinding {
     /// The same filesystem and folder. A disk's device number may change with a
     /// restart; its own identity does not.
-    fn same_storage(&self, other: &Self) -> bool {
+    pub(crate) fn same_storage(&self, other: &Self) -> bool {
         self == other
             || (self.filesystem_id.iter().any(|byte| *byte != 0)
                 && (self.inode, self.filesystem_type, &self.filesystem_id)

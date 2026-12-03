@@ -72,6 +72,11 @@ struct Kept {
     /// copy's folder alone. What is changed in RetroArch afterwards is not
     /// set back.
     options: BTreeMap<String, BTreeMap<String, String>>,
+    /// The game's own RetroArch options file, found at the last launch:
+    /// RetroArch then reads no other, so nothing chosen here applies. Only
+    /// ever read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_options: Option<PathBuf>,
 }
 
 impl Kept {
@@ -143,6 +148,31 @@ pub struct Play {
     pub changing_disks: Option<&'static str>,
     /// What was made for it in RetroArch's folders.
     pub made: Vec<(PathBuf, FileState)>,
+    /// The game's own RetroArch options, which come before what is chosen
+    /// here, as they were when it was last played and are still there.
+    pub game_options: Option<GameOptions>,
+}
+
+/// A game's own RetroArch options file and what it sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameOptions {
+    pub path: PathBuf,
+    /// Its screen, if it sets one: the 80-column one or not.
+    pub columns_80: Option<bool>,
+    /// Its joystick port, if it sets one.
+    pub port: Option<u8>,
+}
+
+impl GameOptions {
+    /// What `path` sets, if it is there.
+    fn read(path: &Path) -> Option<Self> {
+        let text = read(path).ok().flatten()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            columns_80: value(&text, SCREEN).map(|screen| screen == screen_name(true)),
+            port: value(&text, PORT).and_then(|port| port.parse().ok()),
+        })
+    }
 }
 
 impl Play {
@@ -260,6 +290,7 @@ impl Store {
             known: verified(&self.digest).map(|game| (game.name, game.choice)),
             changing_disks: verified(&self.digest).map(|game| game.changing_disks),
             made,
+            game_options: kept.game_options.as_deref().and_then(GameOptions::read),
         })
     }
 
@@ -478,13 +509,31 @@ fn controls(
     // Whoever made the file, it must send the saves to the copy.
     let text = read(&target)?.unwrap_or_default();
     match value(&text, SAVES) {
-        Some(set) if Path::new(&set) == home => Ok(()),
-        _ => Err(saves_refused(&format!(
-            "{} does not send them to the game's private copy. EmuWiz leaves that file as it \
-             is; remove it to let EmuWiz set it up again",
-            target.display()
-        ))),
+        Some(set) if Path::new(&set) == home => {}
+        _ => {
+            return Err(saves_refused(&format!(
+                "{} does not send them to the game's private copy. EmuWiz leaves that file as it \
+                 is; remove it to let EmuWiz set it up again",
+                target.display()
+            )));
+        }
     }
+    // RetroArch reads settings for a game's name after its folder's, and
+    // they come first: one sending saves elsewhere would win.
+    let game = started
+        .file_stem()
+        .map(|stem| core_folder.join(format!("{}.cfg", stem.to_string_lossy())));
+    if let Some(game) = game
+        && let Some(text) = read(&game)?
+        && value(&text, SAVES).is_some_and(|set| Path::new(&set) != home)
+    {
+        return Err(saves_refused(&format!(
+            "RetroArch's settings for games of this name, {}, send them elsewhere, and RetroArch \
+             reads those last. EmuWiz leaves that file as it is",
+            game.display()
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,10 +759,12 @@ fn options(
         }
     }
     // The game's own options come first, and RetroArch then reads no other:
-    // they are the player's, so nothing is set beside them.
-    if let Some(own) = settings.game_options(core, started)?
-        && std::fs::symlink_metadata(&own).is_ok()
-    {
+    // they are the player's, so nothing is set beside them, and the game's
+    // page says so.
+    kept.game_options = settings
+        .game_options(core, started)?
+        .filter(|own| std::fs::symlink_metadata(own).is_ok());
+    if kept.game_options.is_some() {
         set.clear();
     }
     if set.is_empty() && back.is_empty() {
@@ -1156,6 +1207,18 @@ mod tests {
             assert!(!player.cpc_file().exists(), "{settings}");
             player.unchanged(settings);
         }
+        // Settings for every game of this name sending saves elsewhere win
+        // over the copy's: refused, and left as they are.
+        let player = Player::new(CPC_NAMED);
+        let named = player.dir.path().join("config/cap32/Side A.cfg");
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        fs::write(&named, "savefile_directory = \"/elsewhere\"\n").unwrap();
+        let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+        assert!(refused.contains("games of this name"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(&named).unwrap(),
+            "savefile_directory = \"/elsewhere\"\n"
+        );
         // A file that is not EmuWiz's is left as it is, and refuses.
         let player = Player::new(CPC_NAMED);
         fs::create_dir_all(player.cpc_file().parent().unwrap()).unwrap();
@@ -1293,6 +1356,42 @@ mod tests {
         fs::remove_file(&own).unwrap();
         player.launch("other").unwrap();
         assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "1");
+        player.unchanged(FULL);
+    }
+
+    #[test]
+    fn a_games_own_options_are_shown_with_what_they_set_and_never_changed() {
+        let player = Player::new(FULL);
+        let own = player.dir.path().join("config/VICE x128/Game.opt");
+        let text = format!("{OPTIONS}{PORT} = \"1\"\n").replace("VICII", "VDC");
+        fs::write(&own, &text).unwrap();
+        // Not known before the game is played.
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        player.choose(
+            "other",
+            Choice {
+                port: Some(2),
+                columns_80: Some(false),
+                ..Choice::default()
+            },
+        );
+        player.launch("other").unwrap();
+        let shown = player.store("other").play().unwrap().game_options;
+        assert_eq!(
+            shown,
+            Some(GameOptions {
+                path: own.clone(),
+                columns_80: Some(true),
+                port: Some(1),
+            })
+        );
+        assert_eq!(fs::read_to_string(&own).unwrap(), text);
+        // Removed in RetroArch: no longer shown, and the choice is set.
+        fs::remove_file(&own).unwrap();
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        player.launch("other").unwrap();
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "2");
         player.unchanged(FULL);
     }
 
