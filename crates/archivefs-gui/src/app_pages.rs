@@ -282,12 +282,20 @@ pub(crate) fn show_pages(
                     }
                 }
                 let focused_archive = app.archive_context.focused.clone();
-                let metadata_is_stale = app
-                    .artwork_media
-                    .selected_game_metadata
-                    .as_ref()
-                    .map(|(path, _)| path)
-                    != focused_archive.as_ref();
+                // A library refresh can change the answer for the same game
+                // (it was verified since), so it asks again; the earlier
+                // answer stays drawn until the new one arrives.
+                let library_refreshed =
+                    app.artwork_media.game_metadata_library != app.snapshot_generation;
+                let metadata_is_stale = crate::game_metadata::needs_lookup(
+                    app.artwork_media
+                        .selected_game_metadata
+                        .as_ref()
+                        .map(|(path, _)| path),
+                    focused_archive.as_ref(),
+                    library_refreshed,
+                );
+                let mut request_queued = false;
                 if metadata_is_stale
                     && let Some(path) = focused_archive.as_ref()
                     && app.artwork_media.game_metadata_worker_allowed
@@ -295,7 +303,12 @@ pub(crate) fn show_pages(
                     let worker = app.artwork_media.game_metadata_worker.get_or_insert_with(|| {
                         crate::game_metadata::GameMetadataWorker::start(ui.ctx().clone())
                     });
-                    worker.request(path);
+                    request_queued = worker.request(path);
+                }
+                // The refresh stays pending until a lookup is queued after
+                // it, so an answer already in flight never stands for it.
+                if crate::game_metadata::refresh_settled(library_refreshed, request_queued) {
+                    app.artwork_media.game_metadata_library = app.snapshot_generation;
                 }
                 let game_metadata = app
                     .artwork_media

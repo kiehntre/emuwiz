@@ -8,6 +8,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
+mod auto_identify;
 mod backend;
 mod bezel;
 mod bezel_history;
@@ -20,6 +21,7 @@ mod cheat_finder_page;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
+mod confirmed_folders_page;
 #[cfg(test)]
 mod dat_exact_tests;
 mod database_recovery;
@@ -49,6 +51,9 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
+mod hex_view;
+mod hex_workshop;
+mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_retroarch_cheats;
@@ -117,6 +122,8 @@ mod r2_rename;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod computer_play;
+mod kept_copies;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -460,6 +467,7 @@ pub(super) struct App {
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    auto_identify: auto_identify::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
     notice: Option<Notice>,
@@ -559,6 +567,7 @@ pub(super) struct App {
     equiv: equivalent_duplicates::EquivalentState,
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
+    folder_systems: confirmed_folders_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
@@ -620,6 +629,7 @@ impl App {
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            auto_identify: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
             notice: None,
@@ -708,6 +718,7 @@ impl App {
             equiv: Default::default(),
             storage: Default::default(),
             reconcile: Default::default(),
+            folder_systems: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
@@ -955,6 +966,14 @@ impl App {
             });
             return;
         }
+        // So does adding or taking out a homebrew game.
+        if scan && self.tools.homebrew_browser.changing_library() {
+            self.notice = Some(Notice {
+                message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
+            });
+            return;
+        }
         // So does a Sources-page action on the embedded native app (Night Watch S06-04).
         if scan && self.native_catalogue_writer_busy() {
             self.notice = Some(Notice {
@@ -1015,6 +1034,7 @@ impl App {
         &mut self,
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
     ) {
         let generation = self.saves_states.generation;
         let id = self.activity.queue(
@@ -1028,6 +1048,7 @@ impl App {
             Command::SaveSnapshotHistory {
                 root,
                 targets,
+                game_content,
                 generation,
             },
         ) {
@@ -1354,6 +1375,7 @@ impl App {
             ),
             welcome_dismissed: self.welcome_dismissed,
             beginner_hints_enabled: self.beginner_hints_enabled,
+            auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -1368,6 +1390,7 @@ impl App {
     fn restore_preferences(&mut self, mut preferences: Preferences) {
         self.welcome_dismissed = preferences.welcome_dismissed;
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
+        self.auto_identify.enabled = preferences.auto_identify;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();
@@ -2190,6 +2213,7 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        kept_copies::poll(self);
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
@@ -2506,6 +2530,13 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::FolderSystems(found) => {
+                                    let note = found.note.clone().unwrap_or_else(|| {
+                                        "Read the folder systems. Nothing was changed.".into()
+                                    });
+                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    self.finish_folder_systems(Ok(found));
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -2532,6 +2563,9 @@ impl App {
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
+                            }
+                            if self.folder_systems.job == Some(id) {
+                                self.finish_folder_systems(Err(error.clone()));
                             }
                             if was_load_job {
                                 self.library_load_failed(&error);
@@ -2872,6 +2906,7 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        self.poll_auto_identify(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
@@ -2890,10 +2925,18 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reload_library = true;
         }
+        if self.load_job.is_none() && self.auto_identify.take_saved() {
+            reload_library = true;
+        }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
             reload_library = true;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
+            reload_library = true;
+        }
+        // Whatever page is open, so a finished download reaches the library.
+        self.tools.homebrew_browser.poll();
+        if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
             reload_library = true;
         }
         #[cfg(target_os = "linux")]

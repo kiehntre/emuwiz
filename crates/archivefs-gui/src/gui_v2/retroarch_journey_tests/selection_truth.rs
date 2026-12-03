@@ -85,6 +85,38 @@ pub(super) fn run(blue: &mut Blue, fixture: &VerifiedGameFixture, root: &Path, s
                 assert!(!blue.shown(PLAY), "{:?}", blue.last);
                 assert!(!ready_badge(blue), "{:?}", blue.last);
             }
+            // The periodic recheck then finds RetroArch's settings but no
+            // program. Brought forward and waited for by its result, so the
+            // answer never depends on where the 2 s tick fell.
+            blue.app
+                .native_workflows
+                .as_mut()
+                .unwrap()
+                .app
+                .emulator_readiness
+                .retroarch_revalidated_at = None;
+            blue.wait_until(
+                |b| {
+                    b.discovered_executables().is_empty()
+                        && matches!(
+                            b.app
+                                .native_workflows
+                                .as_ref()
+                                .unwrap()
+                                .app
+                                .emulator_readiness
+                                .retroarch_profiles,
+                            RetroArchProfilesState::Ready(_)
+                        )
+                },
+                30,
+            );
+            for _ in 0..5 {
+                assert!(!blue.shown(PLAY), "{:?}", blue.last);
+                assert!(!ready_badge(blue), "{:?}", blue.last);
+                std::thread::sleep(Duration::from_millis(100));
+                blue.paint();
+            }
             let reason = bezel_request(blue, fixture).expect_err("bezel Apply is refused");
             for blame in GAME_FORMAT_BLAME {
                 assert!(!reason.contains(blame), "{reason}");

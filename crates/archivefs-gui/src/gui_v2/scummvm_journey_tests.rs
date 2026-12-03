@@ -173,7 +173,20 @@ fn child_entry() {
         // not detour through the Launch page; the optional trainer profile
         // stays reachable from the Launch page.
         let mut blue = Blue::open(&folder, Route::Game(9));
-        blue.wait_until(|b| b.shown("Play"), 45);
+        // Play is shown switched off while the checks run, and can be
+        // painted before the launch plan is built; the guard below needs the
+        // plan, so wait for both.
+        blue.wait_until(
+            |b| {
+                b.shown("Play")
+                    && b.plan_loaded()
+                    && b.app
+                        .native_workflows
+                        .as_ref()
+                        .is_some_and(|w| w.play_offered(9))
+            },
+            45,
+        );
         blue.guard_executable(&root);
         blue.click("Play");
         assert_ne!(
@@ -376,6 +389,13 @@ impl Blue {
 
     fn saw(&self, needle: &str) -> bool {
         self.seen.iter().any(|s| s.contains(needle))
+    }
+
+    fn plan_loaded(&self) -> bool {
+        self.app
+            .native_workflows
+            .as_ref()
+            .is_some_and(|w| w.launch_plan_for_diagnosis() != "EvidenceNotLoaded")
     }
 
     fn wait_until(&mut self, done: impl Fn(&Self) -> bool, seconds: u64) {

@@ -25,6 +25,12 @@
 //! write is the installer's own replace path (exact backup, atomic
 //! exchange, journal, hash re-check). RetroArch rewrites the file when it
 //! closes (measured), so it is read in RetroArch's layout too.
+//!
+//! Stage A (2026-12-01): the CORE_RAM machines too ([`RULES`]). Measured with
+//! RetroArch 1.21.0 and self-made games, all seven rows: the folder is the
+//! core's own library name, and a handler-1 address is RetroArch's offset of
+//! the byte ([`core_ram::Binding::wire`]). A cheat is exported only for the
+//! exact core file it was verified on, which is the measured one.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -32,6 +38,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::cheat_store::{KIND_FREEZE, KIND_SET_ONCE, SavedCheat, Stage};
+use super::core_ram::{self, ContentRule};
 use super::write::write_allowlist;
 use crate::emulator_environment::{EncodedPath, HostReadOnlyFilesystem};
 use crate::patch_manager::{
@@ -42,7 +49,7 @@ use crate::patch_manager::{
     execute_cheat_install_run, parse_cht_bytes,
 };
 
-/// The only profile exported for now.
+/// The original Game Boy on gambatte.
 pub const GAME_BOY_PROFILE: &str = "game-boy-gambatte";
 /// RetroArch's per-core cheat folder for gambatte (its library name),
 /// measured to be loaded by itself.
@@ -52,6 +59,160 @@ pub const GAMBATTE_CORE_STEM: &str = "gambatte";
 /// Handler-1 addresses on gambatte count from here (measured).
 pub const GAME_BOY_CHEAT_BASE: u32 = 0xC000;
 
+/// One machine whose cheats can be exported.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExportRule {
+    pub profile: &'static str,
+    /// RetroArch's per-core cheat folder (the core's library name, measured).
+    pub folder: &'static str,
+    /// RetroArch's core file stem, without `_libretro`.
+    pub core_stem: &'static str,
+    platform: &'static str,
+    emulator: &'static str,
+}
+
+const fn rule(
+    profile: &'static str,
+    folder: &'static str,
+    core_stem: &'static str,
+    platform: &'static str,
+    emulator: &'static str,
+) -> ExportRule {
+    ExportRule {
+        profile,
+        folder,
+        core_stem,
+        platform,
+        emulator,
+    }
+}
+
+/// Every machine whose cheats can be exported (all measured).
+pub const RULES: &[ExportRule] = &[
+    rule(
+        GAME_BOY_PROFILE,
+        GAMBATTE_CHEAT_FOLDER,
+        GAMBATTE_CORE_STEM,
+        "gb",
+        "retroarch-gambatte",
+    ),
+    rule(
+        "mega-drive-genesis-plus-gx",
+        "Genesis Plus GX",
+        "genesis_plus_gx",
+        "megadrive",
+        "retroarch-genesis-plus-gx",
+    ),
+    rule(
+        "mega-drive-picodrive",
+        "PicoDrive",
+        "picodrive",
+        "megadrive",
+        "retroarch-picodrive",
+    ),
+    rule(
+        "snes-snes9x",
+        "Snes9x",
+        "snes9x",
+        "snes",
+        "retroarch-snes9x",
+    ),
+    rule(
+        "pc-engine-mednafen-pce",
+        "Beetle PCE",
+        "mednafen_pce",
+        "pcengine",
+        "retroarch-mednafen-pce",
+    ),
+    rule(
+        "pc-engine-mednafen-pce-fast",
+        "Mednafen PCE Fast",
+        "mednafen_pce_fast",
+        "pcengine",
+        "retroarch-mednafen-pce-fast",
+    ),
+    rule(
+        "master-system-genesis-plus-gx",
+        "Genesis Plus GX",
+        "genesis_plus_gx",
+        "mastersystem",
+        "retroarch-genesis-plus-gx",
+    ),
+    rule(
+        "game-gear-genesis-plus-gx",
+        "Genesis Plus GX",
+        "genesis_plus_gx",
+        "gamegear",
+        "retroarch-genesis-plus-gx",
+    ),
+    // CALIBURN 2026-12-02, RetroArch 1.21.0: entries measured held in Super
+    // Mario 64 (runs cht-n64a/b: 16- and 32-bit, both byte orders) and New
+    // Super Mario Bros. (cht-nds*: byte and 32-bit).
+    rule(
+        "nintendo-64-parallel-n64",
+        "ParaLLEl N64",
+        "parallel_n64",
+        "n64",
+        "retroarch-parallel-n64",
+    ),
+    rule(
+        "nintendo-ds-melonds",
+        "melonDS",
+        "melonds",
+        "nds",
+        "retroarch-melonds",
+    ),
+];
+
+/// The export rule of a profile; `None`: its cheats are not exported.
+pub fn rule_for(profile: &str) -> Option<&'static ExportRule> {
+    RULES.iter().find(|r| r.profile == profile)
+}
+
+impl ExportRule {
+    /// A handler-1 address, or `None` outside the machine's writable memory.
+    fn cht_address(&self, address: u32) -> Option<u32> {
+        let inside = write_allowlist(self.profile)
+            .iter()
+            .any(|s| s.start <= address && u64::from(address) < s.end);
+        if !inside {
+            return None;
+        }
+        match core_ram::binding(self.profile) {
+            Some(b) => b.wire(u64::from(address)),
+            None => address.checked_sub(GAME_BOY_CHEAT_BASE),
+        }
+    }
+
+    /// The game file is one whose cheats may be exported: what may be changed
+    /// here ([`ContentRule`]; the Game Boy rule needs only the header).
+    pub fn allows(&self, content: &Path) -> bool {
+        use std::io::Read;
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let rule: Option<ContentRule> = core_ram::binding(self.profile).map(|b| b.content);
+        // N64 and DS cartridges (up to 64 and 512 MiB) are judged by their
+        // header and real size; the whole image is never read (Codex, #633).
+        if let Some((rule, need)) = rule.and_then(|r| Some((r, r.header_len()?))) {
+            let mut header = Vec::new();
+            return std::fs::File::open(content)
+                .and_then(|f| {
+                    let size = f.metadata()?.len();
+                    f.take(need as u64).read_to_end(&mut header)?;
+                    Ok(size)
+                })
+                .is_ok_and(|size| rule.allows_header(&header, size));
+        }
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(content)
+            .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+            .is_ok();
+        read && match rule {
+            Some(rule) => bytes.len() as u64 <= LIMIT && rule.allows(content, &bytes),
+            None => super::write::content_is_original_game_boy(&bytes),
+        }
+    }
+}
+
 /// How the install records name these exports (History & Undo).
 pub const CATALOGUE_SOURCE: &str = "emuwiz-cheat-finder";
 
@@ -60,18 +221,20 @@ pub const SET_ONCE_REASON: &str = "it changes the value once. RetroArch's cheat 
      \"once\": a RetroArch cheat writes its value every frame while it is on, so it would \
      become a freeze that was never tested. It stays usable here in EmuWiz";
 
-/// Where RetroArch keeps cheat files and which gambatte it loads.
+/// Where RetroArch keeps cheat files and which core it loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetroArchTarget {
     /// The profile's `cheat_database_path`.
     pub cheat_root: PathBuf,
-    /// RetroArch's own gambatte core file, when found.
+    /// RetroArch's own core file for the machine, when found.
     pub core_file: Option<PathBuf>,
+    /// The machine.
+    pub rule: &'static ExportRule,
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
 /// the RetroArch cheat setup); refused when there is none or more than one.
-pub fn discover_target() -> Result<RetroArchTarget, String> {
+pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     use crate::patch_manager::{
         discover_retroarch_cheat_setup_profiles, resolve_retroarch_cheat_setup_profile,
@@ -96,12 +259,13 @@ pub fn discover_target() -> Result<RetroArchTarget, String> {
         .environment
         .profiles
         .get(index)
-        .and_then(|p| p.cores.iter().find(|c| c.core_stem == GAMBATTE_CORE_STEM))
+        .and_then(|p| p.cores.iter().find(|c| c.core_stem == rule.core_stem))
         .filter(|c| !c.full_path.lossy)
         .map(|c| PathBuf::from(&c.full_path.display));
     Ok(RetroArchTarget {
         cheat_root: PathBuf::from(&root.display),
         core_file,
+        rule,
     })
 }
 
@@ -112,30 +276,116 @@ pub struct Chosen {
     pub left_out: Vec<(SavedCheat, String)>,
 }
 
-/// Picks the cheats a RetroArch file may hold: Game Boy, verified freeze,
-/// one byte in fixed work RAM, verified for RetroArch's own gambatte build
-/// (`target_core`, its SHA-256). Order is kept.
-pub fn choose(cheats: &[SavedCheat], target_core: Option<&str>) -> Chosen {
+/// One RetroArch handler-1 entry ("set to value", written every frame
+/// while on): RetroArch's offset, its size code (3/4/5 = 8/16/32-bit), its
+/// byte order and the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChtWrite {
+    pub address: u32,
+    pub size: u8,
+    pub big_endian: bool,
+    pub value: u32,
+}
+
+/// CALIBURN: the handler-1 entries of saved cheat `c`, one per change, or
+/// why it cannot be written. A one-byte change is exactly what it always
+/// was. A 16- or 32-bit change is placed by the gate's own run logic
+/// ([`core_ram::RamMap::write_bytes`] over the binding's measured rows): one
+/// aligned run of RetroArch offsets, in the value's order or exactly
+/// reversed, so RetroArch writes the same bytes the finder verified (on the
+/// N64, a big-endian 16-bit value becomes a little-endian entry at the
+/// swapped offset). A run that is not one plain run is refused, never split.
+pub fn cht_writes(rule: &ExportRule, c: &SavedCheat) -> Result<Vec<ChtWrite>, String> {
+    place(rule, c, WIDE_MEASURED.contains(&rule.profile))
+}
+
+/// Machines where RetroArch's own 16- and 32-bit handler-1 entries were
+/// measured to write the bytes the finder verified (RetroArch 1.21.0). A
+/// wider value is offered for no other machine.
+pub const WIDE_MEASURED: &[&str] = &["nintendo-64-parallel-n64", "nintendo-ds-melonds"];
+
+fn place(rule: &ExportRule, c: &SavedCheat, wide_ok: bool) -> Result<Vec<ChtWrite>, String> {
+    let max = super::write::profile_max_width(rule.profile);
+    let map = core_ram::binding(rule.profile)
+        .map(|b| core_ram::RamMap::verify(b, b.rows, b.rows.len() as u64));
+    let mut out = Vec::new();
+    for o in c.ops() {
+        let value = super::workshop::stored_value(&o.ty, o.value)
+            .ok_or_else(|| format!("its type {} is not known", o.ty))?;
+        let width = value.width();
+        if width > max {
+            return Err("a value in it is wider than this machine changes".into());
+        }
+        if width == 1 {
+            let address = rule
+                .cht_address(o.address)
+                .ok_or("its place is outside the work RAM that can be changed")?;
+            out.push(ChtWrite {
+                address,
+                size: 3,
+                big_endian: false,
+                value: o.value,
+            });
+            continue;
+        }
+        if !wide_ok {
+            return Err(
+                "RetroArch's cheat file is not measured yet for values wider than a byte on \
+                 this machine"
+                    .into(),
+            );
+        }
+        // Every byte must be writable, as for a one-byte change.
+        if (0..width).any(|i| rule.cht_address(o.address + i).is_none()) {
+            return Err("its place is outside the work RAM that can be changed".into());
+        }
+        let map = match &map {
+            Some(Ok(m)) => m,
+            _ => return Err("a value wider than a byte is not offered for this machine".into()),
+        };
+        let run = map
+            .write_bytes(o.address, &value.bytes())
+            .map_err(|r| r.0)?;
+        let n = width as usize;
+        let wire = run.wire_bytes();
+        let little = &o.value.to_le_bytes()[..n];
+        let big = &o.value.to_be_bytes()[4 - n..];
+        let big_endian = if wire == little {
+            false
+        } else if wire == big {
+            true
+        } else {
+            return Err("its bytes are not one plain run in RetroArch's memory".into());
+        };
+        out.push(ChtWrite {
+            address: run.offset(),
+            size: if n == 2 { 4 } else { 5 },
+            big_endian,
+            value: o.value,
+        });
+    }
+    Ok(out)
+}
+
+/// Picks the cheats a RetroArch file may hold: this machine's, verified
+/// freeze, every change in writable work RAM ([`cht_writes`]), verified for
+/// RetroArch's own core (`target_core`, its SHA-256). Order is kept.
+pub fn choose(rule: &ExportRule, cheats: &[SavedCheat], target_core: Option<&str>) -> Chosen {
     let mut chosen = Chosen::default();
     for c in cheats {
-        let why = if c.profile != GAME_BOY_PROFILE {
-            Some("it is not for the original Game Boy (gambatte)".to_string())
+        let why = if c.profile != rule.profile {
+            Some("it was made with another machine or core".to_string())
         } else if c.kind == KIND_SET_ONCE {
             Some(SET_ONCE_REASON.to_string())
         } else if c.kind != KIND_FREEZE {
             Some("its kind is not known".to_string())
         } else if c.stage != Stage::BehaviourVerified {
             Some("it is not verified here yet (try it, then answer)".to_string())
-        } else if c.ty != "u8" || c.value > 0xff {
-            Some("it is not a single byte".to_string())
-        } else if !write_allowlist(GAME_BOY_PROFILE)
-            .iter()
-            .any(|s| s.start <= c.address && u64::from(c.address) < s.end)
-        {
-            Some("its place is outside fixed work RAM (c000-cfff)".to_string())
+        } else if let Err(why) = cht_writes(rule, c) {
+            Some(why)
         } else if !c.verified_for(target_core) {
             Some(
-                "it was verified on a different emulator version than RetroArch's Gambatte core"
+                "it was verified on a different emulator version than RetroArch's own core"
                     .to_string(),
             )
         } else {
@@ -149,12 +399,29 @@ pub fn choose(cheats: &[SavedCheat], target_core: Option<&str>) -> Chosen {
     chosen
 }
 
-/// The `.cht` text: handler 1, set to value, one byte, every cheat turned
-/// off.
-pub fn render_cht(cheats: &[SavedCheat]) -> String {
-    let mut out = format!("cheats = {}\n\n", cheats.len());
-    for (i, c) in cheats.iter().enumerate() {
-        out.push_str(&render_entry(i, c));
+/// The `.cht` text: handler 1, set to value, every entry turned off. A
+/// cheat of several changes is one entry per change, named `name (1/2)`,
+/// ...; they are meant to be turned on and off together. Only chosen
+/// cheats are rendered ([`choose`]), so every one has its entries.
+pub fn render_cht(rule: &ExportRule, cheats: &[SavedCheat]) -> String {
+    let entries: Vec<(String, ChtWrite)> = cheats
+        .iter()
+        .flat_map(|c| {
+            let writes = cht_writes(rule, c).unwrap_or_default();
+            let n = writes.len();
+            writes.into_iter().enumerate().map(move |(i, w)| {
+                let name = if n == 1 {
+                    description(c)
+                } else {
+                    format!("{} ({}/{n})", description(c), i + 1)
+                };
+                (name, w)
+            })
+        })
+        .collect();
+    let mut out = format!("cheats = {}\n\n", entries.len());
+    for (i, (name, w)) in entries.iter().enumerate() {
+        out.push_str(&entry_text(i, name, w));
         out.push('\n');
     }
     out
@@ -168,19 +435,32 @@ fn description(c: &SavedCheat) -> String {
         .collect()
 }
 
-/// One cheat's lines at index `i`, turned off.
-fn render_entry(i: usize, c: &SavedCheat) -> String {
+/// One single-byte cheat's lines at index `i`, turned off (the update path
+/// adds only these).
+fn render_entry(rule: &ExportRule, i: usize, c: &SavedCheat) -> String {
+    let w = ChtWrite {
+        // Chosen cheats have one; a cheat without is off and out of reach.
+        address: rule.cht_address(c.address).unwrap_or(u32::MAX),
+        size: 3,
+        big_endian: false,
+        value: c.value,
+    };
+    entry_text(i, &description(c), &w)
+}
+
+/// One entry's lines at index `i`, turned off.
+fn entry_text(i: usize, name: &str, w: &ChtWrite) -> String {
     let rows: [(&str, String); 20] = [
-        ("desc", description(c)),
+        ("desc", name.to_string()),
         ("code", String::new()),
         ("enable", "false".into()),
         ("handler", "1".into()),
-        ("memory_search_size", "3".into()),
+        ("memory_search_size", w.size.to_string()),
         ("cheat_type", "1".into()),
-        ("value", c.value.to_string()),
-        ("address", (c.address - GAME_BOY_CHEAT_BASE).to_string()),
+        ("value", w.value.to_string()),
+        ("address", w.address.to_string()),
         ("address_bit_position", "0".into()),
-        ("big_endian", "false".into()),
+        ("big_endian", w.big_endian.to_string()),
         ("repeat_count", "1".into()),
         ("repeat_add_to_value", "0".into()),
         ("repeat_add_to_address", "1".into()),
@@ -247,6 +527,7 @@ pub struct Merge {
 /// One planned export, worked out fresh each time (preview and write).
 #[derive(Debug, Clone)]
 pub struct Plan {
+    pub rule: &'static ExportRule,
     pub cheat_root: PathBuf,
     pub file_name: String,
     pub destination: PathBuf,
@@ -272,11 +553,12 @@ pub fn plan(
     target_core: Option<&str>,
 ) -> Result<Plan, String> {
     let file_name = cht_file_name(content)?;
-    let chosen = choose(cheats, target_core);
-    let mut text = render_cht(&chosen.included);
+    let rule = target.rule;
+    let chosen = choose(rule, cheats, target_core);
+    let mut text = render_cht(rule, &chosen.included);
     let assessment = assess_destination(
         &target.cheat_root,
-        OsStr::new(GAMBATTE_CHEAT_FOLDER),
+        OsStr::new(rule.folder),
         OsStr::new(&file_name),
     )
     .map_err(|e| format!("RetroArch's cheat folder is not safe to write: {e}"))?;
@@ -286,7 +568,7 @@ pub fn plan(
         DestinationState::RegularFile => {
             let bytes = read_cht(&destination)
                 .map_err(|e| format!("{} could not be read: {e}", destination.display()))?;
-            match merge(&bytes, &chosen.included) {
+            match merge(rule, &bytes, &chosen.included) {
                 Ok((m, merged)) => {
                     text = merged;
                     Existing::Present(m)
@@ -302,6 +584,7 @@ pub fn plan(
         }
     };
     Ok(Plan {
+        rule,
         cheat_root: target.cheat_root.clone(),
         file_name,
         destination,
@@ -378,8 +661,10 @@ enum Relation {
     NotComparable,
 }
 
-fn relation(e: &ChtEntry, c: &SavedCheat) -> Relation {
-    let ours = u64::from(c.address - GAME_BOY_CHEAT_BASE);
+fn relation(rule: &ExportRule, e: &ChtEntry, c: &SavedCheat) -> Relation {
+    let Some(ours) = rule.cht_address(c.address).map(u64::from) else {
+        return Relation::Conflict;
+    };
     let (Some(1), Some(size), Some(kind), Some(value), Some(address), Some(count), Some(step)) = (
         field(e, "handler"),
         field(e, "memory_search_size"),
@@ -424,7 +709,11 @@ fn fold(name: &str) -> String {
 /// each and the new text: the existing bytes with only the `cheats` count
 /// changed, and the additions after them. Refused when the file cannot be
 /// read with certainty.
-pub fn merge(existing: &[u8], wanted: &[SavedCheat]) -> Result<(Merge, String), String> {
+pub fn merge(
+    rule: &ExportRule,
+    existing: &[u8],
+    wanted: &[SavedCheat],
+) -> Result<(Merge, String), String> {
     let doc = read_certain(existing)?;
     let old = std::str::from_utf8(existing).map_err(|e| e.to_string())?;
     let mut m = Merge {
@@ -443,15 +732,26 @@ pub fn merge(existing: &[u8], wanted: &[SavedCheat]) -> Result<(Merge, String), 
             .filter(|e| {
                 wanted
                     .first()
-                    .is_some_and(|c| matches!(relation(e, c), Relation::NotComparable))
+                    .is_some_and(|c| matches!(relation(rule, e, c), Relation::NotComparable))
             })
             .count(),
     };
     'wanted: for c in wanted {
+        // Adding to a file the person already has is for one-byte cheats
+        // (one entry each, compared one to one); others go into a new file.
+        if !matches!(cht_writes(rule, c).as_deref(), Ok([w]) if w.size == 3) {
+            m.conflicts.push((
+                c.clone(),
+                "it makes several changes or a wider change; it can go into a new cheat file, \
+                 not added to one already there"
+                    .to_string(),
+            ));
+            continue 'wanted;
+        }
         let name = fold(&description(c));
         let mut clash = None;
         for e in &doc.entries {
-            match relation(e, c) {
+            match relation(rule, e, c) {
                 Relation::Duplicate => {
                     m.duplicates.push((
                         c.clone(),
@@ -500,14 +800,19 @@ pub fn merge(existing: &[u8], wanted: &[SavedCheat]) -> Result<(Merge, String), 
     if m.additions.is_empty() {
         return Ok((m, old.to_string()));
     }
-    let text = append(old, doc.entries.len(), &m.additions)?;
-    check_merged(&doc, &m, &text)?;
+    let text = append(rule, old, doc.entries.len(), &m.additions)?;
+    check_merged(rule, &doc, &m, &text)?;
     Ok((m, text))
 }
 
 /// `old` with its `cheats` count raised and `add` after it, in its own line
 /// endings. Nothing else changes.
-fn append(old: &str, count: usize, add: &[SavedCheat]) -> Result<String, String> {
+fn append(
+    rule: &ExportRule,
+    old: &str,
+    count: usize,
+    add: &[SavedCheat],
+) -> Result<String, String> {
     let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::with_capacity(old.len() + add.len() * 700);
     let mut counted = false;
@@ -539,14 +844,14 @@ fn append(old: &str, count: usize, add: &[SavedCheat]) -> Result<String, String>
     }
     for (i, c) in add.iter().enumerate() {
         out.push_str(eol);
-        out.push_str(&render_entry(count + i, c).replace('\n', eol));
+        out.push_str(&render_entry(rule, count + i, c).replace('\n', eol));
     }
     Ok(out)
 }
 
 /// The merged text must read back as every old cheat unchanged, then the
 /// additions, each turned off.
-fn check_merged(old: &ChtDocument, m: &Merge, text: &str) -> Result<(), String> {
+fn check_merged(rule: &ExportRule, old: &ChtDocument, m: &Merge, text: &str) -> Result<(), String> {
     let bad = || "the updated file could not be checked, so it is not offered".to_string();
     let new = read_certain(text.as_bytes()).map_err(|_| bad())?;
     let n = old.entries.len();
@@ -570,7 +875,7 @@ fn check_merged(old: &ChtDocument, m: &Merge, text: &str) -> Result<(), String> 
     let added = m.additions.iter().zip(&new.entries[n..]).all(|(c, e)| {
         !e.enabled_by_default
             && e.description.as_deref() == Some(description(c).as_str())
-            && matches!(relation(e, c), Relation::Duplicate)
+            && matches!(relation(rule, e, c), Relation::Duplicate)
     });
     if same && added { Ok(()) } else { Err(bad()) }
 }
@@ -691,12 +996,12 @@ pub fn installer_entry(plan: &Plan, source: &Path, game_sha256: &str) -> CheatAv
     };
     let record = CheatGameRecord {
         source_game_name: stem,
-        source_platform: Some("gb".into()),
+        source_platform: Some(plan.rule.platform.into()),
         source_region: None,
         source_revision: None,
         source_identifier: None,
         source_content_hash: Some(game_sha256.to_string()),
-        target_emulator: Some("retroarch-gambatte".into()),
+        target_emulator: Some(plan.rule.emulator.into()),
         cheat_count: plan.chosen.included.len(),
         cheats: Vec::new(),
         enabled_by_default_count: 0,
@@ -739,7 +1044,7 @@ pub fn installer_entry(plan: &Plan, source: &Path, game_sha256: &str) -> CheatAv
 }
 
 /// Writes the staged file through the installer: confirmed, into
-/// RetroArch's Gambatte folder, with a journal. A new file never replaces
+/// RetroArch's folder for the core, with a journal. A new file never replaces
 /// anything; an update (only with `update`) goes through the installer's
 /// replace path: exact backup, atomic exchange, refused when the file is no
 /// longer the previewed one. `Err`: RetroArch is running (`idle`, asked right
@@ -769,7 +1074,7 @@ pub fn install(
         run_id: run_id.to_string(),
         started_at_unix_seconds: now,
         catalogue_source: CATALOGUE_SOURCE.into(),
-        destination_folder: Some(GAMBATTE_CHEAT_FOLDER.into()),
+        destination_folder: Some(plan.rule.folder.into()),
     };
     idle(&plan.cheat_root)?;
     Ok(execute_cheat_install_run(

@@ -184,8 +184,15 @@ impl ParentDir {
             let target = root.join(std::ffi::OsString::from_vec(
                 destination.0.as_bytes().to_vec(),
             ));
-            crate::dat::rename_apply::noclobber::rename_noreplace(&source, &target)
-                .map_err(io::Error::other)
+            use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
+            rename_noreplace(&source, &target).map_err(|error| match error {
+                // Keep the kind, so a destination that appeared meanwhile is
+                // reported as existing rather than as a generic failure.
+                NoClobberError::DestinationExists => {
+                    io::Error::new(io::ErrorKind::AlreadyExists, error)
+                }
+                other => io::Error::other(other),
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {

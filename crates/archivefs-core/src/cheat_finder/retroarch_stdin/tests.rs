@@ -927,6 +927,40 @@ fn reply_lengths_are_checked_exactly() {
 }
 
 #[test]
+fn a_descriptor_running_over_others_is_cut_where_they_start() {
+    // Pokemon Red under Gambatte: 32 KiB of cart RAM published at 0xA000
+    // made one run 0x0000-0x11FFF, so work RAM addresses would have been
+    // read as cart RAM and the profile refused the game.
+    let (mut b, _h) = connect(MockRetroArch::game_boy_big_cart_ram(), None).unwrap();
+    assert_eq!(
+        b.segments(),
+        &[
+            (0x0000, 0x4000),
+            (0x4000, 0x4000),
+            (0x8000, 0x2000),
+            (0xA000, 0x2000),
+            (0xC000, 0x1000),
+            (0xD000, 0x1000),
+        ]
+    );
+    let runs: Vec<(u64, u64)> = b.regions().iter().map(|r| (r.start, r.len)).collect();
+    let gb = crate::cheat_finder::profiles::by_id("game-boy-gambatte").unwrap();
+    assert!(gb.map_matches(&runs), "{runs:x?}");
+    // 0xC000 reads work RAM, not the cart RAM bytes that followed 0xA000.
+    let wram = b.read(0xC000, 4).unwrap();
+    assert_eq!(
+        wram.bytes,
+        [0xC000u32, 0xC001, 0xC002, 0xC003].map(|a| (a % 249) as u8)
+    );
+    // A read stops at the cut: cart RAM's last byte only, never the
+    // descriptor's bytes behind it nor work RAM.
+    let last = b.read(0xBFFF, 2).unwrap();
+    assert_eq!(last.bytes, [((0xBFFFu32 + 7) % 249) as u8]);
+    let cart = b.read(0xA000, 0x4000).unwrap();
+    assert_eq!(cart.bytes.len(), 0x2000);
+}
+
+#[test]
 fn reads_outside_the_map_are_refused() {
     let (mut b, _h) = connect(MockRetroArch::spectrum(), None).unwrap();
     assert!(matches!(b.read(0x10000, 1), Err(BackendError::Refused(_))));
@@ -1026,6 +1060,14 @@ fn differential_with_counted_frames_is_verified() {
     )
     .unwrap();
     let idn = b.identity().unwrap();
+    // The mock's frame counter is two bytes: the low one wraps every 256
+    // frames and the high one then changes once. How many frames ran while
+    // connecting depends on load, so a wrap could fall in the second
+    // interval only and the high byte would rightly survive. Step (paused,
+    // one frame each) until the 6 frames below cannot reach a wrap.
+    while b.read(0x5C78, 1).unwrap().bytes[0] > 0xF0 {
+        b.frame_advance().unwrap();
+    }
     let take = |b: &mut RetroArchStdinBackend, steps: u32| {
         for _ in 0..steps {
             b.frame_advance().unwrap();
@@ -1061,6 +1103,55 @@ fn differential_with_counted_frames_is_verified() {
     // The frame counter changes in both intervals, so it is noise; nothing
     // else changed, so nothing survives.
     assert!(r.candidates.is_empty());
+}
+
+#[test]
+fn a_counter_wrap_in_the_second_interval_only_is_found() {
+    // What made differential_with_counted_frames_is_verified intermittent:
+    // when the low counter byte wraps between a2 and b, the high byte
+    // changes in that interval only and is (rightly) the one candidate.
+    let (mut b, _h) = connect(
+        MockRetroArch::spectrum(),
+        Some(FrameWitness::SPECTRUM_FRAMES),
+    )
+    .unwrap();
+    let idn = b.identity().unwrap();
+    // Low byte at 0xFB: +3 frames reaches 0xFE, the next +3 wraps.
+    while b.read(0x5C78, 1).unwrap().bytes[0] != 0xFB {
+        b.frame_advance().unwrap();
+    }
+    let take = |b: &mut RetroArchStdinBackend, steps: u32| {
+        for _ in 0..steps {
+            b.frame_advance().unwrap();
+        }
+        take_snapshot(
+            b,
+            &idn,
+            None,
+            &SnapshotOptions::default(),
+            &NoProgress,
+            &Cancellation::new(),
+        )
+        .unwrap()
+    };
+    let a1 = take(&mut b, 0);
+    let a2 = take(&mut b, 3);
+    let bb = take(&mut b, 3);
+    let r = differential(
+        AabSnapshots {
+            a1: &a1,
+            a2: &a2,
+            b: &bb,
+            stated: None,
+        },
+        &ScanSpec::new(ValueType::U8),
+        &Narrow::Changed,
+        &CandidateLimits::default(),
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let at: Vec<u64> = r.candidates.iter().map(|c| c.address).collect();
+    assert_eq!(at, [0x5C79]);
 }
 
 // ---------------- child (local stop) ----------------
@@ -1893,6 +1984,7 @@ fn generated_config_keeps_everything_in_scratch_and_off_the_network() {
         assert_eq!(value(key), "\"false\"", "{key}");
     }
     assert_eq!(value("stdin_cmd_enable"), "\"true\"");
+    assert_eq!(value("frontend_log_level"), "\"1\"");
     assert!(generated_config(Path::new("/bad\"path"), Path::new("/s")).is_err());
 }
 

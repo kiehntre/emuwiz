@@ -1,4 +1,5 @@
-//! Whether the one game inside an archive is media of its recorded system.
+//! Whether the one game inside an archive is media of its recorded system,
+//! or (BBC Micro) one valid disc the system's route starts.
 //!
 //! The answer decompresses a game file, so while drawing it is read on one
 //! background worker and "no" is shown until it arrives. A thread that never
@@ -47,6 +48,32 @@ pub(crate) fn shows_system(path: &Path, platform: &str) -> bool {
     {
         return false;
     }
+    ask(path, platform, |path, platform| {
+        stage::mounted_member_shows_system(path, platform)
+    })
+}
+
+/// Whether `path` is a ZIP of one valid DFS disc, asked as BBC Micro. It does
+/// not say which machine the disc is for: the Electron shares the structure.
+pub(crate) fn is_bbc_disc(path: &Path, platform: &str) -> bool {
+    if !is_bbc_zip(path, platform) {
+        return false;
+    }
+    ask(path, platform, |path, platform| {
+        archivefs_core::launch::beebjit::is_zipped_disc(path, platform)
+    })
+}
+
+/// A ZIP asked as BBC Micro, by name only; nothing is read.
+pub(crate) fn is_bbc_zip(path: &Path, platform: &str) -> bool {
+    platform == archivefs_core::launch::beebjit::PLATFORM_ID
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+fn ask(path: &Path, platform: &str, read: fn(&Path, &str) -> bool) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -56,11 +83,7 @@ pub(crate) fn shows_system(path: &Path, platform: &str) -> bool {
         metadata.modified().ok(),
         platform.to_string(),
     );
-    ANSWERS.with_borrow_mut(|answers| {
-        answers.lookup(key, |path, platform| {
-            stage::mounted_member_shows_system(path, platform)
-        })
-    })
+    ANSWERS.with_borrow_mut(|answers| answers.lookup(key, read))
 }
 
 impl Answers {

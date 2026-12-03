@@ -559,7 +559,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.heading("Not a save EmuWiz can edit");
             ui.label(egui::RichText::new(path.display().to_string()).small());
             copy_unchanged(ui, state, &path, idle);
-            hex_rows(ui, &bytes, "save_editor_unopened", &[]);
+            super::hex_view::rows(ui, &bytes, "save_editor_unopened", &[], None);
         });
         state.unopened = Some((path, bytes));
     }
@@ -876,30 +876,18 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         opened.document.original(),
         opened.document.working(),
     ));
-    hex_rows(ui, opened.document.working(), "save_editor_hex", &changed);
+    super::hex_view::rows(
+        ui,
+        opened.document.working(),
+        "save_editor_hex",
+        &changed,
+        None,
+    );
     if let Some((offset, value)) = set {
         let result = opened.document.set_byte(offset, value);
         state.typing.clear();
         state.edited(result);
     }
-}
-
-fn hex_rows(ui: &mut egui::Ui, bytes: &[u8], list_name: &str, marked: &[usize]) {
-    let height = ui.text_style_height(&egui::TextStyle::Monospace);
-    egui::ScrollArea::vertical()
-        .id_salt(list_name)
-        .max_height(320.0)
-        .auto_shrink([false, true])
-        .show_rows(ui, height, bytes.len().div_ceil(diff::ROW), |ui, rows| {
-            for row in rows {
-                let text = egui::RichText::new(diff::hex_row(bytes, row)).monospace();
-                ui.label(if marked.binary_search(&row).is_ok() {
-                    text.color(theme::warning(ui))
-                } else {
-                    text
-                });
-            }
-        });
 }
 
 fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
@@ -945,14 +933,21 @@ fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         let rows = diff::rows(&ranges);
         ui.columns(2, |columns| {
             columns[0].strong("This save");
-            hex_rows(
+            super::hex_view::rows(
                 &mut columns[0],
                 opened.document.working(),
                 "save_editor_left",
                 &rows,
+                None,
             );
             columns[1].strong("The other save");
-            hex_rows(&mut columns[1], &other.bytes, "save_editor_right", &rows);
+            super::hex_view::rows(
+                &mut columns[1],
+                &other.bytes,
+                "save_editor_right",
+                &rows,
+                None,
+            );
         });
     }
     if let Some(path) = choose {

@@ -11,7 +11,7 @@
 //! The page states loudly that planning changes nothing until the user
 //! approves, and never offers Apply for conflicts, blocked or unknown entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
@@ -151,6 +151,9 @@ pub(crate) struct RomOrganisationPageState {
     plan_page: usize,
     /// D2: the person ticked "also apply the changes the filter hides".
     include_hidden_rows: bool,
+    /// Which RetroArch playlists, ES-DE gamelists and RomM records list the
+    /// previewed games (read at Preview; display only).
+    external_listing: external::ExternalListing,
 }
 
 /// Result rows drawn per page. The rest of a large preview is never laid out.
@@ -299,6 +302,7 @@ impl RomOrganisationPageState {
             saved_checks: Default::default(),
             plan_page: 0,
             include_hidden_rows: false,
+            external_listing: Default::default(),
         }
     }
 }
@@ -951,6 +955,40 @@ impl RomOrganisationPageState {
             .suggested()
             .map(|entry| entry.source_path.to_string_lossy().into_owned())
             .collect();
+        // Which other libraries list these games, read only. A test build
+        // never reads the user's own playlists, gamelists or RomM records.
+        self.external_listing = Default::default();
+        if !cfg!(test)
+            && external_references_note(plan.mode).is_some()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            progress.phase(
+                "Checking RetroArch playlists, ES-DE and RomM",
+                "steps",
+                None,
+            );
+            progress.flush();
+            let games = plan
+                .suggested()
+                .map(|entry| entry.source_path.clone())
+                .collect();
+            self.external_listing = external::ExternalListing::read(
+                &games,
+                &home,
+                self.effective_root().as_deref(),
+                &RommTitles::new(load_romm_cache().as_ref()),
+                &stop,
+            );
+            let moves: BTreeMap<PathBuf, PathBuf> = plan
+                .suggested()
+                .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+                .collect();
+            self.external_listing
+                .add_es_de_folder_alternatives(&moves, &home);
+            if stop() {
+                return false;
+            }
+        }
         self.name_choices = name_choices;
         self.plan = Some(plan);
         self.error = None;
@@ -1220,6 +1258,16 @@ impl RomOrganisationPageState {
         >,
         transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     ) {
+        // RetroArch playlists follow what this Apply moved (in full or in
+        // part). Never part of the Apply: a playlist failure is only reported.
+        let moved = match &result {
+            Ok(outcome) => &outcome.transaction,
+            Err(_) => &transaction,
+        };
+        let home = (!cfg!(test))
+            .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+            .flatten();
+        let playlists = playlists_follow_apply(home.as_deref(), &self.applied_journal, moved);
         match result {
             Ok(outcome) => {
                 // Undo is offered only when something may have changed on disk;
@@ -1230,7 +1278,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(message);
+                self.result_message = Some(match &playlists {
+                    Some(line) => format!("{message} {line}"),
+                    None => message,
+                });
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -1256,7 +1307,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(transaction);
                     self.error_after_changes = true;
                 }
-                self.error = Some(error.to_string());
+                self.error = Some(match &playlists {
+                    Some(line) => format!("{error} {line}"),
+                    None => error.to_string(),
+                });
             }
         }
     }
@@ -1399,6 +1453,19 @@ impl RomOrganisationPageState {
             &master_root,
         ) {
             Ok(outcome) => {
+                // RetroArch playlists follow what this Undo put back. Never
+                // part of the Undo: a playlist failure is only reported.
+                let playlists = {
+                    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                    follow::follow_in_home(
+                        home.as_deref(),
+                        &journal,
+                        &[transaction.transaction_id.as_str()],
+                        follow::FollowKind::Undo,
+                        &follow::undone_moves(&before, &transaction),
+                    )
+                };
                 let dirs = outcome.directories_removed.len();
                 // Complete only when the engine and the journal agree.
                 let fully = matches!(
@@ -1433,6 +1500,10 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
+                if let (Some(line), Some(message)) = (&playlists, self.result_message.as_mut()) {
+                    message.push(' ');
+                    message.push_str(line);
+                }
                 if fully {
                     self.last_rollback = Some(transaction);
                     self.plan = None;
@@ -1532,6 +1603,26 @@ fn held_needs_recovery(transaction: &archivefs_core::dat::rename_apply::RenameTr
 
 /// Whether any entry may have left the source or any platform directory was
 /// created, so an Undo handle must be kept.
+/// The RetroArch playlist step after a bulk Apply: playlists under `home`
+/// that list a file this transaction moved are pointed at its new path, and
+/// the change is recorded for History beside `journal` under the
+/// transaction's id. Returns the line for the outcome message, if any.
+/// `home` is `None` in tests, so they never touch real playlists.
+fn playlists_follow_apply(
+    home: Option<&Path>,
+    journal: &Path,
+    transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+) -> Option<String> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    follow::follow_in_home(
+        home,
+        journal,
+        &[transaction.transaction_id.as_str()],
+        follow::FollowKind::Follow,
+        &follow::applied_moves(transaction),
+    )
+}
+
 fn transaction_may_have_changed_disk(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> bool {
@@ -2489,6 +2580,8 @@ impl NameResolver {
 pub(crate) struct RommTitles {
     by_path: std::collections::HashMap<PathBuf, (usize, String)>,
     by_provider: std::collections::HashMap<String, (usize, String)>,
+    /// Every record's EmuWiz and provider path, titled or not.
+    listed: std::collections::HashSet<PathBuf>,
 }
 
 impl RommTitles {
@@ -2497,6 +2590,8 @@ impl RommTitles {
     ) -> Self {
         let mut titles = Self::default();
         for (index, record) in cache.into_iter().flat_map(|c| c.records.iter()).enumerate() {
+            titles.listed.extend(record.archivefs_path.clone());
+            titles.listed.insert(PathBuf::from(&record.provider_path));
             let Some(title) = record.title.clone() else {
                 continue;
             };
@@ -2512,6 +2607,19 @@ impl RommTitles {
                 .or_insert((index, title));
         }
         titles
+    }
+
+    /// Whether any RomM record names this file, with or without a title.
+    pub(crate) fn lists(&self, source: &Path) -> bool {
+        self.listed.contains(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing_for_test(paths: &[&Path]) -> Self {
+        Self {
+            listed: paths.iter().map(|path| path.to_path_buf()).collect(),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn name_for(&self, source: &Path) -> Option<String> {
@@ -2632,6 +2740,38 @@ pub(crate) fn show_rom_organisation_page(ui: &mut egui::Ui, state: &mut RomOrgan
             RomOrganisationPageAction::OpenHistory => {}
             RomOrganisationPageAction::OpenGames => {}
         }
+    }
+}
+
+/// Why a source scan stopped early, in words: the first reason, and how many
+/// more the details list.
+fn scan_stop_reasons(reasons: &[String]) -> String {
+    match reasons {
+        [] => String::new(),
+        [only] => only.trim_end_matches('.').to_string(),
+        [first, rest @ ..] => format!(
+            "{}; {} more in the details",
+            first.trim_end_matches('.'),
+            rest.len()
+        ),
+    }
+}
+
+/// What renaming or moving files does not update outside EmuWiz, as the
+/// one-game Rename preview says. Links leave the originals where they are.
+pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'static str> {
+    match mode {
+        OrganisationMode::RenameInPlace
+        | OrganisationMode::MoveRealFile
+        | OrganisationMode::OrganiseSymlinkOnly => Some(
+            "RetroArch playlists that list the old file names are updated to the new ones \
+             (not while RetroArch is open; a backup of each is kept), and back again on Undo. \
+             ES-DE gamelists follow the same way, and a game moved to another system takes \
+             its ES-DE entry with it (not while ES-DE may be open); so do its ES-DE covers, \
+             screenshots and videos (renamed, never overwritten). RomM is not told: it catches up at its \
+             next scan of the system.",
+        ),
+        OrganisationMode::BuildLinkedLibrary => None,
     }
 }
 
@@ -3087,7 +3227,7 @@ fn show_rom_organisation_page_with_options(
             ui.label(
                 egui::RichText::new(format!(
                     "Not every game was found: the scan stopped early ({}). Apply stays off until a complete scan. Narrow the source folders or rescan.",
-                    state.source_scan_incomplete.len()
+                    scan_stop_reasons(&state.source_scan_incomplete)
                 ))
                 .color(theme::warning(ui)),
             );
@@ -4089,6 +4229,20 @@ fn show_plan(
             });
         });
     }
+    if suggested > 0
+        && let Some(note) = external_references_note(state.mode)
+    {
+        ui.label(egui::RichText::new(note).color(theme::muted(ui)));
+        let lines = state.external_listing.lines(&state.approved);
+        if !lines.is_empty() {
+            ui.label(
+                egui::RichText::new(external::EXTERNAL_LISTING_HEADING).color(theme::warning(ui)),
+            );
+            for line in lines {
+                ui.label(format!("• {line}"));
+            }
+        }
+    }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
         ui,
@@ -4524,6 +4678,121 @@ mod tests {
             "nothing applied, nothing to undo"
         );
         assert!(!state.result_complete());
+    }
+
+    /// B15 (#663): after a bulk Apply, RetroArch playlists follow each file
+    /// that moved, and the change is recorded for History under the
+    /// transaction's id. A file left where it was (a linked library only
+    /// builds a link to it) is never re-pointed. Scratch home only.
+    #[test]
+    fn bulk_apply_points_playlists_at_moved_files_only() {
+        use archivefs_core::dat::rename_apply::model::{
+            EntryState, ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation,
+        };
+        use archivefs_core::dat::rename_apply::{RenameTransaction, TransactionState};
+        use archivefs_core::dat::rom_organisation::playlist_follow::{load_record, record_folder};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let lpl_dir = home.join(".config/retroarch/playlists");
+        std::fs::create_dir_all(&lpl_dir).unwrap();
+        let library = temp.path().join("library");
+        let organised = temp.path().join("organised");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&organised).unwrap();
+        // Moved: gone from its old path, present at the new one.
+        let moved_old = library.join("old.nes");
+        let moved_new = organised.join("New (USA).nes");
+        std::fs::write(&moved_new, b"rom").unwrap();
+        // Linked: the file stays, the organised path is a link to it.
+        let linked_old = library.join("kept.nes");
+        let linked_new = organised.join("Kept (USA).nes");
+        std::fs::write(&linked_old, b"rom").unwrap();
+        std::os::unix::fs::symlink(&linked_old, &linked_new).unwrap();
+        let lpl = lpl_dir.join("Nintendo - NES.lpl");
+        let items = serde_json::json!({"version": "1.5", "items": [
+            {"path": moved_old.to_string_lossy(), "label": "A"},
+            {"path": linked_old.to_string_lossy(), "label": "B"},
+        ]});
+        std::fs::write(&lpl, items.to_string()).unwrap();
+        let entry = |from: &Path, to: &Path, operation| TransactionEntry {
+            source_path: from.to_path_buf(),
+            destination_path: to.to_path_buf(),
+            original_basename: from.file_name().unwrap().to_string_lossy().into(),
+            proposed_basename: to.file_name().unwrap().to_string_lossy().into(),
+            identity: ObjectIdentity {
+                size_bytes: 3,
+                modified_unix: 0,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: EntryState::Applied,
+            failure_reason: None,
+            applied_at_unix: Some(1),
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        };
+        let transaction = RenameTransaction {
+            transaction_id: "bulk-1".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: library.to_string_lossy().into(),
+            state: TransactionState::Applied,
+            entries: vec![
+                entry(&moved_old, &moved_new, TransactionOperation::RenameMove),
+                entry(
+                    &linked_old,
+                    &linked_new,
+                    TransactionOperation::CreateSymlink {
+                        expected_target: linked_old.clone(),
+                        destination_root: organised.clone(),
+                    },
+                ),
+            ],
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        };
+        let journal = temp.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+
+        let line = playlists_follow_apply(Some(&home), &journal, &transaction);
+        assert!(line.is_some(), "the outcome message says what happened");
+        let record = load_record(&record_folder(&journal), "bulk-1")
+            .unwrap()
+            .expect("recorded for History under the transaction id");
+        assert_eq!(
+            record.events[0].moves,
+            vec![(moved_old.clone(), moved_new.clone())],
+            "only the file that moved is followed"
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lpl).unwrap()).unwrap();
+        let paths: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        if record.events[0].retroarch_running {
+            // RetroArch open on this machine: nothing is written.
+            assert_eq!(paths[0], moved_old.to_string_lossy());
+        } else {
+            assert_eq!(paths[0], moved_new.to_string_lossy());
+        }
+        assert_eq!(
+            paths[1],
+            linked_old.to_string_lossy(),
+            "the linked file stays listed"
+        );
+        // Tests never touch the person's own playlists.
+        assert_eq!(playlists_follow_apply(None, &journal, &transaction), None);
     }
 
     #[test]
@@ -6207,6 +6476,37 @@ mod tests {
         assert!(after.contains("3 game(s) ready to organise"), "{after}");
     }
 
+    /// Owner follow-up (msg 41): the bulk and Quick Rename previews say what
+    /// renaming or moving does not update, as the one-game preview does.
+    #[test]
+    fn renaming_or_moving_names_the_references_it_does_not_update() {
+        for mode in [
+            OrganisationMode::RenameInPlace,
+            OrganisationMode::MoveRealFile,
+            OrganisationMode::OrganiseSymlinkOnly,
+        ] {
+            let note = external_references_note(mode).expect("a note");
+            for name in ["RetroArch playlists", "ES-DE gamelists", "RomM"] {
+                assert!(note.contains(name), "{mode:?}: {note}");
+            }
+            // B15: playlists follow; ES-DE does not, and the note says which.
+            assert!(note.contains("playlists that list the old file names are updated"));
+            assert!(note.contains("not while RetroArch is open"));
+            assert!(note.contains("ES-DE gamelists follow the same way"));
+            assert!(note.contains("moved to another system takes"));
+            assert!(note.contains("ES-DE covers, screenshots"));
+        }
+        // A linked library leaves the originals where they are.
+        assert_eq!(
+            external_references_note(OrganisationMode::BuildLinkedLibrary),
+            None
+        );
+        assert_eq!(
+            scan_stop_reasons(&["a".into(), "b.".into(), "c".into()]),
+            "a; 2 more in the details"
+        );
+    }
+
     /// Night Watch S11-06: a walk that hit its limit is said out loud and
     /// Apply is refused; nothing is organised from a partial list.
     #[test]
@@ -6227,6 +6527,9 @@ mod tests {
         );
         let text = page_text(&mut state);
         assert!(text.contains("Not every game was found"), "{text}");
+        // The reason is said, not only counted.
+        assert!(text.contains("3-file limit"), "{text}");
+        assert!(!text.contains("stopped early (1)"), "{text}");
 
         state.apply();
 
@@ -6267,6 +6570,9 @@ mod hint_gate;
 
 #[path = "rom_organisation_page_scope.rs"]
 pub(crate) mod scope;
+
+#[path = "rom_organisation_page_external.rs"]
+mod external;
 
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]

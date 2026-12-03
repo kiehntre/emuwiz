@@ -26,6 +26,7 @@ fn cheat(name: &str) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 
@@ -64,6 +65,45 @@ fn a_saved_cheat_is_listed_again_and_its_file_is_checked() {
         .collect();
     assert_eq!(journal.iter().filter(|n| n.ends_with(".json")).count(), 2);
     assert_eq!(journal.iter().filter(|n| n.ends_with("-done")).count(), 2);
+}
+
+/// Found live: a Mega Drive cheat (0xFFFE24) was saved, and the next session
+/// refused the whole file.
+#[test]
+fn a_24_bit_cheat_is_read_again_and_only_where_its_machine_may_be_written() {
+    for b in core_ram::BINDINGS {
+        let span = b.proved_span();
+        let at = |address: u64| {
+            let mut c = cheat("Clock").to_json();
+            c["profile"] = b.profile_id.into();
+            c["address"] = address.into();
+            SavedCheat::from_json(&c)
+        };
+        let (first, end) = (u64::from(span.start), span.end);
+        for good in [first, end - 1] {
+            assert_eq!(u64::from(at(good).unwrap().address), good);
+        }
+        for bad in [
+            first.checked_sub(1),
+            Some(end),
+            Some(1 << 32),
+            Some(u64::MAX),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(at(bad).is_err(), "{} {bad:#x}", b.profile_id);
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("cheat-workshop");
+        let store = CheatStore::open(&root).unwrap();
+        store.add(&key(), at(end - 1).unwrap()).unwrap();
+        let again = CheatStore::open(&root).unwrap().list(&key()).unwrap();
+        assert_eq!(u64::from(again[0].address), end - 1);
+    }
+    let mut c = cheat("Lives").to_json();
+    c["address"] = 0x1_0000.into();
+    assert!(SavedCheat::from_json(&c).is_err(), "a 16-bit machine");
 }
 
 #[test]
@@ -813,4 +853,154 @@ fn the_store_opens_where_no_emuwiz_data_folder_exists_yet() {
     let link = d.path().join("link");
     std::os::unix::fs::symlink(&data, &link).unwrap();
     assert!(CheatStore::open(&link).is_err());
+}
+
+/// CALIBURN: a published code of several lines is ONE cheat of several
+/// changes; stored, listed, exported and imported whole.
+fn multi() -> SavedCheat {
+    let mut c = cheat("Lives and health");
+    c.profile = "nintendo-64-parallel-n64".into();
+    c.stage = Stage::Imported;
+    c.address = 0x33_B21D;
+    c.ty = "u8".into();
+    c.value = 0x63;
+    c.more = vec![
+        Op {
+            address: 0x33_B21E,
+            ty: "u16be".into(),
+            value: 0x0880,
+        },
+        Op {
+            address: 0x33_B220,
+            ty: "u16be".into(),
+            value: 0xBEEF,
+        },
+    ];
+    c
+}
+
+#[test]
+fn a_cheat_of_several_changes_round_trips_and_old_files_keep_their_bytes() {
+    let c = multi();
+    let v = c.to_json();
+    assert_eq!(v["operations"].as_array().unwrap().len(), 2);
+    let back = SavedCheat::from_json(&v).unwrap();
+    assert_eq!(back, c);
+    assert_eq!(back.ops().len(), 3);
+    assert!(back.memory_label().starts_with("Sets 3 places together"));
+    // A one-change cheat has no "operations" field at all.
+    assert!(cheat("Lives").to_json().get("operations").is_none());
+    // Stored and listed again whole (saving needs a verified cheat).
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cheat-workshop")).unwrap();
+    let mut c = c;
+    c.stage = Stage::BehaviourVerified;
+    store.add(&key(), c.clone()).unwrap();
+    assert_eq!(store.list(&key()).unwrap()[0].more, c.more);
+}
+
+#[test]
+fn a_bad_change_refuses_the_whole_cheat() {
+    let base = multi().to_json();
+    let with = |f: &dyn Fn(&mut Json)| {
+        let mut v = base.clone();
+        f(&mut v);
+        SavedCheat::from_json(&v)
+    };
+    assert!(
+        with(&|v| v["operations"][0]["type"] = json!("u24")).is_err(),
+        "type"
+    );
+    assert!(
+        with(&|v| v["operations"][0]["value"] = json!(0x1_0000)).is_err(),
+        "fit"
+    );
+    assert!(
+        with(&|v| v["operations"][1]["address"] = json!(0x80_0000)).is_err(),
+        "range"
+    );
+    assert!(
+        // A 16-bit value in the last two bytes of RDRAM fits exactly.
+        with(&|v| v["operations"][1]["address"] = json!(0x7F_FFFE)).is_ok(),
+        "fits"
+    );
+    assert!(
+        with(&|v| v["operations"][0]["address"] = json!(0x33_B21D)).is_err(),
+        "overlap"
+    );
+    assert!(
+        with(&|v| v["operations"] = json!([])).is_err(),
+        "empty list"
+    );
+    // A RetroArch work-RAM value is one aligned run.
+    assert!(
+        with(&|v| v["operations"][0]["address"] = json!(0x33_B21F)).is_err(),
+        "unaligned"
+    );
+    assert!(
+        with(&|v| v["operations"] = json!("x")).is_err(),
+        "not a list"
+    );
+    let too_many: Vec<Json> = (0..MAX_OPS as u64)
+        .map(|i| json!({"address": 0x10_0000 + 2 * i, "type": "u8", "value": 1}))
+        .collect();
+    assert!(
+        with(&|v| v["operations"] = json!(too_many.clone())).is_err(),
+        "too many"
+    );
+    assert_eq!(type_width("u32le"), Some(4));
+    assert_eq!(type_width("u24"), None);
+}
+
+#[test]
+fn an_export_holding_a_multi_change_cheat_imports_whole_and_tampering_breaks_it() {
+    let d = tempfile::tempdir().unwrap();
+    let k = key();
+    let text = export_text(&k, &[multi()]);
+    let theirs = CheatStore::open(&d.path().join("theirs")).unwrap();
+    let r = theirs.import(&k, text.as_bytes()).unwrap();
+    assert_eq!(r.added.len(), 1, "{:?}", r.refused);
+    let got = &theirs.list(&k).unwrap()[0];
+    assert_eq!(got.more, multi().more);
+    // Change one operation's value: the checksum no longer matches.
+    let tampered = text.replacen("48879", "48878", 1);
+    assert_ne!(tampered, text);
+    let other = CheatStore::open(&d.path().join("other")).unwrap();
+    assert!(
+        other
+            .import(&k, tampered.as_bytes())
+            .unwrap_err()
+            .contains("checksum")
+    );
+    // A change outside what the machine may write refuses the whole cheat.
+    let mut bad = multi();
+    bad.more[1].address = 0x7F_FFFC;
+    bad.more.push(Op {
+        address: 0x80_0000,
+        ty: "u8".into(),
+        value: 1,
+    });
+    let text = export_text(&k, &[bad]);
+    assert!(other.import(&k, text.as_bytes()).is_err());
+}
+
+/// Review 2026-12-02: a value wider than the machine was shown to change
+/// through the gate is refused on import, the whole cheat with it.
+#[test]
+fn an_import_wider_than_measured_is_refused_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = multi();
+    c.more[1].ty = "u32be".into();
+    c.more[1].value = 0xDEAD_BEEF;
+    let text = export_text(&key(), &[c]);
+    let store = CheatStore::open(&d.path().join("s")).unwrap();
+    // Refused whole: reported, nothing added.
+    match store.import(&key(), text.as_bytes()) {
+        Ok(r) => {
+            assert!(r.added.is_empty(), "{r:?}");
+            assert!(r.refused[0].1.contains("wider"), "{r:?}");
+        }
+        Err(e) => assert!(e.contains("nothing added") || e.contains("wider"), "{e}"),
+    }
+    assert!(store.list(&key()).unwrap().is_empty());
 }

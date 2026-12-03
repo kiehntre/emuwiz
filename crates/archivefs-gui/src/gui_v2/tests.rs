@@ -8,6 +8,8 @@ mod cheat_finder_slot;
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
 mod first_start_preferences;
+#[path = "tests/launch_refusal.rs"]
+mod launch_refusal;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -92,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_dat_check: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
+        auto_identify: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
         indices: Vec::new(),
@@ -138,6 +141,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         check_platform: None,
         activity_attention_only: false,
         reconcile: Default::default(),
+        folder_systems: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
@@ -3490,6 +3494,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
             document_reading: std::collections::BTreeMap::new(),

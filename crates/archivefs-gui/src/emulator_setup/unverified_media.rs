@@ -9,7 +9,9 @@
 //! 1. The file's own header, signature or a format only this system uses
 //!    establishes the system ([`SystemBasis::Media`]): launch with a visible
 //!    "game not identified" warning.
-//! 2. The person chose the system ([`SystemBasis::Chosen`]): the same.
+//! 2. The person chose the system ([`SystemBasis::Chosen`]), or confirmed it
+//!    for the folder the game is in ([`SystemBasis::ConfirmedFolder`]): the
+//!    same. A confirmed folder is the person's choice, never identity.
 //! 3. Only the folder (or another automatic hint) says so and the format is
 //!    shared: [`Outcome::NeedsConfirmation`]. The person may either press
 //!    "Try anyway" - a one-launch, in-memory trial ([`SystemBasis::Trial`])
@@ -25,6 +27,7 @@
 //! formats without a launch route stay unsupported (the format must be one
 //! the system lists; the planner still needs a real installed route).
 
+use super::media_checks::{self, Checked};
 use std::path::Path;
 
 use archivefs_core::game_identity::IdentityPlatform;
@@ -43,6 +46,9 @@ pub(crate) enum SystemBasis {
     Verified,
     /// The person's own (saved) system choice.
     Chosen,
+    /// The person confirmed this system for every game in the folder this
+    /// game is in (`crate::confirmed_folders`). Their choice, never identity.
+    ConfirmedFolder,
     /// A one-launch "Try anyway" for a system the person picked on the
     /// Launch page. Held in memory only; nothing is saved.
     Trial,
@@ -63,6 +69,11 @@ pub(crate) enum Outcome {
     },
     /// Not a case this lane handles; the existing review block applies.
     NotApplicable,
+    /// The file is still being read in the background: nothing is allowed,
+    /// refused or forgotten yet.
+    Checking,
+    /// The file could not be checked (why); nothing is allowed.
+    NotChecked(&'static str),
 }
 
 /// What is known about exactly this file besides its recorded system.
@@ -121,6 +132,9 @@ pub(crate) fn warning_text_with_header(
         ),
         SystemBasis::Chosen => format!(
             "Game not identified: you chose {name} for this file, and EmuWiz could not confirm which game it is. It will still play; your choice is not catalogue (DAT) verification."
+        ),
+        SystemBasis::ConfirmedFolder => format!(
+            "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
         ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."
@@ -247,8 +261,11 @@ fn resolve_for(
     // this system does not list (a C64 cartridge filed under VIC-20): the
     // conflict is explained instead of a generic review. Refusing is never
     // a launch permission.
-    let media =
-        archivefs_core::launch::unverified_media::media_system_evidence_cached(path, platform);
+    let media = match media_checks::system(path, platform) {
+        Checked::Known(media) => media,
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
+    };
     if let MediaSystemEvidence::Contradicts(other) = media {
         return Outcome::Contradicted {
             recorded: platform,
@@ -256,14 +273,24 @@ fn resolve_for(
         };
     }
     // An archive Play would mount must hold exactly one game of this system.
-    if archivefs_core::archive_mount_stage::mounted_member_fits(path, platform) == Some(false) {
+    match media_checks::mounted(path, platform) {
+        Checked::Known(Some(false)) => return Outcome::NotApplicable,
+        Checked::Known(_) => {}
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
+    }
+    // A zipped BBC disc is read off the drawing thread first.
+    if super::archive_member::is_bbc_zip(path, platform)
+        && !super::archive_member::is_bbc_disc(path, platform)
+    {
         return Outcome::NotApplicable;
     }
     // The format must be one this system lists; otherwise nothing is offered.
-    let Some(identity) =
-        archivefs_core::launch::unverified_media::platform_media_identity(path, platform)
-    else {
-        return Outcome::NotApplicable;
+    let identity = match media_checks::identity(path, platform) {
+        Checked::Known(Some(identity)) => identity,
+        Checked::Known(None) => return Outcome::NotApplicable,
+        Checked::Checking => return Outcome::Checking,
+        Checked::Failed(reason) => return Outcome::NotChecked(reason),
     };
     // A ZX tape that passed the strict structural validator is media evidence.
     let zx_tape = platform == archivefs_core::launch::unverified_media::ZX_PLATFORM
@@ -279,6 +306,19 @@ fn resolve_for(
     }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
         return Outcome::Allowed(identity, SystemBasis::Chosen);
+    }
+    // The library row says what the last scan saw. The folder must still be
+    // the one confirmed, on the same storage; otherwise the other checks
+    // decide, as for any game.
+    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+        match media_checks::confirmed(path, platform) {
+            Checked::Known(true) => {
+                return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);
+            }
+            Checked::Known(false) => {}
+            Checked::Checking => return Outcome::Checking,
+            Checked::Failed(reason) => return Outcome::NotChecked(reason),
+        }
     }
     if zx_tape
         || media == MediaSystemEvidence::Agrees
@@ -299,16 +339,28 @@ fn resolve_for(
 /// - when the file's own bytes or a format only some systems use point at
 ///   particular systems ([`MediaSystemEvidence::Agrees`]), only those.
 ///
-/// Display order otherwise follows the registry.
+/// Display order otherwise follows the registry. Empty until every candidate
+/// has been checked.
 pub(crate) fn trial_systems(
     path: &Path,
     recorded: Option<&str>,
     has_route: &dyn Fn(&str) -> bool,
 ) -> Vec<&'static str> {
+    checked_trial_systems(path, recorded, has_route).unwrap_or_default()
+}
+
+/// [`trial_systems`], or the [`Outcome::Checking`] or [`Outcome::NotChecked`]
+/// that leaves the list undecided.
+pub(crate) fn checked_trial_systems(
+    path: &Path,
+    recorded: Option<&str>,
+    has_route: &dyn Fn(&str) -> bool,
+) -> Result<Vec<&'static str>, Outcome> {
     let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let recorded = recorded.and_then(archivefs_core::canonical_platform_for_alias);
+    let undecided = std::cell::RefCell::new(None);
     let mut systems: Vec<(&'static str, bool)> = archivefs_core::platform::PLATFORMS
         .iter()
         .map(|p| p.id)
@@ -316,8 +368,16 @@ pub(crate) fn trial_systems(
             archivefs_core::launch::unverified_media::platform_lists_extension(id, extension)
                 || archivefs_core::archive_mount_stage::is_archive_mount_request(path, id)
                 || archivefs_core::zip_cartridge_stage::is_computer_archive(path, id)
+                || crate::emulator_setup::archive_member::is_bbc_disc(path, id)
         })
         .filter(|id| has_route(id))
+        .filter(|id| match decided(media_checks::mounted(path, id)) {
+            Ok(_) => true,
+            Err(pending) => {
+                undecided.borrow_mut().get_or_insert(pending);
+                false
+            }
+        })
         // A format the system's route explicitly does not start (Amiga IPF
         // and HDF, unsupported archives or cartridge formats) is never offered:
         // trying cannot manufacture launch support (owner rule 7).
@@ -334,19 +394,26 @@ pub(crate) fn trial_systems(
                     | crate::launch_readiness_page::IdentityUnknownReason::UnsupportedFormat(_)
             )
         })
-        .filter(|id| {
-            matches!(
-                resolve_for(path, id, None, None, Some(id), Established::default()),
-                Outcome::Allowed(..)
-            )
-        })
+        .filter(
+            |id| match resolve_for(path, id, None, None, Some(id), Established::default()) {
+                Outcome::Allowed(..) => true,
+                // Every candidate is still asked about, so one worker reads them all.
+                pending @ (Outcome::Checking | Outcome::NotChecked(_)) => {
+                    undecided.borrow_mut().get_or_insert(pending);
+                    false
+                }
+                _ => false,
+            },
+        )
         .map(|id| {
             let agrees =
-                archivefs_core::launch::unverified_media::media_system_evidence_cached(path, id)
-                    == MediaSystemEvidence::Agrees;
+                media_checks::system(path, id) == Checked::Known(MediaSystemEvidence::Agrees);
             (id, agrees)
         })
         .collect();
+    if let Some(undecided) = undecided.into_inner() {
+        return Err(undecided);
+    }
     if systems.iter().any(|(_, agrees)| *agrees) {
         systems.retain(|(_, agrees)| *agrees);
     }
@@ -356,8 +423,11 @@ pub(crate) fn trial_systems(
     // refuse it at launch anyway.
     let zipped: Vec<Option<bool>> = systems
         .iter()
-        .map(|(id, _)| archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, id))
-        .collect();
+        .map(|(id, _)| decided(media_checks::cartridge(path, id)))
+        // Every candidate is asked about before the first undecided one ends this.
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<_, _>>()?;
     // A home computer's cartridge (`.rom`, `.crt`) shares its extension with
     // other systems, so it fits without ruling any of them out.
     let only_fitting = systems.iter().zip(&zipped).any(|((id, _), fits)| {
@@ -372,14 +442,12 @@ pub(crate) fn trial_systems(
         None => {
             !only_fitting
                 || recorded == Some(*id)
-                || archivefs_core::archive_mount_stage::mounted_member_fits(path, id) == Some(true)
+                || media_checks::mounted(path, id) == Checked::Known(Some(true))
         }
     });
     // A mounted archive's file name says less (a cue sheet or `.bin` names no
     // system): it only rules out a system that would refuse it.
-    systems.retain(|(id, _)| {
-        archivefs_core::archive_mount_stage::mounted_member_fits(path, id) != Some(false)
-    });
+    systems.retain(|(id, _)| media_checks::mounted(path, id) != Checked::Known(Some(false)));
     let mut systems: Vec<&'static str> = systems.into_iter().map(|(id, _)| id).collect();
     // The system a folder suggests is listed first (a hint orders, never
     // decides); a recorded system still comes before it.
@@ -395,14 +463,29 @@ pub(crate) fn trial_systems(
         let first = systems.remove(index);
         systems.insert(0, first);
     }
-    systems
+    Ok(systems)
 }
 
 /// Whether the one game in this archive is one `system` would start, by
-/// extraction or by mounting; `None` when neither applies.
+/// extraction or by mounting; `None` when neither applies. While it is being
+/// read the answer is yes, so no note says the archive cannot be opened.
 pub(crate) fn archive_member_fits(path: &Path, system: &str) -> Option<bool> {
-    archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
-        .or_else(|| archivefs_core::archive_mount_stage::mounted_member_fits(path, system))
+    match media_checks::cartridge(path, system) {
+        Checked::Known(None) => match media_checks::mounted(path, system) {
+            Checked::Known(fits) => fits,
+            Checked::Checking | Checked::Failed(_) => Some(true),
+        },
+        Checked::Known(fits) => fits,
+        Checked::Checking | Checked::Failed(_) => Some(true),
+    }
+}
+
+fn decided<T>(checked: Checked<T>) -> Result<T, Outcome> {
+    match checked {
+        Checked::Known(answer) => Ok(answer),
+        Checked::Checking => Err(Outcome::Checking),
+        Checked::Failed(reason) => Err(Outcome::NotChecked(reason)),
+    }
 }
 
 /// Shown once a system is settled, when Play cannot open the game's archive.
@@ -423,7 +506,7 @@ pub(crate) fn archive_play_note(plan: &LaunchPlan, path: &Path) -> Option<&'stat
             .iter()
             .all(|c| !c.content.has_runnable_path() && !c.content.requires_mount)
         && archive_member_fits(path, system) != Some(true)
-        && !archivefs_core::zip_cartridge_stage::zip_cartridge_may_fit(path, system)
+        && media_checks::cartridge_may_fit(path, system) == Checked::Known(false)
         && crate::emulator_setup::prepared_media::for_game(path, Some(system)).is_none())
     .then_some(ARCHIVE_PLAY_NOTE)
 }
@@ -601,8 +684,7 @@ pub(crate) fn apply_warning_except(
         .and_then(|path| folder_hint_caution(path, &platform_id))
         .unwrap_or_default();
     let header_agrees = path.is_some_and(|path| {
-        archivefs_core::launch::unverified_media::media_system_evidence_cached(path, &platform_id)
-            == MediaSystemEvidence::Agrees
+        media_checks::system(path, &platform_id) == Checked::Known(MediaSystemEvidence::Agrees)
     });
     for candidate in &mut plan.candidates {
         // Only the RetroArch route was approved for an unconfirmed system: its
@@ -748,6 +830,105 @@ mod tests {
             resolve5(&chd, "Dreamcast", None, None, None),
             Outcome::NeedsConfirmation("Dreamcast")
         );
+    }
+
+    /// A system confirmed for the folder plays like the person's own choice,
+    /// is never called verified, and still loses to content naming another
+    /// system.
+    #[test]
+    fn a_folder_confirmed_system_plays_as_the_persons_choice_never_as_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let confirmed = Some(archivefs_core::CONFIRMED_FOLDER_SOURCE);
+        let chd = write(&dir, "The 7th Guest (Europe).chd", &[0u8; 4096]);
+        let zip = write(&dir, "Game (USA).zip", b"PK\x03\x04rest-of-archive");
+        let (_library, folder) =
+            confirmed_folder(&dir, &[("Philips CD-i", "cdi"), ("SNES", "snes")]);
+        let in_folder = |path: &Path, name: &str| {
+            let moved = folder.join(name);
+            std::fs::rename(path, &moved).unwrap();
+            moved
+        };
+        let chd = in_folder(&chd, "cdi/The 7th Guest (Europe).chd");
+        let zip = in_folder(&zip, "snes/Game (USA).zip");
+        assert_eq!(
+            allowed(&resolve5(&chd, "Philips CD-i", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        assert_eq!(
+            allowed(&resolve5(&zip, "SNES", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        assert!(matches!(
+            resolve5(
+                &chd,
+                "Philips CD-i",
+                confirmed,
+                Some(IdentityPlatform::PlayStation2),
+                None
+            ),
+            Outcome::Contradicted { .. }
+        ));
+        let text = warning_text("SNES", SystemBasis::ConfirmedFolder);
+        assert!(text.contains("you confirmed"), "{text}");
+        assert!(!text.to_lowercase().contains("verified by"), "{text}");
+    }
+
+    /// A library row still saying "confirmed folder" counts only while the
+    /// folder is the one confirmed, on the same storage: replaced, or another
+    /// drive at its path, the game needs its system again.
+    #[test]
+    fn a_confirmed_folder_replaced_since_the_scan_no_longer_lets_its_games_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let confirmed = Some(archivefs_core::CONFIRMED_FOLDER_SOURCE);
+        let (_library, folder) = confirmed_folder(&dir, &[("SNES", "snes")]);
+        let zip = folder.join("snes/Game (USA).zip");
+        std::fs::write(&zip, b"PK\x03\x04rest-of-archive").unwrap();
+        assert_eq!(
+            allowed(&resolve5(&zip, "SNES", confirmed, None, None)),
+            Some(SystemBasis::ConfirmedFolder)
+        );
+        // The row is unchanged; the folder is not the one confirmed.
+        let away = folder.join("snes-away");
+        std::fs::rename(folder.join("snes"), &away).unwrap();
+        std::fs::create_dir(folder.join("snes")).unwrap();
+        std::fs::copy(away.join("Game (USA).zip"), &zip).unwrap();
+        assert_eq!(
+            resolve5(&zip, "SNES", confirmed, None, None),
+            Outcome::NeedsConfirmation("SNES")
+        );
+        // Confirmed for another system: no permission for this one either.
+        let (_other, other) = confirmed_folder(&dir, &[("MegaDrive", "md")]);
+        let rom = other.join("md/Game (USA).zip");
+        std::fs::write(&rom, b"PK\x03\x04rest-of-archive").unwrap();
+        assert_eq!(
+            resolve5(&rom, "SNES", confirmed, None, None),
+            Outcome::NeedsConfirmation("SNES")
+        );
+        media_checks::use_confirmed_store(None);
+    }
+
+    /// A library in `dir` whose folders `<root>/<sub>` are confirmed for
+    /// their systems, with this thread's checks pointed at its store.
+    fn confirmed_folder(
+        dir: &tempfile::TempDir,
+        folders: &[(&str, &str)],
+    ) -> (archivefs_core::Database, std::path::PathBuf) {
+        let root = dir.path().join(format!("library-{}", folders[0].1));
+        let database_path = root.join("library.sqlite3");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut database = archivefs_core::Database::open_or_create(&database_path).unwrap();
+        let store = archivefs_core::confirmed_folders::store_path(&database_path);
+        let chosen: Vec<(std::path::PathBuf, String)> = folders
+            .iter()
+            .map(|(platform, sub)| {
+                let folder = root.join(sub);
+                std::fs::create_dir_all(&folder).unwrap();
+                (folder, platform.to_string())
+            })
+            .collect();
+        archivefs_core::confirmed_folders::confirm(&mut database, &store, &chosen).unwrap();
+        media_checks::use_confirmed_store(Some(store));
+        (database, root)
     }
 
     #[test]
@@ -997,6 +1178,47 @@ mod tests {
         );
     }
 
+    /// While the file is being read nothing is allowed, refused or offered,
+    /// and neither a try nor a remembered choice is used up.
+    #[test]
+    fn a_pending_check_keeps_the_try_and_the_remembered_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let chd = write(&dir, "Jet Set Radio.chd", &[0u8; 4096]);
+        let zip = zip_one(
+            dir.path(),
+            "Game (USA).zip",
+            "Game (USA).sfc",
+            &[0u8; 1024 * 1024],
+        );
+        let context = eframe::egui::Context::default();
+        media_checks::poll(&context);
+        let remembered = || resolve(&chd, "Dreamcast", FOLDER, None, None, Some("Dreamcast"));
+        let tried = || resolve5(&chd, "PC Engine CD", FOLDER, None, Some("Dreamcast"));
+        let offered = || checked_trial_systems(&zip, Some("SNES"), &|_| true);
+        for _ in 0..3 {
+            assert_eq!(remembered(), Outcome::Checking);
+            assert_eq!(tried(), Outcome::Checking);
+            assert_eq!(offered(), Err(Outcome::Checking));
+            assert!(trial_systems(&zip, Some("SNES"), &|_| true).is_empty());
+        }
+        let mut settled = false;
+        for _ in 0..500 {
+            media_checks::poll(&context);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settled = [remembered(), tried()]
+                .iter()
+                .all(|o| *o != Outcome::Checking)
+                && offered() != Err(Outcome::Checking);
+            if settled {
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(allowed(&remembered()), Some(SystemBasis::Remembered));
+        assert_eq!(allowed(&tried()), Some(SystemBasis::Trial));
+        assert_eq!(offered().unwrap().first(), Some(&"SNES"));
+    }
+
     #[test]
     fn a_remembered_launch_choice_replaces_try_anyway_only_for_a_folder_guess() {
         let dir = tempfile::tempdir().unwrap();
@@ -1064,6 +1286,32 @@ mod tests {
         let renamed = ines(&dir, "Misfiled (USA).bin");
         assert_eq!(
             resolve(&renamed, "SNES", FOLDER, None, None, Some("SNES")),
+            Outcome::Contradicted {
+                recorded: "SNES",
+                content: "NES"
+            }
+        );
+    }
+
+    /// The choice itself is bound to path, size and time only. A replacement
+    /// that keeps all three and names another system is still refused.
+    #[test]
+    fn a_same_size_same_time_replacement_naming_another_system_is_refused() {
+        use archivefs_core::launch::remembered_launch_system::RememberedLaunchSystem;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "Game (USA).bin", &[0u8; 16 + 16 * 1024]);
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let remembered = RememberedLaunchSystem::for_current_file(&path, "SNES").unwrap();
+        ines(&dir, "Game (USA).bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(remembered.matches_unchanged(&path), "the known limit");
+        assert_eq!(
+            resolve(&path, "SNES", FOLDER, None, None, Some("SNES")),
             Outcome::Contradicted {
                 recorded: "SNES",
                 content: "NES"

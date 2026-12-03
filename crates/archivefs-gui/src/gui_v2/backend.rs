@@ -31,6 +31,14 @@ pub(super) struct Preferences {
     pub welcome_dismissed: bool,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Automatic background identification against the installed
+    /// catalogues (Check Games). On unless the person switched it off.
+    /// The default is not written, so a first-start save is unchanged.
+    #[serde(
+        default = "default_auto_identify",
+        skip_serializing_if = "is_default_auto_identify"
+    )]
+    pub auto_identify: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -74,6 +82,14 @@ fn default_beginner_hints_enabled() -> bool {
     true
 }
 
+fn default_auto_identify() -> bool {
+    true
+}
+
+fn is_default_auto_identify(enabled: &bool) -> bool {
+    *enabled
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -82,6 +98,7 @@ impl Default for Preferences {
             playing_library: Default::default(),
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),
@@ -155,6 +172,10 @@ pub(super) enum Command {
         archive_id: i64,
         archive_path: PathBuf,
         platform: String,
+    },
+    /// Read, confirm or undo systems confirmed for whole folders.
+    FolderSystems {
+        action: super::confirmed_folders_page::FolderAction,
     },
     /// Remove the person's own system choice for one game.
     ClearSystem {
@@ -258,6 +279,9 @@ pub(super) enum Command {
     SaveSnapshotHistory {
         root: std::path::PathBuf,
         targets: Vec<super::save_snapshots::SnapshotTarget>,
+        /// What the catalogue records about this game, for its backups taken
+        /// before cheats (no game file is read).
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
     CreateSaveSnapshot {
@@ -308,6 +332,7 @@ pub(super) enum Payload {
     SystemAssigned {
         archive_id: i64,
     },
+    FolderSystems(super::confirmed_folders_page::FolderSystems),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -910,6 +935,10 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
         }
+        Command::FolderSystems { action } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
         Command::ClearSystem {
             archive_id,
             archive_path,
@@ -1184,19 +1213,28 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::SaveSnapshotHistory {
             root,
             targets,
+            game_content,
             generation,
-        } => Ok(Payload::SaveSnapshotHistory {
-            report: super::save_snapshots::load_history(
+        } => {
+            let restore_roots =
+                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
+            let receipt_roots = restore_roots
+                .as_ref()
+                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
+            let mut report = super::save_snapshots::load_history(
                 &root,
                 &targets,
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                archivefs_core::save_snapshots::default_single_file_restore_roots()
-                    .ok()
-                    .as_ref()
-                    .map(|(backups, receipts)| (receipts.as_path(), backups.as_path())),
-            ),
-            generation,
-        }),
+                receipt_roots,
+            );
+            if let Some(content) = &game_content {
+                report.pre_cheat =
+                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
+                report.pre_cheat_undo =
+                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
+            }
+            Ok(Payload::SaveSnapshotHistory { report, generation })
+        }
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

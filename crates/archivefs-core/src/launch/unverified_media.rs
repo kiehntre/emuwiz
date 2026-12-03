@@ -373,7 +373,10 @@ pub fn media_system_evidence(path: &Path, platform_id: &str) -> MediaSystemEvide
         return MediaSystemEvidence::Silent;
     }
     // The file itself is the source root, so no folder alias can be read.
-    let report = detect_platform_report(&DetectionRequest::new(path, path).inspecting_content());
+    // Only signatures count below, so the folder is not listed either.
+    let mut request = DetectionRequest::new(path, path);
+    request.read_signatures = true;
+    let report = detect_platform_report(&request);
     let content: Vec<_> = report
         .evidence
         .iter()
@@ -598,6 +601,7 @@ pub fn platform_media_key_of_open_file(
     if !platform_lists_extension(platform_id, extension)
         && !crate::archive_mount_stage::is_archive_mount_request(path, platform_id)
         && !crate::zip_cartridge_stage::is_computer_archive(path, platform_id)
+        && !super::beebjit::is_zipped_disc(path, platform_id)
     {
         return None;
     }
@@ -733,6 +737,71 @@ mod platform_media_tests {
         assert_eq!(
             media_system_evidence(&proper, "NES"),
             MediaSystemEvidence::Agrees
+        );
+    }
+
+    /// The folder is not listed for this answer: what listing it adds was
+    /// never used, whatever lies beside the game.
+    #[test]
+    fn listing_the_folder_never_changed_the_media_answer() {
+        use crate::platform::detect::{DetectionRequest, DetectionSource, detect_platform_report};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dosbox.conf"),
+            "[autoexec]\nmount c .\nc:\ngame.exe\n",
+        )
+        .unwrap();
+        for platform in crate::platform::PLATFORMS {
+            for name in platform.layout.iter().flat_map(|rule| rule.any_of_files) {
+                let path = dir.path().join(name);
+                if !path.exists() {
+                    std::fs::write(path, "x").unwrap();
+                }
+            }
+        }
+        let mut games = vec![ines("Misfiled (USA).sfc", &dir), ines("Game.nes", &dir)];
+        for (name, bytes) in [
+            ("Disc.chd", vec![0u8; 4096]),
+            ("Disc.iso", vec![0u8; 64 * 1024]),
+            ("Rom.bin", vec![7u8; 4096]),
+            ("Game.exe", b"MZ".to_vec()),
+            ("Empty.md", Vec::new()),
+        ] {
+            games.push(dir.path().join(name));
+            std::fs::write(games.last().unwrap(), bytes).unwrap();
+        }
+        let (mut listed_something, mut signatures) = (false, 0);
+        for game in &games {
+            let listed =
+                detect_platform_report(&DetectionRequest::new(game, game).inspecting_content());
+            let mut request = DetectionRequest::new(game, game);
+            request.read_signatures = true;
+            let unlisted = detect_platform_report(&request);
+            let used = |report: &crate::platform::detect::PlatformDetectionReport| {
+                report
+                    .evidence
+                    .iter()
+                    .filter(|e| e.source == DetectionSource::Signature)
+                    .map(|e| (e.platform, e.conclusive, e.detail.clone()))
+                    .collect::<Vec<_>>()
+            };
+            listed_something |= listed
+                .evidence
+                .iter()
+                .any(|e| e.source == DetectionSource::Layout);
+            assert!(
+                unlisted
+                    .evidence
+                    .iter()
+                    .all(|e| e.source != DetectionSource::Layout)
+            );
+            signatures += used(&listed).len();
+            assert_eq!(used(&listed), used(&unlisted), "{}", game.display());
+        }
+        assert!(listed_something && signatures > 0);
+        assert_eq!(
+            media_system_evidence(&games[0], "SNES"),
+            MediaSystemEvidence::Contradicts("NES")
         );
     }
 

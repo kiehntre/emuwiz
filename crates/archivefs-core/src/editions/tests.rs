@@ -26,6 +26,8 @@ fn file(id: i64, platform: &str, stem: &str) -> GameInput {
         size: None,
         virtual_path: false,
         verified: Vec::new(),
+        verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
     }
 }
 
@@ -1717,6 +1719,8 @@ fn sized(id: i64, platform: &str, path: &str, size: u64) -> GameInput {
         size: Some(size),
         virtual_path: false,
         verified: Vec::new(),
+        verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
     }
 }
 
@@ -2200,4 +2204,395 @@ fn a_copy_in_a_mounted_archive_is_never_shown_before_a_plain_one() {
     let work = on.work(1).unwrap();
     assert_eq!(work.editions[0].first_game(), 2);
     assert_eq!(evidence_of(&on, 1), FileEvidence::SameNameAndSize);
+}
+
+fn with_serial(id: i64, platform: &str, stem: &str, serials: &[&str]) -> GameInput {
+    let mut game = file(id, platform, stem);
+    game.verified_serials = serials.iter().map(|serial| (*serial).to_string()).collect();
+    game
+}
+
+fn same_serial_works(index: &EditionIndex) -> Vec<&Work> {
+    index
+        .works
+        .iter()
+        .filter(|work| work.kind == WorkKind::SameSerial)
+        .collect()
+}
+
+#[test]
+fn unplaced_files_with_the_same_verified_serial_are_one_release() {
+    let games = [
+        with_serial(1, "PS2", "Some Game", &["SLES-50001"]),
+        with_serial(2, "PS2", "sg-backup", &["SLES-50001"]),
+        with_serial(3, "PS2", "Other", &["SLUS-20001"]),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    let files: Vec<i64> = works[0]
+        .editions
+        .iter()
+        .flat_map(|edition| &edition.files)
+        .map(|file| file.game)
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert!(files.contains(&1) && files.contains(&2));
+    assert!(
+        works[0]
+            .editions
+            .iter()
+            .flat_map(|edition| &edition.files)
+            .all(|file| file.evidence == FileEvidence::SameSerial)
+    );
+    assert!(index.alone_reason(3).is_some(), "a lone serial stays alone");
+    assert_eq!(index.systems["PS2"].same_serial_groups, 1);
+    // No revision was read from either file: two versions, not copies.
+    assert!(works[0].revision_unverified);
+    assert_eq!(works[0].editions.len(), 2);
+}
+
+#[test]
+fn a_serial_never_groups_across_systems_or_with_several_serials() {
+    let games = [
+        with_serial(1, "PS2", "A", &["SLES-50001"]),
+        with_serial(2, "PSX", "A", &["SLES-50001"]),
+        with_serial(3, "PS2", "B", &["SLES-50001", "SLES-50002"]),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+    for id in 1..=3 {
+        assert!(index.alone_reason(id).is_some(), "file {id} stays alone");
+    }
+}
+
+#[test]
+fn different_verified_serials_are_never_copies_by_name() {
+    let left = with_serial(1, "PS2", "Same Name", &["SLES-50001"]);
+    let right = with_serial(2, "PS2", "Same Name", &["SLUS-20001"]);
+    assert!(known_different(&left, &right));
+    let unknown = file(3, "PS2", "Same Name");
+    assert!(!known_different(&left, &unknown));
+}
+
+#[test]
+fn one_serial_with_different_revisions_is_two_editions_of_one_release() {
+    let mut rev0 = with_serial(1, "GameCube", "Game", &["GALE01"]);
+    rev0.release_qualifiers = vec!["DolphinRevision=0".into()];
+    let mut rev1 = with_serial(2, "GameCube", "Game v1.1", &["GALE01"]);
+    rev1.release_qualifiers = vec!["DolphinRevision=1".into()];
+    let mut rev1_copy = with_serial(3, "GameCube", "game-copy", &["GALE01"]);
+    rev1_copy.release_qualifiers = vec!["DolphinRevision=1".into()];
+    let index = index_with(&[rev0, rev1, rev1_copy], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1, "one release by serial");
+    assert_eq!(works[0].editions.len(), 2, "revisions stay apart");
+    let mut sizes: Vec<usize> = works[0]
+        .editions
+        .iter()
+        .map(|edition| edition.files.len())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, vec![1, 2], "only the same revision is a copy");
+}
+
+#[test]
+fn name_suggestions_do_not_split_a_same_serial_release() {
+    let games = [
+        with_serial(1, "PS2", "Some Game", &["SLES-50001"]),
+        with_serial(2, "PS2", "sg-backup", &["SLES-50001"]),
+    ];
+    let options = Options {
+        suggested: true,
+        ..Options::default()
+    };
+    let index = index_with(&games, &evidence(&[]), options);
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1, "grouped by serial with suggestions on too");
+    let files = works[0]
+        .editions
+        .iter()
+        .flat_map(|edition| &edition.files)
+        .count();
+    assert_eq!(files, 2);
+}
+
+#[test]
+fn catalogue_checked_disc_sets_are_never_grouped_by_serial() {
+    // TOSEC-style checked discs of one set (different hashes, one serial,
+    // a catalogue that publishes no links) keep their catalogue handling:
+    // a disc set never joins the serial pass, checked or not.
+    let mut disc1 = verified(1, "PSX", "c", "Game (Disc 1)");
+    disc1.verified_serials = vec!["SLUS-00001".into()];
+    let mut disc2 = verified(2, "PSX", "c", "Game (Disc 2)");
+    disc2.verified_serials = vec!["SLUS-00001".into()];
+    let mut rev1 = verified(3, "PSX", "c", "Game (Rev 1)");
+    rev1.verified_serials = vec!["SLUS-00001".into()];
+    let index = index_with(&[disc1, disc2, rev1], &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+    assert!(
+        index
+            .works
+            .iter()
+            .flat_map(|work| work.editions.iter().flat_map(|edition| &edition.files))
+            .all(|file| file.evidence != FileEvidence::SameSerial)
+    );
+}
+
+#[test]
+fn same_serial_groups_take_session_choices_like_suggestions() {
+    assert!(WorkKind::SameSerial.session_choice_only());
+    assert!(WorkKind::Suggested.session_choice_only());
+    assert!(!WorkKind::Catalogue.session_choice_only());
+    assert!(!WorkKind::Arcade.session_choice_only());
+}
+
+/// One case: a platform and its files, each a name and release qualifiers.
+type DiscSetCase = (
+    &'static str,
+    &'static [(&'static str, &'static [&'static str])],
+);
+
+#[test]
+fn disc_sets_are_never_grouped_by_serial() {
+    // Each row: files with one serial that belong to a disc set, by a disc
+    // tag in the name (with or without a side) or a header disc number.
+    let cases: [DiscSetCase; 5] = [
+        (
+            "Dreamcast",
+            &[("Game (Disc 1)", &[]), ("Game (Disc 2)", &[])],
+        ),
+        (
+            "Dreamcast",
+            &[
+                ("Game (Disc 1) (Side A)", &[]),
+                ("Game (Disc 1) (Side B)", &[]),
+            ],
+        ),
+        (
+            "GameCube",
+            &[
+                ("backup-a", &["DolphinDiscNumber=1"]),
+                ("backup-b", &["DolphinDiscNumber=1"]),
+            ],
+        ),
+        (
+            "GameCube",
+            &[("Game", &[]), ("Game (Disc 2)", &["DolphinDiscNumber=1"])],
+        ),
+        // Disc 1 (header 0) beside disc 2 of the same serial: the whole
+        // serial is a disc set, so disc 1 is not grouped either.
+        (
+            "GameCube",
+            &[
+                ("backup-a", &["DolphinDiscNumber=0"]),
+                ("backup-b", &["DolphinDiscNumber=0"]),
+                ("backup-c", &["DolphinDiscNumber=1"]),
+            ],
+        ),
+    ];
+    for (platform, files) in cases {
+        let games: Vec<GameInput> = files
+            .iter()
+            .enumerate()
+            .map(|(at, (name, qualifiers))| {
+                let mut game = with_serial(at as i64 + 1, platform, name, &["T-0001"]);
+                game.release_qualifiers = qualifiers.iter().map(|q| (*q).to_string()).collect();
+                game
+            })
+            .collect();
+        let index = index_with(&games, &evidence(&[]), Options::default());
+        assert!(
+            same_serial_works(&index).is_empty(),
+            "{platform} {files:?}: disc sets keep the existing rules"
+        );
+    }
+}
+
+#[test]
+fn single_disc_copies_with_one_serial_are_still_one_release() {
+    // Every GameCube/Wii header has a disc number: 0 for a single-disc game.
+    let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GALE01"]);
+    copy_a.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
+    let mut copy_b = with_serial(2, "GameCube", "Game", &["GALE01"]);
+    copy_b.release_qualifiers = vec!["DolphinRevision=0".into(), "DolphinDiscNumber=0".into()];
+    let index = index_with(&[copy_a, copy_b], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].editions.len(), 1);
+    assert_eq!(works[0].editions[0].files.len(), 2);
+    assert_eq!(works[0].editions[0].playability, Playability::Present);
+}
+
+#[test]
+fn a_serial_alone_never_makes_two_revisions_one_version() {
+    // PS1 Rev 0 and Rev 1 often share a serial and no revision fact is read
+    // from the disc: each file stays its own choosable version, labelled.
+    let games = [
+        with_serial(1, "PSX", "Game (USA)", &["SLUS-00001"]),
+        with_serial(2, "PSX", "Game (USA) (Rev 1)", &["SLUS-00001"]),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert!(works[0].revision_unverified);
+    assert_eq!(works[0].editions.len(), 2);
+    assert!(
+        works[0]
+            .editions
+            .iter()
+            .all(|edition| edition.files.len() == 1)
+    );
+    assert!(WorkKind::SameSerial.session_choice_only());
+}
+
+#[test]
+fn verified_revision_facts_make_copies_and_clear_the_label() {
+    for qualifier in ["DolphinRevision=0", "Pcsx2ExecutableCrc=1a2b3c4d"] {
+        let mut copy_a = with_serial(1, "GameCube", "backup-a", &["GALE01"]);
+        copy_a.release_qualifiers = vec![qualifier.into()];
+        let mut copy_b = with_serial(2, "GameCube", "Game", &["GALE01"]);
+        copy_b.release_qualifiers = vec![qualifier.into()];
+        let index = index_with(&[copy_a, copy_b], &evidence(&[]), Options::default());
+        let works = same_serial_works(&index);
+        assert!(!works[0].revision_unverified, "{qualifier}");
+        assert_eq!(works[0].editions.len(), 1, "{qualifier}");
+        assert_eq!(works[0].editions[0].files.len(), 2, "{qualifier}");
+    }
+}
+
+fn checked(id: i64, platform: &str, name: &str, serial: &str) -> GameInput {
+    let mut file = verified(id, platform, "redump", name);
+    file.verified_serials = vec![serial.into()];
+    file
+}
+
+/// B21 (owner 2026-12-03): checked files the catalogue placed nowhere
+/// group by serial when their catalogue entries name one game. Each
+/// catalogue entry (region, revision) stays a version of its own, copies of
+/// one entry are copies, and the catalogue entry is the evidence, so
+/// neither the revision nor the completeness is called unknown.
+#[test]
+fn checked_files_with_one_serial_and_one_title_are_one_game_with_distinct_versions() {
+    let usa = checked(1, "PS2", "Game (USA)", "SLUS-20001");
+    let rev = checked(2, "PS2", "Game (USA) (Rev 1)", "SLUS-20001");
+    let mut copy = checked(3, "PS2", "Game (USA)", "SLUS-20001");
+    copy.path = "/other/Game (USA).iso".into();
+    let index = index_with(&[usa, rev, copy], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1, "one game");
+    let work = works[0];
+    assert_eq!(work.title, "Game");
+    assert_eq!(
+        work.editions.len(),
+        2,
+        "USA and Rev 1 stay distinct versions"
+    );
+    assert!(
+        work.editions.iter().any(|edition| edition.files.len() == 2),
+        "two copies of one entry are one version"
+    );
+    assert!(!work.revision_unverified);
+    assert!(!work.completeness_unknown);
+    assert!(
+        work.editions
+            .iter()
+            .flat_map(|edition| &edition.files)
+            .all(|file| file.evidence == FileEvidence::Verified)
+    );
+}
+
+/// Codex on #702: renamed checked files whose catalogue entries say
+/// "(Disc 2)" are discs of a set, so they never form a same-serial group,
+/// even with no disc tag left in the file name.
+#[test]
+fn renamed_checked_discs_never_group_by_serial() {
+    let mut first = checked(1, "PS1", "Game (USA) (Disc 2)", "SLUS-00002");
+    first.file_stem = "Game".into();
+    first.path = "/roms/Game.chd".into();
+    let mut second = checked(2, "PS1", "Game (USA) (Disc 2)", "SLUS-00002");
+    second.file_stem = "Game copy".into();
+    second.path = "/other/Game copy.chd".into();
+    let index = index_with(&[first, second], &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+}
+
+/// A shared serial alone never groups checked files: entries that name
+/// different games keep every checked file on its own, while unchecked
+/// files with that serial still group among themselves (#636).
+#[test]
+fn a_shared_serial_alone_never_groups_checked_files() {
+    let a = checked(1, "PS2", "Alpha (USA)", "SLUS-20002");
+    let b = checked(2, "PS2", "Beta (Japan)", "SLUS-20002");
+    let mut x = file(3, "PS2", "Some dump");
+    x.verified_serials = vec!["SLUS-20002".into()];
+    let mut y = file(4, "PS2", "Other dump");
+    y.verified_serials = vec!["SLUS-20002".into()];
+    let index = index_with(&[a, b, x, y], &evidence(&[]), Options::default());
+    assert!(index.work(1).is_none() && index.work(2).is_none());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert!(works[0].completeness_unknown);
+    assert!(index.work(3).is_some() && index.work(4).is_some());
+}
+
+/// ORACLE's addition: the same serial on two systems is two games.
+#[test]
+fn a_serial_reused_on_another_system_never_joins() {
+    let ps2 = checked(1, "PS2", "Game (USA)", "SLUS-20003");
+    let psp = checked(2, "PSP", "Game (USA)", "SLUS-20003");
+    let index = index_with(&[ps2, psp], &evidence(&[]), Options::default());
+    assert!(same_serial_works(&index).is_empty());
+    assert!(index.work(1).is_none() && index.work(2).is_none());
+}
+
+/// A checked and an unchecked copy with one serial: one game; the
+/// unchecked file has no revision fact, so the group says so and does not
+/// call the release complete. Different revision facts split checked files
+/// of one entry.
+#[test]
+fn a_mixed_group_says_what_was_not_checked() {
+    let usa = checked(1, "PS2", "Game (USA)", "SLUS-20004");
+    let mut loose = file(2, "PS2", "game backup");
+    loose.verified_serials = vec!["SLUS-20004".into()];
+    let index = index_with(&[usa, loose], &evidence(&[]), Options::default());
+    let works = same_serial_works(&index);
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].title, "Game", "the catalogue names the game");
+    assert!(works[0].revision_unverified);
+    assert!(works[0].completeness_unknown);
+    assert_eq!(works[0].editions.len(), 2);
+
+    let mut one = checked(3, "GameCube", "Cube (USA)", "GCUE01");
+    one.release_qualifiers = vec!["DolphinRevision=0".into()];
+    let mut two = checked(4, "GameCube", "Cube (USA)", "GCUE01");
+    two.release_qualifiers = vec!["DolphinRevision=1".into()];
+    let index = index_with(&[one, two], &evidence(&[]), Options::default());
+    assert_eq!(same_serial_works(&index)[0].editions.len(), 2);
+}
+
+/// A file a linked catalogue placed never moves into a serial group.
+#[test]
+fn catalogue_placed_files_never_move_into_a_serial_group() {
+    let catalogue = vec![
+        entry("Game (USA)", None),
+        entry("Game (Europe)", Some("Game (USA)")),
+    ];
+    let mut usa = verified(1, "SNES", "nointro", "Game (USA)");
+    usa.verified_serials = vec!["SNS-XX".into()];
+    let mut eur = verified(2, "SNES", "nointro", "Game (Europe)");
+    eur.verified_serials = vec!["SNS-XX".into()];
+    let loose = {
+        let mut f = file(3, "SNES", "loose");
+        f.verified_serials = vec!["SNS-XX".into()];
+        f
+    };
+    let index = index_with(
+        &[usa, eur, loose],
+        &evidence(&[("nointro", catalogue)]),
+        Options::default(),
+    );
+    assert_eq!(index.work(1).unwrap().kind, WorkKind::Catalogue);
+    assert_eq!(index.work(2).unwrap().kind, WorkKind::Catalogue);
+    assert!(same_serial_works(&index).is_empty());
 }

@@ -57,6 +57,7 @@ fn finding(cause: Cause) -> Finding {
         title,
         why,
         fix,
+        missing: None,
         technical: Vec::new(),
     }
 }

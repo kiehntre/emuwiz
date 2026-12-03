@@ -19,6 +19,7 @@ fn gb(name: &str, address: u32, value: u32) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 
@@ -37,6 +38,7 @@ fn rig() -> Rig {
         data: d.path().join("data"),
         dest: root.join("Gambatte/G.cht"),
         target: RetroArchTarget {
+            rule: crate::cheat_finder::native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
             cheat_root: root,
             core_file: None,
         },

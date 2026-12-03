@@ -19,11 +19,13 @@ pub(in crate::gui_v2) fn cheat(name: &str, address: u32) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 
 pub(in crate::gui_v2) fn export(dir: &Path, run: &str, at: u64, cheats: &[SavedCheat]) -> PathBuf {
     let target = RetroArchTarget {
+        rule: native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
         cheat_root: dir.join("cheats"),
         core_file: None,
     };
