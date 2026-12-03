@@ -832,3 +832,28 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
     fs::write(&file, b"tampered").unwrap();
     assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).is_err());
 }
+
+#[test]
+fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
+    // Plain Play reports nothing about cheats.
+    assert_eq!(capture::cheat_tracking(false, None, true), None);
+    assert_eq!(capture::cheat_tracking(false, None, false), None);
+    // Play with cheats: Ok only when observed; otherwise a reason that says so.
+    assert_eq!(capture::cheat_tracking(true, None, true), Some(Ok(())));
+    let refused = format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs");
+    for observed in [true, false] {
+        assert_eq!(
+            capture::cheat_tracking(true, Some(&refused), observed),
+            Some(Err(refused.clone()))
+        );
+    }
+    let detached = capture::cheat_tracking(true, None, false)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        detached.starts_with(CHEAT_TRACKING_UNVERIFIED),
+        "{detached}"
+    );
+    assert!(CHEAT_TRACKING_UNVERIFIED.contains("could not be verified"));
+    assert!(CHEAT_TRACKING_UNVERIFIED.contains("not recorded as made with cheats"));
+}

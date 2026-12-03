@@ -34,6 +34,9 @@ mod store;
 pub(crate) use capture::prepare_attested;
 pub use inventory::inventory_with_sram_origins;
 static DIAGNOSTIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// How a Play with cheats session that could not be observed is explained:
+/// the game still plays, but its saves are not recorded as made with cheats.
+pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could not be verified, so saves from this session are not recorded as made with cheats: ";
 fn diagnostic(reason: String) {
     if let Ok(mut d) = DIAGNOSTIC.lock() {
         *d = Some(reason);

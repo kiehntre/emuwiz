@@ -396,7 +396,13 @@ impl Prepared {
             Ok(())
         })();
         if let Err(e) = result {
-            reason = Some(e);
+            // A Play with cheats session says so: its saves are not recorded
+            // as made with cheats, and nothing implies they were.
+            reason = Some(if self.cheats.is_some() {
+                format!("{}{e}", super::CHEAT_TRACKING_UNVERIFIED)
+            } else {
+                e
+            });
             origins.clear();
         }
         let receipt = Receipt {
@@ -421,6 +427,10 @@ impl Prepared {
 pub(crate) struct LaunchObservation {
     observed: Option<Prepared>,
     unobserved: Option<(store::Store, Lease)>,
+    /// A Play with cheats launch (an attestation was given).
+    attested: bool,
+    /// Why an attested launch cannot be observed, shown to the person.
+    cheat_refusal: Option<String>,
 }
 /// The marker `compose_base_config` writes between the person's own settings
 /// and the launch's generated ones.
@@ -554,6 +564,24 @@ pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+/// What a launch reports about cheat-save tracking: `None` for plain Play;
+/// for Play with cheats, `Ok` only when the session is observed, otherwise
+/// the reason, which always says tracking could not be verified.
+pub(super) fn cheat_tracking(
+    attested: bool,
+    refusal: Option<&str>,
+    observed: bool,
+) -> Option<Result<(), String>> {
+    attested.then(|| match (refusal, observed) {
+        (Some(reason), _) => Err(reason.to_string()),
+        (None, true) => Ok(()),
+        (None, false) => Err(format!(
+            "{}the save observer could not be attached",
+            super::CHEAT_TRACKING_UNVERIFIED
+        )),
+    })
+}
+
 /// Prepares observation of a native RetroArch launch; `cheats` is a Play
 /// with cheats launch's attestation (None for plain Play).
 #[cfg(target_os = "linux")]
@@ -565,9 +593,15 @@ pub(crate) fn prepare_attested(
         Ok(observed) => Ok(LaunchObservation {
             observed: Some(observed),
             unobserved: None,
+            attested: cheats.is_some(),
+            cheat_refusal: None,
         }),
         Err(reason) => {
-            super::diagnostic(reason);
+            let reason = match cheats {
+                Some(_) => format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED),
+                None => reason,
+            };
+            super::diagnostic(reason.clone());
             let unobserved = if command.selection.profile.profile_kind == ProfileKind::Native {
                 let result = (|| -> Result<_, String> {
                     let store = store::Store::open(&catalogue_root()?, true)?;
@@ -581,6 +615,8 @@ pub(crate) fn prepare_attested(
             Ok(LaunchObservation {
                 observed: None,
                 unobserved,
+                attested: cheats.is_some(),
+                cheat_refusal: cheats.map(|_| reason),
             })
         }
     }
@@ -588,30 +624,58 @@ pub(crate) fn prepare_attested(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn prepare_attested(
     command: &RetroArchCommand,
-    _cheats: Option<&CheatRunAttestation>,
+    cheats: Option<&CheatRunAttestation>,
 ) -> std::io::Result<LaunchObservation> {
     let _ = command;
     Ok(LaunchObservation {
         observed: None,
         unobserved: None,
+        attested: cheats.is_some(),
+        cheat_refusal: cheats.map(|_| {
+            format!(
+                "{}not supported on this system",
+                super::CHEAT_TRACKING_UNVERIFIED
+            )
+        }),
     })
 }
 impl LaunchObservation {
+    /// Starts the process. The second value is, for a Play with cheats
+    /// launch only, whether this session is being observed so that its saves
+    /// can be recorded as made with cheats, or why not; `None` for plain Play.
     pub(crate) fn spawn(
         self,
         prepared: &PreparedProcessCommand,
         capture: process_spawn::OutputCapture,
-    ) -> std::io::Result<WatchedProcess> {
+    ) -> std::io::Result<(WatchedProcess, Option<Result<(), String>>)> {
+        let tracking =
+            |observed: bool| cheat_tracking(self.attested, self.cheat_refusal.as_deref(), observed);
         #[cfg(target_os = "linux")]
         {
+            let tracking_refused = tracking(false);
+            let tracking_observed = tracking(true);
             match self.observed {
-                Some(observation) => spawn_observed(observation, prepared, capture),
-                None => spawn_unobserved(self.unobserved, prepared, capture),
+                Some(observation) => {
+                    spawn_observed(observation, prepared, capture).map(|(watched, observed)| {
+                        (
+                            watched,
+                            if observed {
+                                tracking_observed
+                            } else {
+                                tracking_refused
+                            },
+                        )
+                    })
+                }
+                None => spawn_unobserved(self.unobserved, prepared, capture)
+                    .map(|watched| (watched, tracking_refused)),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let tracking = tracking(false);
             process_spawn::spawn_watched_process_captured(prepared, capture)
+                .map(|watched| (watched, tracking))
         }
     }
 }
@@ -620,7 +684,7 @@ fn spawn_observed(
     observation: Prepared,
     prepared: &PreparedProcessCommand,
     capture: process_spawn::OutputCapture,
-) -> std::io::Result<WatchedProcess> {
+) -> std::io::Result<(WatchedProcess, bool)> {
     let (parent, child) = UnixStream::pair()?;
     let child: File = OwnedFd::from(child).into();
     let mut cookie = 0u64;
@@ -639,7 +703,8 @@ fn spawn_observed(
             "Native socket identity unavailable; automatic SRAM capture disabled".into(),
         );
         let Prepared { store, lease, .. } = observation;
-        return spawn_unobserved(Some((store, lease)), prepared, capture);
+        return spawn_unobserved(Some((store, lease)), prepared, capture)
+            .map(|watched| (watched, false));
     }
     let environment: Vec<(OsString, OsString)> = vec![
         (
@@ -702,7 +767,7 @@ fn spawn_observed(
     if result.is_err() {
         failure_stop.store(true, Ordering::Release);
     }
-    result
+    result.map(|watched| (watched, true))
 }
 #[cfg(target_os = "linux")]
 fn spawn_unobserved(
