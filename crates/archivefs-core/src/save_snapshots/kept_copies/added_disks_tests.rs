@@ -119,7 +119,7 @@ impl World {
         names
     }
     fn to_undo(&self, game: &Path) -> Option<AddedDisks> {
-        newest(&self.folders, game, &[])
+        newest(&self.folders, game, NO_HISTORY)
     }
 }
 
@@ -426,4 +426,158 @@ fn an_undo_that_stopped_part_way_can_be_done_again() {
     assert!(others.iter().all(|path| !path.exists()), "{others:?}");
     assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
     assert!(world.to_undo(&world.disk(1)).is_none());
+}
+
+/// Codex P1 on #735: every disk Undo takes back stays leased from its check
+/// to its removal. A program opening one to write in between (the emulator,
+/// starting) breaks the lease: nothing is removed, the journal stays, and
+/// the program's write lands on the disk, kept.
+#[test]
+fn a_disk_opened_by_another_program_while_undo_runs_is_never_removed() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let disk = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path
+        .clone();
+    let inode = fs::metadata(&disk).unwrap().ino();
+    let writer = std::cell::RefCell::new(None);
+    let between = || {
+        let disk = disk.clone();
+        *writer.borrow_mut() = Some(std::thread::spawn(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(&disk).unwrap();
+            file.write_all(b" saved").unwrap();
+        }));
+        let needle = format!(":{inode} ");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fs::read_to_string("/proc/locks")
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.contains("BREAKING") && line.contains(&needle))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "opening the disk to write never broke Undo's lease"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let refused = undo_added_disks_with(&world.folders, &added, &NoEmulator, &between).unwrap_err();
+    writer.take().unwrap().join().unwrap();
+    assert!(refused.contains("opened by another program"), "{refused}");
+    assert_eq!(fs::read_to_string(&disk).unwrap(), "disk 3 saved");
+    assert_eq!(world.copies().len(), 3);
+    // Still offered for Undo, which now refuses: the game saved onto it.
+    let again = world.to_undo(&world.disk(1)).unwrap();
+    assert_eq!(again.journal, added.journal);
+    assert!(undo_added_disks(&world.folders, &again, &NoEmulator).is_err());
+    assert_eq!(world.copies().len(), 3);
+}
+
+/// Codex P2 on #735: an add made from one disk's page is the whole game's:
+/// its Undo is offered from every disk's page, and an add that never
+/// finished blocks another one started from any of them.
+#[test]
+fn an_add_made_from_one_disks_page_is_seen_from_every_disk_of_the_game() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    for n in [1, 2, 3] {
+        let seen = world.to_undo(&world.disk(n));
+        assert_eq!(
+            seen.map(|a| a.journal),
+            Some(added.journal.clone()),
+            "disk {n}"
+        );
+    }
+    let mut added = added;
+    added.status = AddedStatus::Started;
+    write(&added).unwrap();
+    fs::write(world.dir.path().join("Game (Disk 4).d64"), "disk 4").unwrap();
+    let blocked = world
+        .add_to(
+            &world.disk(2),
+            &world.dir.path().join("Game (Disk 4).d64"),
+            NO_DAT,
+            true,
+            &NoEmulator,
+        )
+        .unwrap_err();
+    assert!(blocked.contains("did not finish"), "{blocked}");
+    // Settled from another disk's page.
+    let to_undo = world.to_undo(&world.disk(2)).unwrap();
+    undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap();
+    assert_eq!(world.copies().len(), 2);
+}
+
+/// Codex P1 on #736: a disk replaced at its path after Undo checked it is
+/// never removed: only the file that was checked (its inode, leased) is.
+#[test]
+fn a_disk_replaced_after_undo_checked_it_survives_undo() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let disk = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path
+        .clone();
+    let moved = disk.with_extension("moved");
+    let between = || {
+        fs::rename(&disk, &moved).unwrap();
+        fs::write(&disk, "replacement").unwrap();
+    };
+    let refused = undo_added_disks_with(&world.folders, &added, &NoEmulator, &between).unwrap_err();
+    assert!(
+        refused.contains("replaced after it was checked"),
+        "{refused}"
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), "replacement");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "disk 3");
+    // Still offered, and still refused while the replacement is there.
+    let again = world.to_undo(&world.disk(1)).unwrap();
+    assert_eq!(again.journal, added.journal);
+    assert!(undo_added_disks(&world.folders, &again, &NoEmulator).is_err());
+    assert_eq!(fs::read_to_string(&disk).unwrap(), "replacement");
+}
+
+/// Codex P2 on #736: adds are ordered by the sequence each journal keeps,
+/// never by its random name, and every unfinished one blocks another add.
+#[test]
+fn of_two_adds_in_one_second_the_later_unfinished_one_still_blocks() {
+    let world = World::new();
+    let first = world.add(NO_DAT, true).unwrap();
+    let four = world.dir.path().join("Game (Disk 4).d64");
+    fs::write(&four, "disk 4").unwrap();
+    let mut later = world
+        .add_to(&world.disk(1), &four, NO_DAT, true, &NoEmulator)
+        .unwrap();
+    assert!(later.sequence > first.sequence);
+    // In the same second, the later one stopped before it finished, and its
+    // journal's name sorts first.
+    let mut first = first;
+    let named = |added: &mut AddedDisks, name: &str| {
+        let path = added.journal.with_file_name(name);
+        fs::rename(&added.journal, &path).unwrap();
+        added.journal = path;
+    };
+    named(&mut first, "added-zzzzzz.json");
+    named(&mut later, "added-aaaaaa.json");
+    later.unix_seconds = first.unix_seconds;
+    later.status = AddedStatus::Started;
+    write(&first).unwrap();
+    write(&later).unwrap();
+    let five = world.dir.path().join("Game (Disk 5).d64");
+    fs::write(&five, "disk 5").unwrap();
+    let blocked = world
+        .add_to(&world.disk(1), &five, NO_DAT, true, &NoEmulator)
+        .unwrap_err();
+    assert!(blocked.contains("did not finish"), "{blocked}");
+    let to_undo = world.to_undo(&world.disk(1)).unwrap();
+    assert_eq!(to_undo.journal, later.journal);
 }
