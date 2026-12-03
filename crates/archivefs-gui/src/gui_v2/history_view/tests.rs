@@ -1202,6 +1202,7 @@ fn history_tells_rom_m_predictions_from_confirmed_results() {
         old: library.join("snes/Game.sfc"),
         new: library.join("snes/Game (USA).sfc"),
         rom_id: "1".into(),
+        server_id: Some("server".into()),
         outcome: Outcome::Continues,
         why: "RomM keeps its entry".into(),
     };
