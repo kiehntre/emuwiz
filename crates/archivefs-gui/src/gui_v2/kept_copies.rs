@@ -12,7 +12,7 @@ use archivefs_core::save_snapshots::{
     SaveSnapshot,
     destination::{self, Settings},
     history::default_closure_observer,
-    kept_copies::{self, Folders, KeptCopy},
+    kept_copies::{self, AddedDisks, Folders, FoundDisk, KeptCopy, OFFER_DISKS_FOUND_BY_NAME},
     tree_restore::{
         TreeRestoreJournal,
         safety::{DirectoryRestorePreview, EmulatorQuiescence, QuiescenceProvider},
@@ -38,6 +38,12 @@ pub(super) struct State {
     settings_error: Option<String>,
     /// The folder just chosen, while it is looked at.
     choosing: Option<Receiver<Result<destination::Destination, String>>>,
+    /// Disks found beside the game that are not in its copy.
+    found: Vec<FoundDisk>,
+    /// The newest add of such disks, which Undo takes back.
+    added: Option<AddedDisks>,
+    /// The person is looking at what adding the found disks does.
+    reviewing_add: bool,
 }
 
 /// A restore the person is shown before it is done.
@@ -51,6 +57,9 @@ struct Reviewed {
 
 struct Job {
     game: PathBuf,
+    platform: String,
+    /// The library's games in the game's folder: what is known of them.
+    beside: Vec<archivefs_core::PersistedArchive>,
     step: Step,
 }
 
@@ -61,27 +70,72 @@ enum Step {
     Preview(Box<SaveSnapshot>),
     Restore(Box<Reviewed>),
     Undo(Box<TreeRestoreJournal>),
+    AddFound(Vec<PathBuf>),
+    UndoAdded(Box<AddedDisks>),
 }
 
 struct Outcome {
     copies: Vec<KeptCopy>,
+    found: Vec<FoundDisk>,
+    added: Option<AddedDisks>,
     confirm: Option<Box<Reviewed>>,
     /// `None` for a look.
     result: Option<Result<String, String>>,
 }
 
 fn run(job: Job) -> Outcome {
+    let dat = library_dat(&job.beside);
     match Folders::in_use() {
-        Ok(folders) => run_with(&folders, job, &default_closure_observer()),
+        Ok(folders) => run_with(&folders, job, &default_closure_observer(), &dat),
         Err(error) => Outcome {
             copies: Vec::new(),
+            found: Vec::new(),
+            added: None,
             confirm: None,
             result: Some(Err(error)),
         },
     }
 }
 
-fn run_with(folders: &Folders, job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
+/// The current DAT matches of the library's games in the game's folder, by
+/// the shared identity view and its freshness rule. Read-only; anything that
+/// cannot be read is no match.
+fn library_dat(
+    beside: &[archivefs_core::PersistedArchive],
+) -> impl Fn(&Path) -> Vec<archivefs_core::game_identity_view::ViewDatMatch> + use<> {
+    use archivefs_core::game_identity_view::GameIdentityView;
+    let database = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(&path).ok());
+    let catalogues = archivefs_core::dat::sources::default_dat_sources_config_path()
+        .map(|path| archivefs_core::dat::configured_catalogues::load_configured_catalogues(&path))
+        .unwrap_or_default();
+    let known: Vec<_> = beside
+        .iter()
+        .map(|archive| {
+            let matches = database
+                .as_ref()
+                .and_then(|db| GameIdentityView::load_with_lookup(db, archive, &catalogues).ok())
+                .map(|view| view.dat_matches)
+                .unwrap_or_default();
+            (archive.absolute_path.clone(), matches)
+        })
+        .collect();
+    move |path: &Path| {
+        known
+            .iter()
+            .find(|(known, _)| known == path)
+            .map(|(_, matches)| matches.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn run_with(
+    folders: &Folders,
+    job: Job,
+    observer: &dyn QuiescenceProvider,
+    dat: kept_copies::DatMatches,
+) -> Outcome {
     let mut confirm = None;
     let result = match job.step {
         Step::Look => None,
@@ -142,10 +196,45 @@ fn run_with(folders: &Folders, job: Job, observer: &dyn QuiescenceProvider) -> O
             Ok(_) => Ok("Done: the private copy is as it was before the restore.".into()),
             Err(error) => Err(format!("The restore was not undone: {error}")),
         }),
+        Step::AddFound(disks) => Some(
+            match kept_copies::add_found_disks(
+                folders,
+                &job.game,
+                &job.platform,
+                &disks,
+                dat,
+                OFFER_DISKS_FOUND_BY_NAME,
+                observer,
+            ) {
+                Ok(added) => Ok(format!(
+                    "Added to the private copy: {}. The copy was backed up first, nothing in it changed, and your originals were only read. Undo takes the added disks back while the game has not saved onto them.",
+                    added.names().join(", ")
+                )),
+                Err(error) => Err(format!("No disk was added: {error}")),
+            },
+        ),
+        Step::UndoAdded(added) => Some(
+            match kept_copies::undo_added_disks(folders, &added, observer) {
+                Ok(names) => Ok(format!(
+                    "Taken back out of the private copy: {}. Nothing else changed.",
+                    names.join(", ")
+                )),
+                Err(error) => Err(format!("The added disks were not taken back: {error}")),
+            },
+        ),
     };
     let earlier = names_in_history(&job.game).unwrap_or_default();
+    let found = kept_copies::disks_found(
+        folders,
+        &job.game,
+        &job.platform,
+        dat,
+        OFFER_DISKS_FOUND_BY_NAME,
+    );
     Outcome {
         copies: kept_copies::for_game(folders, &job.game, &earlier, observer),
+        found: found.unwrap_or_default(),
+        added: kept_copies::added_disks_to_undo(folders, &job.game),
         confirm,
         result,
     }
@@ -183,6 +272,8 @@ pub(super) fn poll(app: &mut App) {
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Outcome {
             copies: Vec::new(),
+            found: Vec::new(),
+            added: None,
             confirm: None,
             result: Some(Err("The step did not finish.".into())),
         },
@@ -190,6 +281,9 @@ pub(super) fn poll(app: &mut App) {
     let state = &mut app.saves_states.kept;
     state.doing = None;
     state.copies = outcome.copies;
+    state.found = outcome.found;
+    state.added = outcome.added;
+    state.reviewing_add = false;
     state.confirm = outcome.confirm;
     let (message, ok) = match outcome.result {
         None => (
@@ -206,17 +300,27 @@ pub(super) fn poll(app: &mut App) {
     app.settle_save_step(id, message, ok);
 }
 
-fn start(app: &mut App, context: &egui::Context, label: &'static str, game: &Path, step: Step) {
+fn start(app: &mut App, context: &egui::Context, label: &'static str, game: &Game, step: Step) {
     if app.saves_states.kept.doing.is_some() || cfg!(test) {
         return;
     }
+    let folder = game.archive.absolute_path.parent();
+    let beside = app
+        .library
+        .games
+        .iter()
+        .filter(|other| other.archive.absolute_path.parent() == folder)
+        .map(|other| other.archive.clone())
+        .collect();
     let id = app
         .activity
         .queue(label, Route::Section(Section::Saves), false);
     app.activity.start(id);
     let (sender, receiver) = channel();
     let job = Job {
-        game: game.to_path_buf(),
+        game: game.archive.absolute_path.clone(),
+        platform: game.platform.clone(),
+        beside,
         step,
     };
     let context = context.clone();
@@ -243,7 +347,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         state.confirm = None;
         state.feedback = None;
         state.disk_name = "Saves".into();
-        start(app, &context, "Checking private copies", &path, Step::Look);
+        state.found.clear();
+        state.added = None;
+        state.reviewing_add = false;
+        start(app, &context, "Checking private copies", game, Step::Look);
     }
     if app.saves_states.kept.loaded_for != Some(key) {
         // Still finishing a step of the game shown before.
@@ -298,6 +405,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
                 }
             });
         }
+        if let Some(next) = found_disks(ui, state, busy) {
+            step = Some(next);
+        }
         if let Some(confirmed) = &state.confirm {
             match review(ui, confirmed, busy) {
                 Answer::Restore => step = Some(("Restoring a private copy", Step::Restore(confirmed.clone()))),
@@ -312,8 +422,109 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         app.saves_states.kept.confirm = None;
     } else if let Some((label, step)) = step {
         app.saves_states.kept.feedback = None;
-        start(app, &context, label, &path, step);
+        match step {
+            // Asking for the preview, or cancelling it, changes nothing.
+            Step::Look => app.saves_states.kept.reviewing_add = true,
+            Step::AddFound(disks) if disks.is_empty() => {
+                app.saves_states.kept.reviewing_add = false;
+            }
+            step => start(app, &context, label, game, step),
+        }
     }
+}
+
+/// What is said of disks found beside the game that its copy does not have.
+pub(super) const FOUND_HEADING: &str = "Disks found beside this game, not in its private copy";
+
+/// The disks found beside the game, what adding them does, and Undo. A step
+/// `Look` asks for the preview, which is shown here and changes nothing.
+fn found_disks(ui: &mut egui::Ui, state: &State, busy: bool) -> Option<(&'static str, Step)> {
+    let mut step = None;
+    let blocked = busy
+        || state.copies.iter().any(|c| {
+            c.unfinished() || (c.bytes.is_some() && c.in_use != EmulatorQuiescence::Closed)
+        });
+    if !state.found.is_empty() {
+        ui.separator();
+        ui.strong(FOUND_HEADING);
+        ui.label(
+            "Playing the game does not add them: its private copy is never rebuilt by itself.",
+        );
+        for found in &state.found {
+            ui.label(format!(
+                "{} · {} · {}",
+                found.name,
+                human_bytes(found.bytes),
+                found.found_by.said()
+            ));
+        }
+        let offered: Vec<PathBuf> = state
+            .found
+            .iter()
+            .filter(|f| f.offered)
+            .map(|f| f.disk.clone())
+            .collect();
+        if offered.len() < state.found.len() {
+            ui.colored_label(
+                theme::warning(ui),
+                "EmuWiz adds only disks a DAT verifies as this game's. A disk found by its name alone is not added.",
+            );
+        }
+        if !offered.is_empty() && !state.reviewing_add {
+            if ui
+                .add_enabled(!blocked, egui::Button::new("Add to private copy…"))
+                .clicked()
+            {
+                step = Some(("Previewing found disks", Step::Look));
+            }
+        } else if !offered.is_empty() {
+            let names: Vec<String> = state
+                .found
+                .iter()
+                .filter(|f| f.offered)
+                .map(|f| format!("{} ({})", f.name, human_bytes(f.bytes)))
+                .collect();
+            ui.label(format!(
+                "Copied into the private copy: {}.",
+                names.join(", ")
+            ));
+            ui.label("A backup of the copy is made first. Nothing already in the copy changes, and your originals are only read. Undo takes the added disks back while the game has not saved onto them.");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!blocked, egui::Button::new("Confirm add"))
+                    .clicked()
+                {
+                    step = Some(("Adding found disks", Step::AddFound(offered.clone())));
+                }
+                if ui.button("Cancel").clicked() {
+                    step = Some(("", Step::AddFound(Vec::new())));
+                }
+            });
+        }
+    }
+    if let Some(added) = &state.added {
+        ui.separator();
+        let unfinished = added.status == kept_copies::AddedStatus::Started;
+        ui.label(if unfinished {
+            format!(
+                "Adding {} to the private copy did not finish. Undo settles it.",
+                added.names().join(", ")
+            )
+        } else {
+            format!("Added to the private copy: {}.", added.names().join(", "))
+        });
+        if ui
+            .add_enabled(!blocked, egui::Button::new("Undo adding disks"))
+            .on_hover_text("Refused if the game has saved onto an added disk since.")
+            .clicked()
+        {
+            step = Some((
+                "Taking added disks back",
+                Step::UndoAdded(Box::new(added.clone())),
+            ));
+        }
+    }
+    step
 }
 
 fn one_copy(ui: &mut egui::Ui, copy: &KeptCopy, busy: bool) -> Option<(&'static str, Step)> {

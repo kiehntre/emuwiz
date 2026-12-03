@@ -44,13 +44,18 @@ fn the_page_steps_back_up_restore_and_undo_one_games_copy() {
             &folders,
             Job {
                 game: game.clone(),
+                platform: "Commodore 64".into(),
+                beside: Vec::new(),
                 step,
             },
             &NoEmulator,
+            &|_| Vec::new(),
         )
     };
     let looked = step(Step::Look);
     assert!(looked.result.is_none());
+    // A cartridge: no disks are looked for beside it.
+    assert!(looked.found.is_empty() && looked.added.is_none());
     assert_eq!(looked.copies[0].folder, folder);
 
     let made = step(Step::BackUp(folder.clone()));
@@ -85,4 +90,101 @@ fn the_page_steps_back_up_restore_and_undo_one_games_copy() {
     fs::write(&copy, b"good progress").unwrap();
     step(Step::Undo(Box::new(journal))).result.unwrap().unwrap();
     assert_eq!(fs::read(&copy).unwrap(), b"later progress");
+}
+
+fn found_texts(state: &State) -> (String, Option<(&'static str, Step)>) {
+    let context = egui::Context::default();
+    let mut step = None;
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            step = found_disks(ui, state, false);
+        });
+    });
+    fn add(shape: &egui::Shape, found: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                found.push_str(text.galley.text());
+                found.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, found)),
+            _ => {}
+        }
+    }
+    let mut found = String::new();
+    for shape in &output.shapes {
+        add(&shape.shape, &mut found);
+    }
+    (found, step)
+}
+
+fn found_disk(name: &str, found_by: kept_copies::FoundBy, offered: bool) -> FoundDisk {
+    FoundDisk {
+        disk: PathBuf::from(format!("/games/{name}")),
+        name: name.into(),
+        bytes: 174_848,
+        found_by,
+        offered,
+        named_with_game: false,
+    }
+}
+
+#[test]
+fn disks_found_beside_a_game_are_listed_with_why_and_only_verified_ones_are_offered() {
+    let verified = kept_copies::FoundBy::Dat {
+        game: "Trinity (1986)(Infocom)".into(),
+        catalogue: "tosec-c64".into(),
+    };
+    let mut state = State {
+        found: vec![
+            found_disk("Trinity (Side C).d64", verified, true),
+            found_disk("Trinity (Side D).d64", kept_copies::FoundBy::Name, false),
+        ],
+        ..State::default()
+    };
+    let (text, step) = found_texts(&state);
+    assert!(step.is_none());
+    assert!(text.contains(FOUND_HEADING), "{text}");
+    assert!(text.contains("never rebuilt by itself"), "{text}");
+    let line = |name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(name))
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        line("Trinity (Side C)").contains("verified: tosec-c64"),
+        "{text}"
+    );
+    let by_name = line("Trinity (Side D)");
+    assert!(
+        by_name.contains("found beside the game by its name"),
+        "{text}"
+    );
+    assert!(!by_name.contains("verified"), "{text}");
+    assert!(
+        text.contains("A disk found by its name alone is not added"),
+        "{text}"
+    );
+    assert!(text.contains("Add to private copy"), "{text}");
+    // The preview names exactly what is copied, and that nothing else changes.
+    state.reviewing_add = true;
+    let (text, _) = found_texts(&state);
+    assert!(
+        text.contains("Copied into the private copy: Trinity (Side C).d64"),
+        "{text}"
+    );
+    assert!(!text.contains("Side D).d64 ("), "{text}");
+    assert!(
+        text.contains("A backup of the copy is made first"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Confirm add") && text.contains("Cancel"),
+        "{text}"
+    );
+    // Nothing offered: no button to add.
+    state.found.remove(0);
+    state.reviewing_add = false;
+    let (text, _) = found_texts(&state);
+    assert!(!text.contains("Add to private copy"), "{text}");
 }
