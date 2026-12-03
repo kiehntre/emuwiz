@@ -3202,6 +3202,7 @@ impl Workshop {
                 Err(why) => return refused("code", &why),
             },
             name,
+            description: String::new(),
             stage: Stage::Imported,
             evidence,
             profile: self.profile_id.to_string(),
@@ -4322,6 +4323,7 @@ mod tests {
         let c = SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "Two".into(),
+            description: String::new(),
             stage: Stage::Imported,
             evidence: String::new(),
             profile: w.profile_id.into(),
@@ -4492,6 +4494,7 @@ mod tests {
         let mut c = SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "two".into(),
+            description: String::new(),
             stage: Stage::Imported,
             evidence: String::new(),
             profile: "nintendo-64-parallel-n64".into(),
