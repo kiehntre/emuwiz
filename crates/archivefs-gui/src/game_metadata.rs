@@ -339,14 +339,16 @@ impl GameMetadataWorker {
     /// reply - the caller re-derives "does the focused game have an
     /// answer yet" every frame, so without this guard the same `Lookup`
     /// would be sent again on every frame between selection and reply.
-    pub(crate) fn request(&mut self, local_path: &Path) {
+    /// Asks for one game's information. Returns whether a new request was
+    /// queued: not when the same path is already being looked up.
+    pub(crate) fn request(&mut self, local_path: &Path) -> bool {
         if !should_send_lookup(&self.in_flight, local_path) {
-            return;
+            return false;
         }
         self.in_flight = Some(local_path.to_path_buf());
-        let _ = self
-            .requests
-            .send(WorkerMessage::Lookup(local_path.to_path_buf()));
+        self.requests
+            .send(WorkerMessage::Lookup(local_path.to_path_buf()))
+            .is_ok()
     }
 
     /// "Update game information": re-opens the identity cache from disk.
@@ -389,6 +391,13 @@ pub(crate) fn needs_lookup(
     library_refreshed: bool,
 ) -> bool {
     focused.is_some() && (answered != focused || library_refreshed)
+}
+
+/// Whether a library refresh has been answered for: only once a lookup was
+/// actually queued after it. A lookup already in flight may have read the
+/// library before the refresh, so its answer does not count.
+pub(crate) fn refresh_settled(library_refreshed: bool, request_queued: bool) -> bool {
+    library_refreshed && request_queued
 }
 
 /// RomM's record for this exact file first. Only when RomM has no record at
@@ -580,5 +589,21 @@ mod tests {
         assert!(needs_lookup(Some(&first), Some(&second), false));
         assert!(needs_lookup(None, Some(&second), false));
         assert!(!needs_lookup(Some(&first), None, true));
+    }
+
+    #[test]
+    fn a_refresh_stays_pending_while_the_same_lookup_is_in_flight() {
+        // The earlier lookup for this path is still running, so no new one
+        // was queued: its answer may predate the refresh.
+        assert!(!refresh_settled(true, false));
+        assert!(refresh_settled(true, true));
+        assert!(!refresh_settled(false, true));
+    }
+
+    #[test]
+    fn the_same_path_is_not_queued_twice_while_in_flight() {
+        let path = PathBuf::from("/library/a.zip");
+        assert!(!should_send_lookup(&Some(path.clone()), &path));
+        assert!(should_send_lookup(&None, &path));
     }
 }
