@@ -204,6 +204,26 @@ pub fn has_80_columns(platform_id: &str) -> bool {
     platform_id == "Commodore 128"
 }
 
+/// Whether the controller's joystick port can be chosen: VICE's two.
+pub fn has_joystick_ports(platform_id: &str) -> bool {
+    matches!(platform_id, "Commodore 64" | "Commodore 128")
+}
+
+/// Whether the game's saves go with its private copy, or it is not played:
+/// Caprice32 (cap32) keeps a disk's changes as `<disk file name>.sav` in
+/// RetroArch's save folder, never in the disk. Games' disks are often named
+/// alike (`Side A.dsk`), so in one shared folder they would take each other's
+/// saves, and a rename would lose them.
+pub fn saves_kept_with_copy(platform_id: &str) -> bool {
+    platform_id == CPC
+}
+
+const CPC: &str = "Amstrad CPC";
+/// The core that plays Amstrad CPC disks from a private copy.
+const CPC_CORE: &str = "cap32";
+/// Where RetroArch puts a game's saves; set for the copy's folder alone.
+const SAVES: &str = "savefile_directory";
+
 /// A choice and a launch must not each write over what the other recorded.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -379,16 +399,25 @@ fn core_name(library: &Path) -> Option<&'static str> {
     match library.file_stem()?.to_str()? {
         "vice_x128_libretro" => Some("VICE x128"),
         "vice_x64sc_libretro" => Some("VICE x64sc"),
+        // Its library name, which RetroArch names the folder by, not the
+        // `corename` in its .info ("Caprice32").
+        "cap32_libretro" => Some(CPC_CORE),
         _ => None,
     }
 }
 
 /// Sets up what `started`, a private copy of the game in `store`, is played
 /// with. The same for every launch, so a choice taken back is undone here.
+/// `home` is the folder of the copy's disks; `own_saves` is
+/// [`saves_kept_with_copy`]: then the saves are put in `home`, or the game is
+/// not played.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     settings: &Settings,
     arguments: &[OsString],
     started: &Path,
+    home: &Path,
+    own_saves: bool,
     store: &Store,
     play: &Play,
 ) -> Result<(), String> {
@@ -397,6 +426,9 @@ pub(super) fn prepare(
         .position(|argument| argument == "-L")
         .and_then(|at| arguments.get(at + 1))
         .and_then(|library| core_name(Path::new(library)));
+    if own_saves && (core != Some(CPC_CORE) || copy_folder(started).is_none()) {
+        return Err(CPC_ONLY.into());
+    }
     let (Some(core), Some(copy)) = (core, copy_folder(started)) else {
         return match play.controls() {
             Some(Controls::Keyboard) if play.choice.controls.is_some() => Err(
@@ -409,12 +441,45 @@ pub(super) fn prepare(
     };
     let core_folder = settings.core_folder(core)?;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    controls(settings, core, &core_folder, copy, started, store, play)?;
+    let saves = own_saves.then_some(home);
+    controls(
+        settings,
+        core,
+        &core_folder,
+        copy,
+        started,
+        saves,
+        store,
+        play,
+    )?;
     options(settings, core, &core_folder, copy, started, store, play)
 }
 
+const CPC_ONLY: &str = "EmuWiz plays Amstrad CPC disks with RetroArch's Caprice32 (cap32) core, \
+    which it can keep each game's saves apart for. Choose that core for this game.";
+
+/// What the copy's own settings file holds: the keys or the controller, and
+/// where the game's saves go when they are kept with its copy.
+fn wanted_text(keyboard: bool, saves: Option<&Path>) -> Result<String, String> {
+    let mut text = String::from(if keyboard { KEYBOARD } else { STICK });
+    if let Some(home) = saves {
+        let home = home
+            .to_str()
+            .filter(|home| !home.contains(['"', '\n', '\r']))
+            .ok_or("the private copy's folder has a name RetroArch's settings cannot hold")?;
+        text.push_str(&format!("{SAVES} = \"{home}\"\n"));
+    }
+    Ok(text)
+}
+
+/// Why the game's saves cannot be kept with its copy.
+fn saves_refused(why: &str) -> String {
+    format!("this game is not started, because its saves could not be kept with it: {why}")
+}
+
 /// Sets up the keys or the controller for the copy `copy`, in its own
-/// RetroArch settings file.
+/// RetroArch settings file, and where its saves go when `saves` is given:
+/// then anything that stops that refuses the launch.
 #[allow(clippy::too_many_arguments)]
 fn controls(
     settings: &Settings,
@@ -422,10 +487,116 @@ fn controls(
     core_folder: &Path,
     copy: &str,
     started: &Path,
+    saves: Option<&Path>,
     store: &Store,
     play: &Play,
 ) -> Result<(), String> {
     let target = core_folder.join(format!("{copy}.cfg"));
+    let done = controls_file(
+        settings,
+        core,
+        core_folder,
+        &target,
+        started,
+        saves,
+        store,
+        play,
+    );
+    let Some(home) = saves else {
+        return done;
+    };
+    done.map_err(|why| saves_refused(&why))?;
+    // Whoever made the file, RetroArch must read it, and put its own save
+    // folder back after the game: a file made by the player (left as it is,
+    // and not looked at above) is no exception. Otherwise the game would
+    // save into the shared folder, where same-named disks of other games are.
+    if !settings.on("auto_overrides_enable", true) {
+        return Err(saves_refused(
+            "RetroArch is set not to load settings for one folder (Settings > Configuration > \
+             \"Load Override Files Automatically\"). Turn that on",
+        ));
+    }
+    if settings.value(SAVES).is_none() {
+        return Err(saves_refused(
+            "RetroArch's settings file does not name its save folder yet, and RetroArch could \
+             then keep the game's for every game. Save its settings once (Main Menu > \
+             Configuration File > \"Save Current Configuration\")",
+        ));
+    }
+    // Whoever made the file, it must send the saves to the copy.
+    let text = read(&target)?.unwrap_or_default();
+    match value(&text, SAVES) {
+        Some(set) if Path::new(&set) == home => {}
+        _ => {
+            return Err(saves_refused(&format!(
+                "{} does not send them to the game's private copy. EmuWiz leaves that file as it \
+                 is; remove it to let EmuWiz set it up again",
+                target.display()
+            )));
+        }
+    }
+    // RetroArch reads settings for a game's name after its folder's, and
+    // they come first: one sending saves elsewhere would win.
+    let game = started
+        .file_stem()
+        .map(|stem| core_folder.join(format!("{}.cfg", stem.to_string_lossy())));
+    let for_name = match &game {
+        Some(game) => read(game)?,
+        None => None,
+    };
+    if let (Some(game), Some(text)) = (&game, &for_name)
+        && value(text, SAVES).is_some_and(|set| Path::new(&set) != home)
+    {
+        return Err(saves_refused(&format!(
+            "RetroArch's settings for games of this name, {}, send them elsewhere, and RetroArch \
+             reads those last. EmuWiz leaves that file as it is",
+            game.display()
+        )));
+    }
+    // Where in the save folder: by core is in the copy, and read there; by
+    // the game's folder or into it is not (each disk played by itself and a
+    // set's list are in different folders, a list outside the copy).
+    for (setting, called) in SAVES_ELSEWHERE {
+        let on = [for_name.as_deref(), Some(text.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(|text| value(text, setting))
+            .map_or_else(|| settings.on(setting, false), |set| set == "true");
+        if on {
+            return Err(saves_refused(&format!(
+                "RetroArch is set to {called}, which puts them outside the game's private copy. \
+                 Turn that off (Settings > Saving)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// RetroArch settings that put a game's saves somewhere by its content's
+/// folder, and what RetroArch calls them.
+const SAVES_ELSEWHERE: [(&str, &str); 2] = [
+    (
+        "sort_savefiles_by_content_enable",
+        "\"Sort Saves into Folders by Content Directory\"",
+    ),
+    (
+        "savefiles_in_content_dir",
+        "\"Write Saves to Content Directory\"",
+    ),
+];
+
+#[allow(clippy::too_many_arguments)]
+fn controls_file(
+    settings: &Settings,
+    core: &str,
+    core_folder: &Path,
+    target: &Path,
+    started: &Path,
+    saves: Option<&Path>,
+    store: &Store,
+    play: &Play,
+) -> Result<(), String> {
+    let target = target.to_path_buf();
     let mut kept = store.read()?;
     let mut made = kept.made.iter().find(|made| made.path == target).cloned();
     let was = made.as_ref().map(state).transpose()?;
@@ -444,8 +615,9 @@ fn controls(
         _ => Ok(()),
     };
     let keyboard = play.controls() == Some(Controls::Keyboard);
-    let wanted = if keyboard { KEYBOARD } else { STICK };
-    // Made for the other way of playing: taken away first.
+    let wanted = wanted_text(keyboard, saves)?;
+    let wanted = wanted.as_str();
+    // Made for the other way of playing, or another folder: taken away first.
     if ours
         && made
             .as_ref()
@@ -455,7 +627,7 @@ fn controls(
         (made, ours) = (None, false);
     }
     if !keyboard {
-        return stick(
+        return match stick(
             settings,
             core,
             core_folder,
@@ -464,8 +636,17 @@ fn controls(
             kept,
             &target,
             ours,
-        )
-        .or_else(|()| take_back(&mut store.read()?, &made));
+            wanted,
+        ) {
+            Ok(()) => Ok(()),
+            // Without the stick the D-pad still works; without the saves'
+            // folder the game is not played.
+            Err(()) if saves.is_some() => {
+                take_back(&mut store.read()?, &made)?;
+                Err(STICK_REFUSED.into())
+            }
+            Err(()) => take_back(&mut store.read()?, &made),
+        };
     }
     // Something else is there, and it is the player's.
     if !ours && std::fs::symlink_metadata(&target).is_ok() {
@@ -481,15 +662,26 @@ fn controls(
     // RetroArch 1.21.0 puts back what an override changed only if its settings
     // name it; otherwise it saves the override's value for every game.
     // Looked at for every launch, since the line can go.
-    if settings.value(SETTING).is_none() {
+    let unnamed: Vec<&str> = wanted
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, _)| name.trim())
+        .filter(|name| settings.value(name).is_none())
+        .collect();
+    if !unnamed.is_empty() {
         if ours {
             take_back(&mut kept, &made)?;
         }
-        return refuse(
-            "RetroArch's settings file does not name \"Auto Enable 'Game Focus' Mode\" yet, and \
-             RetroArch could then keep it on for every game. Save its settings once (Main Menu > \
-             Configuration File > \"Save Current Configuration\"), or choose Joystick",
-        );
+        let what = if unnamed == [SETTING] {
+            "\"Auto Enable 'Game Focus' Mode\"".to_string()
+        } else {
+            unnamed.join(", ")
+        };
+        return refuse(&format!(
+            "RetroArch's settings file does not name {what} yet, and RetroArch could then keep \
+             it for every game. Save its settings once (Main Menu > Configuration File > \"Save \
+             Current Configuration\"), or choose Joystick"
+        ));
     }
     let way_out = "input_game_focus_toggle";
     if settings.value(way_out).as_deref() == Some("nul") {
@@ -501,10 +693,10 @@ fn controls(
     if ours {
         return Ok(());
     }
-    store.record(&mut kept, &target, KEYBOARD)?;
+    store.record(&mut kept, &target, wanted)?;
     std::fs::create_dir_all(core_folder)
         .map_err(|e| e.to_string())
-        .and_then(|()| create_whole(&target, KEYBOARD.as_bytes()))
+        .and_then(|()| create_whole(&target, wanted.as_bytes()))
         .and_then(|()| sync(core_folder))
         .map_err(|e| format!("typing in this game could not be set up: {e}"))
 }
@@ -521,6 +713,7 @@ fn stick(
     mut kept: Kept,
     target: &Path,
     ours: bool,
+    wanted: &str,
 ) -> Result<(), ()> {
     // A mouse or paddles: the stick is theirs. Read from the options in use,
     // the game's or its folder's before the core's.
@@ -533,7 +726,7 @@ fn stick(
     }
     // Overrides must be read, and, as for the keyboard, every setting changed
     // must be named in RetroArch's own, or it is kept for every game.
-    let named = STICK
+    let named = wanted
         .lines()
         .filter_map(|line| line.split_once('='))
         .all(|(name, _)| settings.value(name.trim()).is_some());
@@ -545,13 +738,19 @@ fn stick(
     if ours || std::fs::symlink_metadata(target).is_ok() {
         return Ok(());
     }
-    store.record(&mut kept, target, STICK).map_err(|_| ())?;
+    store.record(&mut kept, target, wanted).map_err(|_| ())?;
     std::fs::create_dir_all(core_folder)
         .map_err(|e| e.to_string())
-        .and_then(|()| create_whole(target, STICK.as_bytes()))
+        .and_then(|()| create_whole(target, wanted.as_bytes()))
         .and_then(|()| sync(core_folder))
         .map_err(|_| ())
 }
+
+/// Why the copy's settings file could not be made with the joystick.
+const STICK_REFUSED: &str = "RetroArch must load settings for one folder (Settings > \
+    Configuration > \"Load Override Files Automatically\"), and its settings file must name \
+    every setting changed for the game, or RetroArch could keep them for every game. Save its \
+    settings once (Main Menu > Configuration File > \"Save Current Configuration\")";
 
 /// What a core option is called where it is said.
 fn about(option: &str) -> &'static str {
@@ -575,7 +774,9 @@ fn wanted_options(core: &str, play: &Play) -> Vec<(&'static str, Option<String>)
     if core == "VICE x128" {
         wanted.push((SCREEN, play.columns_80().map(|on| screen_name(on).into())));
     }
-    wanted.push((PORT, play.port().map(|port| port.to_string())));
+    if core.starts_with("VICE ") {
+        wanted.push((PORT, play.port().map(|port| port.to_string())));
+    }
     wanted
 }
 
@@ -755,7 +956,22 @@ mod tests {
             let core = "/cores/vice_x128_libretro.so";
             let started = PathBuf::from(format!("/data/game-working/by-name/{COPY}/Game.m3u"));
             let arguments = ["-L".into(), core.into(), started.clone().into_os_string()];
-            prepare(&settings, &arguments, &started, &store, &play)
+            let home = Path::new("/data/game-working/home");
+            prepare(&settings, &arguments, &started, home, false, &store, &play)
+        }
+        /// An Amstrad CPC disk, its saves kept with the copy, with `core`.
+        fn launch_cpc(&self, digest: &str, core: &str) -> Result<(), String> {
+            let store = self.store(digest);
+            let play = store.play()?;
+            let settings = Settings::at(&self.dir.path().join("retroarch.cfg"), None)?;
+            let core = format!("/cores/{core}_libretro.so");
+            let started = PathBuf::from(format!("/data/game-working/home/{COPY}/Side A.dsk"));
+            let arguments = ["-L".into(), core.into(), started.clone().into_os_string()];
+            let home = Path::new(CPC_HOME);
+            prepare(&settings, &arguments, &started, home, true, &store, &play)
+        }
+        fn cpc_file(&self) -> PathBuf {
+            self.dir.path().join(format!("config/cap32/{COPY}.cfg"))
         }
         fn file(&self, kind: &str) -> PathBuf {
             let folder = self.dir.path().join("config/VICE x128");
@@ -976,6 +1192,158 @@ mod tests {
     const NAMED: &str = "input_auto_game_focus = \"0\"\ninput_game_focus_toggle = \"scroll_lock\"\n\
         input_player1_analog_dpad_mode = \"0\"\ninput_player2_analog_dpad_mode = \"0\"\n\
         input_axis_threshold = \"0.500000\"\n";
+    const CPC_HOME: &str = "/data/game-working/home";
+    /// [`NAMED`], with the save folder named as RetroArch saves it.
+    const CPC_NAMED: &str = "input_auto_game_focus = \"0\"\ninput_game_focus_toggle = \"scroll_lock\"\n\
+        input_player1_analog_dpad_mode = \"0\"\ninput_player2_analog_dpad_mode = \"0\"\n\
+        input_axis_threshold = \"0.500000\"\nsavefile_directory = \"/saves\"\n";
+
+    #[test]
+    fn a_cpc_disk_sends_its_saves_to_its_own_copy_whichever_way_it_is_played() {
+        let player = Player::new(CPC_NAMED);
+        let saves = format!("savefile_directory = \"{CPC_HOME}\"\n");
+        player.launch_cpc("cpc", "cap32").unwrap();
+        assert_eq!(
+            fs::read_to_string(player.cpc_file()).unwrap(),
+            format!("{STICK}{saves}")
+        );
+        player.choose("cpc", pick(Controls::Keyboard, false));
+        player.launch_cpc("cpc", "cap32").unwrap();
+        assert_eq!(
+            fs::read_to_string(player.cpc_file()).unwrap(),
+            format!("{KEYBOARD}{saves}")
+        );
+        // No port or screen options for the CPC, even if one was chosen.
+        player.choose(
+            "cpc",
+            Choice {
+                controls: Some(Controls::Joystick),
+                columns_80: None,
+                port: Some(1),
+            },
+        );
+        player.launch_cpc("cpc", "cap32").unwrap();
+        assert!(
+            !player
+                .dir
+                .path()
+                .join(format!("config/cap32/{COPY}.opt"))
+                .exists()
+        );
+        player.unchanged(CPC_NAMED);
+    }
+
+    #[test]
+    fn a_cpc_disk_is_not_started_where_its_saves_could_not_be_kept_with_it() {
+        // Another core: its saves would go wherever it puts them.
+        let player = Player::new(CPC_NAMED);
+        let refused = player.launch_cpc("cpc", "crocods").unwrap_err();
+        assert!(refused.contains("Caprice32"), "{refused}");
+        assert!(!player.cpc_file().exists());
+        // RetroArch's settings do not name the save folder: it could keep the
+        // copy's for every game.
+        for settings in [
+            NAMED,
+            &format!("{CPC_NAMED}auto_overrides_enable = \"false\"\n"),
+        ] {
+            let player = Player::new(settings);
+            let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+            assert!(refused.contains("saves could not be kept"), "{refused}");
+            assert!(!player.cpc_file().exists(), "{settings}");
+            player.choose("cpc", pick(Controls::Keyboard, false));
+            let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+            assert!(refused.contains("saves could not be kept"), "{refused}");
+            assert!(!player.cpc_file().exists(), "{settings}");
+            player.unchanged(settings);
+        }
+        // Settings for every game of this name sending saves elsewhere win
+        // over the copy's: refused, and left as they are.
+        let player = Player::new(CPC_NAMED);
+        let named = player.dir.path().join("config/cap32/Side A.cfg");
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        fs::write(&named, "savefile_directory = \"/elsewhere\"\n").unwrap();
+        let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+        assert!(refused.contains("games of this name"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(&named).unwrap(),
+            "savefile_directory = \"/elsewhere\"\n"
+        );
+        // A file that is not EmuWiz's is left as it is, and refuses.
+        let player = Player::new(CPC_NAMED);
+        fs::create_dir_all(player.cpc_file().parent().unwrap()).unwrap();
+        fs::write(player.cpc_file(), "video_scale = \"3\"\n").unwrap();
+        let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+        assert!(refused.contains("does not send them"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(player.cpc_file()).unwrap(),
+            "video_scale = \"3\"\n"
+        );
+    }
+
+    /// Codex P1 on #700: with saves sorted by the content's folder, or
+    /// written into it, a disk played by itself and the set's list save in
+    /// different folders, one outside the copy. Refused while either is on,
+    /// set by RetroArch or by settings for the game.
+    #[test]
+    fn a_cpc_game_is_not_started_while_retroarch_puts_saves_by_the_games_folder() {
+        for setting in [
+            "sort_savefiles_by_content_enable",
+            "savefiles_in_content_dir",
+        ] {
+            let player = Player::new(&format!("{CPC_NAMED}{setting} = \"true\"\n"));
+            let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+            assert!(
+                refused.contains("outside the game's private copy"),
+                "{refused}"
+            );
+            assert!(refused.contains("Content Directory"), "{refused}");
+            // Turned on only for games of this name: the same.
+            let player = Player::new(CPC_NAMED);
+            player.launch_cpc("cpc", "cap32").unwrap();
+            let named = player.dir.path().join("config/cap32/Side A.cfg");
+            fs::write(&named, format!("{setting} = \"true\"\n")).unwrap();
+            assert!(player.launch_cpc("cpc", "cap32").is_err());
+            // Turned off there, over RetroArch's own: started.
+            let player = Player::new(&format!("{CPC_NAMED}{setting} = \"true\"\n"));
+            fs::create_dir_all(named.parent().unwrap()).ok();
+            let named = player.dir.path().join("config/cap32/Side A.cfg");
+            fs::create_dir_all(named.parent().unwrap()).unwrap();
+            fs::write(&named, format!("{setting} = \"false\"\n")).unwrap();
+            player.launch_cpc("cpc", "cap32").unwrap();
+        }
+        // Sorted by core is kept in the copy: started.
+        let player = Player::new(&format!("{CPC_NAMED}sort_savefiles_enable = \"true\"\n"));
+        player.launch_cpc("cpc", "cap32").unwrap();
+    }
+
+    /// Codex P1 on #698: a file the player edited is left as it is, and was
+    /// not looked at for whether RetroArch reads it. Overrides turned off
+    /// since, or the save folder unnamed, the game would save into the shared
+    /// folder: refused, whoever made the file, and the file left alone.
+    #[test]
+    fn a_cpc_game_whose_own_file_retroarch_would_not_read_is_not_started() {
+        let edited =
+            format!("{KEYBOARD}savefile_directory = \"{CPC_HOME}\"\nvideo_scale = \"3\"\n");
+        for later in [
+            format!("{CPC_NAMED}auto_overrides_enable = \"false\"\n"),
+            NAMED.to_string(),
+        ] {
+            for keyboard in [true, false] {
+                let player = Player::new(CPC_NAMED);
+                if keyboard {
+                    player.choose("cpc", pick(Controls::Keyboard, false));
+                }
+                player.launch_cpc("cpc", "cap32").unwrap();
+                // The player's own now, saves still sent to the copy.
+                fs::write(player.cpc_file(), &edited).unwrap();
+                player.launch_cpc("cpc", "cap32").unwrap();
+                fs::write(player.dir.path().join("retroarch.cfg"), &later).unwrap();
+                let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+                assert!(refused.contains("saves could not be kept"), "{refused}");
+                assert_eq!(fs::read_to_string(player.cpc_file()).unwrap(), edited);
+            }
+        }
+    }
 
     #[test]
     fn a_joystick_game_gets_the_left_stick_as_its_d_pad_and_nothing_else() {
