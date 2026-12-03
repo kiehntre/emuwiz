@@ -57,7 +57,16 @@ pub const MAX_ACTIVE_ENTRIES: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     U8(u8),
-    U16 { value: u16, order: Order },
+    U16 {
+        value: u16,
+        order: Order,
+    },
+    /// CALIBURN: 32-bit values (published codes, e.g. DS Action Replay
+    /// `0XXXXXXX`), written as one aligned run on RetroArch work-RAM machines.
+    U32 {
+        value: u32,
+        order: Order,
+    },
 }
 
 /// Byte order of a multi-byte value: known, never `Unknown`.
@@ -83,6 +92,7 @@ impl Order {
 pub enum ValueType {
     U8,
     U16(Order),
+    U32(Order),
 }
 
 impl Value {
@@ -90,6 +100,7 @@ impl Value {
         match self {
             Self::U8(_) => 1,
             Self::U16 { .. } => 2,
+            Self::U32 { .. } => 4,
         }
     }
 
@@ -102,6 +113,14 @@ impl Value {
                 order: Order::Little,
             } => value.to_le_bytes().to_vec(),
             Self::U16 {
+                value,
+                order: Order::Big,
+            } => value.to_be_bytes().to_vec(),
+            Self::U32 {
+                value,
+                order: Order::Little,
+            } => value.to_le_bytes().to_vec(),
+            Self::U32 {
                 value,
                 order: Order::Big,
             } => value.to_be_bytes().to_vec(),
@@ -119,6 +138,13 @@ impl Value {
                 },
                 order,
             }),
+            (ValueType::U32(order), [a, b, c, d]) => Some(Self::U32 {
+                value: match order {
+                    Order::Little => u32::from_le_bytes([*a, *b, *c, *d]),
+                    Order::Big => u32::from_be_bytes([*a, *b, *c, *d]),
+                },
+                order,
+            }),
             _ => None,
         }
     }
@@ -129,20 +155,24 @@ impl Value {
 /// anything else are refused.
 pub fn parse_value(text: &str, ty: ValueType) -> Result<Value, String> {
     let t = text.trim();
-    if t.is_empty() || t.len() > 5 || !t.bytes().all(|b| b.is_ascii_digit()) {
+    if t.is_empty() || t.len() > 10 || !t.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
             "type a whole number from 0 to {}, digits only",
             max_of(ty)
         ));
     }
-    let n: u32 = t.parse().map_err(|_| "not a number".to_string())?;
-    if n > max_of(ty) {
+    let n: u64 = t.parse().map_err(|_| "not a number".to_string())?;
+    if n > u64::from(max_of(ty)) {
         return Err(format!("{n} is more than {}", max_of(ty)));
     }
     Ok(match ty {
         ValueType::U8 => Value::U8(n as u8),
         ValueType::U16(order) => Value::U16 {
             value: n as u16,
+            order,
+        },
+        ValueType::U32(order) => Value::U32 {
+            value: n as u32,
             order,
         },
     })
@@ -152,6 +182,7 @@ fn max_of(ty: ValueType) -> u32 {
     match ty {
         ValueType::U8 => u8::MAX.into(),
         ValueType::U16(_) => u16::MAX.into(),
+        ValueType::U32(_) => u32::MAX,
     }
 }
 
@@ -253,10 +284,23 @@ pub fn profile_may_savestate(profile_id: &str) -> bool {
 
 /// The widest value a profile may write, in bytes. Game Boy: single bytes
 /// only (owner 2026-11-28; its byte order is not measured).
+pub const MEASURED_N64_WIDTH: u32 = 2;
+pub const MEASURED_NDS_WIDTH: u32 = 4;
+
 pub fn profile_max_width(profile_id: &str) -> u32 {
     match profile_id {
         "game-boy-gambatte" => 1,
-        // Stage A: one byte per command, so one byte per value.
+        // CALIBURN: a wider value is one aligned run per command, allowed
+        // only where it was shown through this gate on a real game (review
+        // 2026-12-02): the N64, 16-bit (Super Mario 64 coins, demo
+        // n64-published-code). Every other RetroArch work-RAM row changes
+        // one byte, as measured in Stage A.
+        "nintendo-64-parallel-n64" => MEASURED_N64_WIDTH,
+        // Owner-approved DS extension (2026-12-02): 16- and 32-bit Action
+        // Replay writes, shown through this gate in New Super Mario Bros.
+        // (demo nds-wide-code). melonDS only; the other DS cores stay at a
+        // byte until shown.
+        "nintendo-ds-melonds" => MEASURED_NDS_WIDTH,
         id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
@@ -712,9 +756,13 @@ impl WriteGate<'_> {
             return refuse("writing is not available for this machine and core yet");
         }
         if req.value.width() > profile_max_width(self.profile_id) {
-            return refuse("this machine changes single bytes only");
+            return refuse(if profile_max_width(self.profile_id) == 1 {
+                "this machine changes single bytes only"
+            } else {
+                "a value this wide cannot be changed on this machine"
+            });
         }
-        if let Value::U16 { order, .. } = req.value
+        if let Value::U16 { order, .. } | Value::U32 { order, .. } = req.value
             && self.byte_order != Some(order)
         {
             return refuse("this machine's byte order is not the one the value uses");

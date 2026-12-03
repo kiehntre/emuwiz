@@ -31,6 +31,14 @@ pub(super) struct Preferences {
     pub welcome_dismissed: bool,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Automatic background identification against the installed
+    /// catalogues (Check Games). On unless the person switched it off.
+    /// The default is not written, so a first-start save is unchanged.
+    #[serde(
+        default = "default_auto_identify",
+        skip_serializing_if = "is_default_auto_identify"
+    )]
+    pub auto_identify: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -74,6 +82,14 @@ fn default_beginner_hints_enabled() -> bool {
     true
 }
 
+fn default_auto_identify() -> bool {
+    true
+}
+
+fn is_default_auto_identify(enabled: &bool) -> bool {
+    *enabled
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -82,6 +98,7 @@ impl Default for Preferences {
             playing_library: Default::default(),
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),

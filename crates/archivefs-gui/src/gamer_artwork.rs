@@ -1270,7 +1270,7 @@ impl RommCoverSource {
             content
                 .find(local_path)
                 .ok()
-                .and_then(|found| found.single_record().cloned())
+                .and_then(|found| found.record_to_show().map(|shown| shown.hit.record.clone()))
         })
     }
 
