@@ -2243,7 +2243,13 @@ impl FinderSession {
     /// at once; the game may be running (best effort). Anything but a clean
     /// write releases every held value and ends the tick: a failure has
     /// also closed the write lock (R3).
-    pub fn freeze_tick(&mut self, timeout: Duration) -> Vec<(Held, WriteOutcome)> {
+    /// `byte_order`: the machine's own (the workshop's), checked by the
+    /// gate against each held value's, as for a one-off set.
+    pub fn freeze_tick(
+        &mut self,
+        timeout: Duration,
+        byte_order: Option<Order>,
+    ) -> Vec<(Held, WriteOutcome)> {
         let mut out = Vec::new();
         let Some(session) = self
             .write_bound
@@ -2264,7 +2270,7 @@ impl FinderSession {
             let o = self.write_inner(
                 &req,
                 SessionState::Active,
-                Some(Order::Little),
+                byte_order,
                 &active,
                 false,
                 timeout,

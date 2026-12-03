@@ -778,6 +778,7 @@ impl Search {
             | Command::Saved
             | Command::Apply(_)
             | Command::Release(_)
+            | Command::ReleaseRestore { .. }
             | Command::Rename { .. }
             | Command::Delete(_)
             | Command::Export { .. }
@@ -1645,8 +1646,10 @@ impl FinderRun {
     /// Unless RetroArch closed cleanly (exit code 0), its output is kept
     /// first ([`kept_log`]).
     pub fn close(mut self) -> Reply {
-        // R5 step 3: put changed values back before the normal close.
-        let restored = self.workshop.restore_all(&mut self.session);
+        // Release every hold before the normal close; nothing is written
+        // back (owner 2026-12-02): the session is disposable, and progress
+        // made after a cheat is never undone automatically.
+        let restored = self.workshop.release_at_close(&mut self.session);
         let stop = self.session.stop();
         let clean = stop.retroarch.notice() == CLOSED_NOTICE;
         let kept = (!clean).then(|| {

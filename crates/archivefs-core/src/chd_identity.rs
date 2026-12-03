@@ -200,9 +200,20 @@ pub fn observe_chd_identity_file(
     path: &std::path::Path,
 ) -> Result<ChdIdentityObservation, ChdHeaderError> {
     let mut file = File::open(path).map_err(ChdHeaderError::Io)?;
+    observe_chd_identity_open(&mut file)
+}
+
+/// [`observe_chd_identity_file`] for a file already open, so a caller that
+/// checked the handle reads that object's header and metadata, not whatever
+/// the path names now. Reads from the file's start.
+pub fn observe_chd_identity_open(
+    file: &mut File,
+) -> Result<ChdIdentityObservation, ChdHeaderError> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(ChdHeaderError::Io)?;
     let length = file.metadata().map_err(ChdHeaderError::Io)?.len();
-    let header = read_chd_v5_header(&mut file)?;
-    let metadata = read_chd_metadata_chain_reader(&mut file, length, header.meta_offset);
+    let header = read_chd_v5_header(file)?;
+    let metadata = read_chd_metadata_chain_reader(file, length, header.meta_offset);
     Ok(ChdIdentityObservation {
         version: 5,
         logical_bytes: header.logical_bytes,
@@ -688,6 +699,14 @@ fn parse_hard_disk_geometry(text: &str) -> Option<HardDiskGeometry> {
     })
 }
 
+/// `None` when `key` is present but not a number; `Some(None)` when absent.
+fn optional_number(tokens: &BTreeMap<&str, &str>, key: &str) -> Option<Option<u32>> {
+    match tokens.get(key) {
+        None => Some(None),
+        Some(value) => value.parse().ok().map(Some),
+    }
+}
+
 fn parse_cdrom_track(text: &str) -> Option<CdromTrackFact> {
     let tokens = parse_key_value_tokens(text);
     Some(CdromTrackFact {
@@ -695,10 +714,12 @@ fn parse_cdrom_track(text: &str) -> Option<CdromTrackFact> {
         track_type: (*tokens.get("TYPE")?).to_string(),
         subtype: (*tokens.get("SUBTYPE")?).to_string(),
         frames: tokens.get("FRAMES")?.parse().ok()?,
-        pregap: tokens.get("PREGAP").and_then(|value| value.parse().ok()),
+        // An optional number that is present must be a number: a garbled one
+        // is not read as absent.
+        pregap: optional_number(&tokens, "PREGAP")?,
         pregap_type: tokens.get("PGTYPE").map(|value| value.to_string()),
         pregap_subtype: tokens.get("PGSUB").map(|value| value.to_string()),
-        postgap: tokens.get("POSTGAP").and_then(|value| value.parse().ok()),
+        postgap: optional_number(&tokens, "POSTGAP")?,
     })
 }
 
