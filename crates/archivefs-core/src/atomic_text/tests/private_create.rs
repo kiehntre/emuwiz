@@ -104,3 +104,38 @@ fn a_missing_folder_is_refused_and_not_created() {
     assert!(super::super::create_new_private(&target, b"x").is_err());
     assert!(!root.path().join("missing").exists());
 }
+
+#[test]
+fn a_destination_made_by_another_writer_never_widens_the_private_mode() {
+    // Another writer creates a world-readable destination after staging
+    // began. The filled stage stays 0600; if that file then disappears, what
+    // is published is still 0600.
+    let root = fixture();
+    let target = root.path().join("card.mcd");
+    let other = target.clone();
+    let stage_modes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = stage_modes.clone();
+    let _reset = install_hook(move |event, stage| {
+        match event {
+            Event::Created => {
+                fs::write(&other, "someone else's").unwrap();
+                fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            Event::BeforeSync | Event::BeforePublish => {
+                seen.borrow_mut()
+                    .push(fs::metadata(stage).unwrap().permissions().mode() & 0o777);
+            }
+            Event::BeforeRename => fs::remove_file(&other).unwrap(),
+            _ => {}
+        }
+        Ok(())
+    });
+    super::super::create_new_private(&target, b"private bytes").unwrap();
+    assert_eq!(*stage_modes.borrow(), vec![0o600, 0o600]);
+    assert_eq!(fs::read(&target).unwrap(), b"private bytes");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(stages(root.path()).is_empty());
+}

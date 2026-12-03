@@ -307,7 +307,10 @@ fn write_mode(path: &Path, contents: &[u8], publication: Publication) -> Result<
             .write_all(contents)
             .and_then(|()| stage.temporary.as_file_mut().flush())
             .map_err(|error| ArchiveFsError::io(&stage_path, error))?;
-        if let Some(permissions) = target_permissions(&directory, &name, path)? {
+        // A creation never takes a mode from the destination: whatever
+        // appeared there after staging began belongs to another writer, and
+        // copying its mode could expose a private stage or publish it so.
+        if !exclusive && let Some(permissions) = target_permissions(&directory, &name, path)? {
             // Also preserve a legitimate regular destination's current mode.
             // Failure is a refusal, rather than publication with default mode.
             stage
