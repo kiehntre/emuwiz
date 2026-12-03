@@ -290,7 +290,10 @@ fn a_changed_save_beside_the_game_is_offered_never_copied_silently() {
     // While Snes9x runs, EmuWiz's save cannot be kept first: nothing changes.
     let refused =
         use_outside_save_with(&f.rom, "snes:abc", &f.roots, &snes9x_running(&f)).unwrap_err();
-    assert!(refused.contains("nothing was changed"), "{refused}");
+    assert!(
+        refused.contains("nothing was changed") || refused.contains("nothing was copied in"),
+        "{refused}"
+    );
     assert_eq!(fs::read(&inside).unwrap(), b"v2 inside");
 
     // Use it: EmuWiz's copy is kept first as a save snapshot, the original
@@ -584,7 +587,13 @@ fn states_beside_the_game_are_offered_by_slot_and_imported_only_when_chosen() {
 
     // Imported into the same slot; an incompatible one is refused.
     assert_eq!(
-        use_beside_item(&f.rom, "snes:abc", &f.roots, &f.rom.with_extension("000")),
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &f.rom.with_extension("000"),
+            &closed(&f)
+        ),
         Ok(None)
     );
     assert_eq!(fs::read(inside.with_extension("000")).unwrap(), state);
@@ -968,7 +977,7 @@ fn saves_where_the_persons_gtk_snes9x_keeps_them_are_copied_in_and_offered() {
     );
     assert_eq!(beside_game_items(&f.rom, "snes:abc", &f.roots).len(), 1);
 
-    use_beside_item(&f.rom, "snes:abc", &f.roots, &state).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &closed(&f)).unwrap();
     assert_eq!(
         fs::read(saves.save_dir.join("Game (USA).002")).unwrap(),
         state_bytes("castle")
@@ -1048,7 +1057,14 @@ fn differing_battery_saves_of_the_persons_are_all_offered_never_chosen() {
             .all(|i| i.kind == BesideKind::BatterySave && !i.replaces)
     );
 
-    use_beside_item(&f.rom, "snes:abc", &f.roots, &sram.join("Game (USA).srm")).unwrap();
+    use_beside_item_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &sram.join("Game (USA).srm"),
+        &closed(&f),
+    )
+    .unwrap();
     assert_eq!(
         fs::read(saves.save_dir.join("Game (USA).srm")).unwrap(),
         b"from the folder"
@@ -1107,5 +1123,192 @@ fn a_chosen_battery_save_and_its_clock_are_kept_and_imported_together() {
         fs::read(&srm).unwrap(),
         b"v3",
         "the person's file is only read"
+    );
+}
+
+/// Codex on #628 (batch #730): copies agree only when the battery save and
+/// its clock both match; a different or missing `.rtc` is offered as a
+/// choice, never imported unasked.
+#[test]
+fn copies_whose_clocks_differ_are_offered_never_chosen() {
+    for clock_in_folder in [Some(&b"clock B"[..]), None] {
+        let f = Fixture::new();
+        let sram = f.root.join("my-sram");
+        fs::create_dir_all(&sram).unwrap();
+        fs::write(
+            f.root.join("user-config/snes9x/snes9x.conf"),
+            format!("[Files]\nSRAMDirectory={}\n", sram.display()),
+        )
+        .unwrap();
+        fs::write(f.rom.with_extension("srm"), b"same battery").unwrap();
+        fs::write(f.rom.with_extension("rtc"), b"clock A").unwrap();
+        fs::write(sram.join("Game (USA).srm"), b"same battery").unwrap();
+        if let Some(clock) = clock_in_folder {
+            fs::write(sram.join("Game (USA).rtc"), clock).unwrap();
+        }
+        let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !saves.save_dir.join("Game (USA).srm").exists(),
+            "not chosen"
+        );
+        assert!(
+            !saves.save_dir.join("Game (USA).rtc").exists(),
+            "not chosen"
+        );
+        let items = beside_game_items(&f.rom, "snes:abc", &f.roots);
+        assert_eq!(items.len(), 2, "{items:?}");
+
+        use_beside_item_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            &sram.join("Game (USA).srm"),
+            &closed(&f),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(saves.save_dir.join("Game (USA).rtc"))
+                .ok()
+                .as_deref(),
+            clock_in_folder,
+            "the chosen folder's clock, or none"
+        );
+    }
+    // Matching save and clock in both places: copied in, nothing asked.
+    let f = Fixture::new();
+    let sram = f.root.join("my-sram");
+    fs::create_dir_all(&sram).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory={}\n", sram.display()),
+    )
+    .unwrap();
+    for folder in [f.rom.parent().unwrap(), sram.as_path()] {
+        fs::write(folder.join("Game (USA).srm"), b"same battery").unwrap();
+        fs::write(folder.join("Game (USA).rtc"), b"same clock").unwrap();
+    }
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(saves.save_dir.join("Game (USA).rtc")).unwrap(),
+        b"same clock"
+    );
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+}
+
+/// Codex on #732: after an import, a clock that changed, appeared or went
+/// away beside the person's save is a new choice, even when the battery save
+/// itself did not change.
+#[test]
+fn a_clock_only_change_beside_the_persons_save_is_offered() {
+    let f = Fixture::new();
+    let srm = f.rom.with_extension("srm");
+    let rtc = f.rom.with_extension("rtc");
+    fs::write(&srm, b"battery").unwrap();
+    fs::write(&rtc, b"clock 1").unwrap();
+    prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+    fs::write(&rtc, b"clock 2").unwrap();
+    assert_eq!(beside_game_items(&f.rom, "snes:abc", &f.roots).len(), 1);
+    keep_emuwiz_item(&f.rom, "snes:abc", &f.roots, &srm).unwrap();
+    assert!(beside_game_items(&f.rom, "snes:abc", &f.roots).is_empty());
+    fs::remove_file(&rtc).unwrap();
+    assert_eq!(
+        beside_game_items(&f.rom, "snes:abc", &f.roots).len(),
+        1,
+        "a clock that went away is a change too"
+    );
+}
+
+/// Codex on #732: importing into a slot EmuWiz does not have yet still needs
+/// Snes9x proved closed, and a slot that appears meanwhile is never replaced.
+#[test]
+fn an_import_into_an_empty_slot_needs_snes9x_closed_and_never_replaces() {
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    let state = f.rom.with_extension("006");
+    fs::write(&state, state_bytes("person's")).unwrap();
+    let slot = inside.with_extension("006");
+    assert!(
+        use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &snes9x_running(&f)).is_err()
+    );
+    assert!(!slot.exists(), "nothing written while Snes9x runs");
+
+    // A state that appears between the check and publication is kept.
+    let written = state_bytes("written by Snes9x meanwhile");
+    let observer = AppearsOnSecondLook {
+        inner: closed(&f),
+        slot: slot.clone(),
+        bytes: written.clone(),
+        looks: std::cell::Cell::new(0),
+    };
+    assert!(use_beside_item_with(&f.rom, "snes:abc", &f.roots, &state, &observer).is_err());
+    assert_eq!(fs::read(&slot).unwrap(), written);
+}
+
+/// Closed, but a state lands in the slot just after the first look.
+struct AppearsOnSecondLook {
+    inner: crate::memory_card_inventory::restore_guard::ProcScanQuiescence,
+    slot: PathBuf,
+    bytes: Vec<u8>,
+    looks: std::cell::Cell<u32>,
+}
+
+impl QuiescenceProvider for AppearsOnSecondLook {
+    fn observe(
+        &self,
+        binding: &crate::save_snapshots::tree_restore::safety::DirectorySaveBinding,
+    ) -> crate::save_snapshots::tree_restore::safety::EmulatorQuiescence {
+        let looks = self.looks.get() + 1;
+        self.looks.set(looks);
+        if looks == 2 {
+            fs::write(&self.slot, &self.bytes).unwrap();
+        }
+        self.inner.observe(binding)
+    }
+}
+
+/// Codex on #732: a Snes9x clock EmuWiz kept and then took out has no live
+/// file, yet it is listed for the verified cartridge, where it can be put
+/// back.
+#[test]
+fn a_clock_kept_and_taken_out_is_listed_for_its_cartridge() {
+    let f = Fixture::new();
+    let srm = f.rom.with_extension("srm");
+    let rtc = f.rom.with_extension("rtc");
+    fs::write(&srm, b"v1").unwrap();
+    fs::write(&rtc, b"c1").unwrap();
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, "snes:abc", &f.roots)
+        .unwrap()
+        .unwrap();
+    fs::write(&srm, b"v2").unwrap();
+    fs::remove_file(&rtc).unwrap();
+    use_beside_item_with(&f.rom, "snes:abc", &f.roots, &srm, &closed(&f)).unwrap();
+    let inside_rtc = saves.save_dir.join("Game (USA).rtc");
+    assert!(!inside_rtc.exists());
+
+    let root = f.roots.data_dir.join("snapshots");
+    let game = |sha: &str| crate::save_library::pre_cheat::CataloguedGame {
+        content: f.rom.clone(),
+        platform: Some("SNES".into()),
+        verified_sha256: Some(sha.into()),
+    };
+    let listed =
+        crate::save_library::pre_cheat::backups_for_catalogued_game(&root, &game("snes:abc"));
+    assert!(
+        listed
+            .iter()
+            .any(|(s, _)| s.manifest.original_save_path == inside_rtc),
+        "{listed:?}"
+    );
+    assert!(
+        crate::save_library::pre_cheat::backups_for_catalogued_game(&root, &game("other"))
+            .is_empty(),
+        "never for another cartridge"
     );
 }
