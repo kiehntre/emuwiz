@@ -296,6 +296,24 @@ pub fn backups_for_catalogued_game(
     game: &CataloguedGame,
 ) -> Vec<(SaveSnapshot, BackupMatch)> {
     let stem = game.content.file_stem();
+    let verified = |snapshot: &SaveSnapshot| {
+        let key = snapshot
+            .manifest
+            .game_identity
+            .as_deref()
+            .and_then(|g| g.strip_prefix("LooseRomSha256:"));
+        key.is_some_and(|key| {
+            game.verified_sha256
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(key))
+        })
+    };
+    // Snes9x saves and clocks EmuWiz kept before a save choice replaced (or
+    // took out) them: only ever offered for the verified cartridge.
+    let kept_by_choice = snes9x_save_choice_sram(root)
+        .into_iter()
+        .filter(verified)
+        .map(|snapshot| (snapshot, BackupMatch::Verified));
     let mut found: Vec<(SaveSnapshot, BackupMatch)> = retroarch_pre_cheat_sram(root)
         .into_iter()
         .filter_map(|snapshot| {
@@ -323,6 +341,7 @@ pub fn backups_for_catalogued_game(
             (same_platform && stem.is_some() && manifest.original_save_path.file_stem() == stem)
                 .then_some((snapshot, BackupMatch::ByFileName))
         })
+        .chain(kept_by_choice)
         .collect();
     found.sort_by(|a, b| {
         b.0.manifest
@@ -330,6 +349,27 @@ pub fn backups_for_catalogued_game(
             .cmp(&a.0.manifest.snapshot_unix_seconds)
     });
     found
+}
+
+/// Every verified Snes9x battery save or clock kept by a save choice.
+fn snes9x_save_choice_sram(root: &Path) -> Vec<SaveSnapshot> {
+    list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            snapshot
+                .manifest
+                .snapshot_id
+                .starts_with(crate::launch::snes9x_saves::SAVE_CHOICE_SNAPSHOT_PREFIX)
+                && snapshot.manifest.artifact_type == SaveArtifactType::Sram
+                && snapshot
+                    .manifest
+                    .emulator
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(StateEmulator::Snes9x.as_str()))
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect()
 }
 
 /// Every verified RetroArch battery-save backup taken before cheats.
