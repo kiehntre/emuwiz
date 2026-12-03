@@ -308,7 +308,7 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
     if !facts.items.is_empty() && request.keeps_private_saves() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "Saves beside the game file are waiting for a choice. EmuWiz will not choose for you.",
+            "Your own Snes9x saves for this game are waiting for a choice. EmuWiz will not choose for you.",
         );
         if let (Some(answer), _) = show_beside_items(ui, &facts.items) {
             let result = answer_beside(rom, key, &answer);
@@ -367,10 +367,11 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
 /// A person's answer about one save beside the game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BesideAnswer {
-    /// Copy it in (replacing EmuWiz's, which is kept first).
-    Use(String),
+    /// Copy in the person's file at this path (replacing EmuWiz's, which is
+    /// kept first).
+    Use(PathBuf),
     /// Keep EmuWiz's, or leave it out: not asked again until it changes.
-    Keep(String),
+    Keep(PathBuf),
 }
 
 fn kind_label(item: &BesideItem) -> String {
@@ -398,7 +399,10 @@ pub(crate) fn show_beside_items(
         };
         let newest = |newer: bool| if newer { "  (newest)" } else { "" };
         ui.small(format!(
-            "Beside the game: changed {}{}",
+            "Yours, in {}: changed {}{}",
+            item.outside
+                .parent()
+                .map_or_else(String::new, |folder| folder.display().to_string()),
             when(item.outside_modified_unix),
             newest(outside_newer == Some(true))
         ));
@@ -418,24 +422,24 @@ pub(crate) fn show_beside_items(
             );
             (None, "OK, leave it out")
         } else if item.replaces {
-            (Some("Use the one beside the game"), "Keep EmuWiz's")
+            (Some("Use yours"), "Keep EmuWiz's")
         } else {
             (Some("Import a copy"), "Leave it out")
         };
         if matches!(item.kind, BesideKind::State(_)) && item.incompatible.is_none() {
-            ui.small("Made outside EmuWiz, so whether this Snes9x loads it is unknown. The file beside the game is never changed.");
+            ui.small("Made outside EmuWiz, so whether this Snes9x loads it is unknown. Your file is never changed.");
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(text) = use_text {
                 let button = ui.button(text);
                 if button.clicked() {
-                    answer = Some(BesideAnswer::Use(item.name.clone()));
+                    answer = Some(BesideAnswer::Use(item.outside.clone()));
                 }
                 first.get_or_insert(button);
             }
             let button = ui.button(keep_text);
             if button.clicked() {
-                answer = Some(BesideAnswer::Keep(item.name.clone()));
+                answer = Some(BesideAnswer::Keep(item.outside.clone()));
             }
             first.get_or_insert(button);
         });
@@ -451,17 +455,26 @@ pub(crate) fn answer_beside(
 ) -> Result<String, String> {
     let roots = Snes9xSaveRoots::from_environment()?;
     match answer {
-        BesideAnswer::Use(name) => {
-            use_beside_item(rom, key, &roots, name).map(|kept| used_message(name, kept.as_deref()))
+        BesideAnswer::Use(outside) => {
+            let name = file_name(outside);
+            use_beside_item(rom, key, &roots, outside)
+                .map(|kept| used_message(&name, kept.as_deref()))
         }
-        BesideAnswer::Keep(name) => keep_emuwiz_item(rom, key, &roots, name)
-            .map(|()| format!("{name}: nothing copied. You are asked again only if it changes.")),
+        BesideAnswer::Keep(outside) => {
+            let name = file_name(outside);
+            keep_emuwiz_item(rom, key, &roots, outside).map(|()| {
+                format!("{name}: nothing copied. You are asked again only if it changes.")
+            })
+        }
     }
 }
 
-/// What "use the one beside the game" did. EmuWiz's replaced battery save
-/// or state is a snapshot the Saves page restores (with Undo); a state stays
-/// compatibility Unknown.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 fn linked_settings_message(linked: &Path) -> String {
     format!(
         "{} is a link, so EmuWiz will not change it. Settings changed while playing are kept in \
@@ -470,6 +483,9 @@ fn linked_settings_message(linked: &Path) -> String {
     )
 }
 
+/// What "use yours" did. EmuWiz's replaced battery save or state is a
+/// snapshot the Saves page restores (with Undo); a state stays compatibility
+/// Unknown.
 fn used_message(name: &str, kept: Option<&Path>) -> String {
     let battery = Path::new(name).extension().is_some_and(|e| e == "srm");
     match kept {
@@ -479,7 +495,7 @@ fn used_message(name: &str, kept: Option<&Path>) -> String {
         Some(_) => format!(
             "{name} copied in. EmuWiz's earlier state in that slot was kept as a snapshot: restore it (with Undo) from this game's Saves page. Whether your Snes9x loads a restored state is not proven."
         ),
-        None => format!("{name} copied in. The file beside the game was not changed."),
+        None => format!("{name} copied in. Your file was not changed."),
     }
 }
 

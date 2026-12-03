@@ -118,10 +118,13 @@ pub(super) fn snapshot_target(
             _ => SaveArtifactType::MemoryCard,
         },
         PersistentStateType::SaveState => SaveArtifactType::SaveState,
-        // EmuWiz's own Snes9x battery save is SRAM by its emulator and name.
+        // EmuWiz's own Snes9x battery save and its clock are SRAM by emulator and name.
         PersistentStateType::NativeSave
             if record.emulator == StateEmulator::Snes9x
-                && record.path.extension().is_some_and(|e| e == "srm") =>
+                && record
+                    .path
+                    .extension()
+                    .is_some_and(|e| e == "srm" || e == "rtc") =>
         {
             SaveArtifactType::Sram
         }

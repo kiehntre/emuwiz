@@ -144,8 +144,8 @@ impl NativeWorkflows {
         let Some(answer) = answer else { return };
         match answer_beside(&choice.rom, &choice.key, &answer) {
             Ok(_) => {
-                let (BesideAnswer::Use(name) | BesideAnswer::Keep(name)) = &answer;
-                choice.items.retain(|item| &item.name != name);
+                let (BesideAnswer::Use(outside) | BesideAnswer::Keep(outside)) = &answer;
+                choice.items.retain(|item| &item.outside != outside);
                 choice.failure = None;
                 choice.focused = false;
                 if choice.items.is_empty() {
