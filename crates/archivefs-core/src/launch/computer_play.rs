@@ -506,6 +506,23 @@ fn controls(
         return done;
     };
     done.map_err(|why| saves_refused(&why))?;
+    // Whoever made the file, RetroArch must read it, and put its own save
+    // folder back after the game: a file made by the player (left as it is,
+    // and not looked at above) is no exception. Otherwise the game would
+    // save into the shared folder, where same-named disks of other games are.
+    if !settings.on("auto_overrides_enable", true) {
+        return Err(saves_refused(
+            "RetroArch is set not to load settings for one folder (Settings > Configuration > \
+             \"Load Override Files Automatically\"). Turn that on",
+        ));
+    }
+    if settings.value(SAVES).is_none() {
+        return Err(saves_refused(
+            "RetroArch's settings file does not name its save folder yet, and RetroArch could \
+             then keep the game's for every game. Save its settings once (Main Menu > \
+             Configuration File > \"Save Current Configuration\")",
+        ));
+    }
     // Whoever made the file, it must send the saves to the copy.
     let text = read(&target)?.unwrap_or_default();
     match value(&text, SAVES) {
@@ -1229,6 +1246,35 @@ mod tests {
             fs::read_to_string(player.cpc_file()).unwrap(),
             "video_scale = \"3\"\n"
         );
+    }
+
+    /// Codex P1 on #698: a file the player edited is left as it is, and was
+    /// not looked at for whether RetroArch reads it. Overrides turned off
+    /// since, or the save folder unnamed, the game would save into the shared
+    /// folder: refused, whoever made the file, and the file left alone.
+    #[test]
+    fn a_cpc_game_whose_own_file_retroarch_would_not_read_is_not_started() {
+        let edited =
+            format!("{KEYBOARD}savefile_directory = \"{CPC_HOME}\"\nvideo_scale = \"3\"\n");
+        for later in [
+            format!("{CPC_NAMED}auto_overrides_enable = \"false\"\n"),
+            NAMED.to_string(),
+        ] {
+            for keyboard in [true, false] {
+                let player = Player::new(CPC_NAMED);
+                if keyboard {
+                    player.choose("cpc", pick(Controls::Keyboard, false));
+                }
+                player.launch_cpc("cpc", "cap32").unwrap();
+                // The player's own now, saves still sent to the copy.
+                fs::write(player.cpc_file(), &edited).unwrap();
+                player.launch_cpc("cpc", "cap32").unwrap();
+                fs::write(player.dir.path().join("retroarch.cfg"), &later).unwrap();
+                let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
+                assert!(refused.contains("saves could not be kept"), "{refused}");
+                assert_eq!(fs::read_to_string(player.cpc_file()).unwrap(), edited);
+            }
+        }
     }
 
     #[test]
