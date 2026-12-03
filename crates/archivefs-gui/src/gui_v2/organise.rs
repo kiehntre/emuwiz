@@ -60,6 +60,9 @@ pub(super) struct Report {
     pub retroarch: RelinkReport,
     /// What happened to ES-DE's gamelists, if they were involved.
     pub es_de: Option<String>,
+    /// What RomM is predicted to do with each moved game's entry (nothing
+    /// is sent to RomM).
+    pub romm: Option<String>,
     /// Systems RomM should rescan (old and new folders).
     pub romm_platforms: BTreeSet<String>,
     pub transactions: Vec<String>,
@@ -133,6 +136,7 @@ impl Report {
             ));
         }
         lines.extend(self.es_de.clone());
+        lines.extend(self.romm.clone());
         if !self.romm_platforms.is_empty() && self.organised + self.to_unknown > 0 {
             lines.push(format!(
                 "RomM: run a Quick scan of {} so it sees the new locations. EmuWiz never edits RomM's database.",
@@ -715,6 +719,15 @@ fn apply_plans(
             );
             let lines: Vec<String> = gamelists.into_iter().chain(artwork).collect();
             report.es_de = (!lines.is_empty()).then(|| lines.join(" "));
+            report.romm = follow::romm_cache().and_then(|cache| {
+                follow::record_romm_predictions(
+                    &cache,
+                    &journal,
+                    &ids,
+                    follow::FollowKind::Follow,
+                    &moves,
+                )
+            });
         }
     }
     (report, transactions, records)

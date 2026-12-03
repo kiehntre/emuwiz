@@ -1051,6 +1051,7 @@ fn history_shows_recorded_playlist_changes_read_only() {
         planned: false,
         identities: Vec::new(),
         moved_entries: Vec::new(),
+        romm: Vec::new(),
     };
     let record = Ok(PlaylistRecord {
         version: 1,
@@ -1105,6 +1106,7 @@ fn history_names_es_de_gamelist_changes_and_counts_backups() {
         planned: false,
         identities: Vec::new(),
         moved_entries: Vec::new(),
+        romm: Vec::new(),
     };
     let kept = |name: &str| (PathBuf::from(name), PathBuf::from(format!("{name}.b")));
     let record = Ok(PlaylistRecord {
@@ -1183,4 +1185,66 @@ fn an_entry_reads_its_own_playlist_record_and_only_that() {
             .playlists
             .is_none()
     );
+}
+
+/// Owner 2026-12-03 (B22): History shows each RomM prediction, labelled as
+/// predicted until an import after the change confirms what RomM did, and
+/// then labelled as confirmed. RomM events add no backups.
+#[test]
+fn history_tells_rom_m_predictions_from_confirmed_results() {
+    use archivefs_core::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, PlaylistRecord, Target,
+    };
+    use archivefs_core::identity_source::romm::continuity::{Outcome, Prediction};
+    use std::path::Path;
+    let library = Path::new("/lib");
+    let prediction = Prediction {
+        old: library.join("snes/Game.sfc"),
+        new: library.join("snes/Game (USA).sfc"),
+        rom_id: "1".into(),
+        outcome: Outcome::Continues,
+        why: "RomM keeps its entry".into(),
+    };
+    let record = Ok(PlaylistRecord {
+        version: 1,
+        history_id: "t".into(),
+        events: vec![PlaylistEvent {
+            target: Target::Romm,
+            kind: FollowKind::Follow,
+            at_unix: 1_000,
+            moves: vec![(prediction.old.clone(), prediction.new.clone())],
+            retroarch_running: false,
+            items: 0,
+            rewritten: Vec::new(),
+            skipped: Vec::new(),
+            planned: false,
+            identities: Vec::new(),
+            moved_entries: Vec::new(),
+            romm: vec![prediction],
+        }],
+    });
+    let none = playlist_lines_with(&record, None);
+    assert!(none[0].contains("nothing was sent to RomM"), "{none:?}");
+    assert!(none[1].starts_with("RomM (predicted)") && none[1].contains("not confirmed"));
+
+    let before = crate::rom_organisation_page::external::romm_test_cache(
+        library,
+        &[(1, 10, "snes", "Game.sfc")],
+        500,
+    );
+    let pending = playlist_lines_with(&record, Some(&before));
+    assert!(pending[1].contains("not confirmed yet"), "{pending:?}");
+
+    let after = crate::rom_organisation_page::external::romm_test_cache(
+        library,
+        &[(1, 10, "snes", "Game (USA).sfc")],
+        2_000,
+    );
+    let confirmed = playlist_lines_with(&record, Some(&after));
+    assert!(
+        confirmed[1].starts_with("RomM (confirmed by the last import)")
+            && confirmed[1].contains("kept its entry"),
+        "{confirmed:?}"
+    );
+    assert!(!confirmed.iter().any(|l| l.contains("backup")));
 }
