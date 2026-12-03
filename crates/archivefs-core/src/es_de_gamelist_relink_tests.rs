@@ -332,3 +332,35 @@ fn an_entry_the_new_system_already_has_is_kept() {
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
     assert_eq!(backups(&s.gamelist), 0);
 }
+
+/// ORACLE on #701: an Undo moves a cross-system entry back only if it is
+/// still exactly as EmuWiz wrote it; one edited since is left, with why.
+#[test]
+fn an_entry_edited_since_it_was_moved_stays_on_undo() {
+    let s = scratch(GAMELIST);
+    std::fs::create_dir_all(s.es_de.join("gamelists/nes")).unwrap();
+    let old = s.roms.join("snes/Old & Name.sfc");
+    let new = s.roms.join("nes/Old & Name.nes");
+    let roots = vec![s.roms.clone()];
+    let forward = relink_gamelists_with(&s.es_de, &roots, &one(&old, &new), false);
+    assert_eq!(forward.moved_entries.len(), 1);
+    let expected: BTreeMap<PathBuf, String> = forward.moved_entries.iter().cloned().collect();
+
+    let nes = s.es_de.join("gamelists/nes/gamelist.xml");
+    let edited = std::fs::read_to_string(&nes)
+        .unwrap()
+        .replace("<name>Old</name>", "<name>Renamed by me</name>");
+    std::fs::write(&nes, &edited).unwrap();
+    let back = relink_gamelists_checked(&s.es_de, &roots, &one(&new, &old), false, Some(&expected));
+    assert_eq!(back.items, 0);
+    assert!(
+        back.skipped[0].1.contains("changed since EmuWiz moved it"),
+        "{back:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&nes).unwrap(), edited);
+
+    // Unedited, it goes back.
+    std::fs::write(&nes, edited.replace("Renamed by me", "Old")).unwrap();
+    let back = relink_gamelists_checked(&s.es_de, &roots, &one(&new, &old), false, Some(&expected));
+    assert_eq!(back.items, 1, "{back:?}");
+}

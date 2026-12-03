@@ -286,3 +286,95 @@ fn artwork_moves_with_a_game_to_another_system_and_back() {
         b"c"
     );
 }
+
+/// Codex P1 on #701: an Undo moves back only the renames recorded for the
+/// History entry, each only if it is still the very file renamed. Artwork
+/// at the new name that EmuWiz did not rename, or that was replaced since,
+/// is never moved to the old name.
+#[test]
+fn undo_moves_back_only_recorded_renames_of_the_same_file() {
+    use crate::dat::rom_organisation::playlist_follow::{FollowKind, follow_media_and_record};
+    let s = scratch();
+    let old = s.roms.join("snes/Old.sfc");
+    let new = s.roms.join("snes/New.sfc");
+    put(&new, b"rom");
+    put(&s.media.join("snes/covers/Old.png"), b"cover");
+    put(&s.media.join("snes/screenshots/Old.png"), b"shot");
+    // There before the rename, and not EmuWiz's: never moved by the Undo.
+    put(&s.media.join("snes/videos/New.mp4"), b"theirs");
+    let journal = s._temp.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let roots = vec![s.roms.clone()];
+    let run = |kind, from: &Path, to: &Path| {
+        follow_media_and_record(
+            &s.media,
+            &s.gamelists,
+            &roots,
+            false,
+            &journal,
+            &["t1"],
+            kind,
+            &one(from, to),
+        )
+    };
+    run(FollowKind::Follow, &old, &new).unwrap();
+    assert!(s.media.join("snes/covers/New.png").exists());
+    // Replaced since: a new file at the renamed name.
+    let shot = s.media.join("snes/screenshots/New.png");
+    std::fs::remove_file(&shot).unwrap();
+    put(&shot, b"new shot");
+    // Added afterwards, not EmuWiz's.
+    put(&s.media.join("snes/marquees/New.png"), b"later");
+
+    std::fs::rename(&new, &old).unwrap();
+    let line = run(FollowKind::Undo, &new, &old).unwrap();
+    assert!(line.contains("1 ES-DE artwork file renamed"), "{line}");
+    assert!(line.contains("changed or replaced since"), "{line}");
+    assert_eq!(
+        std::fs::read(s.media.join("snes/covers/Old.png")).unwrap(),
+        b"cover"
+    );
+    assert_eq!(std::fs::read(&shot).unwrap(), b"new shot");
+    assert!(!s.media.join("snes/screenshots/Old.png").exists());
+    assert_eq!(
+        std::fs::read(s.media.join("snes/videos/New.mp4")).unwrap(),
+        b"theirs"
+    );
+    assert!(!s.media.join("snes/videos/Old.mp4").exists());
+    assert!(s.media.join("snes/marquees/New.png").exists());
+    assert!(!s.media.join("snes/marquees/Old.png").exists());
+}
+
+/// Codex P2: a gamelist naming the file with a character reference
+/// (`Old &amp; Fun.png`) still counts as naming it.
+#[test]
+fn a_gamelist_naming_the_file_with_an_entity_is_seen() {
+    let s = scratch();
+    let old = s.roms.join("snes/Old & Fun.sfc");
+    let new = s.roms.join("snes/New.sfc");
+    put(&new, b"rom");
+    put(&s.media.join("snes/covers/Old & Fun.png"), b"c");
+    put(
+        &s.gamelists.join("snes/gamelist.xml"),
+        b"<gameList><game><path>./Old &amp; Fun.sfc</path><image>./media/covers/Old &amp; Fun.png</image></game></gameList>",
+    );
+    let plan = plan(&s.media, &s.gamelists, &[s.roms.clone()], &one(&old, &new));
+    assert!(plan.renames.is_empty(), "{plan:?}");
+    assert!(plan.refused[0].1.contains("gamelist names this file"));
+}
+
+/// Codex P2: another game in the destination folder already has the new
+/// name (New.smc beside a renamed New.sfc): the artwork would be shared,
+/// so it is left.
+#[test]
+fn a_game_already_named_like_the_new_name_blocks_the_rename() {
+    let s = scratch();
+    let old = s.roms.join("snes/Old.sfc");
+    let new = s.roms.join("snes/New.sfc");
+    put(&new, b"rom");
+    put(&s.roms.join("snes/New.smc"), b"other rom");
+    put(&s.media.join("snes/covers/Old.png"), b"c");
+    let plan = plan(&s.media, &s.gamelists, &[s.roms.clone()], &one(&old, &new));
+    assert!(plan.renames.is_empty(), "{plan:?}");
+    assert!(plan.refused[0].1.contains("already has the new name"));
+}

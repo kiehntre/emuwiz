@@ -37,7 +37,59 @@ pub fn media_root(home: &Path) -> PathBuf {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MediaPlan {
     pub renames: Vec<(PathBuf, PathBuf)>,
+    /// Each rename's file identity (device, inode, size), in order.
+    pub identities: Vec<(u64, u64, u64)>,
     pub refused: Vec<(PathBuf, String)>,
+}
+
+/// A file's identity: device, inode and size. A rename keeps all three.
+pub fn identity(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_file()
+        .then(|| (meta.dev(), meta.ino(), meta.size()))
+}
+
+/// The Undo of recorded renames: each (from, to, identity) is moved back
+/// from `to` to `from` only when the file at `to` is still the very file
+/// that was renamed and `from` is free. Nothing is planned from names: an
+/// unrelated file at either name is never touched. A file already back is
+/// passed over; one changed or replaced since is left, with why.
+pub fn undo_plan(recorded: &[(PathBuf, PathBuf, (u64, u64, u64))]) -> MediaPlan {
+    let mut plan = MediaPlan::default();
+    for (from, to, id) in recorded {
+        let at_to = identity(to);
+        if at_to.is_none() && identity(from) == Some(*id) {
+            continue; // already back
+        }
+        let why = if at_to.is_none() {
+            Some(format!(
+                "{} is no longer there, so nothing was moved back",
+                to.display()
+            ))
+        } else if at_to != Some(*id) {
+            Some(format!(
+                "{} was changed or replaced since it was renamed, so it was left as it is",
+                to.display()
+            ))
+        } else if std::fs::symlink_metadata(from).is_ok() {
+            Some(format!(
+                "{} is taken by another file, which was kept, so this file was left as it is",
+                from.display()
+            ))
+        } else {
+            None
+        };
+        match why {
+            Some(why) => plan.refused.push((to.clone(), why)),
+            None => {
+                plan.renames.push((to.clone(), from.clone()));
+                plan.identities.push(*id);
+            }
+        }
+    }
+    plan
 }
 
 /// A game's place in its system folder: (system, path inside it).
@@ -196,10 +248,30 @@ pub fn plan(
             );
             continue;
         }
+        // Another game in the folder the game is in now with the same new
+        // name would share the renamed artwork.
+        if let Some(other) = new.parent().and_then(|folder| {
+            named(folder, &new_stem)
+                .into_iter()
+                .find(|path| path != new && path != old)
+        }) {
+            refuse(
+                &mut plan,
+                format!(
+                    "{} already has the new name and would share this artwork, so it was left as it was",
+                    other.display()
+                ),
+            );
+            continue;
+        }
+        // The gamelist as written and with its character references read
+        // (`&amp;` is `&`), so a tag naming a file is always seen.
         let gamelist = gamelist_text.entry(system.clone()).or_insert_with(|| {
-            read_bounded_gamelist(&gamelists.join(&system).join("gamelist.xml"))
+            let raw = read_bounded_gamelist(&gamelists.join(&system).join("gamelist.xml"))
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let decoded = crate::es_de_gamelist_relink::decode(&raw).unwrap_or_default();
+            format!("{raw}\n{decoded}")
         });
         for file in files {
             let Some(type_folder) = file
@@ -237,6 +309,7 @@ pub fn plan(
                 Some(why) => plan.refused.push((file, why)),
                 None => {
                     taken.insert(to.clone());
+                    plan.identities.push(identity(&file).unwrap_or_default());
                     plan.renames.push((file, to));
                 }
             }
@@ -252,7 +325,7 @@ pub fn apply(plan: &MediaPlan) -> RelinkReport {
         skipped: plan.refused.clone(),
         ..RelinkReport::default()
     };
-    for (from, to) in &plan.renames {
+    for (at, (from, to)) in plan.renames.iter().enumerate() {
         if let Some(parent) = to.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
         {
@@ -265,6 +338,9 @@ pub fn apply(plan: &MediaPlan) -> RelinkReport {
             Ok(()) => {
                 report.items += 1;
                 report.rewritten.push((from.clone(), to.clone()));
+                report
+                    .identities
+                    .push(plan.identities.get(at).copied().unwrap_or_default());
             }
             Err(NoClobberError::DestinationExists) => report.skipped.push((
                 from.clone(),

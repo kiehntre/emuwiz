@@ -97,7 +97,7 @@ pub fn es_de_may_be_running() -> bool {
     })
 }
 
-fn decode(text: &str) -> Option<String> {
+pub(crate) fn decode(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -383,6 +383,20 @@ pub fn relink_gamelists_with(
     moves: &BTreeMap<PathBuf, PathBuf>,
     running: bool,
 ) -> RelinkReport {
+    relink_gamelists_checked(es_de_root, roots, moves, running, None)
+}
+
+/// [`relink_gamelists_with`] for an Undo: `expected` holds each entry moved
+/// to another system as it was written there (by the game's path there). An
+/// entry is moved back only if it is still exactly that; one edited since,
+/// or with no record, is left with why.
+pub fn relink_gamelists_checked(
+    es_de_root: &Path,
+    roots: &[PathBuf],
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    running: bool,
+    expected: Option<&BTreeMap<PathBuf, String>>,
+) -> RelinkReport {
     let mut report = RelinkReport::default();
     if moves.is_empty() {
         return report;
@@ -453,7 +467,7 @@ pub fn relink_gamelists_with(
         }
     }
     for (old, new) in &cross {
-        transfer(es_de_root, roots, old, new, stamp, &mut report);
+        transfer(es_de_root, roots, old, new, stamp, expected, &mut report);
     }
     report
 }
@@ -559,6 +573,7 @@ fn transfer(
     old: &Path,
     new: &Path,
     stamp: u64,
+    expected: Option<&BTreeMap<PathBuf, String>>,
     report: &mut RelinkReport,
 ) {
     let Some((root, from, to, inside)) = cross_system(old, new, roots) else {
@@ -600,6 +615,18 @@ fn transfer(
             ));
         }
     };
+    if let Some(expected) = expected {
+        let current = &text[entry.element.0..entry.element.1];
+        if expected.get(old).map(String::as_str) != Some(current) {
+            return report.skipped.push((
+                source,
+                format!(
+                    "the entry for {} was changed since EmuWiz moved it (or EmuWiz did not move it), so it was left in {from}",
+                    old.display()
+                ),
+            ));
+        }
+    }
     let destination_folder = gamelists.join(&to);
     if !destination_folder.is_dir() {
         return report.skipped.push((
@@ -688,6 +715,9 @@ fn transfer(
         Ok(backup) => {
             report.items += 1;
             report.rewritten.push((source, backup));
+            report
+                .moved_entries
+                .push((new.to_path_buf(), moved_element.clone()));
         }
         Err(why) => report.skipped.push((
             source,
