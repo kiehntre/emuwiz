@@ -53,6 +53,7 @@ fn finding(cause: Cause, title: &'static str) -> Finding {
         title,
         why: "fixture why",
         fix: None,
+        missing: None,
         technical: Vec::new(),
     }
 }
