@@ -53,6 +53,7 @@ pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
 pub(crate) mod flycast;
+pub(crate) mod library_cheats;
 mod melonds_cheats;
 mod mgba;
 pub(crate) use mgba::CHECKING_BLOCKER as MGBA_CHECKING_BLOCKER;
@@ -2515,12 +2516,67 @@ pub(crate) enum RetroArchLaunchDisplay {
 /// [`Self::poll`] always advances whatever is tracked so a running process
 /// is reaped even after the user selects a different game; rendering only
 /// ever shows it when the currently displayed candidate's key matches.
+/// What a Play with cheats session says about tracking its saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheatTrackingNote {
+    pub(crate) text: String,
+    /// Owner 2026-12-03: `true` only for tracking that applies and could not
+    /// be verified (a warning, "needs attention"); unsupported tracking is
+    /// neutral information.
+    pub(crate) attention: bool,
+}
+
+impl CheatTrackingNote {
+    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+        if self.attention {
+            ui.colored_label(ui.visuals().warn_fg_color, &self.text);
+        } else {
+            ui.label(&self.text);
+        }
+    }
+}
+
+/// The words for a cheat session's tracking result: nothing when it is
+/// verified; otherwise why, and while it runs that the game is fine.
+pub(crate) fn cheat_tracking_warning(
+    tracking: &archivefs_core::sram_provenance::CheatTracking,
+    running: bool,
+) -> Option<CheatTrackingNote> {
+    use archivefs_core::sram_provenance::CheatTracking;
+    let (why, attention) = match tracking {
+        CheatTracking::Verified => return None,
+        CheatTracking::Unsupported(why) => (why, false),
+        CheatTracking::Failed(why) => (why, true),
+    };
+    Some(CheatTrackingNote {
+        text: if running && attention {
+            format!("{why} The game is running normally.")
+        } else {
+            why.clone()
+        },
+        attention,
+    })
+}
+
+/// What the worker said about turned-on cheats it left out.
+enum CheatsLeftOut {
+    Waiting(mpsc::Receiver<String>),
+    Known(String),
+}
+
 #[derive(Default)]
 pub(crate) struct RetroArchLaunchState {
     classic_pokes: classic_pokes::Chooser,
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
+    /// The egui pass in which the card `cheats` belongs to was last drawn.
+    /// A game shows one card per RetroArch core in the same pass, so another
+    /// card drops the choice only once its own card has gone (CHRONOS, zelda.gb).
+    cheats_owner_pass: u64,
+    /// Stage B: which turned-on library cheats the last Play with cheats left
+    /// out and why, for that launch only (Codex P2, #626: never silently).
+    cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
     /// The read-only lookup of cheat sets already on this computer.
     cheat_sets: retroarch_cheat_sets::Lookup,
@@ -2754,6 +2810,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -2772,6 +2829,39 @@ impl RetroArchLaunchState {
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
+    /// Stage B: Play with the cheats turned on for this game in EmuWiz's
+    /// cheat library, through the canonical cheat launch (the person's own
+    /// RetroArch settings, saves backed up first). Every refusal happens in
+    /// the worker before RetroArch starts.
+    pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
+        if self.is_active() {
+            return;
+        }
+        let key = RetroArchLaunchKey::from_request(&request);
+        let probe = self
+            .probe
+            .clone()
+            .unwrap_or_else(retroarch_cheats::production_probe);
+        let environment = self.environment.clone();
+        let (sender, receiver) = mpsc::channel();
+        let (note_sender, note_receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let environment =
+                environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
+            let result = library_cheats::launch(&request, probe.as_ref(), &environment).map(
+                |(launched, play)| {
+                    if let Some(note) = library_cheats::left_out_note(&play) {
+                        let _ = note_sender.send(note);
+                    }
+                    launched
+                },
+            );
+            let _ = sender.send(result);
+        });
+        self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
+        self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
+    }
+
     /// Launches with the user's cheat choices (Advanced view only). Without a
     /// choice for this exact request it is an ordinary launch. Every refusal
     /// happens in the worker before RetroArch starts.
@@ -2779,6 +2869,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let Some(choice) = self
             .cheats
             .clone()
@@ -2811,6 +2902,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let probe = self
             .probe
@@ -2847,6 +2939,89 @@ impl RetroArchLaunchState {
                 retroarch_cheats::session_summary(session)
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Owner 2026-12-03: when this game's Play with cheats session is not
+    /// witnessed by the save observer, why, so its saves are never silently
+    /// left unrecorded as made with cheats. `None` when it is witnessed, for
+    /// plain Play, and for another game's launch.
+    pub(crate) fn cheat_tracking_warning_for(
+        &self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<CheatTrackingNote> {
+        let (key, _) = self.tracked.as_ref()?;
+        if *key != RetroArchLaunchKey::from_request(request) {
+            return None;
+        }
+        self.tracked_cheat_tracking_warning()
+    }
+
+    /// [`Self::cheat_tracking_warning_for`] for whichever launch is tracked.
+    pub(crate) fn tracked_cheat_tracking_warning(&self) -> Option<CheatTrackingNote> {
+        let (_, stage) = self.tracked.as_ref()?;
+        let (session, running) = match stage {
+            RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
+            RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
+            _ => return None,
+        };
+        cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
+    }
+
+    /// Stage B: which turned-on cheats this game's last Play with cheats
+    /// left out, and why. Shown while that launch is the one tracked.
+    pub(crate) fn cheats_left_out_for(
+        &mut self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<String> {
+        self.cheats_left_out_for_key(&RetroArchLaunchKey::from_request(request))
+    }
+
+    /// Owner 2026-12-03: Game Details shows its game's last Play with cheats
+    /// notes (cheats left out, tracking) where Play was pressed, not only on
+    /// the Launch page. Nothing for another game's launch.
+    pub(crate) fn cheat_notes_for_content(&mut self, content: &Path) -> Vec<CheatTrackingNote> {
+        let Some(key) = self
+            .tracked
+            .as_ref()
+            .map(|(key, _)| key)
+            .filter(|key| key.content_path == content)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let left_out = self
+            .cheats_left_out_for_key(&key)
+            .map(|text| CheatTrackingNote {
+                text,
+                attention: true,
+            });
+        left_out
+            .into_iter()
+            .chain(self.tracked_cheat_tracking_warning())
+            .collect()
+    }
+
+    fn cheats_left_out_for_key(&mut self, this_key: &RetroArchLaunchKey) -> Option<String> {
+        let this_key = this_key.clone();
+        let tracked = self.tracked.as_ref().map(|(key, _)| key);
+        let (key, left_out) = self.cheats_left_out.as_mut()?;
+        if *key != this_key || tracked != Some(&this_key) {
+            return None;
+        }
+        if let CheatsLeftOut::Waiting(receiver) = left_out {
+            match receiver.try_recv() {
+                Ok(note) => *left_out = CheatsLeftOut::Known(note),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.cheats_left_out = None;
+                    return None;
+                }
+            }
+        }
+        match left_out {
+            CheatsLeftOut::Known(note) => Some(note.clone()),
+            CheatsLeftOut::Waiting(_) => None,
         }
     }
 
@@ -6896,6 +7071,9 @@ fn show_launch_action(
     }
     let display = launch_state.display_for(&request);
     show_retroarch_launch_feedback(ui, &display);
+    if let Some(note) = launch_state.cheat_tracking_warning_for(&request) {
+        note.show(ui);
+    }
     for line in launch_state.cheat_lines(&request) {
         ui.small(line);
     }

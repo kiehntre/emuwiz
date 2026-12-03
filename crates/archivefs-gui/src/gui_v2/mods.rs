@@ -264,6 +264,11 @@ impl ModsPageState {
         self.finder_page.as_ref()
     }
 
+    /// The page, to set what the person picked before a session starts.
+    pub(super) fn finder_page_mut(&mut self) -> Option<&mut super::cheat_finder_page::FinderPage> {
+        self.finder_page.as_mut()
+    }
+
     /// Opens the page for `game`: the page kept for it, or a new one. Never
     /// replaces the page of a session that is still open for another game.
     pub(super) fn open_finder_page(

@@ -180,6 +180,26 @@ impl Choice {
         })
     }
 
+    /// Stage B: a choice whose rows were prepared elsewhere (the library's
+    /// cheats, matched by content), for exactly this request.
+    pub(super) fn ticked(
+        request: &RetroArchLaunchRequest,
+        file: &Path,
+        rows: Vec<Row>,
+        excluded: Vec<ExcludedCheat>,
+    ) -> Self {
+        Self {
+            content: request.selected_content_path.clone(),
+            game_key: request.expected_game_key.clone(),
+            platform: request.expected_platform_id.clone(),
+            profile: request.profile,
+            core_stem: request.core_stem.clone(),
+            file: file.to_path_buf(),
+            rows,
+            excluded,
+        }
+    }
+
     pub(super) fn matches(&self, request: &RetroArchLaunchRequest) -> bool {
         self.content == request.selected_content_path
             && self.game_key == request.expected_game_key
@@ -368,11 +388,27 @@ pub(super) fn launch_protected(
             expected_executable: None,
             additional_sources: Vec::new(),
             start_from_snapshot: false,
+            pre_cheat_snapshots: Vec::new(),
         },
         probe,
         environment,
         protect,
     )
+}
+
+/// Stage B: no cheats (the canonical handoff then starts a plain launch).
+pub(super) fn empty_selection() -> RetroArchCheatSelection {
+    RetroArchCheatSelection {
+        candidates: Vec::new(),
+        selections: Vec::new(),
+        core_library_name: String::new(),
+        effective_overrides: Vec::new(),
+        expected_core: None,
+        expected_executable: None,
+        additional_sources: Vec::new(),
+        start_from_snapshot: false,
+        pre_cheat_snapshots: Vec::new(),
+    }
 }
 
 /// Common canonical handoff for native .cht choices and verified Fuse POK
@@ -394,7 +430,7 @@ pub(super) type ProtectSaves<'a> = dyn Fn(
         &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
         &str,
         &[PathBuf],
-    ) -> Result<(), String>
+    ) -> Result<Vec<String>, String>
     + 'a;
 
 pub(super) fn launch_selection_protected(
@@ -457,16 +493,15 @@ pub(super) fn launch_selection_protected(
     if let Some(why) = overrides.refusal() {
         return Err(refuse(why));
     }
-    selection.effective_overrides = overrides.findings;
+    selection.effective_overrides = overrides.findings.clone();
     // Before RetroArch starts with any cheat, the game's saves and states
-    // are kept as pre-cheat snapshots; on failure nothing is started.
+    // are kept as pre-cheat snapshots; on failure nothing is started. Every
+    // applicable override counts here, not only those setting a pinned key:
+    // one may keep saves beside the game.
     if !selection.selections.is_empty() {
-        let overrides: Vec<PathBuf> = selection
-            .effective_overrides
-            .iter()
-            .map(|finding| finding.path.clone())
-            .collect();
-        protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
+        let overrides: Vec<PathBuf> = overrides.applicable.clone();
+        selection.pre_cheat_snapshots =
+            protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
     }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
@@ -498,7 +533,7 @@ fn protect_saves(
     facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
     core_library_name: &str,
     overrides: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let root = archivefs_core::save_snapshots::default_snapshot_root()
         .map_err(|e| protection_failed(e.to_string()))?;
     protect_saves_in(
@@ -541,7 +576,7 @@ pub(super) fn protect_saves_in(
         &Path,
         archivefs_core::save_snapshots::SaveArtifactType,
     ) -> Result<archivefs_core::save_snapshots::SaveLocation, String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     use archivefs_core::cheat_finder::play_protect;
     let (Some(saves), Some(states), Some(config)) = (
         &facts.real_save_directory,
@@ -589,24 +624,12 @@ pub(super) fn protect_saves_in(
     // A save kept beside the game is not in a save folder the Saves page
     // inventories: it is named by its own place, and listed by its snapshot.
     let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
-        locate(path, kind).or_else(|why| {
-            // Only a file no save folder lists; any other refusal stands.
-            if why.ends_with(archivefs_core::save_library::pre_cheat::NOT_LISTED)
-                && path
-                    .parent()
-                    .is_some_and(|p| beside_game.iter().any(|b| b == p))
-            {
-                Ok(archivefs_core::save_snapshots::SaveLocation {
-                    path: path.to_path_buf(),
-                    emulator: Some("RetroArch".into()),
-                    profile: None,
-                    artifact_type: kind,
-                    provenance: archivefs_core::save_snapshots::SaveProvenance::ConfiguredPath,
-                })
-            } else {
-                Err(why)
-            }
-        })
+        archivefs_core::cheat_finder::progress::or_beside_game(
+            locate(path, kind),
+            path,
+            kind,
+            &beside_game,
+        )
     };
     play_protect::protect(
         &files,
@@ -617,7 +640,7 @@ pub(super) fn protect_saves_in(
         observer,
         &located,
     )
-    .map(|_| ())
+    .map(|protection| protection.snapshot_ids)
     .map_err(protection_failed)
 }
 
@@ -732,18 +755,30 @@ pub(super) fn show_chooser(
     if state.is_active() {
         return;
     }
-    if state
-        .cheats
-        .as_ref()
-        .is_some_and(|choice| !choice.matches(request))
-    {
-        state.cheats = None;
-        state.cheats_message = None;
-    }
+    // A reviewed choice belongs to one card (game, file, profile and core).
+    // Another selection drops it, so a review never carries over; but a game
+    // with several cores draws a card for each in the same pass, and those
+    // must not wipe the one the player is using.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mine = match state.cheats.as_ref().map(|choice| choice.matches(request)) {
+        Some(true) => {
+            state.cheats_owner_pass = pass;
+            true
+        }
+        Some(false) if pass > state.cheats_owner_pass.saturating_add(1) => {
+            state.cheats = None;
+            state.cheats_message = None;
+            true
+        }
+        Some(false) => false,
+        None => true,
+    };
     ui.separator();
     ui.label("Cheats for this launch (optional)");
     if let Some(reason) = unavailable_reason(request, multi_disc) {
-        state.cheats = None;
+        if mine {
+            state.cheats = None;
+        }
         ui.label(reason);
         return;
     }
@@ -762,6 +797,7 @@ pub(super) fn show_chooser(
             Ok(choice) => {
                 state.cheats = Some(choice);
                 state.cheats_message = None;
+                state.cheats_owner_pass = pass;
             }
             Err(error) => {
                 state.cheats = None;
@@ -770,7 +806,17 @@ pub(super) fn show_chooser(
         }
     }
     let mut clear = false;
-    if let Some(choice) = state.cheats.as_mut() {
+    // Another core's card shows its own chooser, never that card's cheats.
+    let mine = mine
+        || state
+            .cheats
+            .as_ref()
+            .is_some_and(|choice| choice.matches(request));
+    if mine && state.cheats.is_some() {
+        // Chosen on this card this pass (file or cheat set): it owns it now.
+        state.cheats_owner_pass = pass;
+    }
+    if let Some(choice) = state.cheats.as_mut().filter(|_| mine) {
         if let Some(name) = choice.file.file_name() {
             ui.small(format!("Previewing {}", name.to_string_lossy()));
         }
@@ -830,7 +876,7 @@ pub(super) fn show_chooser(
     if clear {
         state.cheats = None;
     }
-    if let Some(message) = &state.cheats_message {
+    if let Some(message) = state.cheats_message.as_ref().filter(|_| mine) {
         ui.label(message.as_str());
     }
 }

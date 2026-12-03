@@ -177,6 +177,56 @@ fn config_key(line: &str) -> Option<&str> {
     trimmed.split_once('=').map(|(key, _)| key.trim())
 }
 
+/// Stage B: settings RetroArch looks for next to the settings file it was
+/// given, unless the person names them. RetroArch runs on the launch's copy,
+/// so without these it would use the copy's folder: global core options
+/// (`retroarch-core-options.cfg`) would be missing, and changes to them lost.
+/// Per-game options, overrides and remaps come from the configuration folder
+/// and are unaffected. Nothing is added for a key the person sets.
+#[must_use]
+pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str, String)> {
+    let named = |key: &str| {
+        seed.is_some_and(|seed| {
+            seed.lines()
+                .rfind(|l| config_key(l) == Some(key))
+                .and_then(|l| l.split_once('='))
+                .is_some_and(|(_, v)| !v.trim().trim_matches('"').is_empty())
+        })
+    };
+    let Some(folder) = real.parent() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if !named("core_options_path") {
+        out.push((
+            "core_options_path",
+            folder
+                .join("retroarch-core-options.cfg")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+    }
+    out
+}
+
+/// Stage B: whether this person's RetroArch saves its settings on exit
+/// (`config_save_on_exit`, last value wins; RetroArch's default is on). When
+/// it does not, nothing changed during play is kept, as in normal Play.
+#[must_use]
+pub fn saves_settings_on_exit(seed: Option<&str>) -> bool {
+    seed.is_none_or(|seed| {
+        seed.lines()
+            .rfind(|l| config_key(l) == Some("config_save_on_exit"))
+            .and_then(|l| l.split_once('='))
+            .is_none_or(|(_, v)| {
+                !matches!(
+                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+                    "false" | "0"
+                )
+            })
+    })
+}
+
 /// Builds the final scratch config: the user's real settings first (without
 /// the keys this launch owns, and without `#include`/`#reference` lines that
 /// could pull in a file that redefines them), then the planner's generated
@@ -414,6 +464,11 @@ pub struct RetroArchCheatSelection {
     /// A verified snapshot trainer must start from that snapshot, not a
     /// subsequently auto-loaded save state. Ordinary launches ignore this.
     pub start_from_snapshot: bool,
+    /// The pre-cheat snapshots holding this game's saves just before this
+    /// launch (`play_protect::Protection::snapshot_ids`), named in the run's
+    /// attestation so its saves can be recorded as made with cheats. Empty
+    /// for a game with no save yet, and for launches that take none.
+    pub pre_cheat_snapshots: Vec<String>,
 }
 
 fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
@@ -423,15 +478,36 @@ fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
         .map(|p| PathBuf::from(&p.display))
 }
 
-/// Builds the planner's facts from the freshly discovered environment for the
-/// exact profile the canonical preflight selected.
-pub fn retroarch_facts(
+/// The real RetroArch settings file and folders for the exact profile the
+/// canonical preflight selected, freshly discovered. Read only. Shared by
+/// Play with cheats and the Cheat Finder's start from progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealRetroArchFolders {
+    pub config: PathBuf,
+    pub saves: PathBuf,
+    pub states: PathBuf,
+    pub system: Option<PathBuf>,
+    /// Each installed core's file stem and the name its `.info` gives
+    /// (`corename`): RetroArch's folder name when saves are sorted by core.
+    pub core_names: Vec<(String, String)>,
+}
+
+impl RealRetroArchFolders {
+    /// The `corename` for a core file such as `gambatte_libretro.so`.
+    pub fn core_name(&self, core: &Path) -> Option<&str> {
+        let stem = core.file_stem()?.to_str()?;
+        self.core_names
+            .iter()
+            .find(|(s, _)| s == stem)
+            .map(|(_, name)| name.as_str())
+    }
+}
+
+pub fn real_retroarch_folders(
     command: &RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
-    selection: &RetroArchCheatSelection,
-    launch_root: PathBuf,
-) -> Result<RetroArchLaunchFacts, String> {
+) -> Result<RealRetroArchFolders, String> {
     let report = discover_retroarch_environment(filesystem, environment)
         .map_err(|e: DiscoveryError| format!("environment discovery failed: {e:?}"))?;
     let profile = report
@@ -466,6 +542,42 @@ pub fn retroarch_facts(
         .ok_or("RetroArch's save directory is not resolved; saves cannot be protected")?;
     let states = find(PathPurpose::SaveStates)
         .ok_or("RetroArch's save-state directory is not resolved; states cannot be protected")?;
+    let core_names = profile
+        .cores
+        .iter()
+        .filter_map(|core| match &core.info {
+            crate::emulator_environment::retroarch::CoreInfoFinding::Found {
+                core_name: Some(name),
+                ..
+            } => Some((core.core_stem.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    Ok(RealRetroArchFolders {
+        config,
+        saves,
+        states,
+        system: find(PathPurpose::System),
+        core_names,
+    })
+}
+
+/// Builds the planner's facts from the freshly discovered environment for the
+/// exact profile the canonical preflight selected.
+pub fn retroarch_facts(
+    command: &RetroArchCommand,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+    selection: &RetroArchCheatSelection,
+    launch_root: PathBuf,
+) -> Result<RetroArchLaunchFacts, String> {
+    let RealRetroArchFolders {
+        config,
+        saves,
+        states,
+        system,
+        ..
+    } = real_retroarch_folders(command, filesystem, environment)?;
     Ok(RetroArchLaunchFacts {
         launch_root: Some(launch_root),
         real_config_path: Some(config),
@@ -473,7 +585,7 @@ pub fn retroarch_facts(
         real_state_directory: Some(states),
         content_path: command.selection.content_path.clone(),
         core_library_name: selection.core_library_name.clone(),
-        system_directory: find(PathPurpose::System),
+        system_directory: system,
         // The generated config redirects every auxiliary directory (see the
         // planner), which is what the planner calls a disposable profile.
         profile_isolation: RetroArchProfileIsolation::DisposableProfile,
@@ -605,6 +717,38 @@ pub fn preflight_and_launch_retroarch_with_cheats(
         launch_id,
         FlatpakHost::from_env().as_ref(),
     )
+}
+
+/// What this Play with cheats launch states about itself for the save
+/// observer (CHRONOS #670): the exact `--config` it passes, the launch
+/// folder that config was generated in, the launched file's SHA-256 and the
+/// pre-cheat snapshots taken just before. `Err` names the detail that is
+/// unavailable; the launch then goes ahead unwitnessed and says so (owner
+/// 2026-12-03: never silently).
+fn cheat_run_attestation(
+    arguments: &[OsString],
+    launch_root: &Path,
+    content: &Path,
+    pre_cheat_snapshots: &[String],
+) -> Result<crate::sram_provenance::CheatRunAttestation, &'static str> {
+    let mut arguments = arguments.iter();
+    let config = arguments
+        .by_ref()
+        .position(|argument| argument == "--config")
+        .and_then(|_| arguments.next())
+        .map(PathBuf::from)
+        .ok_or("the launch has no settings file of its own")?;
+    if config == launch_root || !config.starts_with(launch_root) {
+        return Err("the launch's settings file is not in its own launch folder");
+    }
+    let game_sha256 = crate::save_library::pre_cheat::game_key_of_content(content)
+        .map_err(|_| "the game file's fingerprint could not be read")?;
+    Ok(crate::sram_provenance::CheatRunAttestation {
+        composed_config: config,
+        launch_root: launch_root.to_path_buf(),
+        game_sha256,
+        pre_cheat_snapshots: pre_cheat_snapshots.to_vec(),
+    })
 }
 
 /// The composition after preflight and root selection, separate so it can be
@@ -744,6 +888,49 @@ pub fn launch_prepared_command(
             "your RetroArch settings could not be carried into the cheat launch ({why}), so it was not started; launching with default settings would silently drop your controls and video options"
         )));
     }
+    // Stage B (owner, 2026-12-02): settings changed during play are kept, as
+    // in normal Play. The copy saves on exit when the person's own settings
+    // do (RetroArch's default is on); what changed is written back after
+    // RetroArch exits (see `settings_writeback`).
+    let saves_on_exit = saves_settings_on_exit(seed_text.as_deref());
+    if saves_on_exit && let Some(settings) = &mut plan.retroarch {
+        settings.base_config_contents = settings.base_config_contents.replace(
+            "config_save_on_exit = \"false\"",
+            "config_save_on_exit = \"true\"",
+        );
+    }
+    // Settings RetroArch finds beside its settings file when the person has
+    // not named them: pointed back at theirs, since RetroArch is given the
+    // launch's copy (see `beside_the_settings`).
+    if let (Some(real), Some(settings)) = (&seed_path, &mut plan.retroarch) {
+        for (key, value) in beside_the_settings(seed_text.as_deref(), real) {
+            settings
+                .base_config_contents
+                .push_str(&format!("{key} = \"{value}\"\n"));
+        }
+    }
+    let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
+        (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
+            .ok()
+            .map(|data| settings_writeback::SettingsWriteback {
+                copy: settings.base_config_path.clone(),
+                real: real.clone(),
+                launched: compose_base_config(Some(seed), &settings.base_config_contents).0,
+                real_sha256: settings_writeback::sha256(seed.as_bytes()),
+                owned: settings
+                    .base_config_contents
+                    .lines()
+                    .filter_map(config_key)
+                    .map(str::to_string)
+                    .collect(),
+                launch_root: launch_root.clone(),
+                backup_dir: data.join("retroarch-settings-backups"),
+                home: std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|home| home.is_absolute()),
+            }),
+        _ => None,
+    };
     let runtime = retroarch_runtime_plan(&plan, &launch_root, seed_text.as_deref())
         .map_err(RetroArchCheatLaunchError::Cheats)?;
     let Some((runtime, seeded)) = runtime else {
@@ -777,16 +964,45 @@ pub fn launch_prepared_command(
             command
         },
         |command| {
-            if command.snapshot_evidence.is_some() {
-                super::execution::spawn_retroarch_guarded(command, || {
+            let guarded = command.snapshot_evidence.is_some();
+            let verify = || {
+                if guarded {
                     runtime.verify_sources().map_err(|e| e.to_string())
-                })
-                .map_err(|e| format!("{e:?}"))
-            } else {
-                spawn_retroarch(command).map_err(|e| format!("{e:?}"))
+                } else {
+                    Ok(())
+                }
+            };
+            // The attestation is checked by the save observer, never trusted,
+            // and never refuses the launch: without one the run is simply
+            // not witnessed.
+            match cheat_run_attestation(
+                &command.arguments,
+                &launch_root,
+                &request.selected_content_path,
+                &cheats.pre_cheat_snapshots,
+            ) {
+                Ok(attestation) => {
+                    super::execution::spawn_retroarch_attested(command, &attestation, verify)
+                }
+                // Not witnessed: the game still runs, and the player is told.
+                // Unsupported systems say so as information, not a failure.
+                Err(missing) => {
+                    let tracking = crate::sram_provenance::not_observed(
+                        crate::sram_provenance::observation_supported(&command),
+                        &format!("{missing}."),
+                    );
+                    super::execution::spawn_retroarch_guarded(command, verify).map(|mut process| {
+                        process.cheat_tracking = Some(tracking);
+                        process
+                    })
+                }
             }
+            .map_err(|e| format!("{e:?}"))
         },
     );
+    if let Some(w) = writeback {
+        session.after_exit(move || settings_writeback::write_back(&w).words());
+    }
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
@@ -823,6 +1039,9 @@ pub fn receipt_of(launch: &RetroArchCheatLaunch) -> Option<&CheatRuntimeReceipt>
         RetroArchCheatLaunch::WithCheats { session, .. } => Some(session.receipt()),
     }
 }
+
+#[path = "cheat_runtime_retroarch/settings_writeback.rs"]
+pub mod settings_writeback;
 
 #[cfg(test)]
 mod tests;
