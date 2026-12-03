@@ -2947,10 +2947,7 @@ impl RetroArchLaunchState {
             Some((key, RetroArchLaunchStage::RunningCheats { session, .. }))
                 if *key == this_key =>
             {
-                vec![
-                    retroarch_cheats::requested_label(session),
-                    retroarch_cheats::activation_label(),
-                ]
+                retroarch_cheats::running_lines(session)
             }
             Some((key, RetroArchLaunchStage::ExitedCheats { session, .. })) if *key == this_key => {
                 retroarch_cheats::session_summary(session)

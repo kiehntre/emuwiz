@@ -739,6 +739,20 @@ pub(super) fn session_summary(
     lines
 }
 
+/// The lines shown while RetroArch runs. The receipt's notes are said at
+/// once (for example, which Game Boy work RAM bank 1 cheats were turned on
+/// or left off and why, and that core option changes in this session are
+/// not kept), not only after the game is closed.
+pub(super) fn running_lines(
+    session: &archivefs_core::launch::cheat_runtime::CheatRuntimeSession<
+        archivefs_core::launch::LaunchedRetroArchProcess,
+    >,
+) -> Vec<String> {
+    let mut lines = vec![requested_label(session), activation_label()];
+    lines.extend(session.receipt().notes.iter().cloned());
+    lines
+}
+
 /// Shown while RetroArch runs: the process started, but no cheat is confirmed.
 pub(super) fn activation_label() -> String {
     format!(
