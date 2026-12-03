@@ -317,3 +317,172 @@ fn a_good_backup_is_never_set_aside() {
     assert!(set_aside_damaged_backup(&lab.root, KEY, &name).is_err());
     assert!(kept.path().is_file(), "left where it was");
 }
+
+/// Codex review on #714 (batch #721): EmuWiz stopped after writing the
+/// canonical copy but before saving `sync.json`. The next launch adopts the
+/// copy it wrote instead of handing an older version its old progress.
+#[test]
+fn a_take_in_interrupted_before_its_record_is_saved_is_finished_next_launch() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    lab.launch("3.2.0").unwrap();
+    lab.play("3.2.0", "level 5");
+    let record = progress_folder(&lab.root, KEY).join(RECORD);
+    let before = std::fs::read(&record).unwrap();
+    save_after_exit(&lab.root, KEY).unwrap();
+    // The interruption: the canonical copy is written, sync.json is not.
+    std::fs::write(&record, &before).unwrap();
+    assert_eq!(
+        std::fs::read(progress_folder(&lab.root, KEY).join(DISK)).unwrap(),
+        overlay("level 5")
+    );
+
+    lab.launch("3.1.66").unwrap();
+    assert_eq!(
+        lab.on_disk("3.1.66"),
+        overlay("level 5"),
+        "not the older progress"
+    );
+    lab.launch("3.2.0").unwrap();
+    assert_eq!(lab.on_disk("3.2.0"), overlay("level 5"));
+    assert!(conflicts(&lab.root, KEY).is_empty());
+}
+
+/// A canonical copy that differs from its record with no interrupted save to
+/// explain it is never used or overwritten silently, and never locks the game
+/// out: every copy is kept and offered as a choice. Until the person chooses,
+/// launches wait and nothing changes.
+#[test]
+fn a_canonical_copy_changed_outside_emuwiz_is_offered_as_a_choice() {
+    for pick_edited in [false, true] {
+        let lab = Lab::new();
+        lab.launch("3.1.66").unwrap();
+        lab.play("3.1.66", "level 2");
+        save_after_exit(&lab.root, KEY).unwrap();
+        let canonical = progress_folder(&lab.root, KEY).join(DISK);
+        std::fs::write(&canonical, overlay("edited elsewhere")).unwrap();
+
+        // Not sure: nothing is chosen, every launch waits, nothing changes.
+        for _ in 0..2 {
+            let error = lab.launch("3.1.66").unwrap_err();
+            assert!(error.contains("Choose which to continue with"), "{error}");
+            assert_eq!(lab.on_disk("3.1.66"), overlay("level 2"));
+            assert_eq!(
+                std::fs::read(&canonical).unwrap(),
+                overlay("edited elsewhere")
+            );
+        }
+        let offered = conflicts(&lab.root, KEY);
+        assert_eq!(offered.len(), 1);
+        let sources: Vec<&str> = offered[0]
+            .candidates
+            .iter()
+            .map(|c| c.source.as_str())
+            .collect();
+        assert_eq!(sources, vec![EMUWIZ_COPY, "3.1.66"]);
+
+        let pick = &offered[0].candidates[usize::from(!pick_edited)];
+        choose(&lab.root, KEY, DISK, &pick.sha256).unwrap();
+        lab.launch("3.1.66").unwrap();
+        let expected = if pick_edited {
+            overlay("edited elsewhere")
+        } else {
+            overlay("level 2")
+        };
+        assert_eq!(lab.on_disk("3.1.66"), expected);
+        lab.launch("3.2.0").unwrap();
+        assert_eq!(lab.on_disk("3.2.0"), expected);
+        // Both copies stay kept and verified.
+        for candidate in &offered[0].candidates {
+            let kept = kept_path(&progress_folder(&lab.root, KEY), DISK, &candidate.sha256);
+            assert!(kept_copy_verifies(&kept, &candidate.sha256));
+        }
+    }
+}
+
+/// EmuWiz stopped between its two writes, then the newer version was played
+/// on before the next launch: not provable, so every copy is offered.
+#[test]
+fn progress_made_after_an_interrupted_save_is_offered_not_lost() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    lab.launch("3.2.0").unwrap();
+    lab.play("3.2.0", "level 5");
+    let record = progress_folder(&lab.root, KEY).join(RECORD);
+    let before = std::fs::read(&record).unwrap();
+    save_after_exit(&lab.root, KEY).unwrap();
+    std::fs::write(&record, &before).unwrap();
+    lab.play("3.2.0", "level 6");
+
+    assert!(lab.launch("3.1.66").is_err());
+    let offered = conflicts(&lab.root, KEY);
+    let shas: BTreeSet<String> = offered[0]
+        .candidates
+        .iter()
+        .map(|c| c.sha256.clone())
+        .collect();
+    for progress in ["level 2", "level 5", "level 6"] {
+        assert!(
+            shas.contains(&hex(&Sha256::digest(overlay(progress)))),
+            "{progress} is offered"
+        );
+    }
+    let newest = hex(&Sha256::digest(overlay("level 6")));
+    choose(&lab.root, KEY, DISK, &newest).unwrap();
+    lab.launch("3.1.66").unwrap();
+    assert_eq!(lab.on_disk("3.1.66"), overlay("level 6"));
+}
+
+/// Codex review on #724: an existing canonical copy that cannot be read
+/// (here too large, or a folder) was treated like a missing one and replaced
+/// without a backup. It is never replaced; it can be set aside, after which
+/// the progress continues through the usual choice.
+#[test]
+fn an_unreadable_canonical_copy_is_never_replaced_without_a_backup() {
+    for damage in ["oversized", "directory"] {
+        let lab = Lab::new();
+        lab.launch("3.1.66").unwrap();
+        lab.play("3.1.66", "level 2");
+        save_after_exit(&lab.root, KEY).unwrap();
+        let canonical = progress_folder(&lab.root, KEY).join(DISK);
+        std::fs::remove_file(&canonical).unwrap();
+        if damage == "oversized" {
+            let mut big = overlay("level 2");
+            big.resize(MAX_OVERLAY_BYTES as usize + 1, 0);
+            std::fs::write(&canonical, &big).unwrap();
+        } else {
+            std::fs::create_dir(&canonical).unwrap();
+        }
+        lab.play("3.1.66", "level 3");
+
+        let error = save_after_exit(&lab.root, KEY).unwrap_err();
+        assert!(error.contains("cannot be read"), "{damage}: {error}");
+        assert!(lab.launch("3.2.0").is_err(), "{damage}");
+        let meta = std::fs::symlink_metadata(&canonical).unwrap();
+        if damage == "oversized" {
+            assert_eq!(meta.len(), MAX_OVERLAY_BYTES + 1, "not replaced");
+        } else {
+            assert!(meta.is_dir(), "not replaced");
+        }
+
+        let damaged = damaged_backups(&lab.root, KEY);
+        assert_eq!(damaged.len(), 1, "{damage}");
+        assert_eq!(damaged[0].path, canonical);
+        let aside = set_aside_damaged_backup(&lab.root, KEY, &damaged[0].name).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&aside).is_ok(),
+            "{damage}: kept aside"
+        );
+        // With EmuWiz's copy gone, the version's progress is offered.
+        let offered = conflicts(&lab.root, KEY);
+        let level3 = hex(&Sha256::digest(overlay("level 3")));
+        assert!(offered[0].candidates.iter().any(|c| c.sha256 == level3));
+        choose(&lab.root, KEY, DISK, &level3).unwrap();
+        lab.launch("3.2.0").unwrap();
+        assert_eq!(lab.on_disk("3.2.0"), overlay("level 3"), "{damage}");
+    }
+}
