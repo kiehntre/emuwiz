@@ -411,31 +411,50 @@ const MAX_SAVE_BYTES: u64 = 16 * 1024 * 1024;
 /// saves there: each is copied into that folder, and checked, unless an equal
 /// one is there already. Nothing is moved or deleted. Two different saves for
 /// one disk refuse the launch, for only the player can say which to keep.
+///
+/// What was copied in is written down in the folder ([`TAKEN_IN`]), by the
+/// folder it came from and its SHA-256: once the game has saved over it
+/// there, the original left as it was is no conflict. An original that has
+/// changed since it was copied in is.
 fn saves_home(folders: &[PathBuf]) -> Result<PathBuf, String> {
     let home = folders
         .iter()
         .min()
         .cloned()
         .ok_or("the game has no disk")?;
+    let noted = home.join(TAKEN_IN);
+    let mut taken_in: std::collections::BTreeMap<String, String> = match std::fs::read(&noted) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map_err(|e| format!("{} cannot be read: {e}", noted.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", noted.display())),
+    };
+    let before = taken_in.clone();
     for other in folders.iter().filter(|folder| **folder != home) {
+        let from = other.file_name().unwrap_or_default().to_string_lossy();
         for (relative, bytes) in saves_in(other)? {
             let target = home.join(&relative);
+            let key = format!("{from}/{}", relative.display());
+            let digest = hex(&Sha256::digest(&bytes));
             match std::fs::symlink_metadata(&target) {
                 Ok(_) => {
-                    if std::fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
+                    let same = std::fs::read(&target).ok().as_deref() == Some(bytes.as_slice());
+                    if same {
+                        taken_in.insert(key, digest);
+                    } else if taken_in.get(&key) != Some(&digest) {
                         return Err(format!(
                             "this game's disks were played separately before, and two different \
                              saves are kept for {}: in {} and in {}. EmuWiz will not choose \
-                             between them. Keep the one you want in {} (back up both on the \
-                             game's Saves page first), then play again",
+                             between them. Back up both on the game's Saves page, then make them \
+                             the same, with the one you want to keep, and play again",
                             relative.display(),
                             home.display(),
                             other.display(),
-                            home.display()
                         ));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    taken_in.insert(key, digest);
                     if let Some(parent) = target.parent() {
                         ensure_private_dir(parent)?;
                     }
@@ -452,8 +471,20 @@ fn saves_home(folders: &[PathBuf]) -> Result<PathBuf, String> {
             }
         }
     }
+    if taken_in != before {
+        let text = serde_json::to_vec_pretty(&taken_in).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(&home).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, &text).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(&noted)
+            .map_err(|e| format!("what was copied in could not be written down: {e}"))?;
+    }
     Ok(home)
 }
+
+/// In a game's saves folder: the saves copied in from its other kept
+/// folders, `<folder>/<save>` to the SHA-256 they were copied with.
+const TAKEN_IN: &str = "emuwiz-saves-taken-in.json";
 
 /// The saves the emulator keeps beside a kept folder's disks, by path inside
 /// it: `*.sav` in the folder, or in a folder of the core's (RetroArch sorts
@@ -1733,6 +1764,59 @@ mod tests {
         // Without it (VICE writes into the disk), the current name is given.
         let (named, _) = start(&new, &history, false);
         assert!(named.ends_with("New.dsk"));
+    }
+
+    /// Codex on #695: once copied in, the game saves over it in its saves
+    /// folder; the original left in the other folder is then no conflict.
+    /// One changed there since it was copied in still is.
+    #[test]
+    fn a_save_copied_in_and_played_on_does_not_stop_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let side = |s: &str| dir.path().join(format!("Game (Side {s}).dsk"));
+        let away = dir.path().join("away A");
+        let start = |path: &Path| {
+            let mut arguments = vec![path.as_os_str().to_owned()];
+            redirect_loose_disks_home(&root, path, &mut arguments, &|_| Ok(Vec::new()), true)
+        };
+        fs::write(side("A"), "side a").unwrap();
+        let (_, folder_a) = start(&side("A")).unwrap();
+        fs::write(folder_a.join("Game (Side A).dsk.sav"), "a progress").unwrap();
+        fs::rename(side("A"), &away).unwrap();
+        fs::write(side("B"), "side b").unwrap();
+        let (_, folder_b) = start(&side("B")).unwrap();
+        fs::write(folder_b.join("Game (Side B).dsk.sav"), "b progress").unwrap();
+        fs::rename(&away, side("A")).unwrap();
+        // First launch together: each copied into the one saves folder.
+        let (_, home) = start(&side("A")).unwrap();
+        let other = if home == folder_a {
+            &folder_b
+        } else {
+            &folder_a
+        };
+        let moved_on = |name: &str| {
+            fs::write(home.join(name), "played on").unwrap();
+        };
+        // The game saves on, there, over both.
+        moved_on("Game (Side A).dsk.sav");
+        moved_on("Game (Side B).dsk.sav");
+        assert_eq!(start(&side("A")).unwrap().1, home);
+        assert_eq!(start(&side("B")).unwrap().1, home);
+        assert_eq!(
+            fs::read_to_string(home.join("Game (Side A).dsk.sav")).unwrap(),
+            "played on"
+        );
+        // The original changed since it was copied in: refused, nothing changed.
+        let original = fs::read_dir(other)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "sav"))
+            .unwrap();
+        fs::write(&original, "changed there").unwrap();
+        let refused = start(&side("A")).unwrap_err();
+        assert!(refused.contains("two different saves"), "{refused}");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "changed there");
     }
 
     #[test]
