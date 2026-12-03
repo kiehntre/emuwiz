@@ -27,9 +27,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Whether a disk found beside a game by its file name alone, which no DAT
-/// matches to the game, is offered to be added to its private copy. The
-/// owner decides this (B16): `false` offers only disks a DAT verifies.
-pub const OFFER_DISKS_FOUND_BY_NAME: bool = false;
+/// matches to the game, is offered to be added to its private copy. Owner
+/// decision 2026-12-03 (B16): offered, as a clearly labelled, unverified
+/// suggestion the player confirms disk by disk; never added by itself.
+pub const OFFER_DISKS_FOUND_BY_NAME: bool = true;
 
 /// Why a disk is thought to be the game's.
 #[derive(Clone, Debug, PartialEq, Eq)]

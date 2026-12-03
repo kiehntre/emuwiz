@@ -44,6 +44,8 @@ pub(super) struct State {
     added: Option<AddedDisks>,
     /// The person is looking at what adding the found disks does.
     reviewing_add: bool,
+    /// Disks found by their names alone that the person ticked to add.
+    chosen_by_name: std::collections::BTreeSet<PathBuf>,
 }
 
 /// A restore the person is shown before it is done.
@@ -284,6 +286,7 @@ pub(super) fn poll(app: &mut App) {
     state.found = outcome.found;
     state.added = outcome.added;
     state.reviewing_add = false;
+    state.chosen_by_name.clear();
     state.confirm = outcome.confirm;
     let (message, ok) = match outcome.result {
         None => (
@@ -350,6 +353,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         state.found.clear();
         state.added = None;
         state.reviewing_add = false;
+        state.chosen_by_name.clear();
         start(app, &context, "Checking private copies", game, Step::Look);
     }
     if app.saves_states.kept.loaded_for != Some(key) {
@@ -363,6 +367,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     }
     let busy = state.doing.is_some();
     let mut disk_name = state.disk_name.clone();
+    let mut chosen_by_name = state.chosen_by_name.clone();
     let mut step = None;
     let mut cancel = false;
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -405,7 +410,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
                 }
             });
         }
-        if let Some(next) = found_disks(ui, state, busy) {
+        if let Some(next) = found_disks(ui, state, &mut chosen_by_name, &game.title, busy) {
             step = Some(next);
         }
         if let Some(confirmed) = &state.confirm {
@@ -418,6 +423,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     });
     ui.add_space(theme::SPACE_SM);
     app.saves_states.kept.disk_name = disk_name;
+    app.saves_states.kept.chosen_by_name = chosen_by_name;
     if cancel {
         app.saves_states.kept.confirm = None;
     } else if let Some((label, step)) = step {
@@ -433,17 +439,40 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     }
 }
 
+/// A found disk, and what it would be: its file, its size, the game it
+/// would join, and why, verified or only a suggestion.
+fn found_text(found: &FoundDisk, title: &str) -> String {
+    let why = match found.found_by {
+        kept_copies::FoundBy::Name => format!("{}: unverified suggestion", found.found_by.said()),
+        _ => found.found_by.said(),
+    };
+    format!(
+        "{} · {} → a disk of {title} · {why}",
+        found.name,
+        human_bytes(found.bytes)
+    )
+}
+
 /// What is said of disks found beside the game that its copy does not have.
 pub(super) const FOUND_HEADING: &str = "Disks found beside this game, not in its private copy";
 
 /// The disks found beside the game, what adding them does, and Undo. A step
-/// `Look` asks for the preview, which is shown here and changes nothing.
-fn found_disks(ui: &mut egui::Ui, state: &State, busy: bool) -> Option<(&'static str, Step)> {
+/// `Look` asks for the preview, which is shown here and changes nothing. A
+/// disk found by its name alone is an unverified suggestion: added only when
+/// ticked here, one by one.
+fn found_disks(
+    ui: &mut egui::Ui,
+    state: &State,
+    chosen_by_name: &mut std::collections::BTreeSet<PathBuf>,
+    title: &str,
+    busy: bool,
+) -> Option<(&'static str, Step)> {
     let mut step = None;
     let blocked = busy
         || state.copies.iter().any(|c| {
             c.unfinished() || (c.bytes.is_some() && c.in_use != EmulatorQuiescence::Closed)
         });
+    chosen_by_name.retain(|disk| state.found.iter().any(|f| f.disk == *disk && f.offered));
     if !state.found.is_empty() {
         ui.separator();
         ui.strong(FOUND_HEADING);
@@ -451,50 +480,62 @@ fn found_disks(ui: &mut egui::Ui, state: &State, busy: bool) -> Option<(&'static
             "Playing the game does not add them: its private copy is never rebuilt by itself.",
         );
         for found in &state.found {
-            ui.label(format!(
-                "{} · {} · {}",
-                found.name,
-                human_bytes(found.bytes),
-                found.found_by.said()
-            ));
+            let about = found_text(found, title);
+            if found.offered && found.found_by == kept_copies::FoundBy::Name {
+                let mut ticked = chosen_by_name.contains(&found.disk);
+                if ui
+                    .add_enabled(!state.reviewing_add, egui::Checkbox::new(&mut ticked, about))
+                    .changed()
+                {
+                    if ticked {
+                        chosen_by_name.insert(found.disk.clone());
+                    } else {
+                        chosen_by_name.remove(&found.disk);
+                    }
+                }
+            } else {
+                ui.label(about);
+            }
         }
-        let offered: Vec<PathBuf> = state
+        if state
             .found
             .iter()
-            .filter(|f| f.offered)
-            .map(|f| f.disk.clone())
-            .collect();
-        if offered.len() < state.found.len() {
+            .any(|f| f.found_by == kept_copies::FoundBy::Name)
+        {
             ui.colored_label(
                 theme::warning(ui),
-                "EmuWiz adds only disks a DAT verifies as this game's. A disk found by its name alone is not added.",
+                "A disk found by its name alone is only a suggestion: no DAT says it is this game's. It is added only if you tick it.",
             );
         }
-        if !offered.is_empty() && !state.reviewing_add {
+        let to_add: Vec<&FoundDisk> = state
+            .found
+            .iter()
+            .filter(|f| {
+                f.offered
+                    && (f.found_by != kept_copies::FoundBy::Name
+                        || chosen_by_name.contains(&f.disk))
+            })
+            .collect();
+        if !to_add.is_empty() && !state.reviewing_add {
             if ui
                 .add_enabled(!blocked, egui::Button::new("Add to private copy…"))
                 .clicked()
             {
                 step = Some(("Previewing found disks", Step::Look));
             }
-        } else if !offered.is_empty() {
-            let names: Vec<String> = state
-                .found
-                .iter()
-                .filter(|f| f.offered)
-                .map(|f| format!("{} ({})", f.name, human_bytes(f.bytes)))
-                .collect();
-            ui.label(format!(
-                "Copied into the private copy: {}.",
-                names.join(", ")
-            ));
-            ui.label("A backup of the copy is made first. Nothing already in the copy changes, and your originals are only read. Undo takes the added disks back while the game has not saved onto them.");
+        } else if !to_add.is_empty() {
+            ui.label(format!("Copied into the private copy of {title}:"));
+            for found in &to_add {
+                ui.label(format!("• {}", found_text(found, title)));
+            }
+            ui.label("A backup of the copy is made first. Nothing already in the copy changes, no disk there is overwritten, and your originals are only read. Undo takes the added disks back while the game has not saved onto them.");
+            let disks: Vec<PathBuf> = to_add.iter().map(|f| f.disk.clone()).collect();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!blocked, egui::Button::new("Confirm add"))
                     .clicked()
                 {
-                    step = Some(("Adding found disks", Step::AddFound(offered.clone())));
+                    step = Some(("Adding found disks", Step::AddFound(disks.clone())));
                 }
                 if ui.button("Cancel").clicked() {
                     step = Some(("", Step::AddFound(Vec::new())));

@@ -93,11 +93,12 @@ fn the_page_steps_back_up_restore_and_undo_one_games_copy() {
 }
 
 fn found_texts(state: &State) -> (String, Option<(&'static str, Step)>) {
+    let mut chosen = state.chosen_by_name.clone();
     let context = egui::Context::default();
     let mut step = None;
     let output = context.run(egui::RawInput::default(), |context| {
         egui::CentralPanel::default().show(context, |ui| {
-            step = found_disks(ui, state, false);
+            step = found_disks(ui, state, &mut chosen, "Trinity", false);
         });
     });
     fn add(shape: &egui::Shape, found: &mut String) {
@@ -128,8 +129,12 @@ fn found_disk(name: &str, found_by: kept_copies::FoundBy, offered: bool) -> Foun
     }
 }
 
+/// Owner decision 2026-12-03: a disk found by its name alone is offered as a
+/// clearly labelled, unverified suggestion, added only when ticked; the
+/// preview names every file and the game it would join.
 #[test]
-fn disks_found_beside_a_game_are_listed_with_why_and_only_verified_ones_are_offered() {
+fn disks_found_beside_a_game_are_listed_with_why_and_name_only_ones_need_a_tick() {
+    assert!(OFFER_DISKS_FOUND_BY_NAME);
     let verified = kept_copies::FoundBy::Dat {
         game: "Trinity (1986)(Infocom)".into(),
         catalogue: "tosec-c64".into(),
@@ -137,7 +142,7 @@ fn disks_found_beside_a_game_are_listed_with_why_and_only_verified_ones_are_offe
     let mut state = State {
         found: vec![
             found_disk("Trinity (Side C).d64", verified, true),
-            found_disk("Trinity (Side D).d64", kept_copies::FoundBy::Name, false),
+            found_disk("Trinity (Side D).d64", kept_copies::FoundBy::Name, true),
         ],
         ..State::default()
     };
@@ -145,45 +150,39 @@ fn disks_found_beside_a_game_are_listed_with_why_and_only_verified_ones_are_offe
     assert!(step.is_none());
     assert!(text.contains(FOUND_HEADING), "{text}");
     assert!(text.contains("never rebuilt by itself"), "{text}");
-    let line = |name: &str| {
+    let line = |text: &str, name: &str| {
         text.lines()
-            .find(|l| l.starts_with(name))
+            .find(|l| l.contains(name))
             .unwrap()
             .to_string()
     };
-    assert!(
-        line("Trinity (Side C)").contains("verified: tosec-c64"),
-        "{text}"
-    );
-    let by_name = line("Trinity (Side D)");
-    assert!(
-        by_name.contains("found beside the game by its name"),
-        "{text}"
-    );
-    assert!(!by_name.contains("verified"), "{text}");
-    assert!(
-        text.contains("A disk found by its name alone is not added"),
-        "{text}"
-    );
-    assert!(text.contains("Add to private copy"), "{text}");
-    // The preview names exactly what is copied, and that nothing else changes.
+    let side_c = line(&text, "Trinity (Side C)");
+    assert!(side_c.contains("→ a disk of Trinity"), "{text}");
+    assert!(side_c.contains("verified: tosec-c64"), "{text}");
+    let side_d = line(&text, "Trinity (Side D)");
+    assert!(side_d.contains("found beside the game by its name"), "{text}");
+    assert!(side_d.contains("unverified suggestion"), "{text}");
+    assert!(!side_d.contains("verified:"), "{text}");
+    assert!(text.contains("added only if you tick it"), "{text}");
+    // Not ticked: the preview copies only the verified disk.
     state.reviewing_add = true;
     let (text, _) = found_texts(&state);
-    assert!(
-        text.contains("Copied into the private copy: Trinity (Side C).d64"),
-        "{text}"
+    assert!(text.contains("Copied into the private copy of Trinity:"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("• Trinity (Side C).d64")), "{text}");
+    assert!(!text.lines().any(|l| l.starts_with("• Trinity (Side D).d64")), "{text}");
+    assert!(text.contains("no disk there is overwritten"), "{text}");
+    assert!(text.contains("Confirm add") && text.contains("Cancel"), "{text}");
+    // Ticked: named in the preview, with what it is.
+    state.chosen_by_name.insert(PathBuf::from("/games/Trinity (Side D).d64"));
+    let (text, _) = found_texts(&state);
+    let previewed = line(
+        &text.lines().filter(|l| l.starts_with('•')).collect::<Vec<_>>().join("\n"),
+        "Side D",
     );
-    assert!(!text.contains("Side D).d64 ("), "{text}");
-    assert!(
-        text.contains("A backup of the copy is made first"),
-        "{text}"
-    );
-    assert!(
-        text.contains("Confirm add") && text.contains("Cancel"),
-        "{text}"
-    );
-    // Nothing offered: no button to add.
+    assert!(previewed.contains("unverified suggestion"), "{text}");
+    // Only a name-only disk, not ticked: nothing to add.
     state.found.remove(0);
+    state.chosen_by_name.clear();
     state.reviewing_add = false;
     let (text, _) = found_texts(&state);
     assert!(!text.contains("Add to private copy"), "{text}");
