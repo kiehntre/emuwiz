@@ -82,6 +82,9 @@ pub(super) struct NativeWorkflows {
     launch_game_at_start: Option<i64>,
     /// The file the launch in progress was started from.
     launch_played: Option<PathBuf>,
+    /// How many launches have finished: what a game's page shows from them
+    /// is read again after each.
+    launches_finished: u64,
     launch_was_active: bool,
     /// Offers Play for this game whatever its checks say.
     #[cfg(test)]
@@ -629,6 +632,7 @@ impl NativeWorkflows {
             launch_job: None,
             launch_game_at_start: None,
             launch_played: None,
+            launches_finished: 0,
             launch_was_active: false,
             #[cfg(test)]
             offer_play_for_test: None,
@@ -771,6 +775,7 @@ impl NativeWorkflows {
                 .map(|error| self.launch_failure_in_words(error));
             self.session_tracking.launch_finished(error.clone());
             super::kept_copies::session_ended(self.launch_played.take());
+            self.launches_finished = self.launches_finished.wrapping_add(1);
             self.launch_refusal_new = failure.is_some();
             self.launch_attempts
                 .finished(self.launch_game_at_start.take(), failure);
@@ -786,6 +791,11 @@ impl NativeWorkflows {
             self.launch_kind = None;
         }
         self.launch_was_active = active;
+    }
+
+    /// How many launches have finished since EmuWiz started.
+    pub(super) fn launches_finished(&self) -> u64 {
+        self.launches_finished
     }
 
     /// Finishes the "Preparing launch" job from the input its caller is
