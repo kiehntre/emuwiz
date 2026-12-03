@@ -167,7 +167,17 @@ state will load. It never certifies a state it cannot check.
   name it, including per-core folders, numbered slots (`.state1`…) and automatic states
   (`.state.auto`).
 - **Game association.** A state is tied to a game only through such a record. A file name is
-  never evidence: an unrecorded state is listed without a game.
+  never evidence of identity.
+- **Matched by filename.** An unrecorded RetroArch state whose name (without `.state`, a slot
+  number or `.auto`) equals exactly one library game's file name (without its extension) is
+  listed under that game as **Matched by filename**. When the state's folder has the same name
+  as some matching games' folder (RetroArch's per-content-folder states), only those games
+  count; more than one match leaves the state unmatched. **Choose game…** on the full list
+  picks the game yourself, and **Forget my choice** undoes that; choices are kept in
+  `<data>/state-associations.json`, separately from every identity record. A filename match or a choice is never verified
+  identity: such a state is always **Unknown** (**Try restore**), and backups taken of it record
+  no game identity, so neither a backup, a restore, Undo, a choice nor a reload can make it
+  Verified.
 - Not covered yet: states RetroArch keeps beside the game, Snes9x and FS-UAE folder-level
   restore.
 
