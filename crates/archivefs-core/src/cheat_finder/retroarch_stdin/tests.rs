@@ -952,8 +952,12 @@ fn a_descriptor_running_over_others_is_cut_where_they_start() {
         wram.bytes,
         [0xC000u32, 0xC001, 0xC002, 0xC003].map(|a| (a % 249) as u8)
     );
-    // A read cannot cross from cart RAM into work RAM.
-    assert!(b.read(0xBFFF, 2).is_err());
+    // A read stops at the cut: cart RAM's last byte only, never the
+    // descriptor's bytes behind it nor work RAM.
+    let last = b.read(0xBFFF, 2).unwrap();
+    assert_eq!(last.bytes, [((0xBFFFu32 + 7) % 249) as u8]);
+    let cart = b.read(0xA000, 0x4000).unwrap();
+    assert_eq!(cart.bytes.len(), 0x2000);
 }
 
 #[test]
