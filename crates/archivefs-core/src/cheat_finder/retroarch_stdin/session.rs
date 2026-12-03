@@ -1532,7 +1532,7 @@ pub(crate) fn tick_held(
         };
         let o = write(&req, byte_order, &active);
         let clean = matches!(o, WriteOutcome::Written(_));
-        out.push((h.clone(), o));
+        out.push((*h, o));
         if !clean {
             return (out, false);
         }
