@@ -97,7 +97,7 @@ pub fn es_de_may_be_running() -> bool {
     })
 }
 
-fn decode(text: &str) -> Option<String> {
+pub(crate) fn decode(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -132,27 +132,39 @@ fn encode(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The text span (byte range) of each game's `<path>`: a `<path>` element
-/// directly inside a `<game>` or `<folder>` of the root, found by XML
-/// tokenising, so a `<path>` inside a comment, CDATA section or processing
-/// instruction is never taken for one. A `<path>` holding anything but
-/// plain text and entity references is left out. `None` when the text is
-/// not well-formed XML.
-fn path_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
+/// One game in a gamelist: its `<path>` text span and its whole
+/// `<game>`/`<folder>` element span (byte ranges).
+#[derive(Debug, Clone, Copy)]
+struct EntrySpan {
+    path: (usize, usize),
+    element: (usize, usize),
+}
+
+/// Each game of a gamelist: a `<path>` element directly inside a `<game>`
+/// or `<folder>` of the root, found by XML tokenising, so a `<path>` inside
+/// a comment, CDATA section or processing instruction is never taken for
+/// one. A `<path>` holding anything but plain text and entity references is
+/// left out. `None` when the text is not well-formed XML.
+fn entry_spans(xml: &str) -> Option<Vec<EntrySpan>> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack: Vec<Vec<u8>> = Vec::new();
     // Where the open `<path>`'s text starts, and whether it is plain text.
     let mut open: Option<(usize, bool)> = None;
+    // The open game element's start, and its path span once read.
+    let mut element: Option<(usize, Option<(usize, usize)>)> = None;
     let mut spans = Vec::new();
     loop {
         let before = usize::try_from(reader.buffer_position()).ok()?;
         match reader.read_event().ok()? {
-            Event::Start(element) => {
+            Event::Start(start) => {
                 if let Some((_, plain)) = &mut open {
                     *plain = false;
                 }
-                let name = element.name().as_ref().to_vec();
+                let name = start.name().as_ref().to_vec();
+                if stack.len() == 1 && matches!(name.as_slice(), b"game" | b"folder") {
+                    element = Some((before, None));
+                }
                 if open.is_none()
                     && name == b"path"
                     && stack.len() == 2
@@ -162,13 +174,25 @@ fn path_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
                 }
                 stack.push(name);
             }
-            Event::End(element) => {
+            Event::End(end) => {
                 if stack.len() == 3
-                    && element.name().as_ref() == b"path"
+                    && end.name().as_ref() == b"path"
                     && let Some((start, plain)) = open.take()
                     && plain
+                    && let Some((_, path)) = &mut element
+                    && path.is_none()
                 {
-                    spans.push((start, before));
+                    *path = Some((start, before));
+                }
+                if stack.len() == 2
+                    && let Some((start, path)) = element.take()
+                    && let Some(path) = path
+                {
+                    let after = usize::try_from(reader.buffer_position()).ok()?;
+                    spans.push(EntrySpan {
+                        path,
+                        element: (start, after),
+                    });
                 }
                 stack.pop();
             }
@@ -182,6 +206,11 @@ fn path_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
         }
     }
     stack.is_empty().then_some(spans)
+}
+
+/// The `<path>` text spans of [`entry_spans`].
+fn path_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
+    entry_spans(xml).map(|entries| entries.iter().map(|entry| entry.path).collect())
 }
 
 /// Whether `xml` is well-formed (read to the end without an error).
@@ -354,6 +383,20 @@ pub fn relink_gamelists_with(
     moves: &BTreeMap<PathBuf, PathBuf>,
     running: bool,
 ) -> RelinkReport {
+    relink_gamelists_checked(es_de_root, roots, moves, running, None)
+}
+
+/// [`relink_gamelists_with`] for an Undo: `expected` holds each entry moved
+/// to another system as it was written there (by the game's path there). An
+/// entry is moved back only if it is still exactly that; one edited since,
+/// or with no record, is left with why.
+pub fn relink_gamelists_checked(
+    es_de_root: &Path,
+    roots: &[PathBuf],
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    running: bool,
+    expected: Option<&BTreeMap<PathBuf, String>>,
+) -> RelinkReport {
     let mut report = RelinkReport::default();
     if moves.is_empty() {
         return report;
@@ -366,6 +409,14 @@ pub fn relink_gamelists_with(
         return report;
     }
     let stamp = crate::dat::sources::now_unix();
+    // A game moved to another system's folder takes its entry with it;
+    // every other move is followed in place.
+    let known = es_de_systems(es_de_root, roots);
+    let (cross, same): (BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>) = moves
+        .iter()
+        .map(|(old, new)| (old.clone(), new.clone()))
+        .partition(|(old, new)| !matches!(cross_system(&known, old, new), Ok(None)));
+    let moves = &same;
     let mut systems: Vec<_> = entries.flatten().collect();
     systems.sort_by_key(|entry| entry.file_name());
     for directory in systems.into_iter().take(MAX_SYSTEM_DIRECTORIES) {
@@ -408,48 +459,451 @@ pub fn relink_gamelists_with(
         if count == 0 {
             continue;
         }
-        {
-            use std::os::unix::fs::MetadataExt;
-            let owner = std::fs::symlink_metadata(&file).map(|m| m.uid()).ok();
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            if owner != Some(unsafe { libc::geteuid() }) {
-                report.skipped.push((
-                    file,
-                    "belongs to another user, so it was not changed".into(),
-                ));
-                continue;
-            }
-        }
-        let backup = match keep_backup(&file, &first.bytes, stamp) {
-            Ok(backup) => backup,
-            Err(why) => {
-                report.skipped.push((file, why));
-                continue;
-            }
-        };
-        // Read again just before replacing: ES-DE or an editor may have
-        // written it since.
-        if seal(&file).ok().as_ref() != Some(&first) {
-            report.skipped.push((
-                file,
-                format!(
-                    "changed while it was being updated, so it was left as it is (the earlier version is kept as {})",
-                    backup.display()
-                ),
-            ));
-            continue;
-        }
-        match crate::atomic_write_text(&file, &new_text) {
-            Ok(()) => {
+        match replace_checked(&file, &first, &new_text, stamp) {
+            Ok(backup) => {
                 report.items += count;
                 report.rewritten.push((file, backup));
             }
-            Err(error) => report
-                .skipped
-                .push((file, format!("not rewritten: {error}"))),
+            Err(why) => report.skipped.push((file, why)),
         }
     }
+    for (old, new) in &cross {
+        transfer(es_de_root, &known, old, new, stamp, expected, &mut report);
+    }
     report
+}
+
+/// One ES-DE system: its name (the name of its gamelist and media folders)
+/// and a ROM folder ES-DE reads its games from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EsDeSystem {
+    pub name: String,
+    pub folder: PathBuf,
+}
+
+fn plain_name(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.is_empty()
+        && path.components().count() == 1
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+}
+
+/// The ES-DE systems that can hold games under `roots`, from ES-DE's own
+/// configuration and EmuWiz's existing identities, never guessed:
+/// 1. ES-DE's `custom_systems/es_systems.xml` (`%ROMPATH%` read as each ROM
+///    folder), so a system kept in a folder of another name (`Nintendo
+///    Entertainment System` for `nes`) is found where ES-DE reads it;
+/// 2. each system ES-DE keeps a gamelist folder for, and each system in
+///    EmuWiz's reviewed ES-DE system table, at ES-DE's default place,
+///    `<ROM folder>/<name>`, unless the custom file already set it.
+pub fn es_de_systems(es_de_root: &Path, roots: &[PathBuf]) -> Vec<EsDeSystem> {
+    let home = es_de_root.parent().unwrap_or(es_de_root);
+    let mut found = BTreeSet::new();
+    let mut configured = BTreeSet::new();
+    for system in crate::emulator_environment::es_de::custom_systems_in(es_de_root, home) {
+        let (Some(name), Some(raw)) = (system.name, system.rom_path_raw) else {
+            continue;
+        };
+        if !plain_name(&name) {
+            continue;
+        }
+        let raw = raw.trim().trim_end_matches('/');
+        let folders: Vec<PathBuf> = if let Some(rest) = raw.strip_prefix("%ROMPATH%") {
+            let rest = rest.trim_start_matches('/');
+            if rest.contains('%') {
+                continue;
+            }
+            roots.iter().map(|root| root.join(rest)).collect()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            vec![home.join(rest)]
+        } else if Path::new(raw).is_absolute() && !raw.contains('%') {
+            vec![PathBuf::from(raw)]
+        } else {
+            continue;
+        };
+        configured.insert(name.clone());
+        for folder in folders {
+            found.insert(EsDeSystem {
+                name: name.clone(),
+                folder,
+            });
+        }
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(es_de_root.join("gamelists"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    kept.sort();
+    kept.truncate(MAX_SYSTEM_DIRECTORIES);
+    let reviewed = crate::launch::es_de_export::ES_DE_SYSTEM_MAP
+        .iter()
+        .map(|mapping| mapping.es_de_system.to_string());
+    for name in kept.into_iter().chain(reviewed) {
+        if plain_name(&name) && !configured.contains(&name) {
+            for root in roots {
+                found.insert(EsDeSystem {
+                    folder: root.join(&name),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The system whose ROM folder holds `path` (the deepest such folder) and
+/// the path inside it; `Err` when two systems read that same folder.
+pub fn system_of<'a>(
+    systems: &'a [EsDeSystem],
+    path: &Path,
+) -> Result<Option<(&'a EsDeSystem, PathBuf)>, String> {
+    let holding: Vec<(&EsDeSystem, PathBuf)> = systems
+        .iter()
+        .filter_map(|system| {
+            let inside = path.strip_prefix(&system.folder).ok()?;
+            (!inside.as_os_str().is_empty()).then(|| (system, inside.to_path_buf()))
+        })
+        .collect();
+    let Some(depth) = holding
+        .iter()
+        .map(|(system, _)| system.folder.components().count())
+        .max()
+    else {
+        return Ok(None);
+    };
+    let deepest: Vec<_> = holding
+        .into_iter()
+        .filter(|(system, _)| system.folder.components().count() == depth)
+        .collect();
+    let names: BTreeSet<&str> = deepest.iter().map(|(s, _)| s.name.as_str()).collect();
+    if names.len() > 1 {
+        return Err(format!(
+            "ES-DE reads {} as more than one system ({}), so it was left as it was",
+            deepest[0].0.folder.display(),
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(deepest.into_iter().next())
+}
+
+/// Why ES-DE cannot follow a game into `folder`, naming where ES-DE reads
+/// that platform's games when EmuWiz's identities know it.
+fn not_read_by_es_de(folder: &Path, systems: &[EsDeSystem]) -> String {
+    match es_de_alternative(systems, folder) {
+        Some((fullname, system)) => format!(
+            "ES-DE does not read games from {}: it reads {fullname} games from {} (or from the folder its custom systems file names)",
+            folder.display(),
+            system.display()
+        ),
+        None => format!("ES-DE does not read games from {}", folder.display()),
+    }
+}
+
+/// For a game folder ES-DE does not read, the folder beside it where ES-DE
+/// reads that platform's games (with ES-DE's name for the platform), found
+/// through EmuWiz's platform identities and the systems ES-DE reads. `None`
+/// when ES-DE reads `folder`, or the platform or its ES-DE system is unknown.
+pub fn es_de_alternative(systems: &[EsDeSystem], folder: &Path) -> Option<(&'static str, PathBuf)> {
+    if systems.iter().any(|system| system.folder == folder) {
+        return None;
+    }
+    folder
+        .file_name()
+        .and_then(|name| crate::platform::detect::platform_for_folder_name(&name.to_string_lossy()))
+        .and_then(|platform| crate::launch::es_de_export::es_de_system_for_platform(platform.id))
+        .and_then(|mapping| {
+            systems
+                .iter()
+                .find(|s| s.name == mapping.es_de_system && s.folder.parent() == folder.parent())
+                .map(|s| (mapping.es_de_fullname, s.folder.clone()))
+        })
+}
+
+/// A move that crosses ES-DE systems: the old and new systems and the path
+/// inside the new one. `Ok(None)` when the game stays in its system or was
+/// never in one; `Err` (why) when it left a system for a folder ES-DE does
+/// not read, or a folder is ambiguous.
+pub fn cross_system<'a>(
+    systems: &'a [EsDeSystem],
+    old: &Path,
+    new: &Path,
+) -> Result<Option<(&'a EsDeSystem, &'a EsDeSystem, PathBuf)>, String> {
+    let Some((from, _)) = system_of(systems, old)? else {
+        return Ok(None);
+    };
+    match system_of(systems, new)? {
+        Some((to, inside)) if to.name != from.name => Ok(Some((from, to, inside))),
+        Some(_) => Ok(None),
+        None => Err(not_read_by_es_de(
+            new.parent().unwrap_or(Path::new("")),
+            systems,
+        )),
+    }
+}
+
+/// The game a gamelist `<path>` names, in a system read from `folder`.
+fn game_in(folder: &Path, raw: &str) -> Option<PathBuf> {
+    let name = folder.file_name()?.to_str()?;
+    canonical_game_path(folder.parent()?, name, raw)
+}
+
+fn owned_by_me(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::symlink_metadata(file).map(|m| m.uid()).ok();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    owner == Some(unsafe { libc::geteuid() })
+}
+
+/// Replaces `file` (read as `first`) with `text`: only the user's own file,
+/// a backup kept first, and only if it is unchanged since it was read.
+/// Returns the backup.
+fn replace_checked(file: &Path, first: &Seal, text: &str, stamp: u64) -> Result<PathBuf, String> {
+    if !owned_by_me(file) {
+        return Err("belongs to another user, so it was not changed".into());
+    }
+    let backup = keep_backup(file, &first.bytes, stamp)?;
+    // Read again just before replacing: ES-DE or an editor may have
+    // written it since.
+    if seal(file).ok().as_ref() != Some(first) {
+        return Err(format!(
+            "changed while it was being updated, so it was left as it is (the earlier version is kept as {})",
+            backup.display()
+        ));
+    }
+    crate::atomic_write_text(file, text)
+        .map(|()| backup)
+        .map_err(|error| format!("not rewritten: {error}"))
+}
+
+/// Creates `file` with `text`, staged and renamed in without ever replacing
+/// a file that appeared meanwhile.
+fn create_new(file: &Path, text: &str, stamp: u64) -> Result<(), String> {
+    use crate::dat::rename_apply::noclobber::rename_noreplace;
+    use std::io::Write;
+    let staging = file.with_file_name(format!(
+        ".gamelist.xml.emuwiz-new-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .and_then(|mut out| {
+            out.write_all(text.as_bytes())?;
+            out.sync_all()
+        })
+        .map_err(|e| format!("not created: {e}"))?;
+    rename_noreplace(&staging, file).map_err(|error| {
+        let _ = std::fs::remove_file(&staging);
+        format!("not created: {error}")
+    })
+}
+
+/// The whole lines an element spans, so taking it out leaves no blank line.
+fn element_lines(xml: &str, (start, end): (usize, usize)) -> (usize, usize) {
+    let line_start = xml[..start]
+        .rfind('\n')
+        .map(|at| at + 1)
+        .filter(|at| xml[*at..start].trim().is_empty())
+        .unwrap_or(start);
+    let line_end = if xml[end..].starts_with('\n') {
+        end + 1
+    } else {
+        end
+    };
+    (line_start, line_end)
+}
+
+/// A game moved to another system's folder: its entry (with all its
+/// metadata) is taken out of the old system's gamelist and added to the new
+/// system's, with the path re-pointed. Only into a system ES-DE already has
+/// a gamelist folder for; never over an entry the new gamelist already has
+/// for that path. The new system's gamelist is written first, so a stop
+/// part-way leaves the entry in both, never in neither. Each changed file
+/// keeps a backup; a created one is listed with no backup.
+fn transfer(
+    es_de_root: &Path,
+    systems: &[EsDeSystem],
+    old: &Path,
+    new: &Path,
+    stamp: u64,
+    expected: Option<&BTreeMap<PathBuf, String>>,
+    report: &mut RelinkReport,
+) {
+    let gamelists = es_de_root.join("gamelists");
+    let (from_system, to_system, inside) = match cross_system(systems, old, new) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(why) => {
+            // Only worth reporting when the old system's gamelist lists it.
+            if let Ok(Some((from, _))) = system_of(systems, old) {
+                let file = gamelists.join(&from.name).join("gamelist.xml");
+                if read_bounded_gamelist(&file).is_ok_and(|bytes| {
+                    old.file_name().is_some_and(|name| {
+                        String::from_utf8_lossy(&bytes).contains(&*encode(&name.to_string_lossy()))
+                    })
+                }) {
+                    report.skipped.push((
+                        file,
+                        format!("{why}, so the entry was left in {}", from.name),
+                    ));
+                }
+            }
+            return;
+        }
+    };
+    let (from, to) = (from_system.name.as_str(), to_system.name.as_str());
+    let source = gamelists.join(from).join("gamelist.xml");
+    if std::fs::symlink_metadata(&source).is_err() {
+        return;
+    }
+    let first = match seal(&source) {
+        Ok(first) => first,
+        Err(why) => return report.skipped.push((source, why)),
+    };
+    let Ok(text) = std::str::from_utf8(&first.bytes) else {
+        return report.skipped.push((source, "not UTF-8 text".into()));
+    };
+    let Some(entries) = entry_spans(text) else {
+        return report
+            .skipped
+            .push((source, "not well-formed XML, so it was not changed".into()));
+    };
+    let listed = |span: &EntrySpan| {
+        decode(&text[span.path.0..span.path.1])
+            .and_then(|raw| game_in(&from_system.folder, &raw))
+            .is_some_and(|game| game == old)
+    };
+    let found: Vec<&EntrySpan> = entries.iter().filter(|span| listed(span)).collect();
+    let entry = match found.as_slice() {
+        [] => return,
+        [one] => **one,
+        _ => {
+            return report.skipped.push((
+                source,
+                format!(
+                    "lists {} more than once, so its entry was left in {from}",
+                    old.display()
+                ),
+            ));
+        }
+    };
+    if let Some(expected) = expected {
+        let current = &text[entry.element.0..entry.element.1];
+        if expected.get(old).map(String::as_str) != Some(current) {
+            return report.skipped.push((
+                source,
+                format!(
+                    "the entry for {} was changed since EmuWiz moved it (or EmuWiz did not move it), so it was left in {from}",
+                    old.display()
+                ),
+            ));
+        }
+    }
+    // A system ES-DE knows (above) but keeps no gamelist for yet gets its
+    // folder now; the gamelist itself is created below.
+    let destination_folder = gamelists.join(to);
+    if !destination_folder.is_dir()
+        && let Err(error) = std::fs::create_dir(&destination_folder)
+    {
+        return report.skipped.push((
+            destination_folder,
+            format!("not created ({error}), so the entry was left in {from}"),
+        ));
+    }
+    let destination = destination_folder.join("gamelist.xml");
+    let new_path = encode(&format!("./{}", inside.to_string_lossy()));
+    let moved_element = format!(
+        "{}{}{}",
+        &text[entry.element.0..entry.path.0],
+        new_path,
+        &text[entry.path.1..entry.element.1]
+    );
+    let (cut_start, cut_end) = element_lines(text, entry.element);
+    let new_source = format!("{}{}", &text[..cut_start], &text[cut_end..]);
+    // The new system's gamelist, as it is now (None: there is none yet).
+    let existing = match std::fs::symlink_metadata(&destination) {
+        Err(_) => None,
+        Ok(_) => match seal(&destination) {
+            Ok(sealed) => Some(sealed),
+            Err(why) => return report.skipped.push((destination, why)),
+        },
+    };
+    let new_destination = match &existing {
+        None => format!("<?xml version=\"1.0\"?>\n<gameList>\n\t{moved_element}\n</gameList>\n"),
+        Some(sealed) => {
+            let Ok(current) = std::str::from_utf8(&sealed.bytes) else {
+                return report.skipped.push((destination, "not UTF-8 text".into()));
+            };
+            let Some(spans) = entry_spans(current) else {
+                return report.skipped.push((
+                    destination,
+                    "not well-formed XML, so it was not changed".into(),
+                ));
+            };
+            let taken = spans.iter().any(|span| {
+                decode(&current[span.path.0..span.path.1])
+                    .and_then(|raw| game_in(&to_system.folder, &raw))
+                    .is_some_and(|game| game == new)
+            });
+            if taken {
+                return report.skipped.push((
+                    destination,
+                    format!(
+                        "already lists {}, so its entry and metadata were kept and the old entry was left in {from}",
+                        new.display()
+                    ),
+                ));
+            }
+            let Some(close) = current.rfind("</gameList>") else {
+                return report.skipped.push((
+                    destination,
+                    "has no </gameList>, so it was not changed".into(),
+                ));
+            };
+            let head = current[..close].trim_end_matches([' ', '\t']);
+            let newline = if head.ends_with('\n') { "" } else { "\n" };
+            format!("{head}{newline}\t{moved_element}\n{}", &current[close..])
+        }
+    };
+    if !well_formed(&new_source) || !well_formed(&new_destination) {
+        return report.skipped.push((
+            source,
+            "the moved entry would not leave well-formed XML, so nothing was changed".into(),
+        ));
+    }
+    // The new system first: a stop now leaves the entry in both, never lost.
+    match &existing {
+        None => {
+            if let Err(why) = create_new(&destination, &new_destination, stamp) {
+                return report.skipped.push((destination, why));
+            }
+            report.rewritten.push((destination, PathBuf::new()));
+        }
+        Some(sealed) => match replace_checked(&destination, sealed, &new_destination, stamp) {
+            Ok(backup) => report.rewritten.push((destination, backup)),
+            Err(why) => return report.skipped.push((destination, why)),
+        },
+    }
+    match replace_checked(&source, &first, &new_source, stamp) {
+        Ok(backup) => {
+            report.items += 1;
+            report.rewritten.push((source, backup));
+            report
+                .moved_entries
+                .push((new.to_path_buf(), moved_element.clone()));
+        }
+        Err(why) => report.skipped.push((
+            source,
+            format!("{why}; the entry is now in both {from} and {to}"),
+        )),
+    }
 }
 
 /// One line for an outcome message, or `None` when no gamelist was involved.
@@ -463,7 +917,7 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
     let mut parts = Vec::new();
     if report.items > 0 {
         parts.push(format!(
-            "{} ES-DE gamelist entr{} updated (a backup of each gamelist is kept); ES-DE covers and screenshots keep the previous file name.",
+            "{} ES-DE gamelist entr{} updated (a backup of each gamelist is kept).",
             report.items,
             if report.items == 1 { "y" } else { "ies" }
         ));
