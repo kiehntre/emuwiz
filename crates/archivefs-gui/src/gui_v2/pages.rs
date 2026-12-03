@@ -2093,9 +2093,24 @@ impl App {
 
     /// The existing platform-first Check My Games flow, opened on `platform`.
     fn platform_check(&mut self, ui: &mut egui::Ui, platform: &str) {
-        if ui.button("‹ Back to Check Games").clicked() {
+        // The link shares the Back button's row, which is as tall already.
+        let (back, folders) = ui
+            .horizontal(|ui| {
+                let back = ui.button("‹ Back to Check Games").clicked();
+                let folders = ui
+                    .link("Folder systems…")
+                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
+                    .clicked();
+                (back, folders)
+            })
+            .inner;
+        if back {
             self.check_platform = Some(platform.to_string());
             self.go(Route::Section(Section::Check));
+        }
+        if folders {
+            self.open_folder_systems(None);
+            return;
         }
         let workflows = self
             .native_workflows
@@ -2166,17 +2181,7 @@ impl App {
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
-            // On the title's own line, so the list starts where it did.
-            ui.horizontal(|ui| {
-                ui.label(theme::card_title("Choose a platform"));
-                if ui
-                    .button("Folder systems…")
-                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
-                    .clicked()
-                {
-                    self.open_folder_systems(None);
-                }
-            });
+            ui.label(theme::card_title("Choose a platform"));
             // Arcade readiness is read from the saved DAT registry, the same
             // way the platform Check page decides whether it can verify
             // arcade sets. It used to be asserted for every Arcade row

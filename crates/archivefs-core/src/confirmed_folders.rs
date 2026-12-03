@@ -136,6 +136,9 @@ pub struct Applied {
     pub conflicts: Vec<Conflict>,
     /// Rules not applied: the folder is away or on other storage.
     pub inactive: Vec<(PathBuf, RuleState)>,
+    /// Games in a folder further in that is named for another system: that
+    /// folder is its own, as the preview shows, and they are left as they are.
+    pub own_folder: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +193,9 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
     rules.rules.retain(|rule| !folders.contains(&rule.folder));
     let mut changed = 0;
     for folder in folders {
-        for game in database.games_in_folder(folder)? {
+        // Games marked missing too: one that comes back has no confirmation
+        // left from a rule that was undone.
+        for game in database.games_in_folder_with_missing(folder)? {
             // A game a nearer folder that stays confirmed covers keeps it.
             let undone = nearest(&before.rules, &game.path)
                 .is_none_or(|rule| folders.contains(&rule.folder));
@@ -230,7 +235,7 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
             other => {
                 // Another drive at this path: what was confirmed is not its.
                 if other == RuleState::OtherStorage {
-                    for game in database.games_in_folder(&rule.folder)? {
+                    for game in database.games_in_folder_with_missing(&rule.folder)? {
                         let covered = nearest(rules, &game.path)
                             .is_some_and(|nearest| nearest.folder == rule.folder);
                         if covered {
@@ -245,6 +250,10 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
     for rule in &active {
         for game in database.games_in_folder(&rule.folder)? {
             if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != rule.folder) {
+                continue;
+            }
+            if in_own_folder(&game, &rule.folder, &rule.platform) {
+                applied.own_folder.push(game.path);
                 continue;
             }
             if !format_fits(game.direct, &game.path, &rule.platform) {
@@ -334,17 +343,10 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
             if other == &platform {
                 continue;
             }
-            let from_folder = matches!(
-                source.as_str(),
-                "folder_alias"
-                    | crate::database::CUSTOM_FOLDER_ALIAS_SOURCE
-                    | crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
-            );
-            // A nested folder of its own system is its own candidate.
-            let nested = from_folder
-                && platform_folder(&game, other) != folder
-                && platform_folder(&game, other).starts_with(&folder);
-            match (from_folder, nested) {
+            match (
+                from_folder(source),
+                in_own_folder(&game, &folder, &platform),
+            ) {
                 (true, true) => {}
                 (true, false) => mixed += 1,
                 (false, _) => conflicts += 1,
@@ -356,6 +358,32 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// Whether a system came from a folder: its name, a person's own name for
+/// it, or a source folder's default.
+fn from_folder(source: &str) -> bool {
+    matches!(
+        source,
+        "folder_alias"
+            | crate::database::CUSTOM_FOLDER_ALIAS_SOURCE
+            | crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
+    )
+}
+
+/// Whether `game`, under `folder`, has another system from a folder further
+/// in named for it (`.../C64/C128/Game.d71`): that folder is its own
+/// candidate, so confirming `folder` leaves it as it is. The preview and
+/// applying use this one rule.
+fn in_own_folder(game: &FolderGame, folder: &Path, platform: &str) -> bool {
+    let Some((other, source)) = &game.current else {
+        return false;
+    };
+    if other == platform || !from_folder(source) {
+        return false;
+    }
+    let own = platform_folder(game, other);
+    own != folder && own.starts_with(folder)
 }
 
 /// The folder a folder-name system came from: the nearest folder above the

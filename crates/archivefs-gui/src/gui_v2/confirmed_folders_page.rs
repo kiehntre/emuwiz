@@ -109,6 +109,13 @@ pub(super) fn confirmed_note(folders: usize, applied: &Applied) -> String {
             plural(applied.left_out.len())
         ));
     }
+    if !applied.own_folder.is_empty() {
+        note.push_str(&format!(
+            " {} game{} in a folder further in named for another system kept that system; confirm that folder on its own if you want.",
+            applied.own_folder.len(),
+            plural(applied.own_folder.len())
+        ));
+    }
     if applied.own_choice > 0 {
         note.push_str(&format!(
             " {} game{} keep the system you chose for them.",
@@ -400,12 +407,17 @@ mod tests {
                 source: "header_identity".into(),
             }],
             inactive: Vec::new(),
+            own_folder: vec![PathBuf::from("/games/C64/C128/D.d71")],
         };
         let note = confirmed_note(1, &applied);
         assert!(note.contains("5 games will play as your choice"), "{note}");
         assert!(note.contains("1 file left out"), "{note}");
         assert!(note.contains("keep the system you chose"), "{note}");
         assert!(note.contains("kept another system"), "{note}");
+        assert!(
+            note.contains("1 game in a folder further in named for another system"),
+            "{note}"
+        );
         assert!(!note.to_lowercase().contains("verified"), "{note}");
         assert!(state_text(RuleState::OtherStorage).contains("different drive"));
     }

@@ -47,14 +47,23 @@ impl Database {
         if prefix.last() != Some(&b'/') {
             prefix.push(b'/');
         }
-        self.folder_games(Some(&prefix))
+        self.folder_games(Some(&prefix), false)
+    }
+
+    /// [`Self::games_in_folder`], with games marked missing too.
+    pub fn games_in_folder_with_missing(&self, folder: &Path) -> Result<Vec<FolderGame>> {
+        let mut prefix = folder.as_os_str().as_bytes().to_vec();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        self.folder_games(Some(&prefix), true)
     }
 
     /// Every present game whose current system came from a folder: a folder
     /// name, a person's own folder name, or a source folder's default.
     pub fn games_with_folder_systems(&self) -> Result<Vec<FolderGame>> {
         Ok(self
-            .folder_games(None)?
+            .folder_games(None, false)?
             .into_iter()
             .filter(|game| {
                 game.current.as_ref().is_some_and(|(_, source)| {
@@ -70,11 +79,11 @@ impl Database {
             .collect())
     }
 
-    fn folder_games(&self, prefix: Option<&[u8]>) -> Result<Vec<FolderGame>> {
+    fn folder_games(&self, prefix: Option<&[u8]>, with_missing: bool) -> Result<Vec<FolderGame>> {
         let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source \
              FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
-             WHERE a.last_verified_missing_at IS NULL \
+             WHERE (?2 OR a.last_verified_missing_at IS NULL) \
              AND (?1 IS NULL OR substr(a.absolute_path_cached, 1, length(?1)) = ?1) \
              ORDER BY a.id";
         let mut statement = self
@@ -82,7 +91,7 @@ impl Database {
             .prepare(sql)
             .map_err(|error| db_error("failed to prepare folder game lookup", error))?;
         let rows = statement
-            .query_map(params![prefix], |row| {
+            .query_map(params![prefix, with_missing], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     path_column(row, 1)?,
@@ -121,7 +130,14 @@ impl Database {
             if source == MANUAL_PLATFORM_SOURCE {
                 return Ok(ConfirmOutcome::OwnChoice);
             }
-            if provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE) {
+            // Another folder's confirmation is replaced: only the nearest
+            // confirmed folder is applied to a game.
+            if source == CONFIRMED_FOLDER_SOURCE && current_platform == platform {
+                return Ok(ConfirmOutcome::Already);
+            }
+            if source != CONFIRMED_FOLDER_SOURCE
+                && provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE)
+            {
                 return Ok(if current_platform == platform {
                     ConfirmOutcome::Already
                 } else {

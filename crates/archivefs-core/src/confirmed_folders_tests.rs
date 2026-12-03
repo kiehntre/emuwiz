@@ -295,3 +295,69 @@ fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
     );
     assert_eq!(suggested_folder(game, C128), None);
 }
+
+#[test]
+fn a_folder_further_in_named_for_another_system_is_left_as_the_preview_shows() {
+    let mut lib = Lib::new();
+    let outer = lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    let inner = lib.game("C64/C128/D.d71", Some((C128, "folder_alias")));
+    let folder = lib.root.join("C64");
+    // The preview leaves the C128 game to its own folder.
+    let shown = preview(&lib.db, &lib.store).unwrap();
+    let c64 = shown.iter().find(|c| c.folder == folder).unwrap();
+    assert_eq!((c64.games, c64.mixed, c64.conflicts), (1, 0, 0));
+    // Confirming the outer folder does what the preview showed, no more.
+    let done = confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert_eq!(done.confirmed, 1);
+    assert_eq!(done.own_folder, vec![lib.root.join("C64/C128/D.d71")]);
+    assert_eq!(lib.current(outer), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(inner), pair(C128, "folder_alias"));
+    // And again at the next scan.
+    apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(lib.current(inner), pair(C128, "folder_alias"));
+}
+
+#[test]
+fn undo_also_takes_back_games_marked_missing() {
+    let mut lib = Lib::new();
+    let a = lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    let folder = lib.root.join("C64");
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    assert_eq!(lib.current(a), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    let db_path = lib.db.path().to_path_buf();
+    let missing = |when: Option<&str>| {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "UPDATE archives SET last_verified_missing_at = ?2 WHERE id = ?1",
+                rusqlite::params![a, when],
+            )
+            .unwrap();
+    };
+    missing(Some("2026-12-03"));
+    assert_eq!(
+        undo(&mut lib.db, &lib.store, std::slice::from_ref(&folder)).unwrap(),
+        1
+    );
+    // Back again: no confirmation is left from the undone rule.
+    missing(None);
+    assert_eq!(lib.current(a), pair(C64, "folder_alias"));
+}
+
+#[test]
+fn a_nearer_confirmed_folder_replaces_an_outer_one_and_undo_gives_it_back() {
+    let mut lib = Lib::new();
+    let tape = lib.game("Commodore/Game.tap", Some((C64, "folder_alias")));
+    let disk = lib.game("Commodore/C128/Disk.d71", Some((C64, "folder_alias")));
+    let outer = lib.root.join("Commodore");
+    let inner = lib.root.join("Commodore/C128");
+    confirm(&mut lib.db, &lib.store, &[(outer.clone(), C64.into())]).unwrap();
+    assert_eq!(lib.current(disk), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    // The nearer folder, confirmed later, wins for its games.
+    confirm(&mut lib.db, &lib.store, &[(inner.clone(), C128.into())]).unwrap();
+    assert_eq!(lib.current(disk), pair(C128, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(tape), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    // Undoing it gives the outer folder's confirmation back.
+    undo(&mut lib.db, &lib.store, std::slice::from_ref(&inner)).unwrap();
+    assert_eq!(lib.current(disk), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}
