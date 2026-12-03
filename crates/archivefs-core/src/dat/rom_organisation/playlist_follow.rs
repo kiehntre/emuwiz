@@ -1,0 +1,287 @@
+//! RetroArch playlists follow a game EmuWiz renamed or moved, and follow it
+//! back when that is undone. The rewriting itself is
+//! [`crate::retroarch_playlist_relink`] (JSON playlists only, a kept backup
+//! beside each file, an atomic replace, nothing while RetroArch runs); this
+//! module only decides which paths changed.
+//!
+//! Each change is recorded for History in a linked record keyed by the
+//! History id ([`record_folder`]), with the backups, the entries changed,
+//! the playlists not changed and why, for the rename and for its Undo.
+//!
+//! A playlist is never part of the game's change: a playlist that cannot be
+//! updated is reported, and never stops, rolls back or blocks the game's own
+//! rename, move or Undo.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dat::rename_apply::model::{EntryState, RenameTransaction};
+use crate::retroarch_playlist_relink::{
+    RelinkReport, playlist_dirs, relink_playlists_with, retroarch_is_running,
+};
+
+/// Old path to new path for every entry this transaction moved.
+pub fn applied_moves(transaction: &RenameTransaction) -> BTreeMap<PathBuf, PathBuf> {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect()
+}
+
+/// New path to old path for every entry an Undo put back: applied before the
+/// Undo, rolled back by it (the rollback engine checked the file is the one
+/// that was moved), back at its old path and gone from the new one. Only
+/// playlist items at exactly those new paths are pointed back, so an item
+/// added or changed elsewhere is never clobbered.
+pub fn undone_moves(
+    before: &RenameTransaction,
+    after: &RenameTransaction,
+) -> BTreeMap<PathBuf, PathBuf> {
+    let applied: BTreeMap<(&Path, &Path), ()> = before
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .map(|entry| {
+            (
+                (
+                    entry.source_path.as_path(),
+                    entry.destination_path.as_path(),
+                ),
+                (),
+            )
+        })
+        .collect();
+    after
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .filter(|entry| {
+            applied.contains_key(&(
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ))
+        })
+        .filter(|entry| is_back(&entry.destination_path, &entry.source_path))
+        .map(|entry| (entry.destination_path.clone(), entry.source_path.clone()))
+        .collect()
+}
+
+/// The thing at `new` is gone and something is at `old` again.
+pub fn is_back(new: &Path, old: &Path) -> bool {
+    std::fs::symlink_metadata(new).is_err() && std::fs::symlink_metadata(old).is_ok()
+}
+
+/// Which way a playlist change went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowKind {
+    /// Playlists followed a rename or move.
+    Follow,
+    /// Playlists followed an Undo back.
+    Undo,
+}
+
+/// One playlist change, as recorded for History.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistEvent {
+    pub kind: FollowKind,
+    pub at_unix: u64,
+    /// The paths followed (from, to).
+    pub moves: Vec<(PathBuf, PathBuf)>,
+    /// Nothing was written: RetroArch was open.
+    pub retroarch_running: bool,
+    /// Playlist entries re-pointed.
+    pub items: usize,
+    /// Each playlist rewritten, with the backup kept beside it.
+    pub rewritten: Vec<(PathBuf, PathBuf)>,
+    /// Each playlist not rewritten, with why.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Every playlist change made for one History entry (a rename or
+/// organisation transaction, or a folder move), oldest first. A record of its
+/// own beside the journals, linked by the History id: a sealed journal is
+/// never changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistRecord {
+    pub version: u32,
+    pub history_id: String,
+    pub events: Vec<PlaylistEvent>,
+}
+
+const RECORD_VERSION: u32 = 1;
+
+/// Where the records for `journal_dir`'s History entries live: a folder
+/// beside it (never inside it, so journal readers never see them).
+pub fn record_folder(journal_dir: &Path) -> PathBuf {
+    let name = journal_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".into());
+    journal_dir.with_file_name(format!("{name}-retroarch-playlists"))
+}
+
+fn record_path(folder: &Path, history_id: &str) -> Option<PathBuf> {
+    let safe = !history_id.is_empty()
+        && history_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    safe.then(|| folder.join(format!("{history_id}.json")))
+}
+
+/// The playlist record for `history_id`, if any playlist change was made.
+pub fn load_record(folder: &Path, history_id: &str) -> Result<Option<PlaylistRecord>, String> {
+    let Some(path) = record_path(folder, history_id) else {
+        return Ok(None);
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("the playlist record could not be read: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("the playlist record could not be read: {error}")),
+    }
+}
+
+fn append_event(folder: &Path, history_id: &str, event: &PlaylistEvent) -> Result<(), String> {
+    let path =
+        record_path(folder, history_id).ok_or("the History id is not usable as a record name")?;
+    let mut record = load_record(folder, history_id)?.unwrap_or(PlaylistRecord {
+        version: RECORD_VERSION,
+        history_id: history_id.to_string(),
+        events: Vec::new(),
+    });
+    record.events.push(event.clone());
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
+    crate::atomic_write_text(&path, &text).map_err(|error| error.to_string())
+}
+
+/// Records one playlist change under every History id it belongs to. `None`
+/// when recorded; otherwise why not, for the outcome message (a playlist
+/// record never blocks the game's change).
+pub fn record_event(
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    report: &RelinkReport,
+) -> Option<String> {
+    if moves.is_empty() {
+        return None;
+    }
+    let event = PlaylistEvent {
+        kind,
+        at_unix: crate::dat::sources::now_unix(),
+        moves: moves
+            .iter()
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect(),
+        retroarch_running: report.retroarch_running,
+        items: report.items,
+        rewritten: report.rewritten.clone(),
+        skipped: report.skipped.clone(),
+    };
+    let folder = record_folder(journal_dir);
+    let failed: Vec<String> = history_ids
+        .iter()
+        .filter_map(|id| append_event(&folder, id, &event).err())
+        .collect();
+    (!failed.is_empty()).then(|| {
+        format!(
+            "The RetroArch playlist change could not be recorded in History ({}); the backups beside each playlist remain.",
+            failed.join("; ")
+        )
+    })
+}
+
+/// Follows `moves` in the playlists in `dirs`, records the outcome under each
+/// History id, and returns the line for the outcome message.
+pub fn follow_and_record(
+    dirs: &[PathBuf],
+    retroarch_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    if moves.is_empty() {
+        return None;
+    }
+    let report = relink_playlists_with(dirs, moves, retroarch_running);
+    let lines: Vec<String> = summary_line(&report)
+        .into_iter()
+        .chain(record_event(journal_dir, history_ids, kind, moves, &report))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// [`follow_and_record`] for the person's own RetroArch (native and Flatpak
+/// playlists under `home`). `home` is `None` in tests, which never reach the
+/// person's own playlists.
+pub fn follow_in_home(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    let home = home?;
+    if moves.is_empty() {
+        return None;
+    }
+    follow_and_record(
+        &playlist_dirs(home),
+        retroarch_is_running(),
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+    )
+}
+
+/// The person's home folder for [`follow_in_home`]; `None` when unknown.
+pub fn home_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// One line for an outcome message, or `None` when no playlist was involved.
+pub fn summary_line(report: &RelinkReport) -> Option<String> {
+    if report.retroarch_running {
+        return Some(
+            "RetroArch is open, so its playlists were not updated: they still list the previous file name."
+                .into(),
+        );
+    }
+    let mut parts = Vec::new();
+    if report.items > 0 {
+        parts.push(format!(
+            "{} RetroArch playlist entr{} updated in {} playlist{} (a backup of each is kept beside it)",
+            report.items,
+            if report.items == 1 { "y" } else { "ies" },
+            report.rewritten.len(),
+            if report.rewritten.len() == 1 { "" } else { "s" },
+        ));
+    }
+    if !report.skipped.is_empty() {
+        parts.push(format!(
+            "{} RetroArch playlist{} not updated: {}",
+            report.skipped.len(),
+            if report.skipped.len() == 1 { "" } else { "s" },
+            report
+                .skipped
+                .iter()
+                .map(|(file, why)| format!("{} ({why})", file.display()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("{}.", parts.join(". ")))
+}
+
+// Tested end to end with real renames in `game_rename_tests.rs`.

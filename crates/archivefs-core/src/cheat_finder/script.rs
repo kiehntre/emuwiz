@@ -145,6 +145,15 @@ pub enum Command {
     Apply(Which),
     /// `release <n>`: stop holding every value of saved cheat n, together.
     Release(Which),
+    /// `release <n> restore [discard]`: disable saved cheat n and put each
+    /// of its places back to its value from before this session's first
+    /// change, all or nothing. `discard`: the explicit confirmation needed
+    /// where that may discard progress (a one-time cheat, or a value the
+    /// game changed since).
+    ReleaseRestore {
+        which: Which,
+        discard: bool,
+    },
     // ---- Phase 2 W5: managing saved cheats. ----
     /// `rename <n> <name>`: rename saved cheat n (id, stage, evidence kept).
     Rename {
@@ -422,6 +431,11 @@ after; single bytes except on the Spectrum):
                                8033B21D 99 is set 33b21d 99 on the N64).
   release <n>                  stop holding every value of kept cheat n (they keep the
                                values they have now; the game may change them again)
+  release <n> restore [discard]
+                               disable kept cheat n and put back each value from before
+                               this session's first change, all or nothing; a one-time
+                               cheat or a value the game changed since needs discard
+                               (that may undo progress made since)
   retroarch-cht [write]        original Game Boy: show (or, with write, make) RetroArch's
                                cheat file for this game: verified freeze cheats only, all
                                turned off; never replaces a file
@@ -611,7 +625,7 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         "save" => ("save", "save <address> <name>"),
         "saved" => ("saved", "saved"),
         "freeze" => ("freeze", "freeze <address> <n> [u8|u16|u32]"),
-        "release" => ("release", "release <n>"),
+        "release" => ("release", "release <n> [restore [discard]]"),
         "unfreeze" => ("unfreeze", "unfreeze <address>|all"),
         "save-state" => ("save-state", "save-state"),
         "restore-state" | "load-state" => ("restore-state", "restore-state"),
@@ -716,6 +730,18 @@ fn parse_workshop(word: &str, rest: &[&str], ty: Option<ValueType>) -> Result<Co
         },
         ("apply", [n]) => Command::Apply(nth(n)?),
         ("release", [n]) => Command::Release(nth(n)?),
+        ("release", [n, r]) if r.eq_ignore_ascii_case("restore") => Command::ReleaseRestore {
+            which: nth(n)?,
+            discard: false,
+        },
+        ("release", [n, r, d])
+            if r.eq_ignore_ascii_case("restore") && d.eq_ignore_ascii_case("discard") =>
+        {
+            Command::ReleaseRestore {
+                which: nth(n)?,
+                discard: true,
+            }
+        }
         ("pick", [n]) => Command::Pick {
             which: nth(n)?,
             on: true,
@@ -1103,6 +1129,20 @@ mod tests {
         assert_eq!(one("saved", None), Command::Saved);
         assert_eq!(one("apply 2", None), Command::Apply(Which::N(2)));
         assert_eq!(one("release 2", None), Command::Release(Which::N(2)));
+        assert_eq!(
+            one("release 2 restore", None),
+            Command::ReleaseRestore {
+                which: Which::N(2),
+                discard: false
+            }
+        );
+        assert_eq!(
+            one("release 2 restore discard", None),
+            Command::ReleaseRestore {
+                which: Which::N(2),
+                discard: true
+            }
+        );
         assert_eq!(
             one("pick 2", None),
             Command::Pick {

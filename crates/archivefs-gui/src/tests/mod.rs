@@ -1241,6 +1241,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
             gamer_cover_worker_allowed: false,
             gamer_cover_library: None,
             selected_game_metadata: None,
+            game_metadata_library: None,
             game_metadata_worker: None,
             game_metadata_worker_allowed: false,
             gamer_alpha_jump: crate::gamer_view::AlphaJumpIndex::default(),
