@@ -857,3 +857,54 @@ fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
     assert!(CHEAT_TRACKING_UNVERIFIED.contains("could not be verified"));
     assert!(CHEAT_TRACKING_UNVERIFIED.contains("not recorded as made with cheats"));
 }
+
+#[test]
+fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
+    // The closing check (a named backup no longer verifies) keeps no origin
+    // and says why; the Saves page lists that receipt as a warning for as
+    // long as it exists, and no save is labelled made with cheats.
+    let t = tempfile::tempdir().unwrap();
+    let ctx = context(t.path());
+    let reason = capture::session_failure(
+        true,
+        "The backup pre-cheat-1-0 taken before cheats is missing or no longer verifies; no new provenance".into(),
+    );
+    assert!(reason.starts_with(CHEAT_TRACKING_UNVERIFIED), "{reason}");
+    assert_eq!(capture::session_failure(false, "plain".into()), "plain");
+    let receipt = Receipt {
+        version: 1,
+        session: "cheat-run".into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason: Some(reason.clone()),
+    };
+    let mut inventory = inventory_persistent_state(&[PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )]);
+    inventory::project(&mut inventory, vec![receipt.clone()], Some(&ctx.scope));
+    assert!(
+        inventory
+            .warnings
+            .iter()
+            .any(|w| w.contains("cheat-run") && w.contains(CHEAT_TRACKING_UNVERIFIED)),
+        "{:?}",
+        inventory.warnings
+    );
+    assert!(
+        inventory
+            .records
+            .iter()
+            .all(|r| r.sram_origin.as_ref().is_none_or(|o| !o.made_with_cheats))
+    );
+    // Persistent: a later refresh from the same receipts says it again.
+    let mut later = inventory_persistent_state(&[]);
+    inventory::project(&mut later, vec![receipt], Some(&ctx.scope));
+    assert!(
+        later
+            .warnings
+            .iter()
+            .any(|w| w.contains(CHEAT_TRACKING_UNVERIFIED))
+    );
+}

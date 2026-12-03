@@ -398,11 +398,7 @@ impl Prepared {
         if let Err(e) = result {
             // A Play with cheats session says so: its saves are not recorded
             // as made with cheats, and nothing implies they were.
-            reason = Some(if self.cheats.is_some() {
-                format!("{}{e}", super::CHEAT_TRACKING_UNVERIFIED)
-            } else {
-                e
-            });
+            reason = Some(session_failure(self.cheats.is_some(), e));
             origins.clear();
         }
         let receipt = Receipt {
@@ -562,6 +558,17 @@ pub(super) fn kept_inside(save: &Path, saves: &Path) -> bool {
         && save
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+/// Why a finished session recorded no origin. For Play with cheats it says
+/// that tracking could not be verified; the reason is kept in the session's
+/// receipt, which the Saves page lists as a warning for as long as it exists.
+pub(super) fn session_failure(cheat_run: bool, reason: String) -> String {
+    if cheat_run {
+        format!("{}{reason}", super::CHEAT_TRACKING_UNVERIFIED)
+    } else {
+        reason
+    }
 }
 
 /// What a launch reports about cheat-save tracking: `None` for plain Play;
