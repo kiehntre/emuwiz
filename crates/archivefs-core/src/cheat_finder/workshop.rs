@@ -4756,6 +4756,7 @@ mod tests {
         let cheat = |kind: &str, more: Vec<cheat_store::Op>| SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "Lives".into(),
+            description: String::new(),
             stage: Stage::BehaviourVerified,
             evidence: String::new(),
             profile: w.profile_id.into(),
