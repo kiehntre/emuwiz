@@ -381,6 +381,16 @@ fn should_send_lookup(in_flight: &Option<PathBuf>, path: &Path) -> bool {
     in_flight.as_deref() != Some(path)
 }
 
+/// Whether the focused game's information must be asked for: nothing
+/// answered for it yet, or the library was refreshed since the answer.
+pub(crate) fn needs_lookup(
+    answered: Option<&PathBuf>,
+    focused: Option<&PathBuf>,
+    library_refreshed: bool,
+) -> bool {
+    focused.is_some() && (answered != focused || library_refreshed)
+}
+
 /// RomM's record for this exact file first. Only when RomM has no record at
 /// this path, a verified game is looked up by its content. Duplicates in
 /// RomM are used only when they agree on the game and its platform
@@ -545,5 +555,30 @@ mod tests {
             "once a reply arrives, a later request for the same path is a \
              fresh request, not a duplicate"
         );
+    }
+
+    // --- needs_lookup: answers belong to one library refresh ------------
+
+    #[test]
+    fn a_game_answered_in_this_library_is_not_asked_again() {
+        let game = PathBuf::from("/library/a.zip");
+        assert!(!needs_lookup(Some(&game), Some(&game), false));
+    }
+
+    #[test]
+    fn a_library_refresh_asks_again_for_the_same_game() {
+        // NotFound before verification must not outlive the refresh that
+        // follows the verification.
+        let game = PathBuf::from("/library/a.zip");
+        assert!(needs_lookup(Some(&game), Some(&game), true));
+    }
+
+    #[test]
+    fn another_focused_game_is_asked_for_and_no_focus_asks_nothing() {
+        let first = PathBuf::from("/library/a.zip");
+        let second = PathBuf::from("/library/b.zip");
+        assert!(needs_lookup(Some(&first), Some(&second), false));
+        assert!(needs_lookup(None, Some(&second), false));
+        assert!(!needs_lookup(Some(&first), None, true));
     }
 }
