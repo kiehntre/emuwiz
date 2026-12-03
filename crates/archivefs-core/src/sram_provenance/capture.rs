@@ -191,6 +191,11 @@ struct Prepared {
     library: PathBuf,
     /// Set for an attested Play with cheats run.
     cheats: Option<CheatRunAttestation>,
+    /// The settings file RetroArch is started with: the real settings, or
+    /// for an attested Play with cheats run its composed settings (proved by
+    /// `attested_config`), as they were when proved. The observer watches
+    /// this file; the real settings are still checked unchanged at the end.
+    launch_config: Object,
 }
 impl Prepared {
     fn new(
@@ -207,6 +212,7 @@ impl Prepared {
             );
         }
         let scope = discover_scope(command.selection.profile)?;
+        let mut launch_config = None;
         for config in command
             .arguments
             .windows(2)
@@ -217,7 +223,15 @@ impl Prepared {
                 // Only Play with cheats' own composed settings, proved to be
                 // the real settings with the real save folder.
                 let attestation = cheats.ok_or("Launch config differs from discovered scope")?;
+                if launch_config.is_some() {
+                    return Err("More than one launch settings file cannot be attested".into());
+                }
+                // Stamp it before and after the proof, so the stamp the
+                // observer is held to is of exactly the proved bytes.
+                let held = object(config)?;
                 attested_config(config, &scope, attestation)?;
+                current(&held.0)?;
+                launch_config = Some(held);
             }
         }
         if command
@@ -308,6 +322,13 @@ impl Prepared {
                 ),
             },
         )?;
+        let (launch_config, launch_file) = match launch_config {
+            Some(attested) => attested,
+            None => (
+                ctx.scope.configuration.clone(),
+                open_object(&ctx.scope.configuration.path)?,
+            ),
+        };
         Ok(Self {
             ctx: ctx.clone(),
             _objects: vec![
@@ -316,7 +337,9 @@ impl Prepared {
                 library_file,
                 open_directory(&ctx.scope.saves, false)?,
                 open_object(&ctx.scope.configuration.path)?,
+                launch_file,
             ],
+            launch_config,
             store,
             session,
             lease,
@@ -759,13 +782,7 @@ fn spawn_observed(
         ),
         (
             "EMUWIZ_SRAM_CONFIG".into(),
-            observation
-                .ctx
-                .scope
-                .configuration
-                .path
-                .clone()
-                .into_os_string(),
+            observation.launch_config.path.clone().into_os_string(),
         ),
         (
             "EMUWIZ_SRAM_CORE".into(),
@@ -778,12 +795,20 @@ fn spawn_observed(
     let reader_pid = pid.clone();
     let reader_stop = stop.clone();
     let ctx = observation.ctx.clone();
+    let config_stamp = observation.launch_config.stamp.clone();
     let eligible = observation.eligible.clone();
     let lease_copy = observation.lease.file.try_clone()?;
     std::thread::Builder::new()
         .name("sram-origin-observer".into())
         .spawn(move || {
-            let result = protocol::read(parent, ctx, eligible, reader_pid, reader_stop);
+            let result = protocol::read(
+                parent,
+                ctx,
+                &config_stamp,
+                eligible,
+                reader_pid,
+                reader_stop,
+            );
             let _ = send.send(result);
         })?;
     let failure_stop = stop.clone();
