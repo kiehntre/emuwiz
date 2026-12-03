@@ -672,3 +672,66 @@ fn a_conflict_without_an_igdb_id_still_blocks_the_member() {
         view.blocked
     );
 }
+
+/// Two unchecked, separate files on one system with one IGDB id cannot be
+/// told apart once saved (no game, no checked content), so they are never
+/// offered; the checked system alone is not a suggestion either.
+#[test]
+fn unchecked_files_sharing_an_id_on_one_system_are_not_suggested() {
+    let lib = Library::new(&[
+        (1, "SNES", "Zed", true),
+        (2, "Game Boy Advance", "Zed Advance", false),
+        (3, "Game Boy Advance", "Zed Advance Deluxe", false),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(2, "50", RommMatch::PathOnly, None)
+    .romm(3, "50", RommMatch::PathOnly, None);
+    let mut lib = lib;
+    unchecked(&mut lib);
+    assert_ne!(lib.entry(2), lib.entry(3), "two separate GBA entries");
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(
+        view.blocked
+            .iter()
+            .any(|b| b.reason == AMBIGUOUS && b.platforms == ["Game Boy Advance"]),
+        "{:#?}",
+        view.blocked
+    );
+
+    // With a third system, the two that can be found again are offered,
+    // and every member of the suggestion resolves to itself once saved.
+    let lib = Library::new(&[
+        (1, "SNES", "Zed", true),
+        (2, "Game Boy Advance", "Zed Advance", false),
+        (3, "Game Boy Advance", "Zed Advance Deluxe", false),
+        (4, "Mega Drive", "Zed", true),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(2, "50", RommMatch::PathOnly, None)
+    .romm(3, "50", RommMatch::PathOnly, None)
+    .romm(4, "50", HASH, None);
+    let mut lib = lib;
+    unchecked(&mut lib);
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), 1);
+    assert_eq!(
+        platforms(&view.suggestions[0].members),
+        ["Mega Drive", "SNES"]
+    );
+    let (_dir, path) = prefs();
+    confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
+    let after = lib.view(&saved(&path));
+    assert_eq!(after.groups.len(), 1);
+    assert_eq!(after.groups[0].members.len(), 2);
+    assert_eq!(after.groups[0].absent, 0);
+}
+
+/// As the app gives them: no checked content for an unverified file.
+fn unchecked(lib: &mut Library) {
+    for file in &mut lib.files {
+        if !file.verified {
+            file.content.clear();
+        }
+    }
+}
