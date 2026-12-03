@@ -82,7 +82,7 @@ pub fn preflight_vice_launch(
     let Some(kind) = vice_content_kind(&request.selected_content_path) else {
         return Err(fail(
             ViceLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "not a direct strong C64 VICE content form",
+            "not a direct C64 VICE content form",
         ));
     };
     if crate::archive_kind(&request.selected_content_path).is_some_and(|k| k.is_mount_input()) {
@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn unsupported_extension_is_refused() {
         let fx = fixture();
-        let bin = fx.rom.with_extension("d64");
+        let bin = fx.rom.with_extension("p00");
         fs::write(&bin, b"disk").unwrap();
         let mut req = request(&fx);
         req.selected_content_path = bin.clone();

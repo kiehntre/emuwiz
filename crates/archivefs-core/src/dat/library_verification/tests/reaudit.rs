@@ -1573,7 +1573,7 @@ mod first_matching {
         }
 
         /// The configured digest of the Spectrum catalogue.
-        fn spectrum_sha(&self) -> String {
+        pub(super) fn spectrum_sha(&self) -> String {
             let registry = self.registry();
             let inputs = CatalogueInventoryInputs {
                 local_registry: &registry,
@@ -1588,16 +1588,23 @@ mod first_matching {
         }
 
         /// A note that an earlier run tried `archive_id` against the Spectrum
-        /// catalogue with these bytes and saved nothing.
-        fn tried_before(&self, archive_id: i64, sha: &str) {
+        /// catalogue with these bytes just now, after the file was written,
+        /// and saved nothing.
+        pub(super) fn tried_before(&self, archive_id: i64, sha: &str) {
+            self.tried_before_because(archive_id, sha, "format not represented");
+        }
+
+        /// [`Self::tried_before`], with the reason the check gave.
+        pub(super) fn tried_before_because(&self, archive_id: i64, sha: &str, reason: &str) {
             let conn = rusqlite::Connection::open(&self.db).unwrap();
             let written = conn
                 .execute(
                     "INSERT INTO dat_recheck_attempts \
                      (archive_id, dat_source_id, archive_path, attempted_at, reason, catalogue_sha256) \
-                     SELECT id, 'synthetic', absolute_path_cached, '2026-11-16T00:00:00Z', \
-                            'format not represented', ?2 FROM archives WHERE id = ?1",
-                    rusqlite::params![archive_id, sha],
+                     SELECT id, 'synthetic', absolute_path_cached, \
+                            strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?3, ?2 \
+                     FROM archives WHERE id = ?1",
+                    rusqlite::params![archive_id, sha, reason],
                 )
                 .unwrap();
             assert_eq!(written, 1);
@@ -2877,5 +2884,7 @@ fn one_game_recheck_after_a_rename_and_its_undo_keeps_only_matching_proof() {
     );
 }
 
+#[path = "reaudit/auto_pass.rs"]
+mod auto_pass;
 #[path = "reaudit/remote.rs"]
 mod remote;

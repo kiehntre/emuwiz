@@ -96,28 +96,196 @@ pub enum RommHashMatch<'a> {
     None,
     One(RommHashHit<'a>),
     /// Several RomM games hold the same content: duplicates for a person to
-    /// review. None of them is preferred.
+    /// review. [`RommHashMatch::preferred`] says which one a display may use.
     Several(Vec<RommHashHit<'a>>),
+}
+
+/// What a game may show from RomM once duplicates are taken into account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RommPreferredRecord<'a> {
+    /// No RomM record holds the content.
+    None,
+    /// The record to show.
+    Use(RommShownRecord<'a>),
+    /// Every RomM game holding the content is filed under another platform
+    /// and none has the verified game's title, so none of them is used.
+    WrongPlatform,
+    /// The RomM games holding the content disagree about which game it is.
+    /// None of them is used.
+    Conflicting,
+}
+
+/// The record a display may show, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RommShownRecord<'a> {
+    pub hit: RommHashHit<'a>,
+    /// How many RomM games it was chosen among (1 when there was only one).
+    pub among: usize,
+    /// RomM files the game under another platform than EmuWiz verified.
+    /// Shown for its artwork and description only, labelled as such; the
+    /// RomM platform is never used for anything.
+    pub platform_mismatch: bool,
+}
+
+impl<'a> RommHashMatch<'a> {
+    /// The record a display may use, by one deterministic rule.
+    /// `verified_titles` are the game's verified DAT names.
+    ///
+    /// 1. Records filed under the game's verified platform (or under one
+    ///    EmuWiz cannot compare) are preferred. Only when there are none,
+    ///    records under another platform whose title agrees with a verified
+    ///    title are used, flagged as a platform mismatch.
+    /// 2. The candidates must agree on the game. Records RomM identified
+    ///    (with a metadata provider id: IGDB, ScreenScraper, ...) may not
+    ///    give two different ids for one provider, and two identified records
+    ///    sharing no provider must have the same title. A record RomM did not
+    ///    identify says nothing about which game it is and never conflicts.
+    ///    On any disagreement none is used.
+    /// 3. Of the candidates, the one with the most to show wins: a known
+    ///    matching platform first, then a cover, then the most game
+    ///    information. Ties go to the lowest RomM id, so the answer never
+    ///    depends on import order.
+    ///
+    /// Display only: the choice never verifies a game, never sets a platform
+    /// and never feeds a write, an emulator choice or a grouping.
+    pub fn preferred(&self, verified_titles: &[String]) -> RommPreferredRecord<'a> {
+        let hits: &[RommHashHit<'a>] = match self {
+            Self::None => return RommPreferredRecord::None,
+            Self::One(hit) => std::slice::from_ref(hit),
+            Self::Several(hits) => hits,
+        };
+        let (elsewhere, on_platform): (Vec<&RommHashHit<'a>>, Vec<&RommHashHit<'a>>) = hits
+            .iter()
+            .partition(|hit| matches!(hit.platform, RommPlatformAgreement::Differs { .. }));
+        if !on_platform.is_empty() {
+            return pick(&on_platform, false);
+        }
+        let wanted: Vec<String> = verified_titles
+            .iter()
+            .filter_map(|title| title_key(title))
+            .collect();
+        let titled: Vec<&RommHashHit<'a>> = elsewhere
+            .into_iter()
+            .filter(|hit| {
+                hit.record
+                    .title
+                    .as_deref()
+                    .and_then(title_key)
+                    .is_some_and(|key| wanted.contains(&key))
+            })
+            .collect();
+        if titled.is_empty() {
+            return RommPreferredRecord::WrongPlatform;
+        }
+        pick(&titled, true)
+    }
+}
+
+/// Step 2 and 3 of [`RommHashMatch::preferred`] over non-empty candidates.
+fn pick<'a>(candidates: &[&RommHashHit<'a>], platform_mismatch: bool) -> RommPreferredRecord<'a> {
+    let identified: Vec<&ExternalIdentityRecord> = candidates
+        .iter()
+        .map(|hit| hit.record)
+        .filter(|record| !record.metadata_provider_ids.is_empty())
+        .collect();
+    for (position, first) in identified.iter().enumerate() {
+        if identified[position + 1..]
+            .iter()
+            .any(|second| !same_game(first, second))
+        {
+            return RommPreferredRecord::Conflicting;
+        }
+    }
+    let Some(best) = candidates.iter().copied().max_by(|left, right| {
+        display_score(left)
+            .cmp(&display_score(right))
+            .then_with(|| game_id_order(right.record).cmp(&game_id_order(left.record)))
+    }) else {
+        return RommPreferredRecord::None;
+    };
+    RommPreferredRecord::Use(RommShownRecord {
+        hit: best.clone(),
+        among: candidates.len(),
+        platform_mismatch,
+    })
+}
+
+/// Whether two identified RomM records describe the same game: equal ids
+/// for every metadata provider both name, or, sharing none, the same title.
+fn same_game(left: &ExternalIdentityRecord, right: &ExternalIdentityRecord) -> bool {
+    let mut shared = false;
+    for ours in &left.metadata_provider_ids {
+        for theirs in &right.metadata_provider_ids {
+            if ours.provider.eq_ignore_ascii_case(&theirs.provider) {
+                if ours.id != theirs.id {
+                    return false;
+                }
+                shared = true;
+            }
+        }
+    }
+    shared
+        || matches!(
+            (left.title.as_deref().and_then(title_key), right.title.as_deref().and_then(title_key)),
+            (Some(ours), Some(theirs)) if ours == theirs
+        )
+}
+
+/// A title's comparison key, by the library's existing title rule
+/// ([`crate::loose_cartridge::title_key`]: tags in brackets dropped, case and
+/// punctuation ignored). That rule takes a file name, so the title is given
+/// a placeholder extension to keep a trailing "Bros. 3" whole, and slashes
+/// ("AC/DC") are not read as folders.
+fn title_key(title: &str) -> Option<String> {
+    crate::loose_cartridge::title_key(&format!("{}.title", title.replace(['/', '\\'], " ")))
+}
+
+/// Higher is more to show: a known agreeing platform, a cover, then the
+/// number of game-information fields present.
+fn display_score(hit: &RommHashHit<'_>) -> (bool, bool, usize) {
+    let record = hit.record;
+    let information = [
+        record.synopsis.is_some(),
+        !record.genres.is_empty(),
+        record.players.is_some(),
+        record.rating.is_some(),
+        record.release_year.is_some(),
+        record.howlongtobeat.is_some(),
+        record
+            .artwork
+            .as_ref()
+            .is_some_and(|artwork| !artwork.screenshots.is_empty()),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    (
+        hit.platform == RommPlatformAgreement::Agrees,
+        record.artwork.is_some(),
+        information,
+    )
+}
+
+/// RomM ids are numbers; order them as numbers, any other id after them.
+fn game_id_order(record: &ExternalIdentityRecord) -> (bool, u64, &str) {
+    match record.provider_game_id.parse::<u64>() {
+        Ok(number) => (false, number, ""),
+        Err(_) => (true, 0, record.provider_game_id.as_str()),
+    }
 }
 
 /// The imported RomM records, indexed by content hash.
 pub struct RommHashIndex<'a> {
     records: &'a [ExternalIdentityRecord],
-    by_hash: BTreeMap<(HashAlgorithm, &'a str), Vec<usize>>,
+    keys: RommHashKeys,
 }
 
 impl<'a> RommHashIndex<'a> {
     pub fn of(records: &'a [ExternalIdentityRecord]) -> Self {
-        let mut by_hash: BTreeMap<(HashAlgorithm, &'a str), Vec<usize>> = BTreeMap::new();
-        for (position, record) in records.iter().enumerate() {
-            for hash in &record.hashes {
-                by_hash
-                    .entry((hash.algorithm, hash.value.as_str()))
-                    .or_default()
-                    .push(position);
-            }
+        Self {
+            records,
+            keys: RommHashKeys::of(records),
         }
-        Self { records, by_hash }
     }
 
     /// Every RomM game holding this content. `verified_platform` is the
@@ -127,19 +295,59 @@ impl<'a> RommHashIndex<'a> {
         hashes: &RommLookupHashes,
         verified_platform: Option<&str>,
     ) -> RommHashMatch<'a> {
+        self.keys.find(self.records, hashes, verified_platform)
+    }
+}
+
+/// [`RommHashIndex`] without the borrow, for a holder that keeps the records
+/// itself (a long-lived worker). Only valid for the exact slice it was built
+/// from; given any other length it finds nothing rather than guess.
+#[derive(Debug, Default)]
+pub struct RommHashKeys {
+    by_hash: BTreeMap<(HashAlgorithm, String), Vec<usize>>,
+    record_count: usize,
+}
+
+impl RommHashKeys {
+    pub fn of(records: &[ExternalIdentityRecord]) -> Self {
+        let mut by_hash: BTreeMap<(HashAlgorithm, String), Vec<usize>> = BTreeMap::new();
+        for (position, record) in records.iter().enumerate() {
+            for hash in &record.hashes {
+                by_hash
+                    .entry((hash.algorithm, hash.value.clone()))
+                    .or_default()
+                    .push(position);
+            }
+        }
+        Self {
+            by_hash,
+            record_count: records.len(),
+        }
+    }
+
+    /// As [`RommHashIndex::find`], over the records these keys were built from.
+    pub fn find<'r>(
+        &self,
+        records: &'r [ExternalIdentityRecord],
+        hashes: &RommLookupHashes,
+        verified_platform: Option<&str>,
+    ) -> RommHashMatch<'r> {
+        if records.len() != self.record_count {
+            return RommHashMatch::None;
+        }
         let wanted = hashes.parsed();
         let mut candidates: Vec<usize> = wanted
             .iter()
-            .filter_map(|hash| self.by_hash.get(&(hash.algorithm, hash.value.as_str())))
+            .filter_map(|hash| self.by_hash.get(&(hash.algorithm, hash.value.clone())))
             .flatten()
             .copied()
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
 
-        let mut hits: Vec<RommHashHit<'a>> = Vec::new();
+        let mut hits: Vec<RommHashHit<'r>> = Vec::new();
         for position in candidates {
-            let record = &self.records[position];
+            let record = &records[position];
             let Some(agreed_on) = agreement(record, &wanted, hashes.size_bytes) else {
                 continue;
             };

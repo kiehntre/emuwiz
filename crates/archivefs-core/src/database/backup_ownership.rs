@@ -427,6 +427,23 @@ pub(super) fn preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// The free-space half of [`preflight`], for a verified backup that is not an
+/// upgrade backup ([`super::create_verified_library_backup`]): such a backup
+/// is not counted against, and never blocked by, the upgrade-backup limit.
+pub(super) fn capacity_preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
+    let free = available_bytes(parent_of(database_path))?;
+    let needed = source_bytes.saturating_add(BACKUP_CAPACITY_HEADROOM_BYTES);
+    if free < needed {
+        return Err(db_error(format!(
+            "not enough free space for a verified backup beside {}: {free} bytes available, \
+             {needed} needed (database plus {BACKUP_CAPACITY_HEADROOM_BYTES} bytes of headroom). \
+             Nothing was changed.",
+            database_path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn fsync_directory(directory: &Path) {
     if let Ok(handle) = File::open(directory) {
         let _ = handle.sync_all();
