@@ -252,6 +252,23 @@ fn take_in(states_root: &Path, game_key: &str) -> Result<Vec<ProgressConflict>, 
             entry.canonical = Some(c.clone());
             changed_anything = true;
         }
+        // EmuWiz's copy disagrees with its record and no interrupted save
+        // explains it (edited outside EmuWiz, or played on after a crash):
+        // keep every copy and ask, like any other conflict.
+        if entry.canonical.is_some()
+            && canonical.as_ref().map(|(c, _)| c) != entry.canonical.as_ref()
+        {
+            let candidates = unexplained_candidates(&folder, &name, &canonical, &versions)?;
+            if candidates.is_empty() {
+                // No copy of this disk's progress is left anywhere: there is
+                // nothing to choose and nothing to lose.
+                entry.canonical = None;
+            } else {
+                entry.conflict = Some(candidates);
+            }
+            changed_anything = true;
+            continue;
+        }
         // Progress a version made since it last agreed with the canonical copy.
         let mut made: Vec<(String, String, Vec<u8>)> = Vec::new();
         for (version, path) in &versions {
@@ -387,6 +404,40 @@ fn interrupted_take_in(
     replaced_was_kept && from_a_version
 }
 
+/// Every distinct copy of a disk's progress, each kept and verified first:
+/// EmuWiz's own copy (when it is readable) and each version folder's.
+fn unexplained_candidates(
+    folder: &Path,
+    name: &str,
+    canonical: &Option<(String, Vec<u8>)>,
+    versions: &[(String, PathBuf)],
+) -> Result<Vec<ProgressCandidate>, String> {
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some((c, c_bytes)) = canonical {
+        keep(folder, name, c, c_bytes)?;
+        seen.insert(c.clone());
+        candidates.push(ProgressCandidate {
+            source: EMUWIZ_COPY.into(),
+            sha256: c.clone(),
+        });
+    }
+    for (version, path) in versions {
+        let Some((sha, bytes)) = read_overlay(&path.join(name)) else {
+            continue;
+        };
+        if !known_format(&bytes) || !seen.insert(sha.clone()) {
+            continue;
+        }
+        keep(folder, name, &sha, &bytes)?;
+        candidates.push(ProgressCandidate {
+            source: version.clone(),
+            sha256: sha,
+        });
+    }
+    Ok(candidates)
+}
+
 fn conflicts_in(record: &Record) -> Vec<ProgressConflict> {
     record
         .disks
@@ -403,7 +454,7 @@ fn conflicts_in(record: &Record) -> Vec<ProgressConflict> {
 fn conflict_message(conflicts: &[ProgressConflict]) -> String {
     let disks: Vec<&str> = conflicts.iter().map(|c| c.disk.as_str()).collect();
     format!(
-        "This game's disk progress ({}) was changed in more than one place, or in a form EmuWiz cannot compare. Every copy is kept. Choose which to continue with on this page, then press Play again.",
+        "This game's disk progress ({}) differs between its copies and EmuWiz cannot tell which is the one to continue with (changed in more than one place, outside EmuWiz, or in a form EmuWiz cannot compare). Every copy is kept. Choose which to continue with on this page, then press Play again; until you choose, nothing is changed.",
         disks.join(", ")
     )
 }
