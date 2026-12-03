@@ -78,7 +78,7 @@ mod rmg;
 mod sameboy;
 pub(crate) mod saturn_core;
 mod scummvm_profile;
-mod snes9x;
+pub(crate) mod snes9x;
 mod stella;
 pub(crate) mod vice;
 pub(crate) mod vita3k;
@@ -600,6 +600,17 @@ impl RetroArchLaunchContext {
 /// One exact adapter request selected by the shared launch plan. Gamer View
 /// carries this typed value to the existing executor; it never constructs a
 /// shell command or re-selects an emulator at click time.
+impl TypedLaunchRequest {
+    /// The game file and verified key whose save EmuWiz keeps for this
+    /// launch, when Play may have to ask which save to use first.
+    pub(crate) fn kept_save(&self) -> Option<(PathBuf, String)> {
+        match self {
+            Self::Standalone(StandaloneLaunchRequest::Snes9x(request)) => request.kept_save(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum TypedLaunchRequest {
     RetroArch(

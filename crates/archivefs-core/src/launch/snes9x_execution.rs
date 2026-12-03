@@ -4,8 +4,9 @@
 //! identity and platform are supplied by the authoritative identity layer
 //! and re-checked immediately before spawn, together with the executable and
 //! content file identities captured at authorization time (stale evidence
-//! fails closed).  No Snes9x configuration is read or written; no RetroArch
-//! fallback exists.
+//! fails closed). The user's Snes9x configuration is never written: the GTK
+//! and Qt ports run with a private copy whose folders point at EmuWiz's
+//! per-game save folder (see `snes9x_saves`). No RetroArch fallback exists.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -188,8 +189,55 @@ pub fn preflight_snes9x_launch(
     })
 }
 
-pub fn spawn_snes9x(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {
-    process_spawn::spawn_watched_process(command)
+/// Starts Snes9x with its saves kept out of the game's folder (#367): the
+/// GTK and Qt ports get a private config whose folders all point at this
+/// game's EmuWiz save folder. `game_key` is the verified key the preflight
+/// checked.
+pub fn spawn_snes9x(
+    command: &PreparedProcessCommand,
+    game_key: &str,
+) -> std::io::Result<WatchedProcess> {
+    let roots = crate::launch::snes9x_saves::Snes9xSaveRoots::from_environment()
+        .map_err(std::io::Error::other)?;
+    spawn_snes9x_with(command, game_key, &roots)
+}
+
+pub(crate) fn spawn_snes9x_with(
+    command: &PreparedProcessCommand,
+    game_key: &str,
+    roots: &crate::launch::snes9x_saves::Snes9xSaveRoots,
+) -> std::io::Result<WatchedProcess> {
+    let rom = command
+        .arguments
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::other("the Snes9x command names no game"))?;
+    match crate::launch::snes9x_saves::prepare_snes9x_saves(
+        &command.executable,
+        &rom,
+        game_key,
+        roots,
+    )
+    .map_err(std::io::Error::other)?
+    {
+        None => process_spawn::spawn_watched_process(command),
+        Some(saves) => {
+            let settings = saves.settings.clone();
+            process_spawn::spawn_watched_process_observed(
+                command,
+                &saves.environment,
+                &[],
+                |_| {},
+                move |_| {
+                    // Settings changed during the game go into the person's own file.
+                    if let Err(error) = settings.apply() {
+                        log::warn!("Snes9x settings were not kept: {error}");
+                    }
+                },
+                process_spawn::OutputCapture::StderrStart,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
