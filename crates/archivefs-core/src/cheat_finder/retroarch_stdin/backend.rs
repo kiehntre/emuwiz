@@ -1069,8 +1069,15 @@ impl MemoryBackend for RetroArchStdinBackend {
                 self.options.request_cap
             )));
         }
-        let len = u32::try_from(max_len).unwrap_or(u32::MAX);
         let segment_end = self.segment_end(addr);
+        // Never ask past the segment: a segment discovery cut out of a larger
+        // descriptor (cart RAM over work RAM) would otherwise be answered with
+        // the descriptor's bytes beyond it.
+        let len = match segment_end {
+            Some(end) => (max_len as u64).min(end - addr),
+            None => max_len as u64,
+        };
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
         match self.raw_read(addr, len)? {
             MemoryReply::Refused { message, .. } => match segment_end {
                 Some(_) => Err(BackendError::Protocol(format!(
