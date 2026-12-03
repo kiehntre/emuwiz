@@ -162,7 +162,7 @@ fn fresh_identity(
 
 /// Shown wherever Stella Play is offered: the launch identity is the SHA-256 of
 /// the cartridge file, which is not a DAT check.
-pub(crate) const LIMITATION: &str = "Local launch identity (this cartridge file's own SHA-256), not a DAT check. Stella is only started; EmuWiz cannot confirm the game runs.";
+pub(crate) const LIMITATION: &str = "Local launch identity (this cartridge file's own SHA-256), not a DAT check. Stella is only started; EmuWiz cannot confirm the game runs. Stella keeps its saves and states in its own folder and its own settings; EmuWiz changes neither. If you turned on Stella's \"save states with ROM\" option, its states go beside the game file.";
 
 pub(super) fn offer_for(
     plan: &LaunchPlan,

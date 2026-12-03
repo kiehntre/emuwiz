@@ -3504,6 +3504,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             ui_scale: 1.0,
             collection_sort: Default::default(),
             one_per_game: Default::default(),
+            cheat_tracking_dismissed: Default::default(),
         },
     )
     .unwrap();
@@ -12485,4 +12486,56 @@ fn every_navigation_makes_the_cheats_card_read_the_store_again() {
     app.game_cheats.load_for_test(&rom);
     app.back();
     assert!(!app.game_cheats.loaded_for_test(), "Back");
+}
+
+/// A game with no cheats yet: its card is first loaded before any are stored,
+/// so it never learns the game's key. Restoring a backup that holds the game's
+/// first cheats must show them at once (the card used to stay empty).
+#[test]
+fn restoring_a_games_first_cheats_shows_them_on_its_card() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![7u8; 32 * 1024]).unwrap();
+    // The backup comes from another store that has one cheat for this game.
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite lives".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a0,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert!(card.cheat_names_for_test().is_empty());
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    assert_eq!(
+        card.cheat_names_for_test(),
+        vec!["Infinite lives".to_string()]
+    );
 }

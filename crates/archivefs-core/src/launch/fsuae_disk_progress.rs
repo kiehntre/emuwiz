@@ -39,6 +39,9 @@ const RECORD: &str = "sync.json";
 const KEPT: &str = "kept";
 /// Inside `kept/`: damaged backups the person set aside, never deleted.
 const DAMAGED: &str = "damaged";
+/// Marks an unreadable canonical copy in [`DamagedBackup::name`]; kept
+/// copies are named `<16 hex>-<disk>`, so the two never meet.
+const CANONICAL_PREFIX: &str = "progress:";
 /// A larger overlay is not a floppy's.
 const MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024;
 /// The overlay formats FS-UAE writes (UAE extended ADF, MFM or sector).
@@ -134,21 +137,33 @@ pub struct DamagedBackup {
 /// following links, or whose SHA-256 does not start with the digest their
 /// name records. Read only.
 pub fn damaged_backups(states_root: &Path, game_key: &str) -> Vec<DamagedBackup> {
-    let kept = progress_folder(states_root, game_key).join(KEPT);
-    let Ok(entries) = std::fs::read_dir(&kept) else {
-        return Vec::new();
-    };
-    let mut damaged: Vec<DamagedBackup> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            if name == DAMAGED {
-                return None;
-            }
-            let path = entry.path();
-            (!kept_entry_verifies(&path, &name)).then_some(DamagedBackup { name, path })
+    let folder = progress_folder(states_root, game_key);
+    let kept = folder.join(KEPT);
+    let mut damaged: Vec<DamagedBackup> = read_record(&folder)
+        .map(|record| record.disks.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|disk| {
+            let path = folder.join(&disk);
+            (std::fs::symlink_metadata(&path).is_ok() && read_overlay(&path).is_none()).then(|| {
+                DamagedBackup {
+                    name: format!("{CANONICAL_PREFIX}{disk}"),
+                    path,
+                }
+            })
         })
         .collect();
+    let Ok(entries) = std::fs::read_dir(&kept) else {
+        return damaged;
+    };
+    damaged.extend(entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_str()?.to_string();
+        if name == DAMAGED {
+            return None;
+        }
+        let path = entry.path();
+        (!kept_entry_verifies(&path, &name)).then_some(DamagedBackup { name, path })
+    }));
     damaged.sort_by(|a, b| a.name.cmp(&b.name));
     damaged
 }
@@ -176,7 +191,10 @@ pub fn set_aside_damaged_backup(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let target = aside.join(format!("{stamp}-{name}"));
+    let target = aside.join(format!(
+        "{stamp}-{}",
+        name.strip_prefix(CANONICAL_PREFIX).unwrap_or(name)
+    ));
     rename_no_replace(&backup.path, &target).map_err(|error| {
         format!(
             "The damaged backup could not be set aside ({error}); it is still at {}. Nothing was changed.",
@@ -240,6 +258,42 @@ fn take_in(states_root: &Path, game_key: &str) -> Result<Vec<ProgressConflict>, 
         let canonical = read_overlay(&folder.join(&name));
         let entry = record.disks.entry(name.clone()).or_default();
         if entry.conflict.is_some() {
+            continue;
+        }
+        // Something is there but cannot be read as an overlay (unreadable,
+        // too large, a link or a folder): it cannot be backed up, so it is
+        // never replaced. Game details offers to set it aside.
+        if canonical.is_none() && std::fs::symlink_metadata(folder.join(&name)).is_ok() {
+            return Err(format!(
+                "EmuWiz's copy of the disk progress for {name} cannot be read, so it cannot be backed up before it would be replaced; nothing was changed. It is at {}. In Game details, choose \"Set the damaged backup aside and continue\", then press Play again.",
+                folder.join(&name).display()
+            ));
+        }
+        // An earlier take-in that wrote the canonical copy but stopped before
+        // `sync.json` was saved: adopt the copy it wrote, so no version is
+        // handed the older progress as if it were current.
+        if let Some((c, _)) = &canonical
+            && entry.canonical.as_ref() != Some(c)
+            && interrupted_take_in(&folder, &name, entry, c, &versions)
+        {
+            entry.canonical = Some(c.clone());
+            changed_anything = true;
+        }
+        // EmuWiz's copy disagrees with its record and no interrupted save
+        // explains it (edited outside EmuWiz, or played on after a crash):
+        // keep every copy and ask, like any other conflict.
+        if entry.canonical.is_some()
+            && canonical.as_ref().map(|(c, _)| c) != entry.canonical.as_ref()
+        {
+            let candidates = unexplained_candidates(&folder, &name, &canonical, &versions)?;
+            if candidates.is_empty() {
+                // No copy of this disk's progress is left anywhere: there is
+                // nothing to choose and nothing to lose.
+                entry.canonical = None;
+            } else {
+                entry.conflict = Some(candidates);
+            }
+            changed_anything = true;
             continue;
         }
         // Progress a version made since it last agreed with the canonical copy.
@@ -318,6 +372,14 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
         let Some(sha) = entry.canonical.clone() else {
             continue;
         };
+        // Checked before anything else: a version that already holds the
+        // recorded digest must not start while EmuWiz's copy disagrees.
+        let Some((_, bytes)) = read_overlay(&folder.join(name)).filter(|(c, _)| *c == sha) else {
+            return Err(format!(
+                "EmuWiz's copy of the disk progress for {name} does not match its record (changed outside EmuWiz, or an earlier save was interrupted); nothing was changed. The copy is at {}.",
+                folder.join(name).display()
+            ));
+        };
         let target = here.join(name);
         let current = read_overlay(&target);
         if current.as_ref().is_some_and(|(c, _)| *c == sha) {
@@ -327,11 +389,6 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
             }
             continue;
         }
-        let Some((_, bytes)) = read_overlay(&folder.join(name)).filter(|(c, _)| *c == sha) else {
-            return Err(format!(
-                "EmuWiz's copy of the disk progress for {name} changed outside EmuWiz; nothing was changed."
-            ));
-        };
         create_private_folder(&here)?;
         match current {
             Some((old, old_bytes)) => {
@@ -351,6 +408,63 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
     Ok(())
 }
 
+/// The canonical copy differs from its record only because EmuWiz wrote it
+/// and stopped before saving `sync.json`: the copy it replaced was kept first
+/// and verifies (or there was none), and the new copy came from a version
+/// folder that still holds it, in a format EmuWiz writes. Anything else is
+/// left for [`put_out`] to refuse.
+fn interrupted_take_in(
+    folder: &Path,
+    name: &str,
+    entry: &DiskRecord,
+    written: &str,
+    versions: &[(String, PathBuf)],
+) -> bool {
+    let replaced_was_kept = entry
+        .canonical
+        .as_ref()
+        .is_none_or(|old| kept_copy_verifies(&kept_path(folder, name, old), old));
+    let from_a_version = versions.iter().any(|(_, path)| {
+        read_overlay(&path.join(name))
+            .is_some_and(|(sha, bytes)| sha == written && known_format(&bytes))
+    });
+    replaced_was_kept && from_a_version
+}
+
+/// Every distinct copy of a disk's progress, each kept and verified first:
+/// EmuWiz's own copy (when it is readable) and each version folder's.
+fn unexplained_candidates(
+    folder: &Path,
+    name: &str,
+    canonical: &Option<(String, Vec<u8>)>,
+    versions: &[(String, PathBuf)],
+) -> Result<Vec<ProgressCandidate>, String> {
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some((c, c_bytes)) = canonical {
+        keep(folder, name, c, c_bytes)?;
+        seen.insert(c.clone());
+        candidates.push(ProgressCandidate {
+            source: EMUWIZ_COPY.into(),
+            sha256: c.clone(),
+        });
+    }
+    for (version, path) in versions {
+        let Some((sha, bytes)) = read_overlay(&path.join(name)) else {
+            continue;
+        };
+        if !known_format(&bytes) || !seen.insert(sha.clone()) {
+            continue;
+        }
+        keep(folder, name, &sha, &bytes)?;
+        candidates.push(ProgressCandidate {
+            source: version.clone(),
+            sha256: sha,
+        });
+    }
+    Ok(candidates)
+}
+
 fn conflicts_in(record: &Record) -> Vec<ProgressConflict> {
     record
         .disks
@@ -367,7 +481,7 @@ fn conflicts_in(record: &Record) -> Vec<ProgressConflict> {
 fn conflict_message(conflicts: &[ProgressConflict]) -> String {
     let disks: Vec<&str> = conflicts.iter().map(|c| c.disk.as_str()).collect();
     format!(
-        "This game's disk progress ({}) was changed in more than one place, or in a form EmuWiz cannot compare. Every copy is kept. Choose which to continue with on this page, then press Play again.",
+        "This game's disk progress ({}) differs between its copies and EmuWiz cannot tell which is the one to continue with (changed in more than one place, outside EmuWiz, or in a form EmuWiz cannot compare). Every copy is kept. Choose which to continue with on this page, then press Play again; until you choose, nothing is changed.",
         disks.join(", ")
     )
 }

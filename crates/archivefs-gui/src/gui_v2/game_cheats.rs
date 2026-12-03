@@ -52,7 +52,18 @@ pub(super) struct GameCheats {
     restore_path: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the cheat store folder, in place of the profile's.
+    pub(super) static STORE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn open_store() -> Result<(PathBuf, CheatStore), String> {
+    #[cfg(test)]
+    if let Some(root) = STORE_ROOT.with(|root| root.borrow().clone()) {
+        return CheatStore::open(&root).map(|store| (root, store));
+    }
     let root = CheatStore::default_root()?;
     let store = CheatStore::open(&root)?;
     Ok((root, store))
@@ -125,6 +136,33 @@ impl GameCheats {
         }
     }
 
+    /// Restores a backup and shows the game's cheats as they now are. The card
+    /// is read again in full: if the store had no cheats for this game when it
+    /// was first loaded, it never learnt the game's key, and a plain reload
+    /// would leave the card empty after a restore that added its first ones.
+    fn restore_into_card(&mut self, content: &Path, backup: &Path) {
+        self.note = None;
+        match restore(backup) {
+            Ok(msg) => {
+                self.invalidate();
+                self.load(content);
+                self.error = None;
+                self.note = Some(msg);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_for_test(&mut self, content: &Path, backup: &Path) {
+        self.restore_into_card(content, backup);
+    }
+
+    #[cfg(test)]
+    pub(super) fn cheat_names_for_test(&self) -> Vec<String> {
+        self.cheats.iter().map(|c| c.name.clone()).collect()
+    }
+
     fn reload(&mut self) {
         let Some(key) = &self.key else { return };
         match open_store().and_then(|(_, s)| s.list(key)) {
@@ -176,7 +214,9 @@ impl GameCheats {
                     action = Some(CardAction::FindCheat);
                 }
             });
-            ui.collapsing("Back up or restore all cheats", |ui| self.collection(ui));
+            ui.collapsing("Back up or restore all cheats", |ui| {
+                self.collection(ui, content)
+            });
             return action;
         }
         crate::ui::components::card(ui, |ui| {
@@ -216,7 +256,9 @@ impl GameCheats {
             if let Some(n) = &self.note {
                 ui.label(n);
             }
-            ui.collapsing("Back up or restore all cheats", |ui| self.collection(ui));
+            ui.collapsing("Back up or restore all cheats", |ui| {
+                self.collection(ui, content)
+            });
         });
         action
     }
@@ -358,7 +400,7 @@ impl GameCheats {
     }
 
     /// Whole-collection backup and restore.
-    fn collection(&mut self, ui: &mut egui::Ui) {
+    fn collection(&mut self, ui: &mut egui::Ui, content: &Path) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Back up all my cheats")
@@ -399,15 +441,8 @@ impl GameCheats {
                 )
                 .clicked()
             {
-                self.note = None;
-                match restore(Path::new(self.restore_path.trim())) {
-                    Ok(msg) => {
-                        self.error = None;
-                        self.note = Some(msg);
-                        self.reload();
-                    }
-                    Err(e) => self.error = Some(e),
-                }
+                let path = PathBuf::from(self.restore_path.trim());
+                self.restore_into_card(content, &path);
             }
         });
         ui.weak(
