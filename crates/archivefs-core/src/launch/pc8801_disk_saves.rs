@@ -75,7 +75,7 @@ fn enable(settings: &Settings, started: &Path) -> Result<(), String> {
         };
     }
     // The core's other options stay what they are.
-    let mut kept = settings.options(CORE, OPTION_PREFIX, OPTION)?;
+    let mut kept = settings.options(CORE, OPTION_PREFIX, &[OPTION])?;
     kept.push_str(&format!("{OPTION} = \"enabled\"\n"));
     std::fs::create_dir_all(&folder)
         .map_err(|error| error.to_string())

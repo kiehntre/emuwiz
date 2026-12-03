@@ -5,7 +5,7 @@
 use super::{App, library::Game};
 use crate::ui::theme;
 use archivefs_core::launch::computer_play::{
-    CHANGING_DISKS, Choice, Controls, FileState, Play, applies, has_80_columns,
+    CHANGING_DISKS, Choice, Controls, FileState, PORTS, Play, applies, has_80_columns,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -107,21 +107,25 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         }
         None if play.controls().is_none() => {
             ui.strong("How do you play this game?");
-            ui.label("EmuWiz does not know. Your choice is remembered for this game alone; until you choose, RetroArch's own settings are used.");
+            ui.label("EmuWiz does not know this game, so it is played with a joystick until you choose otherwise. Your choice is remembered for this game alone.");
         }
         None => {
             ui.strong("How this game is played");
         }
     }
-    let unset = match play.known {
-        Some(_) => "EmuWiz's choice",
-        None => "RetroArch's settings",
-    };
+    let unset = "EmuWiz's choice";
     ui.horizontal_wrapped(|ui| {
         ui.label("Controls:");
         ui.radio_value(&mut choice.controls, None, unset);
         ui.radio_value(&mut choice.controls, Some(Controls::Keyboard), "Keyboard");
         ui.radio_value(&mut choice.controls, Some(Controls::Joystick), "Joystick");
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Joystick port:");
+        ui.radio_value(&mut choice.port, None, unset);
+        for port in PORTS {
+            ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
+        }
     });
     if screens {
         ui.horizontal_wrapped(|ui| {
@@ -135,7 +139,11 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
     shown.choice = choice;
     ui.weak(match shown.controls() {
         Some(Controls::Keyboard) => "Every key goes to the game. RetroArch's Game Focus key (Scroll Lock unless you changed it) gives RetroArch its keys back, for its menu, changing disks or quitting. Closing the menu, or inserting a disk there, returns you to typing.",
-        _ => "A controller, or the keys RetroArch uses as one, is the joystick. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play.",
+        _ => "A controller is the joystick: its D-pad and its left stick both move it in eight directions, and a slight push or a stick resting off-centre does nothing. Keys RetroArch uses as a controller work too. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play. If a port is set to paddles or a mouse in RetroArch's options, the stick is left to them.",
+    });
+    ui.weak(match shown.port() {
+        Some(port) => format!("The controller is plugged into port {port} for this game."),
+        None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
     });
     ui.colored_label(theme::warning(ui), CHANGING_DISKS);
     if let Some(when) = play.changing_disks {
@@ -147,8 +155,8 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         let screen = path.to_string().ends_with(".opt");
         ui.weak(match (screen, state) {
             (_, FileState::Gone) => continue,
-            (true, _) => format!("The screen is kept in {path}. That file stays: RetroArch keeps this game's other options in it too."),
-            (false, FileState::AsMade) => format!("Set up by {path}. Choosing Joystick takes it away at the next launch."),
+            (true, _) => format!("The screen and joystick port are kept in {path}. That file stays: RetroArch keeps this game's other options in it too."),
+            (false, FileState::AsMade) => format!("Set up by {path}. EmuWiz changes it at the next launch when you choose otherwise."),
             (false, FileState::Changed) => format!("{path} has been changed since EmuWiz made it, so it is left as it is."),
         });
     }
@@ -190,6 +198,7 @@ mod tests {
         let choice = Choice {
             controls: Some(Controls::Keyboard),
             columns_80: Some(true),
+            port: None,
         };
         let known = Play {
             choice: Choice::default(),
@@ -211,5 +220,22 @@ mod tests {
             ..Play::default()
         };
         assert!(!texts(&chosen, false).contains("How do you play"));
+    }
+
+    #[test]
+    fn a_joystick_game_says_the_stick_and_d_pad_both_work_and_which_port() {
+        let unknown = texts(&Play::default(), false);
+        assert!(unknown.contains("played with a joystick until you choose otherwise"));
+        assert!(unknown.contains("D-pad and its left stick both move it"));
+        assert!(unknown.contains("Joystick port:") && unknown.contains("Port 1"));
+        assert!(unknown.contains("try Port 1"));
+        let port_1 = Play {
+            choice: Choice {
+                port: Some(1),
+                ..Choice::default()
+            },
+            ..Play::default()
+        };
+        assert!(texts(&port_1, false).contains("plugged into port 1 for this game"));
     }
 }

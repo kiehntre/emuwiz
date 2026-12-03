@@ -4558,6 +4558,50 @@ pub enum PlatformIdentityApplyOutcome {
     UnknownIgnored,
 }
 
+/// The columns [`persisted_archive_from_row`] reads, with the current
+/// platform joined in.
+const ARCHIVE_SELECT: &str = "SELECT a.id, a.source_folder_id, a.relative_path, a.absolute_path_cached, \
+     a.archive_kind, a.display_name, a.normalized_name, a.size_bytes, \
+     a.modified_time_unix_seconds, p.platform, p.source, a.last_known_health, \
+     a.last_seen_at, a.last_verified_missing_at, a.identity_report_json, \
+     a.identity_report_size_bytes, a.identity_report_modified_time_unix_seconds \
+     FROM archives a \
+     LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1";
+
+fn persisted_archive_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedArchive> {
+    let relative_path_bytes: Vec<u8> = row.get(2)?;
+    let absolute_path_bytes: Vec<u8> = row.get(3)?;
+    let size_bytes: Option<i64> = row.get(7)?;
+    let identity_json: Option<Vec<u8>> = row.get(14)?;
+    let identity_size: Option<i64> = row.get(15)?;
+    let identity_modified: Option<i64> = row.get(16)?;
+    let identity_report =
+        if identity_size == size_bytes && identity_modified == row.get::<_, Option<i64>>(8)? {
+            identity_json
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        } else {
+            None
+        };
+    Ok(PersistedArchive {
+        id: row.get(0)?,
+        source_folder_id: row.get(1)?,
+        relative_path: PathBuf::from(OsString::from_vec(relative_path_bytes)),
+        absolute_path: PathBuf::from(OsString::from_vec(absolute_path_bytes)),
+        archive_kind: row.get(4)?,
+        display_name: row.get(5)?,
+        normalized_name: row.get(6)?,
+        size_bytes: size_bytes.map(|value| value as u64),
+        modified_time_unix_seconds: row.get(8)?,
+        platform: row.get(9)?,
+        platform_source: row.get(10)?,
+        last_known_health: row.get(11)?,
+        last_seen_at: row.get(12)?,
+        last_verified_missing_at: row.get(13)?,
+        identity_report,
+    })
+}
+
 /// Archive ids by stored path; see [`Database::archive_path_lookup`].
 #[derive(Debug, Default)]
 pub struct ArchivePathLookup {
@@ -7893,57 +7937,37 @@ impl Database {
     pub fn load_archives(&self) -> Result<Vec<PersistedArchive>> {
         let mut stmt = self
             .connection
-            .prepare(
-                "SELECT a.id, a.source_folder_id, a.relative_path, a.absolute_path_cached, \
-                 a.archive_kind, a.display_name, a.normalized_name, a.size_bytes, \
-                 a.modified_time_unix_seconds, p.platform, p.source, a.last_known_health, \
-                 a.last_seen_at, a.last_verified_missing_at, a.identity_report_json, \
-                 a.identity_report_size_bytes, a.identity_report_modified_time_unix_seconds \
-                 FROM archives a \
-                 LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
-                 ORDER BY a.id",
-            )
+            .prepare(&format!("{ARCHIVE_SELECT} ORDER BY a.id"))
             .map_err(|error| db_error("failed to prepare load_archives", error))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let relative_path_bytes: Vec<u8> = row.get(2)?;
-                let absolute_path_bytes: Vec<u8> = row.get(3)?;
-                let size_bytes: Option<i64> = row.get(7)?;
-                let identity_json: Option<Vec<u8>> = row.get(14)?;
-                let identity_size: Option<i64> = row.get(15)?;
-                let identity_modified: Option<i64> = row.get(16)?;
-                let identity_report = if identity_size == size_bytes
-                    && identity_modified == row.get::<_, Option<i64>>(8)?
-                {
-                    identity_json
-                        .as_deref()
-                        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                } else {
-                    None
-                };
-                Ok(PersistedArchive {
-                    id: row.get(0)?,
-                    source_folder_id: row.get(1)?,
-                    relative_path: PathBuf::from(OsString::from_vec(relative_path_bytes)),
-                    absolute_path: PathBuf::from(OsString::from_vec(absolute_path_bytes)),
-                    archive_kind: row.get(4)?,
-                    display_name: row.get(5)?,
-                    normalized_name: row.get(6)?,
-                    size_bytes: size_bytes.map(|value| value as u64),
-                    modified_time_unix_seconds: row.get(8)?,
-                    platform: row.get(9)?,
-                    platform_source: row.get(10)?,
-                    last_known_health: row.get(11)?,
-                    last_seen_at: row.get(12)?,
-                    last_verified_missing_at: row.get(13)?,
-                    identity_report,
-                })
-            })
+            .query_map([], persisted_archive_from_row)
             .map_err(|error| db_error("failed to query archives", error))?;
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read archives", error))
+    }
+
+    /// One archive, exactly as [`Self::load_archives`] would return it, or
+    /// `None` when no row has this id.
+    pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
+        let mut stmt = self
+            .connection
+            .prepare(&format!("{ARCHIVE_SELECT} WHERE a.id = ?1"))
+            .map_err(|error| db_error("failed to prepare load_archive", error))?;
+        stmt.query_row(params![archive_id], persisted_archive_from_row)
+            .optional()
+            .map_err(|error| db_error("failed to read archive", error))
+    }
+
+    /// SQLite's `data_version` for this connection: it changes whenever
+    /// another connection commits a change to the database. A long-lived
+    /// read-only reader uses it to notice that what it read may be out of
+    /// date.
+    pub fn data_version(&self) -> Result<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| db_error("failed to read data_version", error))
     }
 
     /// Loads the latest explicitly accepted ScreenScraper metadata. This is
