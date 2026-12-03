@@ -1979,11 +1979,15 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
             if event.rewritten.len() == 1 { "" } else { "s" },
         ));
         for (playlist, backup) in &event.rewritten {
-            lines.push(format!(
-                "Changed {} (backup kept: {})",
-                playlist.display(),
-                backup.display()
-            ));
+            lines.push(if backup.as_os_str().is_empty() {
+                format!("Created {}", playlist.display())
+            } else {
+                format!(
+                    "Changed {} (backup kept: {})",
+                    playlist.display(),
+                    backup.display()
+                )
+            });
         }
         for (playlist, why) in &event.skipped {
             lines.push(format!("Not changed {}: {why}", playlist.display()));
@@ -1993,8 +1997,9 @@ pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<Str
         .events
         .iter()
         .filter(|e| e.target != Target::EsDeMedia)
-        .map(|e| e.rewritten.len())
-        .sum();
+        .flat_map(|e| &e.rewritten)
+        .filter(|(_, backup)| !backup.as_os_str().is_empty())
+        .count();
     if backups > 0 {
         lines.push(format!(
             "{backups} backup{} kept beside the files (EmuWiz never removes them).",

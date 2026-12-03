@@ -162,7 +162,7 @@ fn ambiguous_artwork_is_refused() {
         &one(&cue, &s.roms.join("nes/Game.cue")),
     );
     assert!(away.renames.is_empty());
-    assert!(away.refused[0].1.contains("left the snes ROM folder"));
+    assert!(away.refused[0].1.contains("ES-DE has no nes system yet"));
 }
 
 /// A game in a subfolder keeps its artwork's subfolder layout, and an
@@ -247,4 +247,42 @@ fn renames_are_recorded_first_and_never_made_while_es_de_may_be_open() {
     assert_eq!(artwork[1].rewritten, artwork[2].rewritten);
     assert!(!artwork[2].planned && artwork[2].items == 1);
     assert!(s.media.join("snes/covers/New.png").exists());
+}
+
+/// Owner 2026-12-03: artwork moves with a game to another system ES-DE
+/// has (same type folders there), never over a file already there, and
+/// back on Undo.
+#[test]
+fn artwork_moves_with_a_game_to_another_system_and_back() {
+    let s = scratch();
+    std::fs::create_dir_all(s.gamelists.join("nes")).unwrap();
+    let old = s.roms.join("snes/Game.sfc");
+    let new = s.roms.join("nes/Game (USA).nes");
+    put(&new, b"rom");
+    put(&s.media.join("snes/covers/Game.png"), b"c");
+    put(&s.media.join("snes/videos/Game.mp4"), b"v");
+    put(&s.media.join("nes/videos/Game (USA).mp4"), b"theirs");
+    let roots = vec![s.roms.clone()];
+    let plan = plan(&s.media, &s.gamelists, &roots, &one(&old, &new));
+    assert_eq!(plan.renames.len(), 1, "{plan:?}");
+    assert!(plan.refused[0].1.contains("already exists and was kept"));
+    let report = apply(&plan);
+    assert_eq!(report.items, 1);
+    assert_eq!(
+        std::fs::read(s.media.join("nes/covers/Game (USA).png")).unwrap(),
+        b"c"
+    );
+    assert_eq!(
+        std::fs::read(s.media.join("nes/videos/Game (USA).mp4")).unwrap(),
+        b"theirs"
+    );
+    assert!(s.media.join("snes/videos/Game.mp4").exists());
+
+    std::fs::rename(&new, &old).unwrap();
+    let back = apply(&plan_back(&s, &roots, &new, &old));
+    assert_eq!(back.items, 1, "{back:?}");
+    assert_eq!(
+        std::fs::read(s.media.join("snes/covers/Game.png")).unwrap(),
+        b"c"
+    );
 }

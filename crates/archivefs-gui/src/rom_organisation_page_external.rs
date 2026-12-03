@@ -131,10 +131,10 @@ const RETROARCH_FOLLOWS: &str =
     "updated to the new names unless RetroArch is open; a backup is kept";
 
 /// Step 2: ES-DE gamelists follow too, within the system's ROM folder.
-const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept";
+const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, and moved to the new system's gamelist when the game moves to another system ES-DE has; a backup is kept";
 /// B20: ES-DE's downloaded artwork is renamed with the game.
 const ES_DE_ARTWORK: &str = "ES-DE artwork ";
-const ARTWORK_FOLLOWS: &str = "renamed with the game unless ES-DE may be open, if the game stays in that system's folder; never overwritten";
+const ARTWORK_FOLLOWS: &str = "renamed with the game, and moved with it to another system ES-DE has, unless ES-DE may be open; never overwritten";
 
 /// The heading above [`ExternalListing::lines`]: each line says whether
 /// EmuWiz updates that list or leaves it naming the old file names.
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(
             listing.lines(&both),
             [
-                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, and moved to the new system's gamelist when the game moves to another system ES-DE has; a backup is kept)",
                 "RetroArch playlist Favourites: 2 games (updated to the new names unless RetroArch is open; a backup is kept)",
                 "RomM: 1 game (it finds the new names at its next scan of the system)",
             ]
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(
             listing.lines(&only_first),
             [
-                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, if the game stays in that system's folder; a backup is kept)",
+                "ES-DE gamelist snes: 1 game (updated to the new names unless ES-DE may be open, and moved to the new system's gamelist when the game moves to another system ES-DE has; a backup is kept)",
                 "RetroArch playlist Favourites: 1 game (updated to the new names unless RetroArch is open; a backup is kept)"
             ]
         );

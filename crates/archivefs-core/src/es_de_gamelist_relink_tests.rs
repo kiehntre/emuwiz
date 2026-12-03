@@ -85,9 +85,8 @@ fn entries_that_cannot_follow_are_left_and_reported() {
     );
     assert_eq!(away.items, 0);
     assert!(
-        away.skipped[0]
-            .1
-            .contains("moved out of the snes ROM folder")
+        away.skipped[0].1.contains("ES-DE has no nes system yet"),
+        "{away:?}"
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
 
@@ -261,5 +260,75 @@ fn a_malformed_gamelist_is_left_and_reported() {
         "{report:?}"
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), xml);
+    assert_eq!(backups(&s.gamelist), 0);
+}
+
+/// Owner 2026-12-03: a game moved to another system takes its whole entry
+/// (name, favourite, every other field) to that system's gamelist, created
+/// if ES-DE has the system but no gamelist yet; the Undo takes it back. The
+/// other entries stay where they were.
+#[test]
+fn a_game_moved_to_another_system_takes_its_entry_and_back_on_undo() {
+    let s = scratch(GAMELIST);
+    std::fs::create_dir_all(s.es_de.join("gamelists/nes")).unwrap();
+    let old = s.roms.join("snes/Old & Name.sfc");
+    let new = s.roms.join("nes/Old & Name.nes");
+    let roots = vec![s.roms.clone()];
+
+    let report = relink_gamelists_with(&s.es_de, &roots, &one(&old, &new), false);
+    assert_eq!(report.items, 1, "{report:?}");
+    let nes = s.es_de.join("gamelists/nes/gamelist.xml");
+    let moved = std::fs::read_to_string(&nes).unwrap();
+    assert!(
+        moved.contains("<path>./Old &amp; Name.nes</path>"),
+        "{moved}"
+    );
+    assert!(moved.contains("<favorite>true</favorite>") && moved.contains("<name>Old</name>"));
+    let left = std::fs::read_to_string(&s.gamelist).unwrap();
+    assert!(!left.contains("Old &amp; Name") && left.contains("./Other.sfc"));
+    assert!(well_formed(&moved) && well_formed(&left));
+    assert!(
+        report
+            .rewritten
+            .iter()
+            .any(|(file, backup)| file == &nes && backup.as_os_str().is_empty()),
+        "a created gamelist has no backup"
+    );
+
+    let back = relink_gamelists_with(&s.es_de, &roots, &one(&new, &old), false);
+    assert_eq!(back.items, 1, "{back:?}");
+    let home = std::fs::read_to_string(&s.gamelist).unwrap();
+    assert!(home.contains("<path>./Old &amp; Name.sfc</path>"), "{home}");
+    assert!(home.contains("<favorite>true</favorite>"));
+    assert!(well_formed(&home));
+    assert!(
+        !std::fs::read_to_string(&nes)
+            .unwrap()
+            .contains("Old &amp; Name")
+    );
+}
+
+/// The new system already lists the game: its entry and metadata are kept
+/// and the old entry stays where it was; nothing is written.
+#[test]
+fn an_entry_the_new_system_already_has_is_kept() {
+    let s = scratch(GAMELIST);
+    let nes = s.es_de.join("gamelists/nes/gamelist.xml");
+    std::fs::create_dir_all(nes.parent().unwrap()).unwrap();
+    let theirs = "<gameList>\n\t<game>\n\t\t<path>./Old.nes</path>\n\t\t<name>Mine</name>\n\t</game>\n</gameList>\n";
+    std::fs::write(&nes, theirs).unwrap();
+    let report = relink_gamelists_with(
+        &s.es_de,
+        std::slice::from_ref(&s.roms),
+        &one(
+            &s.roms.join("snes/Old & Name.sfc"),
+            &s.roms.join("nes/Old.nes"),
+        ),
+        false,
+    );
+    assert_eq!(report.items, 0);
+    assert!(report.skipped[0].1.contains("already lists"), "{report:?}");
+    assert_eq!(std::fs::read_to_string(&nes).unwrap(), theirs);
+    assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
     assert_eq!(backups(&s.gamelist), 0);
 }

@@ -134,19 +134,40 @@ pub fn plan(
         let Some((root, system, old_inside)) = in_system(old, roots) else {
             continue;
         };
-        let Ok(new_inside) = new.strip_prefix(root.join(&system)) else {
-            refuse(
-                &mut plan,
-                format!("the game left the {system} ROM folder, so its artwork keeps the old name"),
-            );
-            continue;
+        // The system the game is in now: the same one, or (moved to another
+        // system's folder) that system, when ES-DE has a gamelist folder
+        // for it.
+        let (new_system, new_inside) = match new.strip_prefix(root.join(&system)) {
+            Ok(inside) => (system.clone(), inside.to_path_buf()),
+            Err(_) => match crate::es_de_gamelist_relink::cross_system(old, new, roots) {
+                Some((_, _, to, inside)) if gamelists.join(&to).is_dir() => (to, inside),
+                Some((_, _, to, _)) => {
+                    refuse(
+                        &mut plan,
+                        format!(
+                            "ES-DE has no {to} system yet, so the artwork was left in {system}"
+                        ),
+                    );
+                    continue;
+                }
+                None => {
+                    refuse(
+                        &mut plan,
+                        format!(
+                            "the game left ES-DE's ROM folder, so its artwork keeps the old name"
+                        ),
+                    );
+                    continue;
+                }
+            },
         };
+        let new_inside = new_inside.as_path();
         let (Some(old_stem), Some(new_stem)) = (stem(&old_inside), stem(new_inside)) else {
             continue;
         };
         let old_key = old_inside.with_file_name(&old_stem);
         let new_key = new_inside.with_file_name(&new_stem);
-        if old_key == new_key {
+        if old_key == new_key && new_system == system {
             continue;
         }
         if shared
@@ -187,6 +208,10 @@ pub fn plan(
             else {
                 continue;
             };
+            // The same type folder, in the system the game is in now.
+            let type_folder = media_root
+                .join(&new_system)
+                .join(type_folder.file_name().unwrap_or_default());
             let mut name = new_stem.clone();
             if let Some(extension) = file.extension() {
                 name.push(".");
