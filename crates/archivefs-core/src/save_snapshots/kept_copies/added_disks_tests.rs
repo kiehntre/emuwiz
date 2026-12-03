@@ -340,3 +340,90 @@ fn a_disk_whose_name_does_not_group_is_found_only_by_a_dat_and_added_beside_the_
     assert_eq!(world.found(&game, &dat, false).len(), 1);
     assert_eq!(fs::read_to_string(world.trinity("C")).unwrap(), "trinity c");
 }
+
+/// Codex P1 on #696: an add that copied one disk and then failed on the next
+/// takes back what it copied (found as Undo finds an unfinished add), and
+/// says so only when it did.
+#[test]
+fn an_add_that_fails_part_way_takes_back_the_disks_it_had_copied() {
+    let world = World::new();
+    let other = world.dir.path().join("Other Name.d64");
+    fs::write(&other, "other disk").unwrap();
+    let (one, also) = (world.disk(1), other.clone());
+    let dat = move |path: &Path| {
+        if path == one || path == also {
+            vec![matched("Game (1986)")]
+        } else {
+            Vec::new()
+        }
+    };
+    let found = world.found(&world.disk(1), &dat, true);
+    assert_eq!(found.len(), 2, "{found:?}");
+    // The DAT-only disk's folder is taken by a file: its copy fails, after
+    // Disk 3 (named with the game) was copied.
+    // The copy's own folder, which holds each disk's folder.
+    let home = world.played(&world.disk(1))[0]
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf();
+    let digest = game_working_copy::digest_of(&other).unwrap();
+    let blocker = home.join(format!("save-{}", &digest[..24]));
+    fs::write(&blocker, "in the way").unwrap();
+    let refused = add_found_disks_with(
+        &world.folders,
+        &world.disk(1),
+        C64,
+        &[world.disk(3), other.clone()],
+        &dat,
+        true,
+        NO_HISTORY,
+        &NoEmulator,
+    )
+    .unwrap_err();
+    assert!(refused.contains("The copy is as it was"), "{refused}");
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert!(world.to_undo(&world.disk(1)).is_none(), "settled");
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), "in the way");
+    // Nothing is left half done: the next add works.
+    fs::remove_file(&blocker).unwrap();
+    world.add(NO_DAT, true).unwrap();
+    assert_eq!(world.copies().len(), 3);
+}
+
+/// Codex P2 on #696: an Undo that stopped after removing some of the files
+/// can be done again; the files still there are still checked.
+#[test]
+fn an_undo_that_stopped_part_way_can_be_done_again() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let disk = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path
+        .clone();
+    let others: Vec<PathBuf> = added
+        .files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|path| *path != disk)
+        .collect();
+    // As if the first removal happened and then it stopped.
+    fs::remove_file(&disk).unwrap();
+    // A file still there that changed: refused, nothing removed.
+    if let Some(note) = others.first() {
+        let was = fs::read(note).unwrap();
+        fs::write(note, "changed").unwrap();
+        let refused = undo_added_disks(&world.folders, &added, &NoEmulator).unwrap_err();
+        assert!(refused.contains("Nothing was removed"), "{refused}");
+        assert!(note.exists());
+        fs::write(note, was).unwrap();
+    }
+    let to_undo = world.to_undo(&world.disk(1)).unwrap();
+    undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap();
+    assert!(others.iter().all(|path| !path.exists()), "{others:?}");
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert!(world.to_undo(&world.disk(1)).is_none());
+}

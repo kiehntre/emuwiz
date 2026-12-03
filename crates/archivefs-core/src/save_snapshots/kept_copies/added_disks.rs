@@ -315,7 +315,15 @@ pub(super) fn add_found_disks_with(
             let why = copied
                 .err()
                 .unwrap_or_else(|| "what was made could not be read".into());
-            let taken_back = take_back(&record, false);
+            // What it made is taken back, found the way Undo finds it for an
+            // add that never finished. If that cannot be done safely, the
+            // journal stays unfinished, so Undo on the Saves page still
+            // offers it and no other add starts before.
+            let taken_back = made_by(&record).and_then(|(files, made_folders)| {
+                record.files = files;
+                record.made_folders = made_folders;
+                take_back(&record, false)
+            });
             Err(match taken_back {
                 Ok(()) => format!("no disk was added: {why}. The copy is as it was"),
                 Err(left) => format!(
@@ -408,20 +416,7 @@ pub fn undo_added_disks(
     }
     let checked = fresh.status == AddedStatus::Added;
     if !checked {
-        // It never finished: what is new since and is one of its disks, or
-        // the note of where a disk was played from, is what it made.
-        let (files, made_folders) = made_since(&fresh)?;
-        let digests: Vec<&String> = fresh.disks.iter().map(|(_, digest)| digest).collect();
-        let theirs = |file: &AddedFile| {
-            digests.contains(&&file.sha256) || game_working_copy::is_note(&file.path)
-        };
-        if let Some(other) = files.iter().find(|file| !theirs(file)) {
-            return Err(format!(
-                "{} is new in the copy and is not a disk that was being added. Nothing was \
-                 removed",
-                other.path.display()
-            ));
-        }
+        let (files, made_folders) = made_by(&fresh)?;
         fresh.files = files;
         fresh.made_folders = made_folders;
     }
@@ -429,11 +424,32 @@ pub fn undo_added_disks(
     Ok(fresh.names())
 }
 
+/// What an add that did not finish made: what is new in its copy since it
+/// started and is one of its disks, or the note of where a disk was played
+/// from. Anything else new refuses: it is not known to be the add's.
+fn made_by(added: &AddedDisks) -> Result<(Vec<AddedFile>, Vec<PathBuf>), String> {
+    let (files, made_folders) = made_since(added)?;
+    let digests: Vec<&String> = added.disks.iter().map(|(_, digest)| digest).collect();
+    let theirs = |file: &AddedFile| {
+        digests.contains(&&file.sha256) || game_working_copy::is_note(&file.path)
+    };
+    if let Some(other) = files.iter().find(|file| !theirs(file)) {
+        return Err(format!(
+            "{} is new in the copy and is not a disk that was being added. Nothing was removed",
+            other.path.display()
+        ));
+    }
+    Ok((files, made_folders))
+}
+
 /// Removes what `added` made, after checking every file first; then marks it
 /// undone. `checked`: each file must still be the one made (inode and
-/// content), not only the same content.
+/// content), not only the same content. A file already gone counts as taken
+/// back, so an Undo that stopped part way (a crash, a later file that could
+/// not be removed) can be done again; every file still there is checked.
 fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
-    for file in &added.files {
+    let gone = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    for file in added.files.iter().filter(|file| !gone(&file.path)) {
         let about = std::fs::symlink_metadata(&file.path).map_err(|e| {
             format!(
                 "{} cannot be checked ({e}). Nothing was removed",
@@ -453,8 +469,12 @@ fn take_back(added: &AddedDisks, checked: bool) -> Result<(), String> {
         }
     }
     for file in &added.files {
-        std::fs::remove_file(&file.path)
-            .map_err(|e| format!("{} could not be removed: {e}", file.path.display()))?;
+        match std::fs::remove_file(&file.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{} could not be removed: {e}", file.path.display()));
+            }
+            _ => {}
+        }
     }
     let mut made = added.made_folders.clone();
     made.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
