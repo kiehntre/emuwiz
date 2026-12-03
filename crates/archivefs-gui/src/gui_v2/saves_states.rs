@@ -444,7 +444,16 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .map(|record| super::card_restore::card_location(record, &inventory.records))
         .collect();
     let records: Vec<PersistentStateRecord> = records.into_iter().cloned().collect();
-    let inventory_warnings = inventory.warnings.clone();
+    let (cheat_notices, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    // A Play with cheats session whose tracking could not be verified stays
+    // in view, above the list, for as long as its receipt exists: its saves
+    // are neither labelled made with cheats nor treated as cheat-free.
+    if !cheat_notices.is_empty() {
+        ui.colored_label(theme::warning(ui), CHEAT_TRACKING_NOTICE);
+        for notice in &cheat_notices {
+            ui.label(notice);
+        }
+    }
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -498,6 +507,18 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
         });
     }
+}
+
+pub(super) const CHEAT_TRACKING_NOTICE: &str = "Cheat-save tracking could not be verified for a Play with cheats session. Saves it wrote are not marked as made with cheats, and are not treated as cheat-free either; they stay playable and their backups are kept.";
+
+/// Inventory warnings split into Play with cheats sessions whose tracking
+/// could not be verified (shown in view) and everything else (save locations
+/// that could not be fully checked, shown under the details).
+pub(super) fn split_cheat_tracking(warnings: &[String]) -> (Vec<String>, Vec<String>) {
+    warnings
+        .iter()
+        .cloned()
+        .partition(|w| w.contains(archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED))
 }
 
 /// A serial-matched card save is shown, never acted on from the game page.
@@ -1005,6 +1026,25 @@ mod tests {
     /// card's "Advanced details" header resolves to the *same* persisted
     /// open/closed id and one record's toggle bleeds into every other
     /// record's card, appearing as a flash when the list repaints.
+    #[test]
+    fn a_cheat_session_whose_tracking_failed_is_shown_in_view_not_as_a_location_warning() {
+        // Owner 2026-12-03: when the closing check fails, the Saves page keeps a
+        // visible notice explaining why; it is not folded into the details as if
+        // a save folder could not be read.
+        let failed = format!(
+            "SRAM session b208895d: {}Incomplete observed cartridge lifecycle",
+            archivefs_core::sram_provenance::CHEAT_TRACKING_UNVERIFIED
+        );
+        let location = "Cannot read /saves/elsewhere".to_string();
+        let (notices, others) = super::split_cheat_tracking(&[failed.clone(), location.clone()]);
+        assert_eq!(notices, vec![failed]);
+        assert_eq!(others, vec![location]);
+        assert!(super::split_cheat_tracking(&[]).0.is_empty());
+        // The notice never calls the saves cheat-free or made with cheats.
+        assert!(super::CHEAT_TRACKING_NOTICE.contains("not marked as made with cheats"));
+        assert!(super::CHEAT_TRACKING_NOTICE.contains("not treated as cheat-free"));
+    }
+
     #[test]
     fn witnessed_sram_joins_exact_content_path_and_never_grants_state_ownership() {
         use archivefs_core::sram_provenance::*;
