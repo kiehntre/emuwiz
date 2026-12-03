@@ -900,6 +900,37 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
     // Saved beside the version choices, and only there.
     let saved = preferences::load_at(&settings).unwrap();
     assert_eq!(saved.systems.groups.len(), 1);
+
+    // Ungroup, then Undo, from the game's panel.
+    let id = saved.systems.groups[0].id.clone();
+    app.one_per_game
+        .change_systems(super::systems::Change::Ungroup(id.clone()), &context);
+    settle(&mut app);
+    assert!(rows(&mut app, &context).contains(&7), "apart again");
+    let game = app.library.game(7).unwrap().clone();
+    let output = context.run(egui::RawInput::default(), |context| {
+        #[allow(deprecated)]
+        egui::CentralPanel::default().show(context, |ui| app.editions_panel(ui, &game));
+    });
+    let shapes = text(&output).join("\n");
+    assert!(
+        shapes.contains("Kept apart by you"),
+        "the panel says so: {shapes}"
+    );
+    let separation = app.one_per_game.systems().unwrap().view.separated[0]
+        .id
+        .clone();
+    app.one_per_game
+        .change_systems(super::systems::Change::UndoSeparation(separation), &context);
+    settle(&mut app);
+    assert!(
+        !rows(&mut app, &context).contains(&7),
+        "grouped again by Undo"
+    );
+    assert_eq!(
+        preferences::load_at(&settings).unwrap().systems.groups[0].id,
+        id
+    );
 }
 
 fn built_index(app: &App) -> EditionIndex {

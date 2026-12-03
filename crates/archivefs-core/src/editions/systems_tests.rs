@@ -448,3 +448,154 @@ fn a_system_is_in_one_group_only() {
     assert!(error.contains("already in a group"), "{error}");
     assert_eq!(saved(&path).groups.len(), 1);
 }
+
+/// Ungroup and "Not this game" are reversible: Undo puts back exactly what
+/// was there, "Suggest again" only forgets the decision, and until either
+/// the games stay apart through refreshes and restarts.
+#[test]
+fn ungrouping_and_not_this_game_can_be_undone_or_suggested_again() {
+    let (_dir, path) = prefs();
+    let lib = Library::new(&[
+        (1, "SNES", "Mario Kart", true),
+        (2, "N64", "Mario Kart", true),
+        (3, "Game Boy Advance", "Mario Kart", true),
+        (4, "PlayStation", "Ridge Racer", true),
+        (5, "PSP", "Ridge Racer", true),
+    ])
+    .romm(1, "7", HASH, None)
+    .romm(2, "7", HASH, None)
+    .romm(3, "7", HASH, None)
+    .romm(4, "8", HASH, None)
+    .romm(5, "8", HASH, None);
+    let view = lib.view(&Decisions::default());
+    let groups: Vec<NewGroup> = view.suggestions.iter().map(|s| lib.new_group(s)).collect();
+    confirm_at(&path, &groups, false).unwrap();
+    let confirmed = saved(&path).groups;
+    let kart = confirmed
+        .iter()
+        .find(|g| g.igdb.as_deref() == Some("7"))
+        .unwrap()
+        .clone();
+    let ridge = confirmed
+        .iter()
+        .find(|g| g.igdb.as_deref() == Some("8"))
+        .unwrap()
+        .clone();
+    set_preferred_at(&path, &ridge.id, Some("PSP")).unwrap();
+    let ridge = saved(&path)
+        .groups
+        .into_iter()
+        .find(|g| g.id == ridge.id)
+        .unwrap();
+    let gba = kart
+        .members
+        .iter()
+        .find(|m| m.platform == "Game Boy Advance")
+        .unwrap()
+        .clone();
+    remove_member_at(&path, &kart.id, &gba).unwrap();
+    ungroup_at(&path, &ridge.id).unwrap();
+
+    // Apart, and said so, after a restart (read again from the file).
+    let view = lib.view(&saved(&path));
+    assert!(view.suggestions.is_empty());
+    assert_eq!(view.separated.len(), 2);
+    let separated_ridge = view
+        .separated
+        .iter()
+        .find(|s| s.igdb == "8")
+        .unwrap()
+        .clone();
+    let separated_gba = view
+        .separated
+        .iter()
+        .find(|s| s.igdb == "7")
+        .unwrap()
+        .clone();
+    assert!(separated_ridge.can_undo && separated_gba.can_undo);
+    assert_eq!(separated_ridge.platforms, ["PSP", "PlayStation"]);
+    assert_eq!(separated_gba.entries, [lib.entry(3)]);
+
+    // Undo: exactly as it was, preferred system and all.
+    undo_separation_at(&path, &separated_ridge.id).unwrap();
+    let back = saved(&path);
+    assert_eq!(back.groups.iter().find(|g| g.id == ridge.id), Some(&ridge));
+    undo_separation_at(&path, &separated_gba.id).unwrap();
+    let back = saved(&path);
+    assert_eq!(
+        back.groups
+            .iter()
+            .find(|g| g.id == kart.id)
+            .unwrap()
+            .members
+            .len(),
+        3
+    );
+    assert!(back.rejections.is_empty());
+    assert!(
+        undo_separation_at(&path, &separated_gba.id).is_err(),
+        "once only"
+    );
+
+    // Suggest again: nothing is grouped, the suggestion simply returns.
+    ungroup_at(&path, &ridge.id).unwrap();
+    let id = lib.view(&saved(&path)).separated[0].id.clone();
+    suggest_again_at(&path, &id, "8").unwrap();
+    let view = lib.view(&saved(&path));
+    assert_eq!(view.groups.len(), 1, "only Mario Kart is grouped");
+    assert_eq!(view.suggestions.len(), 1);
+    assert_eq!(view.suggestions[0].igdb, "8");
+}
+
+/// Undo never puts a system in two groups: if it was grouped again since,
+/// Undo says so and changes nothing.
+#[test]
+fn undo_refuses_a_system_that_is_in_another_group_now() {
+    let (_dir, path) = prefs();
+    let lib = Library::new(&[(1, "NES", "Contra", true), (2, "Arcade", "Contra", true)])
+        .romm(1, "10", HASH, None)
+        .romm(2, "10", HASH, None);
+    let view = lib.view(&Decisions::default());
+    let group = lib.new_group(&view.suggestions[0]);
+    confirm_at(&path, std::slice::from_ref(&group), false).unwrap();
+    let id = saved(&path).groups[0].id.clone();
+    ungroup_at(&path, &id).unwrap();
+    let separation = lib.view(&saved(&path)).separated[0].id.clone();
+    // Grouped again by hand in the meantime.
+    confirm_at(
+        &path,
+        &[NewGroup {
+            tier: Tier::Manual,
+            ..group
+        }],
+        false,
+    )
+    .unwrap();
+    let before = saved(&path);
+    let error = undo_separation_at(&path, &separation).unwrap_err();
+    assert!(error.contains("another group"), "{error}");
+    assert_eq!(saved(&path), before);
+}
+
+/// A decision an older EmuWiz saved (no id, nothing to restore) can still be
+/// forgotten, so its games can be suggested again.
+#[test]
+fn an_older_decision_can_be_forgotten_to_suggest_again() {
+    let (_dir, path) = prefs();
+    std::fs::write(
+        &path,
+        r#"{"format":"emuwiz-edition-preferences","version":1,
+            "system_groups":{"rejections":[{"igdb":"10","created_at":"x"}]}}"#,
+    )
+    .unwrap();
+    let lib = Library::new(&[(1, "NES", "Contra", true), (2, "Arcade", "Contra", true)])
+        .romm(1, "10", HASH, None)
+        .romm(2, "10", HASH, None);
+    let view = lib.view(&saved(&path));
+    assert!(view.suggestions.is_empty());
+    assert_eq!(view.separated.len(), 1);
+    assert!(!view.separated[0].can_undo);
+    assert_eq!(view.separated[0].entries.len(), 2);
+    suggest_again_at(&path, "", "10").unwrap();
+    assert_eq!(lib.view(&saved(&path)).suggestions.len(), 1);
+}

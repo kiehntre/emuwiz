@@ -273,16 +273,37 @@ pub struct SavedGroup {
     pub other: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Something the person said is not one game: never suggested again.
+/// Games the person separated (Ungroup) or a system they said is not this
+/// game. Not suggested again while it is saved; never automatic, and
+/// reversible: Undo puts the group back as it was, "Suggest again" only
+/// forgets the decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejection {
+    /// Empty in files from before decisions could be undone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub igdb: String,
+    /// Other IGDB ids the separated group's members had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_igdbs: Vec<String>,
     /// Empty: no group for this IGDB id. Otherwise only these members are
     /// kept out of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberRef>,
+    /// The group as it was before, so Undo restores it exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<SavedGroup>,
+    /// For a system taken out of a group that still exists: that group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_group: Option<String>,
     #[serde(default)]
     pub created_at: String,
+}
+
+impl Rejection {
+    fn names(&self, igdb: &str) -> bool {
+        self.igdb == igdb || self.other_igdbs.iter().any(|other| other == igdb)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +323,24 @@ pub struct SystemsView {
     pub blocked: Vec<Blocked>,
     /// Saved choices that could not be applied, and why.
     pub problems: Vec<String>,
+    /// What the person separated, newest first, for Undo or Suggest again.
+    pub separated: Vec<Separated>,
     by_entry: HashMap<Entry, usize>,
+}
+
+/// An Ungroup or "Not this game" as it applies now.
+#[derive(Debug, Clone)]
+pub struct Separated {
+    /// The saved decision's id; empty for an older EmuWiz's decision.
+    pub id: String,
+    pub igdb: String,
+    pub title: String,
+    pub platforms: Vec<String>,
+    /// The library entries it keeps apart now.
+    pub entries: Vec<Entry>,
+    /// Undo can put the group back (else only Suggest again).
+    pub can_undo: bool,
+    pub created_at: String,
 }
 
 impl SystemsView {
@@ -459,7 +497,7 @@ fn rejected(
     all: &BTreeMap<Entry, Facts>,
 ) -> bool {
     rejections.iter().any(|rejection| {
-        rejection.igdb == igdb
+        rejection.names(igdb)
             && (rejection.members.is_empty()
                 || rejection
                     .members
@@ -722,6 +760,44 @@ pub fn build(
     }
     view.suggestions
         .sort_by(|a, b| a.tier.cmp(&b.tier).then(a.title.cmp(&b.title)));
+    for rejection in decisions.rejections.iter().rev() {
+        let members: Vec<&MemberRef> = match &rejection.group {
+            Some(group) => group.members.iter().collect(),
+            None => rejection.members.iter().collect(),
+        };
+        let entries: Vec<Entry> = if members.is_empty() {
+            // An older decision about a whole IGDB id: every entry with it.
+            all.iter()
+                .filter(|(_, f)| f.igdbs.iter().any(|igdb| rejection.names(igdb)))
+                .map(|(entry, _)| *entry)
+                .collect()
+        } else {
+            members.iter().filter_map(|m| resolve(m, &all)).collect()
+        };
+        let title = rejection
+            .group
+            .as_ref()
+            .map(|g| g.title.clone())
+            .or_else(|| members.first().map(|m| m.title.clone()))
+            .or_else(|| entries.first().map(|e| all[e].title.clone()))
+            .unwrap_or_else(|| format!("IGDB game {}", rejection.igdb));
+        let mut platforms: Vec<String> = members.iter().map(|m| m.platform.clone()).collect();
+        if platforms.is_empty() {
+            platforms = entries.iter().map(|e| all[e].platform.clone()).collect();
+        }
+        platforms.sort();
+        platforms.dedup();
+        view.separated.push(Separated {
+            id: rejection.id.clone(),
+            igdb: rejection.igdb.clone(),
+            title,
+            platforms,
+            entries,
+            can_undo: !rejection.id.is_empty()
+                && (rejection.group.is_some() || rejection.from_group.is_some()),
+            created_at: rejection.created_at.clone(),
+        });
+    }
     view
 }
 
@@ -894,65 +970,159 @@ pub fn confirm_at(
     })
 }
 
-/// Ungroups a game: its systems show separately again, and RomM's id for it
-/// is never suggested as one game again.
+/// Ungroups a game: its systems show separately again, and are not
+/// suggested as one game again until the person undoes it or asks for
+/// suggestions again ([`undo_separation_at`], [`suggest_again_at`]).
 pub fn ungroup_at(path: &Path, group: &str) -> Result<super::preferences::Saved, String> {
-    super::preferences::change_systems_at(path, |decisions, _| {
+    super::preferences::change_systems_at(path, |decisions, generation| {
         let removed = find_group(decisions, group)?.clone();
         decisions.groups.retain(|saved| saved.id != group);
-        let igdbs: BTreeSet<String> = removed
+        let mut igdbs: Vec<String> = removed
             .igdb
             .iter()
             .cloned()
             .chain(removed.members.iter().filter_map(|m| m.igdb.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
-        for igdb in igdbs {
-            if !decisions
-                .rejections
-                .iter()
-                .any(|r| r.igdb == igdb && r.members.is_empty())
-            {
-                decisions.rejections.push(Rejection {
-                    igdb,
-                    members: Vec::new(),
-                    created_at: crate::database::now_utc_string(),
-                });
-            }
+        if let Some(first) = removed.igdb.clone() {
+            igdbs.retain(|igdb| *igdb != first);
+            igdbs.insert(0, first);
         }
+        let Some((igdb, others)) = igdbs.split_first() else {
+            // A group without an id is never suggested again by itself.
+            return Ok(());
+        };
+        decisions.rejections.push(Rejection {
+            id: format!("separated-{generation}"),
+            igdb: igdb.clone(),
+            other_igdbs: others.to_vec(),
+            members: Vec::new(),
+            group: Some(removed),
+            from_group: None,
+            created_at: crate::database::now_utc_string(),
+        });
         Ok(())
     })
 }
 
-/// Takes one system out of a group; it is never suggested for that game
-/// again. A group left with one system is ungrouped.
+/// Takes one system out of a group; it is not suggested for that game again
+/// until the person undoes it or asks for suggestions again. A group left
+/// with one system is ungrouped (and Undo brings it back whole).
 pub fn remove_member_at(
     path: &Path,
     group: &str,
     member: &MemberRef,
 ) -> Result<super::preferences::Saved, String> {
-    super::preferences::change_systems_at(path, |decisions, _| {
+    super::preferences::change_systems_at(path, |decisions, generation| {
         let saved = find_group(decisions, group)?;
-        let before = saved.members.len();
+        let before = saved.clone();
         saved.members.retain(|m| !same_member(m, member));
-        if saved.members.len() == before {
+        if saved.members.len() == before.members.len() {
             return Err(format!(
                 "{} on {} is not in this group.",
                 member.title, member.platform
             ));
         }
         let igdb = saved.igdb.clone().or_else(|| member.igdb.clone());
-        if saved.members.len() < 2 {
+        let dissolved = saved.members.len() < 2;
+        if dissolved {
             decisions.groups.retain(|g| g.id != group);
         }
         if let Some(igdb) = igdb {
             decisions.rejections.push(Rejection {
+                id: format!("separated-{generation}"),
                 igdb,
+                other_igdbs: Vec::new(),
                 members: vec![MemberRef {
                     batch: None,
                     ..member.clone()
                 }],
+                group: dissolved.then_some(before),
+                from_group: (!dissolved).then(|| group.to_string()),
                 created_at: crate::database::now_utc_string(),
             });
+        }
+        Ok(())
+    })
+}
+
+/// Undoes an Ungroup or a "Not this game": the group, or the system in it,
+/// is back as it was, and the decision is forgotten. Refused when one of
+/// its systems has been put in another group since.
+pub fn undo_separation_at(path: &Path, id: &str) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let at = decisions
+            .rejections
+            .iter()
+            .position(|r| !id.is_empty() && r.id == id)
+            .ok_or("This decision is no longer saved; it may have been undone already.")?;
+        let rejection = decisions.rejections[at].clone();
+        let clash = |decisions: &Decisions, members: &[MemberRef]| {
+            members
+                .iter()
+                .find(|member| {
+                    decisions
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.members)
+                        .any(|saved| same_member(saved, member))
+                })
+                .map(|member| {
+                    format!(
+                        "{} on {} is in another group now.",
+                        member.title, member.platform
+                    )
+                })
+        };
+        match (&rejection.group, &rejection.from_group) {
+            (Some(group), _) => {
+                if decisions.groups.iter().any(|g| g.id == group.id) {
+                    return Err("This group is already back.".into());
+                }
+                if let Some(why) = clash(decisions, &group.members) {
+                    return Err(why);
+                }
+                decisions.groups.push(group.clone());
+            }
+            (None, Some(from)) => {
+                if let Some(why) = clash(decisions, &rejection.members) {
+                    return Err(why);
+                }
+                find_group(decisions, from)?
+                    .members
+                    .extend(rejection.members.iter().cloned());
+            }
+            (None, None) => {
+                return Err(
+                    "This decision was saved by an older EmuWiz; use Suggest again.".into(),
+                );
+            }
+        }
+        decisions.rejections.remove(at);
+        Ok(())
+    })
+}
+
+/// Forgets an Ungroup or a "Not this game" without grouping anything: the
+/// games can be suggested as one game again. `id` empty forgets the
+/// decisions an older EmuWiz saved for this IGDB id.
+pub fn suggest_again_at(
+    path: &Path,
+    id: &str,
+    igdb: &str,
+) -> Result<super::preferences::Saved, String> {
+    super::preferences::change_systems_at(path, |decisions, _| {
+        let before = decisions.rejections.len();
+        decisions.rejections.retain(|r| {
+            if id.is_empty() {
+                !(r.id.is_empty() && r.names(igdb))
+            } else {
+                r.id != id
+            }
+        });
+        if decisions.rejections.len() == before {
+            return Err("This decision is no longer saved.".into());
         }
         Ok(())
     })

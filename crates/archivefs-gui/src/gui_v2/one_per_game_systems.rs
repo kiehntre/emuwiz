@@ -178,6 +178,10 @@ pub(super) enum Change {
     Undo(String),
     Preferred(String, Option<String>),
     Order(Vec<String>),
+    /// Undo an Ungroup or "Not this game".
+    UndoSeparation(String),
+    /// Forget one (decision id, IGDB id): suggestions may come back.
+    SuggestAgain(String, String),
 }
 
 impl State {
@@ -207,6 +211,8 @@ impl State {
                     systems::set_preferred_at(&path, &group, platform.as_deref())
                 }
                 Change::Order(order) => systems::set_system_order_at(&path, &order),
+                Change::UndoSeparation(id) => systems::undo_separation_at(&path, &id),
+                Change::SuggestAgain(id, igdb) => systems::suggest_again_at(&path, &id, &igdb),
             });
             let outcome = saved.map(|saved: Saved| {
                 let view = systems::build(&index, &current.files, &current.romm, &saved.systems);
@@ -349,7 +355,7 @@ impl App {
                         }
                         if ui
                             .add_enabled(idle, egui::Button::new("Not this game"))
-                            .on_hover_text("Take this system out of the group; it is not suggested for this game again")
+                            .on_hover_text("Take this system out of the group. It is not suggested for this game again until you undo it")
                             .clicked()
                             && let Some(saved) = systems::member_to_saved(
                                 member.entry,
@@ -378,10 +384,43 @@ impl App {
                     }
                     if ui
                         .add_enabled(idle, egui::Button::new("Ungroup"))
-                        .on_hover_text("Show each system separately again; not suggested again")
+                        .on_hover_text("Show each system separately again. Not suggested again until you undo it")
                         .clicked()
                     {
                         change = Some(Change::Ungroup(group.saved.id.clone()));
+                    }
+                });
+                ui.separator();
+            } else if let Some(separated) = current
+                .view
+                .separated
+                .iter()
+                .find(|s| s.entries.contains(&entry))
+            {
+                ui.label(RichText::new("Kept apart by you").strong());
+                ui.small(format!(
+                    "You separated {} ({}). It stays apart through scans and restarts until you change it.",
+                    separated.title,
+                    separated.platforms.join(", ")
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if separated.can_undo
+                        && ui
+                            .add_enabled(idle, egui::Button::new("Undo"))
+                            .on_hover_text("Put the group back as it was")
+                            .clicked()
+                    {
+                        change = Some(Change::UndoSeparation(separated.id.clone()));
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Suggest again"))
+                        .on_hover_text("Forget this decision; nothing is grouped until you confirm")
+                        .clicked()
+                    {
+                        change = Some(Change::SuggestAgain(
+                            separated.id.clone(),
+                            separated.igdb.clone(),
+                        ));
                     }
                 });
                 ui.separator();
@@ -557,6 +596,43 @@ impl App {
                 if let Some((from, to)) = moved {
                     order.swap(from, to);
                     change = Some(Change::Order(order));
+                }
+                if !view.separated.is_empty() {
+                    ui.separator();
+                    egui::CollapsingHeader::new(format!(
+                        "Kept apart by you ({})",
+                        thousands(view.separated.len())
+                    ))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("v2_systems_separated")
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                for separated in &view.separated {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small(format!(
+                                            "{} ({})",
+                                            separated.title,
+                                            separated.platforms.join(", ")
+                                        ));
+                                        if separated.can_undo
+                                            && ui.add_enabled(idle, egui::Button::new("Undo").small()).clicked()
+                                        {
+                                            change = Some(Change::UndoSeparation(separated.id.clone()));
+                                        }
+                                        if ui
+                                            .add_enabled(idle, egui::Button::new("Suggest again").small())
+                                            .clicked()
+                                        {
+                                            change = Some(Change::SuggestAgain(
+                                                separated.id.clone(),
+                                                separated.igdb.clone(),
+                                            ));
+                                        }
+                                    });
+                                }
+                            });
+                    });
                 }
                 if !view.blocked.is_empty() {
                     ui.separator();
