@@ -535,6 +535,7 @@ impl App {
         self.collection_dialogs(ui.ctx());
         self.surprise_me_window(ui.ctx());
         self.edition_counts_window(ui.ctx());
+        self.systems_review_window(ui.ctx());
     }
 
     /// The view choices as one button, for a short window.

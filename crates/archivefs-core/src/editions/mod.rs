@@ -21,6 +21,7 @@ pub mod arcade;
 pub mod load;
 mod names;
 pub mod preferences;
+pub mod systems;
 pub mod tokens;
 
 #[cfg(test)]
