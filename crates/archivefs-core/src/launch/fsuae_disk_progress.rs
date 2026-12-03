@@ -242,6 +242,16 @@ fn take_in(states_root: &Path, game_key: &str) -> Result<Vec<ProgressConflict>, 
         if entry.conflict.is_some() {
             continue;
         }
+        // An earlier take-in that wrote the canonical copy but stopped before
+        // `sync.json` was saved: adopt the copy it wrote, so no version is
+        // handed the older progress as if it were current.
+        if let Some((c, _)) = &canonical
+            && entry.canonical.as_ref() != Some(c)
+            && interrupted_take_in(&folder, &name, entry, c, &versions)
+        {
+            entry.canonical = Some(c.clone());
+            changed_anything = true;
+        }
         // Progress a version made since it last agreed with the canonical copy.
         let mut made: Vec<(String, String, Vec<u8>)> = Vec::new();
         for (version, path) in &versions {
@@ -318,6 +328,14 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
         let Some(sha) = entry.canonical.clone() else {
             continue;
         };
+        // Checked before anything else: a version that already holds the
+        // recorded digest must not start while EmuWiz's copy disagrees.
+        let Some((_, bytes)) = read_overlay(&folder.join(name)).filter(|(c, _)| *c == sha) else {
+            return Err(format!(
+                "EmuWiz's copy of the disk progress for {name} does not match its record (changed outside EmuWiz, or an earlier save was interrupted); nothing was changed. The copy is at {}.",
+                folder.join(name).display()
+            ));
+        };
         let target = here.join(name);
         let current = read_overlay(&target);
         if current.as_ref().is_some_and(|(c, _)| *c == sha) {
@@ -327,11 +345,6 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
             }
             continue;
         }
-        let Some((_, bytes)) = read_overlay(&folder.join(name)).filter(|(c, _)| *c == sha) else {
-            return Err(format!(
-                "EmuWiz's copy of the disk progress for {name} changed outside EmuWiz; nothing was changed."
-            ));
-        };
         create_private_folder(&here)?;
         match current {
             Some((old, old_bytes)) => {
@@ -349,6 +362,29 @@ fn put_out(states_root: &Path, build: &FsUaeBuild, game_key: &str) -> Result<(),
         write_record(&folder, &record)?;
     }
     Ok(())
+}
+
+/// The canonical copy differs from its record only because EmuWiz wrote it
+/// and stopped before saving `sync.json`: the copy it replaced was kept first
+/// and verifies (or there was none), and the new copy came from a version
+/// folder that still holds it, in a format EmuWiz writes. Anything else is
+/// left for [`put_out`] to refuse.
+fn interrupted_take_in(
+    folder: &Path,
+    name: &str,
+    entry: &DiskRecord,
+    written: &str,
+    versions: &[(String, PathBuf)],
+) -> bool {
+    let replaced_was_kept = entry
+        .canonical
+        .as_ref()
+        .is_none_or(|old| kept_copy_verifies(&kept_path(folder, name, old), old));
+    let from_a_version = versions.iter().any(|(_, path)| {
+        read_overlay(&path.join(name))
+            .is_some_and(|(sha, bytes)| sha == written && known_format(&bytes))
+    });
+    replaced_was_kept && from_a_version
 }
 
 fn conflicts_in(record: &Record) -> Vec<ProgressConflict> {

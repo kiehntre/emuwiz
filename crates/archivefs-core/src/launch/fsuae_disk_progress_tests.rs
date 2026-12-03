@@ -317,3 +317,56 @@ fn a_good_backup_is_never_set_aside() {
     assert!(set_aside_damaged_backup(&lab.root, KEY, &name).is_err());
     assert!(kept.path().is_file(), "left where it was");
 }
+
+/// Codex review on #714 (batch #721): EmuWiz stopped after writing the
+/// canonical copy but before saving `sync.json`. The next launch adopts the
+/// copy it wrote instead of handing an older version its old progress.
+#[test]
+fn a_take_in_interrupted_before_its_record_is_saved_is_finished_next_launch() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    lab.launch("3.2.0").unwrap();
+    lab.play("3.2.0", "level 5");
+    let record = progress_folder(&lab.root, KEY).join(RECORD);
+    let before = std::fs::read(&record).unwrap();
+    save_after_exit(&lab.root, KEY).unwrap();
+    // The interruption: the canonical copy is written, sync.json is not.
+    std::fs::write(&record, &before).unwrap();
+    assert_eq!(
+        std::fs::read(progress_folder(&lab.root, KEY).join(DISK)).unwrap(),
+        overlay("level 5")
+    );
+
+    lab.launch("3.1.66").unwrap();
+    assert_eq!(
+        lab.on_disk("3.1.66"),
+        overlay("level 5"),
+        "not the older progress"
+    );
+    lab.launch("3.2.0").unwrap();
+    assert_eq!(lab.on_disk("3.2.0"), overlay("level 5"));
+    assert!(conflicts(&lab.root, KEY).is_empty());
+}
+
+/// A canonical copy that differs from its record without an interrupted
+/// take-in to explain it stops every launch, even of a version that already
+/// holds the recorded progress.
+#[test]
+fn a_canonical_copy_changed_outside_emuwiz_stops_every_launch() {
+    let lab = Lab::new();
+    lab.launch("3.1.66").unwrap();
+    lab.play("3.1.66", "level 2");
+    save_after_exit(&lab.root, KEY).unwrap();
+    let canonical = progress_folder(&lab.root, KEY).join(DISK);
+    std::fs::write(&canonical, overlay("edited elsewhere")).unwrap();
+
+    let error = lab.launch("3.1.66").unwrap_err();
+    assert!(error.contains("does not match its record"), "{error}");
+    assert_eq!(lab.on_disk("3.1.66"), overlay("level 2"), "left as it was");
+    assert_eq!(
+        std::fs::read(&canonical).unwrap(),
+        overlay("edited elsewhere")
+    );
+}
