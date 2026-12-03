@@ -34,6 +34,18 @@ pub(super) struct Systems {
     pub note: Option<String>,
 }
 
+impl Systems {
+    /// The same evidence, worked out again for a changed index (a version
+    /// chosen) or changed decisions.
+    pub(super) fn rebuilt(self, index: &EditionIndex, decisions: &systems::Decisions) -> Self {
+        let view = systems::build(index, &self.files, &self.romm, decisions);
+        Self {
+            view: Arc::new(view),
+            ..self
+        }
+    }
+}
+
 /// Reads RomM's import from disk (no network) and works out the groups.
 pub(super) fn load(
     library: &Library,
@@ -218,11 +230,7 @@ impl State {
                 Change::SuggestAgain(id, igdb) => systems::suggest_again_at(&path, &id, &igdb),
             });
             let outcome = saved.map(|saved: Saved| {
-                let view = systems::build(&index, &current.files, &current.romm, &saved.systems);
-                let updated = Systems {
-                    view: Arc::new(view),
-                    ..current
-                };
+                let updated = current.rebuilt(&index, &saved.systems);
                 (saved, updated)
             });
             let _ = sender.send(Outcome::SystemsSaved(Box::new(outcome)));

@@ -599,3 +599,76 @@ fn an_older_decision_can_be_forgotten_to_suggest_again() {
     suggest_again_at(&path, "", "10").unwrap();
     assert_eq!(lib.view(&saved(&path)).suggestions.len(), 1);
 }
+
+/// A RomM conflict on any file of a member blocks the suggestion, also when
+/// that record carries no IGDB id (one system's game with two files: one
+/// record names the game, the other conflicts and names nothing).
+#[test]
+fn a_conflict_without_an_igdb_id_still_blocks_the_member() {
+    let mut lib = Library::new(&[
+        (1, "SNES", "Zed (Europe)", true),
+        (2, "SNES", "Zed (USA)", true),
+        (3, "Game Boy Advance", "Zed", true),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(3, "50", HASH, None);
+    // A catalogue makes the two SNES files one game.
+    let verified = |id: i64, name: &str| {
+        let mut file = input(id, "SNES", name);
+        file.verified = vec![crate::editions::VerifiedEntry {
+            source_id: "c".into(),
+            game_name: name.into(),
+            rom_name: Some(format!("{name}.bin")),
+            sha1: Some(format!("{id:040x}")),
+        }];
+        file
+    };
+    let entry = |name: &str, parent: Option<&str>| crate::dat::model::DatGameEntry {
+        name: name.into(),
+        clone_of: parent.map(str::to_string),
+        roms: vec![crate::dat::model::DatRomEntry {
+            name: format!("{name}.bin"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let evidence = Evidence {
+        catalogues: [(
+            "c".to_string(),
+            crate::editions::Catalogue::from_games(
+                "C".into(),
+                &[
+                    entry("Zed (Europe)", None),
+                    entry("Zed (USA)", Some("Zed (Europe)")),
+                ],
+            ),
+        )]
+        .into_iter()
+        .collect(),
+        ..Evidence::default()
+    };
+    let inputs = [
+        verified(1, "Zed (Europe)"),
+        verified(2, "Zed (USA)"),
+        input(3, "Game Boy Advance", "Zed"),
+    ];
+    lib.index = build_index(&inputs, &evidence, Options::default(), &[]);
+    assert_eq!(lib.entry(1), lib.entry(2), "one SNES game, two files");
+    lib.romm.insert(
+        2,
+        RommFile {
+            igdb: None,
+            matched: HASH,
+            conflict: true,
+            title: None,
+            release_year: None,
+        },
+    );
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(
+        view.blocked.iter().any(|b| b.reason == CONFLICT),
+        "{:#?}",
+        view.blocked
+    );
+}

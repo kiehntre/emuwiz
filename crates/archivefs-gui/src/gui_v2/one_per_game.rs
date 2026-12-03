@@ -91,9 +91,9 @@ struct Built {
 enum Outcome {
     Built(Box<Result<Built, String>>),
     /// A choice was saved or forgotten, and the index with it applied.
-    Saved(Result<(Saved, Arc<EditionIndex>), String>),
+    Saved(Result<(Saved, Arc<EditionIndex>, Option<systems::Systems>), String>),
     /// A choice for this session, applied.
-    Chosen(Arc<EditionIndex>),
+    Chosen(Arc<EditionIndex>, Option<systems::Systems>),
     /// How games are grouped across systems was saved, and the groups now.
     SystemsSaved(Box<Result<(Saved, systems::Systems), String>>),
 }
@@ -259,16 +259,20 @@ impl State {
                 Err(_) if cancelled => {}
                 Err(error) => self.failed = working.map(|sources| (sources, error)),
             },
-            Outcome::Saved(Ok((saved, index))) => {
+            // The groups are worked out again from the new index, so a
+            // member's row and Open follow the version now shown.
+            Outcome::Saved(Ok((saved, index, systems))) => {
                 if let Some(built) = &mut self.built {
                     built.saved = Ok(saved);
                     built.index = index;
+                    built.systems = systems;
                 }
                 self.message = None;
             }
-            Outcome::Chosen(index) => {
+            Outcome::Chosen(index, systems) => {
                 if let Some(built) = &mut self.built {
                     built.index = index;
+                    built.systems = systems;
                 }
             }
             Outcome::Saved(Err(error)) => {
@@ -295,6 +299,7 @@ impl State {
             return;
         };
         let index = built.index.clone();
+        let current = built.systems.clone();
         let session = self.session.clone();
         let path = self.settings_path();
         let wake = context.clone();
@@ -306,7 +311,8 @@ impl State {
             });
             let outcome = saved.map(|saved| {
                 let index = with_choices(&index, &saved.pins, &session);
-                (saved, index)
+                let systems = current.map(|current| current.rebuilt(&index, &saved.systems));
+                (saved, index, systems)
             });
             let _ = sender.send(Outcome::Saved(outcome));
             wake.request_repaint();
@@ -336,12 +342,20 @@ impl State {
             .as_ref()
             .map(|saved| saved.pins.clone())
             .unwrap_or_default();
+        let decisions = built
+            .saved
+            .as_ref()
+            .map(|saved| saved.systems.clone())
+            .unwrap_or_default();
+        let current = built.systems.clone();
         let index = built.index.clone();
         let session = self.session.clone();
         let wake = context.clone();
         let (sender, receiver) = channel();
         super::backend::spawn_worker(move || {
-            let _ = sender.send(Outcome::Chosen(with_choices(&index, &pins, &session)));
+            let index = with_choices(&index, &pins, &session);
+            let systems = current.map(|current| current.rebuilt(&index, &decisions));
+            let _ = sender.send(Outcome::Chosen(index, systems));
             wake.request_repaint();
         });
         self.job = Some(Job {

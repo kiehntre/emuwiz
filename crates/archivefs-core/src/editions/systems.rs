@@ -439,11 +439,13 @@ fn facts(
         let Some(evidence) = romm.get(&file.id) else {
             continue;
         };
+        // A conflict counts for the whole member, whether or not this record
+        // carries an IGDB id: a known conflict is never suggested around.
+        facts.conflict |= evidence.conflict;
         let Some(igdb) = &evidence.igdb else {
             continue;
         };
         facts.igdbs.insert(igdb.clone());
-        facts.conflict |= evidence.conflict;
         facts.checked |= verified || evidence.matched == RommMatch::HashConfirmed;
         facts.release_year = match (facts.release_year, evidence.release_year) {
             (Some(a), Some(b)) => Some(a.min(b)),
