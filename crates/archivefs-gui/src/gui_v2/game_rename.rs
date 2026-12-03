@@ -316,8 +316,12 @@ impl State {
         let playlists = result.as_ref().ok().and_then(|outcome| {
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let home = (!cfg!(test)).then(follow::home_folder).flatten();
+            let journal = self.journal_dir().ok()?;
             follow::follow_in_home(
                 home.as_deref(),
+                &journal,
+                &[outcome.transaction.transaction_id.as_str()],
+                follow::FollowKind::Follow,
                 &follow::applied_moves(&outcome.transaction),
             )
         });

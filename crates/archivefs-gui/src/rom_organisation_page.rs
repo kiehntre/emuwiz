@@ -1406,6 +1406,9 @@ impl RomOrganisationPageState {
                     let home = (!cfg!(test)).then(follow::home_folder).flatten();
                     follow::follow_in_home(
                         home.as_deref(),
+                        &journal,
+                        &[transaction.transaction_id.as_str()],
+                        follow::FollowKind::Undo,
                         &follow::undone_moves(&before, &transaction),
                     )
                 };

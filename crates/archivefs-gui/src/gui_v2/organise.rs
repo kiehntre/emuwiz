@@ -449,12 +449,14 @@ impl State {
         let mut problems = Vec::new();
         // What this Undo put back, for RetroArch's playlists.
         let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let mut history_ids: Vec<String> = Vec::new();
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         // Folder moves ran last, so they are undone first.
         for mut record in std::mem::take(&mut self.applied_folders).into_iter().rev() {
             match folder_move::undo(&mut record, &journal) {
                 Ok(()) => {
                     restored += 1;
+                    history_ids.push(record.id.clone());
                     if follow::is_back(&record.destination, &record.source) {
                         back.insert(record.destination.clone(), record.source.clone());
                     }
@@ -501,12 +503,20 @@ impl State {
                 Err(error) => problems.push(error),
             }
             back.extend(follow::undone_moves(&before, &transaction));
+            history_ids.push(transaction.transaction_id.clone());
         }
         // Never part of the Undo: a playlist failure is only reported.
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
-        let playlists = follow::follow_in_home(home.as_deref(), &back)
-            .map(|line| format!(" {line}"))
-            .unwrap_or_default();
+        let ids: Vec<&str> = history_ids.iter().map(String::as_str).collect();
+        let playlists = follow::follow_in_home(
+            home.as_deref(),
+            &journal,
+            &ids,
+            follow::FollowKind::Undo,
+            &back,
+        )
+        .map(|line| format!(" {line}"))
+        .unwrap_or_default();
         self.library_changed = true;
         // An Undo that failed part-way leaves a record open: read it again.
         self.pending_folder_moves = None;
@@ -658,6 +668,23 @@ fn apply_plans(
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         report.retroarch = relink::relink_playlists(&relink::playlist_dirs(&home), &moves);
+        // Recorded for History under every transaction and folder move of
+        // this run; never blocks the moves.
+        let ids: Vec<&str> = transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.as_str())
+            .chain(records.iter().map(|record| record.id.as_str()))
+            .collect();
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Some(problem) = follow::record_event(
+            &journal,
+            &ids,
+            follow::FollowKind::Follow,
+            &moves,
+            &report.retroarch,
+        ) {
+            report.failed.push(problem);
+        }
     }
     (report, transactions, records)
 }
