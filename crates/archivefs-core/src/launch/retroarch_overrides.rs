@@ -225,8 +225,12 @@ pub fn discover_retroarch_overrides(
     }
 
     for name in override_names(core_library_name, content_path) {
-        if !is_safe_cheat_name_part(&name) {
-            continue; // cannot name a RetroArch override file; nothing to read
+        // Every name RetroArch could read a file by is looked at, also one
+        // longer than EmuWiz's own cheat file names may be: RetroArch has no
+        // such limit. One that cannot be looked at (too long for the folder,
+        // say) is unverifiable, which refuses cheats; never passed over.
+        if !can_be_file_name(&name) {
+            continue; // RetroArch reads nothing there
         }
         let path = core_dir.join(format!("{name}.cfg"));
         match examine(&path) {
@@ -250,6 +254,13 @@ pub fn discover_retroarch_overrides(
         }
     }
     discovery
+}
+
+/// Whether RetroArch could read an override file named after `name`: any
+/// length (a name too long for the folder is then an error, never skipped),
+/// but not empty, `.`, `..`, or with a `/` or NUL.
+fn can_be_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
 /// The names of the override files RetroArch applies over `retroarch.cfg`
@@ -291,8 +302,8 @@ pub(crate) fn override_layers(
 ) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let mut layers = Vec::new();
     for name in override_names(core_library_name, content_path) {
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-            continue; // cannot be a file's name; RetroArch reads nothing there
+        if !can_be_file_name(&name) {
+            continue; // RetroArch reads nothing there
         }
         let path = core_dir.join(format!("{name}.cfg"));
         let text = examine(&path).map_err(|reason| {
