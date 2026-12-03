@@ -348,6 +348,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
     }
+    // A Play with cheats session whose tracking could not be verified stays
+    // in view, above the list (before the inventory is borrowed), until dismissed: its saves are neither
+    // labelled made with cheats nor treated as cheat-free.
+    cheat_tracking_notices(ui, app, selected_game.as_ref());
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
         return;
     };
@@ -453,10 +457,6 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     // Cheat-tracking failures are shown per game below; the rest are
     // location warnings.
     let (_, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
-    // A Play with cheats session whose tracking could not be verified stays
-    // in view, above the list, until dismissed: its saves are neither
-    // labelled made with cheats nor treated as cheat-free.
-    cheat_tracking_notices(ui, app, selected_game.as_ref());
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
