@@ -599,3 +599,139 @@ fn an_older_decision_can_be_forgotten_to_suggest_again() {
     suggest_again_at(&path, "", "10").unwrap();
     assert_eq!(lib.view(&saved(&path)).suggestions.len(), 1);
 }
+
+/// A RomM conflict on any file of a member blocks the suggestion, also when
+/// that record carries no IGDB id (one system's game with two files: one
+/// record names the game, the other conflicts and names nothing).
+#[test]
+fn a_conflict_without_an_igdb_id_still_blocks_the_member() {
+    let mut lib = Library::new(&[
+        (1, "SNES", "Zed (Europe)", true),
+        (2, "SNES", "Zed (USA)", true),
+        (3, "Game Boy Advance", "Zed", true),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(3, "50", HASH, None);
+    // A catalogue makes the two SNES files one game.
+    let verified = |id: i64, name: &str| {
+        let mut file = input(id, "SNES", name);
+        file.verified = vec![crate::editions::VerifiedEntry {
+            source_id: "c".into(),
+            game_name: name.into(),
+            rom_name: Some(format!("{name}.bin")),
+            sha1: Some(format!("{id:040x}")),
+        }];
+        file
+    };
+    let entry = |name: &str, parent: Option<&str>| crate::dat::model::DatGameEntry {
+        name: name.into(),
+        clone_of: parent.map(str::to_string),
+        roms: vec![crate::dat::model::DatRomEntry {
+            name: format!("{name}.bin"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let evidence = Evidence {
+        catalogues: [(
+            "c".to_string(),
+            crate::editions::Catalogue::from_games(
+                "C".into(),
+                &[
+                    entry("Zed (Europe)", None),
+                    entry("Zed (USA)", Some("Zed (Europe)")),
+                ],
+            ),
+        )]
+        .into_iter()
+        .collect(),
+        ..Evidence::default()
+    };
+    let inputs = [
+        verified(1, "Zed (Europe)"),
+        verified(2, "Zed (USA)"),
+        input(3, "Game Boy Advance", "Zed"),
+    ];
+    lib.index = build_index(&inputs, &evidence, Options::default(), &[]);
+    assert_eq!(lib.entry(1), lib.entry(2), "one SNES game, two files");
+    lib.romm.insert(
+        2,
+        RommFile {
+            igdb: None,
+            matched: HASH,
+            conflict: true,
+            title: None,
+            release_year: None,
+        },
+    );
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(
+        view.blocked.iter().any(|b| b.reason == CONFLICT),
+        "{:#?}",
+        view.blocked
+    );
+}
+
+/// Two unchecked, separate files on one system with one IGDB id cannot be
+/// told apart once saved (no game, no checked content), so they are never
+/// offered; the checked system alone is not a suggestion either.
+#[test]
+fn unchecked_files_sharing_an_id_on_one_system_are_not_suggested() {
+    let lib = Library::new(&[
+        (1, "SNES", "Zed", true),
+        (2, "Game Boy Advance", "Zed Advance", false),
+        (3, "Game Boy Advance", "Zed Advance Deluxe", false),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(2, "50", RommMatch::PathOnly, None)
+    .romm(3, "50", RommMatch::PathOnly, None);
+    let mut lib = lib;
+    unchecked(&mut lib);
+    assert_ne!(lib.entry(2), lib.entry(3), "two separate GBA entries");
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(
+        view.blocked
+            .iter()
+            .any(|b| b.reason == AMBIGUOUS && b.platforms == ["Game Boy Advance"]),
+        "{:#?}",
+        view.blocked
+    );
+
+    // With a third system, the two that can be found again are offered,
+    // and every member of the suggestion resolves to itself once saved.
+    let lib = Library::new(&[
+        (1, "SNES", "Zed", true),
+        (2, "Game Boy Advance", "Zed Advance", false),
+        (3, "Game Boy Advance", "Zed Advance Deluxe", false),
+        (4, "Mega Drive", "Zed", true),
+    ])
+    .romm(1, "50", HASH, None)
+    .romm(2, "50", RommMatch::PathOnly, None)
+    .romm(3, "50", RommMatch::PathOnly, None)
+    .romm(4, "50", HASH, None);
+    let mut lib = lib;
+    unchecked(&mut lib);
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), 1);
+    assert_eq!(
+        platforms(&view.suggestions[0].members),
+        ["Mega Drive", "SNES"]
+    );
+    let (_dir, path) = prefs();
+    confirm_at(&path, &[lib.new_group(&view.suggestions[0])], false).unwrap();
+    let after = lib.view(&saved(&path));
+    assert_eq!(after.groups.len(), 1);
+    assert_eq!(after.groups[0].members.len(), 2);
+    assert_eq!(after.groups[0].absent, 0);
+}
+
+/// As the app gives them: no checked content for an unverified file.
+fn unchecked(lib: &mut Library) {
+    for file in &mut lib.files {
+        if !file.verified {
+            file.content.clear();
+        }
+    }
+}

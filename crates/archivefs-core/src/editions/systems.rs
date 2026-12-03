@@ -218,6 +218,8 @@ pub struct Blocked {
 pub const CONFLICT: &str = "RomM's identification of one of these files conflicts with EmuWiz";
 pub const SAME_TITLE: &str = "Different games with the same title (RomM gives different IGDB ids)";
 pub const SPLIT_ENTRY: &str = "One system's versions of this game carry different IGDB ids";
+pub const AMBIGUOUS: &str =
+    "Several unchecked files on one system carry this IGDB id; check them to group them";
 
 /// What the person decided, as saved.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -439,11 +441,13 @@ fn facts(
         let Some(evidence) = romm.get(&file.id) else {
             continue;
         };
+        // A conflict counts for the whole member, whether or not this record
+        // carries an IGDB id: a known conflict is never suggested around.
+        facts.conflict |= evidence.conflict;
         let Some(igdb) = &evidence.igdb else {
             continue;
         };
         facts.igdbs.insert(igdb.clone());
-        facts.conflict |= evidence.conflict;
         facts.checked |= verified || evidence.matched == RommMatch::HashConfirmed;
         facts.release_year = match (facts.release_year, evidence.release_year) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -675,12 +679,24 @@ pub fn build(
             }
             continue;
         }
-        let fresh: Vec<Entry> = entries
+        let (fresh, ambiguous): (Vec<Entry>, Vec<Entry>) = entries
             .iter()
             .copied()
             .filter(|e| !taken.contains_key(e))
             .filter(|e| !rejected(&decisions.rejections, igdb, *e, &all))
-            .collect();
+            // Only what a saved group can find again: a member known only by
+            // its IGDB id must be the one entry on its system with that id.
+            .partition(|e| resolve(&member_ref(&all[e], Some(igdb), None), &all) == Some(*e));
+        if !ambiguous.is_empty() {
+            let mut platforms: Vec<String> =
+                ambiguous.iter().map(|e| all[e].platform.clone()).collect();
+            platforms.dedup();
+            view.blocked.push(Blocked {
+                title: all[&ambiguous[0]].title.clone(),
+                reason: AMBIGUOUS,
+                platforms,
+            });
+        }
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
         match in_group {
