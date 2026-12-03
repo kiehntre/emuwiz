@@ -859,17 +859,18 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
             )
             .clicked()
             {
-                actions.apply = rfd::FileDialog::new()
+                // The second dialog opens only once a patch was chosen.
+                if let Some(patch) = rfd::FileDialog::new()
                     .set_title("Choose a BPS or xdelta patch for this file")
                     .add_filter("BPS or xdelta patch", &["bps", "xdelta", "vcdiff", "delta"])
                     .pick_file()
-                    .and_then(|patch| {
-                        rfd::FileDialog::new()
-                            .set_title("Save the patched copy as a new file")
-                            .set_file_name(suggested_name(source, "-patched.bin"))
-                            .save_file()
-                            .map(|destination| (patch, destination))
-                    });
+                {
+                    actions.apply = rfd::FileDialog::new()
+                        .set_title("Save the patched copy as a new file")
+                        .set_file_name(suggested_name(source, "-patched.bin"))
+                        .save_file()
+                        .map(|destination| (patch, destination));
+                }
             }
             if action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked()
             {
