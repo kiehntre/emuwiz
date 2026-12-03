@@ -451,3 +451,49 @@ mod preferred {
         assert_eq!(preferred_in(&[]), RommPreferredRecord::None);
     }
 }
+
+#[test]
+fn a_verified_chd_finds_the_romm_record_of_the_same_stored_file() {
+    // RomM hashes a .chd as stored; the view offers a verified CHD's own
+    // file hashes (scope ContainerFile) with the file's size.
+    let records = vec![
+        rom(
+            1,
+            "psx",
+            &[("sha1_hash", SHA1), ("crc_hash", CRC)],
+            1_137_473,
+        ),
+        rom(2, "psx", &[("sha1_hash", OTHER_SHA1)], 1_137_473),
+    ];
+    let index = RommHashIndex::of(&records);
+    let lookup = crate::game_identity_view::LookupHashes {
+        checksums: vec![
+            ("CRC32".to_string(), CRC.to_string()),
+            ("SHA-1".to_string(), SHA1.to_string()),
+        ],
+        size_bytes: Some(1_137_473),
+        scope: crate::game_identity_view::LookupScope::ContainerFile,
+    };
+    let RommHashMatch::One(hit) = index.find(
+        &RommLookupHashes::from_lookup(&lookup),
+        Some(platform("psx")),
+    ) else {
+        panic!("expected one match");
+    };
+    assert_eq!(hit.record.provider_game_id, "1");
+    assert_eq!(hit.agreed_on, HashAlgorithm::Sha1);
+    assert_eq!(hit.platform, RommPlatformAgreement::Agrees);
+    // A CRC32 alone counts only with the same size.
+    let crc_only = crate::game_identity_view::LookupHashes {
+        checksums: vec![("CRC32".to_string(), CRC.to_string())],
+        size_bytes: Some(1),
+        scope: crate::game_identity_view::LookupScope::ContainerFile,
+    };
+    assert!(!matches!(
+        index.find(
+            &RommLookupHashes::from_lookup(&crc_only),
+            Some(platform("psx"))
+        ),
+        RommHashMatch::One(_)
+    ));
+}

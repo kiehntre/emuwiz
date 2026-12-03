@@ -105,6 +105,9 @@ pub enum Target {
     RetroArch,
     /// ES-DE gamelists.
     EsDe,
+    /// ES-DE's downloaded artwork (covers, screenshots, videos, ...):
+    /// `rewritten` holds each file renamed (from, to).
+    EsDeMedia,
 }
 
 /// Which way a playlist change went.
@@ -134,6 +137,17 @@ pub struct PlaylistEvent {
     pub rewritten: Vec<(PathBuf, PathBuf)>,
     /// Each playlist not rewritten, with why.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Recorded before the change was made: `rewritten` lists what was about
+    /// to be done. A planned event with no completed one after it means the
+    /// change may have stopped part-way (each file is at one of its names).
+    #[serde(default)]
+    pub planned: bool,
+    /// See [`RelinkReport::identities`].
+    #[serde(default)]
+    pub identities: Vec<(u64, u64, u64)>,
+    /// See [`RelinkReport::moved_entries`].
+    #[serde(default)]
+    pub moved_entries: Vec<(PathBuf, String)>,
 }
 
 /// Every playlist change made for one History entry (a rename or
@@ -239,6 +253,9 @@ pub fn record_event_for(
         items: report.items,
         rewritten: report.rewritten.clone(),
         skipped: report.skipped.clone(),
+        planned: false,
+        identities: report.identities.clone(),
+        moved_entries: report.moved_entries.clone(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -251,10 +268,46 @@ pub fn record_event_for(
             match target {
                 Target::RetroArch => "RetroArch playlist",
                 Target::EsDe => "ES-DE gamelist",
+                Target::EsDeMedia => "ES-DE artwork",
             },
             failed.join("; ")
         )
     })
+}
+
+/// Records, under each History id, the artwork renames about to be made,
+/// before any is made. `None` when recorded; otherwise why not (then nothing
+/// is renamed).
+pub fn record_planned(
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    planned: &[(PathBuf, PathBuf)],
+    identities: &[(u64, u64, u64)],
+) -> Option<String> {
+    let event = PlaylistEvent {
+        target: Target::EsDeMedia,
+        kind,
+        at_unix: crate::dat::sources::now_unix(),
+        moves: moves
+            .iter()
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect(),
+        retroarch_running: false,
+        items: 0,
+        rewritten: planned.to_vec(),
+        skipped: Vec::new(),
+        planned: true,
+        identities: identities.to_vec(),
+        moved_entries: Vec::new(),
+    };
+    let folder = record_folder(journal_dir);
+    let failed: Vec<String> = history_ids
+        .iter()
+        .filter_map(|id| append_event(&folder, id, &event).err())
+        .collect();
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
 /// Follows `moves` in the playlists in `dirs`, records the outcome under each
@@ -294,7 +347,16 @@ pub fn follow_gamelists_and_record(
     if moves.is_empty() || !es_de_root.join("gamelists").is_dir() {
         return None;
     }
-    let report = es_de::relink_gamelists_with(es_de_root, rom_roots, moves, es_de_running);
+    // An Undo moves an entry back to its old system only if it is still
+    // exactly as it was written there.
+    let expected = (kind == FollowKind::Undo).then(|| recorded_entries(journal_dir, history_ids));
+    let report = es_de::relink_gamelists_checked(
+        es_de_root,
+        rom_roots,
+        moves,
+        es_de_running,
+        expected.as_ref(),
+    );
     let lines: Vec<String> = es_de::summary_line(&report)
         .into_iter()
         .chain(record_event_for(
@@ -307,6 +369,121 @@ pub fn follow_gamelists_and_record(
         ))
         .collect();
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Renames ES-DE's artwork under `media_root` to follow `moves` (games in
+/// `rom_roots`), recording the planned renames under each History id before
+/// any is made and the outcome after. Returns the line for the outcome
+/// message. Nothing is renamed while ES-DE may be open, or when the plan
+/// could not be recorded first.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_media_and_record(
+    media_root: &Path,
+    gamelists: &Path,
+    rom_roots: &[PathBuf],
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_media_follow as media;
+    if moves.is_empty() || !media_root.is_dir() {
+        return None;
+    }
+    // An Undo moves back only the renames recorded for these History
+    // entries, each only if it is still the same file; it never plans
+    // from names.
+    let plan = match kind {
+        FollowKind::Follow => media::plan(media_root, gamelists, rom_roots, moves),
+        FollowKind::Undo => media::undo_plan(&recorded_artwork(journal_dir, history_ids)),
+    };
+    if plan.renames.is_empty() && plan.refused.is_empty() {
+        return None;
+    }
+    let report = if es_de_running {
+        RelinkReport {
+            retroarch_running: true,
+            ..RelinkReport::default()
+        }
+    } else if plan.renames.is_empty() {
+        media::apply(&plan)
+    } else if let Some(why) = record_planned(
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+        &plan.renames,
+        &plan.identities,
+    ) {
+        return Some(format!(
+            "ES-DE artwork was not renamed, because the change could not be recorded in History first ({why}); it keeps the previous name."
+        ));
+    } else {
+        media::apply(&plan)
+    };
+    let lines: Vec<String> = media::summary_line(&report)
+        .into_iter()
+        .chain(record_event_for(
+            Target::EsDeMedia,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        ))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Every artwork rename recorded for `history_ids` (planned or made, with
+/// the file's identity), newest first, once each.
+fn recorded_artwork(
+    journal_dir: &Path,
+    history_ids: &[&str],
+) -> Vec<(PathBuf, PathBuf, (u64, u64, u64))> {
+    let folder = record_folder(journal_dir);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for id in history_ids {
+        let Ok(Some(record)) = load_record(&folder, id) else {
+            continue;
+        };
+        for event in record.events.iter().rev() {
+            if event.target != Target::EsDeMedia || event.kind != FollowKind::Follow {
+                continue;
+            }
+            for (at, (from, to)) in event.rewritten.iter().enumerate() {
+                let Some(identity) = event.identities.get(at).copied() else {
+                    continue;
+                };
+                if seen.insert((from.clone(), to.clone())) {
+                    out.push((from.clone(), to.clone(), identity));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every gamelist entry recorded as moved to another system for
+/// `history_ids`, by the game's new path, exactly as it was written.
+fn recorded_entries(journal_dir: &Path, history_ids: &[&str]) -> BTreeMap<PathBuf, String> {
+    let folder = record_folder(journal_dir);
+    let mut out = BTreeMap::new();
+    for id in history_ids {
+        let Ok(Some(record)) = load_record(&folder, id) else {
+            continue;
+        };
+        for event in &record.events {
+            if event.target == Target::EsDe && event.kind == FollowKind::Follow {
+                for (path, element) in &event.moved_entries {
+                    out.insert(path.clone(), element.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// [`follow_and_record`] and [`follow_gamelists_and_record`] for the
@@ -352,6 +529,16 @@ pub fn follow_in_home(
             })
             .flatten(),
     )
+    .chain(follow_media_and_record(
+        &crate::es_de_media_follow::media_root(home),
+        &es_de_root.join("gamelists"),
+        &es_de::rom_roots(home),
+        es_de::es_de_may_be_running(),
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+    ))
     .collect();
     (!lines.is_empty()).then(|| lines.join(" "))
 }

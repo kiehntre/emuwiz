@@ -26,6 +26,14 @@ pub struct RelinkReport {
     pub skipped: Vec<(PathBuf, String)>,
     /// Set when nothing was written because RetroArch is open.
     pub retroarch_running: bool,
+    /// ES-DE artwork only: each renamed file's identity (device, inode,
+    /// size), in the order of `rewritten`, so an Undo moves back only that
+    /// same file.
+    pub identities: Vec<(u64, u64, u64)>,
+    /// ES-DE gamelists only: each entry moved to another system, by the
+    /// game's new path, exactly as written there, so an Undo moves back only
+    /// an entry nobody changed since.
+    pub moved_entries: Vec<(PathBuf, String)>,
 }
 
 /// The playlist folders of the native and Flatpak installs under `home`.
