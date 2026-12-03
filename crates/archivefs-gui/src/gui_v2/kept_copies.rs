@@ -48,6 +48,19 @@ pub(super) struct State {
     chosen_by_name: std::collections::BTreeSet<PathBuf>,
     /// The game to play once the disk it is started from has been added.
     play_after: Option<(i64, egui::Context)>,
+    /// The disk of the offer on the game's page the person ticked as
+    /// accepted, though found by its name alone.
+    offer_accepted: Option<PathBuf>,
+    /// The disk whose offer the person turned down: not shown again until
+    /// the game is checked again. Nothing was changed.
+    offer_declined: Option<PathBuf>,
+}
+
+/// What the person did with the offer on the game's page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferChoice {
+    AddAndPlay,
+    NotNow,
 }
 
 /// A restore the person is shown before it is done.
@@ -304,6 +317,8 @@ pub(super) fn poll(app: &mut App) {
                 game,
             )
         })
+        // Big Picture stays on its Launch step, which shows the same page.
+        && app.big_picture.is_none()
     {
         app.go(route);
     }
@@ -375,6 +390,8 @@ fn load(app: &mut App, context: &egui::Context, game: &Game) -> bool {
         state.reviewing_add = false;
         state.chosen_by_name.clear();
         state.play_after = None;
+        state.offer_accepted = None;
+        state.offer_declined = None;
         start(app, context, "Checking private copies", game, Step::Look);
     }
     // Otherwise still finishing a step of the game shown before.
@@ -400,8 +417,19 @@ pub(super) fn launch_offer(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     else {
         return;
     };
+    if state.offer_declined.as_ref() == Some(path) {
+        return;
+    }
     let busy = state.doing.is_some();
-    if launch_offer_shown(ui, &found, &game.title, busy) {
+    let mut accepted = state.offer_accepted.as_ref() == Some(path);
+    let choice = launch_offer_shown(ui, &found, &game.title, busy, &mut accepted);
+    let state = &mut app.saves_states.kept;
+    state.offer_accepted = accepted.then(|| path.clone());
+    if choice == Some(OfferChoice::NotNow) {
+        state.offer_declined = Some(path.clone());
+        state.offer_accepted = None;
+    }
+    if choice == Some(OfferChoice::AddAndPlay) {
         app.saves_states.kept.feedback = None;
         app.saves_states.kept.play_after = Some((game.archive.id, context.clone()));
         start(
@@ -414,13 +442,23 @@ pub(super) fn launch_offer(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     }
 }
 
-/// Said and asked on the game's page; whether "Add and play" was clicked.
-fn launch_offer_shown(ui: &mut egui::Ui, found: &FoundDisk, title: &str, busy: bool) -> bool {
-    let mut add = false;
+/// Said and asked on the game's page, by mouse or controller alike (each
+/// control takes focus, Select presses it; Big Picture's Launch step shows
+/// this page). A disk found by its name alone is added only once the person
+/// has ticked that they accept it (`accepted`). "Not now" changes nothing.
+fn launch_offer_shown(
+    ui: &mut egui::Ui,
+    found: &FoundDisk,
+    title: &str,
+    busy: bool,
+    accepted: &mut bool,
+) -> Option<OfferChoice> {
+    let mut choice = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(NOT_IN_COPY_HEADING);
         ui.label(found_text(found, title));
-        if found.found_by == kept_copies::FoundBy::Name {
+        let by_name = found.found_by == kept_copies::FoundBy::Name;
+        if by_name {
             ui.colored_label(
                 theme::warning(ui),
                 "Found by its name alone: an unverified suggestion. No DAT says this disk is this game's.",
@@ -429,16 +467,29 @@ fn launch_offer_shown(ui: &mut egui::Ui, found: &FoundDisk, title: &str, busy: b
         ui.label(format!(
             "Adding copies it into the private copy of {title}. A backup of the copy is made first, nothing already in it changes, no disk there is overwritten, and your original is only read. Undo is on the game's Saves page."
         ));
-        add = ui
-            .add_enabled(
-                found.offered && !busy,
-                egui::Button::new("Add to private copy and play"),
-            )
-            .clicked();
+        if by_name {
+            ui.add_enabled(!busy, egui::Checkbox::new(accepted, ACCEPT_UNVERIFIED));
+        }
+        ui.horizontal(|ui| {
+            let ready = found.offered && !busy && (!by_name || *accepted);
+            if ui
+                .add_enabled(ready, egui::Button::new(ADD_AND_PLAY))
+                .clicked()
+            {
+                choice = Some(OfferChoice::AddAndPlay);
+            }
+            if ui.add_enabled(!busy, egui::Button::new(NOT_NOW)).clicked() {
+                choice = Some(OfferChoice::NotNow);
+            }
+        });
     });
     ui.add_space(theme::SPACE_SM);
-    add
+    choice
 }
+
+pub(super) const ADD_AND_PLAY: &str = "Add to private copy and play";
+pub(super) const NOT_NOW: &str = "Not now";
+pub(super) const ACCEPT_UNVERIFIED: &str = "Add this unverified disk to the game";
 
 /// Heading of the offer on a game's page.
 pub(super) const NOT_IN_COPY_HEADING: &str = "This disk is not in the game's private copy yet";
@@ -536,7 +587,7 @@ fn found_text(found: &FoundDisk, title: &str) -> String {
         _ => found.found_by.said(),
     };
     format!(
-        "{} · {} → a disk of {title} · {why}",
+        "{} · {}, joins {title} as one of its disks · {why}",
         found.name,
         human_bytes(found.bytes)
     )
