@@ -1354,6 +1354,13 @@ pub(crate) struct AmigaWHDLoadLaunchContext {
         String,
         archivefs_core::launch::FsUaeAdfLaunchRequest,
     )>,
+    /// FS-UAE requests for a zipped Amiga IPF disk set (the per-game
+    /// alternative to RetroArch PUAE), keyed like `requests`.
+    pub(crate) ipf_zip: Vec<(
+        String,
+        String,
+        archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+    )>,
 }
 
 enum AmigaWHDLoadProcess {
@@ -1493,6 +1500,7 @@ pub(crate) enum StandaloneProcess {
     DuckStation(LaunchedDuckStationProcess),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
+    FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
     MelonDs(archivefs_core::launch::process_spawn::WatchedProcess),
     /// melonDS started through the per-launch cheat runtime; the session owns
     /// the temporary cheat workspace and removes it after melonDS exits.
@@ -1789,6 +1797,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Xemu(p) => p.poll().is_some(),
                     StandaloneProcess::Xenia(p) => p.poll().is_some(),
                     StandaloneProcess::FsUae(p) => p.poll().is_some(),
+                    StandaloneProcess::FsUaeIpfZip(p) => p.poll().is_some(),
                     StandaloneProcess::Cemu(p) => p.poll().is_some(),
                     StandaloneProcess::Flycast(p) => p.poll().is_some(),
                     StandaloneProcess::XRoar(p) => p.poll().is_some(),
@@ -2078,6 +2087,9 @@ pub(crate) enum StandaloneLaunchRequest {
     /// One verified single-disk ADF; core re-derives its DAT identity and
     /// re-runs the FS-UAE preflight at click time.
     FsUaeAdf(Box<archivefs_core::launch::FsUaeAdfLaunchRequest>),
+    /// A zipped Amiga IPF disk set in FS-UAE; core re-derives the ZIP's
+    /// content key, re-checks the IPF plugin and re-runs the FS-UAE preflight.
+    FsUaeIpfZip(Box<archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest>),
     OpenMsx(
         archivefs_core::launch::OpenMsxLaunchRequest,
         archivefs_core::patch_manager::OpenMsxProfileDiscoveryRoots,
@@ -2111,7 +2123,7 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(_, _) => "RPCS3",
             Self::Xemu(_, _) => "xemu",
             Self::Xenia(_, _) => "Xenia",
-            Self::FsUaeAdf(_) => "FS-UAE",
+            Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
             Self::Cemu(_) => "Cemu",
             Self::Flycast(_) => "Flycast",
             Self::XRoar(_) => "XRoar",
@@ -2149,6 +2161,7 @@ impl StandaloneLaunchRequest {
             Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
+            Self::FsUaeIpfZip(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
             Self::Cemu(r) => r.key(),
             Self::Flycast(r) => r.key(),
             Self::XRoar(r) => r.key(),
@@ -2224,6 +2237,10 @@ impl StandaloneLaunchRequest {
             Self::FsUaeAdf(r) => archivefs_core::launch::preflight_and_launch_fsuae_adf(&r)
                 .map(StandaloneProcess::FsUae)
                 .map_err(|error| error.reason()),
+            Self::FsUaeIpfZip(r) => {
+                archivefs_core::launch::fsuae_ipf_zip::preflight_and_launch_fsuae_ipf_zip(&r)
+                    .map(StandaloneProcess::FsUaeIpfZip)
+            }
             Self::OpenMsx(r, roots) => {
                 let report = crate::selected_evidence_page::gather_selected_evidence_fast(
                     &r.selected_content_path,
@@ -5210,6 +5227,26 @@ fn standalone_container_allowed(adapter_id: &str, container: Option<LaunchContai
 /// (`LaunchWarningKind::MameMachineFlagged`: "never a launch gate"), and real
 /// "not working" verdicts are blockers, not warnings. Any other warning, for
 /// any adapter, still withdraws Play.
+/// The zipped-IPF FS-UAE route starts a game by its content key (owner
+/// decision 2026-12-02: FS-UAE as a per-game alternative for these games),
+/// so the visible "game not identified" warning and an unverified Kickstart
+/// do not withdraw Play, exactly as for RetroArch. Every other warning and
+/// every blocker still does.
+pub(crate) fn fsuae_ipf_zip_status_allows_request(candidate: &LaunchCandidate) -> bool {
+    candidate.blockers.is_empty()
+        && matches!(
+            candidate.readiness,
+            LaunchReadiness::Ready | LaunchReadiness::ReadyWithWarnings
+        )
+        && candidate.warnings.iter().all(|warning| {
+            matches!(
+                warning.kind,
+                LaunchWarningKind::IdentityUnverified
+                    | LaunchWarningKind::FirmwarePresentUnverified
+            )
+        })
+}
+
 pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> bool {
     if !candidate.blockers.is_empty() {
         return false;
@@ -5802,6 +5839,22 @@ fn typed_launch_request(
             StandaloneLaunchRequest::FsUaeAdf(Box::new(request.clone())),
         ));
     }
+    if let Some(context) = amiga_whdload
+        && let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = &candidate.target
+        && let Some((_, _, request)) = context
+            .ipf_zip
+            .iter()
+            .find(|(adapter, profile, _)| adapter == adapter_id && profile == profile_id)
+        && fsuae_ipf_zip_status_allows_request(candidate)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::FsUaeIpfZip(Box::new(request.clone())),
+        ));
+    }
     standalone_launch_request(
         plan,
         candidate,
@@ -6379,6 +6432,23 @@ fn show_candidate(
         if let Some(context) = amiga_whdload {
             amiga_boot::show_configuration(ui, candidate, context);
         }
+        // FS-UAE for a zipped IPF set: install (or undo) its IPF plugin here.
+        if let Some(context) = amiga_whdload
+            && let LaunchTarget::Standalone {
+                adapter_id: "fsuae",
+                profile_id,
+                ..
+            } = &candidate.target
+            && let Some((_, _, request)) = context
+                .ipf_zip
+                .iter()
+                .find(|(_, profile, _)| profile == profile_id)
+        {
+            ui.add_space(6.0);
+            component_repair::show_fsuae_plugin_repair(ui, &request.plugins_dir);
+            component_repair::show_fsuae_states(ui, request);
+            component_repair::show_fsuae_disk_progress(ui, request);
+        }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::AmigaWHDLoad(request)) = typed_launch_request(
                 plan,
@@ -6400,7 +6470,8 @@ fn show_candidate(
         }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::Standalone(
-                request @ StandaloneLaunchRequest::FsUaeAdf(_),
+                request @ (StandaloneLaunchRequest::FsUaeAdf(_)
+                | StandaloneLaunchRequest::FsUaeIpfZip(_)),
             )) = typed_launch_request(
                 plan,
                 candidate,
@@ -7581,6 +7652,7 @@ pub(crate) fn show_dolphin_profile_guidance(ui: &mut egui::Ui, input: &LaunchRea
 mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
+mod component_repair;
 
 #[cfg(test)]
 mod panel_intro_tests {

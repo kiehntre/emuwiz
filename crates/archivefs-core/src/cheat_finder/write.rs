@@ -222,9 +222,13 @@ impl Span {
 /// Writable RAM for a profile (R4), an EmuWiz allowlist, not RetroArch's
 /// CONST flag. Empty: the profile cannot write. Phase 2 W1 enables the
 /// Spectrum 48K (Fuse) RAM. W7 (owner 2026-11-28) enables the Game Boy
-/// (gambatte) fixed WRAM bank 0, 0xC000-0xCFFF, only: 0xD000-0xDFFF, cartridge
-/// RAM, echo RAM and high RAM stay refused (measured W7: 0xA000 with no
-/// cartridge RAM, 0xE000, 0xFE00 and 0xFF80 are not readable at all).
+/// (gambatte) fixed WRAM bank 0, 0xC000-0xCFFF; CALIBURN (owner 2026-12-03)
+/// adds bank 1, 0xD000-0xDFFF, which is fixed on the original Game Boy: only
+/// original Game Boy games are bound (Color games are refused), gambatte is
+/// pinned to Game Boy hardware, and the session writes it only where the
+/// map is the measured one ([`game_boy_wram1_mapped`]). Cartridge RAM, echo
+/// RAM and high RAM stay refused (measured W7: 0xA000 with no cartridge RAM,
+/// 0xE000, 0xFE00 and 0xFF80 are not readable at all).
 ///
 /// A write must lie inside ONE region. Fuse 48K: measured in W1c (ledger
 /// W1C-MEASUREMENTS-20261127.md) as one memory descriptor per 16 KiB page
@@ -248,13 +252,16 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
             end: 0x1_0000,
         },
     ];
-    const GAMBATTE_WRAM0: [Span; 1] = [Span {
-        start: 0xC000,
-        end: 0xD000,
-    }];
+    const GAMBATTE_WRAM: [Span; 2] = [
+        Span {
+            start: 0xC000,
+            end: 0xD000,
+        },
+        GAME_BOY_WRAM1,
+    ];
     match profile_id {
         "spectrum-48k-fuse" => &FUSE_48K,
-        "game-boy-gambatte" => &GAMBATTE_WRAM0,
+        "game-boy-gambatte" => &GAMBATTE_WRAM,
         #[cfg(test)]
         TEST_PROFILE => &FUSE_48K,
         // Stage A: the part of the work RAM that calibration proved.
@@ -415,6 +422,30 @@ pub fn profile_content_header(profile_id: &str) -> Option<Span> {
         }),
         _ => None,
     }
+}
+
+/// Game Boy work RAM bank 1: fixed on the original Game Boy, switchable on
+/// the Game Boy Color.
+pub const GAME_BOY_WRAM1: Span = Span {
+    start: 0xD000,
+    end: 0xE000,
+};
+
+/// True when discovery found the Game Boy's work RAM as gambatte publishes
+/// it in Game Boy mode (measured, Gambatte v0.5.0): bank 0 at 0xC000 and
+/// bank 1 at 0xD000, each its own 4 KiB descriptor. Any other map is
+/// uncertain, and bank 1 is then not written.
+pub fn game_boy_wram1_mapped(segments: &[(u64, u64)]) -> bool {
+    segments.contains(&(0xC000, 0x1000)) && segments.contains(&(0xD000, 0x1000))
+}
+
+/// Why a write touching Game Boy work RAM bank 1 is refused in this session,
+/// if it is: only with the measured map ([`game_boy_wram1_mapped`]).
+pub fn game_boy_wram1_refusal(profile_id: &str, mapped: bool, span: &Span) -> Option<&'static str> {
+    (profile_id == "game-boy-gambatte" && !mapped && span.overlaps(&GAME_BOY_WRAM1)).then_some(
+        "0xD000-0xDFFF is written only when this game's memory map is the measured one, \
+         and it is not here, so nothing is changed",
+    )
 }
 
 /// W7: a Game Boy game for the original Game Boy only, with a whole header
