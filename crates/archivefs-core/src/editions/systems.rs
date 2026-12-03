@@ -959,15 +959,11 @@ pub fn build(
 }
 
 /// The saved form of a suggestion, to confirm it.
-pub fn to_saved(
+fn saved_members(
     suggestion: &Suggestion,
-    index: &EditionIndex,
-    files: &[SystemFile],
-    romm: &HashMap<i64, RommFile>,
+    all: &BTreeMap<Entry, Facts>,
     batch: Option<&str>,
 ) -> Vec<MemberRef> {
-    let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
-    let all = facts(index, &by_id, romm);
     suggestion
         .members
         .iter()
@@ -1008,6 +1004,28 @@ impl NewGroup {
         files: &[SystemFile],
         romm: &HashMap<i64, RommFile>,
     ) -> Self {
+        let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+        Self::with_facts(suggestion, &facts(index, &by_id, romm))
+    }
+
+    /// Several suggestions as they would be saved. The library's facts are
+    /// worked out once for all of them, never once per suggestion: a batch of
+    /// hundreds over a large library would otherwise take minutes.
+    pub fn from_suggestions(
+        suggestions: &[&Suggestion],
+        index: &EditionIndex,
+        files: &[SystemFile],
+        romm: &HashMap<i64, RommFile>,
+    ) -> Vec<Self> {
+        let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+        let all = facts(index, &by_id, romm);
+        suggestions
+            .iter()
+            .map(|suggestion| Self::with_facts(suggestion, &all))
+            .collect()
+    }
+
+    fn with_facts(suggestion: &Suggestion, all: &BTreeMap<Entry, Facts>) -> Self {
         Self {
             title: suggestion.title.clone(),
             igdb: Some(suggestion.igdb.clone()),
@@ -1016,7 +1034,7 @@ impl NewGroup {
                 Tier::Review => Tier::Manual,
                 tier => tier,
             },
-            members: to_saved(suggestion, index, files, romm, None),
+            members: saved_members(suggestion, all, None),
             extends: suggestion.extends.clone(),
         }
     }
