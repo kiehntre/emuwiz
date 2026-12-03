@@ -264,6 +264,28 @@ fn a_chd_is_not_verified_when_one_track_differs_or_is_missing() {
 }
 
 #[test]
+fn a_chd_matching_a_bad_dump_or_undumped_track_is_never_verified() {
+    for status in ["baddump", "nodump"] {
+        // Every track matches its published hashes, but the catalogue marks
+        // track 2 with `status`.
+        let catalogue = game("Orbit (USA)", &TRACKS).replace(
+            &format!(r#"<rom name="{}""#, TRACKS[1].0),
+            &format!(r#"<rom name="{}" status="{status}""#, TRACKS[1].0),
+        );
+        assert!(catalogue.contains(status));
+        let mut lib = library(&catalogue);
+        assert!(
+            matches!(
+                lib.verdict(),
+                crate::dat::audit::AuditVerdict::Ambiguous { .. }
+            ),
+            "{status}"
+        );
+        assert!(!lib.summary().is_some_and(|s| s.is_verified()), "{status}");
+    }
+}
+
+#[test]
 fn two_catalogue_discs_with_the_same_tracks_are_not_one_identity() {
     let mut lib = library(&format!(
         "{}{}",
