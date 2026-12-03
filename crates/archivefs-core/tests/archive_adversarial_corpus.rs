@@ -147,12 +147,31 @@ esac
         fs::write(self.stub_dir.join("tree.txt"), "").unwrap();
     }
 
+    /// Executing the just-written stub can race other test threads' forks
+    /// (ETXTBSY, issue #479); the stub never ran then, so it is tried again.
     fn inspect(&self) -> Result<ArchivePlan, String> {
-        inspect_archive_plan_with_tools(&self.archive, &self.destination(), &self.tools())
+        for attempt in 0..8 {
+            match inspect_archive_plan_with_tools(&self.archive, &self.destination(), &self.tools())
+            {
+                Err(error) if error.contains("Text file busy") && attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+        unreachable!()
     }
 
     fn extract(&self, plan: &ArchivePlan) -> Result<(), String> {
-        extract_archive_with_tools(plan, &self.tools()).map(|_| ())
+        for attempt in 0..8 {
+            match extract_archive_with_tools(plan, &self.tools()).map(|_| ()) {
+                Err(error) if error.contains("Text file busy") && attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+        unreachable!()
     }
 
     /// Every entry under the destination parent with type, size and inode.
@@ -410,12 +429,8 @@ fn names_with_newlines_control_characters_and_wildcards_refuse_the_archive() {
 fn duplicate_and_case_colliding_member_names_refuse_the_archive() {
     let world = World::new();
     world.listing(&[("Game/A.bin", "3", FILE), ("game/a.bin", "3", FILE)]);
-    assert!(
-        world
-            .inspect()
-            .unwrap_err()
-            .contains("case-folding member collision")
-    );
+    let error = world.inspect().unwrap_err();
+    assert!(error.contains("case-folding member collision"), "{error}");
     world.listing(&[("same.bin", "3", FILE), ("same.bin", "4", FILE)]);
     assert!(
         world
