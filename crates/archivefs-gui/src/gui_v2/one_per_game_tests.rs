@@ -798,6 +798,7 @@ fn same_serial_wording_never_claims_a_revision_or_completeness() {
         },
         chosen: None,
         revision_unverified: true,
+        completeness_unknown: true,
     };
     assert!(badge_text(&work, false).starts_with("Same serial — revision not verified · "));
     work.chosen = Some(0);
@@ -809,10 +810,16 @@ fn same_serial_wording_never_claims_a_revision_or_completeness() {
     let badge = badge_text(&work, false);
     assert!(badge.contains("Same serial · ") && !badge.contains("not verified"));
     assert_eq!(
-        completeness_note(WorkKind::SameSerial),
+        completeness_note(&work),
         Some("Playable — disc completeness unknown")
     );
-    assert_eq!(completeness_note(WorkKind::Catalogue), None);
+    // B21: every file checked against a catalogue entry: that entry is the
+    // evidence, so completeness is not called unknown.
+    work.completeness_unknown = false;
+    assert_eq!(completeness_note(&work), None);
+    work.completeness_unknown = true;
+    work.kind = WorkKind::Catalogue;
+    assert_eq!(completeness_note(&work), None);
 }
 
 /// Grouping across systems: off by default; once on, a confirmed group shows
