@@ -1123,6 +1123,12 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
+        // The person's game choices for states matched by file name: a small
+        // private file, never identity.
+        self.saves_states.state_names =
+            archivefs_core::save_library::state_names::default_path()
+                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
+                .unwrap_or_default();
         self.saves_states.error = None;
         if !self.send(
             id,

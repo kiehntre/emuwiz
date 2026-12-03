@@ -530,3 +530,95 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
         .is_empty()
     );
 }
+
+#[test]
+fn a_state_matched_by_file_name_never_becomes_verified() {
+    // Owner 2026-12-03: a file-name match is kept apart from identity, in the
+    // backup too. Here EmuWiz even recorded these exact bytes for the game,
+    // so a backup bound to its verified key would be Verified: one made from
+    // a file-name match records no identity and stays Try restore through
+    // backup, restore, Undo, a manual choice and a reload.
+    use archivefs_core::save_library::state_names::{Associations, FilenameMatch};
+    let (mut w, _, _) = state_world(true);
+    let state = w.target.location.path.clone();
+    fs::write(&state, b"state before cheats").unwrap();
+    w.target.game_identity = String::new();
+    w.target.owner_unproven = true;
+    assert_eq!(
+        super::super::save_snapshots::recorded_identity(&w.target),
+        None
+    );
+    w.snapshot = create_snapshot(&SaveSnapshotRequest {
+        location: w.target.location.clone(),
+        game_identity: super::super::save_snapshots::recorded_identity(&w.target),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("names-1".into()),
+        now_unix_seconds: Some(300),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    assert_eq!(w.snapshot.manifest.game_identity, None);
+    fs::write(&state, b"state after cheats").unwrap();
+    let unknown = |w: &World| {
+        let preview = prepared(w, EmulatorQuiescence::Closed).unwrap();
+        assert!(
+            matches!(&preview.state, Some(StateCompatibility::Unknown(why)) if why.contains("verified key")),
+            "{:?}",
+            preview.state
+        );
+        assert_eq!(confirm_text(preview.state.as_ref()), "Try restore");
+        preview
+    };
+    // Listed for the file-name target, never for a game's verified key.
+    let listing =
+        archivefs_core::save_snapshots::history::list_snapshots(&w.dir.path().join("snapshots"));
+    let named = archivefs_core::save_snapshots::history::history_for_location(
+        &listing,
+        &w.target.location,
+        "",
+    );
+    assert!(
+        named
+            .iter()
+            .any(|e| e.snapshot.manifest.snapshot_id == "names-1")
+    );
+    let keyed = archivefs_core::save_snapshots::history::history_for_location(
+        &listing,
+        &w.target.location,
+        &format!("LooseRomSha256:{GAME_KEY}"),
+    );
+    assert!(
+        keyed
+            .iter()
+            .all(|e| e.snapshot.manifest.snapshot_id != "names-1")
+    );
+    // Restore and Undo work, and the backup is still unverified after both.
+    apply_and_undo(&w, unknown(&w));
+    unknown(&w);
+    // A remembered manual choice, reloaded, changes the listing only.
+    let path = w.dir.path().join("state-associations.json");
+    let mut names = Associations::default();
+    names.choose(&state, 7);
+    names.save(&path).unwrap();
+    let games = [archivefs_core::save_library::state_names::Candidate {
+        id: 7,
+        content: w.dir.path().join("roms/other.gb"),
+    }];
+    assert_eq!(
+        Associations::load(&path).game_for(&state, &games),
+        FilenameMatch::Unique(7)
+    );
+    unknown(&w);
+    // A reloaded snapshot listing still records no identity.
+    let reloaded =
+        archivefs_core::save_snapshots::history::list_snapshots(&w.dir.path().join("snapshots"));
+    assert!(
+        reloaded
+            .snapshots
+            .iter()
+            .filter(|s| s.manifest.snapshot_id == "names-1")
+            .all(|s| s.manifest.game_identity.is_none())
+    );
+}

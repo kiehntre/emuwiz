@@ -294,7 +294,7 @@ pub(super) fn create(
         target.emulator,
         SaveSnapshotRequest {
         location,
-        game_identity: Some(target.game_identity.clone()),
+        game_identity: recorded_identity(target),
         platform: Some(target.platform.clone()),
         storage_root: root.to_path_buf(),
         available_space_bytes,
@@ -395,6 +395,29 @@ pub(super) fn pre_cheat_undo(
 
 /// The restore target for a backup taken before cheats: the place and game
 /// it was kept for, with its current owner unproved.
+/// The target for an existing RetroArch save state listed under `game` only
+/// by its file name (owner 2026-12-02). It carries NO game identity, so its
+/// backups record none: the file-name match stays a hint, kept only in the
+/// person's separate, correctable choices and recomputed from names. Such a
+/// backup can never reach the Verified tier (that needs a verified game key
+/// in the backup), so every restore of it is Try restore, with the
+/// unproved-owner confirm, a verified backup first and Undo.
+pub(super) fn filename_target(record: &PersistentStateRecord, game: &Game) -> SnapshotTarget {
+    SnapshotTarget {
+        location: save_location(record, SaveArtifactType::SaveState),
+        emulator: record.emulator,
+        game_identity: String::new(),
+        platform: game.platform.clone(),
+        owner_unproven: true,
+    }
+}
+
+/// The identity a snapshot of `target` records: none for a file-name match
+/// (see [`filename_target`]). The one place this is decided.
+pub(super) fn recorded_identity(target: &SnapshotTarget) -> Option<String> {
+    (!target.game_identity.is_empty()).then(|| target.game_identity.clone())
+}
+
 pub(super) fn backup_target(
     snapshot: &archivefs_core::save_snapshots::SaveSnapshot,
 ) -> SnapshotTarget {

@@ -224,7 +224,7 @@ fn prepare(
     })?;
     let manifest = &snapshot.manifest;
     if manifest.original_save_path != target.location.path
-        || manifest.game_identity.as_deref() != Some(target.game_identity.as_str())
+        || manifest.game_identity != super::save_snapshots::recorded_identity(&target)
     {
         return Err(
             "This snapshot is not recorded for this game's save, so it will not be used.".into(),

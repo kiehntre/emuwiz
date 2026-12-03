@@ -152,7 +152,9 @@ impl SnapshotHistoryEntry {
 }
 
 /// Snapshots of exactly `location.path` recorded for exactly `game_identity`,
-/// newest first, each re-verified and compared with the live save.
+/// newest first, each re-verified and compared with the live save. An empty
+/// `game_identity` means snapshots that record no identity (a save listed
+/// only by its file name), never snapshots recorded for some game.
 pub fn history_for_location(
     listing: &SnapshotListing,
     location: &SaveLocation,
@@ -163,7 +165,7 @@ pub fn history_for_location(
         .iter()
         .filter(|snapshot| {
             snapshot.manifest.original_save_path == location.path
-                && snapshot.manifest.game_identity.as_deref() == Some(game_identity)
+                && snapshot.manifest.game_identity.as_deref().unwrap_or("") == game_identity
         })
         .map(|snapshot| {
             let integrity = match verify_snapshot(snapshot) {
