@@ -2097,10 +2097,9 @@ fn start_in(
     (super::session::FinderSession::start(launch), scratch)
 }
 
-/// Owner 2026-12-03: Cheat Finder works with a safely prepared copy (here a
-/// CD32 disc prepared from a ZIP), by its launch file or a link to it, with
-/// exactly Play's checks: it gets past them to the next check (the missing
-/// runtime folder of this test), as a game outside the stores does.
+/// Owner 2026-12-03: Cheat Finder asks a safely prepared copy (here a CD32 disc
+/// prepared from a ZIP) exactly Play's checks, by its launch file or a link to
+/// it, and is no longer refused as a prepared copy.
 #[test]
 fn a_verified_prepared_copy_can_be_used_by_cheat_finder() {
     use super::session::FinderStartError;
@@ -2113,13 +2112,16 @@ fn a_verified_prepared_copy_can_be_used_by_cheat_finder() {
     let link = root.path().join("linked.cue");
     std::os::unix::fs::symlink(&cue, &link).unwrap();
     for content in [&cue, &link] {
-        let (started, _) = start_in(root.path(), content);
-        assert!(
-            matches!(started, Err(FinderStartError::Bus(_))),
-            "{}: {:?}",
-            content.display(),
-            started.err().map(|e| e.to_string())
-        );
+        let (started, scratch) = start_in(root.path(), content);
+        // Past the prepared-copy check. This copy is a disc (a .cue with its
+        // tracks), which the finder cannot run yet for its own reason: it
+        // copies one file into its scratch folder (multi-file games: Stage D).
+        match started {
+            Err(FinderStartError::Scratch(why)) => assert!(why.contains("multi-file"), "{why}"),
+            Err(other) => panic!("{}: {other}", content.display()),
+            Ok(_) => panic!("{} was started", content.display()),
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     }
     FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
 }
