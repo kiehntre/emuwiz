@@ -832,3 +832,68 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
     fs::write(&file, b"tampered").unwrap();
     assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).is_err());
 }
+
+#[test]
+fn the_configured_save_folder_is_found_without_a_gambatte_core() {
+    // Codex on #626 (2026-12-03): on a RetroArch with no Gambatte core the
+    // save folder went unlisted, so pre-cheat protection refused every
+    // existing save as NOT_LISTED and Play with cheats could not start.
+    // Listing needs only the profile's explicit save folder; SRAM
+    // observation keeps its own exactly-one-Gambatte requirement.
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, ProfileKind, ProfileRef, ProfileScope,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    for dir in ["saves", "cores", "bin", ".config/retroarch"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join(".config/retroarch/retroarch.cfg"),
+        format!(
+            "savefile_directory = \"{}\"\nlibretro_directory = \"{}\"\n",
+            root.join("saves").display(),
+            root.join("cores").display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("cores/snes9x_libretro.so"), b"stub").unwrap();
+    let exe = root.join("bin/retroarch");
+    fs::write(&exe, b"\x7fELFstub").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = DiscoveryEnvironment {
+        home: Some(root.into()),
+        xdg_config_home: None,
+        path: Some(root.join("bin").into()),
+        explicit_executables: Vec::new(),
+        user_flatpak_root: root.join("flatpak-user"),
+        system_flatpak_root: root.join("flatpak-system"),
+        app_image_search_roots: vec![root.join("Applications")],
+        desktop_file_roots: vec![root.join("desktop")],
+    };
+    let profile = ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    };
+    let saves = fs::canonicalize(root.join("saves")).unwrap();
+    assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
+    assert!(
+        discover_scope_in(&env, profile)
+            .unwrap_err()
+            .contains("Gambatte")
+    );
+    // With exactly one Gambatte core, observation agrees on the same folder.
+    fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
+    assert_eq!(discover_scope_in(&env, profile).unwrap().saves, saves);
+    // No explicit save folder: nothing is guessed.
+    fs::write(
+        root.join(".config/retroarch/retroarch.cfg"),
+        format!(
+            "libretro_directory = \"{}\"\n",
+            root.join("cores").display()
+        ),
+    )
+    .unwrap();
+    assert!(discover_save_root_in(&env, profile).is_err());
+}

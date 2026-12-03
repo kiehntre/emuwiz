@@ -14,15 +14,21 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
         scope: ProfileScope::User,
     };
     let scope = discover_scope(profile);
+    // The configured save folder is listed whichever cores are installed;
+    // only origin associations need the observation scope (Gambatte).
+    let save_root = match &scope {
+        Ok(s) => Ok(s.saves.clone()),
+        Err(_) => discover_save_root(profile),
+    };
     let mut roots = roots.to_vec();
-    if let Ok(s) = &scope
+    if let Ok(saves) = &save_root
         && !roots
             .iter()
-            .any(|r| r.path == s.saves && r.emulator == StateEmulator::RetroArch)
+            .any(|r| r.path == *saves && r.emulator == StateEmulator::RetroArch)
     {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::RetroArch,
-            s.saves.clone(),
+            saves.clone(),
             Some(PersistentStateType::NativeSave),
         ));
     }
