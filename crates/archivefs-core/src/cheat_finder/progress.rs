@@ -234,11 +234,15 @@ pub fn or_beside_game(
 /// The production gate: CHRONOS's Saves inventory for RetroArch, after its
 /// storage guard (local, whole storage only; nothing remote is read).
 pub fn chronos_gate(path: &Path, kind: SaveArtifactType) -> Result<SaveLocation, String> {
-    crate::save_library::storage::Guard::default().require_whole(path)?;
+    // The whole-storage check stays first: `or_beside_game` relies on it
+    // having passed before it relaxes the "not listed" refusal.
+    let guard = crate::save_library::storage::Guard::default();
+    guard.require_whole(path)?;
     crate::save_library::pre_cheat::location_for_path(
         crate::persistent_state_inventory::StateEmulator::RetroArch,
         path,
         kind,
+        &guard,
     )
 }
 
