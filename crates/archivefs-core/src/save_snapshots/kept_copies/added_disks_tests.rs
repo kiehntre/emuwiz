@@ -1,0 +1,429 @@
+use super::*;
+use crate::launch::game_working_copy::redirect_loose_disks;
+use crate::memory_card_inventory::restore_guard::CardWriteLease;
+use crate::save_snapshots::tree_restore::safety::DirectorySaveBinding;
+use std::ffi::OsString;
+use std::fs;
+
+const C64: &str = "Commodore 64";
+
+/// The process scan says no emulator runs; the file leases are real.
+struct NoEmulator;
+impl QuiescenceProvider for NoEmulator {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Unknown
+    }
+    fn observe_under_card_lease(
+        &self,
+        _: &DirectorySaveBinding,
+        _: &CardWriteLease,
+    ) -> EmulatorQuiescence {
+        EmulatorQuiescence::Closed
+    }
+}
+
+struct EmulatorRuns;
+impl QuiescenceProvider for EmulatorRuns {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Running
+    }
+}
+
+const NO_HISTORY: History = &|_| Ok(Vec::new());
+const NO_DAT: DatMatches = &|_| Vec::new();
+
+struct World {
+    dir: tempfile::TempDir,
+    folders: Folders,
+}
+
+impl World {
+    /// A two-disk game played once, so it has a private copy with progress;
+    /// then its third disk put beside it.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let world = Self {
+            folders: Folders {
+                copies: data.join("game-working"),
+                snapshots: data.join("snapshots"),
+                journals: data.join("kept-copy-restores"),
+                status: data.join("kept-copy-backups"),
+                destination: None,
+                automatic: true,
+                keep: 3,
+            },
+            dir,
+        };
+        fs::write(world.disk(1), "disk 1").unwrap();
+        fs::write(world.disk(2), "disk 2").unwrap();
+        fs::write(world.played(&world.disk(1))[0].clone(), "saved on disk 1").unwrap();
+        fs::write(world.disk(3), "disk 3").unwrap();
+        world
+    }
+    /// Named as one game.
+    fn disk(&self, n: u8) -> PathBuf {
+        self.dir.path().join(format!("Game (Disk {n}).d64"))
+    }
+    fn trinity(&self, side: &str) -> PathBuf {
+        self.dir.path().join(format!("Trinity (Side {side}).d64"))
+    }
+    /// The disks the emulator is given, in order.
+    fn played(&self, disk: &Path) -> Vec<PathBuf> {
+        let mut arguments = vec![OsString::from(disk)];
+        let started =
+            redirect_loose_disks(&self.folders.copies, disk, &mut arguments, NO_HISTORY).unwrap();
+        if started.extension().is_some_and(|x| x == "m3u") {
+            let list = fs::read_to_string(started).unwrap();
+            list.lines().map(PathBuf::from).collect()
+        } else {
+            vec![started]
+        }
+    }
+    fn found(&self, game: &Path, dat: DatMatches, by_name: bool) -> Vec<FoundDisk> {
+        disks_found_with(&self.folders, game, C64, dat, by_name, NO_HISTORY).unwrap()
+    }
+    fn add_to(
+        &self,
+        game: &Path,
+        disk: &Path,
+        dat: DatMatches,
+        by_name: bool,
+        observer: &dyn QuiescenceProvider,
+    ) -> Result<AddedDisks, String> {
+        add_found_disks_with(
+            &self.folders,
+            game,
+            C64,
+            &[disk.to_path_buf()],
+            dat,
+            by_name,
+            NO_HISTORY,
+            observer,
+        )
+    }
+    fn add(&self, dat: DatMatches, by_name: bool) -> Result<AddedDisks, String> {
+        self.add_to(&self.disk(1), &self.disk(3), dat, by_name, &NoEmulator)
+    }
+    /// The names of the disks in every private copy.
+    fn copies(&self) -> Vec<String> {
+        let mut names: Vec<String> = listing(std::slice::from_ref(&self.folders.copies))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|x| x == "d64") && p.is_file())
+            .filter(|p| !fs::symlink_metadata(p).unwrap().is_symlink())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    fn to_undo(&self, game: &Path) -> Option<AddedDisks> {
+        newest(&self.folders, game, &[])
+    }
+}
+
+fn matched(game: &str) -> ViewDatMatch {
+    ViewDatMatch {
+        source_id: "tosec-c64".into(),
+        canonical_name: Some(game.into()),
+        rom_name: None,
+        region: None,
+        revision: None,
+        matched_hash: None,
+    }
+}
+
+#[test]
+fn a_disk_put_beside_a_game_later_is_never_taken_into_its_copy_by_itself() {
+    let world = World::new();
+    assert_eq!(world.played(&world.disk(1)).len(), 2);
+    assert_eq!(world.played(&world.disk(2)).len(), 2);
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert_eq!(world.found(&world.disk(1), NO_DAT, true).len(), 1);
+    // Started from it: refused, with where it is offered. Nothing was copied.
+    let mut arguments = vec![OsString::from(world.disk(3))];
+    let refused = redirect_loose_disks(
+        &world.folders.copies,
+        &world.disk(3),
+        &mut arguments,
+        NO_HISTORY,
+    );
+    assert_eq!(refused.unwrap_err(), game_working_copy::NOT_IN_COPY);
+    assert_eq!(world.copies().len(), 2);
+}
+
+/// Owner decision 2026-12-03: a game started from a disk not in its copy is
+/// added by the same step as on the Saves page (it is found from that disk
+/// too), backed up first and recorded for Undo; then it plays, with nothing
+/// else in the copy changed.
+#[test]
+fn a_game_started_from_a_new_disk_plays_once_that_disk_is_added_and_undo_takes_it_back() {
+    let world = World::new();
+    let started = world.disk(3);
+    let found = world.found(&started, NO_DAT, true);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].disk, started);
+    assert_eq!(found[0].found_by, FoundBy::Name);
+    // Found by name alone, it is not added unless such disks are offered.
+    let refused = world.add_to(&started, &started, NO_DAT, false, &NoEmulator);
+    assert!(refused.unwrap_err().contains("no longer the ones offered"));
+    let added = world
+        .add_to(&started, &started, NO_DAT, true, &NoEmulator)
+        .unwrap();
+    assert!(fs::read_dir(&world.folders.snapshots).unwrap().count() > 0);
+    let played = world.played(&started);
+    assert_eq!(played.len(), 3);
+    assert!(played[0].ends_with("Game (Disk 3).d64"), "{played:?}");
+    let first = world.played(&world.disk(1))[0].clone();
+    assert_eq!(fs::read_to_string(first).unwrap(), "saved on disk 1");
+    undo_added_disks(&world.folders, &added, &NoEmulator).unwrap();
+    assert_eq!(world.copies().len(), 2);
+}
+
+#[test]
+fn only_a_disk_a_dat_matches_to_the_same_game_is_called_verified() {
+    let world = World::new();
+    let (one, three) = (world.disk(1), world.disk(3));
+    let dat = move |path: &Path| {
+        if path == one || path == three {
+            vec![matched("Game (1986)(Acme)")]
+        } else {
+            Vec::new()
+        }
+    };
+    let found = world.found(&world.disk(1), &dat, false);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "Game (Disk 3).d64");
+    assert_eq!(found[0].bytes, 6);
+    assert!(found[0].offered && found[0].named_with_game);
+    assert!(
+        found[0].found_by.said().starts_with("verified"),
+        "{found:?}"
+    );
+    // Each matched to another game of the catalogue: found by name only.
+    let other = |path: &Path| vec![matched(&path.display().to_string())];
+    let by_name = world.found(&world.disk(1), &other, false);
+    assert_eq!(by_name[0].found_by, FoundBy::Name);
+    assert_eq!(
+        by_name[0].found_by.said(),
+        "found beside the game by its name"
+    );
+    assert!(!by_name[0].found_by.said().contains("verified"));
+    // Offered only while the policy allows disks found by name.
+    assert!(!by_name[0].offered);
+    assert!(world.found(&world.disk(1), NO_DAT, true)[0].offered);
+    let refused = world.add(NO_DAT, false).unwrap_err();
+    assert!(refused.contains("no longer the ones offered"), "{refused}");
+    assert_eq!(world.copies().len(), 2);
+    world.add(&dat, false).unwrap();
+    assert_eq!(world.copies().len(), 3);
+}
+
+#[test]
+fn adding_a_found_disk_backs_up_first_copies_only_it_and_undo_takes_back_exactly_that() {
+    let world = World::new();
+    let before = listing(std::slice::from_ref(&world.folders.copies)).unwrap();
+    let added = world.add(NO_DAT, true).unwrap();
+    assert_eq!(added.status, AddedStatus::Added);
+    assert_eq!(added.names(), ["Game (Disk 3).d64"]);
+    assert_eq!(world.copies().len(), 3);
+    // A backup was made first, of the copy as it was.
+    assert!(fs::read_dir(&world.folders.snapshots).unwrap().count() > 0);
+    // Nothing that was in the copy changed; the original is untouched.
+    let played = world.played(&world.disk(1));
+    assert_eq!(played.len(), 3);
+    assert_eq!(fs::read_to_string(&played[0]).unwrap(), "saved on disk 1");
+    assert_eq!(fs::read_to_string(world.disk(3)).unwrap(), "disk 3");
+    assert!(world.found(&world.disk(1), NO_DAT, true).is_empty());
+    // Undo: exactly what was made goes, the rest stays.
+    let to_undo = world.to_undo(&world.disk(1)).unwrap();
+    assert_eq!(to_undo.journal, added.journal);
+    assert_eq!(
+        undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap(),
+        ["Game (Disk 3).d64"]
+    );
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert_eq!(fs::read_to_string(&played[0]).unwrap(), "saved on disk 1");
+    let after = listing(std::slice::from_ref(&world.folders.copies)).unwrap();
+    assert_eq!(after, before);
+    assert!(world.to_undo(&world.disk(1)).is_none());
+    assert!(undo_added_disks(&world.folders, &to_undo, &NoEmulator).is_err());
+    // Found again, and offered again.
+    assert_eq!(world.found(&world.disk(1), NO_DAT, true).len(), 1);
+}
+
+#[test]
+fn an_added_disk_the_game_saved_onto_is_never_taken_back() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let copy = &added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path;
+    fs::write(copy, "saved on disk 3").unwrap();
+    let refused = undo_added_disks(&world.folders, &added, &NoEmulator).unwrap_err();
+    assert!(refused.contains("Nothing was removed"), "{refused}");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "saved on disk 3");
+    assert_eq!(world.copies().len(), 3);
+}
+
+#[test]
+fn nothing_is_added_or_taken_back_while_the_emulator_runs() {
+    let world = World::new();
+    let (game, disk) = (world.disk(1), world.disk(3));
+    let refused = world
+        .add_to(&game, &disk, NO_DAT, true, &EmulatorRuns)
+        .unwrap_err();
+    assert!(refused.contains("close the emulator"), "{refused}");
+    assert_eq!(world.copies().len(), 2);
+    let added = world.add(NO_DAT, true).unwrap();
+    assert!(undo_added_disks(&world.folders, &added, &EmulatorRuns).is_err());
+    assert_eq!(world.copies().len(), 3);
+}
+
+#[test]
+fn an_add_that_never_finished_is_settled_by_undo_and_blocks_another() {
+    let world = World::new();
+    let mut added = world.add(NO_DAT, true).unwrap();
+    // As if it stopped after copying, before the journal said so.
+    added.status = AddedStatus::Started;
+    added.files.clear();
+    added.made_folders.clear();
+    write(&added).unwrap();
+    let blocked = world.add(NO_DAT, true).unwrap_err();
+    assert!(blocked.contains("did not finish"), "{blocked}");
+    undo_added_disks(&world.folders, &added, &NoEmulator).unwrap();
+    assert_eq!(world.copies().len(), 2);
+    world.add(NO_DAT, true).unwrap();
+    assert_eq!(world.copies().len(), 3);
+}
+
+/// The demo's case: "Trinity (Side C)" is not named as one game with Sides
+/// A and B, so only a DAT can say it is theirs. Added, it is kept like a save
+/// disk: after the game's own, in the list it is played from.
+#[test]
+fn a_disk_whose_name_does_not_group_is_found_only_by_a_dat_and_added_beside_the_game() {
+    let world = World::new();
+    for side in ["A", "B"] {
+        fs::write(world.trinity(side), format!("trinity {side}")).unwrap();
+    }
+    assert_eq!(world.played(&world.trinity("A")).len(), 2);
+    fs::write(world.trinity("C"), "trinity c").unwrap();
+    let game = world.trinity("A");
+    // By name alone, nothing: not even while disks found by name are offered.
+    assert!(world.found(&game, NO_DAT, true).is_empty());
+    let (a, c) = (world.trinity("A"), world.trinity("C"));
+    let dat = move |path: &Path| {
+        if path == a || path == c {
+            vec![matched("Trinity (1986)(Infocom)")]
+        } else {
+            Vec::new()
+        }
+    };
+    let offered = world.found(&game, &dat, false);
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(offered[0].disk, world.trinity("C"));
+    assert!(offered[0].offered && !offered[0].named_with_game);
+    let added = world
+        .add_to(&game, &world.trinity("C"), &dat, false, &NoEmulator)
+        .unwrap();
+    let played = world.played(&game);
+    assert_eq!(played.len(), 3);
+    assert!(played[2].ends_with("Trinity (Side C).d64"), "{played:?}");
+    assert_eq!(fs::read_to_string(&played[2]).unwrap(), "trinity c");
+    assert!(world.found(&game, &dat, false).is_empty(), "added once");
+    undo_added_disks(&world.folders, &added, &NoEmulator).unwrap();
+    assert_eq!(world.played(&game).len(), 2);
+    assert_eq!(world.found(&game, &dat, false).len(), 1);
+    assert_eq!(fs::read_to_string(world.trinity("C")).unwrap(), "trinity c");
+}
+
+/// Codex P1 on #696: an add that copied one disk and then failed on the next
+/// takes back what it copied (found as Undo finds an unfinished add), and
+/// says so only when it did.
+#[test]
+fn an_add_that_fails_part_way_takes_back_the_disks_it_had_copied() {
+    let world = World::new();
+    let other = world.dir.path().join("Other Name.d64");
+    fs::write(&other, "other disk").unwrap();
+    let (one, also) = (world.disk(1), other.clone());
+    let dat = move |path: &Path| {
+        if path == one || path == also {
+            vec![matched("Game (1986)")]
+        } else {
+            Vec::new()
+        }
+    };
+    let found = world.found(&world.disk(1), &dat, true);
+    assert_eq!(found.len(), 2, "{found:?}");
+    // The DAT-only disk's folder is taken by a file: its copy fails, after
+    // Disk 3 (named with the game) was copied.
+    // The copy's own folder, which holds each disk's folder.
+    let home = world.played(&world.disk(1))[0]
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf();
+    let digest = game_working_copy::digest_of(&other).unwrap();
+    let blocker = home.join(format!("save-{}", &digest[..24]));
+    fs::write(&blocker, "in the way").unwrap();
+    let refused = add_found_disks_with(
+        &world.folders,
+        &world.disk(1),
+        C64,
+        &[world.disk(3), other.clone()],
+        &dat,
+        true,
+        NO_HISTORY,
+        &NoEmulator,
+    )
+    .unwrap_err();
+    assert!(refused.contains("The copy is as it was"), "{refused}");
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert!(world.to_undo(&world.disk(1)).is_none(), "settled");
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), "in the way");
+    // Nothing is left half done: the next add works.
+    fs::remove_file(&blocker).unwrap();
+    world.add(NO_DAT, true).unwrap();
+    assert_eq!(world.copies().len(), 3);
+}
+
+/// Codex P2 on #696: an Undo that stopped after removing some of the files
+/// can be done again; the files still there are still checked.
+#[test]
+fn an_undo_that_stopped_part_way_can_be_done_again() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let disk = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .path
+        .clone();
+    let others: Vec<PathBuf> = added
+        .files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|path| *path != disk)
+        .collect();
+    // As if the first removal happened and then it stopped.
+    fs::remove_file(&disk).unwrap();
+    // A file still there that changed: refused, nothing removed.
+    if let Some(note) = others.first() {
+        let was = fs::read(note).unwrap();
+        fs::write(note, "changed").unwrap();
+        let refused = undo_added_disks(&world.folders, &added, &NoEmulator).unwrap_err();
+        assert!(refused.contains("Nothing was removed"), "{refused}");
+        assert!(note.exists());
+        fs::write(note, was).unwrap();
+    }
+    let to_undo = world.to_undo(&world.disk(1)).unwrap();
+    undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap();
+    assert!(others.iter().all(|path| !path.exists()), "{others:?}");
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert!(world.to_undo(&world.disk(1)).is_none());
+}

@@ -219,6 +219,7 @@ fn only_a_later_import_confirms() {
         old: "/lib/snes/Game.sfc".into(),
         new: "/lib/snes/Game (USA).sfc".into(),
         rom_id: "1".into(),
+        server_id: Some("server".into()),
         outcome: Outcome::Continues,
         why: "x".into(),
     };
@@ -251,6 +252,7 @@ fn a_scan_that_marked_the_old_file_missing_is_not_waiting() {
         old: "/lib/snes/Game.sfc".into(),
         new: "/lib/snes/Hacks/Game.sfc".into(),
         rom_id: "1".into(),
+        server_id: Some("server".into()),
         outcome: Outcome::OutsideRomm,
         why: "x".into(),
     };
@@ -328,4 +330,75 @@ fn an_identical_missing_entry_makes_the_match_ambiguous() {
         &moves(&[("/lib/snes/Game.sfc", "/lib/snes/Game (USA).sfc")]),
     );
     assert_eq!(found[0].outcome, Outcome::Continues, "{found:?}");
+}
+
+/// Codex #727: an entry RomM reports missing at the new name (the original
+/// one, met while undoing a rename) never confirms the change.
+#[test]
+fn a_missing_entry_at_the_new_name_confirms_nothing() {
+    let undo = Prediction {
+        old: "/lib/snes/Game (USA).sfc".into(),
+        new: "/lib/snes/Game.sfc".into(),
+        rom_id: "1".into(),
+        server_id: Some("server".into()),
+        outcome: Outcome::Continues,
+        why: "x".into(),
+    };
+    let original = rom_with(
+        1,
+        10,
+        "snes",
+        "Game.sfc",
+        true,
+        json!({"missing_from_fs": true}),
+    );
+    let renamed = rom(1, 10, "snes", "Game (USA).sfc", true);
+    assert_eq!(
+        confirm(&cache(vec![original.clone(), renamed], 300), &undo, 200),
+        Confirmation::NotYet,
+        "RomM still lists the other name as present: it has not scanned since"
+    );
+    assert_eq!(
+        confirm(&cache(vec![original], 300), &undo, 200),
+        Confirmation::NotListed
+    );
+}
+
+/// Codex #727: only an import from the server that made the prediction
+/// confirms it; a prediction that does not name its server is never
+/// confirmed.
+#[test]
+fn only_the_same_rom_m_server_confirms() {
+    let mut prediction = Prediction {
+        old: "/lib/snes/Game.sfc".into(),
+        new: "/lib/snes/Game (USA).sfc".into(),
+        rom_id: "1".into(),
+        server_id: Some("server".into()),
+        outcome: Outcome::Continues,
+        why: "x".into(),
+    };
+    let mut other = cache(vec![rom(1, 10, "snes", "Game (USA).sfc", true)], 300);
+    assert_eq!(confirm(&other, &prediction, 200), Confirmation::Kept);
+    other.server_id = "another server".into();
+    assert_eq!(confirm(&other, &prediction, 200), Confirmation::OtherServer);
+    other.server_id = "server".into();
+    prediction.server_id = None;
+    assert_eq!(confirm(&other, &prediction, 200), Confirmation::OtherServer);
+    let old: Prediction = serde_json::from_value(json!({
+        "old": "/lib/snes/Game.sfc", "new": "/lib/snes/Game (USA).sfc",
+        "rom_id": "1", "outcome": "continues", "why": "x"
+    }))
+    .unwrap();
+    assert_eq!(
+        old.server_id, None,
+        "records written before this still read"
+    );
+    let line = confirmation_line(&prediction, &Confirmation::OtherServer);
+    assert!(line.contains("(predicted)") && line.contains("another RomM server"));
+    // Predictions name the server whose records made them.
+    let found = predict(
+        &cache(vec![rom(1, 10, "snes", "Game.sfc", true)], 1),
+        &moves(&[("/lib/snes/Game.sfc", "/lib/snes/Game (USA).sfc")]),
+    );
+    assert_eq!(found[0].server_id.as_deref(), Some("server"));
 }
