@@ -11,6 +11,7 @@
 pub mod checksums;
 pub mod document;
 pub mod input;
+pub mod large_patch;
 pub mod patch_export;
 pub mod sectioned;
 pub mod summary;
