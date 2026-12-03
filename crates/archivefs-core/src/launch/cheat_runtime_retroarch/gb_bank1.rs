@@ -407,7 +407,8 @@ pub(crate) fn run(
         return Err(format!(
             "RetroArch reports system {:?}, not the Game Boy",
             status.system
-        ));
+        )
+        .into());
     }
     if status.crc32 == 0 || status.crc32 != content_crc32 {
         return Err("RetroArch's game is not the file these cheats were saved for".into());
@@ -417,11 +418,11 @@ pub(crate) fn run(
     for at in [0xC000u32, 0xD000] {
         match read(link, at, 0x1001)? {
             MemoryReply::Bytes { address, bytes } if address == at && bytes.len() == 0x1000 => {}
-            _ => return Err(not_measured()),
+            _ => return Err(not_measured().into()),
         }
     }
     if !matches!(read(link, 0xE000, 1)?, MemoryReply::Refused { .. }) {
-        return Err(not_measured());
+        return Err(not_measured().into());
     }
     let mut at = 0u32;
     // Entries a CHEAT_TOGGLE was sent for: on (or possibly on) in RetroArch.
