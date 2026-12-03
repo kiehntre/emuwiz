@@ -58,13 +58,16 @@ fn has_extension(content: &Path, wanted: &str) -> bool {
 const COMMODORE_64: &str = "Commodore 64";
 
 /// Loose disk images the system's emulator writes a game's saves into, each
-/// kept by itself. VICE writes to all of these. Its tape formats are not here:
+/// kept by itself. VICE writes to all of these. Caprice32 (cap32) writes a
+/// CPC disk's changes beside it, in the copy's folder (see
+/// [`computer_play::saves_kept_with_copy`]), and never into the disk. Its tape formats are not here:
 /// VICE left a `.t64` and a `.tap` untouched even by a program saving to them,
 /// for its RetroArch core has no RECORD button.
 fn loose_disk_formats(platform_id: &str) -> &'static [&'static str] {
     match platform_id {
         COMMODORE_64 => &["d64", "g64", "d71", "d81", "d81ns"],
         "Commodore 128" => &["d64", "g64", "d71", "d81"],
+        "Amstrad CPC" => &["dsk"],
         _ => &[],
     }
 }
@@ -145,18 +148,23 @@ fn redirect_for_launch_at(
     }
     if is_loose_single_file(platform_id, content) {
         return if is_loose_disk(platform_id, content) {
-            let started = redirect_loose_disks(&root, content, arguments, &names_in_history)?;
+            let (started, home) =
+                redirect_loose_disks_home(&root, content, arguments, &names_in_history)?;
             let store = computer_play::Store::of(&root, content, &digest_of(content)?)?;
             let play = store.play()?;
+            let own_saves = computer_play::saves_kept_with_copy(platform_id);
             // Nothing chosen is the controller's left stick for the joystick,
             // and that is never a reason not to play: the D-pad works anyway.
-            let chosen = play != computer_play::Play::default();
+            // Saves that cannot be kept with the copy are.
+            let chosen = play != computer_play::Play::default() || own_saves;
             let settings = match super::copy_settings::Settings::of(profile) {
                 Ok(settings) => settings,
                 Err(_) if !chosen => return Ok(()),
                 Err(error) => return Err(error),
             };
-            match computer_play::prepare(&settings, arguments, &started, &store, &play) {
+            match computer_play::prepare(
+                &settings, arguments, &started, &home, own_saves, &store, &play,
+            ) {
                 Err(_) if !chosen => Ok(()),
                 done => done,
             }
@@ -240,19 +248,31 @@ pub(crate) fn redirect_loose_into(
 
 /// Keeps every disk of the game `content` is a disk of. Several are started
 /// from a private playlist, which RetroArch swaps disks by.
+#[cfg(test)]
 pub(crate) fn redirect_loose_disks(
     root: &Path,
     content: &Path,
     arguments: &mut [OsString],
     history: History,
 ) -> Result<PathBuf, String> {
-    let kept = keep_loose_disks(root, content, history)?;
+    redirect_loose_disks_home(root, content, arguments, history).map(|(started, _)| started)
+}
+
+/// [`redirect_loose_disks`], and the game's own private folder: the one its
+/// first disk is kept in, whose backups take in what is saved there.
+fn redirect_loose_disks_home(
+    root: &Path,
+    content: &Path,
+    arguments: &mut [OsString],
+    history: History,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (kept, home) = keep_loose_disks_home(root, content, history)?;
     let started = match kept.as_slice() {
         [only] => only.clone(),
         several => disk_list(root, content, several, "m3u", "")?,
     };
     redirect_arguments(arguments, content, &started)?;
-    Ok(started)
+    Ok((started, home))
 }
 
 /// What the game `content` is played with. Makes no copy.
@@ -349,11 +369,21 @@ fn is_game_folder(folder: &Path) -> bool {
 ///
 /// The disks the player added to it come after its own.
 fn keep_loose_disks(root: &Path, content: &Path, history: History) -> Result<Vec<PathBuf>, String> {
+    keep_loose_disks_home(root, content, history).map(|(kept, _)| kept)
+}
+
+/// [`keep_loose_disks`], and the kept folder of the game's first disk.
+fn keep_loose_disks_home(
+    root: &Path,
+    content: &Path,
+    history: History,
+) -> Result<(Vec<PathBuf>, PathBuf), String> {
     let (mut kept, folders) = keep_own_disks(root, content, history)?;
+    let home = folders.first().cloned().ok_or("the game has no disk")?;
     for folder in &folders {
         kept.extend(added_disks(folder)?);
     }
-    Ok(kept)
+    Ok((kept, home))
 }
 
 /// The disks in a game's folder that the player added, by name.
@@ -1359,6 +1389,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cpc_games_saves_folder_is_the_kept_folder_that_holds_its_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let disk = |side: &str| dir.path().join(format!("Game (Side {side}).dsk"));
+        for side in ["A", "B"] {
+            fs::write(disk(side), format!("pristine {side}")).unwrap();
+        }
+        let mut arguments = vec![disk("A").into_os_string()];
+        let (started, home) =
+            redirect_loose_disks_home(&root, &disk("A"), &mut arguments, &|_| Ok(Vec::new()))
+                .unwrap();
+        // Started from a list kept elsewhere; both disks are in `home`, which
+        // the game's backups take in whole.
+        assert!(started.ends_with("Game (Side A).m3u"));
+        assert!(!started.starts_with(&home));
+        let disks = listed(&started);
+        assert_eq!(disks.len(), 2);
+        for copy in &disks {
+            let real = fs::canonicalize(copy).unwrap();
+            assert!(
+                real.starts_with(fs::canonicalize(&home).unwrap()),
+                "{copy:?}"
+            );
+        }
+        // One disk alone: its own copy, in the same kind of folder.
+        let solo = dir.path().join("Solo.dsk");
+        fs::write(&solo, "solo").unwrap();
+        let mut arguments = vec![solo.clone().into_os_string()];
+        let (started, home) =
+            redirect_loose_disks_home(&root, &solo, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+        assert!(started.starts_with(&home));
+        for side in ["A", "B"] {
+            assert_eq!(
+                fs::read_to_string(disk(side)).unwrap(),
+                format!("pristine {side}")
+            );
+        }
+    }
+
+    #[test]
     fn every_disk_of_a_c64_game_is_kept_and_swapped_from_a_private_list() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("game-working");
@@ -1452,6 +1522,11 @@ mod tests {
         }
         assert!(applies("Commodore 128", &disk(1)));
         assert!(!applies("Commodore Plus-4", &disk(1)));
+        // A CPC disk plays from a copy; the same file for another system
+        // that shares the container does not.
+        let cpc = dir.path().join("Game.dsk");
+        assert!(applies("Amstrad CPC", &cpc));
+        assert!(!applies("ZX Spectrum", &cpc));
     }
 
     /// A library game, renamed and renamed back by EmuWiz itself.
