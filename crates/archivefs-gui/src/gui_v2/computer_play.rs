@@ -5,7 +5,7 @@
 use super::{App, library::Game};
 use crate::ui::theme;
 use archivefs_core::launch::computer_play::{
-    CHANGING_DISKS, Choice, Controls, FileState, PORTS, Play, applies, has_80_columns,
+    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies, has_80_columns,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -145,6 +145,9 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         Some(port) => format!("The controller is plugged into port {port} for this game."),
         None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
     });
+    if let Some(own) = &play.game_options {
+        ui.colored_label(theme::warning(ui), game_options_note(own, screens));
+    }
     ui.colored_label(theme::warning(ui), CHANGING_DISKS);
     if let Some(when) = play.changing_disks {
         ui.colored_label(theme::warning(ui), when);
@@ -161,6 +164,33 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         });
     }
     (choice != play.choice).then_some(choice)
+}
+
+/// The game's own RetroArch options come first: what they set, and that the
+/// choices here then do not apply.
+fn game_options_note(own: &GameOptions, screens: bool) -> String {
+    let chosen = if screens {
+        "the joystick port and screen chosen here do"
+    } else {
+        "the joystick port chosen here does"
+    };
+    let port = match own.port.filter(|port| PORTS.contains(port)) {
+        Some(port) => format!("port {port}"),
+        None => "VICE's own port (port 2 unless changed)".into(),
+    };
+    let screen = match (screens, own.columns_80) {
+        (false, _) => String::new(),
+        (true, Some(true)) => ", and the screen is 80 columns".into(),
+        (true, Some(false)) => ", and the screen is 40 columns".into(),
+        (true, None) => ", and the screen is VICE's own".into(),
+    };
+    format!(
+        "This game has its own options in RetroArch ({}). RetroArch reads those instead of any \
+         other, so {chosen} not apply. In that file the controller is plugged into {port}{screen}. \
+         EmuWiz does not change that file: to use the choices here, delete those game options in \
+         RetroArch (Quick Menu > Core Options > Manage Core Options), or change them there.",
+        own.path.display()
+    )
 }
 
 #[cfg(test)]
@@ -189,6 +219,38 @@ mod tests {
     }
 
     #[test]
+    fn a_games_own_retroarch_options_are_shown_as_coming_first() {
+        assert!(!texts(&Play::default(), true).contains("its own options in RetroArch"));
+        let play = Play {
+            game_options: Some(GameOptions {
+                path: PathBuf::from("/ra/config/VICE x128/Game.opt"),
+                columns_80: Some(true),
+                port: Some(1),
+            }),
+            ..Play::default()
+        };
+        let c128 = texts(&play, true);
+        assert!(c128.contains("This game has its own options in RetroArch"));
+        assert!(c128.contains("/ra/config/VICE x128/Game.opt"));
+        assert!(c128.contains("joystick port and screen chosen here do not apply"));
+        assert!(c128.contains("plugged into port 1, and the screen is 80 columns"));
+        assert!(c128.contains("EmuWiz does not change that file"));
+        let c64 = texts(
+            &Play {
+                game_options: Some(GameOptions {
+                    port: None,
+                    ..play.game_options.clone().unwrap()
+                }),
+                ..Play::default()
+            },
+            false,
+        );
+        assert!(c64.contains("joystick port chosen here does not apply"));
+        assert!(c64.contains("VICE's own port (port 2 unless changed)."));
+        assert!(!c64.contains("screen is"));
+    }
+
+    #[test]
     fn an_unknown_game_is_asked_about_and_a_known_one_is_not() {
         let unknown = texts(&Play::default(), false);
         assert!(unknown.contains("How do you play this game?"));
@@ -208,6 +270,7 @@ mod tests {
                 ("/ra/1.cfg".into(), FileState::Changed),
                 ("/ra/1.opt".into(), FileState::Changed),
             ],
+            game_options: None,
         };
         let known = texts(&known, true);
         assert!(known.contains("EmuWiz knows this game: Trinity (C128)"));

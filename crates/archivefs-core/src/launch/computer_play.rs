@@ -72,6 +72,11 @@ struct Kept {
     /// copy's folder alone. What is changed in RetroArch afterwards is not
     /// set back.
     options: BTreeMap<String, BTreeMap<String, String>>,
+    /// The game's own RetroArch options file, found at the last launch:
+    /// RetroArch then reads no other, so nothing chosen here applies. Only
+    /// ever read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_options: Option<PathBuf>,
 }
 
 impl Kept {
@@ -143,6 +148,31 @@ pub struct Play {
     pub changing_disks: Option<&'static str>,
     /// What was made for it in RetroArch's folders.
     pub made: Vec<(PathBuf, FileState)>,
+    /// The game's own RetroArch options, which come before what is chosen
+    /// here, as they were when it was last played and are still there.
+    pub game_options: Option<GameOptions>,
+}
+
+/// A game's own RetroArch options file and what it sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameOptions {
+    pub path: PathBuf,
+    /// Its screen, if it sets one: the 80-column one or not.
+    pub columns_80: Option<bool>,
+    /// Its joystick port, if it sets one.
+    pub port: Option<u8>,
+}
+
+impl GameOptions {
+    /// What `path` sets, if it is there.
+    fn read(path: &Path) -> Option<Self> {
+        let text = read(path).ok().flatten()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            columns_80: value(&text, SCREEN).map(|screen| screen == screen_name(true)),
+            port: value(&text, PORT).and_then(|port| port.parse().ok()),
+        })
+    }
 }
 
 impl Play {
@@ -240,6 +270,7 @@ impl Store {
             known: verified(&self.digest).map(|game| (game.name, game.choice)),
             changing_disks: verified(&self.digest).map(|game| game.changing_disks),
             made,
+            game_options: kept.game_options.as_deref().and_then(GameOptions::read),
         })
     }
 
@@ -576,10 +607,12 @@ fn options(
         }
     }
     // The game's own options come first, and RetroArch then reads no other:
-    // they are the player's, so nothing is set beside them.
-    if let Some(own) = settings.game_options(core, started)?
-        && std::fs::symlink_metadata(&own).is_ok()
-    {
+    // they are the player's, so nothing is set beside them, and the game's
+    // page says so.
+    kept.game_options = settings
+        .game_options(core, started)?
+        .filter(|own| std::fs::symlink_metadata(own).is_ok());
+    if kept.game_options.is_some() {
         set.clear();
     }
     if set.is_empty() && back.is_empty() {
@@ -1069,6 +1102,42 @@ mod tests {
         fs::remove_file(&own).unwrap();
         player.launch("other").unwrap();
         assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "1");
+        player.unchanged(FULL);
+    }
+
+    #[test]
+    fn a_games_own_options_are_shown_with_what_they_set_and_never_changed() {
+        let player = Player::new(FULL);
+        let own = player.dir.path().join("config/VICE x128/Game.opt");
+        let text = format!("{OPTIONS}{PORT} = \"1\"\n").replace("VICII", "VDC");
+        fs::write(&own, &text).unwrap();
+        // Not known before the game is played.
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        player.choose(
+            "other",
+            Choice {
+                port: Some(2),
+                columns_80: Some(false),
+                ..Choice::default()
+            },
+        );
+        player.launch("other").unwrap();
+        let shown = player.store("other").play().unwrap().game_options;
+        assert_eq!(
+            shown,
+            Some(GameOptions {
+                path: own.clone(),
+                columns_80: Some(true),
+                port: Some(1),
+            })
+        );
+        assert_eq!(fs::read_to_string(&own).unwrap(), text);
+        // Removed in RetroArch: no longer shown, and the choice is set.
+        fs::remove_file(&own).unwrap();
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        player.launch("other").unwrap();
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "2");
         player.unchanged(FULL);
     }
 
