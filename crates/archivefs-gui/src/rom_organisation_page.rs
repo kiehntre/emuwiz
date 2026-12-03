@@ -2709,8 +2709,10 @@ pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'stati
         OrganisationMode::RenameInPlace
         | OrganisationMode::MoveRealFile
         | OrganisationMode::OrganiseSymlinkOnly => Some(
-            "RetroArch playlists and ES-DE gamelists that list the old file names are not \
-             updated. RomM is not told either: it catches up at its next scan of the system.",
+            "RetroArch playlists that list the old file names are updated to the new ones \
+             (not while RetroArch is open; a backup of each is kept), and back again on Undo. \
+             ES-DE gamelists are not updated. RomM is not told either: it catches up at its \
+             next scan of the system.",
         ),
         OrganisationMode::BuildLinkedLibrary => None,
     }
@@ -6421,6 +6423,10 @@ mod tests {
             for name in ["RetroArch playlists", "ES-DE gamelists", "RomM"] {
                 assert!(note.contains(name), "{mode:?}: {note}");
             }
+            // B15: playlists follow; ES-DE does not, and the note says which.
+            assert!(note.contains("playlists that list the old file names are updated"));
+            assert!(note.contains("not while RetroArch is open"));
+            assert!(note.contains("ES-DE gamelists are not updated"));
         }
         // A linked library leaves the originals where they are.
         assert_eq!(
