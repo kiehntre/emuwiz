@@ -297,6 +297,48 @@ impl ReauditPlan {
     }
 }
 
+impl ReauditPlan {
+    /// For automatic runs: drops the saved rows whose last re-check saved
+    /// nothing and that [`prior_attempt`] says not to read again yet, with the
+    /// file unchanged since. Returns (settled, retry later). A catalogue set's
+    /// digest is not known here, so its rows are only ever held back for a
+    /// day, never as settled.
+    pub fn for_automatic_run(
+        &mut self,
+        database_path: &Path,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<(usize, usize), String> {
+        let notes: HashMap<(i64, String), crate::database::DatRecheckAttempt> =
+            Database::open_read_only(database_path)
+                .and_then(|db| db.dat_recheck_attempts())
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
+                .collect();
+        let now_unix = crate::retroachievements::now_unix_seconds();
+        let (mut settled, mut later) = (0, 0);
+        for group in &mut self.groups {
+            let sha = catalogues
+                .get(&group.source_id)
+                .and_then(|catalogue| catalogue.sha256.as_deref());
+            let source_id = group.source_id.clone();
+            group.items.retain(|item| {
+                match notes
+                    .get(&(item.archive_id, source_id.clone()))
+                    .and_then(|note| prior_attempt(note, sha, &item.path, now_unix))
+                {
+                    Some(PriorAttempt::Settled) => settled += 1,
+                    Some(PriorAttempt::RetryLater) => later += 1,
+                    Some(PriorAttempt::RetryDue) | None => return true,
+                }
+                false
+            });
+        }
+        self.groups.retain(|group| !group.items.is_empty());
+        Ok((settled, later))
+    }
+}
+
 /// Lists the saved rows that are not current evidence and groups the ones a
 /// check can cover. Opens the library read-only; reads no game content.
 /// Games on network or archive-mounted storage are left out
@@ -491,6 +533,12 @@ pub struct FirstMatchPlan {
     /// catalogue bytes without saving a result. A limited run takes them
     /// last, so it always reaches games never tried.
     pub retry: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games whose earlier answer was definitive
+    /// ([`PriorAttempt::Settled`]).
+    pub settled_before: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games that failed for a reason that can pass, too
+    /// recently to try again automatically ([`PriorAttempt::RetryLater`]).
+    pub retry_later: BTreeSet<i64>,
     /// Games without a saved result that cannot be matched now, by system
     /// and reason, in a stable order.
     pub waiting: Vec<FirstMatchWaiting>,
@@ -559,7 +607,28 @@ impl FirstMatchPlan {
             .flat_map(|group| group.items.iter().map(|item| item.archive_id))
             .collect();
         self.retry.retain(|id| planned.contains(id));
+        self.settled_before.retain(|id| planned.contains(id));
+        self.retry_later.retain(|id| planned.contains(id));
         self
+    }
+
+    /// For automatic runs: drops the games an earlier run already answered
+    /// definitively against these catalogue bytes, and the ones that failed
+    /// for a reason that can pass less than a day ago; both with the file
+    /// unchanged since. Returns how many of each. A person's own check reads
+    /// them all.
+    pub fn for_automatic_run(&mut self) -> (usize, usize) {
+        let settled = std::mem::take(&mut self.settled_before);
+        let later = std::mem::take(&mut self.retry_later);
+        for group in &mut self.plan.groups {
+            group.items.retain(|item| {
+                !settled.contains(&item.archive_id) && !later.contains(&item.archive_id)
+            });
+        }
+        self.plan.groups.retain(|group| !group.items.is_empty());
+        self.retry
+            .retain(|id| !settled.contains(id) && !later.contains(id));
+        (settled.len(), later.len())
     }
 
     /// Games left out of this run by a limit.
@@ -628,17 +697,14 @@ pub fn plan_first_matching_in(
 ) -> Result<FirstMatchPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
-    // (game, catalogue, catalogue digest) a previous run tried and saved
-    // nothing for.
-    let tried: BTreeSet<(i64, String, String)> = db
+    // (game, catalogue): what a previous run that saved nothing found.
+    let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter_map(|note| {
-            note.catalogue_sha256
-                .map(|sha| (note.archive_id, note.dat_source_id, sha))
-        })
+        .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
         .collect();
+    let now_unix = crate::retroachievements::now_unix_seconds();
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
@@ -743,8 +809,18 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if tried.contains(&(archive.id, source_id.clone(), catalogue_sha)) {
+        if let Some(prior) = tried
+            .get(&(archive.id, source_id.clone()))
+            .and_then(|note| {
+                prior_attempt(note, Some(&catalogue_sha), &archive.absolute_path, now_unix)
+            })
+        {
             first.retry.insert(archive.id);
+            match prior {
+                PriorAttempt::Settled => first.settled_before.insert(archive.id),
+                PriorAttempt::RetryLater => first.retry_later.insert(archive.id),
+                PriorAttempt::RetryDue => false,
+            };
         }
         groups
             .entry((source_id, platform))
@@ -1111,16 +1187,97 @@ pub enum ReauditProgress {
 /// Held for a whole run so two re-checks of one library never interleave.
 struct RunLock {
     _file: File,
+    background: bool,
+    path: PathBuf,
+}
+
+/// Per library (by its run-lock path): whether an automatic background run
+/// ([`run_reaudit_in_background`]) of this process holds the run lock, and
+/// how many runs someone asked for are waiting for it to let go. Keyed by
+/// library so a re-check of one library never stops a background run of
+/// another, and one background run ending never clears another's flag.
+#[derive(Default)]
+struct YieldState {
+    background_holding: bool,
+    foreground_waiting: usize,
+}
+static YIELD: std::sync::Mutex<Option<HashMap<PathBuf, YieldState>>> = std::sync::Mutex::new(None);
+/// How long a run someone asked for waits for a background run to stop.
+const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn with_yield<T>(lock_path: &Path, f: impl FnOnce(&mut YieldState) -> T) -> T {
+    let mut all = YIELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = all.get_or_insert_with(HashMap::new);
+    let state = map.entry(lock_path.to_path_buf()).or_default();
+    let out = f(state);
+    if !state.background_holding && state.foreground_waiting == 0 {
+        map.remove(lock_path);
+    }
+    out
+}
+
+/// Whether a run someone asked for is waiting for this library's background
+/// run: that run should stop at once (its current set is given up, so
+/// nothing of it is saved) and try again later.
+pub fn background_yield_requested(database_path: &Path) -> bool {
+    RunLock::lock_path(database_path)
+        .is_ok_and(|path| with_yield(&path, |state| state.foreground_waiting > 0))
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if self.background {
+            with_yield(&self.path, |state| state.background_holding = false);
+        }
+    }
 }
 
 impl RunLock {
-    fn acquire(database_path: &Path) -> Result<Self, String> {
+    fn lock_path(database_path: &Path) -> Result<PathBuf, String> {
         let mut name = database_path
             .file_name()
             .ok_or("The library database path has no file name.")?
             .to_os_string();
         name.push(".recheck.lock");
-        let path = database_path.with_file_name(name);
+        Ok(database_path.with_file_name(name))
+    }
+
+    /// A background run never waits. A run someone asked for waits (at most
+    /// [`FOREGROUND_WAIT`]) only for a background run of this process on the
+    /// same library, which stops as soon as it sees
+    /// [`background_yield_requested`]; any other holder is refused at once,
+    /// as before.
+    fn acquire_as(database_path: &Path, background: bool) -> Result<Self, String> {
+        let first = Self::acquire(database_path, background);
+        if first.is_ok() || background {
+            return first;
+        }
+        let path = Self::lock_path(database_path)?;
+        let waiting = with_yield(&path, |state| {
+            state.background_holding && {
+                state.foreground_waiting += 1;
+                true
+            }
+        });
+        if !waiting {
+            return first;
+        }
+        let deadline = std::time::Instant::now() + FOREGROUND_WAIT;
+        let result = loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let attempt = Self::acquire(database_path, false);
+            if attempt.is_ok() || std::time::Instant::now() >= deadline {
+                break attempt;
+            }
+        };
+        with_yield(&path, |state| state.foreground_waiting -= 1);
+        result
+    }
+
+    fn acquire(database_path: &Path, background: bool) -> Result<Self, String> {
+        let path = Self::lock_path(database_path)?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -1135,7 +1292,14 @@ impl RunLock {
                 "Another re-check of this library is already running. Nothing was checked.".into(),
             );
         }
-        Ok(Self { _file: file })
+        if background {
+            with_yield(&path, |state| state.background_holding = true);
+        }
+        Ok(Self {
+            _file: file,
+            background,
+            path,
+        })
     }
 }
 
@@ -1345,9 +1509,7 @@ impl Seen {
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
             DatVerificationState::NoMatch => Self::NoMatch(Box::new(identity)),
             DatVerificationState::FilenameOnlyNotVerified => Self::NoEntry,
-            DatVerificationState::NoUsableEvidence => {
-                Self::Unsettled("no usable content evidence".into())
-            }
+            DatVerificationState::NoUsableEvidence => Self::Unsettled(NO_USABLE_EVIDENCE.into()),
         }
     }
 
@@ -1367,6 +1529,91 @@ impl Seen {
             Self::Unsettled(reason.to_string())
         }
     }
+}
+
+const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
+const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
+const NO_CATALOGUE_DEFINITIVE: &str =
+    "No catalogue of the system could give a definitive result for it";
+const NO_USABLE_EVIDENCE: &str = "no usable content evidence";
+
+/// How long a game whose last check failed for a reason that can pass (a
+/// read error, storage, the file changing during the read, a catalogue that
+/// could not be read) waits before an automatic run tries it again. Each
+/// try records a new time, so an automatic run tries it at most once a day.
+pub const TEMPORARY_FAILURE_RETRY_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// What an earlier check that saved nothing means for reading a game again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorAttempt {
+    /// The answer was definitive (catalogues disagree, one lists it twice,
+    /// only a CRC match, formats or evidence the catalogue cannot settle):
+    /// the same file against the same catalogue bytes gives it again.
+    Settled,
+    /// The failure can pass, and it was less than a day ago.
+    RetryLater,
+    /// The failure can pass, and an automatic run may try it again now.
+    RetryDue,
+}
+
+/// Whether a saved reason is a definitive answer for unchanged inputs.
+/// Anything not named here counts as a failure that can pass, so a new
+/// reason is retried (at most daily), never given up on.
+fn reason_is_definitive(reason: &str) -> bool {
+    use super::library_verification::{
+        MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+    };
+    [
+        NOT_IN_CATALOGUE_FORMATS,
+        MEMBERS_WITHOUT_RESULT,
+        NO_DEFINITIVE_RESULT,
+        ONLY_CRC_MATCH,
+        NO_CATALOGUE_DEFINITIVE,
+    ]
+    .contains(&reason)
+        || reason.starts_with(CATALOGUES_DISAGREE)
+        || reason.ends_with(LISTED_MORE_THAN_ONCE)
+        || (reason.starts_with("Not settled by ")
+            && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
+}
+
+/// Whether the file at `path` changed (written, replaced, moved in) after
+/// `attempted_at` (`YYYY-MM-DDTHH:MM:SSZ`, which sorts as time). Metadata
+/// only; a file that cannot be looked at counts as changed.
+fn changed_since(path: &Path, attempted_at: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            crate::format_unix_timestamp_utc(meta.mtime().max(meta.ctime())).as_str() > attempted_at
+        }
+        Err(_) => true,
+    }
+}
+
+/// What `note` (an earlier check of the game at `path` that saved nothing)
+/// means now, or `None` when it no longer applies: other catalogue bytes, or
+/// the file changed since. `catalogue_sha256` is the digest the game would
+/// be read against now, when known; without it nothing counts as settled.
+pub fn prior_attempt(
+    note: &crate::database::DatRecheckAttempt,
+    catalogue_sha256: Option<&str>,
+    path: &Path,
+    now_unix: i64,
+) -> Option<PriorAttempt> {
+    let then = note.catalogue_sha256.as_deref()?;
+    if catalogue_sha256.is_some_and(|now| now != then) || changed_since(path, &note.attempted_at) {
+        return None;
+    }
+    if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
+        return Some(PriorAttempt::Settled);
+    }
+    let due = crate::format_unix_timestamp_utc(now_unix - TEMPORARY_FAILURE_RETRY_AFTER_SECS);
+    Some(if note.attempted_at.as_str() > due.as_str() {
+        PriorAttempt::RetryLater
+    } else {
+        PriorAttempt::RetryDue
+    })
 }
 
 /// How one game of a set is settled from what every catalogue of its
@@ -1395,10 +1642,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
-        return Settled::Ambiguous(format!(
-            "{} lists it more than once, or only in part",
-            names[index]
-        ));
+        return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
     }
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
@@ -1412,7 +1656,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
-            "The catalogues disagree: {}",
+            "{CATALOGUES_DISAGREE}{}",
             named
                 .iter()
                 .map(|(index, name)| format!(
@@ -1432,7 +1676,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
             .map(|(index, _)| index)
             .collect();
         if verified.is_empty() {
-            return Settled::Unsettled("Only a CRC match; not verified".into());
+            return Settled::Unsettled(ONLY_CRC_MATCH.into());
         }
         // Every verifying catalogue must have read the same content from the
         // same file object.
@@ -1459,9 +1703,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
-        return Settled::Unsettled(
-            "No catalogue of the system could give a definitive result for it".into(),
-        );
+        return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
         return Settled::Unsettled("The file read was not recorded; check it again".into());
@@ -1984,7 +2226,56 @@ pub fn run_reaudit(
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
 ) -> Result<ReauditReport, String> {
-    let _lock = RunLock::acquire(database_path)?;
+    let lock = RunLock::acquire_as(database_path, false)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+/// [`run_reaudit`] for automatic background identification
+/// ([`super::auto_identify`]): it never waits for the run lock, and a run
+/// someone asks for meanwhile waits for it to stop instead of being refused
+/// (the background run watches [`background_yield_requested`]).
+pub fn run_reaudit_in_background(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<ReauditReport, String> {
+    let lock = RunLock::acquire_as(database_path, true)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_locked(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+    _lock: RunLock,
+) -> Result<ReauditReport, String> {
     let planned = plan.games();
     let mut report = ReauditReport {
         planned,
