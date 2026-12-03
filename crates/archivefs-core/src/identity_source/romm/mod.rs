@@ -27,6 +27,7 @@ pub mod capability;
 pub mod client;
 pub mod config;
 pub mod connectivity;
+pub mod continuity;
 pub mod duplicate_provider_report;
 pub mod enrichment;
 pub mod hash_match;
