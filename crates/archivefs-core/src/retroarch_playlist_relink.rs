@@ -61,6 +61,74 @@ pub fn retroarch_is_running() -> bool {
         })
 }
 
+/// An item's game file and its `#member` suffix, if any.
+fn item_file(path: &str) -> (&str, Option<&str>) {
+    match path.split_once('#') {
+        Some((file, member)) => (file, Some(member)),
+        None => (path, None),
+    }
+}
+
+/// The game an item's file belongs to: the file itself, or the game folder
+/// it sits inside.
+fn listed_game(file: &str, is_game: impl Fn(&Path) -> bool) -> Option<&Path> {
+    Path::new(file)
+        .ancestors()
+        .find(|ancestor| is_game(ancestor))
+}
+
+/// Playlists bigger than this are not read for the preview.
+const MAX_PLAYLIST_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Which of `games` each playlist in `dirs` lists, read only (the same files
+/// and matching as [`relink_playlists`]). The result maps each listed game to
+/// the playlists that name it. Legacy six-line playlists and unreadable files
+/// are left out.
+pub fn playlists_listing(
+    dirs: &[PathBuf],
+    games: &std::collections::BTreeSet<PathBuf>,
+) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut listed: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    if games.is_empty() {
+        return listed;
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lpl")))
+            .collect();
+        files.sort();
+        for file in files {
+            let readable = std::fs::symlink_metadata(&file)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_PLAYLIST_BYTES);
+            let Some(value) = readable
+                .then(|| std::fs::read_to_string(&file).ok())
+                .flatten()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            else {
+                continue;
+            };
+            let Some(items) = value.get("items").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut named = std::collections::BTreeSet::new();
+            for path in items.iter().filter_map(|item| item.get("path")?.as_str()) {
+                if let Some(game) = listed_game(item_file(path).0, |game| games.contains(game)) {
+                    named.insert(game.to_path_buf());
+                }
+            }
+            for game in named {
+                listed.entry(game).or_default().push(file.clone());
+            }
+        }
+    }
+    listed
+}
+
 /// Rewrites one playlist's text. `None` when nothing in it refers to a moved
 /// game; `Err` when it is not a JSON playlist.
 pub fn relink_text(
@@ -77,14 +145,10 @@ pub fn relink_text(
         let Some(path) = item.get("path").and_then(Value::as_str) else {
             continue;
         };
-        let (file, member) = match path.split_once('#') {
-            Some((file, member)) => (file, Some(member)),
-            None => (path, None),
-        };
-        // The file itself moved, or it sits inside a moved game folder.
-        let moved = Path::new(file).ancestors().find_map(|ancestor| {
-            let new = moves.get(ancestor)?;
-            let rest = Path::new(file).strip_prefix(ancestor).ok()?;
+        let (file, member) = item_file(path);
+        let moved = listed_game(file, |game| moves.contains_key(game)).and_then(|game| {
+            let new = moves.get(game)?;
+            let rest = Path::new(file).strip_prefix(game).ok()?;
             Some(if rest.as_os_str().is_empty() {
                 new.clone()
             } else {
@@ -327,5 +391,46 @@ mod tests {
             std::fs::read_to_string(&legacy).unwrap(),
             "/games/snes/Game (USA).zip\nG\n"
         );
+    }
+
+    #[test]
+    fn external_listing_reads_which_playlists_name_each_game_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let favourites = dir.path().join("content_favorites.lpl");
+        let text = r#"{"items":[{"path":"/games/snes/Game (USA).zip#Game (USA).sfc"},{"path":"/games/snes/Other.zip"}]}"#;
+        std::fs::write(&favourites, text).unwrap();
+        let history = dir.path().join("content_history.lpl");
+        std::fs::write(
+            &history,
+            r#"{"items":[{"path":"/games/ps3/Game [BLES1]/PS3_GAME/USRDIR/EBOOT.BIN"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("old.lpl"),
+            "/games/snes/Game (USA).zip\nG\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&favourites, dir.path().join("linked.lpl")).unwrap();
+        let games = std::collections::BTreeSet::from([
+            PathBuf::from("/games/snes/Game (USA).zip"),
+            PathBuf::from("/games/ps3/Game [BLES1]"),
+            PathBuf::from("/games/snes/Unlisted.zip"),
+        ]);
+
+        let listed = playlists_listing(&[dir.path().to_path_buf()], &games);
+
+        assert_eq!(
+            listed,
+            BTreeMap::from([
+                (PathBuf::from("/games/ps3/Game [BLES1]"), vec![history]),
+                (
+                    PathBuf::from("/games/snes/Game (USA).zip"),
+                    vec![favourites.clone()]
+                ),
+            ])
+        );
+        assert_eq!(std::fs::read_to_string(&favourites).unwrap(), text);
+        assert!(playlists_listing(&[dir.path().to_path_buf()], &Default::default()).is_empty());
     }
 }
