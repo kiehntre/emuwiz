@@ -943,6 +943,25 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
         preferences::load_at(&settings).unwrap().systems.groups[0].id,
         id
     );
+
+    // Choosing another SNES version moves the group's SNES member to it, so
+    // Open goes to the version now shown (Codex P2 on #685).
+    let snes_lead = |app: &App| {
+        let systems = app.one_per_game.systems().unwrap();
+        systems.view.groups[0]
+            .members
+            .iter()
+            .find(|member| member.platform == "SNES")
+            .map(|member| member.lead)
+    };
+    assert_ne!(snes_lead(&app), Some(3));
+    let index = app.one_per_game.index().unwrap().clone();
+    let work = index.work(1).unwrap();
+    let japan = work.edition_of(3).unwrap();
+    let (work, edition) = preferences::pin_for(work, japan).unwrap();
+    app.one_per_game.change_pin(work, Some(edition), &context);
+    settle(&mut app);
+    assert_eq!(snes_lead(&app), Some(3), "the chosen version leads");
 }
 
 fn built_index(app: &App) -> EditionIndex {
