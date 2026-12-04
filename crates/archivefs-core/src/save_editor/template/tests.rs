@@ -987,7 +987,8 @@ fn templates_are_shared_as_files_never_overwriting_and_never_accepted_for_the_pe
 /// Oracle games. An unused slot holds leftover bytes (no marker, wrong sum).
 const SLOT_BASE: usize = 0x10;
 const SLOT_STRIDE: usize = 0x550;
-const SLOT_MARK: &[u8] = b"Z21216-0";
+// Made up: a real game's marker would make a built-in format claim the file.
+const SLOT_MARK: &[u8] = b"QSAVE-07";
 
 fn slot_rule() -> checksum::TemplateChecksum {
     checksum::TemplateChecksum {
@@ -1056,7 +1057,7 @@ fn per_slot_checksums_are_found_as_one_rule_with_the_slots_marker() {
         .as_ref()
         .expect("the unused slot is told apart");
     assert_eq!(marker.at, 0x12);
-    assert!(marker.hex.starts_with("5a3231"), "{marker:?}");
+    assert!(marker.hex.starts_with("5153415645"), "{marker:?}");
     assert!(checksum.summary().contains("each of 3 save slots"));
 
     // As a template: an edit in slot 1 fixes slot 1's checksum only; slot 2
@@ -1117,7 +1118,7 @@ fn a_repeated_checksum_with_an_unused_slot_round_trips_and_its_slots_are_checked
         stride: SLOT_STRIDE as u64,
         marker: Some(Marker {
             at: 0x12,
-            hex: "5a3231".into(),
+            hex: "5153415645".into(),
         }),
     });
     rule.check(0x2000).unwrap();
@@ -1220,6 +1221,25 @@ fn real_multi_slot_save_copies_validate_against_the_built_in_format() {
         "only the edited slot: {changed:?}"
     );
     eprintln!("edit at {at} changed {changed:?}; built-in checksums all correct");
+
+    // For trying in the game: file 1 renamed, fixed up by the found rule.
+    if let Some(out) = std::env::var_os("EMUWIZ_REAL_SAVE_OUT") {
+        let name = slot.at as usize + 0x52;
+        assert_eq!(&original[name..name + 3], b"AAA", "file 1's name");
+        let mut renamed = original.clone();
+        renamed[name..name + 3].copy_from_slice(b"ZED");
+        for slot in rule.in_use(&original) {
+            slot.put(&mut renamed);
+        }
+        let built_in = SaveDocument::open(renamed.clone()).expect("the same game's save");
+        assert!(built_in.checksums().iter().all(|sum| sum.ok()));
+        let changed: Vec<usize> = (0..renamed.len())
+            .filter(|&i| renamed[i] != original[i])
+            .collect();
+        assert!(changed.iter().all(|i| span.contains(i)), "{changed:?}");
+        fs::write(&out, &renamed).unwrap();
+        eprintln!("renamed copy written; changed {changed:?}");
+    }
 }
 
 #[test]
