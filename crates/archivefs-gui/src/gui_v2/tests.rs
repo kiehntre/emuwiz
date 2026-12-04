@@ -12548,7 +12548,8 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
 fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
     use super::storage_recompress::{self as rvz, Offer, tests::Fixture};
     use super::storage_review::StorageReview;
-    const SIZE: [f32; 2] = [1100.0, 900.0];
+    // Tall enough that the confirmation's buttons are never below the fold.
+    const SIZE: [f32; 2] = [1100.0, 1600.0];
     let fx = Fixture::new();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -12595,6 +12596,7 @@ fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
         &strings,
         "recoverable folder after the copy is verified"
     ));
+    assert!(has(&strings, "Convert and verify"), "{strings:?}");
     assert!(app.storage.recompress.job.is_none());
     assert!(
         !app.storage
@@ -12618,7 +12620,11 @@ fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
     // A refusal is shown with the core's reason.
     let taken = fx.dir.path().join("games/Game.rvz");
     std::fs::write(&taken, b"mine").unwrap();
-    click_label(&context, &mut app, SIZE, "Convert to RVZ…");
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
     click_label(&context, &mut app, SIZE, "Convert and verify");
     assert!(app.storage.recompress.job.is_some());
     pump_until(&context, &mut app, SIZE, |app| {
@@ -12631,7 +12637,11 @@ fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
     std::fs::remove_file(&taken).unwrap();
 
     // Confirmed run: verified result, honest about space, with Undo.
-    click_label(&context, &mut app, SIZE, "Convert to RVZ…");
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
     click_label(&context, &mut app, SIZE, "Convert and verify");
     pump_until(&context, &mut app, SIZE, |app| {
         app.storage.recompress.job.is_none()
