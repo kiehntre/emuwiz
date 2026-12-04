@@ -561,7 +561,7 @@ fn a_game_replaced_during_the_catalogue_check_is_refused() {
 /// listed digest with the bytes it reads and refuses them; the unchanged
 /// file launches. Real scan, audit and database recheck; no stand-in.
 #[test]
-fn a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_time() {
+fn a_same_size_same_second_swap_is_refused_by_saved_evidence_and_by_the_byte_comparison() {
     use crate::database::tosec_disk_identity_tests::CpcCatalogueLab;
     let lab = CpcCatalogueLab::new("SOMEGAME");
     let marker_dir = tempfile::tempdir().unwrap();

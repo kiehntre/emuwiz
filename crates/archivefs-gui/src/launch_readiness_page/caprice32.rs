@@ -143,7 +143,7 @@ fn verified_identity(expected_game_key: &str, path: &Path) -> Result<VerifiedCpc
     // catalogue entry (key plus listed digest), and Core's own comparison
     // with the bytes accepts or refuses it. The database read itself and the
     // same comparison are covered together in Core
-    // (`a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_time`).
+    // (`a_same_size_same_second_swap_is_refused_by_saved_evidence_and_by_the_byte_comparison`).
     #[cfg(test)]
     {
         let _ = (expected_game_key, path);
