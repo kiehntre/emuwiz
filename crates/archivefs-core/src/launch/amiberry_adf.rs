@@ -459,24 +459,34 @@ pub fn preflight_amiberry_adf(
     database: &Database,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
-    preflight_with_identity(request, database, catalogues).map(|(reviewed, _)| reviewed)
+    preflight_with_identity(request, &catalogue_identity(database, catalogues))
+        .map(|(reviewed, _)| reviewed)
+}
+
+/// The production identity decision: the catalogue database, at click time.
+fn catalogue_identity<'a>(
+    database: &'a Database,
+    catalogues: &'a HashMap<String, ConfiguredCatalogue>,
+) -> impl Fn(&Path) -> Result<AmigaAdfLaunchIdentity, AmiberryAdfRefusal> + 'a {
+    move |path| {
+        database
+            .amiga_adf_launch_identity(path, catalogues)
+            .map_err(|error| AmiberryAdfRefusal::Database(error.to_string()))?
+            .map_err(AmiberryAdfRefusal::Identity)
+    }
 }
 
 /// [`preflight_amiberry_adf`], also returning the catalogue identity it
 /// re-derived (whose digest the launched copy must match).
 fn preflight_with_identity(
     request: &AmiberryAdfLaunchRequest,
-    database: &Database,
-    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    identify: &dyn Fn(&Path) -> Result<AmigaAdfLaunchIdentity, AmiberryAdfRefusal>,
 ) -> Result<(ReviewedAmiberryAdfProfile, AmigaAdfLaunchIdentity), AmiberryAdfRefusal> {
     let offered = &request.reviewed.request;
     if !is_adf(&offered.selected_content) {
         return Err(AmiberryAdfRefusal::NotAdf);
     }
-    let identity = database
-        .amiga_adf_launch_identity(&offered.selected_content, catalogues)
-        .map_err(|error| AmiberryAdfRefusal::Database(error.to_string()))?
-        .map_err(AmiberryAdfRefusal::Identity)?;
+    let identity = identify(&offered.selected_content)?;
     if identity.game_key != offered.identity_evidence {
         return Err(AmiberryAdfRefusal::IdentityChanged);
     }
@@ -591,7 +601,32 @@ pub fn launch_amiberry_adf_with(
         SafeLaunchSandboxError,
     >,
 ) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
-    let reviewed = preflight_amiberry_adf(request, database, catalogues)?;
+    launch_amiberry_adf_identified(
+        request,
+        &catalogue_identity(database, catalogues),
+        display,
+        open_manager,
+    )
+}
+
+/// [`launch_amiberry_adf_with`] with the click-time identity decision as a
+/// parameter. Production passes the catalogue recheck; tests can stand in
+/// for saved evidence that could not see a swap (for example on a
+/// filesystem that synthesizes ctime from mtime), to prove the digest of the
+/// launched copy still refuses it.
+pub(crate) fn launch_amiberry_adf_identified(
+    request: &AmiberryAdfLaunchRequest,
+    identify: &dyn Fn(&Path) -> Result<AmigaAdfLaunchIdentity, AmiberryAdfRefusal>,
+    display: &AmigaDisplaySettings,
+    open_manager: impl FnOnce() -> Result<
+        (
+            SandboxManager,
+            crate::launch::safe_launch_sandbox::CleanupReport,
+        ),
+        SafeLaunchSandboxError,
+    >,
+) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    let (reviewed, _) = preflight_with_identity(request, identify)?;
     // A private (0700) folder only this launch knows; the sandbox copies the
     // seed into the workspace and binds its hash before anything runs.
     let seed_directory = tempfile::Builder::new()
@@ -620,7 +655,7 @@ pub fn launch_amiberry_adf_with(
     let (manager, _cleanup) = open_manager()?;
     let prepared = manager.prepare(&plan)?;
     // Recheck after the copy: the disk copied must be the disk reviewed.
-    let (again, identity) = preflight_with_identity(request, database, catalogues)?;
+    let (again, identity) = preflight_with_identity(request, identify)?;
     if again != reviewed {
         return Err(AmiberryAdfRefusal::Changed);
     }

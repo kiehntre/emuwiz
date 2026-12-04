@@ -7,7 +7,7 @@
 use super::*;
 use crate::launch::amiberry_adf::{
     AMIBERRY_DRIVE0_FLAG, AMIBERRY_NO_GUI_FLAG, AmiberryAdfLaunchRequest, AmiberryAdfRefusal,
-    build_amiberry_adf_request, launch_amiberry_adf_with,
+    build_amiberry_adf_request, launch_amiberry_adf_identified, launch_amiberry_adf_with,
 };
 use crate::launch::amiga_display::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
 use crate::launch::safe_launch_sandbox::{SandboxManager, SandboxedProcess};
@@ -77,13 +77,22 @@ fn offer(
     emu: &Amiberry,
 ) -> std::result::Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
     let identity = lab.identity("amiga", "speedball.adf").expect("verified");
+    offer_blind(lab, emu, &identity)
+}
+
+/// [`offer`] for a given identity decision.
+fn offer_blind(
+    lab: &Lab,
+    emu: &Amiberry,
+    identity: &crate::dat::amiga_adf_identity::AmigaAdfLaunchIdentity,
+) -> std::result::Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
     let profile = crate::patch_manager::discover_amiga_profiles(&emu.roots)
         .profiles
         .into_iter()
         .find(|p| p.emulator == AmigaEmulatorKind::Amiberry && p.eligible)
         .expect("Amiberry installation");
     build_amiberry_adf_request(
-        &identity,
+        identity,
         &lab.path("amiga", "speedball.adf"),
         &profile,
         &emu.roots,
@@ -244,31 +253,69 @@ fn a_changed_disk_executable_or_profile_after_the_offer_is_refused() {
     assert!(!emu.log.exists(), "nothing may start");
 }
 
-/// The library's identity trusts its scan record (size and modification
-/// time). A disk swapped for other bytes of the same size with the time put
-/// back passes that, and even the offer; the digest of the private copy does
-/// not, so nothing starts.
-#[test]
-fn a_same_size_same_time_swapped_disk_is_refused_before_amiberry_starts() {
-    let lab = single();
-    let emu = amiberry(&lab, &plain(&lab), None);
-    let original = lab.path("amiga", "speedball.adf");
-    let modified = fs::metadata(&original).unwrap().modified().unwrap();
-    let mut bytes = fs::read(&original).unwrap();
+/// Rewrites the disk in place with other bytes of the same size and puts
+/// its modification time back (as `cp -p` would). Returns the new bytes.
+fn swap_in_place(original: &Path) -> Vec<u8> {
+    let modified = fs::metadata(original).unwrap().modified().unwrap();
+    let mut bytes = fs::read(original).unwrap();
     bytes[100] ^= 1;
-    fs::write(&original, &bytes).unwrap();
+    fs::write(original, &bytes).unwrap();
     fs::File::options()
         .write(true)
-        .open(&original)
+        .open(original)
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert_eq!(fs::metadata(&original).unwrap().len(), bytes.len() as u64);
-    // An ordinary rewrite in place does not get past the saved evidence: the
-    // identity is refused, so no offer can be made. The digest check on the
-    // launched copy (`launched_copy_matches`, unit-tested) is the second
-    // line, for a swap the saved evidence cannot see.
+    assert_eq!(fs::metadata(original).unwrap().len(), bytes.len() as u64);
+    bytes
+}
+
+/// The saved DAT evidence records the audited file's inode and change time,
+/// so an ordinary same-size rewrite with the time put back is refused
+/// before any offer.
+#[test]
+fn a_same_size_same_time_rewrite_is_refused_by_the_saved_evidence() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let bytes = swap_in_place(&original);
     assert!(lab.identity("amiga", "speedball.adf").is_err());
+    assert!(!emu.log.exists(), "nothing may start");
+    assert_eq!(fs::read(&original).unwrap(), bytes, "the disk is untouched");
+}
+
+/// Where the saved evidence cannot see a swap (a filesystem that
+/// synthesizes ctime from mtime), its earlier answer still stands; the
+/// digest of the private copy Amiberry would run is what refuses it.
+#[test]
+fn a_swap_the_saved_evidence_cannot_see_is_refused_by_the_launched_copys_digest() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let request = offer(&lab, &emu).unwrap();
+    // What the saved evidence says while the disk is still the catalogued one.
+    let saved = lab.identity("amiga", "speedball.adf").unwrap();
+    let blind = |_: &Path| -> std::result::Result<_, AmiberryAdfRefusal> { Ok(saved.clone()) };
+    // With the disk unchanged, the blind decision launches: the seam itself
+    // refuses nothing.
+    let mut launched =
+        launch_amiberry_adf_identified(&request, &blind, &AmigaDisplaySettings::default(), || {
+            SandboxManager::open(emu.sandbox.path())
+        })
+        .expect("launched");
+    wait(&mut launched.process, Duration::from_secs(10));
+    fs::remove_file(&emu.log).unwrap();
+
+    let bytes = swap_in_place(&original);
+    // The offer binds the file as it is now, so only the bytes differ.
+    let request = offer_blind(&lab, &emu, &saved).expect("offered");
+    assert_eq!(
+        launch_amiberry_adf_identified(&request, &blind, &AmigaDisplaySettings::default(), || {
+            SandboxManager::open(emu.sandbox.path())
+        },)
+        .err(),
+        Some(AmiberryAdfRefusal::ContentMismatch)
+    );
     assert!(!emu.log.exists(), "nothing may start");
     assert_eq!(fs::read(&original).unwrap(), bytes, "the disk is untouched");
 }
