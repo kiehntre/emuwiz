@@ -768,13 +768,19 @@ pub struct DiscoveryEnvironment {
 }
 
 impl DiscoveryEnvironment {
+    /// Where Flatpak installs applications for this user and for the whole
+    /// system, as [`Self::from_process_environment`] resolves them.
+    pub fn process_flatpak_roots() -> (PathBuf, PathBuf) {
+        let user = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".local/share/flatpak"))
+            .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"));
+        (user, PathBuf::from("/var/lib/flatpak"))
+    }
+
     pub fn from_process_environment() -> Self {
         let home = std::env::var_os("HOME");
         let home_path = home.as_ref().map(PathBuf::from);
-        let user_flatpak_root = home_path
-            .as_ref()
-            .map(|home| home.join(".local/share/flatpak"))
-            .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"));
+        let (user_flatpak_root, system_flatpak_root) = Self::process_flatpak_roots();
         let app_image_search_roots = home_path
             .as_ref()
             .map(|home| {
@@ -789,19 +795,30 @@ impl DiscoveryEnvironment {
             std::env::var_os("XDG_DATA_HOME").as_deref(),
             std::env::var_os("XDG_DATA_DIRS").as_deref(),
         );
+        // The saved installation choice: a program, or a Flatpak RetroArch
+        // (its own sidecar). A choice that cannot be read is an empty path,
+        // which discovery refuses, so damage never turns into automatic.
+        let saved_choice =
+            |file: &str| crate::app_dirs::config_path(file).map_err(|e| e.to_string());
+        let explicit_executables = saved_choice(installation_selection::EXECUTABLE_OVERRIDE_FILE)
+            .and_then(|programs| {
+                let flatpak = saved_choice(installation_selection::FLATPAK_SELECTION_FILE)?;
+                installation_selection::load_installation_selection_at(
+                    &programs,
+                    &flatpak,
+                    &user_flatpak_root,
+                    &system_flatpak_root,
+                )
+            })
+            .map(|path| path.into_iter().collect())
+            .unwrap_or_else(|_| vec![PathBuf::new()]);
         Self {
             home,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             path: std::env::var_os("PATH"),
-            explicit_executables: crate::app_dirs::config_path(
-                installation_selection::EXECUTABLE_OVERRIDE_FILE,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|path| installation_selection::load_executable_override_at(&path))
-            .map(|path| path.into_iter().collect())
-            .unwrap_or_else(|_| vec![PathBuf::new()]),
+            explicit_executables,
             user_flatpak_root,
-            system_flatpak_root: PathBuf::from("/var/lib/flatpak"),
+            system_flatpak_root,
             app_image_search_roots,
             desktop_file_roots,
         }
@@ -1062,6 +1079,8 @@ pub fn discover_retroarch_environment_with_core_directory_override(
         filesystem,
         &mut profiles,
         &environment.explicit_executables,
+        &environment.user_flatpak_root,
+        &environment.system_flatpak_root,
     )?;
 
     profiles.sort_by(|left, right| {

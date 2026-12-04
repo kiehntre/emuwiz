@@ -2937,6 +2937,20 @@ impl RetroArchLaunchState {
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
+    /// Says, where a Play with cheats says which cheats it left out, why the
+    /// launch just started for `request` did not apply the game's cheats at
+    /// all. Call after [`Self::start`]; nothing is said for another launch.
+    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
+        let key = RetroArchLaunchKey::from_request(request);
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|(tracked, _)| *tracked == key)
+        {
+            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
+        }
+    }
+
     /// Stage B: Play with the cheats turned on for this game in EmuWiz's
     /// cheat library, through the canonical cheat launch (the person's own
     /// RetroArch settings, saves backed up first). Every refusal happens in
@@ -4129,7 +4143,7 @@ impl RetroArchRequestRefusal {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
             Self::FlatpakRefused(detail) => format!(
-                "The Flatpak RetroArch can't start this game: {detail}. Nothing was started or changed."
+                "The Flatpak RetroArch can't start this game: {detail}. EmuWiz does not switch to another RetroArch by itself; to use a different one, choose it in Emulator Setup. Nothing was started or changed."
             ),
             Self::Unconfirmed => {
                 "EmuWiz can't confirm the RetroArch settings this game launches with.".into()

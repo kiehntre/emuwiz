@@ -56,7 +56,9 @@ use crate::launch::process_spawn::{self, WatchedProcess};
 
 #[cfg(test)]
 use crate::launch::readiness::LaunchReadiness;
-use crate::launch::retroarch_command::{RetroArchCommand, build_retroarch_command_plan};
+use crate::launch::retroarch_command::{
+    RetroArchCommand, build_retroarch_command_plan_with_grants,
+};
 
 /// Replaces the one argv entry naming `content` with `replacement`. Fails
 /// closed when the content argument cannot be found exactly once.
@@ -248,14 +250,14 @@ pub enum LaunchPreflightErrorKind {
     /// readiness reported `Ready` - defense in depth against a future
     /// planner change silently widening what counts as "Ready".
     CandidateContentUnsupported,
-    /// [`build_retroarch_command_plan`] itself reported blockers.
+    /// [`build_retroarch_command_plan_with_grants`] itself reported blockers.
     CommandBlocked,
     /// More than one distinct RetroArch executable serves the selected
     /// profile, so none is started; `detail` names them.
     ExecutableAmbiguous,
     /// The explicit installation, executable identity or settings scope changed.
     ExecutableSelectionStale,
-    /// [`build_retroarch_command_plan`] reported no blockers but also no
+    /// [`build_retroarch_command_plan_with_grants`] reported no blockers but also no
     /// command - should be unreachable given the checks above, but never
     /// assumed.
     CommandMissing,
@@ -338,7 +340,7 @@ impl From<LaunchSpawnError> for LaunchExecutionError {
 /// identity/content/environment inspection fresh, using exactly the same
 /// authoritative machinery the rest of this crate already trusts
 /// ([`inspect_game_identity`], [`discover_retroarch_environment`],
-/// [`build_launch_plan`], [`build_retroarch_command_plan`]) - it never
+/// [`build_launch_plan`], [`build_retroarch_command_plan_with_grants`]) - it never
 /// re-derives or shortcuts any of their own logic.
 ///
 /// # Sequence
@@ -376,7 +378,7 @@ impl From<LaunchSpawnError> for LaunchExecutionError {
 ///    unverified-firmware warning, re-derived from the fresh firmware probe
 ///    in step 7) and its content must still be the narrow direct-plain-file shape
 ///    this phase supports.
-/// 9. [`build_retroarch_command_plan`] is rebuilt from the fresh identity/
+/// 9. [`build_retroarch_command_plan_with_grants`] is rebuilt from the fresh identity/
 ///    candidate/environment; it must report no blockers and a command.
 /// 10. Immediately before returning: the executable and core library are
 ///     re-checked to still exist, not be symlinks, and be regular files
@@ -403,23 +405,34 @@ enum FlatpakProfiles {
     PlainPlay,
 }
 
-/// Why a Flatpak RetroArch launch of this game would lose saves, if it would.
+/// What RetroArch's own settings say about keeping saves beside the game.
+enum SavesBesideGame {
+    No,
+    /// Save files or save states (`what`) are kept in the game's folder,
+    /// turned on in the settings file `file`.
+    Yes {
+        what: &'static str,
+        file: PathBuf,
+    },
+    /// Where saves go cannot be proved; the launch is refused with this.
+    Unprovable(String),
+}
+
+/// Whether the Flatpak RetroArch keeps save files or states beside the game.
 ///
-/// The game's folder is shown to the sandbox read-only, and that narrower
-/// grant applies even where the person's own Flatpak permissions make a
-/// parent folder writable. RetroArch settings that keep save files or states
-/// beside the game would therefore fail to write them, so such a launch is
-/// refused instead. Reads `retroarch.cfg` and the default-location override
-/// files for this core and game; never writes. A settings file that includes
-/// others cannot be proved and is refused too.
-fn flatpak_saves_beside_game_refusal(
+/// Reads `retroarch.cfg` and the default-location override files for this
+/// core and game; never writes. A settings file that includes others cannot
+/// be proved.
+fn flatpak_saves_beside_game(
     profile: &crate::emulator_environment::retroarch::RetroArchProfile,
     core_stem: &str,
     content_path: &Path,
-) -> Option<String> {
+) -> SavesBesideGame {
     use crate::cheat_finder::play_protect::content_dir_settings;
     if profile.config_file.path.lossy || profile.config_directory.path.lossy {
-        return Some("the Flatpak RetroArch's settings path is not exact".into());
+        return SavesBesideGame::Unprovable(
+            "the Flatpak RetroArch's settings path is not exact".into(),
+        );
     }
     let core_name = profile
         .cores
@@ -457,25 +470,145 @@ fn flatpak_saves_beside_game_refusal(
         }
         match content_dir_settings(&file) {
             Ok((saves, states)) if saves == Some(true) || states == Some(true) => {
-                return Some(format!(
-                    "the Flatpak RetroArch is set to keep {} beside the game ({}), but EmuWiz shows its sandbox the game's folder read-only, so they could not be written. Turn that setting off in RetroArch (Settings > Saving), or use a native RetroArch",
-                    if saves == Some(true) {
+                return SavesBesideGame::Yes {
+                    what: if saves == Some(true) {
                         "save files"
                     } else {
                         "save states"
                     },
-                    file.display()
-                ));
+                    file,
+                };
             }
             Ok(_) => {}
             Err(detail) => {
-                return Some(format!(
+                return SavesBesideGame::Unprovable(format!(
                     "where the Flatpak RetroArch keeps saves cannot be proved ({detail})"
                 ));
             }
         }
     }
+    SavesBesideGame::No
+}
+
+/// The filesystem type of the mount `folder` is on, from the text of
+/// `/proc/self/mountinfo`: the longest mount point that contains it.
+fn mount_type_of(mountinfo: &str, folder: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(point), Some(kind)) = (before.split(' ').nth(4), after.split(' ').next()) else {
+            continue;
+        };
+        // The kernel writes space, tab, newline and backslash as octal.
+        let point = point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        if folder.starts_with(&point) && best.as_ref().is_none_or(|(len, _)| point.len() >= *len) {
+            best = Some((point.len(), kind.to_string()));
+        }
+    }
+    best.map(|(_, kind)| kind)
+}
+
+/// Why an emulator's saves must not, or cannot, be written into `folder`:
+/// `None` for an ordinary writable folder of the person's own library.
+///
+/// EmuWiz itself never writes there in any case. This only decides whether a
+/// Flatpak RetroArch that is set to keep saves beside the game may be shown
+/// the folder read-write, as a native RetroArch already has it. An archive
+/// EmuWiz opened for this launch, a read-only drive or mount, an archive or
+/// remote mount (any FUSE filesystem other than a plain disk or a union of
+/// disks) and a folder the person cannot write to are all refused.
+fn game_folder_cannot_take_saves(folder: &Path, mountinfo: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = std::env::temp_dir();
+    if folder.strip_prefix(&temp).is_ok_and(|inside| {
+        inside.components().next().is_some_and(|first| {
+            let name = first.as_os_str().to_string_lossy();
+            name.starts_with(crate::zip_cartridge_stage::STAGE_PREFIX)
+                || name.starts_with(crate::archive_mount_stage::MOUNT_PREFIX)
+        })
+    }) {
+        return Some("the game is played from inside an archive, which is opened read-only".into());
+    }
+    match mount_type_of(mountinfo, folder) {
+        None => return Some("what kind of drive the game's folder is on could not be read".into()),
+        Some(kind)
+            if (kind == "fuse" || kind.starts_with("fuse."))
+                && !matches!(
+                    kind.as_str(),
+                    "fuse.mergerfs" | "fuse.unionfs" | "fuse.unionfs-fuse"
+                ) =>
+        {
+            return Some(format!(
+                "the game's folder is on an archive or remote mount ({kind}), which is never written to"
+            ));
+        }
+        Some(_) => {}
+    }
+    let Ok(name) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return Some("the game's folder has a name that cannot be checked".into());
+    };
+    // SAFETY: `name` is a valid NUL-terminated path and `stats` is a
+    // zero-initialised plain struct the call only writes into.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(name.as_ptr(), &mut stats) } != 0 {
+        return Some("the game's folder could not be inspected".into());
+    }
+    if stats.f_flag & libc::ST_RDONLY != 0 {
+        return Some("the game's folder is on a read-only drive or mount".into());
+    }
+    // SAFETY: `name` is a valid NUL-terminated path.
+    if unsafe { libc::access(name.as_ptr(), libc::W_OK) } != 0 {
+        return Some("you do not have permission to write to the game's folder".into());
+    }
     None
+}
+
+/// The extra access a Flatpak RetroArch launch needs because of where its
+/// own settings keep saves, or why the launch would lose them.
+///
+/// Normally none: the game's folder is shown read-only. When RetroArch is set
+/// to keep save files or states beside the game, the folder is shown
+/// read-write instead, exactly as a native RetroArch has it, but only for a
+/// loose game in a folder that can take them. A game played from a private
+/// copy keeps such saves beside the copy, so its library folder stays
+/// read-only.
+fn flatpak_save_access(
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+    core_stem: &str,
+    platform_id: &str,
+    content_path: &Path,
+) -> Result<Vec<crate::launch::installation::VisibilityGrant>, String> {
+    let (what, file) = match flatpak_saves_beside_game(profile, core_stem, content_path) {
+        SavesBesideGame::No => return Ok(Vec::new()),
+        SavesBesideGame::Unprovable(detail) => return Err(detail),
+        SavesBesideGame::Yes { what, file } => (what, file),
+    };
+    if super::amiga_hdf_working_copy::applies(platform_id, content_path)
+        || super::game_working_copy::applies(platform_id, content_path)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(folder) = content_path.parent() else {
+        return Err("the game file has no containing folder".into());
+    };
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if let Some(why) = game_folder_cannot_take_saves(folder, &mountinfo) {
+        return Err(format!(
+            "the Flatpak RetroArch is set to keep {what} beside the game ({}), but {why}, so they would be lost. Set a save folder in RetroArch instead (Settings > Saving: turn off writing saves and save states to the content folder), or use a native RetroArch",
+            file.display()
+        ));
+    }
+    Ok(vec![crate::launch::installation::VisibilityGrant {
+        path: folder.to_path_buf(),
+        access: crate::launch::installation::Access::ReadWrite,
+        reason: "RetroArch's own settings keep saves beside the game",
+    }])
 }
 
 fn preflight_retroarch_launch_for(
@@ -655,19 +788,20 @@ fn preflight_retroarch_launch_for(
             request.expected_appimage_executable.as_deref(),
         )?;
     }
-    if request.profile.profile_kind == ProfileKind::Flatpak
-        && let Some(profile) = fresh_environment.profiles.iter().find(|profile| {
-            profile.profile_kind == request.profile.profile_kind
-                && profile.scope == request.profile.scope
-        })
-        && let Some(detail) =
-            flatpak_saves_beside_game_refusal(profile, &request.core_stem, content_path)
-    {
-        return Err(preflight_error(
-            LaunchPreflightErrorKind::CandidateNotReady,
-            detail,
-        ));
-    }
+    let flatpak_grants = match fresh_environment.profiles.iter().find(|profile| {
+        request.profile.profile_kind == ProfileKind::Flatpak
+            && profile.profile_kind == request.profile.profile_kind
+            && profile.scope == request.profile.scope
+    }) {
+        Some(profile) => flatpak_save_access(
+            profile,
+            &request.core_stem,
+            &request.expected_platform_id,
+            content_path,
+        )
+        .map_err(|detail| preflight_error(LaunchPreflightErrorKind::CandidateNotReady, detail))?,
+        None => Vec::new(),
+    };
 
     // --- 7: rebuild the plan, find the exact requested candidate ---
     let content_ref = LaunchContentRef {
@@ -781,8 +915,14 @@ fn preflight_retroarch_launch_for(
     }
 
     // --- 9: rebuild the command plan ---
-    let command_plan =
-        build_retroarch_command_plan(&identity_status, candidate, &fresh_environment);
+    // The grants are empty except for a Flatpak RetroArch that keeps saves
+    // beside the game; native and AppImage commands ignore them.
+    let command_plan = build_retroarch_command_plan_with_grants(
+        &identity_status,
+        candidate,
+        &fresh_environment,
+        &flatpak_grants,
+    );
     if let Some(ambiguous) = command_plan.blockers.iter().find(|blocker| {
         blocker.kind == crate::launch::readiness::LaunchBlockerKind::AmbiguousRetroArchExecutable
     }) {
@@ -1438,24 +1578,7 @@ fn spawn_retroarch_inner(
     };
     let facts = command_facts(&command);
     let mut prepared = command.command_spec();
-    // A Flatpak RetroArch sees only what its `flatpak run` command shows it.
-    // The planner already refuses a game that is started from a private
-    // working copy; this repeats it at the last moment, before any copy is
-    // made, for a command that did not come from the planner.
     let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
-    if flatpak
-        && (super::amiga_hdf_working_copy::applies(
-            &command.selection.platform_id,
-            &command.selection.content_path,
-        ) || super::game_working_copy::applies(
-            &command.selection.platform_id,
-            &command.selection.content_path,
-        ))
-    {
-        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
-            "This game is played from a private writable copy the Flatpak RetroArch is not shown; nothing was started.",
-        )));
-    }
     let observation = crate::sram_provenance::prepare_attested(&command, attestation)
         .map_err(LaunchSpawnError::Spawn)?;
     final_sources().map_err(|e| LaunchSpawnError::Spawn(std::io::Error::other(e)))?;
@@ -1506,12 +1629,22 @@ fn spawn_retroarch_inner(
             )));
         }
     }
-    // Nothing above may have pointed a Flatpak launch at a file its grants
-    // do not cover: the argv must still be exactly the planned one.
+    // A Flatpak RetroArch sees only what its `flatpak run` command shows it.
+    // When the game was just pointed at EmuWiz's private writable copy, that
+    // copy's own folders are shown read-write as well, and nothing else: any
+    // other difference from the planned command is refused.
     if flatpak && prepared.arguments != command.arguments {
-        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
-            "The Flatpak RetroArch command changed after it was checked; nothing was started.",
-        )));
+        prepared.arguments = flatpak_private_copy_arguments(
+            &command.arguments,
+            &prepared.arguments,
+            &command.selection.content_path,
+            super::game_working_copy::root().ok().as_deref(),
+        )
+        .map_err(|detail| {
+            LaunchSpawnError::Spawn(std::io::Error::other(format!(
+                "The Flatpak RetroArch cannot be shown this game's private copy ({detail}); nothing was started. Use a native RetroArch for this game."
+            )))
+        })?;
     }
     let launched_file = process_spawn::ExecutableFile::of(&command.executable).ok();
     // Asked for last, after every check above: the planned and verified
@@ -1537,6 +1670,94 @@ fn spawn_retroarch_inner(
     })
 }
 
+/// The folders of EmuWiz's private copy `started` that an emulator in a
+/// sandbox must be shown: the copy's own folder; for a name that is a link to
+/// the copy, the copy's folder too; and for a disk list, the folder of every
+/// disk it names. Anything a link or a list names must be inside EmuWiz's own
+/// store of private copies. Reads only; nothing is written.
+fn private_copy_folders(started: &Path, store: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    fn add(folders: &mut Vec<PathBuf>, file: &Path) -> Result<(), String> {
+        let folder = file
+            .parent()
+            .ok_or("a private copy has no containing folder")?
+            .to_path_buf();
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+        Ok(())
+    }
+    let add_named = |folders: &mut Vec<PathBuf>, file: &Path| -> Result<(), String> {
+        let inside = |path: &Path| store.is_some_and(|store| path.starts_with(store));
+        if !file.is_absolute() || !inside(file) {
+            return Err("it names a file outside EmuWiz's private copies".into());
+        }
+        add(folders, file)?;
+        if let Ok(target) = fs::read_link(file) {
+            if !target.is_absolute() || !inside(&target) {
+                return Err("it links to a file outside EmuWiz's private copies".into());
+            }
+            add(folders, &target)?;
+        }
+        Ok(())
+    };
+    let mut folders = Vec::new();
+    add(&mut folders, started)?;
+    if let Ok(target) = fs::read_link(started) {
+        add_named(&mut folders, &target)?;
+    }
+    let is_list = started
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("m3u") || extension.eq_ignore_ascii_case("vfl")
+        });
+    if is_list {
+        use std::io::Read as _;
+        let mut text = String::new();
+        fs::File::open(started)
+            .and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
+            .map_err(|error| format!("its disk list could not be read: {error}"))?;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('/') {
+                add_named(&mut folders, Path::new(line))?;
+            }
+        }
+    }
+    Ok(folders)
+}
+
+/// The planned `flatpak run` command for a launch whose game was just
+/// pointed at a private copy: `redirected` must be `planned` with the game
+/// file, and only it, replaced.
+fn flatpak_private_copy_arguments(
+    planned: &[std::ffi::OsString],
+    redirected: &[std::ffi::OsString],
+    content: &Path,
+    store: Option<&Path>,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    let changed: Vec<usize> = (0..planned.len().max(redirected.len()))
+        .filter(|at| planned.get(*at) != redirected.get(*at))
+        .collect();
+    let [at] = changed.as_slice() else {
+        return Err("more than the game file changed in the command".into());
+    };
+    let (Some(before), Some(started)) = (planned.get(*at), redirected.get(*at)) else {
+        return Err("more than the game file changed in the command".into());
+    };
+    if before.as_os_str() != content.as_os_str() {
+        return Err("something other than the game file changed in the command".into());
+    }
+    let folders = private_copy_folders(Path::new(started), store)?;
+    let mut arguments =
+        super::retroarch_command::flatpak_arguments_with_private_copy(planned, &folders)?;
+    let last = arguments
+        .iter()
+        .rposition(|argument| argument.as_os_str() == content.as_os_str())
+        .ok_or("the planned command does not name the game file")?;
+    arguments[last] = started.clone();
+    Ok(arguments)
+}
+
 // ---------------------------------------------------------------------------
 // Convenience: preflight + spawn in one call
 // ---------------------------------------------------------------------------
@@ -1560,7 +1781,7 @@ pub fn preflight_and_launch_retroarch(
 ///
 /// This is the plain Play route, so a Flatpak profile is accepted here: the
 /// returned command is `flatpak run ...` exactly as
-/// [`build_retroarch_command_plan`] planned it. A playlist is never handed to
+/// [`build_retroarch_command_plan_with_grants`] planned it. A playlist is never handed to
 /// a Flatpak RetroArch (it lives outside the one folder its sandbox is shown).
 pub fn preflight_retroarch_launch_with_playlist(
     request: &RetroArchLaunchRequest,
@@ -1658,7 +1879,7 @@ fn staged_launch_is_safe(
 }
 
 /// Every reason the staged-zip route is unsafe for this request; empty means
-/// safe. Problems that leave nothing else to inspect (not native, settings
+/// safe. Problems that leave nothing else to inspect (an AppImage, settings
 /// not found or unreadable) are reported alone.
 fn staged_launch_findings(
     request: &RetroArchLaunchRequest,
@@ -1716,7 +1937,7 @@ fn staged_launch_findings_for(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
 ) -> Vec<String> {
-    if request_profile.profile_kind != ProfileKind::Native {
+    if request_profile.profile_kind == ProfileKind::AppImage {
         return zipped_cartridge_save_findings(None, request_profile, environment);
     }
     match discover_retroarch_environment(filesystem, environment) {
@@ -1729,7 +1950,7 @@ fn staged_launch_findings_for(
 /// already-discovered `report` (empty means safe). The launch-time refusal
 /// ([`staged_launch_is_safe`]) discovers fresh and calls this; Blue calls it
 /// once per profile on its RetroArch scan thread and reuses the result for
-/// readiness, never per frame. `report` may be `None` only for a non-native
+/// readiness, never per frame. `report` may be `None` only for an AppImage
 /// profile, which is refused without inspection. Reads the settings file and
 /// override folders; never writes.
 pub fn zipped_cartridge_save_findings(
@@ -1740,10 +1961,16 @@ pub fn zipped_cartridge_save_findings(
     use crate::emulator_environment::retroarch::{PathPurpose, ResolutionState};
     use std::io::Read as _;
 
-    if request_profile.profile_kind != ProfileKind::Native {
+    // The temporary copy (or read-only mount) is removed when the started
+    // program exits. A native RetroArch is that program. So is `flatpak run`
+    // for this purpose: it stays until the sandbox ends, and the sandbox is
+    // its own process namespace, which the kernel empties when it ends, so
+    // nothing can still be reading the copy afterwards. An AppImage launcher
+    // gives no such guarantee.
+    if request_profile.profile_kind == ProfileKind::AppImage {
         return vec![
             "a game inside an archive can only be launched with a native RetroArch \
-             installation, because an AppImage or Flatpak launcher may exit while \
+             or the Flatpak RetroArch, because an AppImage launcher may exit while \
              the game is still running"
                 .into(),
         ];
@@ -2058,9 +2285,10 @@ pub fn prepare_retroarch_launch_with_playlist(
         Ok(staged) => {
             // The staged copy is deleted at exit, so anything RetroArch would
             // write beside it (saves, states) would be lost. Only a native
-            // install (whose child is the emulator itself, so the copy is
-            // removed only after a confirmed exit) with explicit save and
-            // state directories may use this route.
+            // install (whose child is the emulator itself) or the Flatpak one
+            // (whose `flatpak run` child outlives nothing in its sandbox), so
+            // the copy is removed only after a confirmed exit, with explicit
+            // save and state directories, may use this route.
             staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
                 preflight_error(
                     LaunchPreflightErrorKind::ContentRequiresMount,
@@ -2127,6 +2355,15 @@ pub fn prepare_retroarch_launch_with_playlist(
             // all of that game's disks (and only those) can be swapped in.
             // The spawn re-check still re-derives the boot disk's key.
             if let Some(disks) = staged.playlist() {
+                // A Flatpak RetroArch is shown the staged disk's folder only.
+                if request.profile.profile_kind == ProfileKind::Flatpak
+                    && disks.parent() != staged.path().parent()
+                {
+                    return Err(preflight_error(
+                        LaunchPreflightErrorKind::ContentRequiresMount,
+                        "zipped game cannot be launched: its disk list is kept outside the folder the Flatpak RetroArch is shown",
+                    ));
+                }
                 swap_content_argument(&mut command.arguments, staged.path(), disks).map_err(
                     |detail| {
                         preflight_error(

@@ -33,6 +33,11 @@
 //!   `/mnt`, `/media` and other broad roots, relative or unnormalised paths
 //!   and anything Flatpak would misparse. `--filesystem=host` or `home` is
 //!   never produced, and no Flatpak override is ever written;
+//! - a game played from EmuWiz's private writable copy gets that copy's own
+//!   folders read-write when the copy is made
+//!   ([`flatpak_arguments_with_private_copy`]), and the game's folder is
+//!   shown read-write only when the caller passes it so because RetroArch's
+//!   own settings keep saves beside the game;
 //! - anything that cannot be shown that narrowly stays refused with a
 //!   blocker, as before.
 
@@ -297,7 +302,6 @@ fn flatpak_visibility(
     profile: &RetroArchProfile,
     core: &CoreFinding,
     core_library: &std::path::Path,
-    platform_id: &str,
     content_path: &std::path::Path,
     extra_grants: &[VisibilityGrant],
 ) -> Result<VisibilityPlan, Vec<LaunchBlocker>> {
@@ -310,18 +314,6 @@ fn flatpak_visibility(
         ))]);
     };
     let mut blockers = Vec::new();
-    // Some games are started from a private writable copy that is swapped in
-    // for the library file at the last moment. That copy lives in EmuWiz's
-    // own data folder, which is not shown to the sandbox, so the launch is
-    // refused here, before any copy is made.
-    if super::amiga_hdf_working_copy::applies(platform_id, content_path)
-        || super::game_working_copy::applies(platform_id, content_path)
-    {
-        blockers.push(refused(
-            "this game is played from a private writable copy EmuWiz keeps in its own data folder, which the Flatpak RetroArch is not shown yet; use a native or AppImage RetroArch for it"
-                .into(),
-        ));
-    }
     // A core outside the data folder is only usable when the caller shows
     // its folder explicitly; one is never loaded into the sandbox unasked.
     if !core_library.starts_with(&data_root)
@@ -393,6 +385,52 @@ fn flatpak_visibility(
     }
 }
 
+/// An already planned `flatpak run` command with EmuWiz's private writable
+/// copy of the game shown read-write as well.
+///
+/// Some games are started from a private copy that is only made at the last
+/// moment, after every check, so its folders are not known when the command
+/// is planned. This is the one place they are added: each goes through the
+/// same grant check as every other folder, nothing already planned is taken
+/// away (the library folder stays read-only, which also protects the original
+/// from a sandbox that was given wider access by the person), and a command
+/// that is not shaped like the planned one is refused.
+pub(crate) fn flatpak_arguments_with_private_copy(
+    planned: &[OsString],
+    folders: &[PathBuf],
+) -> Result<Vec<OsString>, String> {
+    let application = planned
+        .iter()
+        .position(|argument| argument == FLATPAK_APP_ID)
+        .filter(|at| {
+            planned.first().is_some_and(|first| first == "run")
+                && planned[1..*at].iter().all(|option| {
+                    option
+                        .to_str()
+                        .is_some_and(|text| text.starts_with("--filesystem="))
+                })
+        })
+        .ok_or("the Flatpak RetroArch command is not the one EmuWiz planned")?;
+    let mut visibility = VisibilityPlan::new();
+    for folder in folders {
+        visibility.read_write(folder, "EmuWiz's private writable copy of the game");
+    }
+    let options = visibility.flatpak_options().map_err(|error| {
+        format!("the private copy cannot be shown to the Flatpak RetroArch: {error}")
+    })?;
+    let mut arguments = planned[..application].to_vec();
+    for option in options {
+        let mut read_only = option.clone();
+        read_only.push(":ro");
+        arguments.retain(|planned| *planned != read_only);
+        if !arguments.contains(&option) {
+            arguments.push(option);
+        }
+    }
+    arguments.extend_from_slice(&planned[application..]);
+    Ok(arguments)
+}
+
 /// The `flatpak run` command for one Flatpak RetroArch core launch; see the
 /// module documentation for why this is safe.
 fn flatpak_command_plan(
@@ -442,16 +480,9 @@ fn flatpak_command_plan(
     };
     let core_library = exact_path(&core.full_path, "RetroArch core library", &mut blockers);
     let visibility = core_library.as_deref().and_then(|core_library| {
-        flatpak_visibility(
-            profile,
-            core,
-            core_library,
-            platform_id,
-            &content_path,
-            extra_grants,
-        )
-        .map_err(|refusals| blockers.extend(refusals))
-        .ok()
+        flatpak_visibility(profile, core, core_library, &content_path, extra_grants)
+            .map_err(|refusals| blockers.extend(refusals))
+            .ok()
     });
     let (Some(program), Some(core_library), Some(visibility), true) =
         (program, core_library, visibility, blockers.is_empty())
@@ -1351,19 +1382,12 @@ mod tests {
         let core = flatpak_core();
         let core_library = PathBuf::from(&core.full_path.display);
         let grants = |report: &RetroArchEnvironmentReport| {
-            flatpak_visibility(
-                &report.profiles[0],
-                &core,
-                &core_library,
-                "PSX",
-                &content,
-                &[],
-            )
-            .expect("grantable")
-            .grants()
-            .iter()
-            .map(|grant| (grant.path.clone(), grant.access))
-            .collect::<Vec<_>>()
+            flatpak_visibility(&report.profiles[0], &core, &core_library, &content, &[])
+                .expect("grantable")
+                .grants()
+                .iter()
+                .map(|grant| (grant.path.clone(), grant.access))
+                .collect::<Vec<_>>()
         };
         let game_folder = (PathBuf::from("/games/PlayStation"), Access::ReadOnly);
 
@@ -1644,46 +1668,35 @@ mod tests {
     }
 
     #[test]
-    fn flatpak_refuses_private_working_copies_and_unexpected_profile_layouts() {
+    fn flatpak_plans_private_working_copy_games_and_refuses_unexpected_profile_layouts() {
         let report = flatpak_report(Some("/usr/bin/flatpak"));
         let core = flatpak_core();
         let core_library = PathBuf::from(&core.full_path.display);
-        // Games swapped for a private writable copy at the last moment: the
-        // copy is outside anything the sandbox is shown.
-        for (platform, content) in [
-            ("Amiga", "/games/Amiga/Game.hdf"),
-            ("Commodore 64", "/games/C64/Game.d64"),
-            ("Amstrad CPC", "/games/CPC/Game.dsk"),
-            ("NEC PC-8801", "/games/PC88/Game.d88"),
+        // Games swapped for a private writable copy at the last moment are
+        // planned like any other: the library folder read-only. The copy's
+        // own folder is added when the copy is made, by
+        // `flatpak_arguments_with_private_copy`.
+        for content in [
+            "/games/Amiga/Game.hdf",
+            "/games/C64/Game.d64",
+            "/games/CPC/Game.dsk",
+            "/games/PC88/Game.d88",
+            "/games/PlayStation/Game.chd",
         ] {
-            let blockers = flatpak_visibility(
+            let visibility = flatpak_visibility(
                 &report.profiles[0],
                 &core,
                 &core_library,
-                platform,
                 &PathBuf::from(content),
                 &[],
             )
-            .expect_err(content);
-            assert!(
-                blockers.iter().any(|blocker| blocker.kind
-                    == LaunchBlockerKind::RetroArchFlatpakVisibilityRefused
-                    && blocker.detail.contains("private writable copy")),
-                "{content}: {blockers:?}"
+            .expect(content);
+            assert_eq!(visibility.grants().len(), 1, "{content}");
+            assert_eq!(
+                visibility.grants()[0].access,
+                crate::launch::installation::Access::ReadOnly
             );
         }
-        // The same files on a system that plays them in place are fine.
-        assert!(
-            flatpak_visibility(
-                &report.profiles[0],
-                &core,
-                &core_library,
-                "PSX",
-                &PathBuf::from("/games/PlayStation/Game.chd"),
-                &[],
-            )
-            .is_ok()
-        );
 
         // A "Flatpak" profile whose settings are not in the Flatpak's own
         // data folder: what the sandbox sees cannot be established.
@@ -1716,6 +1729,63 @@ mod tests {
             &lossy,
         );
         refusal(&plan, LaunchBlockerKind::RetroArchPathNotExact);
+    }
+
+    #[test]
+    fn a_private_copy_is_added_read_write_to_the_planned_flatpak_command_only() {
+        let planned = os(&[
+            "run",
+            "--filesystem=/games/C64:ro",
+            "--filesystem=/data/saves",
+            "org.libretro.RetroArch",
+            "-L",
+            "/core.so",
+            "/data/emuwiz/game-working/0123/Game.d64",
+        ]);
+        let folders = [
+            PathBuf::from("/data/emuwiz/game-working/0123"),
+            PathBuf::from("/data/emuwiz/game-working/by-name/4567"),
+            PathBuf::from("/data/emuwiz/game-working/0123"),
+        ];
+        assert_eq!(
+            flatpak_arguments_with_private_copy(&planned, &folders).unwrap(),
+            os(&[
+                "run",
+                "--filesystem=/games/C64:ro",
+                "--filesystem=/data/saves",
+                "--filesystem=/data/emuwiz/game-working/0123",
+                "--filesystem=/data/emuwiz/game-working/by-name/4567",
+                "org.libretro.RetroArch",
+                "-L",
+                "/core.so",
+                "/data/emuwiz/game-working/0123/Game.d64",
+            ])
+        );
+        // A copy kept in the folder that was planned read-only becomes
+        // writable instead of being listed twice.
+        let same =
+            flatpak_arguments_with_private_copy(&planned, &[PathBuf::from("/games/C64")]).unwrap();
+        assert_eq!(same[1], OsString::from("--filesystem=/data/saves"));
+        assert_eq!(same[2], OsString::from("--filesystem=/games/C64"));
+        assert_eq!(same.len(), planned.len());
+        // Never a broad location, and never a command that is not the
+        // planned `flatpak run`.
+        for broad in ["/", "/home", "/tmp", "/mnt", "relative/copy"] {
+            assert!(
+                flatpak_arguments_with_private_copy(&planned, &[PathBuf::from(broad)]).is_err(),
+                "{broad}"
+            );
+        }
+        for odd in [
+            os(&["-L", "/core.so", "/game"]),
+            os(&["run", "--command=sh", "org.libretro.RetroArch", "/game"]),
+            os(&["run", "--filesystem=/games:ro", "-L", "/core.so", "/game"]),
+        ] {
+            assert!(
+                flatpak_arguments_with_private_copy(&odd, &[PathBuf::from("/data/copy")]).is_err(),
+                "{odd:?}"
+            );
+        }
     }
 
     #[test]

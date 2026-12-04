@@ -41,13 +41,30 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 /// file only when the first checks pass. Any doubt is `false` (plain Play).
 pub(crate) fn has_cheats_on(request: &RetroArchLaunchRequest) -> bool {
     // The cheat launch drives RetroArch's own program; a Flatpak RetroArch is
-    // started through `flatpak` and plays without cheats (the cheat cards say
-    // so), instead of having its Play refused.
-    if request.profile.profile_kind
+    // started through `flatpak` and plays without cheats instead of having
+    // its Play refused. That is never silent: see [`flatpak_cheats_note`].
+    !is_flatpak(request) && cheats_turned_on(request)
+}
+
+/// Said at Play when a game with cheats turned on is started with the
+/// Flatpak RetroArch, which cannot apply them yet.
+pub(crate) const FLATPAK_CHEATS_NOT_APPLIED: &str = "This game's cheats were not applied: cheats are not yet supported with the Flatpak RetroArch, so the game was started without them. A native or AppImage RetroArch applies them.";
+
+/// What to say when this Play leaves the game's turned-on cheats out because
+/// it uses the Flatpak RetroArch. `None` when there is nothing to say: any
+/// other RetroArch, or no cheat turned on for exactly this file.
+pub(crate) fn flatpak_cheats_note(request: &RetroArchLaunchRequest) -> Option<&'static str> {
+    (is_flatpak(request) && cheats_turned_on(request)).then_some(FLATPAK_CHEATS_NOT_APPLIED)
+}
+
+fn is_flatpak(request: &RetroArchLaunchRequest) -> bool {
+    request.profile.profile_kind
         == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
-    {
-        return false;
-    }
+}
+
+/// Whether a cheat is turned on for exactly this game file, whichever
+/// RetroArch would play it.
+fn cheats_turned_on(request: &RetroArchLaunchRequest) -> bool {
     let content = &request.selected_content_path;
     if !native_export::has_rule_for_core(&request.core_stem)
         || archivefs_core::archive_mount_stage::is_staged_request(

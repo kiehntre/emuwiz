@@ -1,13 +1,16 @@
 //! RetroArch's installation picker. Discovery and preflight own eligibility;
 //! this control only saves their validated choice beside the core override.
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
+#[cfg(test)]
+use archivefs_core::emulator_environment::retroarch::installation_selection::load_executable_override_at;
 use archivefs_core::emulator_environment::retroarch::installation_selection::{
-    EXECUTABLE_OVERRIDE_FILE, InstallationExecutable, SelectedExecutableProblem,
-    classify_installation_executable, load_executable_override_at, selected_executable_problem,
+    EXECUTABLE_OVERRIDE_FILE, FLATPAK_SELECTION_FILE, InstallationExecutable,
+    SelectedExecutableProblem, classify_installation_executable, flatpak_installation_path,
+    load_installation_selection_at, selected_flatpak_scope, selected_installation_problem,
 };
 use archivefs_core::emulator_environment::retroarch::{
     AppImageIdentificationConfidence, ConfigAssociation, DiscoveryEnvironment, ExecutableState,
-    ProfileKind, RetroArchEnvironmentReport, discover_retroarch_environment,
+    ProfileKind, ProfileScope, RetroArchEnvironmentReport, discover_retroarch_environment,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -23,13 +26,23 @@ pub(crate) enum SelectionIssue {
         path: PathBuf,
         problem: SelectedExecutableProblem,
     },
+    /// The chosen Flatpak RetroArch is not installed any more.
+    FlatpakNotInstalled(PathBuf),
 }
+
+/// How to change the saved choice, said with every refusal that it causes.
+pub(crate) const CHANGE_CHOICE_HELP: &str =
+    "Choose another RetroArch installation in Emulator Setup, or use automatic detection there.";
 
 impl SelectionIssue {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Unreadable(detail) => format!(
                 "EmuWiz can't read your saved RetroArch choice ({detail}). Choose the installation again in Emulator Setup."
+            ),
+            Self::FlatpakNotInstalled(path) => format!(
+                "The Flatpak RetroArch you chose is no longer installed ({}). EmuWiz does not switch to another RetroArch by itself. {CHANGE_CHOICE_HELP} Nothing was started or changed.",
+                path.display()
             ),
             Self::Unusable { path, problem } => {
                 let path = path.display();
@@ -51,7 +64,7 @@ impl SelectionIssue {
                     ),
                 };
                 format!(
-                    "{reason} Choose a native or verified AppImage installation in Emulator Setup, or use automatic detection. Nothing was started or changed."
+                    "{reason} Choose a native, verified AppImage or Flatpak installation in Emulator Setup, or use automatic detection. Nothing was started or changed."
                 )
             }
         }
@@ -88,16 +101,28 @@ pub(crate) fn forget_selection_issue() {
 }
 
 fn read_selection_issue() -> Option<SelectionIssue> {
-    let override_file = archivefs_core::app_dirs::config_path(EXECUTABLE_OVERRIDE_FILE)
-        .map_err(|error| SelectionIssue::Unreadable(error.to_string()));
-    let selected = override_file
-        .and_then(|path| load_executable_override_at(&path).map_err(SelectionIssue::Unreadable));
-    match selected {
-        Err(issue) => Some(issue),
+    match saved_selection() {
+        Err(detail) => Some(SelectionIssue::Unreadable(detail)),
         Ok(None) => None,
-        Ok(Some(path)) => selected_executable_problem(&HostReadOnlyFilesystem, &path)
-            .map(|problem| SelectionIssue::Unusable { path, problem }),
+        Ok(Some(path)) => selection_issue_of(path),
     }
+}
+
+/// The two folders a Flatpak RetroArch is installed into (this user's and
+/// the whole system's), as discovery itself resolves them.
+fn flatpak_roots() -> (PathBuf, PathBuf) {
+    DiscoveryEnvironment::process_flatpak_roots()
+}
+
+/// The saved choice `path`'s own problem, by the checks discovery makes.
+fn selection_issue_of(path: PathBuf) -> Option<SelectionIssue> {
+    let (user, system) = flatpak_roots();
+    let problem = selected_installation_problem(&HostReadOnlyFilesystem, &path, &user, &system)?;
+    Some(if selected_flatpak_scope(&path, &user, &system).is_some() {
+        SelectionIssue::FlatpakNotInstalled(path)
+    } else {
+        SelectionIssue::Unusable { path, problem }
+    })
 }
 
 /// For a discovery that failed with `error`: the saved choice's problem, but
@@ -111,10 +136,17 @@ pub(crate) fn selection_issue_after_refused_discovery(error: &str) -> Option<Sel
         return None;
     }
     current_selection_issue().or_else(|| match saved_selection() {
-        Ok(Some(path)) => Some(SelectionIssue::Unusable {
-            path,
-            problem: SelectedExecutableProblem::NotDiscovered,
-        }),
+        Ok(Some(path)) => {
+            let (user, system) = flatpak_roots();
+            Some(if selected_flatpak_scope(&path, &user, &system).is_some() {
+                SelectionIssue::FlatpakNotInstalled(path)
+            } else {
+                SelectionIssue::Unusable {
+                    path,
+                    problem: SelectedExecutableProblem::NotDiscovered,
+                }
+            })
+        }
         _ => None,
     })
 }
@@ -155,10 +187,42 @@ fn program_identity(path: &Path) -> Option<ProgramIdentity> {
         })
 }
 
+/// The saved installation choice: a program, a Flatpak RetroArch's
+/// installation folder, or `None` for automatic detection. Read the way
+/// launch discovery reads it.
 fn saved_selection() -> Result<Option<PathBuf>, String> {
-    archivefs_core::app_dirs::config_path(EXECUTABLE_OVERRIDE_FILE)
-        .map_err(|error| error.to_string())
-        .and_then(|path| load_executable_override_at(&path))
+    let file = |name| archivefs_core::app_dirs::config_path(name).map_err(|e| e.to_string());
+    let (user, system) = flatpak_roots();
+    load_installation_selection_at(
+        &file(EXECUTABLE_OVERRIDE_FILE)?,
+        &file(FLATPAK_SELECTION_FILE)?,
+        &user,
+        &system,
+    )
+}
+
+/// Remembers the choice in the sidecar its kind belongs to and clears the
+/// other one, so exactly one choice is ever saved; `None` clears both
+/// (automatic detection). A Flatpak RetroArch has a sidecar of its own, which
+/// an EmuWiz from before it could be chosen never reads.
+fn save_installation_selection_at(
+    programs: &Path,
+    flatpak: &Path,
+    selected: Option<&Path>,
+    flatpak_roots: (&Path, &Path),
+) -> Result<(), String> {
+    let is_flatpak = selected.is_some_and(|path| {
+        selected_flatpak_scope(path, flatpak_roots.0, flatpak_roots.1).is_some()
+    });
+    let (kept, cleared) = if is_flatpak {
+        (flatpak, programs)
+    } else {
+        (programs, flatpak)
+    };
+    // The new choice first: an interrupted save never leaves automatic
+    // detection behind where a choice was asked for.
+    save_executable_override_at(kept, selected)?;
+    save_executable_override_at(cleared, None)
 }
 
 impl InstallationFingerprint {
@@ -270,10 +334,15 @@ fn save_executable_override_at(path: &Path, selected: Option<&Path>) -> Result<(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Installation {
+    /// What is saved as the choice: the program, or for a Flatpak RetroArch
+    /// the folder it is installed into.
     program: PathBuf,
     settings: String,
     kind: &'static str,
 }
+
+const FLATPAK_THIS_USER: &str = "Flatpak (installed for you)";
+const FLATPAK_ALL_USERS: &str = "Flatpak (installed for all users)";
 
 enum Update {
     Available(Vec<Installation>, Vec<String>),
@@ -292,11 +361,27 @@ pub(crate) struct InstallationPicker {
     rediscovery: bool,
 }
 
-fn supported_choices(report: &RetroArchEnvironmentReport) -> Vec<Installation> {
+fn supported_choices(
+    report: &RetroArchEnvironmentReport,
+    environment: &DiscoveryEnvironment,
+) -> Vec<Installation> {
     let mut choices = Vec::new();
     for profile in &report.profiles {
         if profile.config_file.path.lossy {
             continue;
+        }
+        // An installed Flatpak RetroArch, told apart from a native one by
+        // its label and by the settings it uses (its own, under ~/.var/app).
+        if profile.profile_kind == ProfileKind::Flatpak && profile.evidence.flatpak_metadata_found {
+            let (root, kind) = match profile.scope {
+                ProfileScope::User => (&environment.user_flatpak_root, FLATPAK_THIS_USER),
+                ProfileScope::System => (&environment.system_flatpak_root, FLATPAK_ALL_USERS),
+            };
+            choices.push(Installation {
+                program: flatpak_installation_path(root),
+                settings: profile.config_file.path.display.clone(),
+                kind,
+            });
         }
         if profile.profile_kind == ProfileKind::Native {
             for program in &profile.evidence.executables {
@@ -333,6 +418,19 @@ fn supported_choices(report: &RetroArchEnvironmentReport) -> Vec<Installation> {
     choices.sort_by(|left, right| left.program.cmp(&right.program));
     choices.dedup_by(|left, right| left.program == right.program);
     choices
+}
+
+const AUTOMATIC_LINE: &str = "Automatic detection: EmuWiz uses whichever RetroArch can play the game. When more than one can (several native programs, or a native RetroArch and the Flatpak one), Play asks which to use instead of picking for you; choose one here to always use it.";
+const CHOICE_HELP: &str = "Choose a discovered native program, a verified AppImage or the Flatpak RetroArch. The installation and the settings shown under it are used together, for Play, its cores and its save folders. EmuWiz then uses only that installation: if it cannot play a game, EmuWiz says why and never switches to another one by itself. Emulator installations and settings are not changed.";
+const FLATPAK_NOTE: &str = "The Flatpak RetroArch keeps its own settings, cores and saves, apart from a native RetroArch's. It plays games, including games inside archives; cheats, trainers, the Cheat Finder, bezels and multi-disc playlists still need a native or AppImage RetroArch. Launcher scripts are never run.";
+
+/// The "Selected: ..." line for the saved choice `path`, named by the kind
+/// the listing found for it when there is one.
+fn selected_line(choices: &[Installation], path: &Path) -> String {
+    match choices.iter().find(|choice| choice.program == path) {
+        Some(choice) => format!("Selected: {}: {}", choice.kind, path.display()),
+        None => format!("Selected: {}", path.display()),
+    }
 }
 
 impl InstallationPicker {
@@ -383,34 +481,24 @@ impl InstallationPicker {
             self.scan(context.clone());
         }
         ui.label("RetroArch installation");
-        let override_file = archivefs_core::app_dirs::config_path(EXECUTABLE_OVERRIDE_FILE);
-        let current = override_file
-            .as_ref()
-            .map_err(ToString::to_string)
-            .and_then(|path| load_executable_override_at(path));
+        let current = saved_selection();
         match &current {
             Ok(Some(path)) => {
-                ui.label(format!("Selected: {}", path.display()));
-                if let Some(problem) = selected_executable_problem(&HostReadOnlyFilesystem, path) {
-                    let issue = SelectionIssue::Unusable {
-                        path: path.clone(),
-                        problem,
-                    };
+                ui.label(selected_line(&self.choices, path));
+                if let Some(issue) = selection_issue_of(path.clone()) {
                     ui.colored_label(ui.visuals().error_fg_color, issue.message());
                 }
             }
             Ok(None) => {
-                ui.label(
-                    "Automatic detection. Multiple native programs require an explicit choice.",
-                );
+                ui.label(AUTOMATIC_LINE);
             }
             Err(message) => {
                 ui.colored_label(ui.visuals().error_fg_color, message);
             }
         }
-        ui.label("Choose a discovered native program or verified AppImage. The program and settings shown below are used together. Emulator installations and settings are not changed.");
+        ui.label(CHOICE_HELP);
         if self.choices.is_empty() && self.pending.is_none() {
-            ui.label("No supported RetroArch installation was found. Install a native RetroArch program or a verified AppImage, then check again.");
+            ui.label("No supported RetroArch installation was found. Install a native RetroArch program, a verified AppImage or the Flatpak RetroArch, then check again.");
         }
         let mut picked = None;
         for choice in &self.choices {
@@ -433,9 +521,7 @@ impl InstallationPicker {
         for unsupported in &self.unsupported {
             ui.label(format!("Read-only: {unsupported}"));
         }
-        ui.small(
-            "The Flatpak RetroArch is not picked here: with automatic detection it is offered for plain Play beside the installations above (not for cheats or bezel Apply). Launcher scripts are never run.",
-        );
+        ui.small(FLATPAK_NOTE);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -484,14 +570,17 @@ impl InstallationPicker {
             environment.explicit_executables.clear();
             let result = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
                 .map(|report| {
-                    let choices = supported_choices(&report);
+                    let choices = supported_choices(&report, &environment);
+                    // An installed Flatpak RetroArch is a choice above; only
+                    // launcher scripts for one that is not installed are
+                    // listed as something that cannot be chosen.
                     let mut unsupported: Vec<_> = report
                         .profiles
                         .iter()
                         .filter(|profile| {
                             profile.profile_kind == ProfileKind::Flatpak
-                                && (profile.evidence.flatpak_metadata_found
-                                    || !profile.evidence.executables.is_empty())
+                                && !profile.evidence.flatpak_metadata_found
+                                && !profile.evidence.executables.is_empty()
                         })
                         .map(|profile| {
                             format!(
@@ -526,15 +615,29 @@ impl InstallationPicker {
         self.message = None;
         std::thread::spawn(move || {
             let result = (|| {
-                let override_file = archivefs_core::app_dirs::config_path(EXECUTABLE_OVERRIDE_FILE)
-                    .map_err(|e| e.to_string())?;
+                let file =
+                    |name| archivefs_core::app_dirs::config_path(name).map_err(|e| e.to_string());
+                let (programs, flatpak) = (
+                    file(EXECUTABLE_OVERRIDE_FILE)?,
+                    file(FLATPAK_SELECTION_FILE)?,
+                );
+                let environment = DiscoveryEnvironment::from_process_environment();
+                let roots = (
+                    environment.user_flatpak_root.clone(),
+                    environment.system_flatpak_root.clone(),
+                );
                 if let Some(selected) = &selected {
-                    let mut environment = DiscoveryEnvironment::from_process_environment();
+                    let mut environment = environment;
                     environment.explicit_executables = vec![selected.clone()];
                     discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
                         .map_err(|e| e.to_string())?;
                 }
-                save_executable_override_at(&override_file, selected.as_deref())?;
+                save_installation_selection_at(
+                    &programs,
+                    &flatpak,
+                    selected.as_deref(),
+                    (&roots.0, &roots.1),
+                )?;
                 Ok(Update::Saved)
             })();
             let _ = sender.send(result);
@@ -615,7 +718,7 @@ mod tests {
             desktop_file_roots: vec![root.path().join("desktop")],
         };
         let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).unwrap();
-        let choices = supported_choices(&report);
+        let choices = supported_choices(&report, &environment);
         assert_eq!(choices.len(), 2);
         let native = choices
             .iter()
@@ -634,6 +737,102 @@ mod tests {
                 .ends_with("RetroArch.AppImage.config/retroarch/retroarch.cfg")
         );
         assert!(!choices.iter().any(|choice| choice.program == wrapper));
+    }
+
+    #[test]
+    fn setup_shows_native_and_flatpak_apart_and_remembers_either_choice_or_automatic() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let native = home.join("bin/retroarch");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, b"\x7fELFnative").unwrap();
+        fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+        let user_root = home.join("user-flatpak");
+        let system_root = home.join("system-flatpak");
+        let flatpak = flatpak_installation_path(&user_root);
+        fs::create_dir_all(&flatpak).unwrap();
+        let mut environment = DiscoveryEnvironment {
+            home: Some(home.into()),
+            xdg_config_home: None,
+            path: Some(home.join("bin").into_os_string()),
+            explicit_executables: Vec::new(),
+            user_flatpak_root: user_root.clone(),
+            system_flatpak_root: system_root.clone(),
+            app_image_search_roots: Vec::new(),
+            desktop_file_roots: Vec::new(),
+        };
+
+        // Both installations are offered, told apart by kind and settings;
+        // the Flatpak for a scope that is not installed is not.
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).unwrap();
+        let choices = supported_choices(&report, &environment);
+        assert_eq!(choices.len(), 2, "{choices:?}");
+        let shown_native = choices.iter().find(|c| c.program == native).unwrap();
+        let shown_flatpak = choices.iter().find(|c| c.program == flatpak).unwrap();
+        assert_eq!(shown_native.kind, "Native");
+        assert_eq!(shown_flatpak.kind, FLATPAK_THIS_USER);
+        assert!(
+            shown_native
+                .settings
+                .ends_with(".config/retroarch/retroarch.cfg")
+        );
+        assert!(
+            shown_flatpak
+                .settings
+                .ends_with(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg")
+        );
+        assert_ne!(shown_native.settings, shown_flatpak.settings);
+        assert_eq!(
+            selected_line(&choices, &flatpak),
+            format!("Selected: {FLATPAK_THIS_USER}: {}", flatpak.display())
+        );
+        assert!(AUTOMATIC_LINE.contains("Play asks which to use"));
+        assert!(CHOICE_HELP.contains("never switches to another one"));
+
+        // The choice is remembered in the sidecar of its kind, and changing
+        // it (to the other kind, or back to automatic) leaves exactly one.
+        let programs = home.join("config/retroarch_executable_override.txt");
+        let flatpak_file = home.join("config/retroarch_flatpak_selection.txt");
+        let roots = (user_root.as_path(), system_root.as_path());
+        let saved = || {
+            load_installation_selection_at(&programs, &flatpak_file, &user_root, &system_root)
+                .unwrap()
+        };
+        assert_eq!(saved(), None);
+        save_installation_selection_at(&programs, &flatpak_file, Some(&flatpak), roots).unwrap();
+        assert_eq!(saved(), Some(flatpak.clone()));
+        // An EmuWiz from before the Flatpak could be chosen reads only the
+        // program file: nothing there, so it detects automatically.
+        assert_eq!(load_executable_override_at(&programs).unwrap(), None);
+        // Discovery with the remembered choice uses the Flatpak alone.
+        environment.explicit_executables = saved().into_iter().collect();
+        let chosen = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).unwrap();
+        assert_eq!(chosen.profiles.len(), 1);
+        assert_eq!(chosen.profiles[0].profile_kind, ProfileKind::Flatpak);
+
+        save_installation_selection_at(&programs, &flatpak_file, Some(&native), roots).unwrap();
+        assert_eq!(saved(), Some(native.clone()));
+        assert!(!flatpak_file.exists());
+        save_installation_selection_at(&programs, &flatpak_file, Some(&flatpak), roots).unwrap();
+        assert_eq!(saved(), Some(flatpak.clone()));
+        assert!(!programs.exists());
+        save_installation_selection_at(&programs, &flatpak_file, None, roots).unwrap();
+        assert_eq!(saved(), None);
+        assert!(!programs.exists() && !flatpak_file.exists());
+
+        // A chosen Flatpak that was uninstalled is refused in words that say
+        // how to change the choice, and discovery offers nothing in its place.
+        save_installation_selection_at(&programs, &flatpak_file, Some(&flatpak), roots).unwrap();
+        fs::remove_dir_all(&flatpak).unwrap();
+        environment.explicit_executables = saved().into_iter().collect();
+        assert!(discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).is_err());
+        let message = SelectionIssue::FlatpakNotInstalled(flatpak.clone()).message();
+        assert!(
+            message.contains("no longer installed")
+                && message.contains("does not switch to another RetroArch")
+                && message.contains("Emulator Setup"),
+            "{message}"
+        );
     }
 
     #[test]

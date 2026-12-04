@@ -1769,6 +1769,25 @@ fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
     // Cheats turned on in the library never turn this Play into a cheat
     // launch, which a Flatpak RetroArch cannot run.
     assert!(!library_cheats::has_cheats_on(&request));
+    // With no cheat turned on there is nothing to say either.
+    assert_eq!(library_cheats::flatpak_cheats_note(&request), None);
+    // When there is, Play says so for the launch it started, and only that.
+    let mut state = RetroArchLaunchState::default();
+    let note = library_cheats::FLATPAK_CHEATS_NOT_APPLIED;
+    assert!(note.contains("cheats were not applied") && note.contains("native or AppImage"));
+    state.note_cheats_not_applied(&request, note);
+    assert_eq!(state.cheats_left_out_for(&request), None, "nothing started");
+    let (_keep, receiver) = mpsc::channel();
+    state.tracked = Some((
+        RetroArchLaunchKey::from_request(&request),
+        RetroArchLaunchStage::Starting { receiver },
+    ));
+    let mut other = request.clone();
+    other.selected_content_path = PathBuf::from("/games/other.gb");
+    state.note_cheats_not_applied(&other, note);
+    assert_eq!(state.cheats_left_out_for(&request), None, "another game");
+    state.note_cheats_not_applied(&request, note);
+    assert_eq!(state.cheats_left_out_for(&request).as_deref(), Some(note));
 
     // Preview shows the command Play starts: `flatpak run`, the game's own
     // folder read-only, and RetroArch's arguments.
@@ -1822,7 +1841,9 @@ fn flatpak_candidate_that_cannot_start_is_refused_with_its_reason() {
             "{message}"
         );
         assert!(
-            message.ends_with("Nothing was started or changed."),
+            message.ends_with("Nothing was started or changed.")
+                && message.contains("does not switch to another RetroArch")
+                && message.contains("choose it in Emulator Setup"),
             "{message}"
         );
         message
