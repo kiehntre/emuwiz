@@ -79,7 +79,11 @@ What a scrape sends, and to whom:
   romm                 nothing: it reads the RomM library already imported on this machine
 A game that is not verified against a catalogue is looked up by its hashes only.
 Its file name is sent to libretro-thumbnails, thegamesdb and steamgriddb only with
---search-by-file-name. File paths are never sent.";
+--search-by-file-name. File paths are never sent.
+
+Hasheous works without an application key. To add one, sign in at hasheous.org,
+create an app under Apps > New App and give it an API key, save the key in a file
+only you can read (chmod 600), then run: metadata key-file hasheous <path>";
 
 /// What each provider receives, for `status`.
 fn sent_to(provider: Provider) -> &'static str {
