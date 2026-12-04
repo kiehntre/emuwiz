@@ -4108,6 +4108,21 @@ pub struct PlatformAssignmentChange {
     pub new_source: Option<String>,
 }
 
+/// One system choice a person made, from the assignment history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualPlatformChoice {
+    pub archive_id: i64,
+    pub path: PathBuf,
+    /// The system chosen.
+    pub platform: String,
+    pub assigned_at: String,
+    /// Still the game's current assignment (a later choice or a cleared
+    /// choice makes this false).
+    pub is_current: bool,
+    /// The assignment this choice replaced: (system, how it was made).
+    pub previous: Option<(String, String)>,
+}
+
 /// The result of one [`Database::set_manual_platform_for_archives`] or
 /// [`Database::clear_manual_platform_for_archives`] call.
 ///
@@ -6714,6 +6729,56 @@ impl Database {
         for row in rows {
             let (id, path) = row.map_err(|error| db_error("failed to read game path", error))?;
             out.push((id, PathBuf::from(std::ffi::OsString::from_vec(path))));
+        }
+        Ok(out)
+    }
+
+    /// The system choices a person made themselves, newest first, each with
+    /// the assignment it replaced. Read-only: this is the existing platform
+    /// assignment history, listed for History; nothing is added to it.
+    pub fn manual_platform_choice_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ManualPlatformChoice>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT p.archive_id, a.absolute_path_cached, p.platform, p.assigned_at, p.is_current, \
+                 (SELECT q.platform FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1), \
+                 (SELECT q.source FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1) \
+                 FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
+                 WHERE p.source = ?1 AND a.absolute_path_cached IS NOT NULL \
+                 ORDER BY p.id DESC LIMIT ?2",
+            )
+            .map_err(|error| db_error("failed to prepare system-choice history", error))?;
+        let rows = statement
+            .query_map(params![MANUAL_PLATFORM_SOURCE, limit], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(|error| db_error("failed to read system-choice history", error))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (archive_id, path, platform, assigned_at, is_current, old_platform, old_source) =
+                row.map_err(|error| db_error("failed to read a system choice", error))?;
+            out.push(ManualPlatformChoice {
+                archive_id,
+                path: PathBuf::from(std::ffi::OsString::from_vec(path)),
+                platform,
+                assigned_at,
+                is_current,
+                previous: old_platform.zip(old_source),
+            });
         }
         Ok(out)
     }
@@ -19006,6 +19071,48 @@ echo "$out"
         assert_eq!(find_archive(&after, "b.zip"), &before_b);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// History lists the system choices a person made, newest first, each
+    /// with what it replaced; a later choice or a cleared choice is no longer
+    /// current.
+    #[test]
+    fn manual_platform_choice_history_lists_choices_with_what_they_replaced() {
+        let root = temp_dir("manual-choice-history");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "a.zip", b"a");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive = find_archive(&database.load_archives().unwrap(), "a.zip");
+        assert!(
+            database
+                .manual_platform_choice_history(10)
+                .unwrap()
+                .is_empty()
+        );
+
+        database
+            .set_manual_platform(archive.id, "GameCube")
+            .unwrap();
+        database.set_manual_platform(archive.id, "Wii").unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].archive_id, archive.id);
+        assert_eq!(history[0].platform, "Wii");
+        assert!(history[0].is_current);
+        assert_eq!(
+            history[0].previous,
+            Some(("GameCube".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+        assert_eq!(history[1].platform, "GameCube");
+        assert!(!history[1].is_current);
+        assert!(history[0].path.ends_with("a.zip"));
+
+        database.clear_manual_platform(archive.id).unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.is_current));
     }
 
     #[test]

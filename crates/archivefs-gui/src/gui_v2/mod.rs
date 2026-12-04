@@ -59,6 +59,7 @@ mod history_discovery_import;
 mod history_duckstation;
 mod history_retroarch_cheats;
 mod history_save_restores;
+mod history_system_choices;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;

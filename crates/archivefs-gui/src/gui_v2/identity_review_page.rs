@@ -113,6 +113,8 @@ pub(super) struct ReviewUi {
     pub knowledge_job: Option<u64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
+    /// The system choices History lists (its page state is taken while it draws).
+    pub history_choices: super::history_system_choices::State,
     /// Set when a setup page was opened from a review, so it can offer a way back.
     pub dat_context: Option<(i64, String)>,
 }
@@ -592,7 +594,7 @@ impl App {
         }
     }
 
-    fn start_system_assignment(&mut self, id: i64, system: &'static str) {
+    pub(super) fn start_system_assignment(&mut self, id: i64, system: &'static str) {
         if self.review.assign_job.is_some() {
             return;
         }
@@ -618,7 +620,7 @@ impl App {
         );
     }
 
-    fn start_system_clear(&mut self, id: i64) {
+    pub(super) fn start_system_clear(&mut self, id: i64) {
         if self.review.assign_job.is_some() {
             return;
         }

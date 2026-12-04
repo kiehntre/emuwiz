@@ -242,7 +242,7 @@ fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
 fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus {
     match transaction.state {
         TransactionState::Applied if source == Source::PbpExport => UndoStatus::Unavailable(
-            "The derived PBP and receipt are journaled; this Blue journey does not offer Undo. Review recovery records for interrupted publication.".into(),
+            PBP_NO_UNDO.into(),
         ),
         TransactionState::RolledBack
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() =>
@@ -946,6 +946,11 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
         .any(|key| key.starts_with("retrodeck_"))
 }
 
+/// A finished PBP export has no reversal engine: the only journalled
+/// recovery is for a publication that was interrupted. Said plainly instead
+/// of offering an Undo that would do nothing.
+const PBP_NO_UNDO: &str = "Undo is not offered for a PBP export. It only made a new playing copy and a receipt beside it; your original discs were kept and nothing else was changed, so there is nothing to put back. EmuWiz has no checked way to remove the finished copy for you. An export that was interrupted is handled under Review recovery records.";
+
 const MAME_UNDO_INTRO: &str = "Undo puts back what this arcade rebuild or repair changed. Your source archives are not touched. Each file is checked again first; anything that changed since is left alone and reported.";
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
@@ -1550,6 +1555,9 @@ impl super::App {
             self.retroarch_cheat_history.show(ui);
             // Save restores: the Saves page's own receipts and Undo job.
             super::history_save_restores::show(ui, self);
+            // System choices: the library's own assignment history, undone
+            // by the Review identity page's own actions.
+            super::history_system_choices::show(ui, self);
         }
 
         if trainer_scope_available && let Some(workflows) = self.native_workflows.as_mut() {
