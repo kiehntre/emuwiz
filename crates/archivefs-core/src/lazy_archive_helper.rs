@@ -29,7 +29,8 @@ const MAX_PROGRAM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The helper `PATH` (or [`HELPER_ENV`]) offers, if any.
 pub fn find_helper() -> Option<PathBuf> {
-    static ANSWER: OnceLock<Mutex<Option<(Option<PathBuf>, Instant)>>> = OnceLock::new();
+    type Answer = (Option<PathBuf>, Instant);
+    static ANSWER: OnceLock<Mutex<Option<Answer>>> = OnceLock::new();
     let answer = ANSWER.get_or_init(Default::default);
     let mut answer = answer
         .lock()
