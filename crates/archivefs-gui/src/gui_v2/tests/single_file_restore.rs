@@ -90,11 +90,14 @@ impl World {
                         inode: 3,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
                 },
             },
             artifact: object,
             explanation: "witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
         });
         Self {
             dir,

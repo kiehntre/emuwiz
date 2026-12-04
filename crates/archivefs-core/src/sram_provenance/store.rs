@@ -80,7 +80,12 @@ impl Store {
         Ok(())
     }
     pub fn publish(&self, name: &str, receipt: &Receipt) -> Result<(), String> {
-        let payload = serde_json::to_string(receipt).map_err(|e| e.to_string())?;
+        self.publish_sealed(name, receipt)
+    }
+    /// Writes `value` sealed with the capture key under a new `name`; an
+    /// existing file of that name is never replaced.
+    pub fn publish_sealed<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
         let tag = hmac::sign(
             &hmac::Key::new(hmac::HMAC_SHA256, &self.key),
             payload.as_bytes(),
@@ -107,11 +112,24 @@ impl Store {
     /// Each verified receipt with the time its sealed file was written
     /// (seconds since the epoch).
     pub fn receipts_dated(&self) -> Result<Vec<(Receipt, i64)>, String> {
-        let mut receipts = Vec::new();
+        let receipts: Vec<(Receipt, i64)> = self.sealed("json")?;
+        if receipts.iter().any(|(r, _)| r.version != 1) {
+            return Err("Unsupported association version".into());
+        }
+        Ok(receipts)
+    }
+    /// Every sealed file with this extension, verified against the capture
+    /// key, with the time it was written (seconds since the epoch). One
+    /// unreadable, unsafe or unverifiable file refuses them all.
+    pub fn sealed<T: serde::de::DeserializeOwned>(
+        &self,
+        extension: &str,
+    ) -> Result<Vec<(T, i64)>, String> {
+        let mut found = Vec::new();
         let mut count = 0;
         for e in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
             let path = e.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            if path.extension().and_then(|s| s.to_str()) != Some(extension) {
                 continue;
             }
             count += 1;
@@ -133,14 +151,11 @@ impl Store {
                 &mac,
             )
             .map_err(|_| "Association signature mismatch")?;
-            let r: Receipt =
+            let value: T =
                 serde_json::from_str(&signed.payload).map_err(|_| "Invalid association payload")?;
-            if r.version != 1 {
-                return Err("Unsupported association version".into());
-            }
-            receipts.push((r, obj.stamp.modified));
+            found.push((value, obj.stamp.modified));
         }
-        Ok(receipts)
+        Ok(found)
     }
 }
 fn metadata_object(path: &Path) -> Result<(Object, File), String> {

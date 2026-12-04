@@ -143,13 +143,13 @@ fn private_rw(path: &Path) -> Result<File, String> {
     }
     Ok(f)
 }
-struct Lock(File);
+pub(super) struct Lock(File);
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = flock(&self.0, libc::LOCK_UN);
     }
 }
-fn lock(root: &Path) -> Result<Lock, String> {
+pub(super) fn lock(root: &Path) -> Result<Lock, String> {
     let f = private_rw(&root.join("coordination.lock"))?;
     flock(&f, libc::LOCK_EX)?;
     Ok(Lock(f))
@@ -189,6 +189,8 @@ struct Prepared {
     eligible: BTreeMap<PathBuf, SramOrigin>,
     /// Every save path any origin record names, for any game.
     claimed: BTreeSet<PathBuf>,
+    /// Those a record names for a game other than this one.
+    other_games: BTreeSet<PathBuf>,
     _scratch: tempfile::TempDir,
     library: PathBuf,
     /// Set for an attested Play with cheats run.
@@ -268,13 +270,29 @@ impl Prepared {
             for origin in receipt.origins {
                 if let Some(previous) =
                     claims.insert(origin.artifact.path.clone(), origin.context.clone())
-                    && previous != origin.context
+                    && previous.cartridge.sha256 != origin.context.cartridge.sha256
                 {
                     return Err("Conflicting historical artifact ownership".into());
                 }
                 if origin.context == ctx && current(&origin.artifact).is_ok() {
                     eligible.insert(origin.artifact.path.clone(), origin);
                 }
+            }
+        }
+        // A save the person confirmed as this game's (never withdrawn) may
+        // be read like a recorded one, while everything is still as sealed.
+        for adopted in adopt::live(&store)? {
+            if let Some(previous) =
+                claims.insert(adopted.artifact.path.clone(), adopted.context.clone())
+                && previous.cartridge.sha256 != adopted.context.cartridge.sha256
+            {
+                return Err("Conflicting historical artifact ownership".into());
+            }
+            if adopted.context == ctx
+                && current(&adopted.artifact).is_ok()
+                && !eligible.contains_key(&adopted.artifact.path)
+            {
+                eligible.insert(adopted.artifact.path.clone(), adopted.origin());
             }
         }
         let scratch = tempfile::Builder::new()
@@ -338,6 +356,11 @@ impl Prepared {
             session,
             lease,
             before,
+            other_games: claims
+                .iter()
+                .filter(|(_, context)| context.cartridge.sha256 != ctx.cartridge.sha256)
+                .map(|(path, _)| path.clone())
+                .collect(),
             claimed: claims.into_keys().collect(),
             eligible,
             _scratch: scratch,
@@ -348,6 +371,7 @@ impl Prepared {
     fn finish(self, report: &ProcessExitReport, transcript: Result<protocol::Transcript, String>) {
         let mut reason = None;
         let mut origins = Vec::new();
+        let mut candidates = Vec::new();
         let coordination = lock(&self.lease.root);
         let result = (|| -> Result<(), String> {
             if self.store.root.join("coordination-uncertain").exists() {
@@ -368,7 +392,14 @@ impl Prepared {
             current(&self.ctx.cartridge)?;
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
-            current(&self.ctx.scope.configuration)?;
+            // A cheat session reads a composed file, and the person's own
+            // settings file must not change at all meanwhile. Plain Play
+            // reads the person's own file, which RetroArch may rewrite on
+            // exit: the scope found at the end (below) must still say the
+            // same about everything that decides save provenance.
+            if self.cheats.is_some() {
+                current(&self.ctx.scope.configuration)?;
+            }
             unchanged_since_launch(
                 &self.launch_file,
                 &self.launch_config,
@@ -389,8 +420,26 @@ impl Prepared {
             }
             let t = transcript?;
             if !t.complete() {
-                if made_before_tracking(&t, &self.claimed) {
-                    return Err(super::SAVE_MADE_BEFORE_TRACKING.into());
+                let lapsed = tracking_lapsed(&t, &self.claimed, &self.other_games);
+                if lapsed || made_before_tracking(&t, &self.claimed) {
+                    // What each such save is now, sealed for the person to
+                    // confirm later (see `adopt`): what the game wrote, as
+                    // observed, or the file it read and left.
+                    for path in t.unrecorded() {
+                        let seen = match t.artifacts.get(path) {
+                            Some(written) => current(written).map(|()| written.clone()),
+                            None => object(path).map(|(o, _)| o),
+                        };
+                        if let Ok(seen) = seen {
+                            candidates.push(seen);
+                        }
+                    }
+                    return Err(if lapsed {
+                        super::SAVE_TRACKING_LAPSED
+                    } else {
+                        super::SAVE_MADE_BEFORE_TRACKING
+                    }
+                    .into());
                 }
                 return Err(t.reason.clone().unwrap_or_else(|| {
                     if t.unrecorded().is_empty() {
@@ -407,7 +456,7 @@ impl Prepared {
                     continue;
                 }
                 current(&artifact)?;
-                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),artifact,explanation:if self.cheats.is_some(){"Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."}else{"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."}.into(),made_with_cheats:self.cheats.is_some()});
+                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),explanation:if self.cheats.is_some(){"Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."}else{"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."}.into(),made_with_cheats:self.cheats.is_some(),adopted:None,continues_adopted:self.eligible.get(&artifact.path).is_some_and(|e|e.adopted.is_some()||e.continues_adopted),artifact});
             }
             if origins.is_empty() {
                 return Err(
@@ -436,6 +485,8 @@ impl Prepared {
             .is_ok()
         {
             let _ = fs::remove_file(self.store.root.join(format!("{}.pending", self.session)));
+            // Best effort: without it the save simply cannot be confirmed.
+            let _ = adopt::publish_candidate(&self.store, &self.session, &self.ctx, candidates);
         }
         REVISION.fetch_add(1, Ordering::Release);
     }
@@ -510,7 +561,7 @@ pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String>
 
 /// From the start of a held file, at most `limit + 1` bytes, so a file
 /// longer than `limit` is seen as longer.
-fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
     let want = limit as usize + 1;
     let mut bytes = Vec::new();
@@ -696,6 +747,23 @@ pub(super) fn made_before_tracking(t: &protocol::Transcript, claimed: &BTreeSet<
     !t.unrecorded().is_empty()
         && t.complete_but_unrecorded()
         && t.unrecorded().iter().all(|p| !claimed.contains(p))
+}
+
+/// S4 (owner 2026-12-04): the only thing wrong was that the game read saves
+/// recorded for this same game (and for no other) whose records are no
+/// longer current: a setting that decides save provenance, the core or
+/// RetroArch changed since. Tracking lapsed; the person can confirm the save
+/// to track it again (see `adopt`). A save recorded for another game, or
+/// any other problem in the session, is not this.
+pub(super) fn tracking_lapsed(
+    t: &protocol::Transcript,
+    claimed: &BTreeSet<PathBuf>,
+    other_games: &BTreeSet<PathBuf>,
+) -> bool {
+    !t.unrecorded().is_empty()
+        && t.complete_but_unrecorded()
+        && t.unrecorded().iter().any(|p| claimed.contains(p))
+        && t.unrecorded().iter().all(|p| !other_games.contains(p))
 }
 
 /// Why a finished session recorded no origin. For Play with cheats it says

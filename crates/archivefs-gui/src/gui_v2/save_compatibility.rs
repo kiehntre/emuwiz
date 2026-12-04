@@ -846,6 +846,8 @@ mod tests {
             artifact: artifact.clone(),
             explanation: "isolated refreshed witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
             context: Context {
                 cartridge,
                 cartridge_identity,
@@ -861,6 +863,7 @@ mod tests {
                         inode: 0,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
                 },
             },
         });
@@ -1122,6 +1125,8 @@ mod tests {
             artifact: artifact.clone(),
             explanation: "trusted-observation projection fixture only".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
             context: Context {
                 cartridge,
                 cartridge_identity: gold,
@@ -1137,6 +1142,7 @@ mod tests {
                         inode: 0,
                     },
                     profile: "fixture".into(),
+                    effective_settings: None,
                 },
             },
         });

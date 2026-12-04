@@ -59,6 +59,7 @@ fn context(t: &Path) -> Context {
                 inode: s.inode,
             },
             profile: "Native/User".into(),
+            effective_settings: None,
         },
     }
 }
@@ -265,6 +266,8 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
                 artifact,
                 explanation: "isolated native witness".into(),
                 made_with_cheats: false,
+                adopted: None,
+                continues_adopted: false,
             }],
             reason: None,
         });
@@ -339,6 +342,8 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         artifact: artifact.clone(),
         explanation: "witness".into(),
         made_with_cheats: false,
+        adopted: None,
+        continues_adopted: false,
     };
     let receipt = Receipt {
         version: 1,
@@ -689,6 +694,7 @@ fn cheat_launch(t: &Path, real: &str, generated_saves: &Path) -> (Scope, CheatRu
             inode: s.inode,
         },
         profile: "Native/User".into(),
+        effective_settings: None,
     };
     let approved = crate::launch::retroarch_resource_projection::approved_retroarch_launch_root();
     fs::create_dir_all(&approved).unwrap();

@@ -1500,11 +1500,14 @@ mod tests {
                         inode: 3,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
                 },
             },
             artifact: object,
             explanation: "witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
         });
         assert!(record_belongs_to_game(&record, &game));
         game.dat_exact_hashes = None;

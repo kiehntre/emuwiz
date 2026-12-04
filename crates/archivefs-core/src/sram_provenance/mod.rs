@@ -27,10 +27,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod adopt;
 mod capture;
 mod inventory;
 mod protocol;
 mod settings_check;
+pub use adopt::{
+    AdoptedSave, AdoptionOffer, adopt_existing_save, adopted_saves, adoption_offers,
+    withdraw_adoption,
+};
 mod store;
 pub(crate) use capture::prepare_attested;
 pub(crate) use capture::{not_observed, observation_supported};
@@ -120,6 +125,10 @@ pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could no
 /// failure; the save is never treated as this game's verified save.
 pub const SAVE_MADE_BEFORE_TRACKING: &str =
     "This game's save was made before EmuWiz tracked it, so this session is not linked to it";
+/// S4 (owner 2026-12-04): a session read this game's own recorded save, but
+/// its records are no longer current. Nothing is lost; the person confirms
+/// the save on the Saves page to track it again.
+pub const SAVE_TRACKING_LAPSED: &str = "This game's save was last tracked with different RetroArch save settings, core or RetroArch version, so this session is not linked to it. Confirm the save on the Saves page to track it again";
 /// The same for a Play with cheats session: said once per game on the Saves
 /// page (dismissable), never as a failure each session. Play, backups and
 /// Restore are unaffected; adopting existing saves is a follow-up.
@@ -214,7 +223,7 @@ pub struct DirectoryIdentity {
     pub device: u64,
     pub inode: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scope {
     pub configuration: Object,
     pub selected_executable: PathBuf,
@@ -222,7 +231,32 @@ pub struct Scope {
     pub saves: PathBuf,
     pub saves_identity: DirectoryIdentity,
     pub profile: String,
+    /// What the settings file says about everything that decides save
+    /// provenance (`settings_check::effective`), when it can be read with
+    /// certainty. Absent in records made before S4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_settings: Option<String>,
 }
+/// S4 (owner 2026-12-04): two scopes are the same when everything but the
+/// settings file is equal and the settings file is the same file saying the
+/// same about save provenance. A change to an unrelated setting does not
+/// make another scope. Where either side has no effective value (an older
+/// record, or a file that cannot be read with certainty), only the exact
+/// same file counts.
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected_executable == other.selected_executable
+            && self.selected_core == other.selected_core
+            && self.saves == other.saves
+            && self.saves_identity == other.saves_identity
+            && self.profile == other.profile
+            && self.configuration.path == other.configuration.path
+            && (self.configuration == other.configuration
+                || (self.effective_settings.is_some()
+                    && self.effective_settings == other.effective_settings))
+    }
+}
+impl Eq for Scope {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
     pub cartridge: Object,
@@ -248,6 +282,24 @@ pub struct SramOrigin {
     /// not change ownership).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub made_with_cheats: bool,
+    /// Set only on what the Saves page is shown for a save the person
+    /// confirmed as this game's (see `adopt`): never an observation, and
+    /// never stored in a session's receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Adoption>,
+    /// An observed write that continues a save the person confirmed: what
+    /// was observed starts at the confirmation, not before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continues_adopted: bool,
+}
+/// The person's own confirmation that an existing save belongs to a game.
+/// Its earlier history was not observed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adoption {
+    /// The confirmation's own id (what Undo withdraws).
+    pub id: String,
+    /// When the person confirmed, in seconds since the epoch.
+    pub confirmed_at: i64,
 }
 
 /// What a Play with cheats launch states about itself, so that its observed
@@ -503,10 +555,20 @@ fn discover_scope_in(
     if exe.lossy || core.full_path.lossy {
         return Err("Lossy selected installation path refused".into());
     }
+    let (configuration_object, configuration_file) = object(Path::new(&configuration.display))?;
+    // RetroArch reads `~/` against the HOME it is started with: this one.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let effective_settings = capture::read_up_to(&configuration_file, MAX_FILE)
+        .ok()
+        .filter(|bytes| sha(bytes) == configuration_object.sha256)
+        .and_then(|bytes| settings_check::effective(&bytes, home.as_deref()));
     let scope = Scope {
         selected_executable: exe.display.clone().into(),
         selected_core: core.full_path.display.clone().into(),
-        configuration: object(Path::new(&configuration.display))?.0,
+        configuration: configuration_object.clone(),
+        effective_settings,
         saves: save_path,
         saves_identity: DirectoryIdentity {
             device: stamp.device,

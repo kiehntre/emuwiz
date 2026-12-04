@@ -96,6 +96,32 @@ pub(super) fn equivalent(launch: &[u8], end: &[u8], home: Option<&Path>) -> Resu
     Ok(())
 }
 
+/// One value for everything a settings file says that decides save
+/// provenance (S4, owner 2026-12-04): the SHA-256 of its critical settings
+/// in one form, apart from `config_save_on_exit` (which decides only whether
+/// RetroArch rewrites the file). Two files with the same value differ only in
+/// settings unrelated to where saves go, how they are named, which cheats,
+/// overrides, remaps and core options load, and where the core looks for
+/// files. `None` when the file cannot be read with certainty (see
+/// `critical`): such a file is only ever its exact bytes.
+pub(super) fn effective(bytes: &[u8], home: Option<&Path>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let found = critical(bytes, home).ok()?;
+    let mut hash = Sha256::new();
+    hash.update(b"emuwiz effective save settings v1\n");
+    for (key, value) in found
+        .iter()
+        .filter(|(key, _)| *key != "config_save_on_exit")
+    {
+        // Keys are setting names and values hold no newline (one line each).
+        hash.update(key.as_bytes());
+        hash.update(b"=");
+        hash.update(value.as_bytes());
+        hash.update(b"\n");
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Every critical setting in a RetroArch settings file, with paths in one
 /// form. Refuses what RetroArch would read differently or that cannot be
 /// read with certainty: included files, unparsable lines, a critical
