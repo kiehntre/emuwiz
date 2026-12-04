@@ -22,7 +22,10 @@ use std::io::{ErrorKind, Read, Write};
 
 use archivefs_memscan::BackendError;
 
+pub mod backend;
 pub mod capture;
+#[cfg(test)]
+pub(crate) mod fake;
 
 /// PlayStation 2 main memory: 32 MiB at address 0.
 pub const EE_RAM: u32 = 0x200_0000;

@@ -1,50 +1,7 @@
 use std::io::Write as _;
 
+use super::super::fake::{state, zstd};
 use super::*;
-
-/// A ZIP the way PCSX2 writes its states: members stored as Zstandard
-/// streams (method 93), or plain (method 0).
-fn state(members: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for (name, method, stored, plain_len) in members {
-        let offset = out.len() as u32;
-        let head = |signature: u32, extra: &[u8]| {
-            let mut h = signature.to_le_bytes().to_vec();
-            h.extend_from_slice(extra);
-            h.extend_from_slice(&[20, 0, 0, 0]); // version needed, flags
-            h.extend_from_slice(&method.to_le_bytes());
-            h.extend_from_slice(&[0; 4]); // time, date
-            h.extend_from_slice(&0u32.to_le_bytes()); // CRC (raw reads do not check it)
-            h.extend_from_slice(&(stored.len() as u32).to_le_bytes());
-            h.extend_from_slice(&plain_len.to_le_bytes());
-            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            h.extend_from_slice(&[0, 0]); // extra length
-            h
-        };
-        out.extend(head(0x0403_4b50, &[]));
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(stored);
-        central.extend(head(0x0201_4b50, &[20, 0]));
-        central.extend_from_slice(&[0; 12]); // comment, disk, attributes
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
-    }
-    let start = out.len() as u32;
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-    out.extend_from_slice(&start.to_le_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out
-}
-
-fn zstd(plain: &[u8]) -> Vec<u8> {
-    ruzstd::encoding::compress_to_vec(plain, ruzstd::encoding::CompressionLevel::Fastest)
-}
 
 fn file(dir: &Path, bytes: &[u8]) -> std::path::PathBuf {
     let path = dir.join("SCUS-97472 (C19A374E).09.p2s");
