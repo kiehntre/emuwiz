@@ -1655,3 +1655,95 @@ fn a_rate_limit_pause_holds_across_the_batch_boundary_and_into_the_next_run() {
     );
     assert_eq!(counts.len(), 450);
 }
+
+/// Owner demo (Codex thread on #762): a game corrected by hand before it
+/// was identified keeps every choice once identification supplies a SHA-1,
+/// and a second run changes nothing.
+#[test]
+fn a_corrected_game_keeps_every_choice_after_it_gains_a_hash() {
+    let fixture = Fixture::new(&["thegamesdb", "steamgriddb"]);
+    let file = Path::new("/games/Unidentified Game.sfc");
+    let picture = fixture.root.path().join("my-cover.png");
+    std::fs::write(&picture, test_png(16)).unwrap();
+
+    // Before identification the game is keyed by its path.
+    let path_key = GameKey::from_path(file);
+    fixture
+        .store
+        .update(&path_key, |record| {
+            record.set_manual_field(MetadataField::Title, "My Own Title", 1);
+            record.set_manual_asset(AssetKind::CoverFront, &picture, 1);
+            for (provider, id) in [(Provider::TheGamesDb, "7"), (Provider::SteamGridDb, "8")] {
+                record.put_provider_record(
+                    provider,
+                    ProviderRecord {
+                        provider_game_id: Some(id.to_string()),
+                        title: Some("Guess".to_string()),
+                        fetched_at_unix_seconds: 1,
+                        basis: MatchBasis::TitlePlatform,
+                        state: RecordState::Suggested {
+                            reason: "title".to_string(),
+                        },
+                        fields: BTreeMap::from([(MetadataField::Genre, "Puzzle".to_string())]),
+                        assets: Vec::new(),
+                    },
+                );
+            }
+            record.dismiss(Provider::TheGamesDb, 2)?;
+            record.confirm(Provider::SteamGridDb, 2)
+        })
+        .unwrap();
+
+    // Identification supplies a SHA-1: the game's key changes.
+    let mut evidence = game("/games/Unidentified Game.sfc");
+    evidence.key = GameKey::from_sha1(evidence.sha1.as_deref().unwrap()).unwrap();
+    evidence.local_path = Some(file.to_path_buf());
+    let scraper = fixture.scraper(Vec::new());
+    let nothing_wanted = fields_only(&[]);
+    scraper
+        .scrape_game(&evidence, &KnownFacts::default(), &nothing_wanted, 10, None)
+        .unwrap();
+
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert_eq!(
+        record.manual_fields[&MetadataField::Title].value,
+        "My Own Title"
+    );
+    assert_eq!(record.manual_assets[&AssetKind::CoverFront].path, picture);
+    assert!(matches!(
+        record.providers[&Provider::TheGamesDb].state,
+        RecordState::Dismissed { .. }
+    ));
+    assert!(matches!(
+        record.providers[&Provider::SteamGridDb].state,
+        RecordState::Confirmed { .. }
+    ));
+    assert_eq!(record.conflict_count(), 0);
+    let resolved = fixture.resolved(&evidence);
+    assert_eq!(resolved.fields[&MetadataField::Title].value, "My Own Title");
+    assert_eq!(resolved.artwork[&AssetKind::CoverFront].path, picture);
+    assert!(!fixture.store.record_path(&path_key).exists());
+
+    // A second run changes nothing on disk.
+    let snapshot = |root: &Path| {
+        let mut files: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+                    files.push((path.clone(), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let before = snapshot(fixture.root.path());
+    scraper
+        .scrape_game(&evidence, &KnownFacts::default(), &nothing_wanted, 20, None)
+        .unwrap();
+    assert_eq!(snapshot(fixture.root.path()), before);
+}
