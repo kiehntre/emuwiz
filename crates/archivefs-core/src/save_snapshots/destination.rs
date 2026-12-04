@@ -210,7 +210,7 @@ pub fn is_automatic(snapshot: &SaveSnapshot) -> bool {
 }
 
 /// Whether `snapshot` is known not to carry the person's "keep this" mark.
-fn not_asked_for(snapshot: &SaveSnapshot) -> bool {
+pub fn not_asked_for(snapshot: &SaveSnapshot) -> bool {
     // Only a mark that is known not to be there.
     std::fs::symlink_metadata(snapshot.storage_path.join(ASKED_FOR))
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -238,13 +238,14 @@ pub fn prune(
     newest: Option<&str>,
 ) -> usize {
     snapshots.retain(is_automatic);
-    remove_oldest(root, snapshots, keep, newest)
+    remove_oldest(root, snapshots, keep.max(1), newest)
 }
 
 /// As [`prune`], for snapshots of one save that EmuWiz made by itself under
 /// another name (Snes9x's save choices): the caller decides which those are.
-/// Snapshots the person asked to keep are still never removed, nor the newest
-/// one, nor anything that is not exactly where such a snapshot is kept.
+/// Snapshots the person asked to keep are still never removed, nor `newest`,
+/// nor anything that is not exactly where such a snapshot is kept.
+/// Unlike [`prune`], `keep` may be 0: then every one given is removed.
 pub fn remove_oldest(
     root: &Path,
     mut snapshots: Vec<SaveSnapshot>,
@@ -269,7 +270,7 @@ pub fn remove_oldest(
         order(b).cmp(&order(a))
     });
     let mut gone = 0;
-    for snapshot in snapshots.iter().skip(keep.max(1)) {
+    for snapshot in snapshots.iter().skip(keep) {
         let path = &snapshot.storage_path;
         let is_folder = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         // Out of the list first, so one that is half removed is never used.

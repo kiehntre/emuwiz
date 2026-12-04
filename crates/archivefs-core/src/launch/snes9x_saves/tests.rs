@@ -1341,7 +1341,7 @@ fn kept_save_choice(f: &Fixture, beside: &Path, inside: &Path) -> PathBuf {
         inside: inside.to_path_buf(),
         save_dir: inside.parent().unwrap().to_path_buf(),
     };
-    let made = keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f)).unwrap();
+    let made = keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f), None).unwrap();
     prune_save_choices(
         &f.roots,
         &f.roots.data_dir.join("snapshots"),
@@ -1431,29 +1431,66 @@ fn only_the_newest_save_choice_backups_of_a_game_are_kept_as_the_person_chose() 
 }
 
 #[test]
-fn a_save_and_its_clock_kept_by_one_choice_are_never_pruned_by_each_other() {
+fn a_save_and_its_clock_are_one_restore_point_kept_or_removed_together() {
     use crate::save_snapshots::destination;
+    use crate::save_snapshots::history::list_snapshots;
     let f = Fixture::new();
     let (beside, inside) = seeded(&f);
-    let only_one = destination::Settings {
-        save_choice_keep: Some(1),
+    let two = destination::Settings {
+        save_choice_keep: Some(2),
         ..destination::Settings::default()
     };
-    destination::store(&f.roots.backup_settings, &only_one).unwrap();
-    let earlier = kept_save_choice(&f, &beside, &inside);
+    destination::store(&f.roots.backup_settings, &two).unwrap();
     let clock = inside.with_extension("rtc");
-    fs::write(&clock, b"clock").unwrap();
     let pair = |inside: &Path| Pair {
         name: inside.file_name().unwrap().to_os_string(),
         outside: beside.with_extension(inside.extension().unwrap()),
         inside: inside.to_path_buf(),
         save_dir: inside.parent().unwrap().to_path_buf(),
     };
-    let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f)).unwrap();
-    let kept_clock = keep_a_copy(&pair(&clock), "snes:abc", &f.roots, &closed(&f)).unwrap();
-    let made = [save.clone(), kept_clock.clone()];
-    prune_save_choices(&f.roots, &f.roots.data_dir.join("snapshots"), &made);
-    assert!(save.storage_path.exists(), "the save of this choice stays");
-    assert!(kept_clock.storage_path.exists(), "and its clock");
-    assert!(earlier.exists(), "one earlier one is always kept as well");
+    // One save choice: the battery save, then its clock, then one pruning.
+    let choice = |n: usize| {
+        fs::write(&inside, format!("save {n}")).unwrap();
+        fs::write(&clock, format!("clock {n}")).unwrap();
+        let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f), None).unwrap();
+        let kept_clock = keep_a_copy(
+            &pair(&clock),
+            "snes:abc",
+            &f.roots,
+            &closed(&f),
+            Some(&save),
+        )
+        .unwrap();
+        let made = [save.clone(), kept_clock.clone()];
+        prune_save_choices(&f.roots, &f.roots.data_dir.join("snapshots"), &made);
+        (save.storage_path, kept_clock.storage_path)
+    };
+    let first = choice(1);
+    let second = choice(2);
+    let third = choice(3);
+    let left = list_snapshots(&f.roots.data_dir.join("snapshots")).snapshots;
+    assert_eq!(
+        left.len(),
+        4,
+        "two restore points, each a save and its clock"
+    );
+    assert!(!first.0.exists() && !first.1.exists(), "removed together");
+    for kept in [second, third] {
+        assert!(kept.0.exists() && kept.1.exists(), "kept together");
+    }
+
+    // Retention 1: the current choice is the one restore point, whole.
+    let one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &one).unwrap();
+    let fourth = choice(4);
+    assert!(fourth.0.exists() && fourth.1.exists());
+    assert_eq!(
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .len(),
+        2
+    );
 }
