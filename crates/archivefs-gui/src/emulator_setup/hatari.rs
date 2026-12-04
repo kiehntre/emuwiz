@@ -1,4 +1,11 @@
-//! Read-only Atari ST media and exact-profile readiness. No launch authority.
+//! Read-only Atari ST media and exact-profile readiness for the local,
+//! labelled-unverified Hatari route. No launch authority of its own.
+//!
+//! This route is the fallback for a disk the catalogue knows nothing about:
+//! a DAT-verified disk takes the planner lane (`hatari_dat`), and any other
+//! catalogue evidence about the disk (a numbered disk, a conflict, a stale or
+//! foreign catalogue) refuses this route. The local media key never becomes
+//! a verified identity or an `AtariStTitle` fact.
 use archivefs_core::{
     disk_format::{self, DiskFormat, DiskFormatContext},
     game_firmware_adapters::{self, AdapterFirmwareContext},
@@ -234,10 +241,10 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
                 .and_then(|x| x.to_str())
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
-            Some("st" | "stx")
+            Some("st" | "stx" | "msa")
         )
     {
-        return Err("This readiness slice validates ST and STX only. MSA, IPF/CAPS and other representations have no new decoding or launch support.".into());
+        return Err("This readiness slice validates ST, STX and MSA only. IPF/CAPS and other representations have no new decoding or launch support.".into());
     }
     if selection
         .platform
@@ -261,10 +268,10 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
     );
     if !matches!(
         evidence.format,
-        Some(DiskFormat::AtariStRawFloppy | DiskFormat::AtariStPasti)
+        Some(DiskFormat::AtariStRawFloppy | DiskFormat::AtariStPasti | DiskFormat::AtariStMsa)
     ) {
         return Err(format!(
-            "ST/STX structure did not validate: {:?}",
+            "ST/STX/MSA structure did not validate: {:?}",
             evidence.refusal
         ));
     }
@@ -337,12 +344,48 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
         detail,
     ))
 }
+/// The local route with no catalogue evidence and no trusted TOS references
+/// (tests; production goes through [`gather_checked`]).
+#[cfg(test)]
 pub(crate) fn gather(selection: Selection, roots: HatariProfileDiscoveryRoots) -> Snapshot {
+    gather_checked(
+        selection,
+        roots,
+        &crate::emulator_setup::hatari_dat::CatalogueVerdict::FallbackAllowed,
+        &|_| Vec::new(),
+    )
+}
+
+/// Inspects the disk and profiles for the local route, after the catalogue
+/// verdict allows it. `tos_refs` supplies trusted TOS references for a
+/// profile's configured TOS image (none keeps it `PresentUnverified`).
+pub(crate) fn gather_checked(
+    selection: Selection,
+    roots: HatariProfileDiscoveryRoots,
+    catalogue: &crate::emulator_setup::hatari_dat::CatalogueVerdict,
+    tos_refs: &dyn Fn(Option<&std::path::Path>) -> Vec<patch_manager::HatariTosReference>,
+) -> Snapshot {
+    use crate::emulator_setup::hatari_dat::CatalogueVerdict;
     let mut result = Snapshot {
         selection: Some(selection.clone()),
         checked: Some(Instant::now()),
         ..Default::default()
     };
+    match catalogue {
+        CatalogueVerdict::FallbackAllowed => {}
+        CatalogueVerdict::Verified(_) => {
+            result.error = Some(format!(
+                "A TOSEC catalogue verifies this disk, so it plays through the verified catalogue route, not the unverified local one. {NOTHING_LAUNCHED}"
+            ));
+            return result;
+        }
+        CatalogueVerdict::Blocked(reason) => {
+            result.error = Some(format!(
+                "{reason} The unverified local Hatari route is not offered while the catalogue says this. {NOTHING_LAUNCHED}"
+            ));
+            return result;
+        }
+    }
     let (key, media) = match inspect_media(&selection) {
         Ok(v) => v,
         Err(e) => {
@@ -359,15 +402,17 @@ pub(crate) fn gather(selection: Selection, roots: HatariProfileDiscoveryRoots) -
     }
     for profile in discovery.profiles {
         let config_before = FileFingerprint::observe(&profile.config_path);
-        let inspection = patch_manager::inspect_hatari_game(
-            &profile,
-            &patch_manager::HatariSelectedGameRequest {
-                canonical_platform: Some("AtariST".into()),
-                identity_state: patch_manager::HatariIdentityState::Unresolved,
-                verified_title: None,
-            },
-            &[],
-        );
+        let unresolved = patch_manager::HatariSelectedGameRequest {
+            canonical_platform: Some("AtariST".into()),
+            identity_state: patch_manager::HatariIdentityState::Unresolved,
+            verified_title: None,
+        };
+        let tos_path = patch_manager::inspect_hatari_game(&profile, &unresolved, &[])
+            .health
+            .tos
+            .path;
+        let tos_references = tos_refs(tos_path.as_deref());
+        let inspection = patch_manager::inspect_hatari_game(&profile, &unresolved, &tos_references);
         // This opaque key identifies the read bytes for a proposed command;
         // no VerifiedIdentityFact, release title or persisted identity is minted.
         let command = profile
@@ -391,7 +436,7 @@ pub(crate) fn gather(selection: Selection, roots: HatariProfileDiscoveryRoots) -
                     expected_config_identity: std::fs::symlink_metadata(&profile.config_path)
                         .ok()
                         .map(|m| launch::process_spawn::CapturedFileIdentity::capture(&m)),
-                    tos_references: vec![],
+                    tos_references: tos_references.clone(),
                 };
                 launch::preflight_hatari_launch(
                     &request,
@@ -475,8 +520,16 @@ impl Controller {
             state.pending = Some((selection.clone(), rx));
             let repaint = state.repaint.clone();
             std::thread::spawn(move || {
+                let catalogue = crate::emulator_setup::hatari_dat::verdict(&selection.path);
                 let snapshot = patch_manager::HatariProfileDiscoveryRoots::from_environment()
-                    .map(|roots| gather(selection, roots))
+                    .map(|roots| {
+                        gather_checked(
+                            selection,
+                            roots,
+                            &catalogue,
+                            &crate::emulator_setup::hatari_dat::tos_references,
+                        )
+                    })
                     .unwrap_or_else(|e| Snapshot {
                         error: Some(e.to_string()),
                         ..Default::default()

@@ -31,6 +31,7 @@ pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
+pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
 pub(crate) mod prepared_media;

@@ -642,7 +642,9 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
-            Self::Standalone(StandaloneLaunchRequest::Hatari(_)) => vec![hatari::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => {
+                vec![request.limitation()]
+            }
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
             #[cfg(target_os = "linux")]
@@ -666,10 +668,9 @@ impl TypedLaunchRequest {
     /// compatibility warning.
     pub(crate) fn unverified_status_label(&self) -> &'static str {
         match self {
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.status_label(),
             Self::Standalone(
-                StandaloneLaunchRequest::Desmume(_)
-                | StandaloneLaunchRequest::SameBoy(_)
-                | StandaloneLaunchRequest::Hatari(_),
+                StandaloneLaunchRequest::Desmume(_) | StandaloneLaunchRequest::SameBoy(_),
             ) => "Ready, identity not DAT-verified",
             Self::Standalone(StandaloneLaunchRequest::Beebjit(request)) => request.status_label(),
             Self::Standalone(
@@ -1151,6 +1152,14 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             if let Some(Ok(request)) = stella::offer_for(plan, candidate) {
                 return Some(TypedLaunchRequest::Standalone(
                     StandaloneLaunchRequest::Stella(request),
+                ));
+            }
+            // Hatari for a catalogue-verified Atari ST disk: click-time
+            // identity re-derivation, profile/TOS rediscovery, Core preflight
+            // and the isolated session (see `hatari`).
+            if let Some(Ok(request)) = hatari::offer_for(plan, candidate) {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Hatari(request),
                 ));
             }
             // Atari800: click-time setup, firmware and disk recheck, then
