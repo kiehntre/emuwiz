@@ -89,9 +89,9 @@ fn patch_bytes(format: &str, source: &[u8], offset: usize, value: u8) -> Vec<u8>
             patch
         }
         "ppf" => {
-            let mut patch = vec![0_u8; 61];
-            patch[..5].copy_from_slice(b"PPF30");
-            patch[55..59].copy_from_slice(&(source.len() as u32).to_le_bytes());
+            // PPF 3.0: magic, method 2, description, four flag bytes.
+            let mut patch = b"PPF30\x02".to_vec();
+            patch.resize(60, 0);
             patch.extend((offset as u64).to_le_bytes());
             patch.push(1);
             patch.push(value);
