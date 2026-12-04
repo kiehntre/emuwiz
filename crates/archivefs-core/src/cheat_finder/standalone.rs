@@ -50,6 +50,84 @@ pub struct LaunchPlan {
     pub sockets: Vec<PathBuf>,
 }
 
+/// Which saves a session starts with (owner 2026-12-04: the player's own
+/// progress is the default; blank saves are only ever a choice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveChoice {
+    /// Disposable copies of the player's relevant memory cards and save
+    /// states, made with [`bring_copy`]. The originals are only read.
+    PlayersCopies,
+    /// A fresh game: nothing of the player's is read at all.
+    Fresh,
+}
+
+/// Largest save file copied into a session (a PlayStation 2 card is 8 to
+/// 64 MiB; a save state a few tens).
+pub const MAX_SAVE_COPY: u64 = 1024 * 1024 * 1024;
+
+/// Copies the player's file `source` into the session folder as
+/// `into/<name>`, and returns the copy's path. The one way a session
+/// brings saves in, for every emulator.
+///
+/// The original is opened read-only without following a link and must be
+/// a plain file that does not change while it is read. The copy is a new
+/// file (never replaces one), readable and writable by the owner only.
+pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("{name:?} is not a plain file name"));
+    }
+    let told = |e: std::io::Error| format!("{}: {e}", source.display());
+    let mut original = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(source)
+        .map_err(told)?;
+    let before = original.metadata().map_err(told)?;
+    if !before.is_file() {
+        return Err(format!("{} is not a plain file", source.display()));
+    }
+    if before.len() > MAX_SAVE_COPY {
+        return Err(format!(
+            "{} is larger than a session copies",
+            source.display()
+        ));
+    }
+    let destination = into.join(name);
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&destination)
+        .map_err(|e| format!("{}: {e}", destination.display()))?;
+    let copied = std::io::copy(&mut (&mut original).take(MAX_SAVE_COPY + 1), &mut copy)
+        .and_then(|n| copy.flush().map(|()| n));
+    let after = original.metadata();
+    let same = matches!(&after, Ok(after) if after.len() == before.len()
+        && after.mtime() == before.mtime()
+        && after.mtime_nsec() == before.mtime_nsec()
+        && after.ino() == before.ino());
+    match copied {
+        Ok(n) if n == before.len() && same => Ok(destination),
+        other => {
+            // Our own new file, in our own folder: an incomplete copy must
+            // never be played from.
+            drop(copy);
+            let _ = std::fs::remove_file(&destination);
+            Err(match other {
+                Err(e) => told(e),
+                Ok(_) => format!("{} changed while it was copied", source.display()),
+            })
+        }
+    }
+}
+
 /// The emulator-specific part of a session.
 pub trait StandaloneEmulator {
     type Backend: MemoryBackend;
@@ -57,7 +135,16 @@ pub trait StandaloneEmulator {
     /// Writes the emulator's own settings into `scratch` and names its
     /// sockets there. Anything that protects the player's own data from
     /// the session (a scratch copy, a read-only option) belongs here.
-    fn prepare(&mut self, scratch: &Path, content: &Path) -> Result<LaunchPlan, String>;
+    ///
+    /// With [`SaveChoice::PlayersCopies`] it brings the player's relevant
+    /// saves in with [`bring_copy`]; with [`SaveChoice::Fresh`] it reads
+    /// none of them.
+    fn prepare(
+        &mut self,
+        scratch: &Path,
+        content: &Path,
+        saves: SaveChoice,
+    ) -> Result<LaunchPlan, String>;
 
     /// Called after the process has started, again and again until it
     /// succeeds or `deadline` passes. Must verify the running game before
@@ -216,6 +303,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         mut emulator: E,
         parent: &Path,
         content: &Path,
+        saves: SaveChoice,
         environment: &Environment,
         waits: Waits,
     ) -> Result<Self, String> {
@@ -225,7 +313,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             scratch.discard();
             Err(why)
         };
-        let plan = match emulator.prepare(&root, content) {
+        let plan = match emulator.prepare(&root, content, saves) {
             Ok(plan) => plan,
             Err(why) => return fail(scratch, why),
         };

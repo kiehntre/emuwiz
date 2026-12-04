@@ -67,7 +67,12 @@ const NEVER_LEAVES: &str = "echo $$ > pid; : > ready; exec sleep 600";
 impl StandaloneEmulator for Script {
     type Backend = Nothing;
 
-    fn prepare(&mut self, scratch: &Path, _content: &Path) -> Result<LaunchPlan, String> {
+    fn prepare(
+        &mut self,
+        scratch: &Path,
+        _content: &Path,
+        _saves: SaveChoice,
+    ) -> Result<LaunchPlan, String> {
         Ok(LaunchPlan {
             program: "/bin/sh".into(),
             arguments: vec!["-c".into(), self.script.into()],
@@ -112,7 +117,14 @@ fn start(tmp: &Path, emulator: Script) -> Result<StandaloneSession<Script>, Stri
         path: "/usr/bin:/bin".into(),
         ..Environment::default()
     };
-    StandaloneSession::start(emulator, tmp, Path::new("/game.iso"), &environment, waits())
+    StandaloneSession::start(
+        emulator,
+        tmp,
+        Path::new("/game.iso"),
+        SaveChoice::Fresh,
+        &environment,
+        waits(),
+    )
 }
 
 fn alive(pid: i32) -> bool {
@@ -220,6 +232,7 @@ fn an_emulator_that_never_becomes_ready_is_stopped() {
         emulator,
         tmp.path(),
         Path::new("/game.iso"),
+        SaveChoice::Fresh,
         &Environment::default(),
         waits,
     )
@@ -237,4 +250,42 @@ fn an_emulator_that_closes_by_itself_is_reported() {
     let why = start(tmp.path(), emulator).err().unwrap();
     assert!(why.contains("closed by itself"), "{why}");
     assert!(empty(tmp.path()));
+}
+
+#[test]
+fn a_save_is_brought_in_as_a_copy_and_the_original_is_untouched() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (theirs, ours) = (tmp.path().join("theirs"), tmp.path().join("ours"));
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::create_dir_all(&ours).unwrap();
+    let card = theirs.join("Mcd001.ps2");
+    std::fs::write(&card, b"the player's card").unwrap();
+    let before = std::fs::metadata(&card).unwrap();
+
+    let copy = bring_copy(&card, &ours, "Mcd001.ps2").unwrap();
+    assert_eq!(copy, ours.join("Mcd001.ps2"));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"the player's card");
+    assert_eq!(std::fs::metadata(&copy).unwrap().mode() & 0o777, 0o600);
+    // The session plays on the copy; the original does not move.
+    std::fs::write(&copy, b"changed in the session").unwrap();
+    let after = std::fs::metadata(&card).unwrap();
+    assert_eq!(std::fs::read(&card).unwrap(), b"the player's card");
+    assert_eq!(
+        (after.mtime(), after.mtime_nsec(), after.ino()),
+        (before.mtime(), before.mtime_nsec(), before.ino())
+    );
+
+    // Never over an existing file, never through a link, never out of the folder.
+    assert!(bring_copy(&card, &ours, "Mcd001.ps2").is_err());
+    assert_eq!(std::fs::read(&copy).unwrap(), b"changed in the session");
+    let link = theirs.join("link.ps2");
+    std::os::unix::fs::symlink(&card, &link).unwrap();
+    assert!(bring_copy(&link, &ours, "link.ps2").is_err());
+    assert!(!ours.join("link.ps2").exists());
+    for name in ["../out.ps2", "a/b.ps2", "", ".hidden"] {
+        assert!(bring_copy(&card, &ours, name).is_err(), "{name:?}");
+    }
+    assert!(bring_copy(&theirs, &ours, "folder").is_err());
+    assert!(bring_copy(&theirs.join("missing"), &ours, "missing").is_err());
 }
