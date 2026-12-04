@@ -20,10 +20,12 @@ pub(super) mod selected_evidence;
 
 /// Heights for the Choose system window's two scrolling parts: the system
 /// list and, once a system is picked, the confirmation text. Together with
-/// about 300 px of fixed rows (title, question, search, heading, buttons)
-/// they always fit the window, so the buttons stay on screen.
+/// the fixed rows they always fit the window, so the buttons stay on screen.
+/// The fixed rows measure about 350 px at the default text size (title 49,
+/// question and advice 85, "Currently" 31, search 42, "Showing" 31, heading
+/// 48, buttons and margins 65); 390 leaves a margin.
 pub(super) fn choose_system_heights(screen_height: f32, selected: bool) -> (f32, f32) {
-    const FIXED: f32 = 300.0;
+    const FIXED: f32 = 390.0;
     let room = (screen_height - FIXED).max(120.0);
     if selected {
         let list = (room * 0.3).clamp(48.0, 120.0);
