@@ -615,3 +615,74 @@ fn a_template_edit_is_replaced_with_backup_and_undone_like_any_other() {
     commit::undo(&receipt, &Closed).unwrap();
     assert_eq!(fs::read(&path).unwrap(), original);
 }
+
+#[test]
+fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
+    use std::path::Path;
+    let home = tempfile::tempdir().unwrap();
+    let saves = home.path().join(".config/retroarch/saves");
+    fs::create_dir_all(&saves).unwrap();
+    // No play history: EmuWiz cannot tell which game either save is.
+    fs::write(home.path().join(".config/retroarch/retroarch.cfg"), "").unwrap();
+    let mine = saves.join("Mine.srm");
+    let other = saves.join("Other.srm");
+    fs::write(&mine, save(3, 135, false)).unwrap();
+    fs::write(&other, save(3, 135, false)).unwrap();
+    let roots = DiscoveryRoots::under_home(home.path());
+    let store = TemplateStore::at(home.path().join("emuwiz/save-templates"));
+    let stored = store.save(&quest(), None).unwrap();
+    assert!(
+        store
+            .remember(Path::new("relative.srm"), &stored.key)
+            .is_err()
+    );
+
+    let listed = |store: &TemplateStore| commit::find_listed(&roots, &store.list());
+    let entry = |found: &commit::Found, path: &Path| {
+        found.saves.iter().find(|s| s.path == path).unwrap().clone()
+    };
+    let found = listed(&store);
+    assert_eq!(entry(&found, &mine).game_key, None, "unidentified");
+    assert_eq!(entry(&found, &mine).template, None, "asked, not assumed");
+
+    store.remember(&mine, &stored.key).unwrap();
+    assert_eq!(
+        store.remembered(&mine).as_deref(),
+        Some(stored.key.as_str())
+    );
+    assert!(
+        store.list().problems.is_empty(),
+        "the record is not a template"
+    );
+    let found = listed(&store);
+    let kept = entry(&found, &mine);
+    assert_eq!(kept.template.as_deref(), Some(stored.key.as_str()));
+    assert!(kept.game.contains("remembered for this save"), "{kept:?}");
+    assert_eq!(entry(&found, &other).template, None, "never another file");
+
+    // The save's contents change as it is played: still remembered.
+    fs::write(&mine, save(7, 999, true)).unwrap();
+    let found = listed(&store);
+    assert_eq!(
+        entry(&found, &mine).template.as_deref(),
+        Some(stored.key.as_str())
+    );
+
+    // The template no longer fits the save: asked again.
+    let mut resized = stored.template.clone();
+    resized.recognise.size = 4096;
+    let mut field = resized.fields[0].clone();
+    field.at = 0;
+    resized.fields = vec![field];
+    store.save(&resized, Some(&stored.key)).unwrap();
+    let mut another = quest();
+    another.name = "Another".into();
+    store.save(&another, None).unwrap();
+    let found = listed(&store);
+    let lapsed = entry(&found, &mine);
+    assert_eq!(lapsed.template, None);
+    assert!(lapsed.game.contains("no longer fits"), "{lapsed:?}");
+
+    store.forget(&mine).unwrap();
+    assert_eq!(store.remembered(&mine), None);
+}

@@ -172,7 +172,7 @@ impl State {
         self.start(ctx, "Looking for saves…", move || {
             let listing = store.map(|store| store.list()).unwrap_or_default();
             let found = match roots {
-                Some(roots) => commit::find_with(&roots, &listing.templates),
+                Some(roots) => commit::find_listed(&roots, &listing),
                 None => Found {
                     incomplete: vec!["Your home folder could not be determined.".into()],
                     ..Found::default()
@@ -201,7 +201,14 @@ impl State {
             .and_then(|key| self.listing.templates.iter().find(|t| &t.key == key));
         let shown = self.opened.as_ref().map(|opened| &opened.path);
         let shown = shown.or(self.unopened.as_ref().map(|(path, _)| path));
-        found.cloned().or_else(|| {
+        // Remembered for exactly this file (opening refuses it, and asks
+        // again, when it no longer fits).
+        let remembered = self
+            .listing
+            .remembered
+            .get(path)
+            .and_then(|key| self.listing.templates.iter().find(|t| &t.key == key));
+        found.cloned().or_else(|| remembered.cloned()).or_else(|| {
             self.template
                 .clone()
                 .filter(|_| shown == Some(&path.to_path_buf()))
@@ -668,9 +675,33 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 );
             } else if let Some(stored) = state.choosing.clone() {
                 match confirm_template(ui, &stored, game_key.as_deref(), idle) {
-                    Some(Confirmed::ThisSave) => {
+                    Some(Confirmed::Once) => {
                         state.choosing = None;
                         state.open_with(&ctx, path.clone(), Some(stored));
+                    }
+                    Some(Confirmed::Remember) => {
+                        state.choosing = None;
+                        match state
+                            .store()
+                            .map(|store| store.remember(&path, &stored.key))
+                        {
+                            Some(Ok(())) => {
+                                state
+                                    .listing
+                                    .remembered
+                                    .insert(path.clone(), stored.key.clone());
+                                state.open_with(&ctx, path.clone(), Some(stored));
+                            }
+                            Some(Err(error)) => {
+                                state.message = Some((Notice::NotDone, error.to_string()));
+                            }
+                            None => {
+                                state.message = Some((
+                                    Notice::NotDone,
+                                    "Your templates folder could not be found.".into(),
+                                ));
+                            }
+                        }
                     }
                     Some(Confirmed::Link(key)) => {
                         state.choosing = None;
@@ -741,8 +772,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
 }
 
 enum Confirmed {
-    /// Use the template for this save now, without linking it.
-    ThisSave,
+    /// Use the template for this save now, remembering nothing.
+    Once,
+    /// Remember the template for this one save file, then use it.
+    Remember,
     /// Link the template to this save's game, then use it.
     Link(String),
     Cancel,
@@ -782,8 +815,25 @@ fn confirm_template(
     );
     let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
-        if action_button(ui, "Use it for this save", ActionStyle::Primary, idle).clicked() {
-            chosen = Some(Confirmed::ThisSave);
+        if action_button(ui, "Use it once", ActionStyle::Primary, idle).clicked() {
+            chosen = Some(Confirmed::Once);
+        }
+        // A save EmuWiz cannot tie to a game can keep its choice by file.
+        if game.is_none()
+            && action_button(
+                ui,
+                "Remember it for this save",
+                ActionStyle::Secondary,
+                idle,
+            )
+            .on_hover_text(
+                "This file opens with this template from now on, whatever its contents \
+                     become. No other file is affected. You are asked again if the template \
+                     no longer fits it.",
+            )
+            .clicked()
+        {
+            chosen = Some(Confirmed::Remember);
         }
         if let Some(game) = game
             && action_button(
@@ -959,6 +1009,7 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     });
     let path = opened.path.clone();
     copy_unchanged(ui, state, &path, idle);
+    template_choice(ui, state, &path, idle);
     if standing.can_edit {
         ui.label(egui::RichText::new(&standing.text).small());
         return;
@@ -976,6 +1027,47 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     );
     if action_button(ui, "Accept this template", ActionStyle::Primary, idle).clicked() {
         state.accept_template(&ui.ctx().clone());
+    }
+}
+
+/// Lets the person correct which template a save is opened with.
+fn template_choice(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool) {
+    let remembered = state.listing.remembered.contains_key(path);
+    let can_reopen = idle && !state.unsaved();
+    let (mut change, mut forget) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        if remembered {
+            ui.label(egui::RichText::new("Remembered for this save.").small());
+        }
+        change = action_button(ui, "Change template…", ActionStyle::Secondary, can_reopen)
+            .on_hover_text("Opens the save again so you can choose another template.")
+            .clicked();
+        if remembered {
+            forget = action_button(
+                ui,
+                "Forget remembered template",
+                ActionStyle::Secondary,
+                idle,
+            )
+            .clicked();
+        }
+    });
+    if forget {
+        match state.store().map(|store| store.forget(path)) {
+            Some(Ok(())) => {
+                state.listing.remembered.remove(path);
+                state.message = Some((
+                    Notice::Done,
+                    "Forgotten: this save will ask for a template next time.".into(),
+                ));
+            }
+            Some(Err(error)) => state.message = Some((Notice::NotDone, error.to_string())),
+            None => {}
+        }
+    }
+    if change {
+        state.message = None;
+        state.open_with(&ui.ctx().clone(), path.to_path_buf(), None);
     }
 }
 

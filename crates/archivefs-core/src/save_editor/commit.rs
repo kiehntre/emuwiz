@@ -10,7 +10,10 @@
 //!
 //! A shared memory card has no replace route here at all.
 
-use super::template::{Template, store::Stored};
+use super::template::{
+    Template,
+    store::{Listing, Stored},
+};
 use super::{EditError, MAX_SAVE_BYTES, OpenError, SaveDocument, release};
 use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
 use crate::persistent_state_inventory::StateEmulator;
@@ -178,6 +181,20 @@ pub fn find(roots: &DiscoveryRoots) -> Found {
 /// Like [`find`], also listing saves that none of the built-in formats
 /// recognises but one of the person's `templates` fits.
 pub fn find_with(roots: &DiscoveryRoots, templates: &[Stored]) -> Found {
+    find_in(roots, templates, &std::collections::BTreeMap::new())
+}
+
+/// Like [`find_with`] over a store's listing, also using the templates the
+/// person remembered for single save files.
+pub fn find_listed(roots: &DiscoveryRoots, listing: &Listing) -> Found {
+    find_in(roots, &listing.templates, &listing.remembered)
+}
+
+fn find_in(
+    roots: &DiscoveryRoots,
+    templates: &[Stored],
+    remembered: &std::collections::BTreeMap<PathBuf, String>,
+) -> Found {
     let mut found = Found::default();
     for profile in ["native", "flatpak"] {
         let report = match discover(
@@ -223,8 +240,31 @@ pub fn find_with(roots: &DiscoveryRoots, templates: &[Stored]) -> Found {
                                 .is_some_and(|key| stored.template.is_for(key))
                         })
                         .collect();
+                    // A template remembered for exactly this file, while it
+                    // still fits it.
+                    let kept = remembered.get(&save.source_path);
+                    let kept_fits = kept.and_then(|key| fitting.iter().find(|s| &s.key == key));
                     match (bound.as_slice(), fitting.len()) {
                         (_, 0) => continue,
+                        ([], _) if kept_fits.is_some() => {
+                            let only = kept_fits.expect("checked");
+                            (
+                                format!(
+                                    "{} (user template, remembered for this save)",
+                                    template_title(&only.template)
+                                ),
+                                only.template.platform.clone(),
+                                Some(only.key.clone()),
+                            )
+                        }
+                        ([], fits) if kept.is_some() => (
+                            format!(
+                                "The template remembered for this save no longer fits it: \
+                                 {fits} of yours fit its size, choose one"
+                            ),
+                            String::new(),
+                            None,
+                        ),
                         ([only], _) => (
                             format!("{} (user template)", template_title(&only.template)),
                             only.template.platform.clone(),
