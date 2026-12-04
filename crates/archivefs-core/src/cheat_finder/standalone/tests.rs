@@ -47,6 +47,8 @@ struct Script {
     socket: Option<PathBuf>,
     polite: bool,
     ready_file: &'static str,
+    /// A proof script and the answer it must give.
+    preflight: Option<(&'static str, &'static str)>,
 }
 
 impl Script {
@@ -56,6 +58,7 @@ impl Script {
             socket: None,
             polite: false,
             ready_file: "ready",
+            preflight: None,
         }
     }
 }
@@ -82,6 +85,10 @@ impl StandaloneEmulator for Script {
                     .clone()
                     .unwrap_or_else(|| scratch.join("run/emulator.sock")),
             ],
+            preflight: self.preflight.map(|(script, expect)| Preflight {
+                arguments: vec!["-c".into(), script.into()],
+                expect: expect.into(),
+            }),
         })
     }
 
@@ -231,6 +238,37 @@ fn a_socket_outside_the_session_folder_starts_nothing() {
     assert!(!inside(tmp.path(), &tmp.path().join("a/../../b.sock")));
     assert!(!inside(tmp.path(), tmp.path()));
     assert!(inside(tmp.path(), &tmp.path().join("run/a.sock")));
+}
+
+#[test]
+fn nothing_starts_unless_the_proof_before_it_succeeds() {
+    // Proven: the emulator starts, and the proof ran first with the
+    // launch's own environment.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut emulator = Script::new(WAITS_FOR_QUIT);
+    emulator.polite = true;
+    emulator.preflight = Some((
+        "test \"$EMULATOR_OWN\" = 1 && test ! -e ready && : > proved && printf proven",
+        "proven",
+    ));
+    let session = start(tmp.path(), emulator).unwrap();
+    assert!(session.scratch_root().join("proved").exists());
+    session.close();
+
+    // Not proven, three ways: the wrong answer, a failure, or more than
+    // the answer. The emulator never runs and nothing is left.
+    for script in [
+        "printf writable; exit 1",
+        "printf proven; exit 3",
+        "echo proven; echo more",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut emulator = Script::new(": > ../started; sleep 600");
+        emulator.preflight = Some((script, "proven"));
+        let why = start(tmp.path(), emulator).err().unwrap();
+        assert!(why.contains("was not started"), "{why}");
+        assert!(empty(tmp.path()), "nothing ran and nothing is left");
+    }
 }
 
 #[test]

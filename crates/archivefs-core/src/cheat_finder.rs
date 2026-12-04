@@ -26,6 +26,7 @@ pub mod scratch_cleanup;
 pub mod script;
 pub mod standalone;
 pub mod state_op;
+pub mod work_session;
 pub mod workshop;
 pub mod write;
 pub mod write_op;

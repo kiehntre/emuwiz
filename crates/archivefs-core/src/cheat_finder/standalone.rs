@@ -29,6 +29,9 @@ use archivefs_memscan::MemoryBackend;
 
 use super::scratch_cleanup::{Discard, ScratchFolder};
 
+pub mod flatpak;
+pub mod run;
+
 /// The emulator's output, inside scratch.
 pub const LOG_NAME: &str = "emulator.log";
 /// How long an emulator may take to start a game and answer.
@@ -48,6 +51,75 @@ pub struct LaunchPlan {
     pub environment: Vec<(OsString, OsString)>,
     /// Every socket the emulator will open. Each must be inside scratch.
     pub sockets: Vec<PathBuf>,
+    /// A proof to run before the emulator starts, when the launch needs
+    /// one (every Flatpak launch does: [`flatpak::FlatpakApp::plan`]).
+    pub preflight: Option<Preflight>,
+}
+
+/// A check run with the launch's own program and environment before the
+/// emulator is started. The session starts nothing unless it exits
+/// successfully having printed exactly `expect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preflight {
+    pub arguments: Vec<OsString>,
+    pub expect: String,
+}
+
+/// How long a preflight may take.
+pub const PREFLIGHT_WAIT: Duration = Duration::from_secs(60);
+
+/// Runs `preflight` to its end, or stops it after [`PREFLIGHT_WAIT`].
+fn proven(
+    program: &Path,
+    preflight: &Preflight,
+    environment: &[(OsString, OsString)],
+    root: &Path,
+) -> Result<(), String> {
+    use std::io::Read as _;
+    let refused = |why: &str| {
+        Err(format!(
+            "the emulator was not started: its own profile could not be proven to be the \
+             session's ({why})"
+        ))
+    };
+    let mut command = Command::new(program);
+    command
+        .args(&preflight.arguments)
+        .env_clear()
+        .envs(environment.iter().cloned())
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    // SAFETY: prctl is async-signal-safe; the hook touches nothing else.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let Ok(mut child) = command.spawn() else {
+        return refused("the check could not be started");
+    };
+    if !wait_for(&mut child, PREFLIGHT_WAIT) {
+        stop(&mut child, TERM_WAIT);
+        return refused("the check did not finish");
+    }
+    let mut said = String::new();
+    if let Some(out) = child.stdout.as_mut() {
+        // The expected answer is short; anything longer is not it.
+        let _ = out.take(4096).read_to_string(&mut said);
+    }
+    match child.wait() {
+        Ok(status) if status.success() && said == preflight.expect => Ok(()),
+        _ => refused(match said.trim() {
+            "not-scratch" => "its data folder is not the session's",
+            "writable" => "a protected folder or save could be written",
+            "input" => "an input device is visible",
+            _ => "the check failed",
+        }),
+    }
 }
 
 /// Which saves a session starts with (owner 2026-12-04: the player's own
@@ -355,12 +427,18 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             Ok(log) => log,
             Err(e) => return fail(scratch, format!("the emulator's log: {e}")),
         };
+        let mut pairs = environment.pairs(&root);
+        pairs.extend(plan.environment.iter().cloned());
+        if let Some(preflight) = &plan.preflight
+            && let Err(why) = proven(&plan.program, preflight, &pairs, &root)
+        {
+            return fail(scratch, why);
+        }
         let mut command = Command::new(&plan.program);
         command
             .args(&plan.arguments)
             .env_clear()
-            .envs(environment.pairs(&root))
-            .envs(plan.environment.iter().cloned())
+            .envs(pairs)
             .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(match log.try_clone() {
