@@ -19085,7 +19085,7 @@ echo "$out"
         let config = config_for(&source, &mount);
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         scan_and_persist(&mut database, &config, "test").unwrap();
-        let archive = find_archive(&database.load_archives().unwrap(), "a.zip");
+        let archive_id = find_archive(&database.load_archives().unwrap(), "a.zip").id;
         assert!(
             database
                 .manual_platform_choice_history(10)
@@ -19094,12 +19094,12 @@ echo "$out"
         );
 
         database
-            .set_manual_platform(archive.id, "GameCube")
+            .set_manual_platform(archive_id, "GameCube")
             .unwrap();
-        database.set_manual_platform(archive.id, "Wii").unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
         let history = database.manual_platform_choice_history(10).unwrap();
         assert_eq!(history.len(), 2);
-        assert_eq!(history[0].archive_id, archive.id);
+        assert_eq!(history[0].archive_id, archive_id);
         assert_eq!(history[0].platform, "Wii");
         assert!(history[0].is_current);
         assert_eq!(
@@ -19110,7 +19110,7 @@ echo "$out"
         assert!(!history[1].is_current);
         assert!(history[0].path.ends_with("a.zip"));
 
-        database.clear_manual_platform(archive.id).unwrap();
+        database.clear_manual_platform(archive_id).unwrap();
         let history = database.manual_platform_choice_history(10).unwrap();
         assert!(history.iter().all(|choice| !choice.is_current));
     }
