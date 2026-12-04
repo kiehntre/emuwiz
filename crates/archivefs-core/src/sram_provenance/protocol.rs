@@ -334,8 +334,16 @@ pub(super) fn read(
             let n = r.u32()? as usize;
             let sender = r.u32()?;
             let reserved = r.u32()?;
-            total += n + 16;
-            if n > 8 * 1024 * 1024 || total > 32 * 1024 * 1024 || reserved != 0 {
+            // The one game load may be as large as a file EmuWiz will hash
+            // (S6: Game Boy Advance games reach 32 MiB); it is counted apart
+            // from everything else the observer sends.
+            let limit = if kind == 3 && t.loads == 0 {
+                MAX_FILE as usize
+            } else {
+                total += n + 16;
+                8 * 1024 * 1024
+            };
+            if n > limit || total > 32 * 1024 * 1024 || reserved != 0 {
                 return Err("Observer bounds/protocol exceeded".into());
             }
             while pid.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {

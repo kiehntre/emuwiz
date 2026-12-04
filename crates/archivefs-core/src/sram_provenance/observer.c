@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include <poll.h>
 #define MAX_RAM (1024u*1024u)
-#define MAX_ROM (8u*1024u*1024u)
+#define MAX_ROM (64u*1024u*1024u)
 #define SLOTS 256
 struct header { uint32_t kind, size, pid, reserved; };
 struct stamp { uint64_t v[10]; };
@@ -40,7 +40,8 @@ static struct slot slots[SLOTS];
 static void *real_symbol(const char *n) { void *(*lookup)(void*,const char*)=dlvsym(RTLD_NEXT,"dlsym","GLIBC_2.2.5"); return lookup(RTLD_NEXT,n); }
 static int64_t millis(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1000+t.tv_nsec/1000000; }
 static bool transfer(const void *b,size_t z) {
-    int64_t deadline=millis()+1000;
+    // One second, plus one more for every 8 MiB of a large game.
+    int64_t deadline=millis()+1000+(int64_t)(z>>13);
     while(z && channel>=0) {
         ssize_t n=send(channel,b,z,MSG_NOSIGNAL|MSG_DONTWAIT);
         if(n>0) { b=(const char*)b+n;z-=(size_t)n;continue; }
@@ -57,8 +58,8 @@ static bool frame(uint32_t kind,const void *b,size_t z) {
     struct header h={kind,(uint32_t)z,(uint32_t)getpid(),0};
     return transfer(&h,sizeof h) && (!z||transfer(b,z));
 }
-static bool ack(void) {
-    int64_t end=millis()+1000;unsigned char b=0;
+static bool ack_within(int64_t wait) {
+    int64_t end=millis()+wait;unsigned char b=0;
     while(channel>=0 && millis()<end) {
         ssize_t n=recv(channel,&b,1,MSG_DONTWAIT);
         if(n==1)return b==1;
@@ -67,6 +68,7 @@ static bool ack(void) {
     }
     atomic_fetch_or(&invalid,4);return false;
 }
+static bool ack(void){return ack_within(1000);}
 static void stat_wire(struct stamp *w,const struct stat *s) {
     uint64_t v[10]={s->st_dev,s->st_ino,s->st_size,(uint64_t)s->st_mtim.tv_sec,s->st_mtim.tv_nsec,(uint64_t)s->st_ctim.tv_sec,s->st_ctim.tv_nsec,s->st_nlink,s->st_mode,s->st_uid};memcpy(w->v,v,sizeof v);
 }
@@ -141,13 +143,40 @@ static _Atomic(bool(*)(const void*,size_t)) unserialize_game;
 static _Atomic(bool(*)(unsigned,const struct game*,size_t)) load_special;
 static void restore_errno(int *saved){errno=*saved;}
 #define ERRNO_GUARD int saved_errno __attribute__((cleanup(restore_errno)))=errno
+// S6: a core that asks for the game by path gets no bytes from RetroArch.
+// The file it is about to open is read here instead, with raw system calls
+// so that this read is not itself observed. NULL when it cannot be read
+// whole within bounds.
+static void *game_bytes(const char *path,size_t *size) {
+    int fd=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)return NULL;
+    struct stat s;void *b=NULL;size_t got=0;
+    if(!fstat(fd,&s)&&S_ISREG(s.st_mode)&&s.st_size>0&&(uint64_t)s.st_size<=MAX_ROM&&(b=malloc((size_t)s.st_size))){
+        while(got<(size_t)s.st_size){
+            long n=syscall(SYS_read,fd,(char*)b+got,(size_t)s.st_size-got);
+            if(n>0){got+=(size_t)n;continue;}
+            if(n<0&&errno==EINTR)continue;
+            break;
+        }
+        // The file must not have grown or shrunk while it was read.
+        char extra;struct stat after;
+        if(got!=(size_t)s.st_size||syscall(SYS_read,fd,&extra,1)!=0||fstat(fd,&after)||after.st_size!=s.st_size){free(b);b=NULL;}
+    }
+    syscall(SYS_close,fd);
+    if(b)*size=got;
+    return b;
+}
 static bool observed_load(const struct game *g) {
     ERRNO_GUARD;
     if(channel<0){errno=saved_errno;bool result=load_game(g);saved_errno=errno;return result;}
     if(atomic_load(&relevant_io))atomic_fetch_or(&invalid,4);
     pthread_mutex_lock(&mutex);inside=1;active=false;ram=NULL;ram_size=0;
-    bool supported=g&&g->data&&g->size&&g->size<=MAX_ROM;
-    if(!supported || !frame(3,g->data,g->size) || !ack())atomic_fetch_or(&invalid,4);
+    const void *bytes=g?g->data:NULL;size_t size=g?g->size:0;void *own=NULL;
+    if(g&&!bytes&&g->path){own=game_bytes(g->path,&size);bytes=own;}
+    bool supported=bytes&&size&&size<=MAX_ROM;
+    // The other side hashes what it was sent before it answers.
+    if(!supported || !frame(3,bytes,size) || !ack_within(1000+(int64_t)(size>>13)))atomic_fetch_or(&invalid,4);
+    free(own);
     inside=0;pthread_mutex_unlock(&mutex);
     errno=saved_errno;bool result=load_game(g);saved_errno=errno;
     pthread_mutex_lock(&mutex);inside=1;uint32_t yes=result;active=result;

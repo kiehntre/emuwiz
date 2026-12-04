@@ -270,7 +270,15 @@ impl PartialEq for Scope {
 impl Eq for Scope {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
+    /// The game file, with the SHA-256 of the verified game bytes: the
+    /// file's own, or its one ROM's when the file is a ZIP (`container`).
     pub cartridge: Object,
+    /// S6: when the game is the one ROM inside a ZIP, that ZIP file exactly
+    /// as it was (its own SHA-256). The game's bytes are what RetroArch
+    /// hands the core and what was observed loading; the ZIP is what must
+    /// still be unchanged on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Object>,
     pub cartridge_identity: crate::game_identity::IdentityEvidence,
     pub executable: Object,
     pub core: Object,
@@ -482,6 +490,12 @@ fn current(object_expected: &Object) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+impl Context {
+    /// The file on disk that must still be exactly as recorded.
+    fn game_file(&self) -> &Object {
+        self.container.as_ref().unwrap_or(&self.cartridge)
+    }
 }
 fn catalogue_root() -> Result<PathBuf, String> {
     crate::app_dirs::data_dir()

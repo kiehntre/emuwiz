@@ -77,6 +77,7 @@ impl World {
             session: "session".into(),
             context: Context {
                 cartridge: object.clone(),
+                container: None,
                 cartridge_identity: identity,
                 core: object.clone(),
                 executable: object.clone(),

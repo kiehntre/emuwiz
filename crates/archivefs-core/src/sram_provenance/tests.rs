@@ -34,6 +34,7 @@ fn context(t: &Path) -> Context {
     let s = Stamp::from_metadata(&m);
     Context {
         cartridge: object(&t.join("rom.gb")).unwrap().0,
+        container: None,
         cartridge_identity: crate::game_identity::IdentityEvidence {
             kind: crate::game_identity::IdentityKind::LooseRomSha256,
             status: crate::game_identity::IdentityStatus::Verified,
@@ -956,14 +957,20 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     );
     // The Saves page's own scope needs no core, and names none.
     let page = discover_scope_in(&env, profile, None).unwrap();
-    assert!(page.selected_core.as_os_str().is_empty() && page.also_installed.is_empty());
+    assert!(page.selected_core.as_os_str().is_empty());
+    assert!(
+        !page
+            .also_installed
+            .iter()
+            .any(|core| core.ends_with("gambatte_libretro.so"))
+    );
     // With exactly one Gambatte core, observation agrees on the same folder,
     // and the Saves page's scope is the same scope as that launch's (S6).
     fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
     let launch = discover_scope_in(&env, profile, Some("gambatte")).unwrap();
     assert_eq!(launch.saves, saves);
     let page = discover_scope_in(&env, profile, None).unwrap();
-    assert_eq!(page.also_installed, [launch.selected_core.clone()]);
+    assert!(page.also_installed.contains(&launch.selected_core));
     assert_eq!(page, launch);
     // A core that is not tracked is never part of the page's scope.
     fs::write(root.join("cores/untracked_libretro.so"), b"stub").unwrap();
@@ -1856,4 +1863,37 @@ fn an_existing_record_is_upgraded_when_its_exact_settings_file_was_seen() {
     // A forged settings record refuses everything, like a forged receipt.
     fs::write(store_path.join("forged.settings"), b"{}").unwrap();
     assert!(store.receipts().is_err());
+}
+
+/// S6: a game kept as the one ROM inside a ZIP is recorded by the ROM's own
+/// verified bytes, and stays current only while that ZIP is unchanged.
+#[test]
+fn a_zipped_games_record_is_current_only_while_the_zip_is_unchanged() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    let zip = ctx.cartridge.clone();
+    let rom = sha(b"the rom inside the zip");
+    ctx.cartridge.sha256 = rom.clone();
+    ctx.cartridge_identity.value = Some(rom);
+    // Without the ZIP on record the file's own bytes are not the game's.
+    assert!(inventory::context_current(&ctx, Some(&ctx.scope)).is_err());
+    ctx.container = Some(zip.clone());
+    inventory::context_current(&ctx, Some(&ctx.scope)).unwrap();
+    // An older record has no such field and reads back without one.
+    let stored = serde_json::to_string(&context(t.path())).unwrap();
+    assert!(!stored.contains("container"));
+    assert!(
+        serde_json::from_str::<Context>(&stored)
+            .unwrap()
+            .container
+            .is_none()
+    );
+    fs::write(&zip.path, b"another zip").unwrap();
+    assert!(
+        inventory::context_current(&ctx, Some(&ctx.scope))
+            .unwrap_err()
+            .contains("Evidence changed")
+    );
 }

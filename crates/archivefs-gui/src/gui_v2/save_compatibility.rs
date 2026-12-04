@@ -850,6 +850,7 @@ mod tests {
             continues_adopted: false,
             context: Context {
                 cartridge,
+                container: None,
                 cartridge_identity,
                 executable: artifact.clone(),
                 core: artifact.clone(),
@@ -1130,6 +1131,7 @@ mod tests {
             continues_adopted: false,
             context: Context {
                 cartridge,
+                container: None,
                 cartridge_identity: gold,
                 executable: artifact.clone(),
                 core: artifact.clone(),

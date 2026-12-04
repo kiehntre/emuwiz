@@ -245,10 +245,26 @@ impl Prepared {
             })
             .ok_or("Fresh verified cartridge bytes unavailable")?
             .clone();
-        let (cartridge, rom) = object(&command.selection.content_path)?;
-        if Some(&cartridge.sha256) != game.value.as_ref() {
-            return Err("Cartridge changed during observation preparation".into());
-        }
+        let (file, rom) = object(&command.selection.content_path)?;
+        // The verified bytes are the file's own, or (S6) those of the one
+        // ROM inside a ZIP, which RetroArch unpacks and hands to the core.
+        let (cartridge, container) = match game.value.as_ref() {
+            Some(verified) if *verified == file.sha256 => (file, None),
+            Some(verified)
+                if report.format
+                    == crate::game_identity::IdentityImageFormat::ZipContainingCartridgeRom
+                    && game.provenance.member_path.is_some() =>
+            {
+                (
+                    Object {
+                        sha256: verified.clone(),
+                        ..file.clone()
+                    },
+                    Some(file),
+                )
+            }
+            _ => return Err("Cartridge changed during observation preparation".into()),
+        };
         if cheats.is_some_and(|a| !a.game_sha256.eq_ignore_ascii_case(&cartridge.sha256)) {
             return Err("The cheat run's attestation names another game".into());
         }
@@ -261,6 +277,7 @@ impl Prepared {
         }
         let ctx = Context {
             cartridge,
+            container,
             cartridge_identity: game,
             executable,
             core,
@@ -399,7 +416,7 @@ impl Prepared {
             if !self.lease.untainted() {
                 return Err("Concurrent Blue emulator sessions; no new provenance".into());
             }
-            current(&self.ctx.cartridge)?;
+            current(self.ctx.game_file())?;
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
             // A cheat session reads a composed file, and the person's own

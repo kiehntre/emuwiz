@@ -125,7 +125,7 @@ pub(super) fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<()
     // The settings file is covered by the scope comparison above: the same
     // file saying the same about save provenance (S4), or, for a record
     // without that value, exactly the same file.
-    current(&ctx.cartridge)?;
+    current(ctx.game_file())?;
     current(&ctx.core)?;
     current(&ctx.executable)
 }
