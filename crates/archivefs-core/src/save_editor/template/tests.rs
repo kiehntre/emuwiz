@@ -631,9 +631,16 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
     let roots = DiscoveryRoots::under_home(home.path());
     let store = TemplateStore::at(home.path().join("emuwiz/save-templates"));
     let stored = store.save(&quest(), None).unwrap();
+    let keep = |context: &super::store::SaveContext| super::store::Remembered {
+        template: stored.key.clone(),
+        context: context.clone(),
+    };
     assert!(
         store
-            .remember(Path::new("relative.srm"), &stored.key)
+            .remember(
+                Path::new("relative.srm"),
+                &keep(&super::store::SaveContext::default())
+            )
             .is_err()
     );
 
@@ -645,11 +652,13 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
     assert_eq!(entry(&found, &mine).game_key, None, "unidentified");
     assert_eq!(entry(&found, &mine).template, None, "asked, not assumed");
 
-    store.remember(&mine, &stored.key).unwrap();
-    assert_eq!(
-        store.remembered(&mine).as_deref(),
-        Some(stored.key.as_str())
-    );
+    // Kept with what discovery knows about the file.
+    let context = entry(&found, &mine).context;
+    assert_eq!(context.emulator, "RetroArch");
+    assert_eq!(context.size, SIZE as u64);
+    assert_eq!(context.game, None);
+    store.remember(&mine, &keep(&context)).unwrap();
+    assert_eq!(store.remembered(&mine), Some(keep(&context)));
     assert!(
         store.list().problems.is_empty(),
         "the record is not a template"
@@ -657,7 +666,11 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
     let found = listed(&store);
     let kept = entry(&found, &mine);
     assert_eq!(kept.template.as_deref(), Some(stored.key.as_str()));
-    assert!(kept.game.contains("remembered for this save"), "{kept:?}");
+    assert!(
+        kept.game.contains("remembered for this save, not verified"),
+        "{kept:?}"
+    );
+    assert_eq!(kept.note, None);
     assert_eq!(entry(&found, &other).template, None, "never another file");
 
     // The save's contents change as it is played: still remembered.
@@ -667,6 +680,28 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
         entry(&found, &mine).template.as_deref(),
         Some(stored.key.as_str())
     );
+
+    // Known context no longer matches (kept by another profile): asked
+    // again, saying why; the contents changing alone never did that.
+    let elsewhere = super::store::SaveContext {
+        profile: "flatpak".into(),
+        ..context.clone()
+    };
+    store.remember(&mine, &keep(&elsewhere)).unwrap();
+    let found = listed(&store);
+    let moved = entry(&found, &mine);
+    assert_eq!(moved.template, None);
+    let note = moved.note.clone().unwrap();
+    assert!(note.contains("now kept by RetroArch (native)"), "{note}");
+    store.remember(&mine, &keep(&context)).unwrap();
+
+    // The save's size changed: no template fits, still listed with why.
+    // (Not uniform bytes: a blank file is no save and is not listed.)
+    fs::write(&mine, &noise(3)[..4000]).unwrap();
+    let found = listed(&store);
+    let note = entry(&found, &mine).note.unwrap();
+    assert!(note.contains("now 4000 bytes, not 8192"), "{note}");
+    fs::write(&mine, save(7, 999, true)).unwrap();
 
     // The template no longer fits the save: asked again.
     let mut resized = stored.template.clone();
@@ -681,7 +716,9 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
     let found = listed(&store);
     let lapsed = entry(&found, &mine);
     assert_eq!(lapsed.template, None);
-    assert!(lapsed.game.contains("no longer fits"), "{lapsed:?}");
+    assert!(lapsed.game.contains("no longer matches"), "{lapsed:?}");
+    let note = lapsed.note.unwrap();
+    assert!(note.contains("“Quest values” no longer fits it"), "{note}");
 
     store.forget(&mine).unwrap();
     assert_eq!(store.remembered(&mine), None);

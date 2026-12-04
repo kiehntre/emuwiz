@@ -605,7 +605,24 @@ fn an_unidentified_save_can_remember_its_template_and_then_opens_without_asking(
     assert!(!text.contains("link it to"), "no game to link to");
 
     // Remembered: the next opening asks nothing, and the choice can be undone.
-    store.remember(&path, &stored.key).unwrap();
+    let context = scene
+        .state
+        .found
+        .saves
+        .iter()
+        .find(|save| save.path == path)
+        .unwrap()
+        .context
+        .clone();
+    store
+        .remember(
+            &path,
+            &archivefs_core::save_editor::template::store::Remembered {
+                template: stored.key.clone(),
+                context,
+            },
+        )
+        .unwrap();
     scene.state.choosing = None;
     scene.state.refresh(&scene.ctx.clone());
     wait(&mut scene);
@@ -618,7 +635,7 @@ fn an_unidentified_save_can_remember_its_template_and_then_opens_without_asking(
     );
     let text = visible(&mut scene);
     for expected in [
-        "Remembered for this save.",
+        "Remembered for this save, not verified",
         "Change template…",
         "Forget remembered template",
     ] {

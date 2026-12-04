@@ -12,7 +12,7 @@
 
 use super::template::{
     Template,
-    store::{Listing, Stored},
+    store::{Listing, Remembered, SaveContext, Stored},
 };
 use super::{EditError, MAX_SAVE_BYTES, OpenError, SaveDocument, release};
 use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
@@ -151,6 +151,10 @@ pub struct FoundSave {
     pub game_key: Option<String>,
     /// The one game file RetroArch's history gives this save.
     pub played: Option<PathBuf>,
+    /// What save discovery knows about it, kept with a remembered template.
+    pub context: SaveContext,
+    /// Why a template remembered for it no longer applies, if one did.
+    pub note: Option<String>,
 }
 
 /// The save's game, as the existing save identity names it: the product code
@@ -193,7 +197,7 @@ pub fn find_listed(roots: &DiscoveryRoots, listing: &Listing) -> Found {
 fn find_in(
     roots: &DiscoveryRoots,
     templates: &[Stored],
-    remembered: &std::collections::BTreeMap<PathBuf, String>,
+    remembered: &std::collections::BTreeMap<PathBuf, Remembered>,
 ) -> Found {
     let mut found = Found::default();
     for profile in ["native", "flatpak"] {
@@ -216,6 +220,14 @@ fn find_in(
                 continue;
             }
             let game_key = game_key(&save.identity);
+            let context = SaveContext {
+                emulator: save.emulator.clone(),
+                profile: save.profile.clone(),
+                system: save.platform.clone(),
+                game: game_key.clone(),
+                size: save.size_bytes,
+            };
+            let mut note = None;
             let (game, platform, template) = match read(&save.source_path) {
                 Ok(opened) => {
                     let info = opened.document.info();
@@ -240,17 +252,36 @@ fn find_in(
                                 .is_some_and(|key| stored.template.is_for(key))
                         })
                         .collect();
-                    // A template remembered for exactly this file, while it
-                    // still fits it.
+                    // A template remembered for exactly this file, while
+                    // what is known about the file is unchanged and it still
+                    // fits; otherwise the person is asked again, with why.
                     let kept = remembered.get(&save.source_path);
-                    let kept_fits = kept.and_then(|key| fitting.iter().find(|s| &s.key == key));
+                    let mut lapsed = Vec::new();
+                    let kept_fits = kept.and_then(|kept| {
+                        lapsed = kept.context.differences(&context);
+                        match templates.iter().find(|s| s.key == kept.template) {
+                            None => lapsed.push("the remembered template is gone".into()),
+                            Some(stored) if !fitting.iter().any(|s| s.key == stored.key) => {
+                                lapsed.push(format!("“{}” no longer fits it", stored.template.name))
+                            }
+                            Some(_) => {}
+                        }
+                        let fits = fitting.iter().find(|s| s.key == kept.template);
+                        fits.filter(|_| lapsed.is_empty())
+                    });
+                    if kept.is_some() && kept_fits.is_none() {
+                        note = Some(format!(
+                            "The template remembered for this save no longer matches it: {}.",
+                            lapsed.join("; ")
+                        ));
+                    }
                     match (bound.as_slice(), fitting.len()) {
-                        (_, 0) => continue,
+                        (_, 0) if kept.is_none() => continue,
                         ([], _) if kept_fits.is_some() => {
                             let only = kept_fits.expect("checked");
                             (
                                 format!(
-                                    "{} (user template, remembered for this save)",
+                                    "{} (user template remembered for this save, not verified)",
                                     template_title(&only.template)
                                 ),
                                 only.template.platform.clone(),
@@ -259,7 +290,7 @@ fn find_in(
                         }
                         ([], fits) if kept.is_some() => (
                             format!(
-                                "The template remembered for this save no longer fits it: \
+                                "The template remembered for this save no longer matches it: \
                                  {fits} of yours fit its size, choose one"
                             ),
                             String::new(),
@@ -299,6 +330,8 @@ fn find_in(
                     })
                     .map(PathBuf::from);
                 found.saves.push(FoundSave {
+                    context,
+                    note,
                     game_key,
                     played,
                     path: save.source_path,

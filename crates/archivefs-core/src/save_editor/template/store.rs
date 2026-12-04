@@ -8,12 +8,16 @@
 //! value does not.
 //!
 //! The person may also remember a template for one save file that EmuWiz
-//! cannot tie to a game (`remembered.json`, save path to template key). That
-//! is never applied to any other file, holds however the save's contents
-//! change, and stops applying when the template is gone or no longer fits
-//! the save: then the person is asked again.
+//! cannot tie to a game (`remembered.json`): the save's path, with what was
+//! known about it then (emulator, profile, system, game identity if any,
+//! size). That is never applied to any other file and holds however the
+//! save's contents change. It stops applying, and the person is asked again
+//! with the reason, when any of that known context now differs, or the
+//! template is gone or no longer fits the save. It is always shown as
+//! remembered and unverified.
 
 use super::{MAX_TEMPLATE_BYTES, Template, TemplateError};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -58,7 +62,67 @@ pub struct Listing {
     /// Files that are not usable templates, and why.
     pub problems: Vec<String>,
     /// Templates the person chose to remember for single save files.
-    pub remembered: BTreeMap<PathBuf, String>,
+    pub remembered: BTreeMap<PathBuf, Remembered>,
+}
+
+/// What is known about a save file, from the existing save discovery and
+/// identity (never from the template).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveContext {
+    /// Empty when not known.
+    #[serde(default)]
+    pub emulator: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub system: Option<String>,
+    /// The save's game as its identity names it ([`crate::save_editor::commit::game_key`]).
+    #[serde(default)]
+    pub game: Option<String>,
+    pub size: u64,
+}
+
+impl SaveContext {
+    /// How `now` differs from what was known before, in words; a detail not
+    /// known on either side is not compared, but a game identity appearing
+    /// is a difference.
+    pub fn differences(&self, now: &SaveContext) -> Vec<String> {
+        let mut changed = Vec::new();
+        let differs =
+            |before: &str, after: &str| !before.is_empty() && !after.is_empty() && before != after;
+        if differs(&self.emulator, &now.emulator) || differs(&self.profile, &now.profile) {
+            changed.push(format!(
+                "it is now kept by {} ({}), not {} ({})",
+                now.emulator, now.profile, self.emulator, self.profile
+            ));
+        }
+        if let (Some(before), Some(after)) = (&self.system, &now.system)
+            && before != after
+        {
+            changed.push(format!("its system is now {after}, not {before}"));
+        }
+        if now.game.is_some() && now.game != self.game {
+            changed.push(format!(
+                "EmuWiz now knows its game: {}",
+                now.game.as_deref().unwrap_or_default()
+            ));
+        }
+        if self.size != now.size {
+            changed.push(format!("it is now {} bytes, not {}", now.size, self.size));
+        }
+        changed
+    }
+}
+
+/// A template the person remembered for one save file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remembered {
+    /// The template's key.
+    pub template: String,
+    /// What was known about the save when it was remembered.
+    pub context: SaveContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,17 +270,17 @@ impl TemplateStore {
             .map_err(|error| StoreError(format!("could not record the acceptance: {error}")))
     }
 
-    /// Remembers `key` as the template for the save file at `save` (an
-    /// absolute path), and for no other file.
-    pub fn remember(&self, save: &Path, key: &str) -> Result<(), StoreError> {
-        if !save.is_absolute() || !is_key(key) {
+    /// Remembers a template for the save file at `save` (an absolute path),
+    /// and for no other file.
+    pub fn remember(&self, save: &Path, remembered: &Remembered) -> Result<(), StoreError> {
+        if !save.is_absolute() || !is_key(&remembered.template) {
             return Err(StoreError(
                 "only a template for a save's full path is remembered".into(),
             ));
         }
         self.ensure_dir()?;
         let mut all = self.remembered_all();
-        if all.get(save).map(String::as_str) == Some(key) {
+        if all.get(save) == Some(remembered) {
             return Ok(());
         }
         if !all.contains_key(save) && all.len() >= MAX_REMEMBERED {
@@ -224,12 +288,12 @@ impl TemplateStore {
                 "at most {MAX_REMEMBERED} saves can have a remembered template"
             )));
         }
-        all.insert(save.to_path_buf(), key.to_string());
+        all.insert(save.to_path_buf(), remembered.clone());
         self.write_remembered(&all)
     }
 
-    /// The template key remembered for the save file at `save`, if any.
-    pub fn remembered(&self, save: &Path) -> Option<String> {
+    /// The template remembered for the save file at `save`, if any.
+    pub fn remembered(&self, save: &Path) -> Option<Remembered> {
         self.remembered_all().remove(save)
     }
 
@@ -242,18 +306,18 @@ impl TemplateStore {
         self.write_remembered(&all)
     }
 
-    fn remembered_all(&self) -> BTreeMap<PathBuf, String> {
+    fn remembered_all(&self) -> BTreeMap<PathBuf, Remembered> {
         read_text(&self.dir.join(REMEMBERED))
             .ok()
-            .and_then(|text| serde_json::from_str::<BTreeMap<PathBuf, String>>(&text).ok())
+            .and_then(|text| serde_json::from_str::<BTreeMap<PathBuf, Remembered>>(&text).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|(path, key)| path.is_absolute() && is_key(key))
+            .filter(|(path, kept)| path.is_absolute() && is_key(&kept.template))
             .take(MAX_REMEMBERED)
             .collect()
     }
 
-    fn write_remembered(&self, all: &BTreeMap<PathBuf, String>) -> Result<(), StoreError> {
+    fn write_remembered(&self, all: &BTreeMap<PathBuf, Remembered>) -> Result<(), StoreError> {
         let text = serde_json::to_string_pretty(all).expect("always serialises");
         crate::atomic_text::write(&self.dir.join(REMEMBERED), &text)
             .map_err(|error| StoreError(format!("could not remember the template: {error}")))
