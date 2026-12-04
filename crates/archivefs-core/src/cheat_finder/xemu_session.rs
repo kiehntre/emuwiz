@@ -63,8 +63,12 @@ pub const NO_KEEPING: &str = "Progress made in this session cannot be kept: that
 pub const DISK_LABEL: &str = "Xbox hard disk (every saved game on it)";
 
 const SETTINGS: &str = "xemu.toml";
-const MONITOR: &str = "xemu-monitor.sock";
-const DEBUGGER: &str = "xemu-gdb.sock";
+// Short: a socket's whole path must fit [`SOCKET_PATH_MAX`].
+const MONITOR: &str = "qmp.sock";
+const DEBUGGER: &str = "gdb.sock";
+/// The longest path a Unix socket can have (108 bytes with the closing
+/// zero). xemu refuses a longer one and closes before saying more.
+pub const SOCKET_PATH_MAX: usize = 107;
 const OVERLAY: &str = "xbox-hdd-session.qcow2";
 const MERGED: &str = "xbox-hdd-kept";
 /// The longest one monitor answer may take (a full copy of RAM took 0.14 s).
@@ -413,6 +417,14 @@ impl StandaloneEmulator for XemuEmulator {
         let monitor = scratch.join(MONITOR);
         let debugger = scratch.join(DEBUGGER);
         let server = |socket: &Path| {
+            let length = socket.as_os_str().len();
+            if length > SOCKET_PATH_MAX {
+                return Err(format!(
+                    "the session folder's path is too long for xemu's control sockets \
+                     ({length} bytes, at most {SOCKET_PATH_MAX}): choose a session folder \
+                     with a shorter path"
+                ));
+            }
             let mut option = OsString::from("unix:");
             option.push(option_value(socket)?);
             option.push(",server=on,wait=off");

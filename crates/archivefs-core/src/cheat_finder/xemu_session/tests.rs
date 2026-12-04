@@ -294,8 +294,8 @@ fn xemu_is_given_the_game_its_own_settings_and_a_monitor_inside_the_folder() {
         .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
         .unwrap();
     assert_eq!(plan.program, Path::new("/usr/bin/xemu"));
-    let monitor = scratch.join("xemu-monitor.sock");
-    let debugger = scratch.join("xemu-gdb.sock");
+    let monitor = scratch.join("qmp.sock");
+    let debugger = scratch.join("gdb.sock");
     assert_eq!(plan.sockets, [monitor.clone(), debugger.clone()]);
     let expected: Vec<OsString> = vec![
         "-config_path".into(),
@@ -502,4 +502,23 @@ fn on_a_test_display_controller_one_is_the_keyboard() {
         .unwrap();
     let settings = std::fs::read_to_string(world.scratch.path().join("xemu.toml")).unwrap();
     assert!(!settings.contains("input.bindings"), "{settings}");
+}
+
+/// xemu closes at once, saying only that the path is too long, when a
+/// control socket's path does not fit: the session refuses first, in plain
+/// words.
+#[test]
+fn a_session_folder_too_deep_for_the_control_sockets_is_refused_in_plain_words() {
+    let world = World::new();
+    let deep = world.scratch.path().join("d".repeat(120));
+    std::fs::create_dir(&deep).unwrap();
+    let refused = world
+        .emulator()
+        .prepare(&deep, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap_err();
+    assert!(
+        refused.contains("too long for xemu's control sockets"),
+        "{refused}"
+    );
+    assert!(refused.contains("at most 107"), "{refused}");
 }

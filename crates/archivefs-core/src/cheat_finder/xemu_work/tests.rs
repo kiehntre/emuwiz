@@ -106,7 +106,7 @@ fn serve(machine: Arc<Mutex<Machine>>, stream: UnixStream, drop_writes: &AtomicB
 
 impl Stub {
     fn start(world: &World) -> Self {
-        let socket = world.folder.path().join("xemu-gdb.sock");
+        let socket = world.folder.path().join("gdb.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let drop_writes = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
