@@ -154,6 +154,9 @@ pub(crate) struct RomOrganisationPageState {
     /// Which RetroArch playlists, ES-DE gamelists and RomM records list the
     /// previewed games (read at Preview; display only).
     external_listing: external::ExternalListing,
+    /// The person's own folder choice per platform (platform id to a folder
+    /// name in the library folder), from the preview's one-click choice.
+    preferred_folders: std::collections::BTreeMap<String, String>,
 }
 
 /// Result rows drawn per page. The rest of a large preview is never laid out.
@@ -303,6 +306,7 @@ impl RomOrganisationPageState {
             plan_page: 0,
             include_hidden_rows: false,
             external_listing: Default::default(),
+            preferred_folders: Default::default(),
         }
     }
 }
@@ -806,6 +810,8 @@ impl RomOrganisationPageState {
                 candidates: &candidates,
                 generation: self.plan_generation,
                 unknown_folder: None,
+                preferred_folders: (!self.preferred_folders.is_empty())
+                    .then_some(&self.preferred_folders),
                 link_target_roots: link_roots.as_deref(),
             },
             cancel,
@@ -874,6 +880,7 @@ impl RomOrganisationPageState {
                 candidates: &evidence.candidates,
                 generation: self.plan_generation,
                 unknown_folder: None,
+                preferred_folders: None,
                 link_target_roots: None,
             },
             &evidence.raw_sha1,
@@ -4346,6 +4353,41 @@ fn show_plan(
                 ui.label(format!("• {line}"));
             }
         }
+        let mut chosen = None;
+        for (platform, (fullname, folder)) in &state.external_listing.es_de_choices {
+            if state.preferred_folders.get(platform) != Some(folder)
+                && ui
+                    .button(format!("Use ES-DE's folder ({folder}) for {fullname} games"))
+                    .on_hover_text(
+                        "Makes the preview again with these games going to that folder. Nothing moves until you apply. ES-DE's settings are not changed.",
+                    )
+                    .clicked()
+            {
+                chosen = Some((platform.clone(), folder.clone()));
+            }
+        }
+        if let Some((platform, folder)) = chosen {
+            state.preferred_folders.insert(platform, folder);
+            *page_action = Some(RomOrganisationPageAction::Preview);
+        }
+    }
+    // A choice made above stays visible, with the way back, because the
+    // new preview no longer has anything to say about ES-DE's folder.
+    let mut dropped = None;
+    for (platform, folder) in &state.preferred_folders {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} games go to the folder you chose: {folder}.",
+                archivefs_core::platform::display_name_for(platform)
+            ));
+            if ui.button("Use EmuWiz's folder instead").clicked() {
+                dropped = Some(platform.clone());
+            }
+        });
+    }
+    if let Some(platform) = dropped {
+        state.preferred_folders.remove(&platform);
+        *page_action = Some(RomOrganisationPageAction::Preview);
     }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
