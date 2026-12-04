@@ -12,6 +12,7 @@ use archivefs_core::dat::amiga_adf_identity::{AmigaAdfIdentityRefusal, AmigaAdfL
 #[cfg(target_os = "linux")]
 use archivefs_core::launch::{
     AmiberryAdfLaunchRequest, AmiberryAdfRefusal, build_amiberry_adf_request,
+    build_unverified_amiberry_adf_request,
 };
 use archivefs_core::launch::{
     CanonicalIdentityStatus, FirmwareReadiness, FsUaeAdfLaunchError, FsUaeAdfLaunchRequest,
@@ -51,11 +52,21 @@ type CachedIdentity = (PathBuf, Stamp, Instant, Option<Decision>);
 /// `None`: the catalogue could not be read, so nothing is known against it.
 type Decision = Result<AmigaAdfLaunchIdentity, AmigaAdfIdentityRefusal>;
 type CachedMedia = (PathBuf, Stamp, Instant, Option<LocalAdfMedia>);
+/// Amiberry's planner profiles and typed offers for one disk.
+#[cfg(target_os = "linux")]
+pub(crate) type AmiberryOffers = (
+    Vec<StandaloneProfileInput>,
+    Vec<(String, String, AmiberryAdfLaunchRequest)>,
+);
+#[cfg(target_os = "linux")]
+type CachedAmiberryTrial = (PathBuf, String, Stamp, Instant, Option<AmiberryOffers>);
 
 thread_local! {
     static IDENTITY: RefCell<Option<CachedIdentity>> = const { RefCell::new(None) };
     static MEDIA: RefCell<Option<CachedMedia>> = const { RefCell::new(None) };
     static IPF_ZIP: RefCell<Option<CachedIpfZip>> = const { RefCell::new(None) };
+    #[cfg(target_os = "linux")]
+    static AMIBERRY_TRIAL: RefCell<Option<CachedAmiberryTrial>> = const { RefCell::new(None) };
 }
 
 fn stamp(paths: &[&Path]) -> Stamp {
@@ -206,32 +217,44 @@ fn collect_amiberry(
     database: &Path,
     config: &Path,
 ) {
-    for profile in discover_amiga_profiles(roots).profiles {
-        if profile.emulator != AmigaEmulatorKind::Amiberry
-            || !profile.eligible
-            || profile.executable_candidates.is_empty()
-        {
-            continue;
-        }
-        let built = build_amiberry_adf_request(
+    let (profiles, requests) = amiberry_offers(roots, |profile| {
+        build_amiberry_adf_request(
             identity,
             content,
-            &profile,
+            profile,
             roots,
             database.to_path_buf(),
             config.to_path_buf(),
-        );
-        let (eligible, firmware) = match built {
+        )
+    });
+    inputs.profiles.extend(profiles);
+    inputs.amiberry.extend(requests);
+}
+
+/// Every existing Amiberry installation with a program, as a planner
+/// profile, and an offer where `build` accepts it.
+#[cfg(target_os = "linux")]
+fn amiberry_offers(
+    roots: &AmigaProfileDiscoveryRoots,
+    build: impl Fn(
+        &archivefs_core::patch_manager::AmigaProfile,
+    ) -> Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal>,
+) -> AmiberryOffers {
+    let mut profiles = Vec::new();
+    let mut requests = Vec::new();
+    for profile in discover_amiga_profiles(roots).profiles {
+        if !is_usable_amiberry(&profile) {
+            continue;
+        }
+        let (eligible, firmware) = match build(&profile) {
             Ok(request) => {
-                inputs
-                    .amiberry
-                    .push(("amiberry".to_string(), profile.profile_id.clone(), request));
+                requests.push(("amiberry".to_string(), profile.profile_id.clone(), request));
                 (true, FirmwareReadiness::NotRequired)
             }
             Err(AmiberryAdfRefusal::KickstartNotReady(_)) => (true, FirmwareReadiness::Missing),
             Err(_) => (false, FirmwareReadiness::NotRequired),
         };
-        inputs.profiles.push(StandaloneProfileInput {
+        profiles.push(StandaloneProfileInput {
             adapter_id: "amiberry",
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_root.clone()),
@@ -239,6 +262,98 @@ fn collect_amiberry(
             firmware,
         });
     }
+    (profiles, requests)
+}
+
+#[cfg(target_os = "linux")]
+fn is_usable_amiberry(profile: &archivefs_core::patch_manager::AmigaProfile) -> bool {
+    profile.emulator == AmigaEmulatorKind::Amiberry
+        && profile.eligible
+        && !profile.executable_candidates.is_empty()
+}
+
+/// Whether "Try anyway" as `system` can offer native Amiberry for this file:
+/// an ADF, tried as the Amiga, with an Amiberry installation that has a
+/// program (owner batch #753: the promised "Try anyway" must not depend on a
+/// RetroArch core). The installation answer is reused for a few seconds.
+pub(crate) fn has_route(path: &Path, system: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Mutex;
+        static INSTALLED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        if system != "Amiga" || !is_amiga_adf(path, None) {
+            return false;
+        }
+        let Ok(mut known) = INSTALLED.lock() else {
+            return false;
+        };
+        if let Some((at, answer)) = *known
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return answer;
+        }
+        let answer = AmigaProfileDiscoveryRoots::from_environment().is_some_and(|roots| {
+            discover_amiga_profiles(&roots)
+                .profiles
+                .iter()
+                .any(is_usable_amiberry)
+        });
+        *known = Some((Instant::now(), answer));
+        answer
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, system);
+        false
+    }
+}
+
+/// Amiberry for "Try anyway" on an ADF with no catalogue identity: offered
+/// only once the unverified lane has settled the file as Amiga under its own
+/// `unverified:` key (the person confirmed the system), bound to that key,
+/// and re-derived by core at the click. Reused briefly for the same
+/// unchanged file; never launch authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn unverified_amiberry_inputs(adf: &Path, game_key: &str) -> Option<AmiberryOffers> {
+    if !is_amiga_adf(adf, None)
+        || !archivefs_core::launch::unverified_media::is_unverified_key(game_key)
+    {
+        return None;
+    }
+    let now = stamp(&[adf]);
+    AMIBERRY_TRIAL.with(|cache| {
+        if let Some((cached, key, at_stamp, at, offers)) = cache.borrow().as_ref()
+            && cached == adf
+            && key == game_key
+            && *at_stamp == now
+            && at.elapsed() < IDENTITY_REUSE
+        {
+            return offers.clone();
+        }
+        let offers = AmigaProfileDiscoveryRoots::from_environment()
+            .and_then(|roots| unverified_amiberry_offers(adf, game_key, &roots));
+        *cache.borrow_mut() = Some((
+            adf.to_path_buf(),
+            game_key.to_string(),
+            now,
+            Instant::now(),
+            offers.clone(),
+        ));
+        offers
+    })
+}
+
+/// [`unverified_amiberry_inputs`] for given discovery roots, uncached.
+#[cfg(target_os = "linux")]
+pub(crate) fn unverified_amiberry_offers(
+    adf: &Path,
+    game_key: &str,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Option<AmiberryOffers> {
+    let offers = amiberry_offers(roots, |profile| {
+        build_unverified_amiberry_adf_request(adf, game_key, profile, roots)
+    });
+    (!offers.0.is_empty()).then_some(offers)
 }
 
 /// FS-UAE as a per-game alternative to RetroArch PUAE for a zipped Amiga

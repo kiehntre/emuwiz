@@ -966,6 +966,7 @@ impl NativeWorkflows {
             };
             let has_route = |system: &str| {
                 crate::emulator_setup::beebjit::has_route(path, system)
+                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                     || environment.is_some_and(|environment| {
                         archivefs_core::launch::planning::retroarch_core_installed_for(
                             system,

@@ -557,6 +557,7 @@ impl ReadinessSources<'_> {
                             None,
                             &|system| {
                                 crate::emulator_setup::beebjit::has_route(path, system)
+                                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                                     || archivefs_core::launch::planning::retroarch_core_installed_for(
                                         system,
                                         retroarch_environment,
@@ -966,7 +967,8 @@ impl ReadinessSources<'_> {
             }
         }
         #[cfg(target_os = "linux")]
-        let amiberry_adf_requests = amiga_adf
+        #[allow(unused_mut)]
+        let mut amiberry_adf_requests = amiga_adf
             .as_ref()
             .map(|inputs| inputs.amiberry.clone())
             .unwrap_or_default();
@@ -991,6 +993,36 @@ impl ReadinessSources<'_> {
             inputs.requests
         })
         .unwrap_or_default();
+        // "Try anyway" on an unidentified ADF the unverified lane settled as
+        // Amiga (the person confirmed the system): native Amiberry beside
+        // RetroArch PUAE, bound to the file's own content key and re-derived
+        // at the click; it carries the "game not identified" warning and
+        // records nothing (owner batch #753).
+        #[cfg(target_os = "linux")]
+        let amiberry_trial_routes: Vec<(String, String)> = match (&identity_status, focused) {
+            (archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved), Some(path))
+                if identity_unverified.is_some() && resolved.platform_id == "Amiga" =>
+            {
+                crate::emulator_setup::amiga_adf::unverified_amiberry_inputs(
+                    path,
+                    &resolved.game_key,
+                )
+            }
+            _ => None,
+        }
+        .map(|(profiles, requests)| {
+            amiga_adf_profiles.extend(profiles);
+            amiga_adf_scanned = true;
+            let routes = requests
+                .iter()
+                .map(|(adapter, profile, _)| (adapter.clone(), profile.clone()))
+                .collect();
+            amiberry_adf_requests.extend(requests);
+            routes
+        })
+        .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let amiberry_trial_routes: Vec<(String, String)> = Vec::new();
         #[cfg(target_os = "linux")]
         let has_amiberry_adf = !amiberry_adf_requests.is_empty();
         #[cfg(not(target_os = "linux"))]
@@ -1961,7 +1993,12 @@ impl ReadinessSources<'_> {
                         adapter_id,
                         profile_id,
                         ..
-                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    } => {
+                        ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str()))
+                            || amiberry_trial_routes.iter().any(|(adapter, profile)| {
+                                adapter == adapter_id && profile == profile_id
+                            })
+                    }
                     _ => false,
                 },
             );

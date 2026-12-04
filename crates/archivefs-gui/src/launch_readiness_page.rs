@@ -5450,6 +5450,24 @@ pub(crate) fn fsuae_ipf_zip_status_allows_request(candidate: &LaunchCandidate) -
         })
 }
 
+/// A catalogue-verified Amiberry ADF offer plays only when fully ready. A
+/// "Try anyway" offer (an unidentified disk the person confirmed as Amiga)
+/// keeps Play with its visible "game not identified" warning, exactly as
+/// RetroArch and the zipped-IPF FS-UAE route do; core re-derives the disk's
+/// key at the click and records nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn amiberry_adf_status_allows_request(
+    candidate: &LaunchCandidate,
+    request: &archivefs_core::launch::AmiberryAdfLaunchRequest,
+) -> bool {
+    if request.unverified {
+        return fsuae_ipf_zip_status_allows_request(candidate);
+    }
+    candidate.readiness == LaunchReadiness::Ready
+        && candidate.blockers.is_empty()
+        && candidate.warnings.is_empty()
+}
+
 pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> bool {
     if !candidate.blockers.is_empty() {
         return false;
@@ -6069,9 +6087,7 @@ fn typed_launch_request(
             .amiberry_adf
             .iter()
             .find(|(adapter, profile, _)| adapter == adapter_id && profile == profile_id)
-        && candidate.readiness == LaunchReadiness::Ready
-        && candidate.blockers.is_empty()
-        && candidate.warnings.is_empty()
+        && amiberry_adf_status_allows_request(candidate, request)
     {
         return Some(TypedLaunchRequest::Standalone(
             StandaloneLaunchRequest::AmiberryAdf(Box::new(request.clone())),

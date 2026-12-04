@@ -244,7 +244,8 @@ mod tests;
 pub use amiberry_adf::{
     AMIBERRY_ADF_DISPOSABLE_WARNING, AMIBERRY_ADF_LIMITATION, AmiberryAdfLaunchRequest,
     AmiberryAdfRefusal, LaunchedAmiberryAdf, ReviewedAmiberryAdfProfile,
-    build_amiberry_adf_request, preflight_and_launch_amiberry_adf, review_amiberry_adf_profile,
+    build_amiberry_adf_request, build_unverified_amiberry_adf_request,
+    preflight_and_launch_amiberry_adf, review_amiberry_adf_profile,
 };
 pub use amiberry_cd_command::{
     AmiberryCdCommand, AmiberryCdCommandPlan, AmiberryCdFileBinding, AmiberryCdLaunchRequest,

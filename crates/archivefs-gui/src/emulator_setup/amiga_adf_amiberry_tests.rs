@@ -178,3 +178,163 @@ fn the_local_media_route_never_offers_amiberry() {
     assert!(inputs.amiberry.is_empty());
     assert!(inputs.profiles.iter().all(|p| p.adapter_id != "amiberry"));
 }
+
+/// The trial plan for an unidentified ADF the person confirmed as Amiga
+/// ("Try anyway"), through the real planner, the unverified lane's warning
+/// step (with or without Amiberry named as re-checking at Play) and Blue's
+/// Play action.
+fn trial_play(
+    lab: &Lab,
+    amiberry_rechecks: bool,
+) -> (
+    AmiberryOffers,
+    archivefs_core::launch::LaunchPlan,
+    GamerPlayAction,
+) {
+    let key =
+        archivefs_core::launch::unverified_media::platform_media_identity_fresh(&lab.adf, "Amiga")
+            .expect("the unverified lane's own key");
+    let offers = unverified_amiberry_offers(&lab.adf, &key.game_key, &lab.roots)
+        .expect("Amiberry offered for the try");
+    let content = LaunchContentRef {
+        kind: None,
+        container: Some(LaunchContainerKind::PlainFile),
+        resolved_path: Some(lab.adf.clone()),
+        requires_mount: false,
+        provenance: "test loose ADF".into(),
+    };
+    let mut plan = build_launch_plan(
+        &CanonicalIdentityStatus::Resolved(key),
+        &content,
+        &offers.0,
+        &RetroArchEnvironmentReport {
+            format_version: 2,
+            profiles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        &[],
+    );
+    let routes: Vec<(String, String)> = offers
+        .1
+        .iter()
+        .map(|(adapter, profile, _)| (adapter.clone(), profile.clone()))
+        .collect();
+    crate::emulator_setup::unverified_media::apply_warning_except(
+        &mut plan,
+        crate::emulator_setup::unverified_media::SystemBasis::Trial,
+        Some(&lab.adf),
+        &|candidate| match &candidate.target {
+            archivefs_core::launch::LaunchTarget::Standalone {
+                adapter_id,
+                profile_id,
+                ..
+            } => {
+                amiberry_rechecks
+                    && routes
+                        .iter()
+                        .any(|(adapter, profile)| adapter == adapter_id && profile == profile_id)
+            }
+            _ => false,
+        },
+    );
+    let input = LaunchReadinessInput::Plan {
+        plan: plan.clone(),
+        retroarch: None,
+        retroarch_scanned: true,
+        standalone_scans_complete: true,
+        dolphin: None,
+        pcsx2: None,
+        duckstation: None,
+        ppsspp: None,
+        rpcs3: None,
+        xemu: None,
+        xenia: None,
+        melonds: None,
+        cemu: None,
+        flycast: None,
+        xroar: None,
+        azahar: None,
+        vita3k: None,
+        vice: None,
+        amiga_whdload: Some(AmigaWHDLoadLaunchContext {
+            requests: Vec::new(),
+            adf: Vec::new(),
+            ipf_zip: Vec::new(),
+            amiberry_adf: offers.1.clone(),
+        }),
+        shadps4: None,
+    };
+    let action = gamer_play_action(&input);
+    (offers, plan, action)
+}
+
+/// #753 acceptance (owner): "Try anyway" on an unidentified ADF starts
+/// Amiberry when it is the only installed Amiga emulator, with the "game not
+/// identified" warning; the offer is bound to the file's own `unverified:`
+/// key and its click re-derives that key from the file.
+#[test]
+fn try_anyway_on_an_unidentified_adf_offers_amiberry_play_with_the_warning() {
+    let mut lab = lab("amiga_model = A500", true);
+    with_amiberry(&mut lab, true, false);
+    let (offers, plan, action) = trial_play(&lab, true);
+    assert_eq!(offers.1.len(), 1);
+    let amiberry = plan
+        .candidates
+        .iter()
+        .find(|c| {
+            matches!(
+                c.target,
+                archivefs_core::launch::LaunchTarget::Standalone {
+                    adapter_id: "amiberry",
+                    ..
+                }
+            )
+        })
+        .expect("Amiberry is a candidate");
+    assert!(
+        amiberry
+            .warnings
+            .iter()
+            .any(|w| w.kind == archivefs_core::launch::LaunchWarningKind::IdentityUnverified),
+        "{:?}",
+        amiberry.warnings
+    );
+    let GamerPlayAction::Launch(request) = action else {
+        panic!("expected Play through Amiberry, got {action:?}");
+    };
+    let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::AmiberryAdf(request)) = *request
+    else {
+        panic!("expected the Amiberry ADF request");
+    };
+    assert!(request.unverified);
+    assert!(archivefs_core::launch::unverified_media::is_unverified_key(
+        &request.reviewed.request.identity_evidence
+    ));
+    // A trial offer is never treated as catalogue-verified by the gate,
+    // and a verified offer never plays with a warning.
+    let mut verified = (*request).clone();
+    verified.unverified = false;
+    assert!(!crate::launch_readiness_page::amiberry_adf_status_allows_request(amiberry, &verified));
+    assert!(crate::launch_readiness_page::amiberry_adf_status_allows_request(amiberry, &request));
+}
+
+#[test]
+fn without_the_play_recheck_exception_try_anyway_never_reaches_amiberry() {
+    let mut lab = lab("amiga_model = A500", true);
+    with_amiberry(&mut lab, true, false);
+    let (_, _, action) = trial_play(&lab, false);
+    assert!(matches!(action, GamerPlayAction::BlockedTyped(_)));
+}
+
+#[test]
+fn try_anyway_counts_amiberry_only_for_an_adf_tried_as_the_amiga() {
+    for (path, system) in [
+        ("/g/a.adf", "Atari ST"),
+        ("/g/a.adf", "Acorn Archimedes"),
+        ("/g/a.adz", "Amiga"),
+        ("/g/a.st", "Amiga"),
+    ] {
+        assert!(!has_route(Path::new(path), system), "{path} {system}");
+    }
+    assert!(unverified_amiberry_inputs(Path::new("/g/a.adf"), "adf-sha1:00").is_none());
+}

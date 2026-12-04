@@ -42,7 +42,7 @@ use crate::launch::amiberry_command::{
 };
 use crate::launch::amiberry_execution::preflight_amiberry_launch;
 use crate::launch::amiga_display::{AmigaDisplaySettings, load_saved_amiga_display};
-use crate::launch::fsuae_adf::adf_canonical_identity;
+use crate::launch::planning::{CanonicalIdentityStatus, ResolvedIdentity};
 use crate::launch::process_spawn::PreparedProcessCommand;
 use crate::launch::safe_launch_sandbox::{
     ConfigIsolation, LaunchMediaSafety, LaunchMediaSafetyDeclaration, MediaKind, MediaMember,
@@ -57,6 +57,9 @@ use crate::patch_manager::{
 /// Planner adapter id. Shared with the Amiberry WHDLoad route, whose requests
 /// exist only for WHDLoad content.
 pub const AMIBERRY_ADF_ADAPTER: &str = "amiberry";
+/// The canonical platform of every disk this route starts (as
+/// `fsuae_adf::adf_canonical_identity` names it).
+const AMIGA_PLATFORM: &str = "Amiga";
 /// Amiberry's documented drive-0 insert option.
 pub const AMIBERRY_DRIVE0_FLAG: &str = "-0";
 /// Amiberry's documented "start emulation directly" option.
@@ -99,6 +102,9 @@ pub enum AmiberryAdfRefusal {
     ContentMismatch,
     Preflight(String),
     Sandbox(String),
+    /// "Try anyway" only: the disk is not one plausible single Amiga floppy
+    /// (size, structure, or a possible multi-disk set), with the reason.
+    NotSingleFloppy(String),
 }
 
 impl AmiberryAdfRefusal {
@@ -125,6 +131,7 @@ impl AmiberryAdfRefusal {
             Self::Changed => "Amiberry, its profile, the disk or the Kickstart ROM changed after the check. Check again.".into(),
             Self::Preflight(detail) => format!("Amiberry launch was refused: {detail}"),
             Self::Sandbox(detail) => format!("Amiberry was not started: {detail}"),
+            Self::NotSingleFloppy(reason) => reason.clone(),
         }
     }
 }
@@ -266,6 +273,17 @@ pub fn review_amiberry_adf_profile(
     selected: &Path,
     identity: &AmigaAdfLaunchIdentity,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    review_for_key(executable_path, profile, selected, &identity.game_key)
+}
+
+/// [`review_amiberry_adf_profile`] for a launch key: a catalogue identity's
+/// key, or the `unverified:` key of a "Try anyway" launch.
+fn review_for_key(
+    executable_path: &Path,
+    profile: &Path,
+    selected: &Path,
+    game_key: &str,
+) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
     if !is_adf(selected) {
         return Err(AmiberryAdfRefusal::NotAdf);
     }
@@ -315,7 +333,7 @@ pub fn review_amiberry_adf_profile(
         selected_content: content.path.clone(),
         media_format: AmiberryMediaFormat::Adf,
         kickstart_evidence: kickstart.clone(),
-        identity_evidence: identity.game_key.clone(),
+        identity_evidence: game_key.to_owned(),
         content_identity: content.identity,
         profile_identity: config.identity,
         executable_identity: exe.identity,
@@ -329,7 +347,10 @@ pub fn review_amiberry_adf_profile(
     };
     // The existing gate: identities captured above must still hold, and the
     // command planner must accept the identity, machine and Kickstart.
-    let (status, _) = adf_canonical_identity(identity);
+    let status = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: AMIGA_PLATFORM.into(),
+        game_key: game_key.to_owned(),
+    });
     preflight_amiberry_launch(&request, &status, &machine, &kickstart, false)
         .map_err(|error| AmiberryAdfRefusal::Preflight(error.detail))?;
     Ok(ReviewedAmiberryAdfProfile {
@@ -348,6 +369,12 @@ pub struct AmiberryAdfLaunchRequest {
     pub roots: AmigaProfileDiscoveryRoots,
     pub database_path: PathBuf,
     pub dat_sources_config: PathBuf,
+    /// A "Try anyway" launch of a disk with no catalogue identity, after the
+    /// person confirmed the system: bound to the disk's own bytes by the
+    /// unverified lane's `unverified:` key, re-derived (with the single-floppy
+    /// checks) at click time, offered only with the "game not identified"
+    /// warning, and never recorded as identity. The catalogue is not read.
+    pub unverified: bool,
 }
 
 /// The profile files a launch may use: per-game `configs/*.uae` and the
@@ -398,6 +425,14 @@ pub fn select_amiberry_adf_profile(
     content: &Path,
     profile: &AmigaProfile,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    select_for_key(&identity.game_key, content, profile)
+}
+
+fn select_for_key(
+    game_key: &str,
+    content: &Path,
+    profile: &AmigaProfile,
+) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
     usable_profile(profile)?;
     let exe = native_executable(profile)?;
     let configs = profile_configs(profile);
@@ -409,7 +444,7 @@ pub fn select_amiberry_adf_profile(
     let mut reviewed = Vec::new();
     let mut refusals = Vec::new();
     for config in &configs {
-        match review_amiberry_adf_profile(&exe, config, content, identity) {
+        match review_for_key(&exe, config, content, game_key) {
             Ok(value) => reviewed.push(value),
             Err(refusal) => refusals.push(refusal),
         }
@@ -449,6 +484,108 @@ pub fn build_amiberry_adf_request(
         roots: roots.clone(),
         database_path,
         dat_sources_config,
+        unverified: false,
+    })
+}
+
+/// The offer for "Try anyway" on an ADF with no catalogue identity, once the
+/// unverified lane has settled it as Amiga under `game_key` (the person
+/// confirmed the system). The same profile review and launch as a verified
+/// disk, bound to the disk's own bytes. Reads the disk and the profile only;
+/// nothing is written and no identity is recorded.
+pub fn build_unverified_amiberry_adf_request(
+    content: &Path,
+    game_key: &str,
+    profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
+    let key = unverified_adf_key(content)?;
+    if key.game_key != game_key {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    Ok(AmiberryAdfLaunchRequest {
+        reviewed: select_for_key(&key.game_key, content, profile)?,
+        profile_id: profile.profile_id.clone(),
+        roots: roots.clone(),
+        database_path: PathBuf::new(),
+        dat_sources_config: PathBuf::new(),
+        unverified: true,
+    })
+}
+
+/// What a launch is bound to at click time: its key, and the digest the
+/// private copy must hash to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdfLaunchKey {
+    game_key: String,
+    algorithm: String,
+    value: String,
+}
+
+impl From<&AmigaAdfLaunchIdentity> for AdfLaunchKey {
+    fn from(identity: &AmigaAdfLaunchIdentity) -> Self {
+        Self {
+            game_key: identity.game_key.clone(),
+            algorithm: identity.matched_algorithm.clone(),
+            value: identity.matched_value.clone(),
+        }
+    }
+}
+
+type Identify<'a> = dyn Fn(&Path) -> Result<AdfLaunchKey, AmiberryAdfRefusal> + 'a;
+
+/// A "Try anyway" disk's key, read now: the unverified lane's `unverified:`
+/// content key and the whole disk's SHA-256 from one handle, and the same
+/// single-floppy facts FS-UAE's local-media route requires (standard size,
+/// AmigaDOS structure, nothing suggesting a multi-disk set) agreeing on that
+/// SHA-256. Never an identity; the catalogue is not read.
+pub(crate) fn unverified_adf_key(path: &Path) -> Result<AdfLaunchKey, AmiberryAdfRefusal> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !is_adf(path) {
+        return Err(AmiberryAdfRefusal::NotAdf);
+    }
+    let unreadable = || {
+        AmiberryAdfRefusal::NotSingleFloppy(
+            "This disk could not be read as a single Amiga floppy image, so it was not started."
+                .into(),
+        )
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| unreadable())?;
+    let game_key = crate::launch::unverified_media::platform_media_key_of_open_file(
+        &mut file,
+        path,
+        AMIGA_PLATFORM,
+    )
+    .filter(|key| crate::launch::unverified_media::is_unverified_key(key))
+    .ok_or_else(unreadable)?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| unreadable())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ADF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ADF_BYTES {
+        return Err(unreadable());
+    }
+    let sha256: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let media =
+        crate::launch::fsuae_adf_local::local_adf_media(path).map_err(|error| match error {
+            crate::launch::fsuae_adf::FsUaeAdfLaunchError::NotAdf => AmiberryAdfRefusal::NotAdf,
+            other => AmiberryAdfRefusal::NotSingleFloppy(other.reason()),
+        })?;
+    if media.sha256 != sha256 {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    Ok(AdfLaunchKey {
+        game_key,
+        algorithm: "sha256".into(),
+        value: sha256,
     })
 }
 
@@ -459,8 +596,23 @@ pub fn preflight_amiberry_adf(
     database: &Database,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
-    preflight_with_identity(request, &catalogue_identity(database, catalogues))
+    preflight_with_identity(request, &click_identity(request, database, catalogues))
         .map(|(reviewed, _)| reviewed)
+}
+
+/// The click-time decision for `request`: the catalogue for a verified disk,
+/// the disk's own bytes for a "Try anyway" one.
+fn click_identity<'a>(
+    request: &AmiberryAdfLaunchRequest,
+    database: &'a Database,
+    catalogues: &'a HashMap<String, ConfiguredCatalogue>,
+) -> Box<Identify<'a>> {
+    if request.unverified {
+        Box::new(unverified_adf_key)
+    } else {
+        let catalogue = catalogue_identity(database, catalogues);
+        Box::new(move |path| catalogue(path).map(|identity| AdfLaunchKey::from(&identity)))
+    }
 }
 
 /// The production identity decision: the catalogue database, at click time.
@@ -480,15 +632,26 @@ fn catalogue_identity<'a>(
 /// re-derived (whose digest the launched copy must match).
 fn preflight_with_identity(
     request: &AmiberryAdfLaunchRequest,
-    identify: &dyn Fn(&Path) -> Result<AmigaAdfLaunchIdentity, AmiberryAdfRefusal>,
-) -> Result<(ReviewedAmiberryAdfProfile, AmigaAdfLaunchIdentity), AmiberryAdfRefusal> {
+    identify: &Identify<'_>,
+) -> Result<(ReviewedAmiberryAdfProfile, AdfLaunchKey), AmiberryAdfRefusal> {
     let offered = &request.reviewed.request;
     if !is_adf(&offered.selected_content) {
         return Err(AmiberryAdfRefusal::NotAdf);
     }
+    // A "Try anyway" offer only ever carries an `unverified:` key, and a
+    // verified one never does: neither can stand in for the other.
+    if request.unverified
+        != crate::launch::unverified_media::is_unverified_key(&offered.identity_evidence)
+    {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
     let identity = identify(&offered.selected_content)?;
     if identity.game_key != offered.identity_evidence {
-        return Err(AmiberryAdfRefusal::IdentityChanged);
+        return Err(if request.unverified {
+            AmiberryAdfRefusal::Changed
+        } else {
+            AmiberryAdfRefusal::IdentityChanged
+        });
     }
     let discovery = discover_amiga_profiles(&request.roots);
     let profile = discovery
@@ -502,11 +665,11 @@ fn preflight_with_identity(
     {
         return Err(AmiberryAdfRefusal::Changed);
     }
-    let current = review_amiberry_adf_profile(
+    let current = review_for_key(
         &offered.executable,
         &offered.profile,
         &offered.selected_content,
-        &identity,
+        &identity.game_key,
     )
     .map_err(|refusal| match refusal {
         AmiberryAdfRefusal::Preflight(_) => AmiberryAdfRefusal::Changed,
@@ -545,10 +708,7 @@ fn dat_digest_matches(bytes: &[u8], algorithm: &str, expected: &str) -> bool {
 /// The library's identity trusts its scan record (size and time); the bytes
 /// Amiberry is about to start are hashed here and must equal the catalogue
 /// entry the disk was verified as.
-fn launched_copy_matches(
-    copy: &Path,
-    identity: &AmigaAdfLaunchIdentity,
-) -> Result<(), AmiberryAdfRefusal> {
+fn launched_copy_matches(copy: &Path, identity: &AdfLaunchKey) -> Result<(), AmiberryAdfRefusal> {
     use std::io::Read;
     let file = crate::launch::process_spawn::open_regular_file_nonblocking(copy)
         .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
@@ -557,7 +717,7 @@ fn launched_copy_matches(
         .read_to_end(&mut bytes)
         .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
     if bytes.len() as u64 > MAX_ADF_BYTES
-        || !dat_digest_matches(&bytes, &identity.matched_algorithm, &identity.matched_value)
+        || !dat_digest_matches(&bytes, &identity.algorithm, &identity.value)
     {
         return Err(AmiberryAdfRefusal::ContentMismatch);
     }
@@ -601,9 +761,9 @@ pub fn launch_amiberry_adf_with(
         SafeLaunchSandboxError,
     >,
 ) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
-    launch_amiberry_adf_identified(
+    launch_for_key(
         request,
-        &catalogue_identity(database, catalogues),
+        &*click_identity(request, database, catalogues),
         display,
         open_manager,
     )
@@ -614,9 +774,32 @@ pub fn launch_amiberry_adf_with(
 /// for saved evidence that could not see a swap (for example on a
 /// filesystem that synthesizes ctime from mtime), to prove the digest of the
 /// launched copy still refuses it.
+#[cfg(test)]
 pub(crate) fn launch_amiberry_adf_identified(
     request: &AmiberryAdfLaunchRequest,
     identify: &dyn Fn(&Path) -> Result<AmigaAdfLaunchIdentity, AmiberryAdfRefusal>,
+    display: &AmigaDisplaySettings,
+    open_manager: impl FnOnce() -> Result<
+        (
+            SandboxManager,
+            crate::launch::safe_launch_sandbox::CleanupReport,
+        ),
+        SafeLaunchSandboxError,
+    >,
+) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    launch_for_key(
+        request,
+        &|path: &Path| identify(path).map(|identity| AdfLaunchKey::from(&identity)),
+        display,
+        open_manager,
+    )
+}
+
+/// The one launch path, verified or "Try anyway": the display choices reach
+/// the scratch configuration here for both.
+pub(crate) fn launch_for_key(
+    request: &AmiberryAdfLaunchRequest,
+    identify: &Identify<'_>,
     display: &AmigaDisplaySettings,
     open_manager: impl FnOnce() -> Result<
         (
@@ -689,6 +872,16 @@ pub(crate) fn launch_amiberry_adf_identified(
 pub fn preflight_and_launch_amiberry_adf(
     request: &AmiberryAdfLaunchRequest,
 ) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    // "Try anyway" never opens the catalogue: there is nothing in it for
+    // this disk, and nothing is recorded.
+    if request.unverified {
+        return launch_for_key(
+            request,
+            &unverified_adf_key,
+            &load_saved_amiga_display(),
+            SandboxManager::from_environment,
+        );
+    }
     let database = Database::open_read_only(&request.database_path)
         .map_err(|error| AmiberryAdfRefusal::Database(error.to_string()))?;
     let catalogues =

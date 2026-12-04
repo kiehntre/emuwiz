@@ -7,7 +7,8 @@
 use super::*;
 use crate::launch::amiberry_adf::{
     AMIBERRY_DRIVE0_FLAG, AMIBERRY_NO_GUI_FLAG, AmiberryAdfLaunchRequest, AmiberryAdfRefusal,
-    build_amiberry_adf_request, launch_amiberry_adf_identified, launch_amiberry_adf_with,
+    build_amiberry_adf_request, build_unverified_amiberry_adf_request,
+    launch_amiberry_adf_identified, launch_amiberry_adf_with, launch_for_key, unverified_adf_key,
 };
 use crate::launch::amiga_display::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
 use crate::launch::safe_launch_sandbox::{SandboxManager, SandboxedProcess};
@@ -202,6 +203,163 @@ fn an_unverified_or_reidentified_adf_is_refused_at_click_time() {
         Err(AmiberryAdfRefusal::IdentityChanged)
     ));
     assert!(!emu.log.exists(), "nothing may start");
+}
+
+/// #753 acceptance (owner): an ADF with no catalogue identity can be started
+/// in Amiberry after the person confirms the system ("Try anyway"). It is
+/// bound to its own bytes by an `unverified:` key, re-derived at the click,
+/// never read from or written to the catalogue, and gets the same private
+/// copy and scratch configuration, display choices included.
+#[test]
+fn an_unidentified_adf_tried_anyway_plays_a_private_copy_with_the_display_choices() {
+    let lab = lab_in(
+        APPLICATIONS,
+        &[(
+            "Speedball (1988)(Image Works)",
+            &[("Speedball (1988)(Image Works).adf", "SPEEDBALL")],
+        )],
+        &[("amiga", "speedball.adf", "SPEEDBALL")],
+    );
+    assert!(
+        lab.identity("amiga", "speedball.adf").is_err(),
+        "no catalogue identity"
+    );
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let disk_before = fs::read(&original).unwrap();
+    let profile = crate::patch_manager::discover_amiga_profiles(&emu.roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.emulator == AmigaEmulatorKind::Amiberry && p.eligible)
+        .expect("Amiberry installation");
+    let lane = crate::launch::unverified_media::platform_media_identity_fresh(&original, "Amiga")
+        .expect("the unverified lane's key");
+    let request =
+        build_unverified_amiberry_adf_request(&original, &lane.game_key, &profile, &emu.roots)
+            .expect("offered");
+    assert_eq!(request.reviewed.request.identity_evidence, lane.game_key);
+    assert!(request.unverified);
+    let key = &request.reviewed.request.identity_evidence;
+    assert!(
+        crate::launch::unverified_media::is_unverified_key(key),
+        "{key}"
+    );
+    // The catalogue is not consulted: an empty one changes nothing.
+    let mut empty = lab.catalogues.clone();
+    empty.clear();
+    let mut launched =
+        launch_amiberry_adf_with(&request, &lab.db, &empty, &every_display_choice(), || {
+            SandboxManager::open(emu.sandbox.path())
+        })
+        .expect("launched");
+    wait(&mut launched.process, Duration::from_secs(10));
+    let workspace = launched.workspace.clone();
+    let log = fs::read_to_string(&emu.log).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines[2], AMIBERRY_DRIVE0_FLAG);
+    assert_eq!(
+        lines[3],
+        workspace.join("media/primary-00.adf").to_str().unwrap()
+    );
+    let config = fs::read_to_string(emu.log.with_extension("log.config")).unwrap();
+    for (key, value) in every_display_choice().amiberry_settings() {
+        let line = format!("{key}={value}");
+        assert!(config.lines().any(|l| l == line), "{line}");
+    }
+    assert!(config.contains("floppy0wp=true\n"));
+    assert_eq!(fs::read(&original).unwrap(), disk_before);
+    // Still no catalogue identity afterwards: nothing was recorded.
+    assert!(lab.identity("amiga", "speedball.adf").is_err());
+}
+
+#[test]
+fn a_tried_anyway_adf_that_changed_or_poses_as_verified_is_refused() {
+    let lab = lab_in(
+        APPLICATIONS,
+        &[(
+            "Speedball (1988)(Image Works)",
+            &[("Speedball (1988)(Image Works).adf", "SPEEDBALL")],
+        )],
+        &[("amiga", "speedball.adf", "SPEEDBALL")],
+    );
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let profile = crate::patch_manager::discover_amiga_profiles(&emu.roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.emulator == AmigaEmulatorKind::Amiberry && p.eligible)
+        .expect("Amiberry installation");
+    let lane =
+        crate::launch::unverified_media::platform_media_identity_fresh(&original, "Amiga").unwrap();
+    let request =
+        build_unverified_amiberry_adf_request(&original, &lane.game_key, &profile, &emu.roots)
+            .unwrap();
+    // An offer for a key the disk does not have is never built.
+    assert!(matches!(
+        build_unverified_amiberry_adf_request(
+            &original,
+            "unverified:other:0",
+            &profile,
+            &emu.roots
+        ),
+        Err(AmiberryAdfRefusal::Changed)
+    ));
+    let launch = |request: &AmiberryAdfLaunchRequest| {
+        launch_for_key(
+            request,
+            &unverified_adf_key,
+            &AmigaDisplaySettings::default(),
+            || SandboxManager::open(emu.sandbox.path()),
+        )
+    };
+    // A "Try anyway" offer cannot carry a catalogue-style key...
+    let mut posing = request.clone();
+    posing.reviewed.request.identity_evidence = "adf-sha1:0123".into();
+    assert!(matches!(launch(&posing), Err(AmiberryAdfRefusal::Changed)));
+    // ...nor a verified offer an `unverified:` one.
+    let mut flipped = request.clone();
+    flipped.unverified = false;
+    assert!(matches!(
+        launch_amiberry_adf_with(
+            &flipped,
+            &lab.db,
+            &lab.catalogues,
+            &AmigaDisplaySettings::default(),
+            || SandboxManager::open(emu.sandbox.path())
+        ),
+        Err(AmiberryAdfRefusal::Changed)
+    ));
+    // Different bytes after the offer: refused before anything starts.
+    fs::write(&original, adf("OTHERDISK")).unwrap();
+    assert!(matches!(launch(&request), Err(AmiberryAdfRefusal::Changed)));
+    assert!(!emu.log.exists(), "nothing may start");
+}
+
+#[test]
+fn a_tried_anyway_disk_that_may_belong_to_a_set_is_refused_with_the_reason() {
+    let lab = lab_in(
+        APPLICATIONS,
+        &[],
+        &[
+            ("amiga", "Lemmings (Disk 1 of 2).adf", "LEMMINGS1"),
+            ("amiga", "Lemmings (Disk 2 of 2).adf", "LEMMINGS2"),
+        ],
+    );
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let disk = lab.path("amiga", "Lemmings (Disk 1 of 2).adf");
+    let lane =
+        crate::launch::unverified_media::platform_media_identity_fresh(&disk, "Amiga").unwrap();
+    let profile = crate::patch_manager::discover_amiga_profiles(&emu.roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.emulator == AmigaEmulatorKind::Amiberry && p.eligible)
+        .unwrap();
+    match build_unverified_amiberry_adf_request(&disk, &lane.game_key, &profile, &emu.roots) {
+        Err(AmiberryAdfRefusal::NotSingleFloppy(reason)) => {
+            assert!(reason.contains("multi-disk"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
