@@ -101,6 +101,7 @@ mod mame_normalise;
 mod mame_staging;
 mod media_set;
 mod memory_cards;
+mod metadata;
 mod platform_artwork;
 mod read_only_status;
 mod recovery;
@@ -190,7 +191,8 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// `continuity` is the same: it reads saves and writes only new files in its
 /// own snapshot folder or a new folder the person names.
 /// `collection` reads the library database read-only and lists folders; it
-/// writes nothing. `transform` is read-only except `apply` and `recover`,
+/// writes nothing. `metadata` reads the library database read-only and writes
+/// only inside its own `metadata-engine` folder. `transform` is read-only except `apply` and `recover`,
 /// which move files and write the library database.
 fn is_read_only_invocation(cli: &CliArgs) -> bool {
     if cli.command == "transform" {
@@ -208,6 +210,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "launch-history"
             | "saves"
             | "memory-cards"
+            | "metadata"
             | "cheat-finder"
             | "recovery"
             | "continuity"
@@ -574,6 +577,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "platform-artwork" => {
             platform_artwork::run(args.collect())?;
         }
+        "metadata" => metadata::run(args.collect())?,
         "cheat-source" => {
             let input_args = args.collect::<Vec<_>>();
             cheat_source::run(input_args)?;

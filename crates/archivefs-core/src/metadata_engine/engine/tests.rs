@@ -10,13 +10,15 @@ use super::super::store::{Suggestion, resolve_game, suggestions};
 use super::*;
 use crate::metadata_aggregation::AggregationInput;
 
+type Answer = Box<dyn FnMut(&ScrapeQuery<'_>) -> ScrapeOutcome>;
+
 /// A provider that answers from a script and counts how often it is asked.
 struct Fake {
     id: Provider,
     fields: &'static [MetadataField],
     assets: &'static [AssetKind],
     provider_ids: bool,
-    answer: RefCell<Box<dyn FnMut(&ScrapeQuery<'_>) -> ScrapeOutcome>>,
+    answer: RefCell<Answer>,
     calls: RefCell<Vec<String>>,
 }
 
