@@ -585,3 +585,57 @@ fn a_gdi_read_that_lands_after_the_coordinates_change_is_dropped() {
             .any(|line| line == "File positions counted from: the start of the disc")
     );
 }
+
+/// Core can report an error after the rename that published or withdrew the
+/// copy (the folder sync or the check after it). The message must follow the
+/// state the journal shows now, never claim that nothing changed when the
+/// copy moved.
+#[test]
+fn an_error_after_the_rename_reports_what_actually_happened() {
+    use std::io::Error;
+    let late = "folder sync failed";
+    // The copy reached the library before the error: say it is published.
+    let published = after_error(
+        Action::Publish,
+        late,
+        Some(TreePatchState::Staged),
+        Ok(TreePatchState::Published),
+    )
+    .unwrap();
+    assert!(published.starts_with(PUBLISHED), "{published}");
+    assert!(published.contains(late), "{published}");
+    // Undo had moved it out before the error: say it is undone.
+    let undone = after_error(
+        Action::Undo,
+        late,
+        Some(TreePatchState::Published),
+        Ok(TreePatchState::Staged),
+    )
+    .unwrap();
+    assert!(undone.starts_with(UNDONE), "{undone}");
+    assert!(undone.contains(late), "{undone}");
+    // The rename never happened: nothing changed.
+    for (action, still) in [
+        (Action::Publish, TreePatchState::Staged),
+        (Action::Undo, TreePatchState::Published),
+    ] {
+        let refused = after_error(action, late, Some(still), Ok(still)).unwrap_err();
+        assert!(refused.starts_with(NOTHING_CHANGED), "{refused}");
+    }
+    // Already in the target state before this attempt (a second Undo, a
+    // second Publish): Core refused, nothing moved.
+    for (action, already) in [
+        (Action::Undo, TreePatchState::Staged),
+        (Action::Publish, TreePatchState::Published),
+    ] {
+        let refused = after_error(action, late, Some(already), Ok(already)).unwrap_err();
+        assert!(refused.starts_with(NOTHING_CHANGED), "{refused}");
+    }
+    // The state cannot be read: say it is unknown, never "nothing changed".
+    for action in [Action::Publish, Action::Undo] {
+        let unknown =
+            after_error(action, late, None, Err(Error::other("tree changed"))).unwrap_err();
+        assert!(!unknown.contains(NOTHING_CHANGED), "{unknown}");
+        assert!(unknown.contains("could not confirm"), "{unknown}");
+    }
+}

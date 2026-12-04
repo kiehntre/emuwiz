@@ -38,6 +38,9 @@ struct Reviewed {
 struct Applied {
     journal: PathBuf,
     destination: PathBuf,
+    /// Set when publishing reported a problem after the copy had already
+    /// reached the library (for example the folder sync that follows it).
+    note: Option<String>,
 }
 
 /// Builds and verifies the new set at hidden staging, writes Core's journal,
@@ -46,15 +49,37 @@ struct Applied {
 fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
     let prepared = (reviewed.prepare)()
         .map_err(|error| format!("Nothing was published and the original is unchanged. {error}"))?;
-    tree::publish(&prepared.journal_path).map_err(|error| {
-        format!(
-            "The patched copy was built and verified but could not be published: {error}. It \
-             is kept, unpublished, and listed under Patched copies. The original is unchanged."
-        )
-    })?;
+    let note = match tree::publish(&prepared.journal_path) {
+        Ok(()) => None,
+        // Core can report an error after the rename that published the copy
+        // (the folder sync or the check after it): ask what is true now
+        // before saying anything about it.
+        // `prepare` left the copy staged, so only a publication can have
+        // moved it.
+        Err(error) => match after_error(
+            Action::Publish,
+            &error.to_string(),
+            Some(TreePatchState::Staged),
+            tree::inspect(&prepared.journal_path),
+        ) {
+            Ok(done) => Some(done),
+            Err(message) => {
+                return Err(if message.starts_with(NOTHING_CHANGED) {
+                    format!(
+                        "The patched copy was built and verified but could not be published: \
+                         {error}. It is kept, unpublished, and listed under Patched copies. The \
+                         original is unchanged."
+                    )
+                } else {
+                    message
+                });
+            }
+        },
+    };
     Ok(Applied {
         journal: prepared.journal_path,
         destination: reviewed.destination.clone(),
+        note,
     })
 }
 
@@ -178,17 +203,57 @@ enum Action {
     Publish,
 }
 
+const UNDONE: &str = "Undone: the patched copy was moved back out of the library and kept \
+                      unpublished. Nothing was deleted and the original is unchanged.";
+const PUBLISHED: &str = "Published: the verified patched copy is in the library again.";
+const NOTHING_CHANGED: &str = "Nothing was changed.";
+
 fn run(action: Action, journal: &Path) -> Result<String, String> {
-    match action {
-        Action::Undo => tree::undo(journal).map(|()| {
-            "Undone: the patched copy was moved back out of the library and kept unpublished. \
-             Nothing was deleted and the original is unchanged."
-                .to_string()
-        }),
-        Action::Publish => tree::publish(journal)
-            .map(|()| "Published: the verified patched copy is in the library again.".to_string()),
+    let before = tree::inspect(journal).ok();
+    let done = match action {
+        Action::Undo => tree::undo(journal),
+        Action::Publish => tree::publish(journal),
+    };
+    match done {
+        Ok(()) => Ok(match action {
+            Action::Undo => UNDONE,
+            Action::Publish => PUBLISHED,
+        }
+        .to_string()),
+        Err(error) => after_error(action, &error.to_string(), before, tree::inspect(journal)),
     }
-    .map_err(|error| format!("Nothing was changed. {error}"))
+}
+
+/// What to tell the person after Core reported `error` for `action`, from
+/// the state the journal showed `before` the attempt and shows `now`. Core
+/// can fail after its rename has taken effect (the folder sync or the check
+/// that follows it), so an error alone does not mean nothing changed; and a
+/// copy that was already in the target state was not moved by this attempt.
+fn after_error(
+    action: Action,
+    error: &str,
+    before: Option<TreePatchState>,
+    now: std::io::Result<TreePatchState>,
+) -> Result<String, String> {
+    let took_effect = match action {
+        Action::Undo => TreePatchState::Staged,
+        Action::Publish => TreePatchState::Published,
+    };
+    match now {
+        Ok(state) if state == took_effect && before != Some(took_effect) => Ok(format!(
+            "{} A final step afterwards reported a problem: {error}.",
+            match action {
+                Action::Undo => UNDONE,
+                Action::Publish => PUBLISHED,
+            }
+        )),
+        Ok(_) => Err(format!("{NOTHING_CHANGED} {error}")),
+        Err(check) => Err(format!(
+            "EmuWiz could not confirm what happened: the step reported a problem ({error}) and \
+             the copy's state cannot be read now ({check}). Check Patched copies before trying \
+             again. Nothing was deleted and the original is unchanged."
+        )),
+    }
 }
 
 /// One game's Preview → Apply → History state, shared with its workers.
@@ -361,6 +426,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                 "The original disc was not changed. Scan the library to see the copy; Undo is \
                  under Patched copies below.",
             );
+            if let Some(note) = &applied.note {
+                ui.label(note);
+            }
             ui.weak(format!("Undo record: {}", applied.journal.display()));
         }
         ui.separator();
