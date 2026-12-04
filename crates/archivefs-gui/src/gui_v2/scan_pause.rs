@@ -62,6 +62,18 @@ impl ScanPause {
         self.paused = None;
     }
 
+    /// The longer explanation, shown when the pointer rests on the line.
+    fn paused_detail(&self) -> Option<String> {
+        match self.paused.as_ref()? {
+            ScanStoppedAt::WithinSource { source, .. } => Some(format!(
+                "{}\nGames reached before the pause are saved. Resume lists this folder again \
+                 but does not read those files again.",
+                source.display()
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn status_line(&self) -> Option<String> {
         Some(match self.paused.as_ref()? {
             ScanStoppedAt::Sources(left) => format!(
@@ -77,9 +89,12 @@ impl ScanPause {
                 entries_checked,
                 later,
             } => format!(
-                "Scan paused part-way through {} ({} checked so far){}. \
-                 Everything scanned so far is saved, and Resume does not read those files again.",
-                source.display(),
+                "Scan paused part-way through {} ({} checked){}. Nothing scanned is lost.",
+                // The folder's own name: the full path is in `paused_detail`.
+                source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.display().to_string()),
                 if *entries_checked == 1 {
                     "1 item".to_string()
                 } else {
@@ -87,8 +102,8 @@ impl ScanPause {
                 },
                 match later.len() {
                     0 => String::new(),
-                    1 => "; 1 more game folder still to scan".to_string(),
-                    more => format!("; {more} more game folders still to scan"),
+                    1 => "; 1 more folder to scan".to_string(),
+                    more => format!("; {more} more folders to scan"),
                 }
             ),
             ScanStoppedAt::ArcadeCheck => "Scan paused: every game folder is scanned and saved. \
@@ -125,14 +140,18 @@ impl super::App {
 
     /// Pause for the running scan, or the paused scan's line with Resume.
     /// Draws nothing when no scan is running or paused.
-    pub(super) fn show_scan_pause(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn show_scan_pause(&mut self, ui: &mut egui::Ui, beside_job_card: bool) {
         let running = self
             .scan_job
             .and_then(|id| self.activity.jobs.get(&id))
             .filter(|job| job.active());
         if let Some(job) = running {
             if self.scan_pause.requested() {
-                ui.weak(PAUSING);
+                // Beside the job's own card, which already says it is
+                // stopping, saying it twice wraps the bar.
+                if !beside_job_card {
+                    ui.weak(PAUSING);
+                }
             } else if job.can_cancel() && ui.button(PAUSE).clicked() {
                 self.pause_scan();
             }
@@ -141,7 +160,10 @@ impl super::App {
         let Some(line) = self.scan_pause.status_line() else {
             return;
         };
-        ui.label(line);
+        let label = ui.label(line);
+        if let Some(detail) = self.scan_pause.paused_detail() {
+            label.on_hover_text(detail);
+        }
         if ui.button(RESUME).clicked() {
             self.resume_scan();
         } else if ui
@@ -175,13 +197,16 @@ mod tests {
         assert_eq!(state.paused(), Some(&part));
         let line = state.status_line().unwrap();
         for wanted in [
-            "part-way through /games/a",
-            "1240 items checked so far",
-            "1 more game folder still to scan",
-            "does not read those files again",
+            "part-way through a (",
+            "1240 items checked",
+            "1 more folder to scan",
+            "Nothing scanned is lost",
         ] {
             assert!(line.contains(wanted), "{wanted:?} missing from {line:?}");
         }
+        // Short enough for one row of the status bar; the path is in the hover.
+        assert!(line.len() < 110, "{line}");
+        assert!(state.paused_detail().unwrap().contains("/games/a"));
         // Resume walks the part-scanned folder first, then the rest.
         assert_eq!(
             part.sources_left(),
