@@ -2183,6 +2183,7 @@ impl App {
                     state.destination_error().map(str::to_owned)
                 };
                 let transaction = state.destination_transaction().cloned();
+                let undo_summary = state.esde_undo_summary().map(str::to_owned);
                 self.playing_library = *state;
                 if let Some(transaction) = transaction {
                     if let Some(existing) = self
@@ -2231,7 +2232,17 @@ impl App {
                             unreachable!()
                         }
                     };
-                    self.activity.finish(job.id, summary.into(), None);
+                    let summary = match (&undo_summary, kind) {
+                        // Say what the Undo kept, not just that it ran.
+                        (
+                            Some(game_lists),
+                            PlayingLibraryJobKind::Rollback
+                            | PlayingLibraryJobKind::RollbackRomm
+                            | PlayingLibraryJobKind::RollbackRetroDeck,
+                        ) => format!("Linked-library changes were undone safely. {game_lists}"),
+                        _ => summary.to_string(),
+                    };
+                    self.activity.finish(job.id, summary, None);
                 }
             }
         }

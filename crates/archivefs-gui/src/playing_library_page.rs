@@ -2429,6 +2429,11 @@ pub(crate) fn show_playing_library_page_with_busy(
                     ));
                 }
             });
+            // What the last Undo did with ES-DE's game lists, and which
+            // links it kept because a list still points at them.
+            if let Some(summary) = state.esde_undo_summary() {
+                ui.label(summary);
+            }
             if transaction.applied_count() > 0
                 && transaction.state != TransactionState::RolledBack
                 && widgets::action_button(ui, "Undo", widgets::ActionStyle::Quiet, true).clicked()
@@ -3409,17 +3414,41 @@ impl EsdeUndoReview {
         }
         if !self.keep.is_empty() {
             parts.push(format!(
-                "{} {} kept because ES-DE still lists {}, so it is not left pointing at nothing.",
+                "{} {} kept because ES-DE still lists {}, so it is not left pointing at nothing{}.",
                 count(self.keep.len(), "link", "links"),
                 if self.keep.len() == 1 { will } else { wills },
                 if self.keep.len() == 1 { "it" } else { "them" },
+                if self.recorded {
+                    ""
+                } else {
+                    " (EmuWiz has no record of adding those entries, so they are left as they are)"
+                },
             ));
+            parts.push(format!("Kept: {}.", kept_names(&self.keep)));
         }
         if self.recorded {
             parts.push("Nothing else in the list is touched.".into());
         }
         parts.join(" ")
     }
+}
+
+/// The kept links' file names, the first few in full.
+fn kept_names(keep: &std::collections::BTreeSet<PathBuf>) -> String {
+    const SHOWN: usize = 8;
+    let mut names: Vec<String> = keep
+        .iter()
+        .take(SHOWN)
+        .map(|link| {
+            link.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| link.display().to_string())
+        })
+        .collect();
+    if keep.len() > SHOWN {
+        names.push(format!("and {} more", keep.len() - SHOWN));
+    }
+    names.join(", ")
 }
 
 /// Plans, and with `apply` carries out, the game-list half of undoing an

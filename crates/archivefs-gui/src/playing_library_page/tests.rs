@@ -1808,6 +1808,9 @@ mod esde {
             preview.contains("1 link will be kept because ES-DE still lists it"),
             "{preview}"
         );
+        assert!(preview.contains("EmuWiz has no record of adding those entries"));
+        let name = link.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(preview.contains(&format!("Kept: {name}.")), "{preview}");
 
         state.rollback_last();
 
