@@ -5,8 +5,10 @@ The historical NES/FDS investigation was not repeated.
 
 Blue connects the existing NES platform/content identity and launch planner to
 read-only Mesen profile and FDS BIOS inspection. Inspection is asynchronous,
-selection-bound and bounded. Every Mesen candidate remains blocked; the native
-launch action is disabled and explains the unresolved executable/settings contract.
+selection-bound and bounded. Since NATIVE-753 (2026-12-04, section "Blue Play
+enabled for NES" below) a candidate whose version evidence, settings contract
+and firmware are satisfied is launchable; any other candidate stays blocked with
+its reason. The sections before that one are the historical record.
 Recognized BIOS bytes do not authorize a launch or establish game runnability.
 
 ## Established upstream contract
@@ -34,7 +36,7 @@ Primary source inspected at SourMesen/Mesen2 commit
   forwarding before generic CLI overrides. There is no safe early version probe
   in this contract. A probe can create/extract configuration/dependency files.
 
-## Precise remaining blocker
+## Precise remaining blocker (historical, superseded by NATIVE-753 below)
 
 Automatic discovery establishes a regular executable named `Mesen`, not its
 supported Mesen 2 generation. It supplies no trusted version evidence.
@@ -69,7 +71,8 @@ database, ROM, BIOS, save, profile or running Blue installation was changed.
 ## Native dispatch follow-up: pinned release 2.1.1
 
 Continued from `a258afb2852b357b88ad0663d866c1ce42958a05`, without reopening
-historical identity work. Native dispatch remains disabled. This follow-up
+historical identity work. Native dispatch remained disabled at that point (now
+enabled; see "Blue Play enabled for NES"). This follow-up
 establishes source contracts, but does **not** certify an installed executable
 or supply the complete executable/profile binding needed to enable dispatch.
 
@@ -158,9 +161,12 @@ shared probe (`launch::version_probe`), in one hashing pass. Nothing is
 executed or written. The result is labelled self-reported, bound to the
 file's SHA-256 and metadata stamp, and kept in EmuWiz's own
 `mesen_version_evidence.json` (config folder), never in Mesen's profile. It
-is created only by the explicit "Check Mesen version" button; readiness uses
-an entry only while the stamp matches, and the click-time preflight requires
-the bytes to hash to the recorded SHA-256.
+is read automatically (never by running Mesen) for a discovered program with
+no current entry, at readiness and at Play; the "Check Mesen version" button
+is the manual retry. A read is remembered in memory per file identity, so an
+unwritable record or a failed read never re-hashes the file on every refresh.
+Readiness uses an entry only while the stamp matches, and the click-time
+preflight requires the bytes to hash to the recorded SHA-256.
 
 **Typed settings contract.** The one-key allowlist is replaced by
 `mesen_nes::validate_mesen_settings`: a JSON object; `Preferences.SingleInstance`
@@ -169,8 +175,13 @@ objects, `Version` text, `Preferences.Override*` booleans, `*Folder` text);
 any firmware-folder key refused, because Mesen 2 reads firmware only from
 `<profile>/Firmware` (`mesen_firmware_directory`), the folder the FDS BIOS
 check inspects. Unrelated keys are ignored. Residual risk: EmuWiz does not
-recreate Mesen's complete typed schema, so a hand-edited value of an unknown
-key with a wrong type could still make Mesen fall back to defaults.
+recreate Mesen's complete typed schema, so a nested value of the wrong type
+could still make Mesen fall back to defaults, where Single instance is on. A
+`--Preferences.SingleInstance=false` switch does not close that gap: Mesen
+decides forwarding from its configuration before generic command-line
+overrides apply (SingleInstance.cs at the 2.1.1 tag). The smallest robust
+guard would be a private, per-launch `TMPDIR` (forwarding uses a pipe there,
+so a defaulted instance could not reach another running Mesen); not built.
 
 **Isolation, stated plainly.** Mesen runs with the person's own profile (the
 one Mesen itself selects), `--doNotSaveSettings`, original-ROM overwriting and

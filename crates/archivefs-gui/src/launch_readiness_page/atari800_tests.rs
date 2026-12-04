@@ -658,3 +658,35 @@ fn the_version_check_button_refuses_an_unpinnable_program_and_keeps_the_setup() 
         "{text}"
     );
 }
+
+#[test]
+fn a_program_that_cannot_be_checked_is_usable_after_one_confirmation() {
+    let fixture = Fixture::new(0);
+    let program = fixture.root().join("atari800");
+    // A wrapper script replaces the checked program: the automatic check
+    // refuses it unrun, and the setup offers "use it anyway", not a dead end.
+    write_program(&program, "exit 0 # a wrapper");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    let blocker = resolution.blockers.first().unwrap().clone();
+    assert!(blocker.acknowledgeable(), "{blocker:?}");
+    assert!(blocker.to_string().ends_with("Use it anyway?"), "{blocker}");
+    let message = apply_edit(
+        &fixture.paths,
+        Edit::UseUnchecked(program.clone(), blocker.to_string()),
+    )
+    .unwrap();
+    assert!(message.contains("without a version check"), "{message}");
+    let (setup, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(resolution.eligible(), "{:?}", resolution.blockers);
+    assert!(setup.unchecked_use.is_some());
+    // The setup file stays in the format the installed EmuWiz reads.
+    let text = std::fs::read_to_string(&fixture.paths.setup_file).unwrap();
+    assert!(
+        text.contains("\"version\": 1") && !text.contains("unchecked"),
+        "{text}"
+    );
+    // A different program file asks again.
+    write_program(&program, "exit 0 # another wrapper");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(resolution.blockers.iter().any(|b| b.acknowledgeable()));
+}

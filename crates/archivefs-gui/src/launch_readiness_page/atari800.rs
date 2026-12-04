@@ -12,9 +12,9 @@ use archivefs_core::launch::atari800::{
 };
 use archivefs_core::launch::atari800_setup::{
     Atari800Paths, Atari800Resolution, Atari800RomBinding, Atari800RomState, Atari800Setup,
-    Atari800SetupBlocker, LaunchedAtari800, bind_rom, check_atari800_version, launch_selected_atr,
-    load_setup, os_kind_for, required_rom_size, resolve_setup_checking_version, save_setup,
-    save_version_evidence,
+    Atari800SetupBlocker, LaunchedAtari800, acknowledge_unchecked_program, bind_rom,
+    check_atari800_version, launch_selected_atr, load_setup, os_kind_for, required_rom_size,
+    resolve_setup_checking_version, save_setup, save_version_evidence,
 };
 use archivefs_core::launch::process_spawn::CapturedFileIdentity;
 use archivefs_core::launch::safe_launch_sandbox::{CleanupOutcome, SandboxManager};
@@ -390,11 +390,27 @@ pub(super) enum Edit {
     /// The explicit "Check version" button: runs the selected program once
     /// with `-v` through Core's bounded probe and records the answer.
     CheckVersion(PathBuf),
+    /// "Use this Atari800 anyway" after its version could not be checked or
+    /// is not one EmuWiz was tested with: the program the person configured,
+    /// bound to its exact bytes; nothing is run. Carries what was shown.
+    UseUnchecked(PathBuf, String),
 }
 
 /// Applies `edit` to the stored setup. A ROM is bound only if it passes the
 /// role and size check; a failed edit leaves the stored setup unchanged.
 pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, String> {
+    if let Edit::UseUnchecked(program, shown) = &edit {
+        #[cfg(not(test))]
+        let path_env = std::env::var_os("PATH");
+        #[cfg(test)]
+        let path_env: Option<std::ffi::OsString> = None;
+        acknowledge_unchecked_program(paths, path_env.as_deref(), program, shown)?;
+        invalidate();
+        return Ok(format!(
+            "EmuWiz will use {} without a version check. If the program changes, you are asked again.",
+            program.display()
+        ));
+    }
     let mut setup = load_setup(&paths.setup_file)?;
     if let Edit::CheckVersion(program) = &edit {
         let check = check_atari800_version(program)?;
@@ -457,7 +473,7 @@ pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, St
             setup.disposable_session_acknowledged = acknowledged;
             "Choice saved."
         }
-        Edit::CheckVersion(_) => unreachable!("handled above"),
+        Edit::CheckVersion(_) | Edit::UseUnchecked(..) => unreachable!("handled above"),
     };
     save_setup(&paths.setup_file, &setup)?;
     invalidate();
@@ -815,6 +831,9 @@ fn show_version_row(
     });
     ui.horizontal_wrapped(|ui| {
         match (version_blocker, &setup.version_check) {
+            (None, _) if setup.unchecked_use.is_some() => {
+                ui.small("Used without a version check, as you chose.");
+            }
             (None, Some(check)) => {
                 ui.small(format!("Version {} ({})", check.version, check.source.label()));
             }
@@ -829,6 +848,14 @@ fn show_version_row(
             .clicked()
         {
             edits.push(Edit::CheckVersion(program.to_owned()));
+        }
+        if let Some(blocker) = version_blocker.filter(|blocker| blocker.acknowledgeable())
+            && ui
+                .button("Use this Atari800 anyway")
+                .on_hover_text("Launches this exact program as before, without a version check. Asked again if the program changes.")
+                .clicked()
+        {
+            edits.push(Edit::UseUnchecked(program.to_owned(), blocker.to_string()));
         }
     });
 }
