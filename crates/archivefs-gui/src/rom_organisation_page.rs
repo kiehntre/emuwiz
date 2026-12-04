@@ -1443,19 +1443,24 @@ impl RomOrganisationPageState {
         let before = transaction.clone();
         let journal = self.applied_journal.clone();
         // With no folder configured (a fresh profile, or Undo opened from
-        // History), use the folder this transaction itself recorded when it
-        // was applied, if it is still there and holds every path it moved.
-        let Some(master_root) = self
-            .effective_root()
-            .or_else(|| recorded_organisation_root(&transaction))
-        else {
-            self.applied = Some(transaction);
-            self.error = Some(
-                "The folder these games were organised in is not available. Nothing was undone. \
-                 Reconnect it, or set your Game library folder on this page, then press Undo again."
-                    .into(),
-            );
-            return;
+        // History), the folder this transaction recorded when it was applied
+        // may be used, but only after it is verified (owner 2026-12-04):
+        // see `recorded_organisation_root`. Otherwise Undo refuses as before.
+        let master_root = match self.effective_root() {
+            Some(root) => root,
+            None => match recorded_organisation_root(&transaction) {
+                Ok(root) => root,
+                Err(reason) => {
+                    self.applied = Some(transaction);
+                    self.error = Some(format!(
+                        "The organisation folder is not available. Nothing was undone. \
+                         No Game library folder is set, and the folder recorded with this \
+                         change could not be used: {reason}. Set your Game library folder \
+                         on this page, then press Undo again."
+                    ));
+                    return;
+                }
+            },
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
@@ -2309,24 +2314,75 @@ impl NameChoice {
 /// Whether a preview row can be undone. Only rows that change a file are
 /// journalled; every other row leaves the file exactly as it is.
 /// The folder an organisation transaction recorded when it was applied, for
-/// Undo when no folder is configured. Only an organisation transaction, only
-/// an absolute folder that still exists, and only when every path the
-/// transaction moved lies inside it; anything else is refused by the caller.
+/// Undo when no folder is configured. Fails closed: the caller refuses the
+/// Undo with the returned reason. The folder is used only when
+///
+/// * the record is an organisation transaction with an absolute, plain path;
+/// * that path is a real directory reached through no symbolic link;
+/// * every path the transaction moved lies inside it, both as written and
+///   after resolving the folders that exist now (no symlink escape);
+/// * every file the transaction moved is still the very same file (device
+///   and inode as journalled), so a different drive mounted at the same
+///   place, or a replaced folder, is refused.
 pub(crate) fn recorded_organisation_root(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, &'static str> {
+    use archivefs_core::dat::rename_apply::EntryState;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path};
+
+    fn plain(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
+    /// The nearest folder above `path` that exists, with links resolved.
+    fn resolved_parent(path: &Path) -> Option<PathBuf> {
+        path.ancestors()
+            .skip(1)
+            .find_map(|folder| std::fs::canonicalize(folder).ok())
+    }
+
     if !archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction) {
-        return None;
+        return Err("this change did not record an organisation folder");
     }
     let root = PathBuf::from(&transaction.source_scan_root);
-    let inside = |path: &std::path::Path| path.starts_with(&root);
-    (root.is_absolute()
-        && root.is_dir()
-        && transaction
-            .entries
-            .iter()
-            .all(|entry| inside(&entry.source_path) && inside(&entry.destination_path)))
-    .then_some(root)
+    if !plain(&root) {
+        return Err("the recorded folder is not a full, plain path");
+    }
+    let is_real_folder = std::fs::symlink_metadata(&root).is_ok_and(|found| found.is_dir());
+    if !is_real_folder || std::fs::canonicalize(&root).ok().as_deref() != Some(root.as_path()) {
+        return Err("the recorded folder is missing or is now reached through a link");
+    }
+    let mut proven = 0;
+    for entry in &transaction.entries {
+        for path in [&entry.source_path, &entry.destination_path] {
+            if !plain(path) || !path.starts_with(&root) || path == &root {
+                return Err("a file in this change lies outside the recorded folder");
+            }
+            if !resolved_parent(path).is_some_and(|folder| folder.starts_with(&root)) {
+                return Err("a folder in this change now leads outside the recorded folder");
+            }
+        }
+        if entry.state == EntryState::Applied {
+            let same_file = std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+                entry.identity.ino != 0
+                    && now.ino() == entry.identity.ino
+                    && now.dev() == entry.identity.dev
+            });
+            if !same_file {
+                return Err(
+                    "a moved file is no longer the same file (the drive or folder has changed)",
+                );
+            }
+            proven += 1;
+        }
+    }
+    if proven == 0 {
+        return Err("no moved file could be checked against the record");
+    }
+    Ok(root)
 }
 
 pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {

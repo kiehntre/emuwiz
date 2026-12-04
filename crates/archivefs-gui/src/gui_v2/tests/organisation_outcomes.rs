@@ -453,6 +453,15 @@ fn guarded_undo_refusals_change_nothing_and_keep_the_handle() {
     let id = finish(&mut app, Kind::Rollback, worker);
     assert_eq!(app.activity.jobs[&id].phase, Phase::Failed);
     assert!(app.activity.jobs[&id].technical.contains("not available"));
+    // This record is not an Organisation record, so the folder it names is
+    // never used in place of a configured one.
+    assert!(
+        app.activity.jobs[&id]
+            .technical
+            .contains("did not record an organisation folder"),
+        "{}",
+        app.activity.jobs[&id].technical
+    );
     // The kept handle is still reachable from the page once the folder returns.
     let mut remounted = app.canonical_organisation.clone();
     remounted.configure_for_test(fixture.root.clone(), fixture.journal.clone());
@@ -685,36 +694,168 @@ fn marked(mut transaction: RenameTransaction) -> RenameTransaction {
     transaction
 }
 
-/// Release finding F2 / backlog O1: with no folder configured, Undo may use
-/// the folder the organisation transaction recorded, and only then.
+/// An app holding a completed real apply whose entries carry the catalogue
+/// marker from the start, as a real Organisation journal does.
+fn organised_app(fixture: &Fixture, names: &[&str]) -> (App, RenameTransaction) {
+    let entries = names
+        .iter()
+        .map(|name| {
+            let mut entry = entry(
+                &fixture.root,
+                name,
+                fixture.root.join("sorted").join(format!("{name}.new.bin")),
+            );
+            entry
+                .unknown
+                .insert("organisation_catalogue_v1".into(), serde_json::json!({}));
+            entry
+        })
+        .collect();
+    fs::create_dir_all(fixture.root.join("sorted")).unwrap();
+    let (result, transaction) = real_apply(&fixture.root, &fixture.journal, entries);
+    assert!(result.is_ok() && transaction.state == TransactionState::Applied);
+    let context = egui::Context::default();
+    let mut app = fixture_app(&context);
+    let mut worker = reviewed_page(fixture);
+    worker.record_apply_result_for_test(result, transaction.clone());
+    app.canonical_organisation = reviewed_page(fixture);
+    finish(&mut app, Kind::Apply, worker);
+    (app, transaction)
+}
+
+/// Undo with no folder configured; returns the job.
+fn undo_without_a_folder(app: &mut App) -> u64 {
+    let mut worker = app.canonical_organisation.clone();
+    worker.clear_root_for_test();
+    worker.rollback();
+    finish(app, Kind::Rollback, worker)
+}
+
+/// Release finding F2 / backlog O1 (owner approval 2026-12-04): with no
+/// folder configured, Undo recovers through the folder the transaction
+/// recorded, once that folder is verified.
 #[test]
-fn undo_without_a_configured_folder_uses_only_a_sound_recorded_folder() {
+fn undo_without_a_configured_folder_recovers_through_the_verified_recorded_folder() {
+    let fixture = disposable();
+    let (mut app, transaction) = organised_app(&fixture, &["a", "b"]);
+    assert_eq!(
+        crate::rom_organisation_page::recorded_organisation_root(&transaction),
+        Ok(fixture.root.clone())
+    );
+    let id = undo_without_a_folder(&mut app);
+    assert_eq!(
+        app.activity.jobs[&id].phase,
+        Phase::Complete,
+        "{}",
+        app.activity.jobs[&id].technical
+    );
+    assert_eq!(
+        history_state(&app, &transaction.transaction_id),
+        TransactionState::RolledBack
+    );
+    for name in ["a", "b"] {
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(format!("{name}.old.bin"))).unwrap(),
+            format!("bytes of {name}")
+        );
+        assert!(
+            !fixture
+                .root
+                .join("sorted")
+                .join(format!("{name}.new.bin"))
+                .exists()
+        );
+    }
+}
+
+/// The same Undo is refused, and nothing moves, when the recorded folder
+/// cannot be trusted: reached through a link, a folder inside it replaced by
+/// a link leading out, or the moved file no longer the journalled file (a
+/// different drive mounted there, or a replaced copy).
+#[test]
+fn undo_without_a_configured_folder_refuses_an_unsafe_recorded_folder() {
     use crate::rom_organisation_page::recorded_organisation_root as recorded;
+    let refused = |app: &mut App, fixture: &Fixture, moved: &Path, wanted: &str| {
+        let id = undo_without_a_folder(app);
+        let job = &app.activity.jobs[&id];
+        assert_eq!(job.phase, Phase::Failed);
+        assert!(job.technical.contains("not available"), "{}", job.technical);
+        assert!(
+            job.technical.contains("Nothing was undone"),
+            "{}",
+            job.technical
+        );
+        assert!(job.technical.contains(wanted), "{}", job.technical);
+        assert!(moved.exists(), "the moved file stays where it is");
+        assert!(
+            !fixture.root.join("a.old.bin").exists(),
+            "nothing is put back"
+        );
+        assert!(
+            app.canonical_organisation.applied().is_some(),
+            "Undo is kept"
+        );
+    };
+
+    // The recorded folder is now a link to somewhere else.
+    let fixture = disposable();
+    let (mut app, transaction) = organised_app(&fixture, &["a"]);
+    let elsewhere = fixture.root.with_file_name("elsewhere");
+    fs::rename(&fixture.root, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &fixture.root).unwrap();
+    assert!(recorded(&transaction).is_err());
+    refused(
+        &mut app,
+        &fixture,
+        &elsewhere.join("sorted/a.new.bin"),
+        "reached through a link",
+    );
+
+    // A folder inside it was replaced by a link that leads outside.
+    let fixture = disposable();
+    let (mut app, transaction) = organised_app(&fixture, &["a"]);
+    let outside = fixture.root.with_file_name("outside");
+    fs::rename(fixture.root.join("sorted"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.root.join("sorted")).unwrap();
+    assert!(recorded(&transaction).is_err());
+    refused(
+        &mut app,
+        &fixture,
+        &outside.join("a.new.bin"),
+        "leads outside the recorded folder",
+    );
+
+    // The file at the recorded place is not the journalled file, as when a
+    // different drive is mounted at the same path.
+    let fixture = disposable();
+    let (mut app, transaction) = organised_app(&fixture, &["a"]);
+    let moved = fixture.root.join("sorted/a.new.bin");
+    let aside = fixture.root.join("sorted/a.aside");
+    fs::rename(&moved, &aside).unwrap();
+    fs::copy(&aside, &moved).unwrap();
+    assert!(recorded(&transaction).is_err());
+    refused(&mut app, &fixture, &moved, "no longer the same file");
+
+    // A record that is not an Organisation record, a path outside the
+    // folder, and a folder that is not a full path are all refused.
     let fixture = disposable();
     let (_, plain) = real_apply(
         &fixture.root,
         &fixture.journal,
         vec![entry(&fixture.root, "a", fixture.root.join("a.new.bin"))],
     );
-    assert_eq!(recorded(&plain), None, "not an organisation transaction");
+    assert!(recorded(&plain).is_err(), "not an organisation transaction");
     let organised = marked(plain);
-    assert_eq!(recorded(&organised), Some(fixture.root.clone()));
-
+    assert_eq!(recorded(&organised), Ok(fixture.root.clone()));
     let mut outside = organised.clone();
     outside.entries[0].destination_path = fixture.journal.join("a.new.bin");
-    assert_eq!(recorded(&outside), None, "a path outside the folder");
-
-    let mut relative = organised.clone();
+    assert!(recorded(&outside).is_err(), "a path outside the folder");
+    let mut dotted = organised.clone();
+    dotted.entries[0].destination_path = fixture.root.join("../journal/a.new.bin");
+    assert!(recorded(&dotted).is_err(), "a path that climbs out");
+    let mut relative = organised;
     relative.source_scan_root = "roms".into();
-    assert_eq!(recorded(&relative), None, "not an absolute folder");
-
-    let mut gone = organised;
-    gone.source_scan_root = fixture
-        .root
-        .join("unplugged")
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(recorded(&gone), None, "the folder is not there");
+    assert!(recorded(&relative).is_err(), "not a full path");
 }
 
 #[test]
