@@ -7,12 +7,15 @@
 //! game by id instead of searching by title, which turns a guess into a
 //! match proven by the file's hash.
 //!
-//! Only hashes are sent. Nothing here is identity evidence: the ids and the
-//! publisher are descriptive only.
+//! Only hashes are sent, plus the user's Hasheous application key when one
+//! is set (optional: hash lookups need no key). Nothing here is identity
+//! evidence: the ids and the publisher are descriptive only.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use super::super::evidence::MatchBasis;
+use super::super::keys::ProviderKey;
 use super::super::provider::{
     Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
 };
@@ -62,6 +65,8 @@ pub fn mapped_provider_ids(response: &HashLookupResponse) -> BTreeMap<Provider, 
 pub struct HasheousBridge<'a, T: HasheousTransport> {
     config: HasheousConfig,
     transport: &'a T,
+    client_key: Option<ProviderKey>,
+    key_refused: Cell<bool>,
 }
 
 impl<'a, T: HasheousTransport> HasheousBridge<'a, T> {
@@ -72,6 +77,37 @@ impl<'a, T: HasheousTransport> HasheousBridge<'a, T> {
                 ..HasheousConfig::default()
             },
             transport,
+            client_key: None,
+            key_refused: Cell::new(false),
+        }
+    }
+
+    /// Sends the user's Hasheous application key with each lookup. Without
+    /// one, lookups are made without a key, as Hasheous allows.
+    pub fn with_client_key(mut self, client_key: Option<ProviderKey>) -> Self {
+        self.client_key = client_key;
+        self
+    }
+
+    /// True when Hasheous refused the application key during this run. The
+    /// lookup was then repeated without it, and the rest of the run makes
+    /// its lookups without it, so a bad key costs one extra request.
+    pub fn key_refused(&self) -> bool {
+        self.key_refused.get()
+    }
+
+    fn ask(
+        &self,
+        hashes: &HasheousHashSet,
+        client_key: Option<&ProviderKey>,
+    ) -> Result<HasheousLookupOutcome, HasheousRequestError> {
+        match client_key {
+            Some(key) => key.with_value(|value| {
+                HasheousClient::new(&self.config, self.transport)
+                    .with_client_api_key(Some(value))
+                    .lookup(hashes, None)
+            }),
+            None => HasheousClient::new(&self.config, self.transport).lookup(hashes, None),
         }
     }
 }
@@ -102,8 +138,19 @@ impl<T: HasheousTransport> ScrapeProvider for HasheousBridge<'_, T> {
                 detail: "the game's content hash is not known yet".to_string(),
             };
         }
-        let client = HasheousClient::new(&self.config, self.transport);
-        match client.lookup(&hashes, None) {
+        let client_key = self.client_key.as_ref().filter(|_| !self.key_refused.get());
+        let answer = match self.ask(&hashes, client_key) {
+            Err(
+                HasheousRequestError::Authentication { .. }
+                | HasheousRequestError::PermissionDenied { .. },
+            ) if client_key.is_some() => {
+                // The key is wrong or revoked; lookups need none.
+                self.key_refused.set(true);
+                self.ask(&hashes, None)
+            }
+            answer => answer,
+        };
+        match answer {
             Ok(HasheousLookupOutcome::NoMatch) => ScrapeOutcome::NotFound,
             Ok(HasheousLookupOutcome::Found(response)) => {
                 let mut fields = BTreeMap::new();
@@ -150,7 +197,7 @@ impl<T: HasheousTransport> ScrapeProvider for HasheousBridge<'_, T> {
 mod tests {
     use super::super::super::evidence::{GameEvidence, GameKey};
     use super::*;
-    use crate::identity_source::hasheous::client::HasheousHttpResponse;
+    use crate::identity_source::hasheous::client::{HasheousHttpResponse, HasheousWireResponse};
     use std::cell::RefCell;
     use std::path::Path;
 
@@ -175,6 +222,108 @@ mod tests {
                 retry_after_secs: None,
             })
         }
+    }
+
+    /// Records whether each request carried an application key, and
+    /// refuses a key with 401 when told to.
+    struct KeyedFake {
+        refuse_key: bool,
+        keys: RefCell<Vec<Option<String>>>,
+        bodies: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl KeyedFake {
+        fn new(refuse_key: bool) -> Self {
+            Self {
+                refuse_key,
+                keys: RefCell::new(Vec::new()),
+                bodies: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HasheousTransport for KeyedFake {
+        fn post_json(
+            &self,
+            url: &str,
+            body: &[u8],
+        ) -> Result<HasheousHttpResponse, HasheousRequestError> {
+            self.post_json_with_client_key(url, body, None)
+                .map(Into::into)
+        }
+
+        fn post_json_with_client_key(
+            &self,
+            _url: &str,
+            body: &[u8],
+            client_api_key: Option<&str>,
+        ) -> Result<HasheousWireResponse, HasheousRequestError> {
+            self.keys
+                .borrow_mut()
+                .push(client_api_key.map(str::to_string));
+            self.bodies.borrow_mut().push(body.to_vec());
+            let refused = self.refuse_key && client_api_key.is_some();
+            Ok(HasheousHttpResponse {
+                status: if refused { 401 } else { 200 },
+                body: if refused {
+                    Vec::new()
+                } else {
+                    FOUND.as_bytes().to_vec()
+                },
+                retry_after_secs: None,
+            }
+            .into())
+        }
+    }
+
+    // Not shaped like any real key.
+    const TEST_KEY: &str = "hasheous-test-word";
+
+    #[test]
+    fn the_application_key_is_sent_in_its_header_only_when_one_is_set() {
+        let transport = KeyedFake::new(false);
+        let keyed = HasheousBridge::new(&transport)
+            .with_client_key(Some(ProviderKey::parse(TEST_KEY).unwrap()));
+        assert!(matches!(
+            ask(&keyed, &evidence(true)),
+            ScrapeOutcome::Found(_)
+        ));
+        let keyless = HasheousBridge::new(&transport);
+        assert!(matches!(
+            ask(&keyless, &evidence(true)),
+            ScrapeOutcome::Found(_)
+        ));
+        assert_eq!(
+            *transport.keys.borrow(),
+            vec![Some(TEST_KEY.to_string()), None],
+            "the key goes with the keyed bridge only; without one Hasheous is asked keyless"
+        );
+        for body in transport.bodies.borrow().iter() {
+            assert!(!String::from_utf8_lossy(body).contains(TEST_KEY));
+        }
+        assert!(!keyed.key_refused());
+        assert!(!format!("{:?}", ProviderKey::parse(TEST_KEY).unwrap()).contains(TEST_KEY));
+    }
+
+    #[test]
+    fn a_refused_key_is_dropped_for_the_run_and_the_lookup_still_works() {
+        let transport = KeyedFake::new(true);
+        let bridge = HasheousBridge::new(&transport)
+            .with_client_key(Some(ProviderKey::parse(TEST_KEY).unwrap()));
+        assert!(matches!(
+            ask(&bridge, &evidence(true)),
+            ScrapeOutcome::Found(_)
+        ));
+        assert!(bridge.key_refused());
+        assert!(matches!(
+            ask(&bridge, &evidence(true)),
+            ScrapeOutcome::Found(_)
+        ));
+        assert_eq!(
+            *transport.keys.borrow(),
+            vec![Some(TEST_KEY.to_string()), None, None],
+            "one refused request, then keyless for the rest of the run"
+        );
     }
 
     const FOUND: &str = r#"{

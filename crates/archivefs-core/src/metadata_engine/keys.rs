@@ -25,6 +25,10 @@ pub struct ProviderKeyFiles {
     /// File holding the user's own SteamGridDB API key.
     #[serde(default)]
     pub steamgriddb_key_file: Option<PathBuf>,
+    /// File holding the user's Hasheous application ("client API") key.
+    /// Optional: Hasheous hash lookups work without one.
+    #[serde(default)]
+    pub hasheous_key_file: Option<PathBuf>,
 }
 
 pub fn provider_settings_path(engine_root: &Path) -> PathBuf {
@@ -131,6 +135,7 @@ mod tests {
         let files = ProviderKeyFiles {
             thegamesdb_key_file: Some(PathBuf::from("/home/u/.config/emuwiz/tgdb-key")),
             steamgriddb_key_file: None,
+            hasheous_key_file: Some(PathBuf::from("/home/u/.config/emuwiz/hasheous-key")),
         };
         save_provider_key_files(root.path(), &files).unwrap();
         assert_eq!(load_provider_key_files(root.path()).unwrap(), files);
