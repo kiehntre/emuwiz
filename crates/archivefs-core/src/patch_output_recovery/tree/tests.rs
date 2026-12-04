@@ -455,3 +455,33 @@ fn receipts_without_a_byte_policy_keep_the_original_default() {
     publish(&p.journal_path).unwrap();
     undo(&p.journal_path).unwrap();
 }
+
+#[test]
+fn describe_reports_bound_paths_and_each_verified_state_without_writing() {
+    let f = Fixture::new();
+    let p = f.prepare();
+    let staged = describe(&p.journal_path).unwrap();
+    assert_eq!(staged.state, Ok(TreePatchState::Staged));
+    assert_eq!(staged.destination, f.plan.destination);
+    assert_eq!(
+        staged.inputs,
+        vec![
+            f.temp.path().join("source"),
+            f.temp.path().join("patch.ips")
+        ]
+    );
+    assert_eq!(staged.staging.with_extension("json"), p.journal_path);
+    publish(&p.journal_path).unwrap();
+    assert_eq!(
+        describe(&p.journal_path).unwrap().state,
+        Ok(TreePatchState::Published)
+    );
+    // A changed published tree has no verified state; it is reported, not guessed.
+    fs::write(f.plan.destination.join("nested/track.bin"), b"edited").unwrap();
+    assert!(describe(&p.journal_path).unwrap().state.is_err());
+    assert_eq!(
+        fs::read(f.plan.destination.join("nested/track.bin")).unwrap(),
+        b"edited"
+    );
+    f.assert_source();
+}

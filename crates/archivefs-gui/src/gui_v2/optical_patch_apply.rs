@@ -1,0 +1,412 @@
+//! Blue Apply, History and Undo for the two optical tree patch backends:
+//! a Saturn IPS/BPS/UPS/PPF3 patch on a complete CUE set, and a same-length
+//! file replacement inside a Dreamcast GDI.
+//!
+//! Core owns review, staging, verification, the journal, publication and Undo
+//! (`patch_output_recovery::tree`). This module only collects the person's
+//! explicit choices, runs Core on a worker and shows what Core recorded. The
+//! original set is never written: every result is a new folder beside it,
+//! and Undo moves that folder back out of the library without deleting it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use archivefs_core::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchState};
+use eframe::egui;
+
+mod gdi;
+mod saturn;
+
+pub(super) use gdi::show as show_gdi;
+pub(super) use saturn::show as show_saturn;
+
+const JOURNAL_PREFIX: &str = ".emuwiz-patch-tree-";
+const MAX_JOURNALS: usize = 256;
+
+type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>;
+
+/// A Core-reviewed plan and what to tell the person about it.
+#[derive(Clone)]
+struct Reviewed {
+    lines: Vec<String>,
+    destination: PathBuf,
+    prepare: Prepare,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Applied {
+    journal: PathBuf,
+    destination: PathBuf,
+}
+
+/// Builds and verifies the new set at hidden staging, writes Core's journal,
+/// then publishes it. A failure after staging keeps the verified copy; it is
+/// then listed under "Patched copies" and can be published from there.
+fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
+    let prepared = (reviewed.prepare)()
+        .map_err(|error| format!("Nothing was published and the original is unchanged. {error}"))?;
+    tree::publish(&prepared.journal_path).map_err(|error| {
+        format!(
+            "The patched copy was built and verified but could not be published: {error}. It \
+             is kept, unpublished, and listed under Patched copies. The original is unchanged."
+        )
+    })?;
+    Ok(Applied {
+        journal: prepared.journal_path,
+        destination: reviewed.destination.clone(),
+    })
+}
+
+/// The first free "<folder>.patched" name beside the original set.
+fn sibling_destination(set_dir: &Path) -> Result<PathBuf, String> {
+    let parent = set_dir
+        .parent()
+        .ok_or("This disc's folder has no parent folder to hold a patched copy.")?;
+    let name = set_dir
+        .file_name()
+        .ok_or("This disc's folder has no name.")?
+        .to_string_lossy();
+    for n in 1..=9 {
+        let candidate = parent.join(if n == 1 {
+            format!("{name}.patched")
+        } else {
+            format!("{name}.patched-{n}")
+        });
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Nine patched copies of \"{name}\" already exist beside it. Move or rename one first; \
+         EmuWiz never replaces an existing folder."
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct Record {
+    journal: PathBuf,
+    destination: PathBuf,
+    staging: PathBuf,
+    state: Result<TreePatchState, String>,
+}
+
+/// Core's tree journals in `parent` that bind `bound` (the Saturn set folder
+/// or the GDI descriptor) as an input, and how many journals there could not
+/// be read. Read-only; hashing a large tree takes time, so call on a worker.
+fn records(parent: &Path, bound: &Path) -> (Vec<Record>, usize) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return (Vec::new(), 0);
+    };
+    let mut journals: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(JOURNAL_PREFIX) && name.ends_with(".json"))
+        })
+        .collect();
+    journals.sort();
+    journals.truncate(MAX_JOURNALS);
+    let mut found = Vec::new();
+    let mut unreadable = 0;
+    for journal in journals {
+        match tree::describe(&journal) {
+            Ok(record) if record.inputs.iter().any(|input| input == bound) => found.push(Record {
+                journal,
+                destination: record.destination,
+                staging: record.staging,
+                state: record.state,
+            }),
+            Ok(_) => {} // Another game's operation.
+            Err(_) => unreadable += 1,
+        }
+    }
+    (found, unreadable)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Move a published copy back out of the library (kept, not deleted).
+    Undo,
+    /// Publish a verified copy that is still unpublished.
+    Publish,
+}
+
+fn run(action: Action, journal: &Path) -> Result<String, String> {
+    match action {
+        Action::Undo => tree::undo(journal).map(|()| {
+            "Undone: the patched copy was moved back out of the library and kept unpublished. \
+             Nothing was deleted and the original is unchanged."
+                .to_string()
+        }),
+        Action::Publish => tree::publish(journal)
+            .map(|()| "Published: the verified patched copy is in the library again.".to_string()),
+    }
+    .map_err(|error| format!("Nothing was changed. {error}"))
+}
+
+/// One game's Preview → Apply → History state, shared with its workers.
+#[derive(Default)]
+struct Workflow {
+    busy: bool,
+    reviewed: Option<Reviewed>,
+    confirmed: bool,
+    error: Option<String>,
+    applied: Option<Applied>,
+    history: Option<(Vec<Record>, usize)>,
+    pending: Option<(PathBuf, Action)>,
+    pending_confirmed: bool,
+    note: Option<String>,
+}
+type Shared = Arc<Mutex<Workflow>>;
+
+impl Workflow {
+    /// The inputs changed: an earlier Preview authorises nothing.
+    fn clear_review(&mut self) {
+        self.reviewed = None;
+        self.confirmed = false;
+        self.applied = None;
+        self.error = None;
+    }
+}
+
+fn shared_for(ui: &egui::Ui, kind: &str, source: &Path) -> Shared {
+    let id = egui::Id::new(("optical_patch_apply", kind, source));
+    ui.ctx().data_mut(|data| {
+        data.get_temp::<Shared>(id).unwrap_or_else(|| {
+            let state = Shared::default();
+            data.insert_temp(id, state.clone());
+            state
+        })
+    })
+}
+
+fn start_review(
+    shared: &Shared,
+    ctx: &egui::Context,
+    work: impl FnOnce() -> Result<Reviewed, String> + Send + 'static,
+) {
+    {
+        let mut state = shared.lock().unwrap();
+        if state.busy {
+            return;
+        }
+        state.clear_review();
+        state.busy = true;
+    }
+    let (shared, ctx) = (shared.clone(), ctx.clone());
+    crate::gui_v2::backend::spawn_worker(move || {
+        let result = work();
+        let mut state = shared.lock().unwrap();
+        match result {
+            Ok(reviewed) => state.reviewed = Some(reviewed),
+            Err(error) => state.error = Some(error),
+        }
+        state.busy = false;
+        ctx.request_repaint();
+    });
+}
+
+fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: PathBuf) {
+    {
+        let mut state = shared.lock().unwrap();
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        state.pending = None;
+        state.pending_confirmed = false;
+    }
+    let (shared, ctx) = (shared.clone(), ctx.clone());
+    crate::gui_v2::backend::spawn_worker(move || {
+        let found = records(&parent, &bound);
+        let mut state = shared.lock().unwrap();
+        state.history = Some(found);
+        state.busy = false;
+        ctx.request_repaint();
+    });
+}
+
+/// Preview, confirmation, Apply and the list of patched copies. `confirm` is
+/// the sentence the person ticks; `parent`/`bound` locate this game's journals.
+fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Path, bound: &Path) {
+    let mut apply_now = None;
+    let mut refresh = false;
+    let mut act = None;
+    {
+        let mut guard = shared.lock().unwrap();
+        let state = &mut *guard;
+        if state.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working… large discs take a while to copy and verify.");
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if let Some(error) = &state.error {
+            ui.colored_label(ui.visuals().warn_fg_color, error);
+        }
+        if let Some(reviewed) = &state.reviewed {
+            ui.strong("Preview");
+            for line in &reviewed.lines {
+                ui.label(line);
+            }
+            ui.label(format!("New folder: {}", reviewed.destination.display()));
+            ui.label("Original modified: NO. The whole set is copied; only the copy is patched.");
+            if state.applied.is_none() {
+                ui.add_enabled(
+                    !state.busy,
+                    egui::Checkbox::new(&mut state.confirmed, confirm),
+                );
+                if ui
+                    .add_enabled(
+                        state.confirmed && !state.busy,
+                        egui::Button::new("Create patched copy"),
+                    )
+                    .clicked()
+                {
+                    apply_now = Some(reviewed.clone());
+                }
+            }
+        }
+        if let Some(applied) = &state.applied {
+            ui.colored_label(
+                crate::ui::theme::success(ui),
+                format!("Patched copy created: {}", applied.destination.display()),
+            );
+            ui.label(
+                "The original disc was not changed. Scan the library to see the copy; Undo is \
+                 under Patched copies below.",
+            );
+            ui.weak(format!("Undo record: {}", applied.journal.display()));
+        }
+        ui.separator();
+        ui.strong("Patched copies of this disc");
+        if ui
+            .add_enabled(!state.busy, egui::Button::new("Check patched copies"))
+            .on_hover_text("Reads and verifies EmuWiz's patch journals beside this disc.")
+            .clicked()
+        {
+            refresh = true;
+        }
+        if let Some(note) = &state.note {
+            ui.label(note);
+        }
+        if let Some((found, unreadable)) = &state.history {
+            if found.is_empty() {
+                ui.label("No patched copies are recorded for this disc.");
+            }
+            for record in found {
+                ui.group(|ui| {
+                    ui.label(record.destination.display().to_string());
+                    let offer = match &record.state {
+                        Ok(TreePatchState::Published) => {
+                            ui.label("Published and verified unchanged.");
+                            Some((Action::Undo, "Undo (move out of the library, keep it)"))
+                        }
+                        Ok(TreePatchState::Staged) => {
+                            ui.label(format!(
+                                "Not published. The verified copy is kept at {}.",
+                                record.staging.display()
+                            ));
+                            Some((Action::Publish, "Publish this copy"))
+                        }
+                        Err(why) => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!(
+                                    "Changed since it was made, so EmuWiz will not move it: {why}"
+                                ),
+                            );
+                            None
+                        }
+                    };
+                    let Some((action, label)) = offer else { return };
+                    let chosen = state.pending.as_ref() == Some(&(record.journal.clone(), action));
+                    if !chosen {
+                        if ui
+                            .add_enabled(!state.busy, egui::Button::new(label))
+                            .clicked()
+                        {
+                            state.pending = Some((record.journal.clone(), action));
+                            state.pending_confirmed = false;
+                        }
+                        return;
+                    }
+                    ui.checkbox(
+                        &mut state.pending_confirmed,
+                        match action {
+                            Action::Undo => "Yes, take this patched copy out of the library",
+                            Action::Publish => "Yes, put this patched copy in the library",
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                state.pending_confirmed && !state.busy,
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
+                            act = Some((record.journal.clone(), action));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.pending = None;
+                        }
+                    });
+                });
+            }
+            if *unreadable > 0 {
+                ui.weak(format!(
+                    "{unreadable} patch journal(s) in this folder could not be read and were left alone."
+                ));
+            }
+        }
+        if apply_now.is_some() || act.is_some() {
+            state.busy = true;
+            state.note = None;
+            state.error = None;
+        }
+    }
+    let ctx = ui.ctx().clone();
+    if let Some(reviewed) = apply_now {
+        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = apply(&reviewed);
+            let found = records(&parent, &bound);
+            let mut state = shared.lock().unwrap();
+            match result {
+                Ok(applied) => state.applied = Some(applied),
+                Err(error) => state.error = Some(error),
+            }
+            // Either way this Preview is spent: its destination now exists
+            // or its staging is recorded.
+            state.confirmed = false;
+            state.history = Some(found);
+            state.busy = false;
+            ctx.request_repaint();
+        });
+    } else if let Some((journal, action)) = act {
+        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = run(action, &journal);
+            let found = records(&parent, &bound);
+            let mut state = shared.lock().unwrap();
+            state.note = Some(result.unwrap_or_else(|error| error));
+            state.pending = None;
+            state.pending_confirmed = false;
+            state.applied = None;
+            state.reviewed = None;
+            state.history = Some(found);
+            state.busy = false;
+            ctx.request_repaint();
+        });
+    } else if refresh {
+        start_history(shared, &ctx, parent.to_owned(), bound.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests;

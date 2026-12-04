@@ -1,0 +1,408 @@
+use super::*;
+use archivefs_core::dreamcast_boot_evidence::ip_bin::product_crc16;
+use archivefs_core::dreamcast_extent_patch::ExtentCoordinates;
+use std::collections::BTreeMap;
+use std::fs;
+
+/// Every file under `root` with its bytes: "the original is unchanged".
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                out.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn saturn_system_id() -> Vec<u8> {
+    let mut bytes = vec![b' '; 0x100];
+    bytes[..16].copy_from_slice(b"SEGA SEGASATURN ");
+    bytes[0x10..0x20].copy_from_slice(b"SEGA ENTERPRISES");
+    bytes[0x20..0x2a].copy_from_slice(b"T-1234G   ");
+    bytes[0x2a..0x30].copy_from_slice(b"V1.000");
+    bytes[0x30..0x38].copy_from_slice(b"19960101");
+    bytes[0x38..0x40].copy_from_slice(b"CD-1/1  ");
+    bytes[0x40..0x4a].copy_from_slice(b"JTU       ");
+    bytes
+}
+
+/// An IPS patch that sets one byte and keeps the file's length.
+fn ips(source: &[u8], offset: usize, value: u8) -> Vec<u8> {
+    let mut patch = b"PATCH".to_vec();
+    patch.extend(&((source.len() - 1) as u32).to_be_bytes()[1..]);
+    patch.extend(1_u16.to_be_bytes());
+    patch.push(source[source.len() - 1]);
+    patch.extend(&(offset as u32).to_be_bytes()[1..]);
+    patch.extend(1_u16.to_be_bytes());
+    patch.push(value);
+    patch.extend(b"EOF");
+    patch
+}
+
+struct Saturn {
+    temp: tempfile::TempDir,
+    folder: PathBuf,
+    cue: PathBuf,
+    patch: PathBuf,
+}
+
+fn saturn() -> Saturn {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("library/Game (Japan)");
+    fs::create_dir_all(&folder).unwrap();
+    let cue = folder.join("game.cue");
+    fs::write(
+        &cue,
+        concat!(
+            "FILE \"data.bin\" BINARY\n TRACK 01 MODE1/2048\n INDEX 00 00:00:00\n INDEX 01 00:00:10\n",
+            "FILE \"audio.bin\" BINARY\n TRACK 02 AUDIO\n INDEX 01 00:00:00\n POSTGAP 00:00:02\n"
+        ),
+    )
+    .unwrap();
+    let mut data = vec![0x11; 2048 * 20];
+    data[2048 * 10..2048 * 10 + 256].copy_from_slice(&saturn_system_id());
+    fs::write(folder.join("data.bin"), &data).unwrap();
+    fs::write(folder.join("audio.bin"), vec![0x55; 2352 * 2]).unwrap();
+    fs::write(folder.join("notes.txt"), b"a small sidecar is allowed").unwrap();
+    let patch = temp.path().join("patches/fix.ips");
+    fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    fs::write(&patch, ips(&data, 30000, 0x33)).unwrap();
+    Saturn {
+        temp,
+        folder,
+        cue,
+        patch,
+    }
+}
+
+#[test]
+fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
+    let f = saturn();
+    let before = snapshot(&f.folder);
+    let patch_before = fs::read(&f.patch).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, 1).unwrap();
+    let library = f.temp.path().join("library");
+    assert_eq!(reviewed.destination, library.join("Game (Japan).patched"));
+    // Preview writes nothing at all.
+    assert!(!reviewed.destination.exists());
+    assert!(records(&library, &f.folder).0.is_empty());
+    assert!(
+        reviewed
+            .lines
+            .iter()
+            .any(|line| line.contains("cannot prove it was made for this exact disc")),
+        "an IPS patch must be shown as unproven"
+    );
+
+    let applied = apply(&reviewed).unwrap();
+    assert_eq!(applied.destination, reviewed.destination);
+    let patched = fs::read(applied.destination.join("data.bin")).unwrap();
+    assert_eq!(patched[30000], 0x33);
+    assert_eq!(patched.len(), 2048 * 20);
+    assert_eq!(
+        fs::read(applied.destination.join("audio.bin")).unwrap(),
+        vec![0x55; 2352 * 2]
+    );
+    assert_eq!(
+        fs::read(applied.destination.join("game.cue")).unwrap(),
+        fs::read(&f.cue).unwrap()
+    );
+    assert_eq!(snapshot(&f.folder), before, "original set unchanged");
+    assert_eq!(fs::read(&f.patch).unwrap(), patch_before);
+
+    // History: exactly this game's operation, Published.
+    let (found, unreadable) = records(&library, &f.folder);
+    assert_eq!(unreadable, 0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].journal, applied.journal);
+    assert_eq!(found[0].state, Ok(TreePatchState::Published));
+    assert!(
+        records(&library, &library.join("Another Game"))
+            .0
+            .is_empty()
+    );
+
+    // The same Preview cannot publish twice.
+    assert!(apply(&reviewed).is_err());
+    assert_eq!(
+        snapshot(&applied.destination)[&applied.destination.join("data.bin")][30000],
+        0x33
+    );
+
+    // Undo: out of the library, bytes kept, original still unchanged.
+    run(Action::Undo, &applied.journal).unwrap();
+    assert!(!applied.destination.exists());
+    let (found, _) = records(&library, &f.folder);
+    assert_eq!(found[0].state, Ok(TreePatchState::Staged));
+    assert_eq!(
+        fs::read(found[0].staging.join("data.bin")).unwrap()[30000],
+        0x33
+    );
+    assert_eq!(snapshot(&f.folder), before);
+    // A second Undo changes nothing and says so.
+    assert!(
+        run(Action::Undo, &applied.journal)
+            .unwrap_err()
+            .starts_with("Nothing was changed.")
+    );
+    // Publish again from History.
+    run(Action::Publish, &applied.journal).unwrap();
+    assert_eq!(
+        fs::read(applied.destination.join("data.bin")).unwrap()[30000],
+        0x33
+    );
+    assert_eq!(snapshot(&f.folder), before);
+}
+
+#[test]
+fn saturn_review_refuses_wrong_disc_shared_folder_ssp_and_stale_preview() {
+    let f = saturn();
+    let before = snapshot(f.temp.path());
+    // The person says the patch is for another disc.
+    let wrong = saturn::review(&f.cue, &f.patch, 2).err().unwrap();
+    assert!(wrong.contains("disc 1 by its own header"), "{wrong}");
+    // SSP packages are refused by Core.
+    let ssp = f.temp.path().join("patches/fix.ssp");
+    fs::copy(&f.patch, &ssp).unwrap();
+    assert!(saturn::review(&f.cue, &ssp, 1).is_err());
+    fs::remove_file(&ssp).unwrap();
+    assert_eq!(snapshot(f.temp.path()), before, "refusals write nothing");
+
+    // A changed patch after Preview: Apply refuses, nothing is published.
+    let reviewed = saturn::review(&f.cue, &f.patch, 1).unwrap();
+    let original = snapshot(&f.folder);
+    let mut other = fs::read(&f.patch).unwrap();
+    let last = other.len() - 4;
+    other[last] ^= 0x01;
+    fs::write(&f.patch, other).unwrap();
+    let stale = apply(&reviewed).unwrap_err();
+    assert!(stale.starts_with("Nothing was published"), "{stale}");
+    assert!(!reviewed.destination.exists());
+    assert_eq!(snapshot(&f.folder), original);
+
+    // Another disc in the same folder: the whole-folder copy is refused.
+    fs::write(f.folder.join("other game.cue"), b"FILE \"x.bin\" BINARY\n").unwrap();
+    let shared = saturn::review(&f.cue, &f.patch, 1).err().unwrap();
+    assert!(shared.contains("folder of their own"), "{shared}");
+}
+
+#[test]
+fn an_existing_patched_folder_is_never_reused_or_replaced() {
+    let f = saturn();
+    let library = f.temp.path().join("library");
+    fs::create_dir(library.join("Game (Japan).patched")).unwrap();
+    fs::write(library.join("Game (Japan).patched/keep.txt"), b"mine").unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, 1).unwrap();
+    assert_eq!(reviewed.destination, library.join("Game (Japan).patched-2"));
+    apply(&reviewed).unwrap();
+    assert_eq!(
+        fs::read(library.join("Game (Japan).patched/keep.txt")).unwrap(),
+        b"mine"
+    );
+}
+
+fn both32(b: &mut [u8], n: u32) {
+    b[..4].copy_from_slice(&n.to_le_bytes());
+    b[4..8].copy_from_slice(&n.to_be_bytes());
+}
+fn both16(b: &mut [u8], n: u16) {
+    b[..2].copy_from_slice(&n.to_le_bytes());
+    b[2..4].copy_from_slice(&n.to_be_bytes());
+}
+fn iso_record(name: &[u8], lba: u32, size: u32, dir: bool) -> Vec<u8> {
+    let n = (33 + name.len() + 1) & !1;
+    let mut b = vec![0; n];
+    b[0] = n as u8;
+    both32(&mut b[2..10], lba);
+    both32(&mut b[10..18], size);
+    b[25] = if dir { 2 } else { 0 };
+    both16(&mut b[28..32], 1);
+    b[32] = name.len() as u8;
+    b[33..33 + name.len()].copy_from_slice(name);
+    b
+}
+/// A minimal cooked GD-ROM data track: IP.BIN, one ISO9660 volume, two files.
+fn gd_data_track() -> Vec<u8> {
+    let bias = 45000;
+    let mut b = vec![0; 32 * 2048];
+    b[..256].fill(b' ');
+    b[..16].copy_from_slice(b"SEGA SEGAKATANA ");
+    b[16..32].copy_from_slice(b"SEGA ENTERPRISES");
+    b[32..48].copy_from_slice(b"0000 GD-ROM1/1  ");
+    b[48] = b'J';
+    b[56..64].copy_from_slice(b"0000000 ");
+    b[64..74].copy_from_slice(b"T-1234M   ");
+    b[74..80].copy_from_slice(b"V1.000");
+    b[80..88].copy_from_slice(b"20000101");
+    b[96..108].copy_from_slice(b"1ST_READ.BIN");
+    b[128..138].copy_from_slice(b"TEST TITLE");
+    let crc = format!("{:04X}", product_crc16(&b[64..80]));
+    b[32..36].copy_from_slice(crc.as_bytes());
+    let p = &mut b[16 * 2048..17 * 2048];
+    p[0] = 1;
+    p[1..6].copy_from_slice(b"CD001");
+    p[6] = 1;
+    both32(&mut p[80..88], bias + 32);
+    both16(&mut p[120..124], 1);
+    both16(&mut p[124..128], 1);
+    both16(&mut p[128..132], 2048);
+    both32(&mut p[132..140], 10);
+    p[140..144].copy_from_slice(&(bias + 18).to_le_bytes());
+    p[148..152].copy_from_slice(&(bias + 19).to_be_bytes());
+    p[156..190].copy_from_slice(&iso_record(&[0], bias + 20, 2048, true));
+    let t = &mut b[17 * 2048..18 * 2048];
+    t[0] = 255;
+    t[1..6].copy_from_slice(b"CD001");
+    t[6] = 1;
+    for (block, be) in [(18, false), (19, true)] {
+        let t = &mut b[block * 2048..block * 2048 + 10];
+        t[0] = 1;
+        let lba = bias + 20;
+        t[2..6].copy_from_slice(&if be {
+            lba.to_be_bytes()
+        } else {
+            lba.to_le_bytes()
+        });
+        t[6..8].copy_from_slice(&if be {
+            1u16.to_be_bytes()
+        } else {
+            1u16.to_le_bytes()
+        });
+    }
+    let mut cursor = 20 * 2048;
+    for r in [
+        iso_record(&[0], bias + 20, 2048, true),
+        iso_record(&[1], bias + 20, 2048, true),
+        iso_record(b"1ST_READ.BIN;1", bias + 21, 3000, false),
+        iso_record(b"KEEP.DAT;1", bias + 23, 16, false),
+    ] {
+        b[cursor..cursor + r.len()].copy_from_slice(&r);
+        cursor += r.len();
+    }
+    b[21 * 2048..21 * 2048 + 3000].fill(0x41);
+    b[23 * 2048..23 * 2048 + 16].fill(0x5a);
+    b
+}
+
+struct Gdi {
+    temp: tempfile::TempDir,
+    folder: PathBuf,
+    descriptor: PathBuf,
+    replacement: PathBuf,
+}
+fn gdi_set() -> Gdi {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("library/Disc");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("track01.bin"), vec![0x11; 2 * 2048]).unwrap();
+    fs::write(folder.join("track02.raw"), vec![0x77; 3 * 2352]).unwrap();
+    fs::write(folder.join("track03.bin"), gd_data_track()).unwrap();
+    let descriptor = folder.join("disc.gdi");
+    fs::write(
+        &descriptor,
+        "3\n1 0 4 2048 track01.bin 0\n2 450 0 2352 track02.raw 0\n3 45000 4 2048 track03.bin 0\n",
+    )
+    .unwrap();
+    let replacement = temp.path().join("new/1ST_READ.BIN");
+    fs::create_dir_all(replacement.parent().unwrap()).unwrap();
+    fs::write(&replacement, vec![0x42; 3000]).unwrap();
+    Gdi {
+        temp,
+        folder,
+        descriptor,
+        replacement,
+    }
+}
+
+#[test]
+fn gdi_file_replacement_makes_a_new_copy_and_undo_leaves_the_original_alone() {
+    let f = gdi_set();
+    let before = snapshot(&f.folder);
+    let library = f.temp.path().join("library");
+    let source = gdi::inspect(&f.descriptor, ExtentCoordinates::DiscLba).unwrap();
+    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    assert_eq!(reviewed.destination, library.join("Disc.patched"));
+    assert!(!reviewed.destination.exists());
+
+    let applied = apply(&reviewed).unwrap();
+    let old = fs::read(f.folder.join("track03.bin")).unwrap();
+    let new = fs::read(applied.destination.join("track03.bin")).unwrap();
+    assert_eq!(new[21 * 2048..21 * 2048 + 3000], vec![0x42; 3000][..]);
+    assert_eq!(new[..21 * 2048], old[..21 * 2048]);
+    assert_eq!(new[21 * 2048 + 3000..], old[21 * 2048 + 3000..]);
+    assert_eq!(
+        fs::read(applied.destination.join("track02.raw")).unwrap(),
+        vec![0x77; 3 * 2352]
+    );
+    assert_eq!(snapshot(&f.folder), before, "original GDI set unchanged");
+
+    let (found, _) = records(&library, &f.descriptor);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].state, Ok(TreePatchState::Published));
+    run(Action::Undo, &applied.journal).unwrap();
+    assert!(!applied.destination.exists());
+    assert_eq!(
+        records(&library, &f.descriptor).0[0].state,
+        Ok(TreePatchState::Staged)
+    );
+    assert_eq!(snapshot(&f.folder), before);
+}
+
+#[test]
+fn gdi_review_refuses_wrong_length_unknown_file_wrong_coordinates_and_stale_source() {
+    let f = gdi_set();
+    let before = snapshot(f.temp.path());
+    assert!(gdi::inspect(&f.descriptor, ExtentCoordinates::TrackRelativeLba).is_err());
+    let source = gdi::inspect(&f.descriptor, ExtentCoordinates::DiscLba).unwrap();
+    assert!(gdi::review(&source, "MISSING.BIN", &f.replacement).is_err());
+    // KEEP.DAT is 16 bytes; the replacement is 3000.
+    let length = gdi::review(&source, "KEEP.DAT", &f.replacement)
+        .err()
+        .unwrap();
+    assert!(length.contains("same byte length"), "{length}");
+    assert_eq!(snapshot(f.temp.path()), before, "refusals write nothing");
+
+    // The disc changes after Preview: Apply refuses and publishes nothing.
+    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    fs::write(f.folder.join("track02.raw"), vec![0x78; 3 * 2352]).unwrap();
+    let stale = apply(&reviewed).unwrap_err();
+    assert!(stale.starts_with("Nothing was published"), "{stale}");
+    assert!(!reviewed.destination.exists());
+}
+
+/// The panel offers nothing to apply until Core has reviewed a Preview, and
+/// Apply stays disabled until the person confirms it.
+#[test]
+fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
+    let f = saturn();
+    let shared = Shared::default();
+    let library = f.temp.path().join("library");
+    let render = |shared: &Shared| {
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_workflow(ui, shared, "I confirm", &library, &f.folder);
+            });
+        });
+        format!("{:?}", output.shapes)
+    };
+    let empty = render(&shared);
+    assert!(!empty.contains("Create patched copy"));
+    assert!(empty.contains("Patched copies of this disc"));
+    shared.lock().unwrap().reviewed = Some(saturn::review(&f.cue, &f.patch, 1).unwrap());
+    let preview = render(&shared);
+    assert!(preview.contains("Original modified: NO"));
+    assert!(preview.contains("Create patched copy"));
+    assert!(!shared.lock().unwrap().confirmed);
+    assert!(!library.join("Game (Japan).patched").exists());
+    // Changing an input throws the Preview away.
+    shared.lock().unwrap().clear_review();
+    assert!(!render(&shared).contains("Create patched copy"));
+}

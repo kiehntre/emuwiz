@@ -436,6 +436,36 @@ pub fn inspect(journal: &Path) -> io::Result<TreePatchState> {
     state(&receipt)
 }
 
+/// What one tree journal records, for a History view. Read-only.
+#[derive(Clone, Debug)]
+pub struct TreePatchRecord {
+    pub destination: PathBuf,
+    pub staging: PathBuf,
+    /// Every bound source/patch input, in review order.
+    pub inputs: Vec<PathBuf>,
+    /// The verified location of the complete tree, or why neither location
+    /// holds it (changed, incomplete or conflicting). Never a guess.
+    pub state: Result<TreePatchState, String>,
+}
+
+/// Reads a journal's bound paths and the tree's verified state. Nothing is
+/// written; a journal that fails the same safety checks as `publish`/`undo`
+/// is an error, not a record.
+pub fn describe(journal: &Path) -> io::Result<TreePatchRecord> {
+    let (_lease, receipt) = load(journal)?;
+    Ok(TreePatchRecord {
+        state: state(&receipt).map_err(|error| error.to_string()),
+        destination: receipt.plan.destination.clone(),
+        staging: receipt.staging.clone(),
+        inputs: receipt
+            .plan
+            .inputs
+            .iter()
+            .map(|input| input.path.clone())
+            .collect(),
+    })
+}
+
 /// Resume is the same operation as initial publication. Source/patch bindings
 /// and the entire verified tree are rechecked. Existing destinations always
 /// refuse, including empty directories and dangling symlinks.
