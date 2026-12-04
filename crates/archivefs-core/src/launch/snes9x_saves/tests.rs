@@ -21,6 +21,7 @@ impl Fixture {
         let roots = Snes9xSaveRoots {
             data_dir: root.join("data"),
             user_config_home: Some(root.join("user-config")),
+            backup_settings: root.join("emuwiz-config/save-backups.json"),
             home: Some(root.join("home")),
         };
         Self {
@@ -1331,6 +1332,168 @@ fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
     assert_eq!(fs::read(&inside).unwrap(), b"v1", "nothing written");
     assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
     assert_eq!(fs::read(&elsewhere).unwrap(), b"clock");
+}
+
+/// Keeps EmuWiz's current battery save as a save-choice snapshot.
+fn kept_save_choice(f: &Fixture, beside: &Path, inside: &Path) -> PathBuf {
+    let pair = Pair {
+        name: "Game (USA).srm".into(),
+        outside: beside.to_path_buf(),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    let made = keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f), None).unwrap();
+    prune_save_choices(
+        &f.roots,
+        &f.roots.data_dir.join("snapshots"),
+        std::slice::from_ref(&made),
+    );
+    made.storage_path
+}
+
+/// Overwrites the kept save inside a snapshot, so it no longer verifies.
+fn damage(snapshot: &Path, kept: &[u8]) {
+    let file = walk(snapshot)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap() == kept)
+        .unwrap();
+    fs::write(file, b"damaged").unwrap();
+}
+
+#[test]
+fn a_kept_save_that_no_longer_verifies_is_not_offered() {
+    use crate::save_library::pre_cheat::{CataloguedGame, backups_for_catalogued_game};
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let snapshot = kept_save_choice(&f, &beside, &inside);
+    let game = CataloguedGame {
+        content: f.rom.clone(),
+        platform: Some("SNES".into()),
+        verified_sha256: Some("snes:abc".into()),
+    };
+    let listed = || backups_for_catalogued_game(&f.roots.data_dir.join("snapshots"), &game);
+    assert_eq!(listed().len(), 1, "a whole one is offered");
+    damage(&snapshot, b"v1");
+    assert!(listed().is_empty(), "a damaged one is never offered");
+    assert!(snapshot.exists(), "nor removed");
+}
+
+#[test]
+fn only_the_newest_save_choice_backups_of_a_game_are_kept_as_the_person_chose() {
+    use crate::save_snapshots::destination::{self, DEFAULT_SAVE_CHOICE_KEEP};
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let whole = || {
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .into_iter()
+            .filter(|s| crate::save_snapshots::verify_snapshot(s).is_ok())
+            .count()
+    };
+    let damaged = kept_save_choice(&f, &beside, &inside);
+    damage(&damaged, b"v1");
+    // One a restore used: its receipt names it.
+    fs::write(&inside, b"restored one").unwrap();
+    let restored = kept_save_choice(&f, &beside, &inside);
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let id = restored.file_name().unwrap().to_str().unwrap();
+    fs::write(
+        receipts.join("t1.json"),
+        format!(r#"{{"snapshot_id": "{id}"}}"#),
+    )
+    .unwrap();
+    let mut newest = restored.clone();
+    for n in 0..DEFAULT_SAVE_CHOICE_KEEP + 2 {
+        fs::write(&inside, format!("v{n}")).unwrap();
+        newest = kept_save_choice(&f, &beside, &inside);
+    }
+    assert_eq!(
+        whole(),
+        DEFAULT_SAVE_CHOICE_KEEP + 1,
+        "the newest 10, and the one a restore used"
+    );
+    assert!(newest.exists(), "the one just made stays");
+    assert!(restored.exists(), "one a restore used stays");
+    assert!(damaged.exists(), "a damaged one is left alone");
+
+    // Unlimited: nothing more is removed.
+    let unlimited = destination::Settings {
+        save_choice_keep: None,
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &unlimited).unwrap();
+    for n in 0..3 {
+        fs::write(&inside, format!("more {n}")).unwrap();
+        kept_save_choice(&f, &beside, &inside);
+    }
+    assert_eq!(whole(), DEFAULT_SAVE_CHOICE_KEEP + 4);
+}
+
+#[test]
+fn a_save_and_its_clock_are_one_restore_point_kept_or_removed_together() {
+    use crate::save_snapshots::destination;
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let two = destination::Settings {
+        save_choice_keep: Some(2),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &two).unwrap();
+    let clock = inside.with_extension("rtc");
+    let pair = |inside: &Path| Pair {
+        name: inside.file_name().unwrap().to_os_string(),
+        outside: beside.with_extension(inside.extension().unwrap()),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    // One save choice: the battery save, then its clock, then one pruning.
+    let choice = |n: usize| {
+        fs::write(&inside, format!("save {n}")).unwrap();
+        fs::write(&clock, format!("clock {n}")).unwrap();
+        let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f), None).unwrap();
+        let kept_clock = keep_a_copy(
+            &pair(&clock),
+            "snes:abc",
+            &f.roots,
+            &closed(&f),
+            Some(&save),
+        )
+        .unwrap();
+        let made = [save.clone(), kept_clock.clone()];
+        prune_save_choices(&f.roots, &f.roots.data_dir.join("snapshots"), &made);
+        (save.storage_path, kept_clock.storage_path)
+    };
+    let first = choice(1);
+    let second = choice(2);
+    let third = choice(3);
+    let left = list_snapshots(&f.roots.data_dir.join("snapshots")).snapshots;
+    assert_eq!(
+        left.len(),
+        4,
+        "two restore points, each a save and its clock"
+    );
+    assert!(!first.0.exists() && !first.1.exists(), "removed together");
+    for kept in [second, third] {
+        assert!(kept.0.exists() && kept.1.exists(), "kept together");
+    }
+
+    // Retention 1: the current choice is the one restore point, whole.
+    let one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &one).unwrap();
+    let fourth = choice(4);
+    assert!(fourth.0.exists() && fourth.1.exists());
+    assert_eq!(
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .len(),
+        2
+    );
 }
 
 #[test]
