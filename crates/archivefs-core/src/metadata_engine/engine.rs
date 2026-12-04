@@ -187,11 +187,15 @@ impl<'a> Scraper<'a> {
         queue_state: &DownloadQueueState,
         ask_again: bool,
     ) -> (Vec<MetadataField>, Vec<AssetKind>) {
+        // A disabled provider's stored record is not shown, so what it
+        // supplied still counts as missing and the next provider is asked.
         let used = || {
             record
                 .providers
                 .iter()
-                .filter(|(_, provider_record)| provider_record.state.is_used())
+                .filter(|(provider, provider_record)| {
+                    provider_record.state.is_used() && !self.policy.disabled.contains(*provider)
+                })
         };
         let fields = request
             .want_fields
@@ -583,6 +587,23 @@ impl<'a> Scraper<'a> {
                     have += 1;
                     continue;
                 }
+                // The provider asked for a pause (here or in a lookup):
+                // nothing more is requested from it until then.
+                let paused_until = self
+                    .paused_until
+                    .borrow()
+                    .get(&provider)
+                    .copied()
+                    .filter(|until| *until > now_unix_seconds);
+                if let Some(until) = paused_until {
+                    if self.queue.is_some()
+                        && queue_state.enqueue_not_before(&record.key, provider, reference, until)
+                    {
+                        queued += 1;
+                        have += 1;
+                    }
+                    continue;
+                }
                 let Some(downloader) = self.downloader else {
                     if self.queue.is_some() && queue_state.enqueue(&record.key, provider, reference)
                     {
@@ -605,6 +626,26 @@ impl<'a> Scraper<'a> {
                             error.detail(),
                             now_unix_seconds,
                         );
+                    }
+                    Err(DownloadError::RateLimited {
+                        retry_after_seconds,
+                    }) => {
+                        // Keep the provider's own wait, pause it for the
+                        // rest of this run, and queue the picture for then.
+                        let until =
+                            now_unix_seconds + retry_after_seconds.unwrap_or(DEFAULT_PAUSE_SECONDS);
+                        self.paused_until.borrow_mut().insert(provider, until);
+                        if self.queue.is_some()
+                            && queue_state.enqueue_not_before(
+                                &record.key,
+                                provider,
+                                reference,
+                                until,
+                            )
+                        {
+                            queued += 1;
+                            have += 1;
+                        }
                     }
                     Err(_) => {
                         // Temporary: keep it for a later run, and do not

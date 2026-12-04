@@ -132,15 +132,33 @@ impl GameRecord {
     ///   game changes nothing;
     /// - an accepted record is never replaced by a mere suggestion.
     ///
+    /// A new answer for the same provider game keeps the artwork references
+    /// of kinds it does not mention.
+    ///
     /// Returns whether the new answer was stored with its own state.
-    pub fn put_provider_record(&mut self, provider: Provider, record: ProviderRecord) -> bool {
+    pub fn put_provider_record(&mut self, provider: Provider, mut record: ProviderRecord) -> bool {
         if let Some(current) = self.providers.get_mut(&provider) {
             let incoming_is_suggestion = matches!(record.state, RecordState::Suggested { .. });
+            let same_game = current.provider_game_id.is_some()
+                && current.provider_game_id == record.provider_game_id;
+            if same_game {
+                // A provider may be asked for only what is still missing, so
+                // its answer can leave out kinds of artwork it gave before.
+                // Those references are kept: an answer about the logo says
+                // nothing about the cover.
+                let answered: BTreeSet<AssetKind> =
+                    record.assets.iter().map(|asset| asset.kind).collect();
+                record.assets.extend(
+                    current
+                        .assets
+                        .iter()
+                        .filter(|asset| !answered.contains(&asset.kind))
+                        .cloned(),
+                );
+            }
             match &current.state {
                 RecordState::Confirmed { .. } | RecordState::Dismissed { .. } => {
-                    if current.provider_game_id.is_some()
-                        && current.provider_game_id == record.provider_game_id
-                    {
+                    if same_game {
                         current.title = record.title;
                         current.fetched_at_unix_seconds = record.fetched_at_unix_seconds;
                         current.fields = record.fields;

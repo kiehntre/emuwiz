@@ -593,6 +593,22 @@ impl DownloadQueueState {
         true
     }
 
+    /// [`Self::enqueue`], not to be tried before `not_before_unix_seconds`
+    /// (the provider asked for a pause).
+    pub fn enqueue_not_before(
+        &mut self,
+        key: &GameKey,
+        provider: Provider,
+        reference: &AssetReference,
+        not_before_unix_seconds: u64,
+    ) -> bool {
+        let added = self.enqueue(key, provider, reference);
+        if added && let Some(pending) = self.pending.last_mut() {
+            pending.not_before_unix_seconds = not_before_unix_seconds;
+        }
+        added
+    }
+
     pub fn remember_failure(
         &mut self,
         key: &GameKey,

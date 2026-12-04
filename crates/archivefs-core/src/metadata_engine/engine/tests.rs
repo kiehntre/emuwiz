@@ -1272,3 +1272,186 @@ fn a_dismissed_by_id_result_is_never_asked_for_by_that_id_again() {
             .is_empty()
     );
 }
+
+/// Codex thread 1: what a disabled provider supplied is not shown, so it
+/// must still count as missing and the next provider must be asked.
+#[test]
+fn what_a_disabled_provider_supplied_still_counts_as_missing() {
+    let mut fixture = Fixture::new(&["thegamesdb", "romm"]);
+    let first = Fake::new(Provider::TheGamesDb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![candidate(
+            MatchBasis::Hash,
+            "Super Mario World",
+            &[(MetadataField::Genre, "tgdb genre")],
+        )])
+    });
+    let second = Fake::new(Provider::Romm, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![candidate(
+            MatchBasis::LinkedLibraryRecord,
+            "Super Mario World",
+            &[(MetadataField::Genre, "romm genre")],
+        )])
+    });
+    let evidence = game("/games/smw.sfc");
+    let request = fields_only(GENRE);
+    let known = KnownFacts::default();
+    let report = fixture
+        .scraper(vec![&first, &second])
+        .scrape_game(&evidence, &known, &request, 100, None)
+        .unwrap();
+    assert!(report.missing_fields.is_empty());
+    assert_eq!((first.calls(), second.calls()), (1, 0));
+
+    fixture.policy.disabled.insert(Provider::TheGamesDb);
+    assert!(fixture.resolved(&evidence).fields.is_empty());
+    let report = fixture
+        .scraper(vec![&first, &second])
+        .scrape_game(&evidence, &known, &request, 200, None)
+        .unwrap();
+    assert_eq!(
+        (first.calls(), second.calls()),
+        (1, 1),
+        "the next provider is asked; the disabled one is not"
+    );
+    assert!(report.missing_fields.is_empty());
+    assert_eq!(
+        fixture.resolved(&evidence).fields[&MetadataField::Genre].value,
+        "romm genre"
+    );
+}
+
+/// Codex thread 2: a provider asked only for the logo answers only about the
+/// logo; the cover it gave before must survive.
+#[test]
+fn a_refresh_for_one_kind_of_artwork_keeps_the_other_kinds() {
+    let server = TestServer::start(|_| Response::ok(test_png(64)));
+    let mut fixture = Fixture::new(&["steamgriddb"]);
+    let origin = server.origin.clone();
+    // Like SteamGridDB: answers only for the kinds it is asked for.
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, move |query| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            provider_game_id: Some("5".to_string()),
+            assets: query
+                .want_assets
+                .iter()
+                .map(|kind| AssetReference {
+                    kind: *kind,
+                    url: format!("{origin}/{}.png", kind.slug()),
+                })
+                .collect(),
+            ..candidate(MatchBasis::ProviderIdFromHash, "Super Mario World", &[])
+        }])
+    });
+    let evidence = game("/games/smw.sfc");
+    let known = KnownFacts::default();
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let wanting = |kinds: &[AssetKind]| ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: kinds.to_vec(),
+    };
+    fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), None)
+        .scrape_game(&evidence, &known, &wanting(COVER), 100, None)
+        .unwrap();
+    let cover = fixture.resolved(&evidence).artwork[&AssetKind::CoverFront]
+        .path
+        .clone();
+
+    fixture.policy.mode = ScrapeMode::Refresh;
+    let report = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), None)
+        .scrape_game(&evidence, &known, &wanting(COVER_LOGO), 200, None)
+        .unwrap();
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(report.downloaded, 1, "only the logo is fetched");
+    let record = fixture.store.load(&evidence.key).unwrap();
+    let kinds: BTreeSet<AssetKind> = record.providers[&Provider::SteamGridDb]
+        .assets
+        .iter()
+        .map(|asset| asset.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([AssetKind::CoverFront, AssetKind::Logo])
+    );
+    let resolved = fixture.resolved(&evidence);
+    assert_eq!(resolved.artwork[&AssetKind::CoverFront].path, cover);
+    assert!(resolved.artwork.contains_key(&AssetKind::Logo));
+    assert!(report.missing_assets.is_empty());
+}
+
+/// Codex thread 3: a rate limit met while downloading a picture keeps the
+/// provider's wait and pauses the provider for the rest of a bulk run.
+#[test]
+fn a_rate_limited_download_pauses_the_provider_for_the_rest_of_the_run() {
+    let server = TestServer::start(|_| {
+        let mut response = Response::status(429);
+        response
+            .headers
+            .push(("Retry-After".to_string(), "120".to_string()));
+        response
+    });
+    let fixture = Fixture::new(&["steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER, move |_| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            assets: vec![AssetReference {
+                kind: AssetKind::CoverFront,
+                url: format!("{origin}/cover.png"),
+            }],
+            ..candidate(MatchBasis::ProviderIdFromHash, "Any", &[])
+        }])
+    });
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let queue = DownloadQueue::new(fixture.root.path());
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), Some(&queue));
+    let items: Vec<BulkItem> = (0..3)
+        .map(|index| BulkItem {
+            evidence: game(&format!("/games/{index}.sfc")),
+            known: KnownFacts::default(),
+        })
+        .collect();
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let state = scraper
+        .run_bulk(
+            &items,
+            &request,
+            &bulk_job_path(fixture.root.path()),
+            &|| 1_000,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(state.finished);
+    assert_eq!(server.paths().len(), 1, "one refused download, then none");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the paused provider is not asked again"
+    );
+    assert_eq!(state.queued, 1);
+    let pending = queue.load().unwrap().pending;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].not_before_unix_seconds, 1_120,
+        "the provider's own wait is kept"
+    );
+
+    // A stored record of the paused provider is queued, not requested.
+    let report = scraper
+        .scrape_game(&items[0].evidence, &items[0].known, &request, 1_010, None)
+        .unwrap();
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(server.paths().len(), 1);
+}
