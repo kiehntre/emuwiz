@@ -1136,6 +1136,36 @@ fn source_requires_dat_identity_stale_mark(
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
+/// Marks the saved identity and set-audit results checked against
+/// `source_id` stale unless they were checked against `current_revision`:
+/// what a person's own Update does after a catalogue changes.
+fn mark_dat_source_stale(
+    database_path: &std::path::Path,
+    source_id: &str,
+    current_revision: Option<&str>,
+) -> archivefs_core::Result<()> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)?;
+    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
+    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    Ok(())
+}
+
+/// After an update of managed source `source_id` (manual or automatic):
+/// when it installed a new revision, the results saved against the old one
+/// are marked stale, exactly as the DAT page does.
+pub(crate) fn mark_stale_after_managed_update(
+    database_path: &std::path::Path,
+    source_id: &ManagedDatSourceId,
+    result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
+) -> archivefs_core::Result<()> {
+    match managed_update_stale_mark_target(source_id, result) {
+        Some((dat_source_id, revision)) => {
+            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
+        }
+        None => Ok(()),
+    }
+}
+
 fn managed_update_stale_mark_target(
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
@@ -6207,16 +6237,7 @@ impl DatSourcesPageState {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        let result =
-            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
-                database.mark_library_dat_identity_stale_for_source_revision(
-                    source_id,
-                    current_revision,
-                )?;
-                database.mark_dat_set_results_stale(source_id, current_revision)?;
-                Ok(())
-            });
-        if let Err(error) = result {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));

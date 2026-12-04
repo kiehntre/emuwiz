@@ -3351,28 +3351,39 @@ pub fn automatic_update_due(
 /// revision (or not installed yet), each through [`check_managed_dat_update`]
 /// and [`update_managed_dat`]: the same verified, content-addressed download
 /// that keeps the previous snapshot for rollback. Sources that are not due,
-/// manual, disabled or local-import only are left alone.
+/// manual, disabled or local-import only are left alone (their state is not
+/// even read). Each source has its own result: one that fails (an unreadable
+/// state file, say) never discards what the others already installed.
 pub fn run_due_automatic_updates(
     sources: &crate::dat::managed_sources::ManagedDatSources,
     options: &ManagedDatUpdateOptions,
     transport: &dyn ManagedDatTransport,
-) -> Result<Vec<(ManagedDatSourceId, ManagedDatUpdateOutcome)>> {
+) -> Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome>)>> {
     let mut outcomes = Vec::new();
     for descriptor in sources.descriptors()? {
-        let state = load_optional_managed_dat_state(&options.managed_root, &descriptor)?;
-        if !automatic_update_due(&descriptor, state.as_ref(), options.now_unix_seconds) {
+        if descriptor.update_policy() != ManagedDatUpdatePolicy::Automatic
+            || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+        {
             continue;
         }
-        let outcome = match state {
-            None => update_managed_dat(&descriptor, options, transport)?,
-            Some(_) => match check_managed_dat_update(&descriptor, options, transport)? {
-                ManagedDatUpdateOutcome::UpdateAvailable { .. } => {
-                    update_managed_dat(&descriptor, options, transport)?
-                }
-                other => other,
-            },
-        };
-        outcomes.push((descriptor.source_id().clone(), outcome));
+        let outcome = (|| {
+            let state = load_optional_managed_dat_state(&options.managed_root, &descriptor)?;
+            if !automatic_update_due(&descriptor, state.as_ref(), options.now_unix_seconds) {
+                return Ok(None);
+            }
+            Ok(Some(match state {
+                None => update_managed_dat(&descriptor, options, transport)?,
+                Some(_) => match check_managed_dat_update(&descriptor, options, transport)? {
+                    ManagedDatUpdateOutcome::UpdateAvailable { .. } => {
+                        update_managed_dat(&descriptor, options, transport)?
+                    }
+                    other => other,
+                },
+            }))
+        })();
+        if let Some(outcome) = outcome.transpose() {
+            outcomes.push((descriptor.source_id().clone(), outcome));
+        }
     }
     Ok(outcomes)
 }
@@ -5647,7 +5658,7 @@ kind = "file"
         let outcomes = run_due_automatic_updates(&sources, &options, &transport).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert!(
-            matches!(outcomes[0].1, ManagedDatUpdateOutcome::Updated { .. }),
+            matches!(outcomes[0].1, Ok(ManagedDatUpdateOutcome::Updated { .. })),
             "{outcomes:?}"
         );
         let descriptor = redump_descriptor(system);
@@ -5672,6 +5683,57 @@ kind = "file"
             Some(&state),
             at + AUTOMATIC_UPDATE_INTERVAL_SECONDS
         ));
+    }
+
+    /// A source whose state file is broken gets its own error; the source
+    /// installed in the same run keeps its outcome, and a manual source's
+    /// broken state is never even read.
+    #[test]
+    fn one_broken_source_never_discards_another_sources_update() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = crate::dat::managed_sources::ManagedDatSources::new();
+        let good = RedumpBiosSystem::PlayStation;
+        sources
+            .add_redump_bios(good, ManagedDatUpdatePolicy::Automatic)
+            .unwrap();
+        sources
+            .add_redump_bios(RedumpBiosSystem::Xbox, ManagedDatUpdatePolicy::Automatic)
+            .unwrap();
+        sources
+            .add_redump_bios(
+                RedumpBiosSystem::PlayStation2,
+                ManagedDatUpdatePolicy::Manual,
+            )
+            .unwrap();
+        for broken in [RedumpBiosSystem::Xbox, RedumpBiosSystem::PlayStation2] {
+            let path =
+                managed_dat_state_path(root.path(), redump_descriptor(broken).source_id()).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"{ not json").unwrap();
+        }
+        let body = redump_bios_dat(good, "BIOS", &redump_bios_bytes("a"));
+        let transport = redump_bios_transport(good, FakeReply::ok(body));
+        let outcomes = run_due_automatic_updates(
+            &sources,
+            &update_options(root.path().to_path_buf()),
+            &transport,
+        )
+        .unwrap();
+
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        let of = |system| {
+            let id = redump_descriptor(system).source_id().clone();
+            outcomes
+                .iter()
+                .find(|(source, _)| *source == id)
+                .map(|(_, r)| r)
+        };
+        assert!(matches!(
+            of(good),
+            Some(Ok(ManagedDatUpdateOutcome::Updated { .. }))
+        ));
+        assert!(matches!(of(RedumpBiosSystem::Xbox), Some(Err(_))));
+        assert!(of(RedumpBiosSystem::PlayStation2).is_none());
     }
 
     /// FBNeo is imported from a local file: it is never automatic.

@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[path = "dat_auto_update_tests.rs"]
 mod tests;
 
-type Outcomes = Result<Vec<(ManagedDatSourceId, ManagedDatUpdateOutcome)>, String>;
+/// Each source's own result (a source can also appear a second time with
+/// the error of a follow-up step, such as marking old results stale).
+type Outcomes = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -37,6 +39,13 @@ pub(super) fn summary(outcomes: &Outcomes) -> (String, Option<String>, bool) {
     };
     let (mut updated, mut current, mut problems) = (0usize, 0usize, Vec::new());
     for (source, outcome) in outcomes {
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                problems.push(format!("{source}: {error}"));
+                continue;
+            }
+        };
         match outcome {
             ManagedDatUpdateOutcome::Updated { .. } => updated += 1,
             ManagedDatUpdateOutcome::UpToDate { .. } | ManagedDatUpdateOutcome::Disabled => {
@@ -84,8 +93,45 @@ fn production_run() -> Outcomes {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let options = ManagedDatUpdateOptions::new(managed_dat_root().map_err(|e| e.to_string())?, now);
-    run_due_automatic_updates(&sources, &options, &HttpsManagedDatTransport::default())
-        .map_err(|e| e.to_string())
+    let outcomes =
+        run_due_automatic_updates(&sources, &options, &HttpsManagedDatTransport::default())
+            .map_err(|e| e.to_string())?;
+    let database = archivefs_core::default_database_path().map_err(|e| e.to_string());
+    Ok(with_old_results_marked_stale(outcomes, |source, result| {
+        let database = database.as_ref().map_err(Clone::clone)?;
+        crate::dat_sources_page::mark_stale_after_managed_update(database, source, result)
+            .map_err(|e| e.to_string())
+    }))
+}
+
+/// Marks the results saved against every catalogue that was replaced stale
+/// (through `mark`, the DAT page's own step), so nothing checked against
+/// the old revision still counts as current. A source whose marking fails
+/// keeps its "updated" outcome and gains the error beside it.
+fn with_old_results_marked_stale(
+    outcomes: Vec<(
+        ManagedDatSourceId,
+        archivefs_core::Result<ManagedDatUpdateOutcome>,
+    )>,
+    mut mark: impl FnMut(
+        &ManagedDatSourceId,
+        &archivefs_core::Result<ManagedDatUpdateOutcome>,
+    ) -> Result<(), String>,
+) -> Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)> {
+    let mut reported = Vec::with_capacity(outcomes.len());
+    for (source, result) in outcomes {
+        let marked = mark(&source, &result);
+        reported.push((source.clone(), result.map_err(|e| e.to_string())));
+        if let Err(error) = marked {
+            reported.push((
+                source,
+                Err(format!(
+                    "updated, but results checked against the old revision could not be marked stale: {error}"
+                )),
+            ));
+        }
+    }
+    reported
 }
 
 impl super::App {

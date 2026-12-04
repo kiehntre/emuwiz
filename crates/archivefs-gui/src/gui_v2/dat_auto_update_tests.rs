@@ -10,16 +10,16 @@ fn an_updated_catalogue_is_reported_and_reloads_the_library() {
     let (text, technical, changed) = summary(&Ok(vec![
         (
             id(),
-            ManagedDatUpdateOutcome::Updated {
+            Ok(ManagedDatUpdateOutcome::Updated {
                 upstream_revision: "r2".into(),
                 sha256: String::new(),
-            },
+            }),
         ),
         (
             ManagedDatSourceId::redump_bios(RedumpBiosSystem::Xbox),
-            ManagedDatUpdateOutcome::UpToDate {
+            Ok(ManagedDatUpdateOutcome::UpToDate {
                 upstream_revision: None,
-            },
+            }),
         ),
     ]));
     assert_eq!(text, "1 DAT catalogues updated, 1 already up to date.");
@@ -31,10 +31,10 @@ fn an_updated_catalogue_is_reported_and_reloads_the_library() {
 fn failures_are_explained_and_change_nothing() {
     let (text, technical, changed) = summary(&Ok(vec![(
         id(),
-        ManagedDatUpdateOutcome::Failed {
+        Ok(ManagedDatUpdateOutcome::Failed {
             kind: ManagedDatUpdateFailureKind::Network,
             detail: "no route".into(),
-        },
+        }),
     )]));
     assert!(text.contains("1 could not be updated now"), "{text}");
     assert!(technical.unwrap().contains("no route"));
@@ -53,10 +53,10 @@ fn it_runs_once_per_session_and_a_changed_catalogue_reloads() {
     app.start_dat_auto_update(move || {
         Ok(vec![(
             id(),
-            ManagedDatUpdateOutcome::Updated {
+            Ok(ManagedDatUpdateOutcome::Updated {
                 upstream_revision: "r2".into(),
                 sha256: String::new(),
-            },
+            }),
         )])
     });
     let job = app.dat_auto_update.job.expect("shown in Activity");
@@ -72,4 +72,63 @@ fn it_runs_once_per_session_and_a_changed_catalogue_reloads() {
     }
     assert!(changed);
     assert!(!app.activity.jobs[&job].active());
+}
+
+fn updated() -> archivefs_core::Result<ManagedDatUpdateOutcome> {
+    Ok(ManagedDatUpdateOutcome::Updated {
+        upstream_revision: "r2".into(),
+        sha256: String::new(),
+    })
+}
+
+/// Every source's result goes through the stale-marking step; one that
+/// fails keeps its "updated" (the library still reloads) and the error is
+/// shown beside it. A source whose own update failed is reported, while
+/// another source's update still counts.
+#[test]
+fn replaced_catalogues_have_old_results_marked_stale_and_failures_are_kept_apart() {
+    let xbox = ManagedDatSourceId::redump_bios(RedumpBiosSystem::Xbox);
+    let mut marked = Vec::new();
+    let reported = with_old_results_marked_stale(
+        vec![
+            (id(), updated()),
+            (
+                xbox.clone(),
+                Err(archivefs_core::ArchiveFsError::Config(
+                    "bad state file".into(),
+                )),
+            ),
+        ],
+        |source, result| {
+            marked.push((source.clone(), result.is_ok()));
+            if *source == id() {
+                Err("database is locked".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(marked, [(id(), true), (xbox.clone(), false)]);
+    assert_eq!(reported.len(), 3);
+    let (text, technical, changed) = summary(&Ok(reported));
+    assert!(changed, "the installed update still reloads the library");
+    assert!(text.starts_with("1 DAT catalogues updated"), "{text}");
+    let technical = technical.unwrap();
+    assert!(technical.contains("could not be marked stale: database is locked"));
+    assert!(technical.contains("bad state file"));
+}
+
+/// The real marking step opens the library only for an installed update.
+#[test]
+fn the_real_marking_step_runs_only_for_an_installed_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("library.sqlite3");
+    let up_to_date = Ok(ManagedDatUpdateOutcome::UpToDate {
+        upstream_revision: None,
+    });
+    crate::dat_sources_page::mark_stale_after_managed_update(&database, &id(), &up_to_date)
+        .unwrap();
+    assert!(!database.exists());
+    crate::dat_sources_page::mark_stale_after_managed_update(&database, &id(), &updated()).unwrap();
+    assert!(database.exists());
 }
