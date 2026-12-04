@@ -12539,3 +12539,66 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
         vec!["Infinite lives".to_string()]
     );
 }
+
+/// A restore that worked, followed by a card that could not be read again
+/// (here: the game file became unreadable), must show both: the restore
+/// result and the card's error. The error used to be cleared.
+#[cfg(unix)]
+#[test]
+fn restore_success_keeps_a_card_load_error_visible() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![5u8; 16 * 1024]).unwrap();
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite time".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a1,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert_eq!(card.messages_for_test(), (None, None));
+    // The game file can no longer be read, so the card cannot name its cheats.
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::File::open(&rom).is_err();
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (error, note) = card.messages_for_test();
+    assert!(
+        note.is_some_and(|n| n.starts_with("Restored 1 cheat")),
+        "{note:?}"
+    );
+    if unreadable {
+        // (A root test runner can still read the file; nothing to show then.)
+        assert!(error.is_some(), "the card-load error must stay visible");
+        assert!(card.cheat_names_for_test().is_empty());
+    }
+}
