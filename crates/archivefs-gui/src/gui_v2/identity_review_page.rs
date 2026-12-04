@@ -18,6 +18,21 @@ use std::path::Path;
 mod contextual_actions;
 pub(super) mod selected_evidence;
 
+/// Heights for the Choose system window's two scrolling parts: the system
+/// list and, once a system is picked, the confirmation text. Together with
+/// about 300 px of fixed rows (title, question, search, heading, buttons)
+/// they always fit the window, so the buttons stay on screen.
+pub(super) fn choose_system_heights(screen_height: f32, selected: bool) -> (f32, f32) {
+    const FIXED: f32 = 300.0;
+    let room = (screen_height - FIXED).max(120.0);
+    if selected {
+        let list = (room * 0.3).clamp(48.0, 120.0);
+        (list, (room - list).clamp(72.0, 420.0))
+    } else {
+        (room.clamp(80.0, 260.0), 0.0)
+    }
+}
+
 #[cfg(test)]
 mod dat_freshness_tests;
 
@@ -479,7 +494,12 @@ impl App {
         let source_note = system_source_note(source_code.as_deref());
         let suggestion = self.folder_check.finding_for(id).cloned();
         // Leave room for the heading, search, confirmation text and buttons.
-        let list_height = (context.screen_rect().height() - 330.0).clamp(80.0, 260.0);
+        // Once a system is picked the confirmation text appears below the
+        // list: the list shrinks and that text scrolls in the rest of the
+        // window, so "Confirm system" is never pushed off the screen.
+        let screen_height = context.screen_rect().height();
+        let (list_height, details_height) =
+            choose_system_heights(screen_height, choice.selected.is_some());
         let busy = self.review.assign_job.is_some();
         let mut confirm = None;
         let mut cancel = false;
@@ -520,6 +540,10 @@ impl App {
                         "Assign {} to {name}?",
                         archivefs_core::platform::display_name_for(selected)
                     ));
+                    egui::ScrollArea::vertical()
+                        .id_salt("v2_choose_system_details")
+                        .max_height(details_height)
+                        .show(ui, |ui| {
                     ui.label("This is a lasting change for this one game: it outranks later automatic detection until you choose \"Use the detected system again\". No game file is changed. To try a launch once without saving anything, use Try anyway on the Launch page.");
                     for line in super::folder_check::system_change_preview(
                         &current_system,
@@ -538,6 +562,7 @@ impl App {
                     {
                         ui.colored_label(ui.visuals().warn_fg_color, warning);
                     }
+                        });
                 }
                 ui.horizontal(|ui| {
                     if ui

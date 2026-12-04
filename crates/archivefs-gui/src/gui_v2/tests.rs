@@ -9282,6 +9282,33 @@ fn the_system_chooser_keeps_confirm_and_cancel_on_screen_at_the_supported_window
     }
 }
 
+/// Once a system is picked the confirmation text is added below the list. It
+/// used to push "Confirm system" off a 900 px window (found in the 1cdfc4a4
+/// Organise acceptance check).
+#[test]
+fn the_system_chooser_keeps_confirm_on_screen_after_a_system_is_picked() {
+    for (width, height) in [(1000.0_f32, 700.0_f32), (1290.0, 850.0), (1600.0, 900.0)] {
+        let context = egui::Context::default();
+        let mut app = review_app(&context, vec![(1, "Mystery", "Unknown system")]);
+        app.review.choosing = Some(super::identity_review_page::SystemChoice {
+            query: "game".into(),
+            selected: Some("GameCube"),
+        });
+        app.router.current = Route::ReviewIdentity(1);
+        frame(&context, &mut app, [width, height]);
+        let output = frame(&context, &mut app, [width, height]);
+        for label in ["Confirm system", "Cancel"] {
+            let bounds = text_bounds(&output, label);
+            assert!(
+                bounds
+                    .iter()
+                    .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
+                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_system_picker_only_offers_registry_systems_and_never_guesses() {
     let (all, total) = system_choices("");
