@@ -685,6 +685,38 @@ fn marked(mut transaction: RenameTransaction) -> RenameTransaction {
     transaction
 }
 
+/// Release finding F2 / backlog O1: with no folder configured, Undo may use
+/// the folder the organisation transaction recorded, and only then.
+#[test]
+fn undo_without_a_configured_folder_uses_only_a_sound_recorded_folder() {
+    use crate::rom_organisation_page::recorded_organisation_root as recorded;
+    let fixture = disposable();
+    let (_, plain) = real_apply(
+        &fixture.root,
+        &fixture.journal,
+        vec![entry(&fixture.root, "a", fixture.root.join("a.new.bin"))],
+    );
+    assert_eq!(recorded(&plain), None, "not an organisation transaction");
+    let organised = marked(plain);
+    assert_eq!(recorded(&organised), Some(fixture.root.clone()));
+
+    let mut outside = organised.clone();
+    outside.entries[0].destination_path = fixture.journal.join("a.new.bin");
+    assert_eq!(recorded(&outside), None, "a path outside the folder");
+
+    let mut relative = organised.clone();
+    relative.source_scan_root = "roms".into();
+    assert_eq!(recorded(&relative), None, "not an absolute folder");
+
+    let mut gone = organised;
+    gone.source_scan_root = fixture
+        .root
+        .join("unplugged")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(recorded(&gone), None, "the folder is not there");
+}
+
 #[test]
 fn history_selection_of_a_wrong_id_or_unsealed_record_keeps_the_held_handle_and_says_which() {
     let fixture = disposable();

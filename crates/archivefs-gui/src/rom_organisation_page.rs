@@ -1442,10 +1442,19 @@ impl RomOrganisationPageState {
         };
         let before = transaction.clone();
         let journal = self.applied_journal.clone();
-        let Some(master_root) = self.effective_root() else {
+        // With no folder configured (a fresh profile, or Undo opened from
+        // History), use the folder this transaction itself recorded when it
+        // was applied, if it is still there and holds every path it moved.
+        let Some(master_root) = self
+            .effective_root()
+            .or_else(|| recorded_organisation_root(&transaction))
+        else {
             self.applied = Some(transaction);
-            self.error =
-                Some("The organisation folder is not available. Nothing was undone.".into());
+            self.error = Some(
+                "The folder these games were organised in is not available. Nothing was undone. \
+                 Reconnect it, or set your Game library folder on this page, then press Undo again."
+                    .into(),
+            );
             return;
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2299,6 +2308,27 @@ impl NameChoice {
 
 /// Whether a preview row can be undone. Only rows that change a file are
 /// journalled; every other row leaves the file exactly as it is.
+/// The folder an organisation transaction recorded when it was applied, for
+/// Undo when no folder is configured. Only an organisation transaction, only
+/// an absolute folder that still exists, and only when every path the
+/// transaction moved lies inside it; anything else is refused by the caller.
+pub(crate) fn recorded_organisation_root(
+    transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+) -> Option<PathBuf> {
+    if !archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction) {
+        return None;
+    }
+    let root = PathBuf::from(&transaction.source_scan_root);
+    let inside = |path: &std::path::Path| path.starts_with(&root);
+    (root.is_absolute()
+        && root.is_dir()
+        && transaction
+            .entries
+            .iter()
+            .all(|entry| inside(&entry.source_path) && inside(&entry.destination_path)))
+    .then_some(root)
+}
+
 pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     match status {
         OrganisationStatus::Suggested => "Undo: yes, from History after Apply",
