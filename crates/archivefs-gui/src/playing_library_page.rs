@@ -1236,14 +1236,42 @@ impl PlayingLibraryPageState {
     }
 
     pub(crate) fn rollback_romm_last(&mut self) {
+        // A RomM folder has no game list of EmuWiz's, but ES-DE may list the
+        // same links: those stay, so ES-DE is not left pointing at nothing.
+        self.esde_undo_summary = None;
+        let lists = match self.esde_gamelists() {
+            Ok(lists) => lists,
+            Err(error) => {
+                self.romm_error = Some(format!(
+                    "Nothing was undone: EmuWiz could not check ES-DE's game lists ({error})."
+                ));
+                return;
+            }
+        };
         let Some(transaction) = &mut self.romm_applied else {
             return;
         };
-        self.romm_error = incomplete_undo_error(rollback_transaction(
-            transaction,
-            &self.journal_dir,
-            &AtomicBool::new(false),
-        ));
+        let keep = match esde_gamelist_undo(&self.journal_dir, transaction, true, &lists) {
+            Ok(None) => std::collections::BTreeSet::new(),
+            Ok(Some(review)) => {
+                self.esde_undo_summary = Some(review.summary(true));
+                review.keep
+            }
+            Err(error) => {
+                self.romm_error = Some(format!(
+                    "Nothing was undone: ES-DE's game list could not be checked safely ({error})."
+                ));
+                return;
+            }
+        };
+        self.romm_error = incomplete_undo_error(
+            archivefs_core::dat::rename_apply::rollback_transaction_keeping(
+                transaction,
+                &self.journal_dir,
+                &AtomicBool::new(false),
+                &keep,
+            ),
+        );
     }
 
     /// Consumes the preview's bound transaction and runs it through the
@@ -1417,14 +1445,28 @@ impl PlayingLibraryPageState {
     /// rollback engine - the same journal-backed path every other rollback
     /// in this app uses.
     pub(crate) fn rollback_last(&mut self) {
+        if self.applied.is_none() {
+            return;
+        }
+        // ES-DE's game lists first: entries EmuWiz added and nobody changed
+        // are removed with their links; any link a game list still points at
+        // (a changed entry, or one EmuWiz did not add) stays. If a list
+        // cannot be dealt with safely, no link is touched.
+        self.esde_undo_summary = None;
+        let lists = match self.esde_gamelists() {
+            Ok(lists) => lists,
+            Err(error) => {
+                self.apply_error = Some(format!(
+                    "Nothing was undone: EmuWiz could not check ES-DE's game lists ({error})."
+                ));
+                self.apply_error_is_undo = true;
+                return;
+            }
+        };
         let Some(transaction) = &mut self.applied else {
             return;
         };
-        // ES-DE's game list first: entries EmuWiz added and nobody changed
-        // are removed; a changed entry is kept, and so is the link it points
-        // at. If the list cannot be dealt with safely, no link is touched.
-        self.esde_undo_summary = None;
-        let keep = match esde_gamelist_undo(&self.journal_dir, transaction, true) {
+        let keep = match esde_gamelist_undo(&self.journal_dir, transaction, true, &lists) {
             Ok(None) => std::collections::BTreeSet::new(),
             Ok(Some(review)) => {
                 self.esde_undo_summary = Some(review.summary(true));
@@ -1460,8 +1502,32 @@ impl PlayingLibraryPageState {
         &self,
         transaction: &RenameTransaction,
     ) -> Result<Option<String>, String> {
-        Ok(esde_gamelist_undo(&self.journal_dir, transaction, false)?
-            .map(|review| review.summary(false)))
+        let lists = self.esde_gamelists()?;
+        Ok(
+            esde_gamelist_undo(&self.journal_dir, transaction, false, &lists)?
+                .map(|review| review.summary(false)),
+        )
+    }
+
+    /// ES-DE's game lists on this computer, with their ROM folders, for the
+    /// Undo's reference check. Tests see only the ES-DE home they set up.
+    fn esde_gamelists(&self) -> Result<Vec<(PathBuf, Option<PathBuf>)>, String> {
+        #[cfg(test)]
+        if self.esde_home_override.is_none() {
+            return Ok(Vec::new());
+        }
+        let report = self.discover_esde_report()?;
+        let mut lists: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        for list in report
+            .profiles
+            .iter()
+            .flat_map(archivefs_core::launch::es_de_publish::es_de_profile_gamelists)
+        {
+            if !lists.iter().any(|(path, _)| *path == list.0) {
+                lists.push(list);
+            }
+        }
+        Ok(lists)
     }
 
     pub(crate) fn load_generic_history_receipt(&mut self, transaction: RenameTransaction) {
@@ -3293,67 +3359,88 @@ fn resolved_journal_dir() -> PathBuf {
 /// The actionable refusal when no absolute journal folder is available.
 /// What an Undo does (or would do) with the game lists an export published to.
 pub(crate) struct EsdeUndoReview {
+    /// The export recorded entries it published into a game list.
+    recorded: bool,
     removed: usize,
     already_gone: usize,
-    /// Links whose game-list entry was changed since: kept with the entry.
+    /// Recorded entries changed since (by the person or by ES-DE): kept.
+    changed: usize,
+    /// Links some ES-DE game list still points at after the removal: kept,
+    /// so ES-DE is never left pointing at nothing.
     keep: std::collections::BTreeSet<PathBuf>,
 }
 
 impl EsdeUndoReview {
     fn summary(&self, done: bool) -> String {
-        let entries = |count: usize| {
+        let count = |count: usize, one: &str, many: &str| {
             if count == 1 {
-                "1 entry".to_string()
+                format!("1 {one}")
             } else {
-                format!("{count} entries")
+                format!("{count} {many}")
             }
         };
-        let mut text = format!(
-            "ES-DE's game list: {} EmuWiz added {} removed with {}.",
-            entries(self.removed),
-            if done { "was" } else { "will be" },
-            if self.removed == 1 {
-                "its link"
-            } else {
-                "their links"
-            },
-        );
+        let will = if done { "was" } else { "will be" };
+        let wills = if done { "were" } else { "will be" };
+        let mut parts = Vec::new();
+        if self.recorded {
+            parts.push(format!(
+                "ES-DE's game list: {} EmuWiz added {} removed with {}.",
+                count(self.removed, "entry", "entries"),
+                if self.removed == 1 { will } else { wills },
+                if self.removed == 1 {
+                    "its link"
+                } else {
+                    "their links"
+                },
+            ));
+            if self.changed > 0 {
+                parts.push(format!(
+                    "{} changed since (by you or by ES-DE) {} kept.",
+                    count(self.changed, "entry", "entries"),
+                    if self.changed == 1 { will } else { wills },
+                ));
+            }
+            if self.already_gone > 0 {
+                parts.push(format!(
+                    "{} already gone from the list.",
+                    count(self.already_gone, "entry was", "entries were"),
+                ));
+            }
+        }
         if !self.keep.is_empty() {
-            text.push_str(&format!(
-                " {} changed since (by you or by ES-DE) {} kept, with {}, so ES-DE is not left pointing at nothing.",
-                entries(self.keep.len()),
-                if done { "was" } else { "will be" },
-                if self.keep.len() == 1 { "its link" } else { "their links" },
+            parts.push(format!(
+                "{} {} kept because ES-DE still lists {}, so it is not left pointing at nothing.",
+                count(self.keep.len(), "link", "links"),
+                if self.keep.len() == 1 { will } else { wills },
+                if self.keep.len() == 1 { "it" } else { "them" },
             ));
         }
-        if self.already_gone > 0 {
-            text.push_str(&format!(
-                " {} already gone from the list.",
-                entries(self.already_gone)
-            ));
+        if self.recorded {
+            parts.push("Nothing else in the list is touched.".into());
         }
-        text.push_str(" Nothing else in the list is touched.");
-        text
+        parts.join(" ")
     }
 }
 
 /// Plans, and with `apply` carries out, the game-list half of undoing an
-/// export, through `es_de_publish`'s own removal. Every list is planned
-/// before any is written, so a list that cannot be read stops the Undo
-/// before anything changes. Each list is copied beside the export's journal
-/// before it is written.
+/// export, through `es_de_publish`'s own removal and reference check:
+/// entries EmuWiz recorded and nobody changed are removed, and every link
+/// that any of `lists` (ES-DE's game lists, with their ROM folders) still
+/// points at afterwards is returned in `keep`. Every list is planned and
+/// read before any is written, so one that cannot be read stops the Undo
+/// before anything changes. Each changed list is copied beside the export's
+/// journal first. `Ok(None)`: no game list is involved at all.
 fn esde_gamelist_undo(
     journal_dir: &std::path::Path,
     transaction: &RenameTransaction,
     apply: bool,
+    lists: &[(PathBuf, Option<PathBuf>)],
 ) -> Result<Option<EsdeUndoReview>, String> {
     use archivefs_core::launch::es_de_publish as publish;
     let id = &transaction.transaction_id;
-    let Some(record) = publish::read_es_de_publication_record(journal_dir, id)? else {
-        return Ok(None);
-    };
+    let record = publish::read_es_de_publication_record(journal_dir, id)?;
     // Only links this export still has in place are in question.
-    let live: std::collections::BTreeSet<&std::path::Path> = transaction
+    let live: Vec<&std::path::Path> = transaction
         .entries
         .iter()
         .filter(|entry| {
@@ -3361,27 +3448,62 @@ fn esde_gamelist_undo(
         })
         .map(|entry| entry.destination_path.as_path())
         .collect();
+    let root_of = |gamelist: &std::path::Path| {
+        lists
+            .iter()
+            .find(|(path, _)| path == gamelist)
+            .and_then(|(_, root)| root.clone())
+    };
     let mut review = EsdeUndoReview {
+        recorded: record.is_some(),
         removed: 0,
         already_gone: 0,
+        changed: 0,
         keep: Default::default(),
     };
+    let mut references = publish::EsDeGamelistReferences::default();
     let mut removals = Vec::new();
-    for list in &record.lists {
+    for list in record.iter().flat_map(|record| &record.lists) {
         let added: Vec<_> = list
             .added
             .iter()
-            .filter(|entry| live.contains(std::path::Path::new(&entry.path)))
+            .filter(|entry| live.contains(&std::path::Path::new(&entry.path)))
             .cloned()
             .collect();
-        let removal = publish::plan_es_de_gamelist_removal(&list.gamelist_path, &added)
-            .map_err(|error| error.to_string())?;
+        let fail = |error: publish::EsDePublicationError| {
+            format!("{}: {error}", list.gamelist_path.display())
+        };
+        let removal =
+            publish::plan_es_de_gamelist_removal(&list.gamelist_path, &added).map_err(fail)?;
+        references.extend(
+            removal
+                .references_after(root_of(&list.gamelist_path).as_deref())
+                .map_err(fail)?,
+        );
         review.removed += removal.removed.len();
         review.already_gone += removal.already_gone.len();
-        review
-            .keep
-            .extend(removal.changed_since.iter().map(PathBuf::from));
+        review.changed += removal.changed_since.len();
         removals.push(removal);
+    }
+    for (gamelist, root) in lists {
+        if removals
+            .iter()
+            .any(|removal| removal.gamelist_path == *gamelist)
+        {
+            continue;
+        }
+        references.extend(
+            publish::es_de_gamelist_references(gamelist, root.as_deref())
+                .map_err(|error| format!("{}: {error}", gamelist.display()))?,
+        );
+    }
+    review.keep = live
+        .iter()
+        .filter(|link| references.references(link))
+        .map(|link| link.to_path_buf())
+        .collect();
+    if !review.recorded && review.keep.is_empty() {
+        return Ok(None);
     }
     if apply {
         let stamp = std::time::SystemTime::now()
@@ -3394,7 +3516,7 @@ fn esde_gamelist_undo(
             let backup =
                 record_path.with_extension(format!("es-de-gamelist-before-undo-{stamp}-{index}"));
             publish::apply_es_de_gamelist_removal(removal, &backup)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("{}: {error}", removal.gamelist_path.display()))?;
         }
     }
     Ok(Some(review))

@@ -374,6 +374,129 @@ impl EsDeGamelistRemoval {
     pub fn changes_the_list(&self) -> bool {
         self.new_content.is_some()
     }
+
+    /// What the list still points at once this removal is applied.
+    pub fn references_after(
+        &self,
+        rom_root: Option<&Path>,
+    ) -> Result<EsDeGamelistReferences, EsDePublicationError> {
+        match self.new_content.as_ref().or(self.previous_content.as_ref()) {
+            Some(text) => references_in(text, &self.gamelist_path, rom_root),
+            None => Ok(EsDeGamelistReferences::default()),
+        }
+    }
+}
+
+/// Everything one or more game lists point at, so a link one of them still
+/// lists is never removed.
+#[derive(Debug, Clone, Default)]
+pub struct EsDeGamelistReferences {
+    /// The referenced paths, made absolute (`./` against the ROM folder).
+    paths: std::collections::BTreeSet<PathBuf>,
+    /// Device and inode of each referenced object that exists, not following
+    /// a final symlink: the same link is recognised however it is spelled.
+    identities: std::collections::BTreeSet<(u64, u64)>,
+    /// File names of entries whose folder could not be worked out; any link
+    /// with such a name is treated as referenced.
+    unresolved_names: std::collections::BTreeSet<std::ffi::OsString>,
+}
+
+impl EsDeGamelistReferences {
+    pub fn extend(&mut self, other: EsDeGamelistReferences) {
+        self.paths.extend(other.paths);
+        self.identities.extend(other.identities);
+        self.unresolved_names.extend(other.unresolved_names);
+    }
+
+    /// Whether any of the lists points at `link`.
+    pub fn references(&self, link: &Path) -> bool {
+        if self.paths.contains(link)
+            || link
+                .file_name()
+                .is_some_and(|name| self.unresolved_names.contains(name))
+        {
+            return true;
+        }
+        object_identity(link).is_some_and(|identity| self.identities.contains(&identity))
+    }
+}
+
+#[cfg(unix)]
+fn object_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn object_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn references_in(
+    text: &str,
+    gamelist_path: &Path,
+    rom_root: Option<&Path>,
+) -> Result<EsDeGamelistReferences, EsDePublicationError> {
+    let xml = xml::inspect(text, gamelist_path)?;
+    let mut references = EsDeGamelistReferences::default();
+    for written in &xml.paths {
+        let trimmed = written.trim();
+        let absolute = if let Some(path) = matching::lexical_absolute(trimmed) {
+            Some(path)
+        } else if let Some(rest) = trimmed.strip_prefix("./") {
+            rom_root
+                .map(|root| root.join(rest))
+                .and_then(|path| matching::lexical_absolute(path.to_str()?))
+        } else {
+            None
+        };
+        match absolute {
+            Some(path) => {
+                if let Some(identity) = object_identity(&path) {
+                    references.identities.insert(identity);
+                }
+                references.paths.insert(path);
+            }
+            None => {
+                if let Some(name) = Path::new(trimmed).file_name() {
+                    references.unresolved_names.insert(name.to_os_string());
+                }
+            }
+        }
+    }
+    Ok(references)
+}
+
+/// What the game list at `gamelist_path` points at now. A missing list
+/// points at nothing.
+pub fn es_de_gamelist_references(
+    gamelist_path: &Path,
+    rom_root: Option<&Path>,
+) -> Result<EsDeGamelistReferences, EsDePublicationError> {
+    match read_current(gamelist_path)? {
+        Some(text) => references_in(&text, gamelist_path, rom_root),
+        None => Ok(EsDeGamelistReferences::default()),
+    }
+}
+
+/// Every game list an ES-DE profile has, with its system's ROM folder when
+/// that can be worked out.
+pub fn es_de_profile_gamelists(
+    profile: &crate::emulator_environment::es_de::EsDeProfile,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
+    profile
+        .system_data
+        .iter()
+        .filter(|locations| !locations.gamelist_file.path.lossy)
+        .map(|locations| {
+            (
+                PathBuf::from(&locations.gamelist_file.path.display),
+                matching::system_rom_root(profile, &locations.system_name).ok(),
+            )
+        })
+        .collect()
 }
 
 /// Applies a reviewed removal. The list as it was is first saved to
@@ -518,6 +641,63 @@ mod tests {
         let removal = plan_es_de_gamelist_removal(&list, &added).unwrap();
         assert_eq!(removal.changed_since, ["/links/C.chd"]);
         assert!(!removal.changes_the_list());
+    }
+
+    #[test]
+    fn references_cover_absolute_relative_and_unresolvable_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms");
+        fs::create_dir_all(&roms).unwrap();
+        let link = roms.join("Mine.chd");
+        std::os::unix::fs::symlink("/nowhere", &link).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        fs::write(
+            &list,
+            "<gameList><game><path>./Mine.chd</path></game><game><path>/abs/Other.chd</path></game><game><path>~/x/Far.chd</path></game></gameList>",
+        )
+        .unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms)).unwrap();
+        assert!(references.references(&link));
+        assert!(references.references(Path::new("/abs/Other.chd")));
+        // Not resolvable: any link of that name counts as referenced.
+        assert!(references.references(Path::new("/links/Far.chd")));
+        assert!(!references.references(Path::new("/links/Free.chd")));
+        // Without the ROM folder, a relative entry still protects by name.
+        let without_root = es_de_gamelist_references(&list, None).unwrap();
+        assert!(without_root.references(&link));
+        // The same link through another spelling of its folder.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&roms, &alias).unwrap();
+        fs::write(
+            &list,
+            format!(
+                "<gameList><game><path>{}</path></game></gameList>",
+                alias.join("Mine.chd").display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            es_de_gamelist_references(&list, None)
+                .unwrap()
+                .references(&link)
+        );
+        // A missing list points at nothing.
+        assert!(
+            !es_de_gamelist_references(&dir.path().join("none.xml"), None)
+                .unwrap()
+                .references(&link)
+        );
+    }
+
+    #[test]
+    fn after_a_removal_only_the_removed_entries_stop_being_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("gamelist.xml");
+        fs::write(&list, published(&format!("{A}{C}"))).unwrap();
+        let removal = plan_es_de_gamelist_removal(&list, &[entry("/links/C.chd", "C")]).unwrap();
+        let after = removal.references_after(None).unwrap();
+        assert!(!after.references(Path::new("/links/C.chd")));
+        assert!(after.references(Path::new("/links/A & B.chd")));
     }
 
     #[test]

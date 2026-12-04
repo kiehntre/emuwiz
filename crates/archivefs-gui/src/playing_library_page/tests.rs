@@ -1778,6 +1778,100 @@ mod esde {
         );
     }
 
+    /// A game list in the test ES-DE home that lists `link` as the person's
+    /// own entry (EmuWiz recorded nothing).
+    fn listed_by_es_de(fixture: &Fixture, link: &std::path::Path) -> (PathBuf, String) {
+        let list = gamelist_path(&fixture.path("es-de-home"));
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let text = format!(
+            "<gameList>\n\t<game>\n\t\t<path>{}</path>\n\t\t<name>Added by hand</name>\n\t</game>\n</gameList>\n",
+            link.display()
+        );
+        std::fs::write(&list, &text).unwrap();
+        (list, text)
+    }
+
+    #[test]
+    fn undo_keeps_a_link_es_de_lists_even_without_a_record() {
+        // An export made before game-list records existed, or one whose
+        // links the person added to ES-DE themselves.
+        let (fixture, mut state) = library_and_esde_home("esde-unrecorded-reference");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        assert!(link.is_symlink());
+        let (list, text) = listed_by_es_de(&fixture, &link);
+        let export = state.applied().unwrap().clone();
+        let preview = state
+            .esde_undo_preview(&export)
+            .unwrap()
+            .expect("a reference");
+        assert!(
+            preview.contains("1 link will be kept because ES-DE still lists it"),
+            "{preview}"
+        );
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "ES-DE still points at it");
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            text,
+            "never edited"
+        );
+        assert_eq!(state.applied().unwrap().state, TransactionState::Applied);
+
+        // Once the person removes the entry, Undo finishes.
+        std::fs::write(&list, "<gameList>\n</gameList>\n").unwrap();
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(state.applied().unwrap().state, TransactionState::RolledBack);
+    }
+
+    #[test]
+    fn romm_undo_keeps_a_link_es_de_lists() {
+        let fixture = Fixture::new("esde-romm-reference");
+        let (mut state, _source) = reviewed_profile_fixture(&fixture, false);
+        apply_reviewed_profile(&mut state, false);
+        assert!(state.romm_error.is_none(), "{:?}", state.romm_error);
+        let links: Vec<PathBuf> = state
+            .romm_applied
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.destination_path.clone())
+            .collect();
+        assert!(!links.is_empty() && links.iter().all(|link| link.is_symlink()));
+        let home = esde_home(&fixture);
+        state.esde_home_override = Some(home);
+        listed_by_es_de(&fixture, &links[0]);
+
+        state.rollback_romm_last();
+
+        assert!(state.romm_error.is_none(), "{:?}", state.romm_error);
+        assert!(links[0].is_symlink());
+        assert!(
+            links[1..]
+                .iter()
+                .all(|link| std::fs::symlink_metadata(link).is_err())
+        );
+    }
+
+    #[test]
+    fn undo_touches_nothing_when_an_es_de_game_list_is_unreadable() {
+        let (fixture, mut state) = library_and_esde_home("esde-unreadable-other");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = gamelist_path(&fixture.path("es-de-home"));
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, "<gameList><game>").unwrap();
+
+        state.rollback_last();
+
+        assert!(state.apply_error().unwrap().contains("Nothing was undone"));
+        assert!(link.is_symlink());
+    }
+
     #[test]
     fn republishing_the_identical_plan_reports_unchanged() {
         let (_fixture, mut state) = library_and_esde_home("esde-idempotent");
