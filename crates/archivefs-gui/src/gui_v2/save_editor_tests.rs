@@ -559,7 +559,7 @@ fn a_template_not_linked_to_the_saves_game_waits_for_confirmation() {
         "Use this template for this save?",
         "is not linked to any game yet",
         "this save belongs to game file Quest.gb",
-        "Use it for this save",
+        "Use it once",
         "Use it and link it to game file Quest.gb",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
@@ -568,6 +568,63 @@ fn a_template_not_linked_to_the_saves_game_waits_for_confirmation() {
         scene.state.opened.is_none(),
         "nothing opens until confirmed"
     );
+    assert!(
+        !text.contains("Remember it for this save"),
+        "a save of a known game is linked by its game, not its file"
+    );
+}
+
+#[test]
+fn an_unidentified_save_can_remember_its_template_and_then_opens_without_asking() {
+    let (mut scene, path, mut template) = quest_scene();
+    template.recognise.games.clear();
+    // No play history: EmuWiz cannot tell which game the save is.
+    fs::write(
+        scene._home.path().join(".config/retroarch/retroarch.cfg"),
+        "",
+    )
+    .unwrap();
+    let store = scene.state.templates.clone().unwrap();
+    let stored = store.save(&template, None).unwrap();
+    scene.state.started = true;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    assert!(scene.state.opened.is_none());
+    scene.state.choosing = Some(stored.clone());
+    let text = visible(&mut scene);
+    for expected in [
+        "EmuWiz cannot tell which game this save belongs to",
+        "Use it once",
+        "Remember it for this save",
+        "Cancel",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("link it to"), "no game to link to");
+
+    // Remembered: the next opening asks nothing, and the choice can be undone.
+    store.remember(&path, &stored.key).unwrap();
+    scene.state.choosing = None;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("remembered for this save"));
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    assert!(
+        scene.state.opened.is_some(),
+        "opened with the remembered template"
+    );
+    let text = visible(&mut scene);
+    for expected in [
+        "Remembered for this save.",
+        "Change template…",
+        "Forget remembered template",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("Use this template for this save?"));
 }
 
 #[test]

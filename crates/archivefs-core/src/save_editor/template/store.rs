@@ -6,15 +6,24 @@
 //! exactly the layout accepted, so any change to which saves a template fits
 //! or which bytes it reads and writes needs accepting again, and renaming a
 //! value does not.
+//!
+//! The person may also remember a template for one save file that EmuWiz
+//! cannot tie to a game (`remembered.json`, save path to template key). That
+//! is never applied to any other file, holds however the save's contents
+//! change, and stops applying when the template is gone or no longer fits
+//! the save: then the person is asked again.
 
 use super::{MAX_TEMPLATE_BYTES, Template, TemplateError};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const ACCEPTED: &str = "accepted.json";
+const REMEMBERED: &str = "remembered.json";
+/// Save files one profile can remember a template for.
+const MAX_REMEMBERED: usize = 1_000;
 /// More files than this in the folder are not read.
 const MAX_LISTED: usize = 2000;
 
@@ -48,6 +57,8 @@ pub struct Listing {
     pub templates: Vec<Stored>,
     /// Files that are not usable templates, and why.
     pub problems: Vec<String>,
+    /// Templates the person chose to remember for single save files.
+    pub remembered: BTreeMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +100,9 @@ impl TemplateStore {
             .map(|entry| entry.path())
             .filter(|path| {
                 path.extension().is_some_and(|ext| ext == "json")
-                    && path.file_name().is_some_and(|name| name != ACCEPTED)
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name != ACCEPTED && name != REMEMBERED)
             })
             .take(MAX_LISTED)
             .collect();
@@ -115,6 +128,7 @@ impl TemplateStore {
         listing
             .templates
             .sort_by(|a, b| a.template.name.cmp(&b.template.name));
+        listing.remembered = self.remembered_all();
         listing
     }
 
@@ -190,6 +204,59 @@ impl TemplateStore {
         let text = serde_json::to_string_pretty(&digests).expect("always serialises");
         crate::atomic_text::write(&self.dir.join(ACCEPTED), &text)
             .map_err(|error| StoreError(format!("could not record the acceptance: {error}")))
+    }
+
+    /// Remembers `key` as the template for the save file at `save` (an
+    /// absolute path), and for no other file.
+    pub fn remember(&self, save: &Path, key: &str) -> Result<(), StoreError> {
+        if !save.is_absolute() || !is_key(key) {
+            return Err(StoreError(
+                "only a template for a save's full path is remembered".into(),
+            ));
+        }
+        self.ensure_dir()?;
+        let mut all = self.remembered_all();
+        if all.get(save).map(String::as_str) == Some(key) {
+            return Ok(());
+        }
+        if !all.contains_key(save) && all.len() >= MAX_REMEMBERED {
+            return Err(StoreError(format!(
+                "at most {MAX_REMEMBERED} saves can have a remembered template"
+            )));
+        }
+        all.insert(save.to_path_buf(), key.to_string());
+        self.write_remembered(&all)
+    }
+
+    /// The template key remembered for the save file at `save`, if any.
+    pub fn remembered(&self, save: &Path) -> Option<String> {
+        self.remembered_all().remove(save)
+    }
+
+    /// Forgets the template remembered for the save file at `save`.
+    pub fn forget(&self, save: &Path) -> Result<(), StoreError> {
+        let mut all = self.remembered_all();
+        if all.remove(save).is_none() {
+            return Ok(());
+        }
+        self.write_remembered(&all)
+    }
+
+    fn remembered_all(&self) -> BTreeMap<PathBuf, String> {
+        read_text(&self.dir.join(REMEMBERED))
+            .ok()
+            .and_then(|text| serde_json::from_str::<BTreeMap<PathBuf, String>>(&text).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(path, key)| path.is_absolute() && is_key(key))
+            .take(MAX_REMEMBERED)
+            .collect()
+    }
+
+    fn write_remembered(&self, all: &BTreeMap<PathBuf, String>) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(all).expect("always serialises");
+        crate::atomic_text::write(&self.dir.join(REMEMBERED), &text)
+            .map_err(|error| StoreError(format!("could not remember the template: {error}")))
     }
 
     fn accepted_digests(&self) -> BTreeSet<String> {
