@@ -616,10 +616,31 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
             }
         }
     }
+    let found = dedupe(copies, found);
+    // Slots first: a rule holding with the same layout in several slots is
+    // far stronger evidence than any one place, where copies that differ by
+    // one small change let many ranges fit by chance. Candidates at places a
+    // repeated rule explains are dropped; ambiguity is judged on the rest.
+    let found = repeated(copies, found);
+    let explained: Vec<Range<usize>> = found
+        .iter()
+        .filter(|f| f.checksum.repeat.is_some())
+        .flat_map(|f| f.checksum.slots())
+        .map(|slot| slot.place())
+        .collect();
+    let found: Vec<FoundChecksum> = found
+        .into_iter()
+        .filter(|f| {
+            f.checksum.repeat.is_some()
+                || !explained
+                    .iter()
+                    .any(|p| p.start < f.checksum.place().end && f.checksum.place().start < p.end)
+        })
+        .collect();
     let found = mark_ambiguous(copies, found);
     // Only rules that show at least two different stored values over data
     // that is not filler are offered; the rest only help find repeats.
-    let mut found: Vec<FoundChecksum> = repeated(copies, found)
+    let mut found: Vec<FoundChecksum> = found
         .into_iter()
         .filter_map(|mut f| {
             let shown = evidence(copies, &f.checksum);
@@ -1048,7 +1069,7 @@ fn evidence(copies: &[&[u8]], checksum: &TemplateChecksum) -> usize {
 /// Keeps one of each set of candidates that differ only by bytes blank in
 /// every copy (they describe the same checksum), and marks places that more
 /// than one truly different rule fits.
-fn mark_ambiguous(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
+fn dedupe(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let counts = |c: &TemplateChecksum, i: usize| {
         (c.start as usize..c.end as usize).contains(&i)
             && c.gap
@@ -1087,7 +1108,12 @@ fn mark_ambiguous(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundCheck
         }
         kept.push(f);
     }
-    // Only rules with evidence of their own make a place ambiguous.
+    kept
+}
+
+/// Marks places that more than one different rule with evidence of its own
+/// fits.
+fn mark_ambiguous(copies: &[&[u8]], mut kept: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let mut by_place: HashMap<(u64, usize), usize> = HashMap::new();
     for f in kept.iter().filter(|f| evidence(copies, &f.checksum) >= 2) {
         *by_place
@@ -1114,13 +1140,22 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     // Same algorithm and gap relative to its place; the range edges are
     // compared as the spans they may lie in (an edge in blank bytes is not
     // known exactly).
-    type Key = (Algorithm, ByteOrder, Finish, Option<(i64, i64)>);
+    type Key = (Algorithm, ByteOrder, Finish, u8, Option<(i64, i64)>);
     let key = |c: &TemplateChecksum| -> Key {
         let rel = |v: u64| v as i64 - c.at as i64;
+        // Which side of its place the range lies on.
+        let side = if c.end <= c.at {
+            0
+        } else if c.start >= c.at + c.width() as u64 {
+            1
+        } else {
+            2
+        };
         (
             c.algorithm,
             c.order,
             c.finish,
+            side,
             c.gap.map(|g| (rel(g.start), rel(g.end))),
         )
     };
@@ -1139,9 +1174,7 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     for (index, f) in found.iter().enumerate() {
         // Weak ones too: one slot alone is seldom evidence enough, several
         // slots agreeing are.
-        if !f.ambiguous {
-            groups.entry(key(&f.checksum)).or_default().push(index);
-        }
+        groups.entry(key(&f.checksum)).or_default().push(index);
     }
     let mut used = vec![false; found.len()];
     let mut out = Vec::new();
@@ -1152,46 +1185,45 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let mut queue = groups;
     while let Some(mut members) = queue.pop() {
         members.sort_by_key(|&i| found[i].checksum.at);
-        members.dedup_by_key(|i| found[*i].checksum.at);
-        let ats: Vec<u64> = members.iter().map(|&i| found[i].checksum.at).collect();
-        // The longest run at one distance.
-        let mut best: Option<(u64, u64, u32)> = None;
-        for (a, &first) in ats.iter().enumerate() {
-            for &second in &ats[a + 1..] {
-                let stride = second - first;
-                let mut count = 1u32;
-                while ats.contains(&(first + u64::from(count) * stride)) {
-                    count += 1;
+        // The longest run at one distance whose slots all allow a common
+        // range (coincidences of the same kind do not).
+        let meet = |a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)| {
+            let m = (a.0.max(b.0), a.1.min(b.1), a.2.max(b.2), a.3.min(b.3));
+            (m.0 <= m.1 && m.2 <= m.3).then_some(m)
+        };
+        let mut best: Option<(u64, Vec<usize>, (i64, i64, i64, i64))> = None;
+        for (a, &first_member) in members.iter().enumerate() {
+            for &second_member in &members[a + 1..] {
+                let first_at = found[first_member].checksum.at;
+                let stride = found[second_member].checksum.at - first_at;
+                if stride == 0 {
+                    continue;
                 }
-                if best.is_none_or(|(_, _, c)| count > c) {
-                    best = Some((first, stride, count));
+                let Some(mut common) =
+                    meet(edges(&found[first_member]), edges(&found[second_member]))
+                else {
+                    continue;
+                };
+                let mut run = vec![first_member, second_member];
+                let mut next = found[second_member].checksum.at + stride;
+                while let Some((member, joined)) = members.iter().find_map(|&m| {
+                    (found[m].checksum.at == next)
+                        .then(|| meet(common, edges(&found[m])).map(|j| (m, j)))
+                        .flatten()
+                }) {
+                    run.push(member);
+                    common = joined;
+                    next += stride;
+                }
+                if best.as_ref().is_none_or(|(_, r, _)| run.len() > r.len()) {
+                    best = Some((stride, run, common));
                 }
             }
         }
-        let Some((first, stride, run)) = best else {
+        let Some((stride, in_run, (s_lo, s_hi, e_lo, e_hi))) = best else {
             continue;
         };
-        // The edges every slot of the run allows; the widest such range.
-        let in_run: Vec<usize> = (0..run)
-            .filter_map(|k| {
-                let at = first + u64::from(k) * stride;
-                members
-                    .iter()
-                    .copied()
-                    .find(|&m| found[m].checksum.at == at)
-            })
-            .collect();
-        let (mut s_lo, mut s_hi, mut e_lo, mut e_hi) = (i64::MIN, i64::MAX, i64::MIN, i64::MAX);
-        for &m in &in_run {
-            let (a, b, c, d) = edges(&found[m]);
-            s_lo = s_lo.max(a);
-            s_hi = s_hi.min(b);
-            e_lo = e_lo.max(c);
-            e_hi = e_hi.min(d);
-        }
-        if s_lo > s_hi || e_lo > e_hi {
-            continue;
-        }
+        let first = found[in_run[0]].checksum.at;
         let width = found[in_run[0]].checksum.width() as i64;
         // Widest, but slots may not overlap.
         let start_rel = s_lo;
