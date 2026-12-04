@@ -469,6 +469,12 @@ pub struct RetroArchCheatSelection {
     /// attestation so its saves can be recorded as made with cheats. Empty
     /// for a game with no save yet, and for launches that take none.
     pub pre_cheat_snapshots: Vec<String>,
+    /// EmuWiz's own cheat library only: the `.cht` (handler-1) addresses of
+    /// an original Game Boy game's work RAM bank 1 cheats. The launch writes
+    /// these entries turned off, opens its short command connection, checks
+    /// the memory map while the game runs and only then turns them on
+    /// ([`gb_bank1`]). Empty for every other launch.
+    pub gb_bank1_after_check: Vec<u32>,
 }
 
 fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
@@ -909,6 +915,19 @@ pub fn launch_prepared_command(
                 .push_str(&format!("{key} = \"{value}\"\n"));
         }
     }
+    // Game Boy work RAM bank 1 cheats (EmuWiz library only): written off,
+    // turned on after the launch's own memory-map check (see `gb_bank1`).
+    let mut bank1 = None;
+    if !cheats.gb_bank1_after_check.is_empty() {
+        bank1 = Some(prepare_gb_bank1(
+            &mut plan,
+            &cheats.gb_bank1_after_check,
+            seed_text.as_deref(),
+            seed_path.as_deref(),
+            &request.selected_content_path,
+            &launch_root,
+        ));
+    }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
         (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
             .ok()
@@ -975,15 +994,30 @@ pub fn launch_prepared_command(
             // The attestation is checked by the save observer, never trusted,
             // and never refuses the launch: without one the run is simply
             // not witnessed.
+            // The launch's own copy of the core options (bank-1 cheats only)
+            // must exist before RetroArch reads it; without it RetroArch
+            // would silently start with default options.
+            let channel = match &bank1 {
+                Some(Ok(b)) => {
+                    b.write_options_copy().map_err(|e| {
+                        format!("the launch's copy of the core options could not be written: {e}")
+                    })?;
+                    true
+                }
+                _ => false,
+            };
             match cheat_run_attestation(
                 &command.arguments,
                 &launch_root,
                 &request.selected_content_path,
                 &cheats.pre_cheat_snapshots,
             ) {
-                Ok(attestation) => {
-                    super::execution::spawn_retroarch_attested(command, &attestation, verify)
-                }
+                Ok(attestation) => super::execution::spawn_retroarch_attested(
+                    command,
+                    &attestation,
+                    channel,
+                    verify,
+                ),
                 // Not witnessed: the game still runs, and the player is told.
                 // Unsupported systems say so as information, not a failure.
                 Err(missing) => {
@@ -1002,6 +1036,9 @@ pub fn launch_prepared_command(
     );
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
+    }
+    if let Some(bank1) = bank1 {
+        finish_gb_bank1(&mut session, bank1);
     }
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
@@ -1031,6 +1068,151 @@ pub fn launch_prepared_command(
     }
 }
 
+/// A bank-1 launch's prepared state (see [`gb_bank1`]).
+struct GbBank1 {
+    toggles: Vec<gb_bank1::Toggle>,
+    crc32: u32,
+    /// The launch's own copy of the core options, when the person's core
+    /// options choose another Game Boy model: (path, text).
+    options_copy: Option<(PathBuf, String)>,
+}
+
+impl GbBank1 {
+    /// Written just before RetroArch starts, inside the launch's own
+    /// folder (removed with it). Refuses to replace anything.
+    fn write_options_copy(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some((path, text)) = &self.options_copy else {
+            return Ok(());
+        };
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()
+    }
+}
+
+/// Plans a bank-1 launch: the entries turned off in the launch's cheat
+/// file, stdin commands on, and the hardware mode read (never written) from
+/// the person's option files; another mode set for the core uses the
+/// launch's own copy (`global_core_options` + an absolute
+/// `core_options_path`, each given once). `Err`: the cheats stay off, why.
+fn prepare_gb_bank1(
+    plan: &mut super::cheat_launch_plan::CheatLaunchPlan,
+    wires: &[u32],
+    seed: Option<&str>,
+    real: Option<&Path>,
+    content: &Path,
+    launch_root: &Path,
+) -> Result<GbBank1, String> {
+    let derivative = plan
+        .derivative
+        .as_mut()
+        .ok_or("the launch has no cheat file of its own")?;
+    let text = String::from_utf8(derivative.bytes.clone())
+        .map_err(|_| "the launch's cheat file is not text")?;
+    // Off first: whatever happens next, these never start turned on.
+    let (off, toggles) = gb_bank1::switch_off(&text, wires)?;
+    derivative.bytes = off.into_bytes();
+    derivative.sha256 = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&derivative.bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let settings = plan
+        .retroarch
+        .as_mut()
+        .ok_or("the launch has no settings of its own")?;
+    let (Some(seed), Some(real)) = (seed, real) else {
+        return Err("your RetroArch settings could not be read".into());
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let files = gb_bank1::option_files(seed, real, home.as_deref())
+        .ok_or("RetroArch's option files could not be located")?;
+    let options_copy = match gb_bank1::hardware_mode(&files, content)? {
+        gb_bank1::HardwareMode::Original => None,
+        gb_bank1::HardwareMode::ForThisGame(mode) => {
+            return Err(format!(
+                "gambatte is set to run this game as \u{201c}{mode}\u{201d}; set Game Boy hardware to Auto or GB for it"
+            ));
+        }
+        gb_bank1::HardwareMode::ForTheCore { file, .. } => {
+            let original = fs::read_to_string(&file)
+                .map_err(|e| format!("{} could not be read: {e}", file.display()))?;
+            // Beside the launch's own settings copy, so it is removed with
+            // the launch's folder.
+            let copy = settings
+                .base_config_path
+                .parent()
+                .filter(|p| p.starts_with(launch_root))
+                .ok_or("the launch's settings are not in its own folder")?
+                .join("gambatte-gb-options.cfg");
+            Some((copy, gb_bank1::options_copy_text(&original)))
+        }
+    };
+    let crc32 = gb_bank1::content_crc32(content)?;
+    let contents = &mut settings.base_config_contents;
+    *contents = contents
+        .lines()
+        .filter(|l| {
+            let key = l.split('=').next().map(str::trim);
+            key != Some("stdin_cmd_enable")
+                && (options_copy.is_none()
+                    || (key != Some("core_options_path") && key != Some("global_core_options")))
+        })
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    contents.push_str("stdin_cmd_enable = \"true\"\n");
+    if let Some((copy, _)) = &options_copy {
+        contents.push_str("global_core_options = \"true\"\n");
+        contents.push_str(&format!("core_options_path = \"{}\"\n", copy.display()));
+    }
+    Ok(GbBank1 {
+        toggles,
+        crc32,
+        options_copy,
+    })
+}
+
+/// After the hand-off: the short connection, then the outcome in the
+/// receipt (the Play page reads [`gb_bank1::LEFT_OFF_NOTE`]).
+fn finish_gb_bank1(
+    session: &mut CheatRuntimeSession<LaunchedRetroArchProcess>,
+    bank1: Result<GbBank1, String>,
+) {
+    let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
+        if b.options_copy.is_some() {
+            session.note(gb_bank1::OPTIONS_COPY_NOTE);
+        }
+        let channel = session
+            .process_mut()
+            .and_then(LaunchedRetroArchProcess::take_command_channel)
+            .ok_or_else(|| {
+                gb_bank1::Failure::Off(
+                    "the short command connection to RetroArch could not be opened".into(),
+                )
+            })?;
+        gb_bank1::check_and_enable(channel, b.crc32, &b.toggles)
+    });
+    match outcome {
+        Ok(()) => session.note(gb_bank1::ON_NOTE),
+        Err(gb_bank1::Failure::Off(why)) => {
+            session.note(format!("{}{why}", gb_bank1::LEFT_OFF_NOTE));
+        }
+        Err(gb_bank1::Failure::MaybeOn(why)) => {
+            session.note(format!("{}{why}", gb_bank1::MAYBE_ON_NOTE));
+        }
+    }
+}
+
 /// Convenience for callers that only want the receipt.
 #[must_use]
 pub fn receipt_of(launch: &RetroArchCheatLaunch) -> Option<&CheatRuntimeReceipt> {
@@ -1042,6 +1224,9 @@ pub fn receipt_of(launch: &RetroArchCheatLaunch) -> Option<&CheatRuntimeReceipt>
 
 #[path = "cheat_runtime_retroarch/settings_writeback.rs"]
 pub mod settings_writeback;
+
+#[path = "cheat_runtime_retroarch/gb_bank1.rs"]
+pub mod gb_bank1;
 
 #[cfg(test)]
 mod tests;
