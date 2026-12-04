@@ -982,7 +982,7 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
         .keys()
         .any(|key| key.starts_with("retrodeck_"))
 }
-const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing.";
+const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing. Nothing has been changed; try again once the list below can be read.";
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";

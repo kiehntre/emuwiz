@@ -1869,9 +1869,16 @@ mod esde {
         std::fs::create_dir_all(list.parent().unwrap()).unwrap();
         std::fs::write(&list, "<gameList><game>").unwrap();
 
+        // History's preview: no Undo offered, and the list is named.
+        let preview = state.esde_undo_preview(state.applied().unwrap());
+        let error = preview.expect_err("an unreadable list is never previewed as safe");
+        assert!(error.contains(&list.display().to_string()), "{error}");
+
         state.rollback_last();
 
-        assert!(state.apply_error().unwrap().contains("Nothing was undone"));
+        let message = state.apply_error().unwrap();
+        assert!(message.contains("Nothing was undone"), "{message}");
+        assert!(message.contains(&list.display().to_string()), "{message}");
         assert!(link.is_symlink());
     }
 
