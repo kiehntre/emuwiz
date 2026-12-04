@@ -59,8 +59,10 @@ impl Write for Monitor {
                 }
                 "query-status" => format!("{{\"return\": {{\"running\": {}}}}}", !machine.paused),
                 "pmemsave" => {
-                    let start = usize::try_from(asked["arguments"]["val"].as_u64().unwrap()).unwrap();
-                    let size = usize::try_from(asked["arguments"]["size"].as_u64().unwrap()).unwrap();
+                    let start =
+                        usize::try_from(asked["arguments"]["val"].as_u64().unwrap()).unwrap();
+                    let size =
+                        usize::try_from(asked["arguments"]["size"].as_u64().unwrap()).unwrap();
                     let file = asked["arguments"]["filename"].as_str().unwrap();
                     let end = start + size - machine.short_by;
                     std::fs::write(file, &machine.ram[start..end]).unwrap();
@@ -136,7 +138,10 @@ fn the_game_is_named_from_the_running_machine_and_the_machine_is_left_running() 
     let mut backend = world.backend(ROBIN);
     let report = backend.probe().unwrap();
     assert_eq!(report.identity.content_name, "4343000C");
-    assert_eq!(report.system_label.as_deref(), Some("Xbox: Robin Hood:DotC"));
+    assert_eq!(
+        report.system_label.as_deref(),
+        Some("Xbox: Robin Hood:DotC")
+    );
     assert_eq!(backend.capabilities().scan, CapabilityStatus::Measured);
     assert_eq!(backend.capabilities().pause, CapabilityStatus::Measured);
     assert_eq!(
@@ -158,8 +163,7 @@ fn another_game_than_the_one_started_is_refused_and_the_machine_still_resumes() 
     let mut backend = world.backend(0x4d53_0004);
     let refused = backend.probe().unwrap_err();
     assert!(
-        refused.to_string().contains("Robin Hood:DotC")
-            && refused.to_string().contains("4D530004"),
+        refused.to_string().contains("Robin Hood:DotC") && refused.to_string().contains("4D530004"),
         "{refused}"
     );
     assert!(!world.machine.lock().unwrap().paused);
@@ -211,7 +215,10 @@ fn reads_return_the_bytes_asked_for_and_leave_no_file() {
     world.machine.lock().unwrap().ram[0x2000..0x2004].copy_from_slice(&[1, 2, 3, 4]);
     let mut backend = world.backend(ROBIN);
     let reply = backend.read(0x2000, 4).unwrap();
-    assert_eq!((reply.echoed_addr, reply.bytes.as_slice()), (0x2000, &[1u8, 2, 3, 4][..]));
+    assert_eq!(
+        (reply.echoed_addr, reply.bytes.as_slice()),
+        (0x2000, &[1u8, 2, 3, 4][..])
+    );
     // The end of memory: shorter, never past it.
     let reply = backend.read(RETAIL_RAM - 2, 16).unwrap();
     assert_eq!(reply.bytes.len(), 2);
@@ -261,17 +268,22 @@ fn frames_are_not_claimed() {
     let mut backend = world.backend(ROBIN);
     assert_eq!(backend.frame_count().unwrap(), None);
     let refused = backend.frame_advance().unwrap_err();
-    assert!(refused.to_string().contains("cannot step one frame"), "{refused}");
-    assert!(XemuBackend::new(
-        Qmp::connect(Monitor {
-            machine: world.machine.clone(),
-            pending: "{\"QMP\": {}}\n".bytes().collect(),
-            line: Vec::new(),
-        })
-        .unwrap(),
-        world.folder.path(),
-        32 * 1024 * 1024,
-        ROBIN
-    )
-    .is_err());
+    assert!(
+        refused.to_string().contains("cannot step one frame"),
+        "{refused}"
+    );
+    assert!(
+        XemuBackend::new(
+            Qmp::connect(Monitor {
+                machine: world.machine.clone(),
+                pending: "{\"QMP\": {}}\n".bytes().collect(),
+                line: Vec::new(),
+            })
+            .unwrap(),
+            world.folder.path(),
+            32 * 1024 * 1024,
+            ROBIN
+        )
+        .is_err()
+    );
 }

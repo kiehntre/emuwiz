@@ -78,16 +78,16 @@ fn the_players_hard_disk_is_played_from_but_only_ever_read() {
         ("eeprom.bin", "eeprom.bin", "eeprom"),
     ] {
         assert_eq!(std::fs::read_to_string(scratch.join(copy)).unwrap(), bytes);
-        assert_eq!(std::fs::read_to_string(world.theirs(original)).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(world.theirs(original)).unwrap(),
+            bytes
+        );
         assert!(
             settings.contains(&format!("'{}'", scratch.join(copy).display())),
             "{settings}"
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(disk).unwrap(),
-        "the player's saves"
-    );
+    assert_eq!(std::fs::read_to_string(disk).unwrap(), "the player's saves");
     assert!(!scratch.join("xbox_hdd.qcow2").exists());
 }
 
@@ -132,7 +132,11 @@ fn a_missing_hard_disk_or_a_name_the_settings_cannot_hold_refuses() {
     emulator.files.hard_disk = world.theirs("gone.qcow2");
     assert!(
         emulator
-            .prepare(world.scratch.path(), Path::new(GAME), SaveChoice::PlayersCopies)
+            .prepare(
+                world.scratch.path(),
+                Path::new(GAME),
+                SaveChoice::PlayersCopies
+            )
             .is_err()
     );
     assert_eq!(std::fs::read_dir(world.scratch.path()).unwrap().count(), 0);
@@ -143,7 +147,11 @@ fn a_missing_hard_disk_or_a_name_the_settings_cannot_hold_refuses() {
     let mut emulator = world.emulator();
     emulator.files.hard_disk = odd;
     let refused = emulator
-        .prepare(world.scratch.path(), Path::new(GAME), SaveChoice::PlayersCopies)
+        .prepare(
+            world.scratch.path(),
+            Path::new(GAME),
+            SaveChoice::PlayersCopies,
+        )
         .unwrap_err();
     assert!(refused.contains("cannot hold"), "{refused}");
     assert!(!world.scratch.path().join("xemu.toml").exists());
@@ -156,7 +164,11 @@ fn settings_already_in_the_folder_are_never_replaced() {
     assert!(
         world
             .emulator()
-            .prepare(world.scratch.path(), Path::new(GAME), SaveChoice::PlayersCopies)
+            .prepare(
+                world.scratch.path(),
+                Path::new(GAME),
+                SaveChoice::PlayersCopies
+            )
             .is_err()
     );
     assert_eq!(
