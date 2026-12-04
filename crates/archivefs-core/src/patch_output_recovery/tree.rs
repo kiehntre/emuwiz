@@ -244,6 +244,11 @@ impl TreePatchPlan {
         })
     }
 
+    /// Where the new tree is published; staging is created beside it.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
     fn revalidate(&self) -> io::Result<()> {
         validate_byte_limit(self.max_total_bytes)?;
         self.check_parent()?;
@@ -410,6 +415,14 @@ fn load(path: &Path) -> io::Result<(File, Receipt)> {
     {
         return Err(refuse("invalid tree journal paths/version"));
     }
+    // `review` never binds an input inside (or as) the destination; a journal
+    // that does could move a source tree, so it is not one of ours.
+    if receipt.plan.inputs.iter().any(|input| {
+        input.path.starts_with(&receipt.plan.destination)
+            || input.path.starts_with(&receipt.staging)
+    }) {
+        return Err(refuse("tree journal destination overlaps an input"));
+    }
     validate_byte_limit(receipt.plan.max_total_bytes)?;
     receipt.plan.check_parent()?;
     Ok((file, receipt))
@@ -436,25 +449,22 @@ pub fn inspect(journal: &Path) -> io::Result<TreePatchState> {
     state(&receipt)
 }
 
-/// What one tree journal records, for a History view. Read-only.
+/// The paths one tree journal binds, for a History view.
 #[derive(Clone, Debug)]
 pub struct TreePatchRecord {
     pub destination: PathBuf,
     pub staging: PathBuf,
     /// Every bound source/patch input, in review order.
     pub inputs: Vec<PathBuf>,
-    /// The verified location of the complete tree, or why neither location
-    /// holds it (changed, incomplete or conflicting). Never a guess.
-    pub state: Result<TreePatchState, String>,
 }
 
-/// Reads a journal's bound paths and the tree's verified state. Nothing is
-/// written; a journal that fails the same safety checks as `publish`/`undo`
-/// is an error, not a record.
-pub fn describe(journal: &Path) -> io::Result<TreePatchRecord> {
+/// Reads a journal's bound paths. Nothing is written and no tree is hashed,
+/// so a view can pick the journals it cares about before calling `inspect`.
+/// A journal that fails the same safety checks as `publish`/`undo` is an
+/// error, not a record.
+pub fn recorded(journal: &Path) -> io::Result<TreePatchRecord> {
     let (_lease, receipt) = load(journal)?;
     Ok(TreePatchRecord {
-        state: state(&receipt).map_err(|error| error.to_string()),
         destination: receipt.plan.destination.clone(),
         staging: receipt.staging.clone(),
         inputs: receipt

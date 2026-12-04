@@ -457,31 +457,54 @@ fn receipts_without_a_byte_policy_keep_the_original_default() {
 }
 
 #[test]
-fn describe_reports_bound_paths_and_each_verified_state_without_writing() {
+fn recorded_reports_bound_paths_without_hashing_or_writing() {
     let f = Fixture::new();
     let p = f.prepare();
-    let staged = describe(&p.journal_path).unwrap();
-    assert_eq!(staged.state, Ok(TreePatchState::Staged));
-    assert_eq!(staged.destination, f.plan.destination);
+    let record = recorded(&p.journal_path).unwrap();
+    assert_eq!(record.destination, f.plan.destination);
     assert_eq!(
-        staged.inputs,
+        record.inputs,
         vec![
             f.temp.path().join("source"),
             f.temp.path().join("patch.ips")
         ]
     );
-    assert_eq!(staged.staging.with_extension("json"), p.journal_path);
-    publish(&p.journal_path).unwrap();
+    assert_eq!(record.staging.with_extension("json"), p.journal_path);
+    // The paths are readable even when the tree no longer verifies: reading
+    // them never depends on (or performs) hashing the tree.
+    fs::write(record.staging.join("nested/track.bin"), b"edited").unwrap();
+    assert!(inspect(&p.journal_path).is_err());
     assert_eq!(
-        describe(&p.journal_path).unwrap().state,
-        Ok(TreePatchState::Published)
+        recorded(&p.journal_path).unwrap().destination,
+        f.plan.destination
     );
-    // A changed published tree has no verified state; it is reported, not guessed.
-    fs::write(f.plan.destination.join("nested/track.bin"), b"edited").unwrap();
-    assert!(describe(&p.journal_path).unwrap().state.is_err());
     assert_eq!(
-        fs::read(f.plan.destination.join("nested/track.bin")).unwrap(),
+        fs::read(record.staging.join("nested/track.bin")).unwrap(),
         b"edited"
     );
+    f.assert_source();
+}
+
+#[test]
+fn journal_whose_destination_is_or_contains_an_input_is_refused() {
+    let f = Fixture::new();
+    let p = f.prepare();
+    let (lease, receipt) = load(&p.journal_path).unwrap();
+    drop(lease);
+    let source = f.temp.path().join("source");
+    for destination in [source.clone(), f.temp.path().to_owned()] {
+        let mut forged = receipt.clone();
+        forged.plan.destination = destination;
+        fs::write(&p.journal_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert!(load(&p.journal_path).is_err());
+        assert!(recorded(&p.journal_path).is_err());
+        assert!(publish(&p.journal_path).is_err());
+        assert!(undo(&p.journal_path).is_err());
+    }
+    // An input nested inside the destination is refused the same way.
+    let mut forged = receipt.clone();
+    forged.plan.inputs[0].path = forged.plan.destination.join("inner");
+    fs::write(&p.journal_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+    assert!(load(&p.journal_path).is_err());
     f.assert_source();
 }

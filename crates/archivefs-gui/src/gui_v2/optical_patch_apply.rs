@@ -22,6 +22,7 @@ pub(super) use saturn::show as show_saturn;
 
 const JOURNAL_PREFIX: &str = ".emuwiz-patch-tree-";
 const MAX_JOURNALS: usize = 256;
+const MAX_UNFINISHED_SHOWN: usize = 32;
 
 type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>;
 
@@ -90,39 +91,83 @@ struct Record {
     state: Result<TreePatchState, String>,
 }
 
+/// What "Check patched copies" found beside one disc.
+#[derive(Clone, Debug, Default)]
+struct History {
+    found: Vec<Record>,
+    /// Journals that could not be read; left alone.
+    unreadable: usize,
+    /// Journals beyond `MAX_JOURNALS` that were not read at all.
+    unchecked: usize,
+    /// Hidden staging folders with no journal: copies that never finished.
+    /// They belong to no recorded disc, so they are listed for every disc.
+    unfinished: Vec<PathBuf>,
+}
+
 /// Core's tree journals in `parent` that bind `bound` (the Saturn set folder
-/// or the GDI descriptor) as an input, and how many journals there could not
-/// be read. Read-only; hashing a large tree takes time, so call on a worker.
-fn records(parent: &Path, bound: &Path) -> (Vec<Record>, usize) {
+/// or the GDI descriptor) as an input. Read-only; hashing a large tree takes
+/// time, so call on a worker.
+fn records(parent: &Path, bound: &Path) -> History {
+    records_with(parent, bound, |journal| {
+        tree::inspect(journal).map_err(|error| error.to_string())
+    })
+}
+
+/// Reads every journal's bound paths first (cheap), and asks `state_of` to
+/// verify a tree only for the journals that bind `bound`: checking one disc
+/// never hashes another game's patched copy.
+fn records_with(
+    parent: &Path,
+    bound: &Path,
+    state_of: impl Fn(&Path) -> Result<TreePatchState, String>,
+) -> History {
+    let mut history = History::default();
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return (Vec::new(), 0);
+        return history;
     };
-    let mut journals: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(JOURNAL_PREFIX) && name.ends_with(".json"))
-        })
-        .collect();
-    journals.sort();
-    journals.truncate(MAX_JOURNALS);
-    let mut found = Vec::new();
-    let mut unreadable = 0;
-    for journal in journals {
-        match tree::describe(&journal) {
-            Ok(record) if record.inputs.iter().any(|input| input == bound) => found.push(Record {
-                journal,
-                destination: record.destination,
-                staging: record.staging,
-                state: record.state,
-            }),
-            Ok(_) => {} // Another game's operation.
-            Err(_) => unreadable += 1,
+    let mut journals = Vec::new();
+    let mut staging = Vec::new();
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        let ours = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(JOURNAL_PREFIX));
+        if !ours {
+            continue;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            journals.push(path);
+        } else if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            staging.push(path);
         }
     }
-    (found, unreadable)
+    journals.sort();
+    staging.sort();
+    history.unfinished = staging
+        .into_iter()
+        .filter(|folder| !journals.contains(&folder.with_extension("json")))
+        .take(MAX_UNFINISHED_SHOWN)
+        .collect();
+    history.unchecked = journals.len().saturating_sub(MAX_JOURNALS);
+    journals.truncate(MAX_JOURNALS);
+    for journal in journals {
+        match tree::recorded(&journal) {
+            Ok(record) if record.inputs.iter().any(|input| input == bound) => {
+                history.found.push(Record {
+                    state: state_of(&journal),
+                    journal,
+                    destination: record.destination,
+                    staging: record.staging,
+                });
+            }
+            Ok(_) => {} // Another game's operation: not hashed.
+            Err(_) => history.unreadable += 1,
+        }
+    }
+    history
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +199,7 @@ struct Workflow {
     confirmed: bool,
     error: Option<String>,
     applied: Option<Applied>,
-    history: Option<(Vec<Record>, usize)>,
+    history: Option<History>,
     pending: Option<(PathBuf, Action)>,
     pending_confirmed: bool,
     note: Option<String>,
@@ -294,7 +339,8 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         if let Some(note) = &state.note {
             ui.label(note);
         }
-        if let Some((found, unreadable)) = &state.history {
+        if let Some(history) = &state.history {
+            let (found, unreadable) = (&history.found, &history.unreadable);
             if found.is_empty() {
                 ui.label("No patched copies are recorded for this disc.");
             }
@@ -362,6 +408,26 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                 ui.weak(format!(
                     "{unreadable} patch journal(s) in this folder could not be read and were left alone."
                 ));
+            }
+            if history.unchecked > 0 {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "This folder holds more than {MAX_JOURNALS} patch journals. {} were not \
+                         checked, so a patched copy of this disc may be missing from this list.",
+                        history.unchecked
+                    ),
+                );
+            }
+            if !history.unfinished.is_empty() {
+                ui.label(
+                    "Unfinished copies in this folder (a patch that failed or was interrupted, \
+                     for this or another disc). EmuWiz does not use them and never deletes \
+                     them; each is safe to remove yourself once no patch is running:",
+                );
+                for folder in &history.unfinished {
+                    ui.weak(folder.display().to_string());
+                }
             }
         }
         if apply_now.is_some() || act.is_some() {

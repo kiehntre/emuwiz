@@ -92,7 +92,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
     assert_eq!(reviewed.destination, library.join("Game (Japan).patched"));
     // Preview writes nothing at all.
     assert!(!reviewed.destination.exists());
-    assert!(records(&library, &f.folder).0.is_empty());
+    assert!(records(&library, &f.folder).found.is_empty());
     assert!(
         reviewed
             .lines
@@ -118,14 +118,16 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
     assert_eq!(fs::read(&f.patch).unwrap(), patch_before);
 
     // History: exactly this game's operation, Published.
-    let (found, unreadable) = records(&library, &f.folder);
-    assert_eq!(unreadable, 0);
+    let history = records(&library, &f.folder);
+    assert_eq!((history.unreadable, history.unchecked), (0, 0));
+    assert!(history.unfinished.is_empty());
+    let found = history.found;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].journal, applied.journal);
     assert_eq!(found[0].state, Ok(TreePatchState::Published));
     assert!(
         records(&library, &library.join("Another Game"))
-            .0
+            .found
             .is_empty()
     );
 
@@ -139,7 +141,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
     // Undo: out of the library, bytes kept, original still unchanged.
     run(Action::Undo, &applied.journal).unwrap();
     assert!(!applied.destination.exists());
-    let (found, _) = records(&library, &f.folder);
+    let found = records(&library, &f.folder).found;
     assert_eq!(found[0].state, Ok(TreePatchState::Staged));
     assert_eq!(
         fs::read(found[0].staging.join("data.bin")).unwrap()[30000],
@@ -159,6 +161,68 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
         0x33
     );
     assert_eq!(snapshot(&f.folder), before);
+}
+
+/// Another game's finished patch journal in the same library folder.
+fn other_games_journal(library: &Path) -> PathBuf {
+    let other = library.join("Other Game");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("disc.bin"), b"another game").unwrap();
+    let plan = tree::TreePatchPlan::review(&[other], &library.join("Other Game.patched")).unwrap();
+    tree::prepare(
+        &plan,
+        |staging| fs::write(staging.join("disc.bin"), b"another game, patched"),
+        |_| Ok(()),
+    )
+    .unwrap()
+    .journal_path
+}
+
+#[test]
+fn checking_one_discs_copies_verifies_only_that_discs_journals() {
+    let f = saturn();
+    let library = f.temp.path().join("library");
+    let applied = apply(&saturn::review(&f.cue, &f.patch, 1).unwrap()).unwrap();
+    let other = other_games_journal(&library);
+    let verified = std::cell::RefCell::new(Vec::new());
+    let history = records_with(&library, &f.folder, |journal| {
+        verified.borrow_mut().push(journal.to_owned());
+        tree::inspect(journal).map_err(|error| error.to_string())
+    });
+    assert_eq!(*verified.borrow(), vec![applied.journal.clone()]);
+    assert!(!verified.borrow().contains(&other));
+    assert_eq!(history.found.len(), 1);
+    assert_eq!(history.found[0].state, Ok(TreePatchState::Published));
+    assert_eq!((history.unreadable, history.unchecked), (0, 0));
+    // The other game's copy is still intact and still its own.
+    assert_eq!(tree::inspect(&other).unwrap(), TreePatchState::Staged);
+}
+
+#[test]
+fn unfinished_copies_and_journals_past_the_limit_are_reported_not_dropped() {
+    let f = saturn();
+    let library = f.temp.path().join("library");
+    // A staging folder with no journal: a copy that never finished.
+    let orphan = library.join(".emuwiz-patch-tree-orphan");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("data.bin"), b"partial").unwrap();
+    let history = records(&library, &f.folder);
+    assert_eq!(history.unfinished, vec![orphan.clone()]);
+    assert_eq!(history.unchecked, 0);
+    // A staged copy that has its journal is not "unfinished".
+    other_games_journal(&library);
+    assert_eq!(
+        records(&library, &f.folder).unfinished,
+        vec![orphan.clone()]
+    );
+    for n in 0..MAX_JOURNALS + 3 {
+        fs::write(library.join(format!("{JOURNAL_PREFIX}~{n:04}.json")), b"{}").unwrap();
+    }
+    let history = records(&library, &f.folder);
+    assert_eq!(history.unchecked, 4);
+    assert_eq!(history.unreadable, MAX_JOURNALS - 1);
+    // Listing never removes or changes anything.
+    assert_eq!(fs::read(orphan.join("data.bin")).unwrap(), b"partial");
 }
 
 #[test]
@@ -343,13 +407,13 @@ fn gdi_file_replacement_makes_a_new_copy_and_undo_leaves_the_original_alone() {
     );
     assert_eq!(snapshot(&f.folder), before, "original GDI set unchanged");
 
-    let (found, _) = records(&library, &f.descriptor);
+    let found = records(&library, &f.descriptor).found;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].state, Ok(TreePatchState::Published));
     run(Action::Undo, &applied.journal).unwrap();
     assert!(!applied.destination.exists());
     assert_eq!(
-        records(&library, &f.descriptor).0[0].state,
+        records(&library, &f.descriptor).found[0].state,
         Ok(TreePatchState::Staged)
     );
     assert_eq!(snapshot(&f.folder), before);
