@@ -63,7 +63,7 @@ struct SumByHand {
     algorithm: Algorithm,
     big: bool,
     finish: Finish,
-    /// The total it is subtracted from, for [`Finish::Total`].
+    /// The value for [`Finish::Total`], [`Finish::Offset`] or [`Finish::Xor`].
     total: String,
     /// Count the checksum's own bytes as zero.
     gap_itself: bool,
@@ -517,6 +517,8 @@ impl Creator {
         let width = form.algorithm.width() as u64;
         let finish = match form.finish {
             Finish::Total(_) => Finish::Total(read(&form.total, "total")?),
+            Finish::Offset(_) => Finish::Offset(read(&form.total, "value added")?),
+            Finish::Xor(_) => Finish::Xor(read(&form.total, "value its bits are flipped by")?),
             other => other,
         };
         let repeat = if form.slots.trim().is_empty() {
@@ -995,14 +997,22 @@ fn sum_by_hand(ui: &mut egui::Ui, creator: &mut Creator) {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut form.finish, Finish::None, "as it is");
                 ui.selectable_value(&mut form.finish, Finish::Invert, "inverted");
-                let total = matches!(form.finish, Finish::Total(_));
-                if ui
-                    .selectable_label(total, "subtracted from a total")
-                    .clicked()
-                {
-                    form.finish = Finish::Total(0);
+                let choices = [
+                    (Finish::Total(0), "subtracted from a total"),
+                    (Finish::Offset(0), "plus a value"),
+                    (Finish::Xor(0), "bits flipped by a value"),
+                ];
+                for (finish, label) in choices {
+                    let chosen =
+                        std::mem::discriminant(&form.finish) == std::mem::discriminant(&finish);
+                    if ui.selectable_label(chosen, label).clicked() {
+                        form.finish = finish;
+                    }
                 }
-                if total {
+                if matches!(
+                    form.finish,
+                    Finish::Total(_) | Finish::Offset(_) | Finish::Xor(_)
+                ) {
                     ui.add(egui::TextEdit::singleline(&mut form.total).desired_width(70.0));
                 }
             });

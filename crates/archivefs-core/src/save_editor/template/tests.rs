@@ -1279,3 +1279,355 @@ fn a_slot_still_empty_in_the_first_copy_is_found_once_it_is_used() {
         "{rule:?}"
     );
 }
+
+/// Three slots of a made-up game protected by `rule` (positions in slot
+/// one), `stride` apart, from 0x40. An unused slot holds `filler` bytes (or
+/// leftover noise when None) and no marker.
+fn designed(
+    rule: &checksum::TemplateChecksum,
+    stride: usize,
+    used: [Option<u8>; 3],
+    filler: Option<u8>,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x2000];
+    for (index, level) in used.into_iter().enumerate() {
+        let by = index * stride;
+        let base = 0x40 + by;
+        match (level, filler) {
+            (None, Some(byte)) => bytes[base..base + stride].fill(byte),
+            _ => {
+                let fill = noise(300 + index as u32);
+                bytes[base..base + stride].copy_from_slice(&fill[..stride]);
+            }
+        }
+        if let Some(level) = level {
+            bytes[base + 0x30..base + 0x30 + SLOT_MARK.len()].copy_from_slice(SLOT_MARK);
+            bytes[base + 0x60] = level;
+            bytes[base + 0x61] = level.wrapping_mul(7);
+            let mut slot = rule.clone();
+            slot.at += by as u64;
+            slot.start += by as u64;
+            slot.end += by as u64;
+            slot.put(&mut bytes);
+        }
+    }
+    bytes
+}
+
+fn design(
+    algorithm: checksum::Algorithm,
+    order: ByteOrder,
+    finish: checksum::Finish,
+    at: u64,
+    covered: std::ops::Range<u64>,
+) -> checksum::TemplateChecksum {
+    checksum::TemplateChecksum {
+        name: "Checksum".into(),
+        at,
+        start: covered.start,
+        end: covered.end,
+        gap: None,
+        algorithm,
+        order,
+        finish,
+        repeat: None,
+    }
+}
+
+#[test]
+fn checksum_variants_match_published_check_values() {
+    use checksum::Algorithm;
+    let text = b"123456789";
+    assert_eq!(Algorithm::Crc16Kermit.of(text, ByteOrder::Little), 0x2189);
+    assert_eq!(Algorithm::Crc16X25.of(text, ByteOrder::Little), 0x906E);
+    assert_eq!(Algorithm::Crc16Modbus.of(text, ByteOrder::Little), 0x4B37);
+    assert_eq!(Algorithm::Crc16Umts.of(text, ByteOrder::Little), 0xFEE8);
+    assert_eq!(
+        Algorithm::Crc32Bzip2.of(text, ByteOrder::Little),
+        0xFC89_1918
+    );
+    assert_eq!(Algorithm::Crc32c.of(text, ByteOrder::Little), 0xE306_9283);
+    let bytes = [0x01, 0x02, 0x03, 0x04, 0xFF, 0xFF];
+    assert_eq!(Algorithm::Xor8.of(&bytes, ByteOrder::Little), 0x04);
+    assert_eq!(
+        Algorithm::Xor16.of(&bytes, ByteOrder::Big),
+        0x0102 ^ 0x0304 ^ 0xFFFF
+    );
+    assert_eq!(Algorithm::Sum32.of(&bytes, ByteOrder::Little), 0x0208);
+}
+
+/// Designs real games use whose constant is their own (documented for
+/// Super Mario World, A Link to the Past, Dragon Warrior Monsters, Illusion
+/// of Gaia and others) and CRCs of any start value: each is found from three
+/// copies as one rule for every slot, named when it is a catalogue variant.
+#[test]
+fn checksums_with_a_constant_of_the_games_own_are_found_per_slot() {
+    use checksum::{Algorithm, Finish};
+    let stride = 0x200usize;
+    let cases: Vec<(&str, checksum::TemplateChecksum, Option<u8>)> = vec![
+        (
+            "sum that must reach 0x5A5A, checksum after the slot data",
+            design(
+                Algorithm::Sum16,
+                ByteOrder::Little,
+                Finish::Total(0x5A5A),
+                0x40 + 0x1FE,
+                0x40..0x40 + 0x1FE,
+            ),
+            None,
+        ),
+        (
+            "sum started from 0x4638, checksum first, unused slots blank",
+            design(
+                Algorithm::Sum16,
+                ByteOrder::Little,
+                Finish::Offset(0x4638),
+                0x40,
+                0x42..0x40 + 0x200,
+            ),
+            Some(0xFF),
+        ),
+        (
+            "word sum started from 0x3652, highest byte first, in a header",
+            design(
+                Algorithm::Words16,
+                ByteOrder::Big,
+                Finish::Offset(0x3652),
+                0x40,
+                0x48..0x40 + 0x200,
+            ),
+            Some(0),
+        ),
+        (
+            "exclusive-or of words started from a value",
+            design(
+                Algorithm::Xor16,
+                ByteOrder::Little,
+                Finish::Xor(0x3652),
+                0x40 + 0x1FE,
+                0x40..0x40 + 0x1FE,
+            ),
+            None,
+        ),
+        (
+            "CRC-16/X-25 per slot",
+            design(
+                Algorithm::Crc16X25,
+                ByteOrder::Little,
+                Finish::None,
+                0x40 + 0x1FE,
+                0x40..0x40 + 0x1FE,
+            ),
+            None,
+        ),
+        (
+            "CRC-32 with a start value of the game's own",
+            design(
+                Algorithm::Crc32,
+                ByteOrder::Big,
+                Finish::Xor(0x1234_5678),
+                0x40,
+                0x44..0x40 + 0x200,
+            ),
+            Some(0xFF),
+        ),
+    ];
+    for (what, rule, filler) in cases {
+        let copies = [
+            designed(&rule, stride, [Some(1), Some(5), None], filler),
+            designed(&rule, stride, [Some(2), Some(6), None], filler),
+            designed(&rule, stride, [Some(3), Some(6), Some(9)], filler),
+        ];
+        let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+        let findings = checksum::find(&views).unwrap();
+        let found = findings
+            .found
+            .iter()
+            .find(|f| f.checksum.repeat.is_some() && !f.ambiguous)
+            .unwrap_or_else(|| panic!("{what}: {findings:#?}"));
+        let checksum = &found.checksum;
+        assert_eq!(checksum.at, rule.at, "{what}: {checksum:?}");
+        assert_eq!(checksum.algorithm, rule.algorithm, "{what}: {checksum:?}");
+        assert_eq!(checksum.order, rule.order, "{what}: {checksum:?}");
+        let repeat = checksum.repeat.as_ref().unwrap();
+        assert_eq!((repeat.count, repeat.stride), (3, stride as u64), "{what}");
+        // Whatever edges and constant it settled on, it is the game's rule
+        // for every slot in use, in every copy, and for an edit.
+        for copy in &copies {
+            for slot in checksum.in_use(copy) {
+                assert!(slot.ok(copy), "{what}: {slot:?}");
+            }
+        }
+        let mut edited = copies[2].clone();
+        edited[0x40 + stride + 0x61] ^= 0x5A;
+        for slot in checksum.in_use(&edited) {
+            slot.put(&mut edited);
+        }
+        let mut truth = rule.clone();
+        truth.at += stride as u64;
+        truth.start += stride as u64;
+        truth.end += stride as u64;
+        assert!(truth.ok(&edited), "{what}: the fix-up is the game's own");
+        assert!(checksum.describe().contains("slots"), "{what}");
+    }
+}
+
+/// Copies with changes but no checksum: nothing is offered, constant or
+/// not.
+#[test]
+fn copies_without_a_checksum_offer_no_rule() {
+    let base = noise(42);
+    let copies: Vec<Vec<u8>> = (0..4u8)
+        .map(|n| {
+            let mut copy = base[..0x2000].to_vec();
+            copy[0x123] = n * 3 + 1;
+            copy[0x124] = n.wrapping_mul(29);
+            copy[0x800] = 0x40 + n;
+            copy[0x1500..0x1502].copy_from_slice(&(1000u16 + u16::from(n) * 37).to_le_bytes());
+            copy
+        })
+        .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let offered: Vec<_> = findings
+        .found
+        .iter()
+        .filter(|f| !f.ambiguous && !f.weak)
+        .collect();
+    assert!(offered.is_empty(), "{offered:#?}");
+}
+
+/// A file protected in two independent ways: a CRC-32 over a header and a
+/// sum with a constant per slot. Both are found.
+#[test]
+fn independently_protected_regions_are_each_found() {
+    use checksum::{Algorithm, Finish};
+    let stride = 0x200usize;
+    let slots = design(
+        Algorithm::Sum16,
+        ByteOrder::Little,
+        Finish::Total(0x5A5A),
+        0x40 + 0x1FE,
+        0x40..0x40 + 0x1FE,
+    );
+    let header = design(
+        Algorithm::Crc32,
+        ByteOrder::Little,
+        Finish::None,
+        0x1C00,
+        0x1C04..0x1D00,
+    );
+    let copies: Vec<Vec<u8>> = [
+        [Some(1), Some(5), None],
+        [Some(2), Some(6), None],
+        [Some(3), Some(6), Some(9)],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, used)| {
+        let mut copy = designed(&slots, stride, used, None);
+        copy[0x1C04..0x1D00].copy_from_slice(&noise(900)[..0xFC]);
+        copy[0x1C10] = n as u8;
+        copy[0x1C11] = 0x80 | n as u8;
+        header.put(&mut copy);
+        copy
+    })
+    .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let usable: Vec<_> = findings.found.iter().filter(|f| !f.ambiguous).collect();
+    assert!(
+        usable
+            .iter()
+            .any(|f| f.checksum.repeat.is_some() && f.checksum.at == slots.at),
+        "{findings:#?}"
+    );
+    assert!(
+        usable
+            .iter()
+            .any(|f| f.checksum.at == header.at && f.checksum.algorithm == Algorithm::Crc32),
+        "{findings:#?}"
+    );
+}
+
+/// Real Dragon Warrior I & II (GBC) saves made in a scratch emulator: three
+/// journals 0x400 bytes apart, each starting with a 16-bit sum of the rest
+/// of the journal started from a value of the game's own. Run with
+/// EMUWIZ_REAL_DW_COPIES naming a folder of copies; EMUWIZ_REAL_SAVE_OUT
+/// names where to write a copy with journal 1's name changed, fixed up by
+/// the rule found, for trying in the game.
+#[test]
+#[ignore = "needs real save copies"]
+fn real_dragon_warrior_journals_are_found_as_one_seeded_sum() {
+    let Some(folder) = std::env::var_os("EMUWIZ_REAL_DW_COPIES") else {
+        return;
+    };
+    let mut paths: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "srm"))
+        .collect();
+    paths.sort();
+    let copies: Vec<Vec<u8>> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let started = std::time::Instant::now();
+    let findings = checksum::find(&views).unwrap();
+    eprintln!("searched in {:?}", started.elapsed());
+    for f in &findings.found {
+        eprintln!(
+            "found: {} | ambiguous {} weak {} uncertain {:?} | {}",
+            f.checksum.summary(),
+            f.ambiguous,
+            f.weak,
+            f.uncertain,
+            f.checksum.describe()
+        );
+    }
+    for limit in &findings.limits {
+        eprintln!("limit: {limit}");
+    }
+    let rule = findings
+        .found
+        .iter()
+        .filter(|f| !f.ambiguous && f.checksum.repeat.is_some())
+        .max_by_key(|f| f.checksum.repeat.as_ref().unwrap().count)
+        .expect("a rule for the journals");
+    let checksum = &rule.checksum;
+    assert_eq!(
+        (checksum.at, checksum.algorithm),
+        (0, checksum::Algorithm::Sum16)
+    );
+    assert_eq!(checksum.repeat.as_ref().unwrap().stride, 0x400);
+    // The documented rule (a sum from byte 2 to the journal's end, started
+    // from 0x4638) agrees with what was found on every journal in use.
+    let documented = |base: usize, save: &[u8]| {
+        let sum = save[base + 2..base + 0x400]
+            .iter()
+            .fold(0x4638u16, |s, b| s.wrapping_add(u16::from(*b)));
+        sum == u16::from_le_bytes([save[base], save[base + 1]])
+    };
+    for copy in &copies {
+        for slot in checksum.in_use(copy) {
+            assert!(
+                slot.ok(copy) && documented(slot.at as usize, copy),
+                "{slot:?}"
+            );
+        }
+    }
+    // Journal 1's name, changed and fixed up, is still the game's own sum.
+    let latest = copies.last().unwrap();
+    let mut renamed = latest.clone();
+    renamed[0x116] = 0x19; // "P"
+    for slot in checksum.in_use(&renamed) {
+        slot.put(&mut renamed);
+    }
+    assert!(documented(0, &renamed));
+    let changed: Vec<usize> = (0..renamed.len())
+        .filter(|&i| renamed[i] != latest[i])
+        .collect();
+    assert!(changed.iter().all(|&i| i < 0x400), "{changed:?}");
+    eprintln!("renamed copy changed {changed:?}");
+    if let Some(out) = std::env::var_os("EMUWIZ_REAL_SAVE_OUT") {
+        fs::write(out, &renamed).unwrap();
+    }
+}
