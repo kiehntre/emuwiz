@@ -1162,7 +1162,9 @@ mod tests {
             other => panic!("expected ambiguous, got {other:?}"),
         }
         // Every core with more than one profile is reported as ambiguous.
-        for p in PROFILES {
+        // Standalone emulators (PCSX2, xemu) have no core file: they are
+        // chosen by starting their own session, never by a core.
+        for p in PROFILES.iter().filter(|p| !p.core_file.is_empty()) {
             let n = PROFILES
                 .iter()
                 .filter(|q| q.core_file == p.core_file)
@@ -1174,6 +1176,10 @@ mod tests {
                 "{}",
                 p.id
             );
+        }
+        // ...and no core, however named, picks one of them.
+        for core in ["/x/.so", "/x/pcsx2.so", "/x/xemu.so"] {
+            assert_eq!(for_core(Path::new(core)), CoreProfiles::NoProfile, "{core}");
         }
     }
 
