@@ -9,7 +9,7 @@
 //! transport-scoped and disabled by default, and must document its privacy
 //! implications. This module deliberately provides no proxy support.
 //!
-//! Reviewed production inventory (15 sites in 14 files):
+//! Reviewed production inventory (16 sites in 15 files):
 //! - `dat::updates::HttpsManagedDatTransport::new`
 //! - `emulator_download::HttpsEmulatorDownloadTransport::new`
 //! - `emulator_update::HttpsUpdateDownloader::download`
@@ -20,6 +20,7 @@
 //! - `identity_source::managed_snapshot::HttpsManagedSourceTransport::default`
 //! - `identity_source::romm::client::UreqTransport::new`
 //! - `identity_source::screenscraper::UreqTransport::new`
+//! - `metadata_engine::http::UreqEngineTransport::new`
 //! - `mod_download_transport::UreqModDownloadBackend::with_resolver`
 //! - `moddb::UreqModDbTransport::default`
 //! - `patch_manager::cheat_sources::HttpsCheatSourceTransport::new`

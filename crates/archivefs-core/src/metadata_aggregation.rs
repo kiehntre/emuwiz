@@ -20,15 +20,28 @@ pub enum Provider {
     Romm,
     ScreenScraper,
     Bundled,
+    /// A correction the user typed or a picture the user chose.
+    Manual,
+    /// Hasheous hash lookup: publisher plus other providers' game ids.
+    Hasheous,
+    /// libretro thumbnails, keyed by the verified catalogue name.
+    LibretroThumbnails,
+    TheGamesDb,
+    SteamGridDb,
 }
 
 impl Provider {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::Local,
         Self::EsDe,
         Self::Romm,
         Self::ScreenScraper,
         Self::Bundled,
+        Self::Manual,
+        Self::Hasheous,
+        Self::LibretroThumbnails,
+        Self::TheGamesDb,
+        Self::SteamGridDb,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -38,7 +51,34 @@ impl Provider {
             Self::Romm => "RomM",
             Self::ScreenScraper => "ScreenScraper",
             Self::Bundled => "Bundled",
+            Self::Manual => "Your correction",
+            Self::Hasheous => "Hasheous",
+            Self::LibretroThumbnails => "libretro thumbnails",
+            Self::TheGamesDb => "TheGamesDB",
+            Self::SteamGridDb => "SteamGridDB",
         }
+    }
+
+    /// Stable lower-case name for settings, file names and the command line.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::EsDe => "es-de",
+            Self::Romm => "romm",
+            Self::ScreenScraper => "screenscraper",
+            Self::Bundled => "bundled",
+            Self::Manual => "manual",
+            Self::Hasheous => "hasheous",
+            Self::LibretroThumbnails => "libretro-thumbnails",
+            Self::TheGamesDb => "thegamesdb",
+            Self::SteamGridDb => "steamgriddb",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.slug() == slug.trim().to_ascii_lowercase())
     }
 }
 
@@ -50,6 +90,54 @@ pub enum AssetKind {
     Screenshot,
     Logo,
     HeroBackground,
+    TitleScreen,
+    Video,
+    Manual,
+}
+
+impl AssetKind {
+    pub const ALL: [Self; 8] = [
+        Self::CoverFront,
+        Self::CoverBack,
+        Self::Screenshot,
+        Self::Logo,
+        Self::HeroBackground,
+        Self::TitleScreen,
+        Self::Video,
+        Self::Manual,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoverFront => "Cover",
+            Self::CoverBack => "Back cover",
+            Self::Screenshot => "Screenshot",
+            Self::Logo => "Logo",
+            Self::HeroBackground => "Background",
+            Self::TitleScreen => "Title screen",
+            Self::Video => "Video",
+            Self::Manual => "Manual",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::CoverFront => "cover",
+            Self::CoverBack => "back-cover",
+            Self::Screenshot => "screenshot",
+            Self::Logo => "logo",
+            Self::HeroBackground => "background",
+            Self::TitleScreen => "title-screen",
+            Self::Video => "video",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.slug() == slug.trim().to_ascii_lowercase())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,6 +153,57 @@ pub enum MetadataField {
     Rating,
     Region,
     Platform,
+}
+
+impl MetadataField {
+    pub const ALL: [Self; 10] = [
+        Self::Title,
+        Self::Description,
+        Self::ReleaseDate,
+        Self::Developer,
+        Self::Publisher,
+        Self::Genre,
+        Self::Players,
+        Self::Rating,
+        Self::Region,
+        Self::Platform,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Description => "Description",
+            Self::ReleaseDate => "Release date",
+            Self::Developer => "Developer",
+            Self::Publisher => "Publisher",
+            Self::Genre => "Genre",
+            Self::Players => "Players",
+            Self::Rating => "Rating",
+            Self::Region => "Region",
+            Self::Platform => "Platform",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Description => "description",
+            Self::ReleaseDate => "release-date",
+            Self::Developer => "developer",
+            Self::Publisher => "publisher",
+            Self::Genre => "genre",
+            Self::Players => "players",
+            Self::Rating => "rating",
+            Self::Region => "region",
+            Self::Platform => "platform",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|field| field.slug() == slug.trim().to_ascii_lowercase())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -206,6 +345,34 @@ pub fn add_screenscraper(
 /// distinction from a provider-level winner: a cover may come from Local,
 /// screenshots from ES-DE, and description from a cached ScreenScraper record.
 pub fn resolve(input: AggregationInput) -> ResolvedMetadata {
+    resolve_ordered(input, None)
+}
+
+/// [`resolve`] with a configured provider order. Source classes still decide
+/// first (a correction beats a verified catalogue fact, which beats local
+/// evidence, which beats any provider); `priority` only orders providers
+/// inside one class. A provider missing from `priority` ranks after every
+/// listed one, in the order its candidates were supplied.
+pub fn resolve_with_priority(input: AggregationInput, priority: &[Provider]) -> ResolvedMetadata {
+    resolve_ordered(input, Some(priority))
+}
+
+fn resolve_ordered(mut input: AggregationInput, priority: Option<&[Provider]>) -> ResolvedMetadata {
+    if let Some(priority) = priority {
+        let position = |provider: Provider| {
+            priority
+                .iter()
+                .position(|listed| *listed == provider)
+                .unwrap_or(priority.len())
+        };
+        // Stable sorts: equal positions keep the order they were supplied in.
+        input
+            .metadata
+            .sort_by_key(|candidate| position(candidate.provenance.provider));
+        input
+            .artwork
+            .sort_by_key(|candidate| position(candidate.provenance.provider));
+    }
     let mut fields = BTreeMap::new();
     let mut conflicts = Vec::new();
     for candidate in input.metadata {
@@ -254,7 +421,19 @@ pub fn resolve(input: AggregationInput) -> ResolvedMetadata {
     .into_iter()
     .filter(|kind| !artwork.contains_key(kind))
     .collect();
-    let fallback_chain = Provider::ALL
+    let chain_order: Vec<Provider> = match priority {
+        Some(priority) => priority
+            .iter()
+            .copied()
+            .chain(
+                Provider::ALL
+                    .into_iter()
+                    .filter(|provider| !priority.contains(provider)),
+            )
+            .collect(),
+        None => Provider::ALL.to_vec(),
+    };
+    let fallback_chain = chain_order
         .into_iter()
         .filter(|provider| {
             input
@@ -350,6 +529,75 @@ mod tests {
                 cache_path: Some(PathBuf::from(name)),
             },
         }
+    }
+    #[test]
+    fn a_configured_order_decides_between_providers_but_never_beats_a_stronger_class() {
+        let input = || AggregationInput {
+            metadata: vec![
+                meta(
+                    Provider::Romm,
+                    SourceClass::ProviderCache,
+                    MetadataField::Genre,
+                    "romm genre",
+                ),
+                meta(
+                    Provider::TheGamesDb,
+                    SourceClass::ProviderCache,
+                    MetadataField::Genre,
+                    "tgdb genre",
+                ),
+                meta(
+                    Provider::TheGamesDb,
+                    SourceClass::ProviderCache,
+                    MetadataField::Title,
+                    "Provider Title",
+                ),
+                meta(
+                    Provider::Local,
+                    SourceClass::VerifiedIdentity,
+                    MetadataField::Title,
+                    "Catalogue Title",
+                ),
+            ],
+            artwork: vec![
+                art(
+                    Provider::Romm,
+                    SourceClass::ProviderCache,
+                    AssetKind::CoverFront,
+                    "romm.png",
+                ),
+                art(
+                    Provider::SteamGridDb,
+                    SourceClass::ProviderCache,
+                    AssetKind::CoverFront,
+                    "sgdb.png",
+                ),
+            ],
+            ..Default::default()
+        };
+        let supplied = resolve(input());
+        assert_eq!(supplied.fields[&MetadataField::Genre].value, "romm genre");
+        let ordered = resolve_with_priority(
+            input(),
+            &[Provider::TheGamesDb, Provider::SteamGridDb, Provider::Romm],
+        );
+        assert_eq!(ordered.fields[&MetadataField::Genre].value, "tgdb genre");
+        assert_eq!(
+            ordered.artwork[&AssetKind::CoverFront].path,
+            PathBuf::from("sgdb.png")
+        );
+        // The verified catalogue title wins whatever the provider order says.
+        assert_eq!(
+            ordered.fields[&MetadataField::Title].value,
+            "Catalogue Title"
+        );
+        // The losing value is kept as a conflict, not thrown away.
+        assert!(
+            ordered
+                .conflicts
+                .iter()
+                .any(|candidate| candidate.value == "romm genre")
+        );
     }
     #[test]
     fn each_provider_can_supply_a_local_only_result() {

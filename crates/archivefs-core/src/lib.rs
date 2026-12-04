@@ -133,6 +133,7 @@ pub mod managed_appimage_bootstrap;
 pub mod managed_emulator_install;
 /// Provider-neutral, cache-first artwork and metadata evidence resolution.
 pub mod metadata_aggregation;
+pub mod metadata_engine;
 /// Bounded MSX standard cassette WAV evidence.
 pub mod msx_tape;
 /// Read-only comparison of explicitly supplied netplay observations.
