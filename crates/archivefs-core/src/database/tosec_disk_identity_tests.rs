@@ -113,7 +113,8 @@ fn write_dat(root: &Path, catalogue: &Catalogue) -> PathBuf {
     dat
 }
 
-/// `files`: (folder, file name, bytes).
+/// `files`: (folder, file name, bytes). Scans, then audits and persists each
+/// catalogue in order.
 fn lab(catalogues: &[Catalogue], files: &[(&str, &str, Vec<u8>)]) -> Lab {
     let root = tempfile::tempdir().unwrap().keep();
     for (folder, file, bytes) in files {
@@ -130,8 +131,22 @@ fn lab(catalogues: &[Catalogue], files: &[(&str, &str, Vec<u8>)]) -> Lab {
         master_rom_root: None,
     };
     crate::scan_and_persist(&mut db, &config, "test").unwrap();
-    let mut configured = HashMap::new();
+    let mut lab = Lab {
+        root,
+        db,
+        catalogues: HashMap::new(),
+    };
     for catalogue in catalogues {
+        lab.audit(catalogue);
+    }
+    lab
+}
+
+impl Lab {
+    /// Audits `catalogue` over the library as it now stands, persists the
+    /// result and configures the catalogue with its current bytes.
+    fn audit(&mut self, catalogue: &Catalogue) {
+        let root = &self.root;
         let dat_dir = root.join("dats").join(catalogue.source);
         fs::create_dir_all(&dat_dir).unwrap();
         let dat = write_dat(&dat_dir, catalogue);
@@ -152,9 +167,10 @@ fn lab(catalogues: &[Catalogue], files: &[(&str, &str, Vec<u8>)]) -> Lab {
             AuditCacheConfig::Disabled,
         )
         .unwrap();
-        db.persist_library_dat_identities_from_audit(&outcome)
+        self.db
+            .persist_library_dat_identities_from_audit(&outcome)
             .unwrap();
-        configured.insert(
+        self.catalogues.insert(
             catalogue.source.to_string(),
             ConfiguredCatalogue {
                 reference: CatalogueRef::Local {
@@ -169,11 +185,6 @@ fn lab(catalogues: &[Catalogue], files: &[(&str, &str, Vec<u8>)]) -> Lab {
                 revision: Some(VERSION.into()),
             },
         );
-    }
-    Lab {
-        root,
-        db,
-        catalogues: configured,
     }
 }
 
@@ -249,53 +260,57 @@ fn an_exact_match_in_a_complete_atari_st_games_catalogue_is_a_verified_identity(
     ));
 }
 
+/// Recorded content evidence from another system's catalogue refuses. The
+/// audit records a match only for the system a file then belongs to, so the
+/// real way such evidence exists is a file audited under one system and
+/// later reassigned (here: catalogued as Amstrad CPC, then moved to Atari ST
+/// by hand and audited against the Atari ST catalogue too).
 #[test]
-fn a_match_in_another_systems_catalogue_is_refused() {
-    // The same bytes also catalogued in an MS-DOS catalogue (raw FAT12
-    // floppies are shared): ambiguous system, refused.
-    let mixed = lab(
-        &[
-            st_games(vec![(XENON, format!("{XENON}.st"), st("XENON"))]),
-            Catalogue {
-                source: "tosec-pc",
-                header: "IBM PC Compatibles - Games - [IMG]",
-                entries: vec![(
-                    "Xenon (1988)(Melbourne House)",
-                    "Xenon.st".into(),
-                    st("XENON"),
-                )],
-            },
-        ],
-        &[("misc", "xenon.st", st("XENON"))],
-    );
-    // A folder that names no system: both catalogues' audits record the
-    // match (a library platform would scope the other system's audit out).
-    let refusal = mixed.identity("misc", "xenon.st", P::AtariSt);
-    assert!(
-        matches!(refusal, Err(R::ForeignCatalogue(_))),
-        "{refusal:?}"
-    );
-    // Only the other system's catalogue: still refused, never "no evidence".
-    let lab = lab(
+fn a_recorded_match_in_another_systems_catalogue_is_refused() {
+    let mut lab = lab(
         &[Catalogue {
             source: "tosec-cpc",
             header: "Amstrad CPC - Games - [DSK]",
             entries: vec![(XENON, "Xenon.st".into(), st("XENON"))],
         }],
-        &[("atarist", "xenon.st", st("XENON"))],
+        &[("amstradcpc", "xenon.st", st("XENON"))],
     );
-    let refusal = lab.identity("atarist", "xenon.st", P::AtariSt).unwrap_err();
+    let path = lab.path("amstradcpc", "xenon.st");
+    let archive_id = lab
+        .db
+        .find_archive_id_by_absolute_path(&path)
+        .unwrap()
+        .expect("catalogued");
+    assert_eq!(
+        lab.db
+            .library_dat_identities_for_item(archive_id)
+            .unwrap()
+            .len(),
+        1,
+        "the CPC audit recorded the match"
+    );
+    // While the library says Amstrad CPC, Atari ST is refused outright.
+    assert!(matches!(
+        lab.identity("amstradcpc", "xenon.st", P::AtariSt),
+        Err(R::OtherPlatform(_))
+    ));
+    lab.db.set_manual_platform(archive_id, "AtariST").unwrap();
+    // Only the other system's recorded match: refused, never "no evidence".
+    let refusal = lab
+        .identity("amstradcpc", "xenon.st", P::AtariSt)
+        .unwrap_err();
     assert!(matches!(refusal, R::ForeignCatalogue(_)), "{refusal:?}");
     assert!(!refusal.permits_local_media());
+    assert!(!refusal.permits_unverified_fallback());
+    // Its own catalogue matching as well does not outweigh it.
+    lab.audit(&st_games(vec![(XENON, format!("{XENON}.st"), st("XENON"))]));
+    let refusal = lab.identity("amstradcpc", "xenon.st", P::AtariSt);
+    assert!(
+        matches!(refusal, Err(R::ForeignCatalogue(_))),
+        "{refusal:?}"
+    );
 }
 
-/// KNOWN LIMIT (owner decision via MERCURY, 2026-12-04; parity with the
-/// Amiga ADF identity): the foreign-catalogue refusal reads only recorded
-/// audit evidence. A file the library already assigns to Atari ST is not
-/// audited against another system's catalogue, so the same bytes also listed
-/// for another system (a dual-format disk) still verify from the Atari ST
-/// catalogue. A cross-catalogue hash lookup is a backlog follow-up. This test
-/// pins the current behaviour so a change to it is deliberate.
 #[test]
 fn known_limit_a_platform_assigned_disk_is_not_checked_against_other_systems() {
     let lab = lab(

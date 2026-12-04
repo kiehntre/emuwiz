@@ -89,7 +89,7 @@ fn an_unwired_adapter_is_not_ready_even_though_the_plan_is() {
     let dir = tempfile::tempdir().unwrap();
     let rom = dir.path().join("game.nes");
     std::fs::write(&rom, b"x").unwrap();
-    for adapter in ["mesen", "snes9x", "hatari", "fuse"] {
+    for adapter in ["mesen", "snes9x", "fuse"] {
         let input = input(
             "k",
             vec![candidate(adapter, &rom, LaunchContainerKind::PlainFile)],
@@ -112,6 +112,18 @@ fn an_unwired_adapter_is_not_ready_even_though_the_plan_is() {
         );
         assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
     }
+    // Hatari now has a builder (#753, catalogue-verified Atari ST only): a
+    // candidate it declines (no tosec-st identity) is still never Play, but
+    // is not described as having no builder at all.
+    let input = input(
+        "k",
+        vec![candidate("hatari", &rom, LaunchContainerKind::PlainFile)],
+    );
+    let mut summary = ready_summary(&input);
+    apply(&mut summary, &assess(&input));
+    assert_ne!(summary.status, ReadinessPresentationState::Ready);
+    assert!(!summary.headline.starts_with("No Play route for"));
+    assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
 }
 
 #[test]

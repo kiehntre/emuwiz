@@ -395,8 +395,13 @@ fn hatari_tos_reference_from_a_firmware_dat_verifies_and_unknown_stays_unverifie
     fs::write(
         &dat,
         format!(
-            r#"<?xml version="1.0"?><datafile><header><name>Atari ST - Firmware</name><description>Atari ST - Firmware (TOSEC-v2025-01-15)</description><category>TOSEC</category><version>2025-01-15</version></header><game name="TOS v1.04 (1989)(Atari)(UK)"><description>TOS v1.04 (1989)(Atari)(UK)</description><rom name="TOS v1.04 (1989)(Atari)(UK).img" size="{}" md5="{}" sha1="{}"/></game></datafile>"#,
+            r#"<?xml version="1.0"?><datafile><header><name>Atari ST - Firmware</name><description>Atari ST - Firmware (TOSEC-v2025-01-15)</description><category>TOSEC</category><version>2025-01-15</version><author>Tester</author><homepage>TOSEC</homepage></header><game name="TOS v1.04 (1989)(Atari)(UK)"><description>TOS v1.04 (1989)(Atari)(UK)</description><rom name="TOS v1.04 (1989)(Atari)(UK).img" size="{}" crc="{}" md5="{}" sha1="{}"/></game></datafile>"#,
             bytes.len(),
+            {
+                let mut crc = archivefs_core::identity_source::hashing::Crc32::new();
+                crc.update(&bytes);
+                crc.finish_hex()
+            },
             hex(&md5::Md5::digest(&bytes)),
             hex(&sha1::Sha1::digest(&bytes)),
         ),
