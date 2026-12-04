@@ -208,6 +208,25 @@ fn a_verified_cpc_disk_reaches_blue_play_with_every_caveat() {
     );
     assert!(warnings.iter().any(|line| line.contains("cannot verify")));
     assert!(warnings.iter().any(|line| line.contains("discarded")));
+    // cap32 saves into the disk image, which is the private copy.
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("saves into the disk image"))
+    );
+    // Without a found command the user is told what to type.
+    assert!(warnings.iter().any(|line| line.contains("|TAPE then RUN")));
+}
+
+#[test]
+fn the_running_view_says_what_was_typed_or_what_to_type() {
+    use archivefs_core::launch::caprice32::Caprice32Autostart;
+    assert_eq!(
+        start_line(Some(&Caprice32Autostart::Run("720D".into()))),
+        "Caprice32 types run\"720D after reset, as found in the disk's directory."
+    );
+    assert!(start_line(Some(&Caprice32Autostart::Cpm)).contains("|cpm"));
+    assert!(start_line(None).contains("BASIC prompt"));
 }
 
 #[test]

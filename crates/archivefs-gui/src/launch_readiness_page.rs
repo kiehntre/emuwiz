@@ -657,6 +657,8 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Caprice32(_)) => vec![
                 caprice32::LIMITATION,
                 caprice32::FIRMWARE_CAVEAT,
+                caprice32::START_CAVEAT,
+                caprice32::SAVE_CAVEAT,
                 archivefs_core::launch::caprice32::DISPOSABLE_SESSION_WARNING,
             ],
             _ => Vec::new(),

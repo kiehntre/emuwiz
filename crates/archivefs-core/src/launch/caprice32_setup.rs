@@ -33,9 +33,9 @@ use sha2::{Digest, Sha256};
 use crate::identity_source::model::LocalEvidenceStrength;
 
 use super::caprice32::{
-    ADAPTER_ID, Caprice32Error, Caprice32Machine, Caprice32Media, Caprice32MediaFormat,
-    Caprice32Profile, DISPOSABLE_SESSION_WARNING, FirmwareBinding, PLATFORM_ID,
-    discover_executables, isolated_config_seed, plan_caprice32,
+    ADAPTER_ID, Caprice32Autostart, Caprice32Error, Caprice32Machine, Caprice32Media,
+    Caprice32MediaFormat, Caprice32Profile, DISPOSABLE_SESSION_WARNING, FirmwareBinding,
+    PLATFORM_ID, discover_executables, isolated_config_seed, plan_caprice32,
 };
 use super::native_support::{ExecutableRefusal, SymlinkedExecutable, executable_identity};
 use super::planning::{CanonicalIdentityStatus, ResolvedIdentity, StandaloneProfileInput};
@@ -756,6 +756,9 @@ pub struct LaunchedCaprice32 {
     pub workspace: PathBuf,
     pub machine: Caprice32Machine,
     pub format: Caprice32MediaFormat,
+    /// What Caprice32 was told to type after reset; `None` leaves it at the
+    /// BASIC prompt for the user.
+    pub autostart: Option<Caprice32Autostart>,
     /// Older workspaces the startup sweep could not remove, with the reason.
     pub startup_cleanup_skipped: Vec<(PathBuf, String)>,
 }
@@ -805,6 +808,7 @@ pub fn launch_selected_cpc(
         .prepare(&manager, &profile, &media)
         .map_err(Caprice32LaunchRefusal::Core)?;
     let workspace = prepared.workspace_path().to_owned();
+    let autostart = plan.autostart().cloned();
     let process = prepared
         .spawn(&profile, &media)
         .map_err(Caprice32LaunchRefusal::Core)?;
@@ -813,6 +817,7 @@ pub fn launch_selected_cpc(
         workspace,
         machine: profile.machine,
         format: media.format,
+        autostart,
         startup_cleanup_skipped: cleanup.skipped,
     })
 }

@@ -20,8 +20,11 @@
 //! platform identity. Media is copied into an EmuWiz-owned disposable workspace
 //! and Caprice32 receives only the scratch path plus the isolated config.
 
+mod autostart;
 #[cfg(test)]
 mod tests;
+
+pub use autostart::{Caprice32Autostart, autostart_for_dsk};
 
 use std::ffi::OsStr;
 use std::fs;
@@ -332,6 +335,7 @@ pub struct Caprice32Plan {
     sandbox: SandboxPlan,
     executable_binding: ExecutableBinding,
     firmware: FirmwareBinding,
+    autostart: Option<Caprice32Autostart>,
 }
 
 impl Caprice32Plan {
@@ -346,6 +350,11 @@ impl Caprice32Plan {
     }
     pub fn firmware(&self) -> &FirmwareBinding {
         &self.firmware
+    }
+    /// Command typed after reset, from the disk's own AMSDOS directory.
+    /// `None` (always for tapes): the session stops at the BASIC prompt.
+    pub fn autostart(&self) -> Option<&Caprice32Autostart> {
+        self.autostart.as_ref()
     }
     pub fn firmware_readiness(&self) -> FirmwareReadiness {
         self.firmware.readiness()
@@ -390,6 +399,9 @@ impl Caprice32Plan {
             .find(|m| m.role == MediaRole::PrimaryMedia)
             .ok_or(Caprice32Error::IsolatedProfileRequired)?;
         let mut arguments = sandbox.config_arguments();
+        if let Some(autostart) = &self.autostart {
+            arguments.push(format!("--autocmd={}", autostart.command()).into());
+        }
         arguments.push(primary.scratch_path.clone().into_os_string());
         Ok(PreparedProcessCommand {
             executable: self.profile.executable.clone(),
@@ -459,12 +471,25 @@ pub fn plan_caprice32(
     if !seed_is_exact(config, &seed)? {
         return Err(Caprice32Error::IsolatedProfileRequired);
     }
+    let autostart = match media.format {
+        Caprice32MediaFormat::Dsk => {
+            // validate_media bounded the size; the bytes read must be the
+            // verified ones, or the directory is not this game's.
+            let bytes = prefix(sources[0], sources[0].original_identity.size as usize + 1)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != sources[0].sha256 {
+                return Err(Caprice32Error::IdentityNotVerified);
+            }
+            autostart_for_dsk(&bytes)
+        }
+        _ => None,
+    };
     let plan = Caprice32Plan {
         profile: profile.clone(),
         media: media.clone(),
         sandbox,
         executable_binding,
         firmware,
+        autostart,
     };
     plan.fresh(profile, media)?;
     Ok(plan)

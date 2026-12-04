@@ -14,7 +14,9 @@
 use super::*;
 use archivefs_core::dat::tosec_disk_identity::TosecDiskPlatform;
 use archivefs_core::launch::LaunchWarningKind;
-use archivefs_core::launch::caprice32::{Caprice32Machine, DISPOSABLE_SESSION_WARNING};
+use archivefs_core::launch::caprice32::{
+    Caprice32Autostart, Caprice32Machine, DISPOSABLE_SESSION_WARNING,
+};
 use archivefs_core::launch::caprice32_setup::{
     Caprice32Paths, Caprice32Resolution, Caprice32Setup, LaunchedCaprice32, VerifiedCpcIdentity,
     is_identity_key, launch_selected_cpc, load_setup, media_format_for, resolve_setup, save_setup,
@@ -28,6 +30,10 @@ const PLATFORM_ID: &str = "Amstrad CPC";
 
 /// Shown wherever native Caprice32 Play is offered.
 pub(crate) const LIMITATION: &str = "TOSEC catalogue-verified Amstrad CPC disk or tape, started in native Caprice32 as a temporary session. Caprice32 is only started; EmuWiz cannot confirm the game runs.";
+/// cap32 writes saves into the disk image itself; that image is the private copy.
+pub(crate) const SAVE_CAVEAT: &str = "Caprice32 saves into the disk image itself. Here that image is a private copy for this session, so anything the game saves is discarded when Caprice32 closes; your original file is never changed.";
+/// Shown before launch: the start command comes from the disk, or the user types it.
+pub(crate) const START_CAVEAT: &str = "EmuWiz types the RUN command it finds in the disk's own directory. If it finds none (always for tapes), Caprice32 waits at the BASIC prompt: type RUN\"name for a disk, or |TAPE then RUN\" for a tape.";
 pub(crate) const FIRMWARE_CAVEAT: &str = "The CPC system ROMs in Caprice32's rom folder are present, but EmuWiz cannot verify their contents.";
 /// Why this route never replaces RetroArch's cap32 route.
 pub(crate) const RETROARCH_NOTE: &str = "RetroArch's Caprice32 core stays the usual way to play CPC games and keeps their saves; choose native Caprice32 here only when you want it.";
@@ -709,6 +715,8 @@ pub(super) fn show_offer(
         Ok(request) => {
             ui.small(LIMITATION);
             ui.small(FIRMWARE_CAVEAT);
+            ui.small(START_CAVEAT);
+            ui.small(SAVE_CAVEAT);
             ui.small(DISPOSABLE_SESSION_WARNING);
             show_setup(ui, state, false);
             super::show_standalone_launch_action(
@@ -745,8 +753,20 @@ pub(super) fn show_running(ui: &mut egui::Ui, launched: &LaunchedCaprice32) {
         launched.process.process.pid,
         machine_label(launched.machine),
     ));
-    ui.small("Temporary session on private copies: disk and tape changes are discarded when it closes. Starting the process does not prove the game ran.");
+    ui.small(start_line(launched.autostart.as_ref()));
+    ui.small("Temporary session on private copies: disk and tape changes, including game saves, are discarded when it closes. Starting the process does not prove the game ran.");
     show_skipped(ui, launched);
+}
+
+/// How the session starts, in words.
+pub(super) fn start_line(autostart: Option<&Caprice32Autostart>) -> String {
+    match autostart {
+        Some(autostart) => format!(
+            "Caprice32 types {} after reset, as found in the disk's directory.",
+            autostart.command()
+        ),
+        None => "No start command was found, so Caprice32 waits at the BASIC prompt: type RUN\"name for a disk, or |TAPE then RUN\" for a tape.".into(),
+    }
 }
 
 fn show_skipped(ui: &mut egui::Ui, launched: &LaunchedCaprice32) {
