@@ -470,3 +470,19 @@ fn saved_display_choices_replace_the_profiles_own_display_settings() {
     // A display choice never brings media or a path in.
     assert!(!config.contains(&lab.adf.display().to_string()));
 }
+
+#[test]
+fn the_launched_copy_must_hash_to_the_catalogue_value() {
+    let hex = |digest: &[u8]| -> String { digest.iter().map(|b| format!("{b:02x}")).collect() };
+    let bytes = b"DOS\0 a disk";
+    let sha1 = hex(&<sha1::Sha1 as sha1::Digest>::digest(bytes));
+    assert!(dat_digest_matches(bytes, "SHA-1", &sha1));
+    assert!(dat_digest_matches(bytes, "sha1", &sha1.to_uppercase()));
+    let md5 = hex(&<md5::Md5 as md5::Digest>::digest(bytes));
+    assert!(dat_digest_matches(bytes, "MD5", &md5));
+    let sha256 = hex(&Sha256::digest(bytes));
+    assert!(dat_digest_matches(bytes, "SHA-256", &sha256));
+    assert!(!dat_digest_matches(b"DOS\0 a dish", "SHA-1", &sha1));
+    assert!(!dat_digest_matches(bytes, "CRC32", "00000000"));
+    assert!(!dat_digest_matches(bytes, "SHA-1", " "));
+}

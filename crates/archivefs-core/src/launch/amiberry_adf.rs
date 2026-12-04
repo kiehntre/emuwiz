@@ -20,7 +20,10 @@
 //! Every click re-derives the DAT identity, re-reviews the profile, re-runs
 //! the existing [`preflight_amiberry_launch`] gate (executable, profile, disk,
 //! machine and Kickstart identities) and refuses anything that changed since
-//! the offer, before and again after the private copy is made.
+//! the offer, before and again after the private copy is made. The private
+//! copy itself is then hashed with the catalogue's algorithm and must equal
+//! the matched value: the library identity alone trusts its scan record
+//! (size and time).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -92,6 +95,8 @@ pub enum AmiberryAdfRefusal {
     KickstartNotReady(AmigaKickstartState),
     /// Executable, profile, disk or Kickstart changed since the offer.
     Changed,
+    /// The disk's bytes do not hash to the catalogue entry it verified as.
+    ContentMismatch,
     Preflight(String),
     Sandbox(String),
 }
@@ -116,6 +121,7 @@ impl AmiberryAdfRefusal {
             Self::KickstartNotReady(state) => format!(
                 "Your Amiberry profile has no usable Kickstart ROM ({state:?}). Set kickstart_rom_file to your own ROM; EmuWiz never supplies one."
             ),
+            Self::ContentMismatch => "This disk's contents do not match the catalogue entry it was identified as, so it was not started. Check the game again.".into(),
             Self::Changed => "Amiberry, its profile, the disk or the Kickstart ROM changed after the check. Check again.".into(),
             Self::Preflight(detail) => format!("Amiberry launch was refused: {detail}"),
             Self::Sandbox(detail) => format!("Amiberry was not started: {detail}"),
@@ -453,6 +459,16 @@ pub fn preflight_amiberry_adf(
     database: &Database,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    preflight_with_identity(request, database, catalogues).map(|(reviewed, _)| reviewed)
+}
+
+/// [`preflight_amiberry_adf`], also returning the catalogue identity it
+/// re-derived (whose digest the launched copy must match).
+fn preflight_with_identity(
+    request: &AmiberryAdfLaunchRequest,
+    database: &Database,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<(ReviewedAmiberryAdfProfile, AmigaAdfLaunchIdentity), AmiberryAdfRefusal> {
     let offered = &request.reviewed.request;
     if !is_adf(&offered.selected_content) {
         return Err(AmiberryAdfRefusal::NotAdf);
@@ -489,7 +505,53 @@ pub fn preflight_amiberry_adf(
     if current != request.reviewed {
         return Err(AmiberryAdfRefusal::Changed);
     }
-    Ok(current)
+    Ok((current, identity))
+}
+
+/// Largest ADF the digest check reads (an HD disk is 1,802,240 bytes).
+const MAX_ADF_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether `bytes` hash to the catalogue value with the catalogue's own
+/// algorithm (the pattern of Hatari's `dat_digest_matches`). An unknown
+/// algorithm or an empty value never matches.
+fn dat_digest_matches(bytes: &[u8], algorithm: &str, expected: &str) -> bool {
+    fn hex(digest: &[u8]) -> String {
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    let normalised = algorithm
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let actual = match normalised.as_str() {
+        "sha256" => hex(&Sha256::digest(bytes)),
+        "sha1" => hex(&<sha1::Sha1 as sha1::Digest>::digest(bytes)),
+        "md5" => hex(&<md5::Md5 as md5::Digest>::digest(bytes)),
+        _ => return false,
+    };
+    !expected.trim().is_empty() && actual.eq_ignore_ascii_case(expected.trim())
+}
+
+/// The library's identity trusts its scan record (size and time); the bytes
+/// Amiberry is about to start are hashed here and must equal the catalogue
+/// entry the disk was verified as.
+fn launched_copy_matches(
+    copy: &Path,
+    identity: &AmigaAdfLaunchIdentity,
+) -> Result<(), AmiberryAdfRefusal> {
+    use std::io::Read;
+    let file = crate::launch::process_spawn::open_regular_file_nonblocking(copy)
+        .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ADF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
+    if bytes.len() as u64 > MAX_ADF_BYTES
+        || !dat_digest_matches(&bytes, &identity.matched_algorithm, &identity.matched_value)
+    {
+        return Err(AmiberryAdfRefusal::ContentMismatch);
+    }
+    Ok(())
 }
 
 /// The running session. The sandbox removes the private workspace after a
@@ -558,7 +620,8 @@ pub fn launch_amiberry_adf_with(
     let (manager, _cleanup) = open_manager()?;
     let prepared = manager.prepare(&plan)?;
     // Recheck after the copy: the disk copied must be the disk reviewed.
-    if preflight_amiberry_adf(request, database, catalogues)? != reviewed {
+    let (again, identity) = preflight_with_identity(request, database, catalogues)?;
+    if again != reviewed {
         return Err(AmiberryAdfRefusal::Changed);
     }
     let disk = prepared
@@ -567,6 +630,8 @@ pub fn launch_amiberry_adf_with(
         .find(|mapping| mapping.role == MediaRole::PrimaryMedia)
         .map(|mapping| mapping.scratch_path.clone())
         .ok_or_else(|| AmiberryAdfRefusal::Sandbox("the private disk copy is missing".into()))?;
+    // The bytes that will run are the bytes the catalogue names.
+    launched_copy_matches(&disk, &identity)?;
     let mut arguments = prepared.config_arguments();
     arguments.push(OsString::from(AMIBERRY_DRIVE0_FLAG));
     arguments.push(disk.into_os_string());

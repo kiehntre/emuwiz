@@ -244,6 +244,35 @@ fn a_changed_disk_executable_or_profile_after_the_offer_is_refused() {
     assert!(!emu.log.exists(), "nothing may start");
 }
 
+/// The library's identity trusts its scan record (size and modification
+/// time). A disk swapped for other bytes of the same size with the time put
+/// back passes that, and even the offer; the digest of the private copy does
+/// not, so nothing starts.
+#[test]
+fn a_same_size_same_time_swapped_disk_is_refused_before_amiberry_starts() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let modified = fs::metadata(&original).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&original).unwrap();
+    bytes[100] ^= 1;
+    fs::write(&original, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(fs::metadata(&original).unwrap().len(), bytes.len() as u64);
+    let request = offer(&lab, &emu).expect("the scan record still matches");
+    assert_eq!(
+        click(&lab, &emu, &request).err(),
+        Some(AmiberryAdfRefusal::ContentMismatch)
+    );
+    assert!(!emu.log.exists(), "nothing may start");
+    assert_eq!(fs::read(&original).unwrap(), bytes, "the disk is untouched");
+}
+
 #[test]
 fn missing_kickstart_or_other_media_in_the_profile_blocks_the_offer() {
     let lab = single();

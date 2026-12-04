@@ -192,7 +192,9 @@ pub(crate) fn inputs_for(
 }
 
 /// Native Amiberry beside FS-UAE for the same catalogue-verified disk (owner
-/// batch #753). Only an existing installation with a program is listed; a
+/// batch #753). It is opt-in for ADF content (core's planner): a ready
+/// FS-UAE or RetroArch route keeps Play, and Amiberry is used when chosen or
+/// remembered, or when it is the only ready route. Only an existing installation with a program is listed; a
 /// missing Kickstart is a firmware step, and any other refusal leaves the
 /// installation ineligible with core's reason kept for the click.
 #[cfg(target_os = "linux")]
