@@ -1537,6 +1537,10 @@ impl Database {
     /// obtains a write-capable connection. It is intended for advisory
     /// features whose safety contract requires the catalogue to remain
     /// byte-for-byte unchanged.
+    ///
+    /// A catalogue made by a newer EmuWiz is opened too when its migration
+    /// ledger says this build may read it (`newer_schema`); that connection
+    /// also has `query_only` on. Every other schema is refused.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if !path.is_file() {
