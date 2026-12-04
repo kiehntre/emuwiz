@@ -36,7 +36,9 @@ use crate::{ArchiveFsError, Result};
 /// the minimum reader's schema number and `]`.
 pub(super) const MIN_READER_TAG: &str = " [min reader schema ";
 
-/// The first schema whose migration must declare its minimum reader.
+/// The first schema whose migration must declare its minimum reader
+/// (checked by a test over the migration list).
+#[cfg(test)]
 pub(super) const DECLARED_FROM_VERSION: i64 = 31;
 
 /// The minimum reader a migration description declares, if it declares one.
