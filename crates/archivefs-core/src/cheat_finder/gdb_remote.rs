@@ -266,7 +266,7 @@ fn ok(reply: &[u8], what: &str) -> Result<(), BackendError> {
 
 fn unhex(text: &[u8]) -> Result<Vec<u8>, BackendError> {
     let bad = || BackendError::Protocol("the reply is not hex bytes".into());
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(bad());
     }
     text.chunks(2)
