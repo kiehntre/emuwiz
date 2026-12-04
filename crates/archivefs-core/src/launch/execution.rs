@@ -841,10 +841,10 @@ fn inspect_and_capture_content_identity(
                 "content path is an outer archive/mount-input path, not direct content",
             ));
         }
-        let opened = linked_content_metadata(path).map_err(|detail| {
+        let binding = crate::scan_links::linked_game_binding(path).map_err(|detail| {
             preflight_error(LaunchPreflightErrorKind::ContentIsSymlink, detail)
         })?;
-        return Ok(LaunchContentIdentity::capture(&opened));
+        return Ok(binding.captured_identity());
     }
     if !metadata.is_file() {
         return Err(preflight_error(
@@ -859,24 +859,6 @@ fn inspect_and_capture_content_identity(
         ));
     }
     Ok(LaunchContentIdentity::capture(&metadata))
-}
-
-/// The roots a library link at `path` is read under: its own folder, which
-/// the library already owns (the row came from a scan of it). The target may
-/// be anywhere [`crate::scan_links::game_file_target`] allows.
-pub(crate) fn library_link_roots(path: &Path) -> crate::safe_read::TrustedRoots {
-    crate::safe_read::TrustedRoots::from_paths(path.parent()).with_library_links()
-}
-
-/// Opens a linked game file through [`crate::scan_links::game_file_target`]
-/// and returns the opened target's metadata (read from the handle).
-pub(crate) fn linked_content_metadata(path: &Path) -> Result<fs::Metadata, String> {
-    let target = crate::scan_links::game_file_target(path, &library_link_roots(path))
-        .map_err(|refusal| format!("linked game file cannot be used: {}", refusal.detail()))?;
-    target
-        .file
-        .metadata()
-        .map_err(|error| format!("linked game file cannot be used: {error}"))
 }
 
 fn fresh_identity_status(
@@ -895,7 +877,7 @@ fn fresh_identity_status(
         crate::game_identity::inspect_catalogued_game_identity_in_roots(
             content_path,
             Some(&request.expected_platform_id),
-            &library_link_roots(content_path),
+            &crate::scan_links::library_link_roots(content_path),
         )
     } else {
         inspect_catalogued_game_identity(content_path, Some(&request.expected_platform_id))

@@ -6963,6 +6963,13 @@ impl<'a> ArchiveScanner<'a> {
                         continue;
                     }
                 };
+                // A link set aside by Remove link or a retarget (kept only so
+                // Undo can put it back) is never a game.
+                if path.file_name().is_some_and(|name| {
+                    repair::link_repair::is_held_link_name(&name.to_string_lossy())
+                }) {
+                    continue;
+                }
                 let mut linked = None;
                 if file_type.is_symlink() {
                     match self.follow_link(&path, &mut discovery.links) {

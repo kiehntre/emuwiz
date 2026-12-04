@@ -1596,6 +1596,18 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 print!("{output}");
             }
         }
+        "library-duplicates" => {
+            let mut input_args: Vec<String> = args.collect();
+            let json = extract_flag(&mut input_args, "--json");
+            if !input_args.is_empty() {
+                return Err(
+                    "library-duplicates accepts only --json (preview only; nothing is moved)"
+                        .into(),
+                );
+            }
+            let database_path = default_database_path()?;
+            print!("{}", run_library_duplicates_preview(&database_path, json)?);
+        }
         "platform-alias-list" => {
             let json = args.any(|arg| arg == "--json");
             let database_path = default_database_path()?;
@@ -5313,6 +5325,98 @@ fn run_library_forget_missing_with(
         ));
     }
     Ok(out)
+}
+
+/// Read-only whole-library exact-duplicate preview through the existing
+/// JANUS scan (`repair::scan_exact_duplicates`): only files the library lists
+/// as present, only local storage (remote and virtual copies are refused by
+/// the scan itself), contents hashed only where another listed file has the
+/// same size. Nothing is moved; a group is repaired through the Duplicates
+/// page's quarantine, with Undo.
+fn run_library_duplicates_preview(
+    database_path: &Path,
+    json: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use archivefs_core::repair::exact_duplicate::GroupQuarantineReadiness;
+    let database = Database::open_read_only(database_path)?;
+    let config = archivefs_core::Config::load_default()?;
+    let trusted =
+        archivefs_core::safe_read::TrustedRoots::from_paths(config.source_folders.clone());
+    let candidates: Vec<PathBuf> = database
+        .load_archives()?
+        .into_iter()
+        .filter(|archive| archive.last_verified_missing_at.is_none())
+        .filter(|archive| !archivefs_core::archive_kind_is_directory_item(&archive.archive_kind))
+        .map(|archive| archive.absolute_path)
+        .collect();
+    let report = archivefs_core::repair::scan_exact_duplicates(
+        &candidates,
+        &trusted,
+        &[],
+        &std::collections::BTreeSet::new(),
+        None,
+    );
+    let mut safe = 0usize;
+    let mut review = 0usize;
+    let mut blocked = 0usize;
+    let mut safe_bytes = 0u64;
+    for group in &report.groups {
+        match &group.readiness {
+            GroupQuarantineReadiness::Safe if group.recommendation.retained_path().is_some() => {
+                safe += 1;
+                safe_bytes += group.redundant_bytes();
+            }
+            GroupQuarantineReadiness::Blocked(_) => blocked += 1,
+            _ => review += 1,
+        }
+    }
+    if json {
+        let groups: Vec<_> = report
+            .groups
+            .iter()
+            .map(|group| {
+                serde_json::json!({
+                    "size_bytes": group.size_bytes,
+                    "sha256": group.sha256,
+                    "members": group.members.iter().map(|m| m.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                    "retained": group.recommendation.retained_path().map(|p| p.to_string_lossy().into_owned()),
+                    "reason": group.recommendation.reason(),
+                    "readiness": format!("{:?}", group.readiness),
+                    "redundant_bytes": group.redundant_bytes(),
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "candidates": candidates.len(),
+            "files_examined": report.files_examined,
+            "hashed_files": report.storage.hashed_files,
+            "hashed_bytes": report.storage.hashed_bytes,
+            "skipped_remote": report.storage.skipped_remote,
+            "symlinks": report.storage.symlinks,
+            "hard_links": report.storage.hard_links,
+            "excluded": report.excluded.len(),
+            "groups": report.groups.len(),
+            "safe_groups": safe,
+            "safe_redundant_bytes": safe_bytes,
+            "review_groups": review,
+            "blocked_groups": blocked,
+            "detail": groups,
+        }))? + "\n");
+    }
+    Ok(format!(
+        "EmuWiz Library Exact Duplicates (preview, nothing changed)\n{} listed files examined; {} hashed ({} bytes); {} remote or virtual copies not read; {} links and {} hard links not compared\n{} groups of byte-identical files\n  {} with a safe copy to keep ({} redundant bytes; repaired by quarantine, with Undo)\n  {} need review (no objective keeper)\n  {} blocked\n",
+        report.files_examined,
+        report.storage.hashed_files,
+        report.storage.hashed_bytes,
+        report.storage.skipped_remote,
+        report.storage.symlinks,
+        report.storage.hard_links,
+        report.groups.len(),
+        safe,
+        safe_bytes,
+        review,
+        blocked
+    ))
 }
 
 fn run_library_forget_undo(

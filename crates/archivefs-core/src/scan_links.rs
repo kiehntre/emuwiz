@@ -493,6 +493,8 @@ pub struct TargetBinding {
     pub inode: u64,
     pub size: u64,
     pub modified_ns: i128,
+    /// Status-change time, local targets only.
+    pub changed: Option<std::time::SystemTime>,
     /// On a FUSE or network mount inodes can be synthetic or unstable, so
     /// the binding there is the target path plus size and time only.
     pub remote: bool,
@@ -508,6 +510,9 @@ impl TargetBinding {
             size: metadata.len(),
             modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
                 + i128::from(metadata.mtime_nsec()),
+            changed: (!remote)
+                .then(|| crate::launch::process_spawn::status_change_time(metadata))
+                .flatten(),
             remote,
         }
     }
@@ -578,6 +583,43 @@ pub fn game_file_target(
 }
 
 impl TargetBinding {
+    /// The binding as the identity launchers already compare
+    /// ([`crate::launch::process_spawn::CapturedFileIdentity`]). On a FUSE or
+    /// network target the device is 0 and the inode slot carries a truncated
+    /// SHA-256 of the resolved target path, and the change time is left out, so
+    /// two captures compare canonical path + size + time only (inodes there
+    /// can be synthetic or unstable).
+    pub fn captured_identity(&self) -> crate::launch::process_spawn::CapturedFileIdentity {
+        let modified = u64::try_from(self.modified_ns)
+            .ok()
+            .map(|ns| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns));
+        if self.remote {
+            use sha2::{Digest, Sha256};
+            use std::os::unix::ffi::OsStrExt;
+            // A stable label for the resolved path: the first 8 bytes of its
+            // SHA-256 (not forgeable the way a short checksum is).
+            let digest = Sha256::digest(self.target.as_os_str().as_bytes());
+            let mut label = [0_u8; 8];
+            label.copy_from_slice(&digest[..8]);
+            let hash = u64::from_le_bytes(label);
+            crate::launch::process_spawn::CapturedFileIdentity {
+                device: 0,
+                inode: hash,
+                size: self.size,
+                modified,
+                changed: None,
+            }
+        } else {
+            crate::launch::process_spawn::CapturedFileIdentity {
+                device: self.device,
+                inode: self.inode,
+                size: self.size,
+                modified,
+                changed: self.changed,
+            }
+        }
+    }
+
     fn still_matches_metadata_of(&self, path: &Path) -> bool {
         fs::metadata(path).is_ok_and(|metadata| {
             let now = Self::of(path.to_path_buf(), &metadata, self.remote);
@@ -586,6 +628,28 @@ impl TargetBinding {
                 && (self.remote || (now.device == self.device && now.inode == self.inode))
         })
     }
+}
+
+/// The roots a library link at `path` is read under: its own folder, which
+/// the library already owns (the row came from a scan of it). The target may
+/// be anywhere [`game_file_target`] allows.
+pub fn library_link_roots(path: &Path) -> crate::safe_read::TrustedRoots {
+    crate::safe_read::TrustedRoots::from_paths(path.parent()).with_library_links()
+}
+
+/// For launchers and click-time checks: opens a linked game file through
+/// [`game_file_target`] and returns what to bind to. Capture it at preview
+/// and compare [`TargetBinding::captured_identity`] again just before start;
+/// pass the LINK path to the emulator. `Err` carries a plain refusal reason.
+pub fn linked_game_binding(path: &Path) -> Result<TargetBinding, String> {
+    game_file_target(path, &library_link_roots(path))
+        .map(|target| target.binding)
+        .map_err(|refusal| format!("linked game file cannot be used: {}", refusal.detail()))
+}
+
+/// Whether `path` itself is a symbolic link (not followed).
+pub fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 /// One link that became (or would become) a library row, for the
