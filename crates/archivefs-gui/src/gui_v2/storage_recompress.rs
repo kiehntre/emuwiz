@@ -198,8 +198,12 @@ pub(super) fn result_lines(done: &Done) -> Vec<String> {
         bytes(receipt.output_bytes)
     )];
     lines.push(match &done.cleanup {
+        // The recoverable folder sits inside the same source folder, so the
+        // original still takes its space there: nothing is freed yet.
         RecompressSourceCleanup::Quarantined(_) => format!(
-            "Saved {smaller}. The original is in EmuWiz's recoverable folder; Undo brings it back."
+            "The RVZ is {smaller} smaller. The original was moved to EmuWiz's recoverable folder \
+             in the same source folder, so it still uses its space until it is removed from \
+             there; Undo brings it back."
         ),
         RecompressSourceCleanup::NotRequested => format!(
             "The RVZ is {smaller} smaller. The original was kept, so no space is freed yet."
@@ -295,6 +299,8 @@ impl App {
     pub(super) fn recompress_done(&mut self, done: Done) {
         self.storage.recompress.job = None;
         self.storage.recompress.result = Some(done);
+        // The conversion wrote journals; History lists them from disk.
+        self.reload_history_after_recompress();
     }
 
     pub(super) fn recompress_undone(&mut self, message: String) {
@@ -662,7 +668,10 @@ esac
             let lines = result_lines(&done).join("\n");
             if move_original {
                 assert_eq!(fx.games(), ["Game.rvz", "lossless-recompress"]);
-                assert!(lines.contains("Saved ") && lines.contains("Undo brings it back"));
+                assert!(
+                    lines.contains("still uses its space") && lines.contains("Undo brings it back")
+                );
+                assert!(!lines.contains("Saved "), "{lines}");
             } else {
                 assert_eq!(fx.games(), ["Game.iso", "Game.rvz"]);
                 assert!(lines.contains("no space is freed yet"));
