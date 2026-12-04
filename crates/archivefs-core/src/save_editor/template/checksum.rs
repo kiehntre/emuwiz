@@ -123,8 +123,8 @@ impl Algorithm {
     /// Bytes per word it adds up (1 for byte sums and CRCs).
     fn word(self) -> usize {
         match self {
-            Self::Words16 => 2,
-            Self::Words32 { .. } | Self::AddXor32 => 4,
+            Self::Words16 | Self::AddXor32 => 2,
+            Self::Words32 { .. } => 4,
             _ => 1,
         }
     }
@@ -357,6 +357,110 @@ pub struct FoundChecksum {
     pub weak: bool,
 }
 
+/// One copy's running totals for one algorithm and byte order, so the value
+/// over any word-aligned range is found without adding it up again.
+struct Totals {
+    /// Sums of the words before each word boundary (bytes for byte sums).
+    sum: Vec<u64>,
+    /// Exclusive-or of the words before each boundary (sum and xor only).
+    mix: Vec<u64>,
+    /// CRC of the bytes before each position (CRCs only).
+    crc: Vec<u64>,
+}
+
+impl Totals {
+    fn new(copy: &[u8], algorithm: Algorithm, order: ByteOrder) -> Self {
+        let mut totals = Totals {
+            sum: vec![0],
+            mix: vec![0],
+            crc: Vec::new(),
+        };
+        match algorithm {
+            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem => {
+                let mut crc = if algorithm == Algorithm::Crc16Ccitt {
+                    0xFFFF
+                } else {
+                    0
+                };
+                totals.crc.push(u64::from(crc));
+                for byte in copy {
+                    crc = crc16(crc, std::slice::from_ref(byte));
+                    totals.crc.push(u64::from(crc));
+                }
+            }
+            Algorithm::Crc32 => {
+                let mut crc = Crc32::new();
+                totals.crc.push(u64::from(crc.clone().finish()));
+                for byte in copy {
+                    crc.update(std::slice::from_ref(byte));
+                    totals.crc.push(u64::from(crc.clone().finish()));
+                }
+            }
+            _ => {
+                let word = algorithm.word();
+                for chunk in copy.chunks_exact(word) {
+                    let value = Algorithm::Words32 { start: 0 }.of_word(chunk, order);
+                    totals
+                        .sum
+                        .push(totals.sum.last().unwrap().wrapping_add(value));
+                    totals.mix.push(totals.mix.last().unwrap() ^ value);
+                }
+            }
+        }
+        totals
+    }
+
+    /// The checksum of `range` before any finish, with `zero` counted as
+    /// zero (word-aligned; sums only), or `None` where it is not cheap.
+    fn value(
+        &self,
+        algorithm: Algorithm,
+        range: Range<usize>,
+        zero: Option<Range<usize>>,
+    ) -> Option<u64> {
+        let word = algorithm.word();
+        let sum = |r: &Range<usize>| self.sum[r.end / word].wrapping_sub(self.sum[r.start / word]);
+        let mix = |r: &Range<usize>| self.mix[r.end / word] ^ self.mix[r.start / word];
+        let mask = algorithm.mask();
+        match algorithm {
+            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem | Algorithm::Crc32 => {
+                (range.start == 0 && zero.is_none()).then(|| self.crc[range.end])
+            }
+            Algorithm::AddXor32 => {
+                let (mut s, mut x) = (sum(&range), mix(&range));
+                if let Some(z) = &zero {
+                    s = s.wrapping_sub(sum(z));
+                    x ^= mix(z);
+                }
+                Some((s & 0xFFFF) << 16 | x)
+            }
+            _ => {
+                let mut s = sum(&range);
+                if let Some(z) = &zero {
+                    s = s.wrapping_sub(sum(z));
+                }
+                let start = match algorithm {
+                    Algorithm::Sum16 { start } => u64::from(start),
+                    Algorithm::Words32 { start } => u64::from(start),
+                    _ => 0,
+                };
+                Some(s.wrapping_add(start) & mask)
+            }
+        }
+    }
+}
+
+impl Algorithm {
+    /// One word's value in the given order (any width up to 8 bytes).
+    fn of_word(self, chunk: &[u8], order: ByteOrder) -> u64 {
+        let fold = |sum: u64, byte: &u8| sum << 8 | u64::from(*byte);
+        match order {
+            ByteOrder::Big => chunk.iter().fold(0, fold),
+            ByteOrder::Little => chunk.iter().rev().fold(0, fold),
+        }
+    }
+}
+
 /// Looks for a checksum in copies of one save (all the same size): a place
 /// whose stored value is the checksum of the rest of the save (counted with
 /// itself as zero), of everything before it, or of everything after it, in
@@ -378,65 +482,83 @@ pub fn find(copies: &[&[u8]]) -> Result<Vec<FoundChecksum>, String> {
             MAX_FIND_BYTES / 1024
         ));
     }
+    // Places whose bytes differ between copies: a stored checksum changes
+    // when the save does, and a blank area would "match" any blank sum.
+    let changes = |place: Range<usize>| {
+        copies
+            .iter()
+            .any(|copy| copy[place.clone()] != first[place.clone()])
+    };
     let mut found = Vec::new();
-    let orders = [ByteOrder::Little, ByteOrder::Big];
-    let finishes = [Finish::None, Finish::Invert, Finish::Negate];
     for algorithm in Algorithm::ALL {
         let width = algorithm.width();
+        let word = algorithm.word();
         if width > size {
             continue;
         }
-        let word = algorithm.word();
-        for order in orders {
+        let crc = matches!(
+            algorithm,
+            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem | Algorithm::Crc32
+        );
+        for order in [ByteOrder::Little, ByteOrder::Big] {
             if width == 1 && order == ByteOrder::Big {
                 continue;
             }
-            for finish in finishes {
-                let shape = |at: usize, start: usize, end: usize, gap: bool| TemplateChecksum {
-                    name: "Checksum".into(),
-                    at: at as u64,
-                    start: start as u64,
-                    end: end as u64,
-                    gap: gap.then_some(Span {
-                        start: at as u64,
-                        end: (at + width) as u64,
-                    }),
-                    algorithm,
-                    order,
-                    finish,
-                };
-                for at in (0..=size - width).step_by(word.max(1)) {
-                    // The stored value has to change between copies, or a
-                    // blank area would "match" any sum of blank bytes.
-                    let place = at..at + width;
-                    if copies.iter().all(|copy| copy[place.clone()] == first[place.clone()]) {
-                        continue;
-                    }
-                    let mut layouts = Vec::new();
-                    // The whole save, itself counted as zero (sums only: a
-                    // CRC over each such layout would be too slow).
-                    if word == 1 && matches!(algorithm, Algorithm::Sum8 | Algorithm::Sum16 { .. })
-                        || word > 1 && (size % word == 0)
-                    {
-                        layouts.push(shape(at, 0, size, true));
-                    }
-                    // Everything before it, or everything after it.
-                    if at >= word && at % word == 0 {
-                        layouts.push(shape(at, 0, at, false));
-                    }
-                    let after = at + width;
-                    if after < size && (size - after) % word == 0 {
-                        layouts.push(shape(at, after, size, false));
-                    }
-                    for checksum in layouts {
-                        if checksum.check(size as u64).is_ok()
+            let totals: Vec<Totals> = copies
+                .iter()
+                .map(|copy| Totals::new(copy, algorithm, order))
+                .collect();
+            for at in (0..=size - width).step_by(word) {
+                let place = at..at + width;
+                if !changes(place.clone()) {
+                    continue;
+                }
+                let after = at + width;
+                // (covered, counted as zero)
+                let mut layouts: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::new();
+                if !crc && size % word == 0 {
+                    layouts.push((0..size, Some(place.clone())));
+                }
+                if at > 0 {
+                    layouts.push((0..at, None));
+                }
+                if after < size && (size - after) % word == 0 && (!crc || at < 256) {
+                    layouts.push((after..size, None));
+                }
+                for (covered, zero) in layouts {
+                    for finish in [Finish::None, Finish::Invert, Finish::Negate] {
+                        let checksum = TemplateChecksum {
+                            name: "Checksum".into(),
+                            at: at as u64,
+                            start: covered.start as u64,
+                            end: covered.end as u64,
+                            gap: zero.as_ref().map(|z| Span {
+                                start: z.start as u64,
+                                end: z.end as u64,
+                            }),
+                            algorithm,
+                            order,
+                            finish,
+                        };
+                        let agrees = copies.iter().zip(&totals).all(|(copy, totals)| {
+                            let value = match totals.value(algorithm, covered.clone(), zero.clone())
+                            {
+                                Some(value) => value,
+                                // Not cheap (a CRC of what follows): exact.
+                                None => algorithm.of(&copy[covered.clone()], order),
+                            };
+                            finish.apply(value, algorithm.mask()) == checksum.stored(copy)
+                        });
+                        // Confirmed the slow, exact way before it is offered.
+                        if agrees
+                            && checksum.check(size as u64).is_ok()
                             && copies.iter().all(|copy| checksum.ok(copy))
                         {
                             found.push(FoundChecksum {
                                 weak: width == 1 && copies.len() < 3,
                                 checksum,
                             });
-                            if found.len() > 4 * MAX_FOUND {
+                            if found.len() >= 4 * MAX_FOUND {
                                 return Ok(rank(found));
                             }
                         }

@@ -597,6 +597,29 @@ impl SaveDocument {
     pub fn standing(&self) -> Standing {
         if let Some(template) = self.user_template() {
             let name = &template.name;
+            // The template's checksums are checked on this very save before
+            // it may write: one that does not match means the description,
+            // not the save, is probably wrong.
+            let wrong: Vec<String> = self
+                .format
+                .get()
+                .checksums(&self.original)
+                .into_iter()
+                .filter(|sum| !sum.ok())
+                .map(|sum| sum.name)
+                .collect();
+            if !wrong.is_empty() {
+                return Standing {
+                    can_edit: false,
+                    values_known: true,
+                    text: format!(
+                        "The checksum “{}” that “{name}” describes does not match this save, so \
+                         the description is probably wrong for it. EmuWiz will not write with \
+                         this template; check it against your copies in the editor creator.",
+                        wrong.join("”, “")
+                    ),
+                };
+            }
             return Standing {
                 can_edit: self.accepted,
                 values_known: true,
@@ -788,6 +811,13 @@ impl SaveDocument {
         });
         if outside {
             return Err(EditError::OutsideEditableArea);
+        }
+        if let Format::User(compiled) = &self.format
+            && compiled.checksums(next).iter().any(|sum| !sum.ok())
+        {
+            return Err(EditError::InvalidResult(
+                "a checksum the template describes would be wrong".into(),
+            ));
         }
         match self.format.get().probe(next) {
             Probe::Valid => {

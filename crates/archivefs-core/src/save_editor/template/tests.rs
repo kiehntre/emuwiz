@@ -86,7 +86,7 @@ fn a_template_round_trips_as_json_and_refuses_anything_else() {
     for (from, to) in [
         ("\"name\"", "\"script\": \"rm -rf\", \"name\""),
         ("\"toggle\"", "\"run\""),
-        ("\"version\": 1", "\"version\": 2"),
+        ("\"version\": 1", "\"version\": 3"),
         ("\"emuwiz-save-template\"", "\"other\""),
     ] {
         let changed = text.replacen(from, to, 1);
@@ -685,4 +685,219 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
 
     store.forget(&mine).unwrap();
     assert_eq!(store.remembered(&mine), None);
+}
+
+/// The quest save with a 16-bit sum of bytes 0..8190 kept, lowest byte
+/// first, in its last two bytes.
+fn summed(mut bytes: Vec<u8>) -> Vec<u8> {
+    quest_sum().put(&mut bytes);
+    bytes
+}
+
+fn quest_sum() -> checksum::TemplateChecksum {
+    checksum::TemplateChecksum {
+        name: "Main".into(),
+        at: (SIZE - 2) as u64,
+        start: 0,
+        end: (SIZE - 2) as u64,
+        gap: None,
+        algorithm: checksum::Algorithm::Sum16 { start: 0 },
+        order: ByteOrder::Little,
+        finish: checksum::Finish::None,
+    }
+}
+
+fn quest_with_sum() -> Template {
+    let mut template = quest();
+    template.version = 2;
+    template.checksums = vec![quest_sum()];
+    template
+}
+
+#[test]
+fn checksum_algorithms_match_published_check_values() {
+    use checksum::{Algorithm, crc16};
+    let text = b"123456789";
+    assert_eq!(crc16(0xFFFF, text), 0x29B1, "CRC-16/CCITT-FALSE");
+    assert_eq!(crc16(0, text), 0x31C3, "CRC-16/XMODEM");
+    assert_eq!(Algorithm::Crc16Ccitt.of(text, ByteOrder::Little), 0x29B1);
+    assert_eq!(Algorithm::Crc16Xmodem.of(text, ByteOrder::Big), 0x31C3);
+    assert_eq!(Algorithm::Crc32.of(text, ByteOrder::Little), 0xCBF4_3926);
+    let bytes = [0x01, 0x02, 0x03, 0x04, 0xFF, 0xFF];
+    assert_eq!(Algorithm::Sum8.of(&bytes, ByteOrder::Little), 0x08);
+    assert_eq!(
+        Algorithm::Sum16 { start: 0 }.of(&bytes, ByteOrder::Little),
+        0x0208
+    );
+    assert_eq!(
+        Algorithm::Words16.of(&bytes, ByteOrder::Little),
+        (0x0201 + 0x0403 + 0xFFFF) & 0xFFFF
+    );
+    assert_eq!(
+        Algorithm::Words16.of(&bytes, ByteOrder::Big),
+        (0x0102 + 0x0304 + 0xFFFF) & 0xFFFF
+    );
+    assert_eq!(
+        Algorithm::AddXor32.of(&bytes, ByteOrder::Big),
+        ((0x0102 + 0x0304 + 0xFFFF) & 0xFFFF) << 16 | (0x0102 ^ 0x0304 ^ 0xFFFF)
+    );
+    assert_eq!(
+        Algorithm::Words32 { start: 1 }.of(&bytes[..4], ByteOrder::Big),
+        0x0102_0305
+    );
+}
+
+#[test]
+fn a_template_checksum_is_recomputed_on_edit_and_described_without_hexadecimal() {
+    let template = quest_with_sum();
+    template.check().unwrap();
+    assert!(template.to_json().contains("\"checksums\""));
+    assert_eq!(Template::from_json(&template.to_json()).unwrap(), template);
+    let description = template.checksums[0].describe();
+    assert!(
+        description.contains("16-bit sum of the bytes 0 to 8189"),
+        "{description}"
+    );
+    assert!(!description.contains("0x"), "{description}");
+
+    let original = summed(save(3, 135, false));
+    let mut document = SaveDocument::open_with_template(original.clone(), &template, true).unwrap();
+    assert!(document.standing().can_edit, "{}", document.standing().text);
+    assert!(document.checksums().iter().all(|sum| sum.ok()));
+    document.set("lives", &Value::Number(42)).unwrap();
+    let edited = document.finished().unwrap().to_vec();
+    assert_eq!(
+        edited,
+        summed(save(42, 135, false)),
+        "value and checksum only"
+    );
+    let changed: Vec<usize> = (0..SIZE).filter(|&i| edited[i] != original[i]).collect();
+    assert!(
+        changed.iter().all(|&i| i == LIVES || i >= SIZE - 2),
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn a_template_whose_checksum_does_not_match_the_save_never_writes() {
+    let template = quest_with_sum();
+    // The game keeps no such sum here: the description is wrong for it.
+    let mut wrong = summed(save(3, 135, false));
+    wrong[SIZE - 1] ^= 1;
+    assert!(!quest_sum().ok(&wrong));
+    let mut document = SaveDocument::open_with_template(wrong.clone(), &template, true).unwrap();
+    let standing = document.standing();
+    assert!(!standing.can_edit);
+    assert!(standing.text.contains("“Main”"), "{}", standing.text);
+    assert!(document.set("lives", &Value::Number(9)).is_err());
+    assert!(
+        !document.is_changed(),
+        "nothing written by a wrong description"
+    );
+}
+
+#[test]
+fn checksums_are_material_need_version_2_and_cannot_overlap_values() {
+    let plain = quest();
+    let with = quest_with_sum();
+    assert_ne!(plain.material_digest(), with.material_digest());
+    let mut renamed = with.clone();
+    renamed.checksums[0].name = "Other".into();
+    assert_eq!(renamed.material_digest(), with.material_digest());
+    let mut old = with.clone();
+    old.version = 1;
+    assert!(
+        old.check().is_err(),
+        "a version 1 template has no checksums"
+    );
+    let mut over = with.clone();
+    over.checksums[0].at = LIVES as u64;
+    over.checksums[0].start = (LIVES + 2) as u64;
+    assert!(over.check().is_err(), "a checksum on a value");
+    let mut covers = with.clone();
+    covers.checksums[0].end = SIZE as u64;
+    assert!(covers.check().is_err(), "covers itself without a gap");
+    covers.checksums[0].gap = Some(checksum::Span {
+        start: (SIZE - 2) as u64,
+        end: SIZE as u64,
+    });
+    covers.check().unwrap();
+    let mut words = with;
+    words.checksums[0].algorithm = checksum::Algorithm::Words32 { start: 0 };
+    words.checksums[0].at = (SIZE - 4) as u64;
+    words.checksums[0].end = (SIZE - 6) as u64;
+    assert!(words.check().is_err(), "not a whole number of words");
+}
+
+#[test]
+fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
+    let copies: Vec<Vec<u8>> = [(3u8, 135u16), (2, 400), (7, 9)]
+        .into_iter()
+        .map(|(lives, coins)| summed(save(lives, coins, false)))
+        .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let found = checksum::find(&views).unwrap();
+    assert!(
+        found.iter().any(|f| !f.weak
+            && f.checksum.at == (SIZE - 2) as u64
+            && f.checksum.algorithm == checksum::Algorithm::Sum16 { start: 0 }
+            && f.checksum.start == 0
+            && f.checksum.end == (SIZE - 2) as u64),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|f| views.iter().all(|copy| f.checksum.ok(copy)))
+    );
+
+    // A CRC-32 of everything after it, kept highest byte first at the start.
+    let crc = checksum::TemplateChecksum {
+        name: "Header".into(),
+        at: 0,
+        start: 4,
+        end: SIZE as u64,
+        gap: None,
+        algorithm: checksum::Algorithm::Crc32,
+        order: ByteOrder::Big,
+        finish: checksum::Finish::None,
+    };
+    let crcs: Vec<Vec<u8>> = [1u8, 2]
+        .into_iter()
+        .map(|lives| {
+            let mut bytes = save(lives, 135, false);
+            crc.put(&mut bytes);
+            bytes
+        })
+        .collect();
+    let views: Vec<&[u8]> = crcs.iter().map(Vec::as_slice).collect();
+    let found = checksum::find(&views).unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|f| f.checksum == TemplateChecksumNamed::named(&crc)),
+        "{found:?}"
+    );
+
+    assert!(
+        checksum::find(&views[..1]).is_err(),
+        "one copy proves nothing"
+    );
+    let blank = [vec![0u8; 64], vec![0u8; 64]];
+    let views: Vec<&[u8]> = blank.iter().map(Vec::as_slice).collect();
+    assert!(
+        checksum::find(&views).unwrap().is_empty(),
+        "nothing changes, nothing found"
+    );
+}
+
+/// The finder names what it finds "Checksum".
+struct TemplateChecksumNamed;
+impl TemplateChecksumNamed {
+    fn named(sum: &checksum::TemplateChecksum) -> checksum::TemplateChecksum {
+        checksum::TemplateChecksum {
+            name: "Checksum".into(),
+            ..sum.clone()
+        }
+    }
 }

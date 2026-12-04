@@ -26,6 +26,7 @@
 //! - It is never verified. Before its first use, and again after any change
 //!   to what it reads or writes, the person accepts it ([`store`]).
 
+pub mod checksum;
 pub mod discovery;
 pub mod store;
 #[cfg(test)]
@@ -43,7 +44,9 @@ use std::ops::Range;
 /// The value of every template's `format`.
 pub const FORMAT: &str = "emuwiz-save-template";
 /// The newest template version this EmuWiz reads and writes.
-pub const VERSION: u32 = 1;
+/// Version 2 adds checksums; a template without them stays version 1, so
+/// older EmuWiz builds still read it.
+pub const VERSION: u32 = 2;
 /// Limits that keep a template small and its checks cheap.
 pub const MAX_FIELDS: usize = 512;
 pub const MAX_MARKERS: usize = 16;
@@ -82,6 +85,9 @@ pub struct Template {
     pub notes: String,
     pub recognise: Recognise,
     pub fields: Vec<TemplateField>,
+    /// Checksums the game keeps (template version 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<checksum::TemplateChecksum>,
 }
 
 /// Which saves a template fits.
@@ -191,7 +197,7 @@ impl Template {
     pub fn new(name: impl Into<String>, size: u64) -> Self {
         Self {
             format: FORMAT.into(),
-            version: VERSION,
+            version: 1,
             name: name.into(),
             game: String::new(),
             platform: String::new(),
@@ -202,6 +208,7 @@ impl Template {
                 games: Vec::new(),
             },
             fields: Vec::new(),
+            checksums: Vec::new(),
         }
     }
 
@@ -285,6 +292,24 @@ impl Template {
                 *seen |= mask;
             }
         }
+        if !self.checksums.is_empty() && self.version < 2 {
+            return refuse("checksums need a version 2 template");
+        }
+        if self.checksums.len() > checksum::MAX_CHECKSUMS {
+            return refuse(format!("at most {} checksums", checksum::MAX_CHECKSUMS));
+        }
+        for sum in &self.checksums {
+            sum.check(size)?;
+            // A checksum's own bytes are not a value, nor another checksum.
+            for at in sum.place() {
+                if used.insert(at as u64, 0xFF).is_some() {
+                    return refuse(format!(
+                        "checksum “{}” overlaps a value or another checksum at position {at}",
+                        sum.name.trim()
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -298,7 +323,20 @@ impl Template {
             size: u64,
             markers: &'a [Marker],
             fields: Vec<(u64, u8, ByteOrder, Encoding, Option<Bits>, &'a Kind)>,
+            // Left out when empty, so templates without checksums keep the
+            // digest they were accepted with. Names are not material.
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            checksums: Vec<ChecksumLayout>,
         }
+        type ChecksumLayout = (
+            u64,
+            u64,
+            u64,
+            Option<checksum::Span>,
+            checksum::Algorithm,
+            ByteOrder,
+            checksum::Finish,
+        );
         let mut fields: Vec<_> = self
             .fields
             .iter()
@@ -310,6 +348,11 @@ impl Template {
             size: self.recognise.size,
             markers: &self.recognise.markers,
             fields,
+            checksums: self
+                .checksums
+                .iter()
+                .map(|c| (c.at, c.start, c.end, c.gap, c.algorithm, c.order, c.finish))
+                .collect(),
         };
         let bytes = serde_json::to_vec(&material).expect("always serialises");
         crate::save_continuity::sha256_hex(&bytes)
@@ -567,21 +610,36 @@ impl SaveFormat for Compiled {
         Ok(())
     }
 
-    /// Stage 1 templates have no checksums: values whose game checks them
-    /// cannot be changed safely with a template yet.
-    fn checksums(&self, _save: &[u8]) -> Vec<Checksum> {
-        Vec::new()
+    fn checksums(&self, save: &[u8]) -> Vec<Checksum> {
+        self.template
+            .checksums
+            .iter()
+            .map(|sum| Checksum {
+                name: sum.name.clone(),
+                stored: sum.stored(save),
+                expected: sum.expected(save),
+            })
+            .collect()
     }
 
-    fn repair(&self, _original: &[u8], _save: &mut [u8]) {}
+    /// Recomputes the checksums, in the order the template lists them, but
+    /// only when every one was right in the save as opened: one that was not
+    /// shows the description is wrong for this save, and then nothing is
+    /// written by it (the edit is refused instead).
+    fn repair(&self, original: &[u8], save: &mut [u8]) {
+        if !self.template.checksums.iter().all(|sum| sum.ok(original)) {
+            return;
+        }
+        for sum in &self.template.checksums {
+            sum.put(save);
+        }
+    }
 
-    /// Only the bytes of the values the template names.
+    /// Only the bytes of the values the template names, and its checksums.
     fn editable(&self, _save: &[u8]) -> Vec<Range<usize>> {
-        self.template
-            .fields
-            .iter()
-            .map(TemplateField::range)
-            .collect()
+        let fields = self.template.fields.iter().map(TemplateField::range);
+        let sums = self.template.checksums.iter().map(|sum| sum.place());
+        fields.chain(sums).collect()
     }
 
     fn releases(&self) -> &'static [Release] {

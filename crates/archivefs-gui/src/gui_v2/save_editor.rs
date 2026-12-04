@@ -994,13 +994,20 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let standing = opened.document.standing();
     let platform = template.platform.clone();
     let name = template.name.clone();
+    let sums = opened.document.checksums();
     ui.horizontal_wrapped(|ui| {
         status_badge(ui, "User-defined template", StatusTone::Warning);
         status_badge(ui, "Not verified by EmuWiz", StatusTone::Warning);
         if !platform.is_empty() {
             status_badge(ui, &platform, StatusTone::Info);
         }
-        status_badge(ui, "No checksums described", StatusTone::Info);
+        if sums.is_empty() {
+            status_badge(ui, "No checksums described", StatusTone::Info);
+        } else if sums.iter().all(save_editor::Checksum::ok) {
+            status_badge(ui, "Its checksums match", StatusTone::Success);
+        } else {
+            status_badge(ui, "Its checksum does not match", StatusTone::Warning);
+        }
         if standing.can_edit {
             status_badge(ui, "Accepted by you", StatusTone::Success);
         } else {
@@ -1010,6 +1017,11 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let path = opened.path.clone();
     copy_unchanged(ui, state, &path, idle);
     template_choice(ui, state, &path, idle);
+    if !sums.iter().all(save_editor::Checksum::ok) {
+        // Accepting would not help: the description does not fit this save.
+        ui.colored_label(theme::warning(ui), &standing.text);
+        return;
+    }
     if standing.can_edit {
         ui.label(egui::RichText::new(&standing.text).small());
         return;

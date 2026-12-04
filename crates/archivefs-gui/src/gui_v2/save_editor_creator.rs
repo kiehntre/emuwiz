@@ -1,5 +1,5 @@
 //! Blue: make an editor for a game EmuWiz has no editor for (Save Editor
-//! Creator, Stage 1).
+//! Creator, Stages 1 and 2).
 //!
 //! The person adds copies of one save made at different moments and says
 //! what the game showed in each, or how a value moved. EmuWiz lists the
@@ -8,11 +8,18 @@
 //! the person picks becomes a named value of a template, which is previewed
 //! on every copy and kept as a file. The copies are only read, never written.
 //!
+//! When the game checks its save, the person can look for the checksum in
+//! the same copies or describe it by hand. A checksum is kept only if it
+//! matches every copy, and the template cannot be saved while one does not.
+//!
 //! The template is then used by the Save Editor page itself: the same values
 //! view, preview, confirmation, backup and Undo as any other save.
 
 use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, status_badge};
 use crate::ui::theme;
+use archivefs_core::save_editor::template::checksum::{
+    self, Algorithm, Finish, FoundChecksum, Span, TemplateChecksum,
+};
 use archivefs_core::save_editor::template::discovery::{
     self, Candidate, Clue, Found, Sample, Shape,
 };
@@ -43,7 +50,35 @@ pub(super) struct Creator {
     naming: Option<Naming>,
     by_position: ByPosition,
     draft: Draft,
+    found_sums: Option<Result<Vec<FoundChecksum>, String>>,
+    by_hand: SumByHand,
     message: Option<(StatusTone, String)>,
+}
+
+/// A checksum described by hand.
+struct SumByHand {
+    at: String,
+    start: String,
+    end: String,
+    algorithm: Algorithm,
+    big: bool,
+    finish: Finish,
+    /// Count the checksum's own bytes as zero.
+    gap_itself: bool,
+}
+
+impl Default for SumByHand {
+    fn default() -> Self {
+        Self {
+            at: String::new(),
+            start: "0".into(),
+            end: String::new(),
+            algorithm: Algorithm::Sum16 { start: 0 },
+            big: false,
+            finish: Finish::None,
+            gap_itself: false,
+        }
+    }
 }
 
 struct SaveCopy {
@@ -170,6 +205,7 @@ struct Draft {
     platform: String,
     notes: String,
     fields: Vec<TemplateField>,
+    checksums: Vec<TemplateChecksum>,
 }
 
 impl Draft {
@@ -179,6 +215,10 @@ impl Draft {
         template.platform = self.platform.trim().into();
         template.notes = self.notes.trim().into();
         template.fields = self.fields.clone();
+        if !self.checksums.is_empty() {
+            template.version = 2;
+            template.checksums = self.checksums.clone();
+        }
         template
     }
 }
@@ -416,9 +456,78 @@ impl Creator {
         Ok(())
     }
 
+    /// Looks for checksums in the copies.
+    fn find_sums(&mut self) {
+        let copies: Vec<&[u8]> = self.copies.iter().map(|c| c.bytes.as_slice()).collect();
+        self.found_sums = Some(checksum::find(&copies));
+    }
+
+    /// Adds a checksum only if it matches every copy and the template stays
+    /// valid.
+    fn add_sum(&mut self, mut sum: TemplateChecksum) -> Result<(), String> {
+        let size = self.size().ok_or("add a copy of the save first")?;
+        sum.name = format!("Checksum {}", self.draft.checksums.len() + 1);
+        let mut draft = self.draft.template(size);
+        if draft.name.is_empty() {
+            draft.name = "Draft".into();
+        }
+        draft.version = 2;
+        draft.checksums.push(sum.clone());
+        draft.check().map_err(|error| error.0)?;
+        if let Some(index) = self.copies.iter().position(|copy| !sum.ok(&copy.bytes)) {
+            return Err(format!(
+                "that checksum does not match copy {}, so it is not the one this game uses",
+                index + 1
+            ));
+        }
+        self.draft.checksums.push(sum);
+        Ok(())
+    }
+
+    fn add_sum_by_hand(&mut self) -> Result<(), String> {
+        let form = &self.by_hand;
+        let read = |text: &str, what: &str| {
+            number(text).ok_or_else(|| format!("type the {what} as a whole number"))
+        };
+        let at = read(&form.at, "checksum's position")?;
+        let start = read(&form.start, "first byte it covers")?;
+        let end = read(&form.end, "last byte it covers")?;
+        let width = form.algorithm.width() as u64;
+        let sum = TemplateChecksum {
+            name: String::new(),
+            at,
+            start,
+            end: end + 1,
+            gap: form.gap_itself.then_some(Span {
+                start: at,
+                end: at + width,
+            }),
+            algorithm: form.algorithm,
+            order: if form.big {
+                ByteOrder::Big
+            } else {
+                ByteOrder::Little
+            },
+            finish: form.finish,
+        };
+        self.add_sum(sum)?;
+        self.by_hand = SumByHand::default();
+        Ok(())
+    }
+
     fn save(&mut self, store: &TemplateStore) -> Result<Stored, String> {
         let size = self.size().ok_or("add a copy of the save first")?;
         let template = self.draft.template(size);
+        // Checked on your saves: every checksum must match every copy.
+        for sum in &template.checksums {
+            if let Some(index) = self.copies.iter().position(|copy| !sum.ok(&copy.bytes)) {
+                return Err(format!(
+                    "“{}” does not match copy {}: remove it or correct it before saving",
+                    sum.name,
+                    index + 1
+                ));
+            }
+        }
         let stored = store
             .save(&template, self.draft.key.as_deref())
             .map_err(|error| error.0)?;
@@ -440,8 +549,8 @@ pub(super) fn show(
     );
     ui.label(
         egui::RichText::new(
-            "What you make is a user-defined template. It is not a format EmuWiz has verified, \
-             and it cannot fix checksums yet: if the game checks its save, edits may not load.",
+            "What you make is a user-defined template. It is not a format EmuWiz has verified. \
+             If the game checks its save, describe its checksum in step 3, or edits may not load.",
         )
         .small(),
     );
@@ -456,6 +565,8 @@ pub(super) fn show(
     ui.collapsing("Add a value by its position (advanced)", |ui| {
         by_position(ui, creator);
     });
+    ui.add_space(theme::SPACE_XS);
+    checksums(ui, creator);
     ui.add_space(theme::SPACE_XS);
     if let Some(chosen) = draft(ui, creator, store) {
         action = Some(chosen);
@@ -675,6 +786,162 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
     }
 }
 
+fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
+    ui.strong(format!(
+        "3. Checksums ({}), if the game checks its save",
+        creator.draft.checksums.len()
+    ));
+    ui.label(
+        egui::RichText::new(
+            "Many games keep a number worked out from the rest of the save, and refuse a save \
+             where it is wrong. EmuWiz can look for one in your copies; the more copies, the \
+             surer the match. A checksum is kept only if it matches every copy.",
+        )
+        .small(),
+    );
+    let mut remove = None;
+    for (index, sum) in creator.draft.checksums.iter().enumerate() {
+        let matching = creator.copies.iter().filter(|c| sum.ok(&c.bytes)).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{}: {}", sum.name, sum.describe()));
+            if matching == creator.copies.len() {
+                status_badge(ui, "Matches every copy", StatusTone::Success);
+            } else {
+                status_badge(
+                    ui,
+                    &format!("Matches {matching} of {} copies", creator.copies.len()),
+                    StatusTone::Warning,
+                );
+            }
+            if ui.small_button("Remove").clicked() {
+                remove = Some(index);
+            }
+        });
+    }
+    if let Some(index) = remove {
+        creator.draft.checksums.remove(index);
+    }
+    if action_button(
+        ui,
+        "Look for a checksum in my copies",
+        ActionStyle::Secondary,
+        creator.copies.len() >= 2,
+    )
+    .clicked()
+    {
+        creator.find_sums();
+    }
+    let mut chosen = None;
+    match &creator.found_sums {
+        None => {}
+        Some(Err(why)) => {
+            ui.colored_label(theme::warning(ui), why);
+        }
+        Some(Ok(found)) if found.is_empty() => {
+            ui.label(
+                "No checksum found. The game may not use one, or uses one EmuWiz does not know: \
+                 edits are then not protected by one.",
+            );
+        }
+        Some(Ok(found)) => {
+            ui.label(format!("{} possible checksums:", found.len()));
+            egui::ScrollArea::vertical()
+                .id_salt("creator_sums")
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    for (index, one) in found.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(one.checksum.describe());
+                            if one.weak {
+                                status_badge(
+                                    ui,
+                                    "Could be chance: add another copy",
+                                    StatusTone::Warning,
+                                );
+                            }
+                            if ui.small_button("Use this").clicked() {
+                                chosen = Some(index);
+                            }
+                        });
+                    }
+                });
+        }
+    }
+    if let Some(index) = chosen
+        && let Some(Ok(found)) = &creator.found_sums
+    {
+        let sum = found[index].checksum.clone();
+        match creator.add_sum(sum) {
+            Ok(()) => creator.found_sums = None,
+            Err(why) => creator.message = Some((StatusTone::Blocked, why)),
+        }
+    }
+    ui.collapsing("Describe a checksum by hand (advanced)", |ui| {
+        sum_by_hand(ui, creator);
+    });
+}
+
+fn sum_by_hand(ui: &mut egui::Ui, creator: &mut Creator) {
+    let form = &mut creator.by_hand;
+    egui::Grid::new("creator_sum_by_hand")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Kept at position");
+            ui.text_edit_singleline(&mut form.at);
+            ui.end_row();
+            ui.label("Covers bytes from");
+            ui.text_edit_singleline(&mut form.start);
+            ui.end_row();
+            ui.label("to (included)");
+            ui.text_edit_singleline(&mut form.end);
+            ui.end_row();
+            ui.label("Worked out as");
+            egui::ComboBox::from_id_salt("creator_sum_algorithm")
+                .selected_text(algorithm_name(form.algorithm))
+                .show_ui(ui, |ui| {
+                    for algorithm in Algorithm::ALL {
+                        ui.selectable_value(
+                            &mut form.algorithm,
+                            algorithm,
+                            algorithm_name(algorithm),
+                        );
+                    }
+                });
+            ui.end_row();
+            ui.label("Stored");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut form.big, "highest byte first");
+                ui.checkbox(&mut form.gap_itself, "counting itself as zero");
+            });
+            ui.end_row();
+            ui.label("Then");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut form.finish, Finish::None, "as it is");
+                ui.selectable_value(&mut form.finish, Finish::Invert, "inverted");
+                ui.selectable_value(&mut form.finish, Finish::Negate, "subtracted from zero");
+            });
+            ui.end_row();
+        });
+    if action_button(ui, "Add the checksum", ActionStyle::Secondary, true).clicked()
+        && let Err(why) = creator.add_sum_by_hand()
+    {
+        creator.message = Some((StatusTone::Blocked, why));
+    }
+}
+
+fn algorithm_name(algorithm: Algorithm) -> &'static str {
+    match algorithm {
+        Algorithm::Sum8 => "8-bit sum of bytes",
+        Algorithm::Sum16 { .. } => "16-bit sum of bytes",
+        Algorithm::Words16 => "16-bit sum of 2-byte words",
+        Algorithm::Words32 { .. } => "32-bit sum of 4-byte words",
+        Algorithm::AddXor32 => "sum and exclusive-or of 2-byte words",
+        Algorithm::Crc16Ccitt => "CRC-16 (CCITT)",
+        Algorithm::Crc16Xmodem => "CRC-16 (XMODEM)",
+        Algorithm::Crc32 => "CRC-32",
+    }
+}
+
 fn by_position(ui: &mut egui::Ui, creator: &mut Creator) {
     let form = &mut creator.by_position;
     egui::Grid::new("creator_by_position")
@@ -720,7 +987,7 @@ fn draft(
 ) -> Option<Action> {
     let mut action = None;
     ui.strong(format!(
-        "3. Your editor ({} values)",
+        "4. Your editor ({} values)",
         creator.draft.fields.len()
     ));
     status_badge(ui, "User-defined template", StatusTone::Warning);
@@ -926,6 +1193,49 @@ mod tests {
             });
         }
         creator
+    }
+
+    #[test]
+    fn a_checksum_is_found_in_the_copies_and_kept_only_if_it_matches_every_one() {
+        let mut creator = creator_with_copies();
+        for copy in &mut creator.copies {
+            let sum: u16 = copy.bytes[..510]
+                .iter()
+                .map(|b| u16::from(*b))
+                .fold(0, u16::wrapping_add);
+            copy.bytes[510..].copy_from_slice(&sum.to_le_bytes());
+        }
+        creator.find_sums();
+        let found = creator.found_sums.clone().unwrap().unwrap();
+        let wanted = found
+            .iter()
+            .find(|f| f.checksum.at == 510 && f.checksum.end == 510)
+            .expect("the sum before it")
+            .checksum
+            .clone();
+        creator.add_sum(wanted).unwrap();
+        assert_eq!(creator.draft.checksums[0].name, "Checksum 1");
+
+        // Described wrongly by hand: refused, nothing kept.
+        creator.by_hand.at = "508".into();
+        creator.by_hand.end = "507".into();
+        let why = creator.add_sum_by_hand().unwrap_err();
+        assert!(why.contains("does not match copy 1"), "{why}");
+        assert_eq!(creator.draft.checksums.len(), 1);
+
+        // Saving checks it on the copies again.
+        let folder = tempfile::tempdir().unwrap();
+        let store = TemplateStore::at(folder.path().join("save-templates"));
+        creator.draft.name = "Lives".into();
+        creator.by_position.at = "100".into();
+        creator.by_position.label = "Lives".into();
+        creator.add_by_position().unwrap();
+        let stored = creator.save(&store).unwrap();
+        assert_eq!(stored.template.version, 2);
+        assert_eq!(stored.template.checksums.len(), 1);
+        creator.copies[1].bytes[510] ^= 1;
+        let why = creator.save(&store).unwrap_err();
+        assert!(why.contains("does not match copy 2"), "{why}");
     }
 
     #[test]
