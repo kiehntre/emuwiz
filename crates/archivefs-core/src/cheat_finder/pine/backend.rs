@@ -29,9 +29,11 @@ use archivefs_memscan::{
 use super::capture::ee_memory;
 use super::{EE_RAM, Game, Pine, Status};
 
-/// The save-state slot captures use (measured: PCSX2 names the file
-/// `<serial> (<CRC>).01.p2s`).
-pub const CAPTURE_SLOT: u8 = 1;
+/// The save-state slot captures use. PCSX2's own slots are 1 to 10, and a
+/// session may hold copies of the player's states in those; 255 is outside
+/// them, so a capture can never replace one (measured: PINE takes any slot
+/// 0 to 255 and names the file `<serial> (<CRC>).255.p2s`).
+pub const CAPTURE_SLOT: u8 = 255;
 /// How long PCSX2 may take to write a capture (measured: 0.2 to 0.4 s).
 pub const CAPTURE_WAIT: Duration = Duration::from_secs(10);
 const CAPTURE_POLL: Duration = Duration::from_millis(50);

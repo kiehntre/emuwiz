@@ -37,7 +37,7 @@ fn it_binds_the_running_game_and_says_it_cannot_pause() {
     assert!(
         backend
             .capture_path()
-            .ends_with("sstates/SCUS-97472 (C19A374E).01.p2s")
+            .ends_with("sstates/SCUS-97472 (C19A374E).255.p2s")
     );
 }
 

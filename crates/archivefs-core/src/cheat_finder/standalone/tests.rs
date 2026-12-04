@@ -93,6 +93,14 @@ impl StandaloneEmulator for Script {
         }
     }
 
+    fn progress(&mut self, scratch: &Path) -> Vec<Progress> {
+        vec![Progress {
+            session_file: scratch.join("card.ps2"),
+            original: "/the/players/card.ps2".into(),
+            label: "Memory card 1".into(),
+        }]
+    }
+
     fn ask_to_quit(&mut self, _backend: &mut Nothing) -> Result<(), String> {
         if self.polite {
             Ok(())
@@ -288,4 +296,57 @@ fn a_save_is_brought_in_as_a_copy_and_the_original_is_untouched() {
     }
     assert!(bring_copy(&theirs, &ours, "folder").is_err());
     assert!(bring_copy(&theirs.join("missing"), &ours, "missing").is_err());
+}
+
+const WRITES_A_CARD: &str = "echo $$ > pid; echo progress > card.ps2; : > ready; exec sleep 600";
+
+#[test]
+fn kept_progress_is_handed_over_after_the_emulator_stops_and_before_the_discard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = start(tmp.path(), Script::new(WRITES_A_CARD)).unwrap();
+    let pid = pid_of(&session);
+    let mut seen = Vec::new();
+    let closed = session.close_keeping(&mut |progress: &Progress| {
+        // The emulator no longer writes the card, and the card is still there.
+        seen.push((
+            alive(pid),
+            std::fs::read_to_string(&progress.session_file).unwrap(),
+            progress.original.clone(),
+        ));
+        Ok(())
+    });
+    assert_eq!(
+        seen,
+        [(
+            false,
+            "progress\n".to_string(),
+            PathBuf::from("/the/players/card.ps2")
+        )]
+    );
+    assert!(matches!(closed.scratch, Discard::Removed { .. }));
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn progress_that_could_not_be_kept_is_never_thrown_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = start(tmp.path(), Script::new(WRITES_A_CARD)).unwrap();
+    let card = session.scratch_root().join("card.ps2");
+    let closed = session.close_keeping(&mut |_: &Progress| Err("the backup failed".into()));
+    let Discard::Kept { reason, .. } = closed.scratch else {
+        panic!("the session folder must be kept");
+    };
+    assert!(
+        reason.contains("Memory card 1: the backup failed"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read_to_string(card).unwrap(), "progress\n");
+}
+
+#[test]
+fn a_plain_close_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = start(tmp.path(), Script::new(WRITES_A_CARD)).unwrap();
+    assert!(matches!(session.close().scratch, Discard::Removed { .. }));
+    assert!(empty(tmp.path()));
 }
