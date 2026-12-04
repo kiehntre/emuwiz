@@ -230,7 +230,15 @@ impl Transcript {
                     {
                         return Err("Ambiguous SRAM artifact at close".into());
                     }
-                    if self.read_paths.contains(&path) && !self.read_verified.contains(&path) {
+                    // A save no record names, read and then written again
+                    // (RetroArch writes the save back when it closes): what
+                    // was written is kept as observed, for the person to
+                    // confirm. It is never an origin: the session stays
+                    // incomplete because of the unrecorded read.
+                    if self.read_paths.contains(&path)
+                        && !self.read_verified.contains(&path)
+                        && !self.unrecorded.contains(&path)
+                    {
                         return Err("Unattested or changed historical SRAM was opened/read".into());
                     }
                     self.artifacts.insert(
@@ -511,6 +519,37 @@ pub(super) fn check_unrecorded_reads(ctx: &Context, origin: &SramOrigin) {
     assert!(t.reason.is_none());
     assert!(made_before_tracking(&t, &unclaimed));
     assert!(!made_before_tracking(&t, &claimed));
+    // Real RetroArch (C2 acceptance 2026-12-04): the save no record names is
+    // read at the start and written back at the end. Still made before
+    // tracking, never complete, and what was written is kept as observed.
+    let mut t = observed();
+    t.file(4, &event(&other), ctx, &none).unwrap();
+    t.file(10, &event(&other), ctx, &none).unwrap();
+    let written = b"what the game wrote";
+    let mut after = other.clone();
+    after.artifact.stamp.size = written.len() as u64;
+    after.artifact.stamp.links = 1;
+    after.artifact.stamp.mode = libc::S_IFREG | 0o600;
+    let with = |flags: u32, bytes: &[u8]| {
+        let mut out = event(&after);
+        out[4..8].copy_from_slice(&flags.to_le_bytes());
+        let end = out.len() - 4;
+        out.truncate(end);
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+        out
+    };
+    t.active = true;
+    t.file(4, &with(0, b""), ctx, &none).unwrap();
+    t.file(8, &with(2, written), ctx, &none).unwrap();
+    t.file(10, &with(0, b""), ctx, &none).unwrap();
+    t.active = false;
+    assert!(t.reason.is_none() && !t.complete());
+    assert!(made_before_tracking(&t, &unclaimed));
+    assert_eq!(
+        t.artifacts.get(&other.artifact.path).map(|o| &o.sha256),
+        Some(&sha(written))
+    );
     // Codex on #728: a later problem in the same session is still seen. An
     // unrecorded read, then a recorded save opened after it changed: Failed.
     let mut stale = origin.clone();
