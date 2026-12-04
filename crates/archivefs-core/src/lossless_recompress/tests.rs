@@ -155,9 +155,10 @@ fn quarantine_moves_the_original_aside_and_undo_after_restart_restores_it() {
     let quarantine = fx.dir.path().join("quarantine");
     let (receipt, transaction) =
         execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
-    let RecompressSourceCleanup::Quarantined(kept) = &transaction.source_cleanup else {
+    let RecompressSourceCleanup::Quarantined(kept) = transaction.source_cleanup.clone() else {
         panic!("{:?}", transaction.source_cleanup);
     };
+    let kept = &kept;
     assert!(kept.starts_with(quarantine.join(RECOMPRESS_QUARANTINE_SUBDIR)));
     assert_eq!(fs::read(kept).unwrap(), fx.original);
     assert!(fs::symlink_metadata(&fx.source).is_err());
@@ -488,8 +489,8 @@ fn inside_the_real_sandbox_the_tool_cannot_write_outside_the_stage() {
     // The tool tries to damage the original and to write beside it. Both
     // must fail inside the sandbox, and the conversion still succeeds.
     let hook = format!(
-        r#"if printf x >> '{source}' 2>/dev/null; then exit 9; fi
-if : > '{}' 2>/dev/null; then exit 9; fi"#,
+        r#"if (printf x >> '{source}') 2>/dev/null; then exit 9; fi
+if (: > '{}') 2>/dev/null; then exit 9; fi"#,
         marker.display()
     );
     let mut tool = fake_tool(fx.dir.path(), &hook);
@@ -537,4 +538,67 @@ fn preview_counts_only_local_regular_disc_images_and_claims_no_saving() {
     );
     assert_eq!(preview.candidate_bytes, fx.original.len() as u64 + 4096);
     assert_eq!(preview.skipped.len(), 3);
+}
+
+/// Real-tool acceptance, run by hand on a disposable copy only:
+/// `EMUWIZ_RECOMPRESS_REAL_ISO=<scratch copy> EMUWIZ_RECOMPRESS_REAL_TOOL=<rom-converto-cli>`.
+/// Converts with the sandboxed real tool, proves the round trip, checks an
+/// independent restore of the published RVZ, then undoes everything.
+#[test]
+#[ignore = "needs a real rom-converto and a scratch copy of a GameCube or Wii ISO"]
+fn real_rom_converto_round_trip_on_a_scratch_copy() {
+    let (Some(iso), Some(tool)) = (
+        std::env::var_os("EMUWIZ_RECOMPRESS_REAL_ISO").map(PathBuf::from),
+        std::env::var_os("EMUWIZ_RECOMPRESS_REAL_TOOL").map(PathBuf::from),
+    ) else {
+        panic!("set EMUWIZ_RECOMPRESS_REAL_ISO and EMUWIZ_RECOMPRESS_REAL_TOOL");
+    };
+    let tool = RecompressTool::probe(&tool).unwrap();
+    let mut header = [0u8; 0x20];
+    fs::File::open(&iso)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    let route = RecompressRoute::detect(&header).unwrap();
+    let folder = iso.parent().unwrap();
+    let destination = iso.with_extension("rvz");
+    let options = RepairExecutionOptions {
+        trusted: TrustedRoots::from_paths([folder]),
+        journal_dir: folder.join("journal"),
+        audit_cache: crate::dat::sources::audit_cache::AuditCacheConfig::Disabled,
+    };
+    let quarantine = folder.join("quarantine");
+    let plan = plan_recompress(
+        &iso,
+        &destination,
+        route,
+        &tool,
+        RecompressSourceMode::QuarantineSource,
+        None,
+    )
+    .unwrap();
+    let (receipt, mut transaction) =
+        execute_recompress(&plan, &options, Some(&quarantine), &never()).unwrap();
+    println!(
+        "RECEIPT {}",
+        serde_json::to_string_pretty(&receipt).unwrap()
+    );
+    println!("CLEANUP {:?}", transaction.source_cleanup);
+    assert_eq!(receipt.source_sha256, receipt.restored_sha256);
+    assert!(matches!(
+        transaction.source_cleanup,
+        RecompressSourceCleanup::Quarantined(_)
+    ));
+    assert!(fs::symlink_metadata(&iso).is_err() && destination.is_file());
+    let result = rollback_recompress(&mut transaction, &options.journal_dir, &never()).unwrap();
+    assert_eq!(result, RollbackResult::FullyRolledBack);
+    let back = capture_identity(&iso).unwrap();
+    println!(
+        "UNDO original restored sha256 {} ({} bytes); output withdrawn: {}",
+        regular_sha256(&back).unwrap(),
+        back.size_bytes,
+        fs::symlink_metadata(&destination).is_err()
+    );
+    assert_eq!(regular_sha256(&back).unwrap(), receipt.source_sha256);
+    assert!(fs::symlink_metadata(&destination).is_err());
 }
