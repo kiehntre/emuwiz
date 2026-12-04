@@ -226,17 +226,25 @@ pub fn history_for_location(
 pub fn snapshot_closure_supported(emulator: StateEmulator) -> bool {
     matches!(
         emulator,
-        StateEmulator::Pcsx2 | StateEmulator::RetroArch | StateEmulator::FsUae
+        StateEmulator::Pcsx2
+            | StateEmulator::RetroArch
+            | StateEmulator::FsUae
+            | StateEmulator::Snes9x
     )
 }
 
 /// The observer binding for one save file. Its `emulator` selects which
 /// process names the scan treats as "running".
 pub fn closure_binding(emulator: StateEmulator, save_path: &Path) -> DirectorySaveBinding {
-    if emulator == StateEmulator::RetroArch {
+    if matches!(emulator, StateEmulator::RetroArch | StateEmulator::Snes9x) {
         DirectorySaveBinding {
             game: ResolvedSaveGame::Unique("save file".to_string()),
-            emulator: "retroarch".to_string(),
+            emulator: if emulator == StateEmulator::Snes9x {
+                "snes9x"
+            } else {
+                "retroarch"
+            }
+            .to_string(),
             profile: save_path.to_string_lossy().into_owned(),
             artifact_type: SaveArtifactType::Sram,
         }

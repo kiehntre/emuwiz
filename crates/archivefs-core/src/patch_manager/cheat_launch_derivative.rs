@@ -102,6 +102,18 @@ pub fn is_safe_cheat_name_part(part: &str) -> bool {
     safe_name_part(part)
 }
 
+/// The name RetroArch looks for a game's `.cht` under: the content's file
+/// name with its last two dot-suffixes removed. RetroArch strips the
+/// extension when it records the content's base name and strips it again
+/// when it builds the cheat path, so "Dr. Mario Jr. (USA).nds" loads
+/// "Dr. Mario Jr.cht", while "Tetris (World).gb" loads "Tetris (World).cht"
+/// (measured on RetroArch 1.21.0, melonDS and Gambatte, 2026-12-02).
+#[must_use]
+pub fn retroarch_cheat_basename(content: &std::path::Path) -> Option<&str> {
+    let once = content.file_stem()?;
+    std::path::Path::new(once).file_stem()?.to_str()
+}
+
 fn safe_name_part(part: &str) -> bool {
     !part.is_empty()
         && part.len() <= 200
@@ -305,6 +317,29 @@ mod tests {
                 render_retroarch_selected_derivative(bad, "G", &[input("x", "1", 0)]),
                 Err(CheatDerivativeError::UnsafeNamePart { .. })
             ));
+        }
+    }
+
+    /// The launch's own derivative must sit where RetroArch looks for it
+    /// (CALIBURN's RetroArch 1.21.0 measurement, 2026-12-02).
+    #[test]
+    fn the_cheat_name_drops_two_dot_suffixes_as_retroarch_does() {
+        use std::path::Path;
+        for (game, name) in [
+            ("/g/Dr. Mario Jr. (USA).nds", "Dr. Mario Jr"),
+            (
+                "/g/New Super Mario Bros. (USA, Australia).nds",
+                "New Super Mario Bros",
+            ),
+            ("/g/sm64.v64", "sm64"),
+            ("/g/Tetris (World).gb", "Tetris (World)"),
+            ("/g/sonic3.md", "sonic3"),
+        ] {
+            assert_eq!(
+                retroarch_cheat_basename(Path::new(game)),
+                Some(name),
+                "{game}"
+            );
         }
     }
 }

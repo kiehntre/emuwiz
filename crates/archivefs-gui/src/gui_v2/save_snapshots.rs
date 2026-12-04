@@ -21,7 +21,7 @@ use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
     persistent_state_inventory::{
-        PersistentStateRecord, PersistentStateType, STATE_VERSION_WARNING, StateEmulator,
+        PersistentStateRecord, PersistentStateType, SAVE_STATE_VERSION_WARNING, StateEmulator,
     },
     save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreConflict,
@@ -120,6 +120,16 @@ pub(super) fn snapshot_target(
             _ => SaveArtifactType::MemoryCard,
         },
         PersistentStateType::SaveState => SaveArtifactType::SaveState,
+        // EmuWiz's own Snes9x battery save and its clock are SRAM by emulator and name.
+        PersistentStateType::NativeSave
+            if record.emulator == StateEmulator::Snes9x
+                && record
+                    .path
+                    .extension()
+                    .is_some_and(|e| e == "srm" || e == "rtc") =>
+        {
+            SaveArtifactType::Sram
+        }
         // Refined to a directory type by the worker; never guessed as SRAM.
         PersistentStateType::NativeSave => SaveArtifactType::Other,
         PersistentStateType::NandOrVirtualDisk
@@ -134,7 +144,7 @@ pub(super) fn snapshot_target(
     // A state's version warning says what a state is; it is shown on the
     // state and in its restore preview, and does not hide it.
     let needs_review = record.warnings.iter().any(|warning| {
-        !(artifact_type == SaveArtifactType::SaveState && warning == STATE_VERSION_WARNING)
+        !(artifact_type == SaveArtifactType::SaveState && warning == SAVE_STATE_VERSION_WARNING)
     });
     if needs_review {
         return Err(
@@ -421,9 +431,21 @@ pub(super) fn recorded_identity(target: &SnapshotTarget) -> Option<String> {
 pub(super) fn backup_target(
     snapshot: &archivefs_core::save_snapshots::SaveSnapshot,
 ) -> SnapshotTarget {
+    // A Snes9x save kept by a save choice is restored under Snes9x's
+    // closure check; every other backup here is RetroArch's, taken before
+    // cheats.
+    let snes9x = snapshot
+        .manifest
+        .emulator
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case(StateEmulator::Snes9x.as_str()));
     SnapshotTarget {
         location: archivefs_core::save_library::pre_cheat::backup_location(snapshot),
-        emulator: StateEmulator::RetroArch,
+        emulator: if snes9x {
+            StateEmulator::Snes9x
+        } else {
+            StateEmulator::RetroArch
+        },
         game_identity: snapshot.manifest.game_identity.clone().unwrap_or_default(),
         platform: snapshot.manifest.platform.clone().unwrap_or_default(),
         owner_unproven: true,
@@ -444,8 +466,13 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
         return;
     };
     ui.add_space(theme::SPACE_XS);
-    ui.label(egui::RichText::new("Backups taken before cheats").strong());
-    ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
+    if backups.iter().all(|(snapshot, _)| is_pre_cheat(snapshot)) {
+        ui.label(egui::RichText::new("Backups taken before cheats").strong());
+        ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
+    } else {
+        ui.label(egui::RichText::new("Earlier saves EmuWiz kept").strong());
+        ui.weak("Kept before Play with cheats or before a save of yours replaced EmuWiz's. Each can be put back, with Undo.");
+    }
     use archivefs_core::save_library::pre_cheat::BackupMatch;
     let busy = app.saves_states.snapshots.history_job.is_some()
         || app.saves_states.single_file.job.is_some();
@@ -471,8 +498,13 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
                         );
                     }
                 }
+                let restore = if is_pre_cheat(snapshot) {
+                    "Restore pre-cheat save…"
+                } else {
+                    "Restore this kept save…"
+                };
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Restore pre-cheat save…"))
+                    .add_enabled(!busy, egui::Button::new(restore))
                     .clicked()
                 {
                     chosen = Some(snapshot.clone());

@@ -34,8 +34,12 @@
 //!
 //! Options are stored by [`launch_option_id`], built only from facts the
 //! planner and preflight already treat as the option's identity - never a
-//! display name or a list position. Game scope uses the plan's verified
-//! canonical `(platform_id, game_key)`, never a filename.
+//! display name or a list position. Game scope uses the plan's
+//! `(platform_id, game_key)`, never a filename: a verified canonical key,
+//! or for a game EmuWiz has not identified its content key (see
+//! [`preference_game_key`]; owner decision 2026-12-02). The system is part
+//! of the slot, so a choice made under one system never applies once the
+//! game is planned as another.
 //!
 //! Choices live in their own versioned file. They are deliberately separate
 //! from the Cheats & Mods remembered profiles (`emulator_profiles.toml`),
@@ -94,7 +98,7 @@ impl LaunchPreference {
         Self {
             scope: LaunchPreferenceScope::Game,
             platform_id: platform_id.into(),
-            game_key: Some(game_key.into()),
+            game_key: Some(preference_game_key(game_key)),
             option_id: option_id.into(),
         }
     }
@@ -257,6 +261,24 @@ fn usable_if_chosen(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
                 .all(|blocker| blocker.kind == LaunchBlockerKind::AmbiguousCore))
 }
 
+/// The key a per-game choice is stored under. Choosing an emulator is the
+/// person's preference, not a claim about the game's catalogue identity
+/// (owner decision 2026-12-02), so a game EmuWiz has not identified keeps
+/// its choice by its contents: an `unverified:<name>:<digest>` key is
+/// stored as its digest alone, so a rename or move keeps the choice and
+/// changed contents (a new digest) are planned afresh. Every other key is
+/// stored as it is (catalogue keys, and the content-hash keys of 3DSX
+/// homebrew and local Amiga floppies, which carry no file name).
+pub fn preference_game_key(game_key: &str) -> String {
+    match crate::launch::unverified_media::unverified_content_digest(game_key) {
+        Some(digest) => format!(
+            "{}{digest}",
+            crate::launch::unverified_media::UNVERIFIED_KEY_PREFIX
+        ),
+        None => game_key.to_string(),
+    }
+}
+
 /// The choice that applies to `(platform_id, game_key)` by precedence, or
 /// the reason saved preferences cannot be consulted.
 pub fn effective_choice<'a>(
@@ -279,7 +301,10 @@ pub fn effective_choice<'a>(
         })
     };
     if let Some(game_key) = game_key
-        && let Some(preference) = find(LaunchPreferenceScope::Game, Some(game_key))
+        && let Some(preference) = find(
+            LaunchPreferenceScope::Game,
+            Some(preference_game_key(game_key).as_str()),
+        )
     {
         return Ok(Some((
             LaunchChoiceSource::Game,
@@ -474,17 +499,6 @@ pub fn load_launch_preferences_at(path: &Path) -> Result<Vec<LaunchPreference>, 
 /// and game. Refuses to replace a file that cannot be read.
 pub fn set_launch_preference_at(path: &Path, preference: &LaunchPreference) -> Result<(), String> {
     preference.validate()?;
-    // A launch-only file-hash identity is not a stable game identity and is
-    // never persisted as a per-game default (system defaults carry no key).
-    if preference.game_key.as_deref().is_some_and(|key| {
-        key.starts_with(crate::launch::AZAHAR_HOMEBREW_KEY_PREFIX)
-            || key.starts_with(crate::launch::LOCAL_ADF_KEY_PREFIX)
-    }) {
-        return Err(
-            "This file is a launch target only, so a per-game emulator default cannot be saved for it. Use the system default or choose once."
-                .into(),
-        );
-    }
     let mut preferences = load_launch_preferences_at(path)?;
     preferences.retain(|existing| !existing.same_slot(preference));
     preferences.push(preference.clone());
@@ -500,10 +514,11 @@ pub fn clear_launch_preference_at(
 ) -> Result<(), String> {
     let mut preferences = load_launch_preferences_at(path)?;
     let before = preferences.len();
+    let game_key = game_key.map(preference_game_key);
     preferences.retain(|existing| {
         !(existing.scope == scope
             && existing.platform_id == platform_id
-            && existing.game_key.as_deref() == game_key)
+            && existing.game_key.as_deref() == game_key.as_deref())
     });
     if preferences.len() == before {
         return Ok(());

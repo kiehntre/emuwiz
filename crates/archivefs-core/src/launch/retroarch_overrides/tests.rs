@@ -95,6 +95,38 @@ fn core_folder_and_game_overrides_that_set_pinned_keys_are_found() {
     assert!(game.keys.contains(&"config_save_on_exit".to_string()));
 }
 
+/// Codex on #711: a game whose file name is longer than EmuWiz's cheat file
+/// names may be (over 200 bytes) still has its override read, which
+/// RetroArch loads at any length; one that cannot be looked at refuses
+/// cheats rather than being passed over.
+#[test]
+fn a_game_with_a_long_name_has_its_override_found_or_cheats_are_refused() {
+    let world = World::new();
+    let stem = "S".repeat(201);
+    let content = world.content.with_file_name(format!("{stem}.sfc"));
+    fs::write(&content, b"rom").unwrap();
+    let discover = |content: &Path| {
+        discover_retroarch_overrides(&world.config, "Snes9x", content, Some(world.dir.path()))
+    };
+    assert!(
+        nothing_found(&discover(&content)),
+        "{:?}",
+        discover(&content)
+    );
+    let own = world.core_dir.join(format!("{stem}.cfg"));
+    fs::write(&own, "apply_cheats_after_load = \"false\"\n").unwrap();
+    let found = discover(&content);
+    assert_eq!(found.findings.len(), 1, "{found:?}");
+    assert_eq!(found.findings[0].path, own);
+    // Too long for the folder to name: cannot be looked at, refused.
+    let content = world
+        .content
+        .with_file_name(format!("{}.sfc", "S".repeat(260)));
+    let found = discover(&content);
+    assert_eq!(found.unverifiable.len(), 1, "{found:?}");
+    assert!(found.refusal().is_some());
+}
+
 #[test]
 fn an_override_with_only_unrelated_keys_is_not_a_finding() {
     let world = World::new();
@@ -430,4 +462,17 @@ fn a_real_retroarch_profile_is_understood() {
         found.configuration.is_some()
     );
     assert!(found.configuration_problem.is_none());
+}
+
+/// Codex P1 on #626: an override that only keeps saves beside the game sets
+/// no pinned key, so it is not a finding, yet save protection must read it.
+#[test]
+fn an_override_that_sets_no_pinned_key_is_still_applicable_to_save_protection() {
+    let world = World::new();
+    let game = world.core_dir.join("Super Game (USA).cfg");
+    fs::write(&game, "savefiles_in_content_dir = \"true\"\n").unwrap();
+    let found = world.discover();
+    assert!(found.findings.is_empty(), "{found:?}");
+    assert!(found.refusal().is_none());
+    assert_eq!(found.applicable, vec![game]);
 }

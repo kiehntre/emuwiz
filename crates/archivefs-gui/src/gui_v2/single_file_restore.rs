@@ -39,10 +39,19 @@ use std::{
 /// Why a target may be restored here at all. A state is offered, and its
 /// preview says whether this one may go back and why not.
 pub(super) fn restorable(target: &SnapshotTarget) -> bool {
-    matches!(
-        target.location.artifact_type,
-        SaveArtifactType::Sram | SaveArtifactType::SaveState
-    )
+    use archivefs_core::persistent_state_inventory::StateEmulator;
+    // The save kinds the core guard restores (save_snapshots: RetroArch SRAM
+    // and states, Snes9x SRAM and state slots, FS-UAE states).
+    match target.location.artifact_type {
+        SaveArtifactType::Sram => true,
+        SaveArtifactType::SaveState => {
+            matches!(
+                target.emulator,
+                StateEmulator::RetroArch | StateEmulator::FsUae
+            ) || snes9x_state(target)
+        }
+        _ => false,
+    }
 }
 
 /// For a save state: its gate now, from what EmuWiz recorded about it and
@@ -55,6 +64,15 @@ fn state_gate(
     (snapshot.manifest.artifact_type == SaveArtifactType::SaveState)
         .then(|| state_origin::gate_now(records, snapshot, try_unknown))
 }
+
+/// A Snes9x state slot: restorable, but its compatibility is Unknown.
+fn snes9x_state(target: &SnapshotTarget) -> bool {
+    target.location.artifact_type == SaveArtifactType::SaveState
+        && target.emulator == archivefs_core::persistent_state_inventory::StateEmulator::Snes9x
+}
+
+/// Said at the confirm before a save state is restored.
+pub(super) const STATE_COMPATIBILITY_UNKNOWN: &str = "Compatibility unknown: this is a Snes9x save state for this game and slot. EmuWiz cannot prove your Snes9x version loads it. If it does not, use Undo.";
 
 #[derive(Clone, Debug)]
 pub(super) struct Dirs {
@@ -539,6 +557,9 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                     ui.label("The snapshot is identical to your current save. There is nothing to restore.");
                 } else {
                     ui.label("Restoring replaces this one file with the snapshot. Your current save is first copied to a verified backup, and Undo puts it back. No other save is touched.");
+                }
+                if snes9x_state(&preview.target) {
+                    ui.colored_label(crate::ui::theme::warning(ui), STATE_COMPATIBILITY_UNKNOWN);
                 }
                 if preview.current_newer && !preview.identical {
                     ui.colored_label(

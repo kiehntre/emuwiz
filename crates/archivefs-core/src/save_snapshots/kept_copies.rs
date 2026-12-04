@@ -1040,6 +1040,16 @@ fn make_automatic(
     observer: &dyn QuiescenceProvider,
 ) -> Result<Option<Made>, String> {
     let _turn = turn(folders)?;
+    make_automatic_held(folders, folder, to_restore, observer)
+}
+
+/// [`make_automatic`] while this already has the turn.
+fn make_automatic_held(
+    folders: &Folders,
+    folder: &Path,
+    to_restore: bool,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Option<Made>, String> {
     let connected = folders.connected().ok().flatten();
     let listing = snapshots(folders, connected.as_deref());
     let place = connected.as_deref().unwrap_or(&folders.snapshots);
@@ -1204,6 +1214,9 @@ pub(crate) fn restore_unsettled(folder: &Path) -> bool {
     let data = folder.parent().and_then(Path::parent);
     data.is_none_or(|data| super::tree_restore::unsettled(folder, &data.join(JOURNALS)))
 }
+
+mod added_disks;
+pub use added_disks::*;
 
 #[cfg(test)]
 mod tests;

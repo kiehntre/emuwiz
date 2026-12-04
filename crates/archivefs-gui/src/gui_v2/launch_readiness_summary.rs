@@ -56,6 +56,8 @@ pub(crate) enum ReadinessAction {
     RecheckReadiness,
     ReviewDiscSet,
     OpenActivity,
+    /// A cheat launch was refused: start the same game with no cheats.
+    PlayWithoutCheats,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -129,6 +131,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) findings: Vec<Finding>,
     /// What happened the last time Play was pressed for this game.
     pub(crate) attempt: Option<Attempt>,
+    /// This game's last Play with cheats: cheats left out, and whether its
+    /// saves are tracked as made with cheats (owner 2026-12-03).
+    pub(crate) cheat_notes: Vec<crate::launch_readiness_page::CheatTrackingNote>,
     /// Play is ready and at least one other emulator could also be chosen
     /// for this game (the shared launch-choice gate, so a blocked or
     /// unavailable one never counts). The card then also offers "Choose
@@ -883,7 +888,8 @@ fn project_plan(
     summary.details = details;
     summary.other_emulator_choosable = plan.candidates.iter().any(|other| {
         !std::ptr::eq(other, candidate)
-            && archivefs_core::launch::launch_choice::is_choosable(plan, other)
+            && (archivefs_core::launch::launch_choice::is_choosable(plan, other)
+                || blocked_only_by_an_installable_component(plan, other))
     });
     if !has_warning && let Some(emulator) = &summary.emulator {
         summary.explanation = format!(
@@ -892,6 +898,18 @@ fn project_plan(
         );
     }
     summary
+}
+
+/// An emulator held back only by a component EmuWiz can install itself,
+/// after the person confirms on that emulator's card (FS-UAE's IPF plugin).
+/// "Choose emulator" leads to that card; choosing it still waits for the
+/// install, because the card's own gate is unchanged.
+fn blocked_only_by_an_installable_component(plan: &LaunchPlan, other: &LaunchCandidate) -> bool {
+    plan.game_key.is_some()
+        && !other.blockers.is_empty()
+        && other.blockers.iter().all(|blocker| {
+            blocker.kind == archivefs_core::launch::LaunchBlockerKind::FsUaeIpfBackendUnavailable
+        })
 }
 
 /// A save-folder finding comes from the last RetroArch scan; offer the
@@ -927,6 +945,7 @@ fn base(
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
         attempt: None,
+        cheat_notes: Vec::new(),
         other_emulator_choosable: false,
     }
 }
@@ -1099,6 +1118,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness => "Recheck readiness",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::OpenActivity => "Open Activity",
+        ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }
@@ -1236,6 +1256,9 @@ pub(crate) fn show(
         });
         for warning in summary.warnings.iter().take(2) {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        for note in &summary.cheat_notes {
+            note.show(ui);
         }
         if offers_retroarch_refresh(summary) && ui.small_button("Refresh RetroArch").clicked() {
             action = Some(ReadinessAction::RecheckReadiness);
@@ -2677,6 +2700,48 @@ pub(crate) mod tests {
 
         let alone = project(&plan(vec![sole]), ReadinessFreshness::Current);
         assert!(!alone.other_emulator_choosable);
+    }
+
+    /// FS-UAE for a zipped IPF game is blocked only by its missing IPF
+    /// plugin, which its own card installs after the person confirms.
+    /// "Choose emulator" leads there, or the install could never be reached.
+    #[test]
+    fn an_emulator_missing_only_an_installable_plugin_is_reachable() {
+        let sole = candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.zip"),
+        );
+        let needs_plugin = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::FsUaeIpfBackendUnavailable,
+                "FS-UAE has no IPF plugin",
+            )],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/game.zip"),
+        );
+        let summary = project(
+            &plan(vec![sole.clone(), needs_plugin.clone()]),
+            ReadinessFreshness::Current,
+        );
+        assert!(summary.other_emulator_choosable);
+        let (labels, action) = click_card_button(&summary, "Choose emulator");
+        assert_eq!(action, Some(ReadinessAction::ChooseEmulator), "{labels:?}");
+
+        // Anything more than the plugin still keeps it out.
+        let mut also_missing = needs_plugin;
+        also_missing.blockers.push(LaunchBlocker::new(
+            LaunchBlockerKind::RequiredFirmwareMissing,
+            "no Kickstart",
+        ));
+        let summary = project(&plan(vec![sole, also_missing]), ReadinessFreshness::Current);
+        assert!(!summary.other_emulator_choosable);
     }
 
     /// Owner 2026-11-11: a missing saved PSX default showed only "More than

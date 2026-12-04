@@ -31,7 +31,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -49,7 +49,7 @@ pub const MAX_PATTERN_BYTES: usize = 4096;
 /// Most difference ranges a comparison lists (the counts stay exact).
 pub const MAX_LISTED_RANGES: usize = 4096;
 /// Bytes read per step of a scan (search, compare, copy, patch proof).
-const SCAN_BYTES: usize = 4 << 20;
+pub(super) const SCAN_BYTES: usize = 4 << 20;
 
 /// Somewhere bytes are read from, a window at a time.
 pub trait ByteSource: Send + Sync {
@@ -66,6 +66,18 @@ pub trait ByteSource: Send + Sync {
     /// Where the bytes come from, for display.
     fn path(&self) -> Option<&Path> {
         None
+    }
+
+    /// The open file's descriptor, for a helper program to read the same
+    /// file through `/dev/fd` (never by path).
+    fn fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Refuses if the bytes behind this source have changed since it was
+    /// opened.
+    fn unchanged(&self) -> Result<(), HexError> {
+        Ok(())
     }
 }
 
@@ -110,19 +122,6 @@ impl FileSource {
     }
 }
 
-impl FileSource {
-    fn unchanged(&self) -> Result<(), HexError> {
-        let metadata = self
-            .file
-            .metadata()
-            .map_err(|error| io(&self.path, error))?;
-        if Stamp::of(&metadata) != self.stamp {
-            return Err(HexError::Changed(self.path.clone()));
-        }
-        Ok(())
-    }
-}
-
 impl ByteSource for FileSource {
     fn len(&self) -> u64 {
         self.stamp.len
@@ -142,6 +141,21 @@ impl ByteSource for FileSource {
 
     fn path(&self) -> Option<&Path> {
         Some(&self.path)
+    }
+
+    fn fd(&self) -> Option<RawFd> {
+        Some(self.file.as_raw_fd())
+    }
+
+    fn unchanged(&self) -> Result<(), HexError> {
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| io(&self.path, error))?;
+        if Stamp::of(&metadata) != self.stamp {
+            return Err(HexError::Changed(self.path.clone()));
+        }
+        Ok(())
     }
 }
 
@@ -168,7 +182,7 @@ impl ByteSource for BytesSource {
 /// destination, in a folder held open by descriptor. The destination name
 /// is only ever created, by a rename that refuses to replace anything, and
 /// never deleted: a failed or stopped copy removes only its staging name.
-struct Staged {
+pub(super) struct Staged {
     directory: File,
     destination: PathBuf,
     name: CString,
@@ -190,11 +204,18 @@ fn exists_at(directory: &File, name: &CString) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Free space a test pretends the destination has, on this thread.
+    pub(super) static PRETEND_FREE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Makes staging names unique within this process.
 static STAGING_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 impl Staged {
-    fn create(path: &Path) -> Result<Self, HexError> {
+    pub(super) fn create(path: &Path) -> Result<Self, HexError> {
         let not_a_name = || HexError::Io(format!("{}: not a file name", path.display()));
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(not_a_name());
@@ -238,7 +259,9 @@ impl Staged {
                 libc::openat(
                     directory.as_raw_fd(),
                     staging.as_ptr(),
-                    libc::O_WRONLY
+                    // Read too: a BPS target copy reads back what was
+                    // written, and xdelta3 re-reads a staged patch.
+                    libc::O_RDWR
                         | libc::O_CREAT
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
@@ -269,7 +292,7 @@ impl Staged {
 
     /// Gives the finished copy its name, refusing to replace anything that
     /// is there by now. On any refusal the staging name is removed.
-    fn publish(self) -> Result<(), HexError> {
+    pub(super) fn publish(self) -> Result<(), HexError> {
         #[cfg(test)]
         tests::before_publish(&self.destination);
         let (directory, staging, name) = (self.directory.as_raw_fd(), &self.staging, &self.name);
@@ -322,8 +345,45 @@ impl Staged {
         result
     }
 
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Refuses unless `need` bytes plus `margin` are free where the copy is
+    /// written; returns the free bytes.
+    pub(super) fn require_space(&self, need: u64, margin: u64) -> Result<u64, HexError> {
+        // SAFETY: zeroed `statvfs` is a valid out-parameter for fstatvfs.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid descriptor and out-parameter.
+        if unsafe { libc::fstatvfs(self.file.as_raw_fd(), &mut stat) } != 0 {
+            return Err(io(&self.destination, std::io::Error::last_os_error()));
+        }
+        let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+        #[cfg(test)]
+        let free = PRETEND_FREE.with(|pretend| pretend.get()).unwrap_or(free);
+        let want = need.saturating_add(margin);
+        if free < want {
+            return Err(HexError::Unsupported(format!(
+                "There is not enough free space beside {}: this needs {} MiB free (the result \
+                 and {} MiB to spare) and {} MiB is free. Nothing was written",
+                self.destination.display(),
+                want.div_ceil(1 << 20),
+                margin >> 20,
+                free >> 20
+            )));
+        }
+        Ok(free)
+    }
+
+    /// Makes the written bytes durable before the copy gets its name.
+    pub(super) fn finish(&self) -> Result<(), HexError> {
+        self.file
+            .sync_all()
+            .map_err(|error| io(&self.destination, error))
+    }
+
     /// Removes the staging name only.
-    fn discard(&self) {
+    pub(super) fn discard(&self) {
         // SAFETY: valid descriptor and C string.
         unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.staging.as_ptr(), 0) };
     }
@@ -361,7 +421,7 @@ impl Progress {
         (total > 0).then(|| self.done.load(Ordering::Relaxed) as f32 / total as f32)
     }
 
-    fn step(&self, done: u64, total: u64) -> Result<(), HexError> {
+    pub(super) fn step(&self, done: u64, total: u64) -> Result<(), HexError> {
         self.total.store(total, Ordering::Relaxed);
         self.done.store(done, Ordering::Relaxed);
         if self.is_cancelled() {
@@ -463,6 +523,19 @@ impl SectionedDocument {
 
     pub fn source(&self) -> Option<&Path> {
         self.source.path()
+    }
+
+    pub(super) fn source_fd(&self) -> Option<RawFd> {
+        self.source.fd()
+    }
+
+    pub(super) fn source_unchanged(&self) -> Result<(), HexError> {
+        self.source.unchanged()
+    }
+
+    /// The edited view, for this module's siblings.
+    pub(super) fn read_working(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HexError> {
+        self.fill_working(offset, buffer)
     }
 
     pub fn len(&self) -> u64 {

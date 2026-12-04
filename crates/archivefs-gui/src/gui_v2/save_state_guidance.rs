@@ -71,7 +71,7 @@ pub(super) fn target(
                 "flycast" => StateEmulator::Flycast,
                 "mame" => StateEmulator::Mame,
                 "hatari" => StateEmulator::Hatari,
-                "fs-uae" => StateEmulator::FsUae,
+                "fs-uae" | "fsuae" => StateEmulator::FsUae,
                 "xemu" => StateEmulator::Xemu,
                 "xenia" => StateEmulator::Xenia,
                 "cemu" => StateEmulator::Cemu,

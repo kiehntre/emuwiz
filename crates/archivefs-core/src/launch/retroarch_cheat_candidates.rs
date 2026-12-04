@@ -127,7 +127,8 @@ pub fn retroarch_launch_candidates(
                         .description
                         .as_deref()
                         .is_some_and(|d| !d.trim().is_empty())
-                    && entry.code.as_deref().is_some_and(|c| !c.trim().is_empty())
+                    && (entry.code.as_deref().is_some_and(|c| !c.trim().is_empty())
+                        || entry.is_memory_cheat())
             });
             let (Some(entry), Some(report)) = (usable_entry, observation.assessment.as_ref())
             else {

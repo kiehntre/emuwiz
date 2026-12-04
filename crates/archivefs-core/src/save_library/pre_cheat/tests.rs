@@ -646,3 +646,56 @@ fn play_with_cheats_reads_only_the_local_folder_that_holds_the_save() {
         read.borrow()
     );
 }
+
+#[test]
+fn play_with_cheats_finds_a_save_in_retroarchs_own_folder_without_a_remembered_profile() {
+    // Regression (EXCALIBUR on a95dcde4): with no remembered RetroArch
+    // profile the save in RetroArch's discovered folder was refused as
+    // NOT_LISTED, though the Saves page lists it.
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, PersistentStateType, inventory_persistent_state,
+    };
+    let w = world();
+    let folder = w.save.parent().unwrap().to_path_buf();
+    let guard = Guard {
+        fixed: Some(Mounts::parse(
+            b"1 1 0:1 / / rw - ext4 /dev/a rw\n".as_slice(),
+        )),
+    };
+    let discovered = PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder.clone(),
+        Some(PersistentStateType::NativeSave),
+    );
+    let roots = crate::sram_provenance::with_native_save_root(&[], Some(discovered.clone()));
+    let found = location_for_path_among(
+        &roots,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory_persistent_state,
+    )
+    .unwrap();
+    assert_eq!(found.path, w.save);
+    // Without a discovered folder it is still refused, never guessed.
+    let none = crate::sram_provenance::with_native_save_root(&[], None);
+    let refused = location_for_path_among(
+        &none,
+        StateEmulator::RetroArch,
+        &w.save,
+        SaveArtifactType::Sram,
+        &guard,
+        &inventory_persistent_state,
+    )
+    .unwrap_err();
+    assert!(refused.ends_with(NOT_LISTED), "{refused}");
+    // A remembered root for the same folder is not doubled.
+    let remembered = [retroarch_root(&folder, "retroarch-main")];
+    let both = crate::sram_provenance::with_native_save_root(&remembered, Some(discovered));
+    assert_eq!(both.len(), 1);
+    assert_eq!(
+        both[0].installation.as_ref().unwrap().installation_id,
+        "retroarch-main"
+    );
+}

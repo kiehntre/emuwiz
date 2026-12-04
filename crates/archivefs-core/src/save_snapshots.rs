@@ -816,7 +816,26 @@ fn single_file_preflight(
     if snapshot.manifest.artifacts.len() != 1 {
         refusals.push(SaveRestoreRefusal::MultiFileRestoreNotSupported);
     }
-    if GenericSingleFileSaveFamily::from_artifact_type(snapshot.manifest.artifact_type).is_none() {
+    // One save-state family is restorable: a Snes9x state slot (owner
+    // 2026-12-03, #367). Its snapshot must be Snes9x's, go back to the same
+    // slot (the binding below pins the exact path) and carry the Snes9x
+    // state header; it stays compatibility Unknown.
+    let snes9x_state = snapshot.manifest.artifact_type == SaveArtifactType::SaveState
+        && snapshot
+            .manifest
+            .emulator
+            .as_deref()
+            .is_some_and(|emulator| emulator.eq_ignore_ascii_case("snes9x"));
+    if snes9x_state
+        && !(crate::launch::snes9x_saves::is_state_slot(&snapshot.manifest.original_save_path)
+            && snapshot_file_path(snapshot)
+                .is_ok_and(|payload| crate::launch::snes9x_saves::is_restorable_state(&payload)))
+    {
+        refusals.push(SaveRestoreRefusal::SaveStateRestoreNotSupported);
+    }
+    if GenericSingleFileSaveFamily::from_artifact_type(snapshot.manifest.artifact_type).is_none()
+        && !snes9x_state
+    {
         let refusal = match snapshot.manifest.artifact_type {
             SaveArtifactType::MemoryCard
             | SaveArtifactType::PsMemoryCard
@@ -1149,7 +1168,7 @@ fn apply_single_file(
 /// Unreadable or oversized files are skipped; nothing is repaired or removed.
 ///
 /// Only receipts this module could have written are returned: a RetroArch
-/// SRAM target, a file named after its transaction, and a backup that lives
+/// or Snes9x SRAM target or a Snes9x state slot, a file named after its transaction, and a backup that lives
 /// under `backup_root` without links or `..`. Undo trusts a receipt's paths,
 /// so anything else is ignored rather than offered.
 pub fn list_single_file_restore_receipts(
@@ -1189,20 +1208,24 @@ pub fn list_single_file_restore_receipts(
                 _ => false,
             };
             let binding = &receipt.target_binding;
-            if !named_for_itself
-                || !backup_ok
-                // The emulators whose closure the guard can prove, and the
-                // save kinds restored for each.
-                || !binding.emulator.as_deref().is_some_and(|emulator| {
-                    (emulator.eq_ignore_ascii_case("retroarch")
-                        && matches!(
-                            binding.artifact_type,
-                            SaveArtifactType::Sram | SaveArtifactType::SaveState
-                        ))
-                        || (emulator.eq_ignore_ascii_case("fs-uae")
-                            && binding.artifact_type == SaveArtifactType::SaveState)
-                })
-            {
+            let emulator = binding.emulator.as_deref().unwrap_or_default();
+            // The emulators whose closure the guard can prove, and the save
+            // kinds restored for each: RetroArch SRAM and states, Snes9x SRAM
+            // and state slots, FS-UAE states.
+            let supported = match binding.artifact_type {
+                SaveArtifactType::Sram => {
+                    emulator.eq_ignore_ascii_case("retroarch")
+                        || emulator.eq_ignore_ascii_case("snes9x")
+                }
+                SaveArtifactType::SaveState => {
+                    emulator.eq_ignore_ascii_case("retroarch")
+                        || emulator.eq_ignore_ascii_case("fs-uae")
+                        || (emulator.eq_ignore_ascii_case("snes9x")
+                            && crate::launch::snes9x_saves::is_state_slot(&binding.target_path))
+                }
+                _ => false,
+            };
+            if !named_for_itself || !backup_ok || !supported {
                 return None;
             }
             receipt.receipt_path = path;

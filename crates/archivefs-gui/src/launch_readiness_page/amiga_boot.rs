@@ -11,6 +11,41 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
         else {
             continue;
         };
+        // FS-UAE for a zipped IPF set needs its own CAPSImg plugin; a
+        // missing one is the existing "set up the emulator" step.
+        if let Some((_, _, request)) = context
+            .ipf_zip
+            .iter()
+            .find(|(adapter, profile, _)| adapter == "fsuae" && profile == profile_id)
+        {
+            // The planner has no runnable path for a ZIP; this route takes
+            // the disks out itself at Play, after re-checking the content
+            // key from the opened file.
+            candidate.blockers.retain(|b| {
+                b.kind != archivefs_core::launch::LaunchBlockerKind::ContentNotResolved
+            });
+            if candidate.blockers.is_empty() {
+                candidate.readiness = if candidate.warnings.is_empty() {
+                    LaunchReadiness::Ready
+                } else {
+                    LaunchReadiness::ReadyWithWarnings
+                };
+            }
+            if let Err(detail) =
+                archivefs_core::launch::amiga_caps_plugin::require_fsuae_caps_plugin(
+                    &request.plugins_dir,
+                )
+            {
+                candidate
+                    .blockers
+                    .push(archivefs_core::launch::LaunchBlocker::new(
+                        archivefs_core::launch::LaunchBlockerKind::FsUaeIpfBackendUnavailable,
+                        detail,
+                    ));
+                candidate.readiness = LaunchReadiness::Blocked;
+            }
+            continue;
+        }
         let Some((_, _, request)) = context
             .requests
             .iter()
@@ -101,6 +136,7 @@ mod tests {
         let context = AmigaWHDLoadLaunchContext {
             requests: vec![("fsuae".into(), request.profile.profile_id.clone(), request)],
             adf: vec![],
+            ipf_zip: vec![],
         };
         let candidate = LaunchCandidate {
             target: LaunchTarget::Standalone {

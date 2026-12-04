@@ -1119,9 +1119,18 @@ pub struct CheatRuntimeSession<P: RuntimeProcess> {
     process: Option<P>,
     expectations: Vec<(LaunchStateExpectation, StateBaseline)>,
     finished: bool,
+    /// Runs once after the emulator exited, while the workspace still
+    /// exists, before cleanup; its words go into the receipt's notes.
+    after_exit: Option<Box<dyn FnOnce() -> String + Send>>,
 }
 
 impl<P: RuntimeProcess> CheatRuntimeSession<P> {
+    /// Sets the one step run after the emulator exits and before the
+    /// workspace is removed (RetroArch: settings changed during play).
+    pub fn after_exit(&mut self, step: impl FnOnce() -> String + Send + 'static) {
+        self.after_exit = Some(Box::new(step));
+    }
+
     #[must_use]
     pub fn receipt(&self) -> &CheatRuntimeReceipt {
         &self.receipt
@@ -1181,6 +1190,10 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     fn finalise(&mut self) {
         // Comparisons that must hold while the files still exist.
         self.run_checks(false);
+        if let Some(step) = self.after_exit.take() {
+            let said = step();
+            self.receipt.note(said);
+        }
         match self.workspace.take() {
             None => {
                 if self.receipt.cleanup == CleanupOutcome::NotAttempted {
@@ -1261,6 +1274,7 @@ pub fn execute_cheat_runtime<C, P: RuntimeProcess>(
         process: None,
         expectations: Vec::new(),
         finished: false,
+        after_exit: None,
     };
 
     // Fingerprint what must not change before anything is created.

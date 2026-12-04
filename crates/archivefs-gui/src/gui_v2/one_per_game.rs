@@ -741,8 +741,9 @@ fn count(value: usize, one: &str, many: &str) -> String {
 /// What a present edition may claim about its discs. A same-serial group has
 /// no catalogue or disc count behind it, so it is playable but never called
 /// complete. Play is not refused for this.
-fn completeness_note(kind: WorkKind) -> Option<&'static str> {
-    (kind == WorkKind::SameSerial).then_some("Playable — disc completeness unknown")
+fn completeness_note(work: &Work) -> Option<&'static str> {
+    (work.kind == WorkKind::SameSerial && work.completeness_unknown)
+        .then_some("Playable — disc completeness unknown")
 }
 
 /// The button on a game's card: how many versions there are.
@@ -1378,7 +1379,7 @@ impl App {
                     }
                     match edition.playability {
                         Playability::Present => {
-                            if let Some(note) = completeness_note(work.kind) {
+                            if let Some(note) = completeness_note(work) {
                                 lines.push(note.into());
                             }
                         }
