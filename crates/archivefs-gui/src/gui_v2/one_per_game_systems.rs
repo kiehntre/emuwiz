@@ -571,10 +571,12 @@ impl App {
                     .on_hover_text("One batch: one Undo takes all of it out again")
                     .clicked()
                 {
-                    let groups = candidates
-                        .iter()
-                        .map(|s| NewGroup::from_suggestion(s, &index, &current.files, &current.romm))
-                        .collect();
+                    let groups = NewGroup::from_suggestions(
+                        &candidates,
+                        &index,
+                        &current.files,
+                        &current.romm,
+                    );
                     change = Some(Change::Confirm(groups, true));
                 }
                 if !decisions.batches.is_empty() {
