@@ -22,7 +22,9 @@ use archivefs_core::save_continuity::{
         SAFE_POINT_NOT_VERIFIED, discover,
     },
     model::{DiscoveredSave, InUse},
-    play_history::{PlayHistory, TitleVisibility, recovery_available, safety_outcome},
+    play_history::{
+        PlayHistory, TitleVisibility, held_snapshots, recovery_available, safety_outcome,
+    },
     session::{ProcFs, SessionJournal, SessionRecord, preceding_session},
     store::{CaptureOutcome, CaptureReason, SnapshotStore},
     workflow::{capture_request, marks_of, status_lines, timelines, warning_of},
@@ -1205,11 +1207,14 @@ fn session_views(
     games: &TitleVisibility,
     store: Option<&SnapshotStore>,
 ) -> Vec<(Value, String)> {
+    let held = held_snapshots(store);
+    let shown = games.games_shown(sessions);
     sessions
         .iter()
-        .map(|session| {
-            let recovery = recovery_available(session, store);
-            if games.title_visible(session) {
+        .zip(shown)
+        .map(|(session, game_shown)| {
+            let recovery = recovery_available(session, &held);
+            if game_shown {
                 let mut value = json!(session);
                 value["game_shown"] = json!(true);
                 value["recovery_available"] = json!(recovery);
@@ -1326,10 +1331,10 @@ mod session_view_tests {
             let text = format!("{value} {line}");
             assert!(!text.contains("Quiet Title"), "{step}: {text}");
             assert!(
-                line.contains("DuckStation (native)  Last shutdown was clean"),
+                line.contains("DuckStation (native)  Shut down cleanly"),
                 "{line}"
             );
-            assert_eq!(value["outcome"], json!("Last shutdown was clean"));
+            assert_eq!(value["outcome"], json!("Shut down cleanly"));
             assert_eq!(value["game_shown"], json!(false));
         }
     }

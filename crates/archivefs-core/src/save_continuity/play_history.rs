@@ -258,12 +258,8 @@ fn scope_of(bytes: &[u8]) -> Option<Scope> {
         // Exactly as the save-safety reader reads it.
         let record: SessionRecord = serde_json::from_value(value).ok()?;
         return matches!(record.state, SessionState::Ended | SessionState::EndNotSeen).then(|| {
-            (
-                format,
-                record.device_id,
-                record.launch.emulator.to_ascii_lowercase(),
-                record.launch.profile.to_ascii_lowercase(),
-            )
+            let (device, emulator, profile) = safety_scope(&record);
+            (format, device, emulator, profile)
         });
     }
     // Another build's format: by the same fields, so that build keeps its
@@ -478,25 +474,50 @@ fn settle_staged(directory: &DirectoryHandle, staged: &str, original: &str) {
 /// Which recorded sessions a view beside play history (the Save Continuity
 /// page, `continuity sessions`) may show with their game. A session is
 /// shown with its game while play history shows it, while it is still open
-/// (a game running now), or while it needs attention (an abnormal or unseen
-/// end, a save gone missing: what recovery is about). Every other session
-/// is shown by its emulator and [`safety_outcome`] only. If what play
-/// history hides cannot be read, no game is shown but those exceptions.
+/// (a game running now), or while it is an unresolved save-safety matter:
+/// it needs attention (an abnormal or unseen end, a save gone missing) and
+/// it is the session the save-continuity status is decided from, the newest
+/// one of its emulator and profile on its device that started
+/// ([`super::session::preceding_session`]). Every other session is shown by
+/// its emulator and [`safety_outcome`] only. If what play history hides
+/// cannot be read, no game is shown but those exceptions.
 pub struct TitleVisibility {
     /// Record names play history does not show; `None`: it shows nothing.
     hidden: Option<HashSet<String>>,
 }
 
+/// Who a session answers for in save safety: its device, and its emulator
+/// and profile ignoring case, as [`super::session::preceding_session`] and
+/// [`operational_keep`] look sessions up.
+fn safety_scope(record: &SessionRecord) -> (String, String, String) {
+    (
+        record.device_id.clone(),
+        record.launch.emulator.to_ascii_lowercase(),
+        record.launch.profile.to_ascii_lowercase(),
+    )
+}
+
 impl TitleVisibility {
-    pub fn title_visible(&self, record: &SessionRecord) -> bool {
-        matches!(
-            record.state,
-            SessionState::Requested | SessionState::Started
-        ) || record.needs_attention()
-            || self
-                .hidden
-                .as_ref()
-                .is_some_and(|hidden| !hidden.contains(&SessionJournal::record_file_name(record)))
+    /// For each of `newest_first` (as the journal lists sessions, newest
+    /// first), whether its game may be shown.
+    pub fn games_shown(&self, newest_first: &[SessionRecord]) -> Vec<bool> {
+        let mut seen = HashSet::new();
+        newest_first
+            .iter()
+            .map(|record| {
+                // The first started session of a scope is the one the
+                // status is decided from; never-started ones are skipped.
+                let decides =
+                    record.state != SessionState::NeverStarted && seen.insert(safety_scope(record));
+                matches!(
+                    record.state,
+                    SessionState::Requested | SessionState::Started
+                ) || (decides && record.needs_attention())
+                    || self.hidden.as_ref().is_some_and(|hidden| {
+                        !hidden.contains(&SessionJournal::record_file_name(record))
+                    })
+            })
+            .collect()
     }
 }
 
@@ -508,20 +529,30 @@ pub fn safety_outcome(record: &SessionRecord) -> &'static str {
     match (&record.state, &record.end) {
         (SessionState::Requested | SessionState::Started, _) => "Session in progress",
         (SessionState::Ended, Some(SessionEnd::Clean)) if record.saves_after.is_some() => {
-            "Last shutdown was clean"
+            "Shut down cleanly"
         }
-        (SessionState::Ended, Some(end)) if end.abnormal() => "Previous session ended unexpectedly",
+        (SessionState::Ended, Some(end)) if end.abnormal() => "Ended unexpectedly",
         _ => "Save status unknown",
     }
 }
 
-/// Whether a snapshot taken for this session is still held: a recovery
-/// point for its saves.
-pub fn recovery_available(
-    record: &SessionRecord,
-    store: Option<&super::store::SnapshotStore>,
-) -> bool {
-    store.is_some_and(|store| record.snapshots.iter().any(|id| store.get(id).is_ok()))
+/// The snapshots still held, read once for a whole list of sessions.
+pub fn held_snapshots(store: Option<&super::store::SnapshotStore>) -> HashSet<String> {
+    store
+        .map(|store| {
+            store
+                .list()
+                .into_iter()
+                .map(|manifest| manifest.snapshot_id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a snapshot taken for this session is still held (one of
+/// [`held_snapshots`]): a recovery point for its saves.
+pub fn recovery_available(record: &SessionRecord, held: &HashSet<String>) -> bool {
+    record.snapshots.iter().any(|id| held.contains(id))
 }
 
 pub struct PlayHistory {

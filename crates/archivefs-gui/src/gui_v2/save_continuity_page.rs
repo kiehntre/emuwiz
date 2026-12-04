@@ -20,7 +20,7 @@
 use super::guidance::GuidanceCategory;
 use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
 use archivefs_core::save_continuity::play_history::{
-    PlayHistory, recovery_available, safety_outcome,
+    PlayHistory, held_snapshots, recovery_available, safety_outcome,
 };
 use archivefs_core::save_continuity::session::{
     SaveChange, SaveTracking, SessionEnd, SessionRecord, SessionState, read_recorded_sessions,
@@ -126,13 +126,18 @@ impl State {
 /// folder that does not exist yet is simply nothing recorded.
 pub(super) fn load(root: &Path) -> Loaded {
     let store = SnapshotStore::open_existing(root).ok();
-    let games = PlayHistory::at(root).title_visibility();
+    let held = held_snapshots(store.as_ref());
+    let sessions = read_recorded_sessions(root, SESSIONS_SHOWN);
+    let shown = PlayHistory::at(root)
+        .title_visibility()
+        .games_shown(&sessions);
     Loaded {
-        sessions: read_recorded_sessions(root, SESSIONS_SHOWN)
+        sessions: sessions
             .into_iter()
-            .map(|record| ShownSession {
-                game_shown: games.title_visible(&record),
-                recovery_available: recovery_available(&record, store.as_ref()),
+            .zip(shown)
+            .map(|(record, game_shown)| ShownSession {
+                game_shown,
+                recovery_available: recovery_available(&record, &held),
                 record,
             })
             .collect(),
@@ -146,8 +151,8 @@ pub(super) fn load(root: &Path) -> Loaded {
 pub(super) fn safety_card(session: &ShownSession) -> (String, String, StatusTone, Vec<String>) {
     let outcome = safety_outcome(session);
     let tone = match outcome {
-        "Last shutdown was clean" => StatusTone::Success,
-        "Previous session ended unexpectedly" => StatusTone::Warning,
+        "Shut down cleanly" => StatusTone::Success,
+        "Ended unexpectedly" => StatusTone::Warning,
         "Session in progress" => StatusTone::Active,
         _ => StatusTone::Info,
     };
@@ -155,10 +160,7 @@ pub(super) fn safety_card(session: &ShownSession) -> (String, String, StatusTone
     if session.recovery_available {
         lines.push("Recovery available: a snapshot taken for this session is kept.".to_string());
     }
-    lines.push(
-        "The game is not shown: play history is off or was cleared. This record is kept for save protection."
-            .to_string(),
-    );
+    lines.push("The game is not shown because play history is off or was cleared.".to_string());
     (emulator_words(session), outcome.to_string(), tone, lines)
 }
 
@@ -789,7 +791,7 @@ mod tests {
             assert!(!quiet.game_shown);
             let (emulator, outcome, _, lines) = safety_card(quiet);
             assert_eq!(emulator, "DuckStation (native)");
-            assert_eq!(outcome, "Last shutdown was clean");
+            assert_eq!(outcome, "Shut down cleanly");
             let all = format!("{emulator} {outcome} {lines:?}");
             assert!(!all.contains("Quiet Title"), "{all}");
             assert!(loaded.sessions[by(loaded, "Crashed Title")].game_shown);

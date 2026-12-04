@@ -980,6 +980,17 @@ fn a_newest_record_that_could_not_be_read_is_never_trimmed_in_favour_of_an_older
     assert!(!record_files(dir.path()).contains(&file_name(&oldest)));
 }
 
+/// Whether the Save Continuity views may show `record`'s game now.
+fn game_shown(history: &PlayHistory, journal: &SessionJournal, record: &SessionRecord) -> bool {
+    let all = journal.all();
+    let shown = history.title_visibility().games_shown(&all);
+    all.iter()
+        .zip(shown)
+        .find(|(each, _)| each.session_id == record.session_id)
+        .unwrap()
+        .1
+}
+
 #[test]
 fn hidden_sessions_show_their_safety_outcome_but_not_their_game() {
     let dir = tempfile::tempdir().unwrap();
@@ -1004,40 +1015,80 @@ fn hidden_sessions_show_their_safety_outcome_but_not_their_game() {
         None,
     );
     let get = |record: &SessionRecord| journal.get(&record.session_id).unwrap();
+    let shown = |record: &SessionRecord| game_shown(&history, &journal, record);
     // On: every game shows.
-    let titles = history.title_visibility();
-    assert!(titles.title_visible(&get(&clean)));
-    assert!(titles.title_visible(&get(&crashed)));
-    assert_eq!(safety_outcome(&get(&clean)), "Last shutdown was clean");
-    assert_eq!(
-        safety_outcome(&get(&crashed)),
-        "Previous session ended unexpectedly"
-    );
+    assert!(shown(&clean));
+    assert!(shown(&crashed));
+    assert_eq!(safety_outcome(&get(&clean)), "Shut down cleanly");
+    assert_eq!(safety_outcome(&get(&crashed)), "Ended unexpectedly");
 
-    // Off: a kept finished session shows its outcome, not its game; a
-    // session that needs attention and one still running show theirs.
+    // Off: a kept finished session shows its outcome, not its game; the
+    // latest crash of its emulator and a session still running show theirs.
     history.set_enabled(false).unwrap();
     let open = running(&journal, launch_of("Dolphin", "native"), &v1);
-    let titles = history.title_visibility();
-    assert!(!titles.title_visible(&get(&clean)));
-    assert!(titles.title_visible(&get(&crashed)));
-    assert!(titles.title_visible(&get(&open)));
+    assert!(!shown(&clean));
+    assert!(shown(&crashed));
+    assert!(shown(&open));
     assert_eq!(safety_outcome(&get(&open)), "Session in progress");
 
     // On again, then cleared: the same.
     history.set_enabled(true).unwrap();
-    assert!(history.title_visibility().title_visible(&get(&clean)));
+    assert!(shown(&clean));
     history.clear().unwrap();
-    let titles = history.title_visibility();
-    assert!(!titles.title_visible(&get(&clean)));
-    assert_eq!(safety_outcome(&get(&clean)), "Last shutdown was clean");
-    assert!(titles.title_visible(&get(&crashed)));
-    assert!(titles.title_visible(&get(&open)));
+    assert!(!shown(&clean));
+    assert_eq!(safety_outcome(&get(&clean)), "Shut down cleanly");
+    assert!(shown(&crashed));
+    assert!(shown(&open));
 
     // A hidden list that cannot be read hides every game but those.
     fs::remove_file(dir.path().join(HIDDEN_LIST)).unwrap();
     fs::create_dir(dir.path().join(HIDDEN_LIST)).unwrap();
-    let titles = history.title_visibility();
-    assert!(!titles.title_visible(&get(&clean)));
-    assert!(titles.title_visible(&get(&open)));
+    assert!(!shown(&clean));
+    assert!(shown(&crashed));
+    assert!(shown(&open));
+}
+
+#[test]
+fn only_the_unresolved_latest_crash_of_an_emulator_shows_its_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = PlayHistory::at(dir.path());
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let v1 = [mark("save-1", "v1")];
+    let crash = || ExitObservation::Signal {
+        signal: 11,
+        core_dumped: false,
+    };
+    // Recorded with play history on, then switched off: all of these are
+    // kept as earlier history and none is shown as play history.
+    let superseded = played(
+        &journal,
+        launch_of("ProbeEmu", "native"),
+        &v1,
+        crash(),
+        None,
+    );
+    let later_clean = played(
+        &journal,
+        launch_of("ProbeEmu", "native"),
+        &v1,
+        ExitObservation::Code(0),
+        Some(&v1),
+    );
+    let latest_crash = played(&journal, launch_of("PCSX2", "flatpak"), &v1, crash(), None);
+    let failed = journal
+        .request(game(4, "Failed"), launch_of("PCSX2", "flatpak"), Vec::new())
+        .unwrap();
+    let failed = journal
+        .mark_never_started(&failed.session_id, "missing BIOS")
+        .unwrap();
+    history.set_enabled(false).unwrap();
+    let shown = |record: &SessionRecord| game_shown(&history, &journal, record);
+    // A launch that never started and a crash a later clean session
+    // superseded need no attention any more: no game.
+    assert!(failed.needs_attention() && !shown(&failed));
+    assert!(!shown(&superseded));
+    assert!(!shown(&later_clean));
+    // The latest crash of its emulator is what its status is decided from
+    // (a never-started launch after it does not count): its game shows.
+    assert!(shown(&latest_crash));
 }

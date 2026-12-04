@@ -32,6 +32,9 @@ pub(super) struct State {
     pending: Option<Receiver<Reply>>,
     confirming: bool,
     message: Option<String>,
+    /// The egui pass this section was last drawn in: a gap means Settings
+    /// was left and opened again, and the counts are read afresh.
+    last_pass: Option<u64>,
 }
 
 impl State {
@@ -178,6 +181,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         }
     };
     state.poll();
+    let pass = ui.ctx().cumulative_pass_nr();
+    if state.last_pass.is_none_or(|last| pass > last + 1) {
+        // Opened (again): sessions may have ended, or the switch changed,
+        // since the counts were read.
+        state.summary = None;
+        state.enabled = None;
+    }
+    state.last_pass = Some(pass);
     let mut on = *state.enabled.get_or_insert_with(|| history.is_enabled());
     if ui
         .checkbox(&mut on, "Record which games I play, and when")
@@ -295,6 +306,41 @@ mod tests {
         assert!(!PlayHistory::at(dir.path()).is_enabled());
         state.set_recording(true);
         assert!(PlayHistory::at(dir.path()).is_enabled());
+        draw(&context, &mut state);
+        state.wait();
+        assert_eq!(state.summary.map(|summary| summary.clearable), Some(0));
+    }
+
+    #[test]
+    fn the_counts_are_read_again_each_time_settings_is_opened_and_after_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut state = State::at(dir.path().to_path_buf());
+        // Opened before anything was recorded.
+        draw(&context, &mut state);
+        state.wait();
+        assert_eq!(state.summary.map(|summary| summary.clearable), Some(0));
+        // Elsewhere in Blue, a session ends.
+        let journal = SessionJournal::open(dir.path(), "dev").unwrap();
+        let record = journal
+            .request(SessionGame::default(), SessionLaunch::default(), Vec::new())
+            .unwrap();
+        journal
+            .mark_never_started(&record.session_id, "test")
+            .unwrap();
+        let _ = context.run(egui::RawInput::default(), |_| {});
+        // Settings opened again: counted afresh, so Clear is offered.
+        draw(&context, &mut state);
+        state.wait();
+        assert_eq!(state.summary.map(|summary| summary.clearable), Some(1));
+        draw(&context, &mut state);
+        state.start_clear(&context);
+        state.wait();
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Removed 1 entry of play history.")
+        );
+        // After clearing, the count is read again.
         draw(&context, &mut state);
         state.wait();
         assert_eq!(state.summary.map(|summary| summary.clearable), Some(0));
