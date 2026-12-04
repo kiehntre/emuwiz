@@ -94,8 +94,14 @@ impl Fixture {
     fn root(&self) -> PathBuf {
         self.temp.path().canonicalize().unwrap()
     }
+    /// Saves the setup file and, separately, its version evidence (an
+    /// unreadable sidecar when there is none).
     fn save(&self) {
         save_setup(&self.paths.setup_file, &self.setup).unwrap();
+        match &self.setup.version_check {
+            Some(evidence) => save_version_evidence(&self.paths, evidence).unwrap(),
+            None => std::fs::write(self.paths.version_evidence_file(), b"null").unwrap(),
+        }
     }
     fn offered(&self) -> CapturedFileIdentity {
         CapturedFileIdentity::capture(&std::fs::symlink_metadata(&self.game).unwrap())
@@ -121,6 +127,24 @@ impl Fixture {
             &self.key,
             offered,
             || SandboxManager::open(&base),
+        )
+    }
+    /// A launch whose automatic version checks go to `check`.
+    fn launch_checked(
+        &self,
+        check: impl Fn(&Path) -> Result<VersionEvidence, String>,
+    ) -> Result<LaunchedAtari800, Atari800LaunchRefusal> {
+        let base = self.root().join("run");
+        std::fs::create_dir_all(&base).unwrap();
+        launch_selected_atr_with(
+            &self.paths,
+            None,
+            &self.profile_id(),
+            &self.game,
+            &self.key,
+            &self.offered(),
+            || SandboxManager::open(&base),
+            check,
         )
     }
     fn workspaces(&self) -> usize {
@@ -328,8 +352,13 @@ fn neither_consent_is_ever_assumed() {
 fn setup_round_trips_and_a_missing_file_is_an_empty_setup() {
     let fixture = Fixture::new();
     assert_eq!(
-        load_setup(&fixture.paths.setup_file).unwrap(),
+        load_setup_with_evidence(&fixture.paths).unwrap(),
         fixture.setup
+    );
+    // The setup file itself never carries the evidence.
+    assert_eq!(
+        load_setup(&fixture.paths.setup_file).unwrap().version_check,
+        None
     );
     assert_eq!(
         load_setup(&fixture.root().join("config/absent.json")).unwrap(),
@@ -765,7 +794,9 @@ fn an_unchecked_old_or_changed_program_version_blocks_the_setup() {
         resolve_setup(&fixture.setup, None).blockers,
         vec![Atari800SetupBlocker::VersionChanged(program.clone())]
     );
-    assert!(refusal(fixture.launch()).contains("changed since its version was checked"));
+    // At click time the stand-in is checked again automatically; a script
+    // cannot be pinned, so that check fails and nothing starts.
+    assert!(refusal(fixture.launch()).contains("Atari800 version was not checked"));
     assert_eq!(fixture.workspaces(), 0);
 }
 
@@ -783,7 +814,18 @@ fn same_metadata_but_different_program_bytes_are_refused_at_click_time() {
         resolve_setup(&fixture.setup, None).eligible(),
         "metadata alone looks current"
     );
-    assert!(refusal(fixture.launch()).contains("not the file whose version was checked"));
+    // The automatic recheck runs; the stand-in cannot be pinned, so it fails.
+    assert!(refusal(fixture.launch()).contains("Atari800 version was not checked"));
+    assert_eq!(fixture.workspaces(), 0);
+    // A checker that answers for other bytes than the planned ones is refused.
+    let wrong = |path: &Path| {
+        let mut check = recorded_version(path, "5.0.0");
+        check.sha256 = "11".repeat(32);
+        Ok(check)
+    };
+    assert!(
+        refusal(fixture.launch_checked(wrong)).contains("not the file whose version was checked")
+    );
     assert_eq!(fixture.workspaces(), 0);
 }
 
@@ -822,4 +864,153 @@ fn real_atari800_reports_its_version_through_the_shared_probe() {
         "{check:?}"
     );
     assert!(check.bytes_match(real));
+}
+
+/// The setup file exactly as the installed EmuWiz (format 1) reads it: the
+/// same fields, unknown fields refused, newer versions refused.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct FormatOneReader {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    executable: Option<PathBuf>,
+    #[serde(default)]
+    machine: Option<Atari800Machine>,
+    #[serde(default)]
+    video: Option<Atari800Video>,
+    #[serde(default)]
+    os_400_800: Option<Atari800RomBinding>,
+    #[serde(default)]
+    os_xl_xe: Option<Atari800RomBinding>,
+    #[serde(default)]
+    basic: Option<Atari800RomBinding>,
+    #[serde(default)]
+    basic_enabled: bool,
+    #[serde(default)]
+    accept_present_unverified_roms: bool,
+    #[serde(default)]
+    disposable_session_acknowledged: bool,
+}
+
+fn format_one_reads(path: &Path) -> bool {
+    serde_json::from_slice::<FormatOneReader>(&std::fs::read(path).unwrap())
+        .is_ok_and(|setup| setup.version <= 1)
+}
+
+/// A stand-in checker: "version" is whatever the program file says after
+/// `# version `, bound to its current bytes; anything else fails.
+fn fake_check(path: &Path) -> Result<VersionEvidence, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let version = text
+        .split("# version ")
+        .nth(1)
+        .map(|rest| rest.trim().to_owned())
+        .ok_or_else(|| "Atari800 version was not checked: it reported no version.".to_owned())?;
+    Ok(recorded_version(path, &version))
+}
+
+/// An upgrade: a setup written by the installed EmuWiz, with no evidence.
+fn upgraded_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    let program = fixture.root().join("bin/atari800");
+    write_script(&program, "exit 0\n# version 5.0.0");
+    fixture.setup.version_check = None;
+    save_setup(&fixture.paths.setup_file, &fixture.setup).unwrap();
+    let _ = std::fs::remove_file(fixture.paths.version_evidence_file());
+    fixture
+}
+
+#[test]
+fn an_upgraded_setup_is_checked_automatically_and_its_file_stays_readable_by_the_older_reader() {
+    let fixture = upgraded_fixture();
+    let before = std::fs::read(&fixture.paths.setup_file).unwrap();
+    assert!(format_one_reads(&fixture.paths.setup_file));
+    let (setup, resolution) =
+        resolve_setup_checking_version_with(&fixture.paths, None, fake_check).unwrap();
+    assert!(resolution.eligible(), "{:?}", resolution.blockers);
+    assert_eq!(setup.version_check.as_ref().unwrap().version, "5.0.0");
+    // Evidence went to the sidecar; the setup file is byte-identical and the
+    // older reader still loads it (rollback needs no conversion).
+    assert!(fixture.paths.version_evidence_file().is_file());
+    assert_eq!(std::fs::read(&fixture.paths.setup_file).unwrap(), before);
+    assert!(format_one_reads(&fixture.paths.setup_file));
+    // Later edits save format 1 too.
+    let mut edited = load_setup_with_evidence(&fixture.paths).unwrap();
+    edited.basic_enabled = true;
+    save_setup(&fixture.paths.setup_file, &edited).unwrap();
+    assert!(format_one_reads(&fixture.paths.setup_file));
+    // Once recorded, nothing runs again.
+    let (_, again) = resolve_setup_checking_version_with(&fixture.paths, None, |_: &Path| {
+        panic!("no second check while the evidence is current")
+    })
+    .unwrap();
+    assert!(
+        !again
+            .blockers
+            .contains(&Atari800SetupBlocker::VersionNotChecked)
+    );
+}
+
+#[test]
+fn an_updated_program_is_rechecked_automatically_and_a_failing_one_blocks_with_its_reason() {
+    let fixture = upgraded_fixture();
+    let program = fixture.root().join("bin/atari800");
+    resolve_setup_checking_version_with(&fixture.paths, None, fake_check).unwrap();
+    // Updated to a valid newer build: rechecked, still offered.
+    write_script(&program, "exit 0 # newer build\n# version 5.2.0");
+    let (setup, resolution) =
+        resolve_setup_checking_version_with(&fixture.paths, None, fake_check).unwrap();
+    assert!(resolution.eligible(), "{:?}", resolution.blockers);
+    assert_eq!(setup.version_check.unwrap().version, "5.2.0");
+    // Replaced by one that answers nothing: blocked, with the reason.
+    write_script(&program, "exit 0 # broken build, no answer");
+    let (_, resolution) =
+        resolve_setup_checking_version_with(&fixture.paths, None, fake_check).unwrap();
+    assert!(matches!(
+        resolution.blockers.as_slice(),
+        [Atari800SetupBlocker::VersionCheckFailed(reason)] if reason.contains("reported no version")
+    ));
+    // Replaced by an old one: blocked as unsupported.
+    write_script(&program, "exit 0 # old\n# version 4.2.0");
+    let (_, resolution) =
+        resolve_setup_checking_version_with(&fixture.paths, None, fake_check).unwrap();
+    assert_eq!(
+        resolution.blockers,
+        vec![Atari800SetupBlocker::VersionUnsupported("4.2.0".into())]
+    );
+}
+
+#[test]
+fn an_upgraded_setup_launches_on_the_first_click_without_a_button_press() {
+    let fixture = upgraded_fixture();
+    let launched = fixture.launch_checked(fake_check).unwrap();
+    assert!(launched.workspace.exists());
+    assert!(fixture.paths.version_evidence_file().is_file());
+    assert!(format_one_reads(&fixture.paths.setup_file));
+}
+
+#[test]
+fn only_the_program_the_person_configured_is_ever_checked_automatically() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    write_script(&root.join("bin/atari800"), "exit 0\n# version 5.0.0");
+    let path_env = root.join("bin").into_os_string();
+    // Found on PATH, but no setup was ever stored: nothing runs.
+    let setup = Atari800Setup::default();
+    let resolution = resolve_setup(&setup, Some(&path_env));
+    assert_eq!(resolution.executable, Some(root.join("bin/atari800")));
+    assert_eq!(automatic_version_check_target(&setup, &resolution), None);
+    // A stored setup that has been using that single PATH program: trusted.
+    let setup = Atari800Setup {
+        machine: Some(Atari800Machine::Atari800Xl),
+        ..Atari800Setup::default()
+    };
+    let resolution = resolve_setup(&setup, Some(&path_env));
+    assert_eq!(
+        automatic_version_check_target(&setup, &resolution),
+        Some(root.join("bin/atari800"))
+    );
 }

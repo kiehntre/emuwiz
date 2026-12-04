@@ -91,6 +91,7 @@ pub(crate) fn contract_blocker(
     profile: &patch_manager::MesenProfile,
     roots: &MesenProfileDiscoveryRoots,
     store: &[VersionEvidence],
+    failures: &std::collections::BTreeMap<std::path::PathBuf, String>,
     content: &std::path::Path,
 ) -> Option<String> {
     if let Err(detail) = launch::mesen_nes::validate_mesen_nes_media(content) {
@@ -102,6 +103,12 @@ pub(crate) fn contract_blocker(
     };
     match launch::mesen_version::current_evidence(store, &binding.executable) {
         None => {
+            if let Some(reason) = failures.get(&binding.executable) {
+                return Some(format!(
+                    "Check the Mesen version first: EmuWiz could not read it from {} ({reason}). Press Check Mesen version to try again.",
+                    binding.executable.display()
+                ));
+            }
             return Some(format!(
                 "Check the Mesen version first: {} has no current version check (EmuWiz reads it from the program file without running Mesen).",
                 binding.executable.display()
@@ -132,9 +139,24 @@ pub(crate) fn contract_blocker(
 }
 fn gather(
     selection: &Selection,
-    mut roots: MesenProfileDiscoveryRoots,
+    roots: MesenProfileDiscoveryRoots,
     store: &[VersionEvidence],
 ) -> Snapshot {
+    gather_recording(selection, roots, store.to_vec(), None)
+}
+
+/// Readiness for `selection`. A discovered Mesen program without current
+/// version evidence (an upgrade, or an updated Mesen) has its version read
+/// automatically first, without running it, and recorded at `store_path`.
+fn gather_recording(
+    selection: &Selection,
+    mut roots: MesenProfileDiscoveryRoots,
+    mut store: Vec<VersionEvidence>,
+    store_path: Option<&std::path::Path>,
+) -> Snapshot {
+    let failures =
+        launch::mesen_version::refresh_missing_evidence(&roots, &mut store, store_path, true);
+    let store = store.as_slice();
     launch::mesen_version::apply_version_evidence(&mut roots, store);
     let discovery = patch_manager::discover_mesen_profiles(&roots);
     if discovery.profiles.is_empty() {
@@ -148,7 +170,7 @@ fn gather(
         .map(|profile| {
             let media_ok = launch::mesen_nes::validate_mesen_nes_media(&selection.path).is_ok();
             let firmware = launch::mesen_nes::inspect_mesen_nes_firmware(&profile, &selection.path);
-            let blocker = contract_blocker(&profile, &roots, store, &selection.path);
+            let blocker = contract_blocker(&profile, &roots, store, &failures, &selection.path);
             Profile {
                 input: launch::StandaloneProfileInput {
                     adapter_id: "mesen",
@@ -219,7 +241,14 @@ impl Controller {
             std::thread::spawn(move || {
                 let snapshot = match (MesenProfileDiscoveryRoots::from_environment(), load_store())
                 {
-                    (Ok(roots), Ok(store)) => gather(&selection, roots, &store),
+                    (Ok(roots), Ok(store)) => gather_recording(
+                        &selection,
+                        roots,
+                        store,
+                        launch::mesen_version::store_path_from_environment()
+                            .ok()
+                            .as_deref(),
+                    ),
                     (Err(error), _) => Snapshot::unavailable(&error.to_string()),
                     (_, Err(error)) => Snapshot::unavailable(&error),
                 };

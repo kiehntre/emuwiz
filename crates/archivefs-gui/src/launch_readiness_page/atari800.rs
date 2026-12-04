@@ -13,7 +13,8 @@ use archivefs_core::launch::atari800::{
 use archivefs_core::launch::atari800_setup::{
     Atari800Paths, Atari800Resolution, Atari800RomBinding, Atari800RomState, Atari800Setup,
     Atari800SetupBlocker, LaunchedAtari800, bind_rom, check_atari800_version, launch_selected_atr,
-    load_setup, os_kind_for, required_rom_size, resolve_setup, save_setup,
+    load_setup, os_kind_for, required_rom_size, resolve_setup_checking_version, save_setup,
+    save_version_evidence,
 };
 use archivefs_core::launch::process_spawn::CapturedFileIdentity;
 use archivefs_core::launch::safe_launch_sandbox::{CleanupOutcome, SandboxManager};
@@ -61,13 +62,13 @@ pub(crate) const CHECKING: &str = "Checking your Atari800 setup…";
 const UNAVAILABLE: &str = "Your Atari800 setup cannot be checked right now: the folder holding its ROMs or program is not responding. EmuWiz keeps trying and starts nothing until the check completes.";
 
 fn resolve_from(paths: &Atari800Paths) -> Result<(Atari800Setup, Atari800Resolution), String> {
-    let setup = load_setup(&paths.setup_file)?;
     #[cfg(not(test))]
     let path_env = std::env::var_os("PATH");
     #[cfg(test)]
     let path_env: Option<std::ffi::OsString> = None;
-    let resolution = resolve_setup(&setup, path_env.as_deref());
-    Ok((setup, resolution))
+    // On the resolver's worker: a configured program without current version
+    // evidence (an upgrade, or an updated program) is checked automatically.
+    resolve_setup_checking_version(paths, path_env.as_deref())
 }
 
 /// The user's setup as last checked in the background. Never blocks.
@@ -401,8 +402,8 @@ pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, St
             check.version,
             check.source.label()
         );
-        setup.version_check = Some(check);
-        save_setup(&paths.setup_file, &setup)?;
+        // The evidence has its own file; the setup file is not rewritten.
+        save_version_evidence(paths, &check)?;
         invalidate();
         return Ok(message);
     }
@@ -807,6 +808,7 @@ fn show_version_row(
             Atari800SetupBlocker::VersionNotChecked
                 | Atari800SetupBlocker::VersionChanged(_)
                 | Atari800SetupBlocker::VersionUnsupported(_)
+                | Atari800SetupBlocker::VersionCheckFailed(_)
         )
     });
     ui.horizontal_wrapped(|ui| {

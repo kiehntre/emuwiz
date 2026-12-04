@@ -288,3 +288,61 @@ fn unavailable_is_honest_and_blocked() {
     assert!(!input.eligible);
     assert_eq!(input.firmware, FirmwareReadiness::Unknown);
 }
+
+/// An ELF-headed file carrying Mesen's embedded version attributes, the way
+/// the official build stores them. Never run.
+fn mesen_build(exe: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut bytes = b"\x7fELF".to_vec();
+    bytes.resize(4096, 0);
+    for text in [
+        "(C) 2014-2025 Sour".to_owned(),
+        version.to_owned(),
+        format!("{version}+137ae7ce3bf3f539d007e2c4ef3cb3b6c97672a1"),
+    ] {
+        bytes.push((text.len() * 2) as u8);
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    std::fs::write(exe, bytes).unwrap();
+    std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn an_upgraded_or_updated_mesen_is_read_automatically_and_a_failing_read_blocks_with_its_reason() {
+    let layout = layout(GOOD_SETTINGS);
+    let selection = selection(&nes_rom(&layout.root));
+    let store_path = layout
+        .root
+        .join("emuwiz-config/mesen_version_evidence.json");
+    let load = || archivefs_core::launch::mesen_version::load_version_store(&store_path).unwrap();
+    // Upgrade: a configured Mesen with no version record. Read without a
+    // button press, recorded, and offered.
+    mesen_build(&layout.exe, "2.1.1");
+    let snapshot = gather_recording(&selection, layout.roots(), vec![], Some(&store_path));
+    assert!(
+        snapshot.inputs().all(|p| p.eligible),
+        "{:?}",
+        snapshot
+            .profiles
+            .iter()
+            .map(|p| &p.blocker)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(load()[0].version, "2.1.1");
+    // Mesen updated to a valid newer build: read again, still offered.
+    mesen_build(&layout.exe, "2.1.2");
+    let snapshot = gather_recording(&selection, layout.roots(), load(), Some(&store_path));
+    assert!(snapshot.inputs().all(|p| p.eligible));
+    assert_eq!(load()[0].version, "2.1.2");
+    // Replaced by a file whose version cannot be read: blocked, with why.
+    std::fs::write(&layout.exe, b"not a Mesen build").unwrap();
+    let snapshot = gather_recording(&selection, layout.roots(), load(), Some(&store_path));
+    assert!(snapshot.inputs().all(|p| !p.eligible));
+    let plan = plan_for(&selection, &snapshot);
+    assert!(
+        first_detail(&plan).contains("could not read it")
+            && first_detail(&plan).contains("try again"),
+        "{}",
+        first_detail(&plan)
+    );
+}
