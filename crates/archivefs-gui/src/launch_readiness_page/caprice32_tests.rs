@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 
 /// The game key the test catalogue "matches". Real identity comes only from
 /// a whole-file catalogue (DAT) match; this stands in for it in tests only.
-const KEY: &str = "tosec-cpc:fixture-game";
+const KEY: &str = "tosec-cpc-sha1:0123456789abcdef0123456789abcdef01234567";
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -204,7 +204,7 @@ fn a_verified_cpc_disk_reaches_blue_play_with_every_caveat() {
     assert!(
         warnings
             .iter()
-            .any(|line| line.contains("Catalogue-verified"))
+            .any(|line| line.contains("catalogue-verified"))
     );
     assert!(warnings.iter().any(|line| line.contains("cannot verify")));
     assert!(warnings.iter().any(|line| line.contains("discarded")));
@@ -219,6 +219,9 @@ fn blue_play_refuses_unverified_identity_other_formats_and_archives() {
     unverified.game_key = Some("unverified:fixture-game:1111222233334444".into());
     let mut keyless = plan.clone();
     keyless.game_key = None;
+    // A resolved key that is not a TOSEC CPC catalogue key is not enough.
+    let mut other_key = plan.clone();
+    other_key.game_key = Some("romm:12345".into());
     let mut spectrum = plan.clone();
     spectrum.platform_id = Some("ZX Spectrum".into());
     let mut archive = plan.clone();
@@ -239,6 +242,7 @@ fn blue_play_refuses_unverified_identity_other_formats_and_archives() {
     for refused in [
         unverified,
         keyless,
+        other_key,
         spectrum,
         archive,
         mounted,
@@ -251,10 +255,7 @@ fn blue_play_refuses_unverified_identity_other_formats_and_archives() {
             "{refused:?}"
         );
         assert!(
-            matches!(
-                Request::offer(&refused, &refused.candidates[0], || ready_context(&fixture)),
-                Err(_)
-            ),
+            Request::offer(&refused, &refused.candidates[0], || ready_context(&fixture)).is_err(),
             "{refused:?}"
         );
     }
@@ -275,7 +276,10 @@ fn without_a_catalogue_match_the_click_refuses_and_nothing_starts() {
     assert!(error.starts_with("Caprice32 was not started"), "{error}");
     assert!(error.contains("catalogue-verified"), "{error}");
     // These exact bytes catalogued as a different game are refused too.
-    catalogue_entry("tosec-cpc:other", &dsk_bytes());
+    catalogue_entry(
+        "tosec-cpc-sha1:ffffffffffffffffffffffffffffffffffffffff",
+        &dsk_bytes(),
+    );
     let error = fixture.run(request).err().unwrap();
     assert!(
         error.contains("not the game Play was offered for"),

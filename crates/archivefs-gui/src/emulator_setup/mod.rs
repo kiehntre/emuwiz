@@ -21,6 +21,7 @@
 //! `main.rs`, so Part 2 does not need to move it.
 
 pub(crate) mod amiga_adf;
+pub(crate) mod amstrad_cpc;
 pub(crate) mod answers;
 pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;

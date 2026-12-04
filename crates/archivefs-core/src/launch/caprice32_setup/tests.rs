@@ -512,3 +512,27 @@ fn an_unavailable_workspace_is_a_readable_refusal() {
         "{refused}"
     );
 }
+
+/// The catalogue check may read the file itself. A file replaced between
+/// the launch's own hash and that check is refused, whatever it answered.
+#[test]
+fn a_game_replaced_during_the_catalogue_check_is_refused() {
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("ran");
+    let f = Fixture::complete(&format!("touch '{}'\nexit 0", marker.display()));
+    let game = f.game.clone();
+    let refused = f
+        .launch_with(move |_, sha, _| {
+            let replacement = game.with_extension("new");
+            std::fs::write(&replacement, dsk_bytes()).unwrap();
+            std::fs::rename(&replacement, &game).unwrap();
+            VerifiedCpcIdentity::from_catalogue_match(KEY.into(), *sha)
+        })
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&refused, Caprice32LaunchRefusal::Game(text) if text.contains("changed while")),
+        "{refused}"
+    );
+    assert!(!marker.exists(), "nothing ran");
+}

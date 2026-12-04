@@ -674,6 +674,16 @@ pub fn verify_selected_cpc(
             "no catalogue-verified Amstrad CPC identity for this exact file ({detail})."
         ))
     })?;
+    // The catalogue may have read the file itself: it must still be the
+    // very file (and so the very bytes) hashed above.
+    let after = std::fs::symlink_metadata(path)
+        .map(|metadata| CapturedFileIdentity::capture(&metadata))
+        .map_err(|error| game(format!("{} cannot be read: {error}", path.display())))?;
+    if after != identity {
+        return Err(game(
+            "the game file changed while it was being checked. Recheck this game.".into(),
+        ));
+    }
     if verified.sha256 != digest {
         return Err(game(
             "the catalogue match is for different bytes than this file. Recheck this game.".into(),

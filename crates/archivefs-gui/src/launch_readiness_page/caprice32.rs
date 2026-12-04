@@ -12,6 +12,7 @@
 //! for a game with a catalogue-verified Amstrad CPC identity.
 
 use super::*;
+use archivefs_core::dat::tosec_disk_identity::TosecDiskPlatform;
 use archivefs_core::launch::LaunchWarningKind;
 use archivefs_core::launch::caprice32::{Caprice32Machine, DISPOSABLE_SESSION_WARNING};
 use archivefs_core::launch::caprice32_setup::{
@@ -26,7 +27,7 @@ pub(crate) const ADAPTER_KEY: &str = "caprice32";
 const PLATFORM_ID: &str = "Amstrad CPC";
 
 /// Shown wherever native Caprice32 Play is offered.
-pub(crate) const LIMITATION: &str = "Catalogue-verified Amstrad CPC disk or tape, started in native Caprice32 as a temporary session. Caprice32 is only started; EmuWiz cannot confirm the game runs.";
+pub(crate) const LIMITATION: &str = "TOSEC catalogue-verified Amstrad CPC disk or tape, started in native Caprice32 as a temporary session. Caprice32 is only started; EmuWiz cannot confirm the game runs.";
 pub(crate) const FIRMWARE_CAVEAT: &str = "The CPC system ROMs in Caprice32's rom folder are present, but EmuWiz cannot verify their contents.";
 /// Why this route never replaces RetroArch's cap32 route.
 pub(crate) const RETROARCH_NOTE: &str = "RetroArch's Caprice32 core stays the usual way to play CPC games and keeps their saves; choose native Caprice32 here only when you want it.";
@@ -62,10 +63,6 @@ static RESOLVER: std::sync::LazyLock<AsyncResolver<Resolved>> = std::sync::LazyL
 
 pub(crate) const CHECKING: &str = "Checking your Caprice32 setup…";
 const UNAVAILABLE: &str = "Your Caprice32 setup cannot be checked right now: the folder holding its program or ROMs is not responding. EmuWiz keeps trying and starts nothing until the check completes.";
-/// Until the catalogue identity for Amstrad CPC files is connected, native
-/// Caprice32 refuses every game: a DSK/CDT header is never identity.
-#[cfg(not(test))]
-const IDENTITY_PENDING: &str = "EmuWiz cannot yet confirm Amstrad CPC games against a catalogue, so native Caprice32 is not started. RetroArch's Caprice32 core can still play this game.";
 
 fn path_env() -> Option<std::ffi::OsString> {
     #[cfg(not(test))]
@@ -124,21 +121,37 @@ thread_local! {
 /// The catalogue-verified Amstrad CPC identity for exactly these bytes.
 ///
 /// This is the single place the catalogue identity is consulted, on the
-/// launch worker at click time. It must answer only from a whole-file DAT
-/// match for `sha256`; until that catalogue is connected it refuses.
+/// launch worker at click time: the TOSEC whole-file match must still hold,
+/// for Amstrad CPC, with exactly the key Play was offered for.
 fn verified_identity(
+    expected_game_key: &str,
     path: &Path,
     sha256: &[u8; 32],
     size: u64,
 ) -> Result<VerifiedCpcIdentity, String> {
     #[cfg(not(test))]
     {
-        let _ = (path, sha256, size);
-        Err(IDENTITY_PENDING.into())
+        let _ = size;
+        let (database, config) = archivefs_core::launch::default_tosec_identity_paths()
+            .ok_or("the library catalogue location is unknown")?;
+        let matched = archivefs_core::launch::recheck_tosec_disk_identity(
+            &database,
+            &config,
+            path,
+            TosecDiskPlatform::AmstradCpc,
+            expected_game_key,
+        )?;
+        if matched.platform != TosecDiskPlatform::AmstradCpc {
+            return Err("the catalogue entry is not an Amstrad CPC game".into());
+        }
+        // The catalogue verdict is bound to the bytes the launch hashed;
+        // Core re-checks afterwards that the file did not change between
+        // the two reads.
+        VerifiedCpcIdentity::from_catalogue_match(matched.game_key, *sha256)
     }
     #[cfg(test)]
     {
-        let _ = (path, size);
+        let _ = (expected_game_key, path, size);
         match TEST_CATALOGUE.with(|entry| entry.borrow().clone()) {
             Some((key, matched)) if matched == *sha256 => {
                 VerifiedCpcIdentity::from_catalogue_match(key, matched)
@@ -252,7 +265,7 @@ impl Request {
         let game_key = plan
             .game_key
             .clone()
-            .filter(|key| is_identity_key(key))
+            .filter(|key| is_identity_key(key) && TosecDiskPlatform::AmstradCpc.owns_game_key(key))
             .ok_or("Native Caprice32 needs a catalogue-verified Amstrad CPC identity; this game has none. RetroArch's Caprice32 core can still play it.")?;
         let path = candidate
             .content
@@ -339,7 +352,7 @@ impl Request {
             &self.path,
             &self.game_key,
             &CapturedFileIdentity::capture(&metadata),
-            verified_identity,
+            |path, sha256, size| verified_identity(&self.game_key, path, sha256, size),
             open_manager,
         )
         .map(Box::new)
