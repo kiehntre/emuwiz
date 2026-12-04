@@ -723,17 +723,19 @@ fn find_sum(
     };
     // A free start or end needs a check wide enough not to match by chance.
     let free_ranges = width >= 2;
-    let agrees =
-        |checksum: &TemplateChecksum, covered: &Range<usize>, zero: Option<&Range<usize>>| {
-            copies.iter().zip(&totals).all(|(copy, totals)| {
-                let value = totals.value(algorithm, covered, zero);
-                checksum.finish.apply(value, mask) == checksum.stored(copy)
-            })
-        };
+    let lookup = |key: u64| -> &[usize] {
+        by_total
+            .get(&(key & part_mask))
+            .map_or(&[][..], Vec::as_slice)
+    };
     let mut out = Vec::new();
     for &at in places {
         let place = at..at + width;
-        let stored = word(&copies[0][place.clone()], order);
+        let stored_in: Vec<u64> = copies
+            .iter()
+            .map(|copy| word(&copy[place.clone()], order))
+            .collect();
+        let stored = stored_in[0];
         for &finish in finishes {
             // The raw sum part copy 0 needs.
             let raw = match finish {
@@ -746,11 +748,12 @@ fn find_sum(
             } else {
                 raw
             };
-            let lookup = |key: u64| {
-                by_total
-                    .get(&(key & part_mask))
-                    .cloned()
-                    .unwrap_or_default()
+            // Checked through the running totals alone: no range is built
+            // for a start or end that does not fit every copy.
+            let agrees = |covered: &Range<usize>, zero: Option<&Range<usize>>| {
+                totals.iter().zip(&stored_in).all(|(totals, stored)| {
+                    finish.apply(totals.value(algorithm, covered, zero), mask) == *stored
+                })
             };
             let mut tried: Vec<(
                 Form,
@@ -761,8 +764,9 @@ fn find_sum(
             if at % word_size == 0 && at >= MIN_COVERED {
                 let starts: Vec<usize> = if free_ranges {
                     lookup(totals[0].sum[at / word_size].wrapping_sub(target))
-                        .into_iter()
-                        .filter(|&s| s + MIN_COVERED <= at)
+                        .iter()
+                        .copied()
+                        .filter(|&s| s + MIN_COVERED <= at && agrees(&(s..at), None))
                         .collect()
                 } else {
                     vec![0]
@@ -774,8 +778,9 @@ fn find_sum(
             if after % word_size == 0 && after + MIN_COVERED <= end {
                 let ends: Vec<usize> = if free_ranges {
                     lookup(totals[0].sum[after / word_size].wrapping_add(target))
-                        .into_iter()
-                        .filter(|&e| e >= after + MIN_COVERED)
+                        .iter()
+                        .copied()
+                        .filter(|&e| e >= after + MIN_COVERED && agrees(&(after..e), None))
                         .collect()
                 } else {
                     vec![end]
@@ -796,15 +801,19 @@ fn find_sum(
                 };
                 for s in starts {
                     let base = totals[0].sum[s / word_size].wrapping_add(own);
-                    let ends: Vec<usize> = if free_ranges {
+                    let ends: &[usize] = if free_ranges {
                         lookup(base.wrapping_add(target))
                     } else {
-                        vec![end]
+                        &[end]
                     };
                     // Strictly around: starting at or ending just after
                     // itself is the before or after form again.
-                    for e in ends {
-                        if s < at && e > after && e - s >= MIN_COVERED + width {
+                    for &e in ends {
+                        if s < at
+                            && e > after
+                            && e - s >= MIN_COVERED + width
+                            && agrees(&(s..e), Some(&place))
+                        {
                             pairs.push(s * (end + 1) + e);
                         }
                     }
@@ -824,10 +833,10 @@ fn find_sum(
                     .into_iter()
                     .map(|key| range_of(key))
                     .filter(|(covered, zero)| {
-                        let checksum =
-                            shape(algorithm, order, finish, at, covered.clone(), zero.clone());
-                        checksum.check(size as u64).is_ok()
-                            && agrees(&checksum, covered, zero.as_ref())
+                        agrees(covered, zero.as_ref())
+                            && shape(algorithm, order, finish, at, covered.clone(), zero.clone())
+                                .check(size as u64)
+                                .is_ok()
                     })
                     .collect();
                 hits.sort_by_key(|(covered, _)| (covered.start, covered.end));
@@ -835,7 +844,7 @@ fn find_sum(
                     let (covered, zero, uncertain) = group;
                     // A range holding a single word of data is a copied
                     // value, not a checksum.
-                    if !holds_data(copies[0], &covered, zero.as_ref(), word_size, &uncertain) {
+                    if !holds_data(copies, &covered, zero.as_ref(), word_size, &uncertain) {
                         continue;
                     }
                     let checksum = shape(algorithm, order, finish, at, covered, zero);
@@ -906,9 +915,9 @@ fn blank_runs(
 }
 
 /// Whether the narrowest range a candidate could have holds more than one
-/// word of non-blank data in the first copy.
+/// word that is not blank in some copy.
 fn holds_data(
-    copy: &[u8],
+    copies: &[&[u8]],
     covered: &Range<usize>,
     zero: Option<&Range<usize>>,
     word_size: usize,
@@ -927,9 +936,11 @@ fn holds_data(
         .step_by(word_size)
         .filter(|&i| zero.is_none_or(|z| !z.contains(&i)))
         .filter(|&i| {
-            copy[i..(i + word_size).min(copy.len())]
-                .iter()
-                .any(|b| *b != 0)
+            copies.iter().any(|copy| {
+                copy[i..(i + word_size).min(copy.len())]
+                    .iter()
+                    .any(|b| *b != 0)
+            })
         })
         .take(2)
         .count();

@@ -1221,3 +1221,41 @@ fn real_multi_slot_save_copies_validate_against_the_built_in_format() {
     );
     eprintln!("edit at {at} changed {changed:?}; built-in checksums all correct");
 }
+
+#[test]
+fn a_slot_still_empty_in_the_first_copy_is_found_once_it_is_used() {
+    // As in the real Oracle saves: an unused slot is all zero, and a later
+    // copy has it in use.
+    let blank_second = {
+        let mut bytes = slotted([Some(1), None, None]);
+        let base = SLOT_BASE + SLOT_STRIDE;
+        bytes[base..base + 2 * SLOT_STRIDE].fill(0);
+        bytes
+    };
+    let mut blank_third = slotted([Some(1), Some(5), None]);
+    let base = SLOT_BASE + 2 * SLOT_STRIDE;
+    blank_third[base..base + SLOT_STRIDE].fill(0);
+    let copies = [
+        blank_second,
+        blank_third,
+        slotted([Some(1), Some(5), Some(7)]),
+    ];
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let rule = findings
+        .found
+        .iter()
+        .find(|f| f.checksum.repeat.is_some())
+        .unwrap_or_else(|| panic!("{findings:?}"));
+    let repeat = rule.checksum.repeat.as_ref().unwrap();
+    assert_eq!(
+        (
+            rule.checksum.at,
+            rule.checksum.end,
+            repeat.count,
+            repeat.stride
+        ),
+        (0x10, 0x560, 3, SLOT_STRIDE as u64),
+        "{rule:?}"
+    );
+}
