@@ -4194,9 +4194,34 @@ pub enum ScanStoppedAt {
     /// These enabled sources were not reached (their games are untouched);
     /// the arcade check had not run either.
     Sources(Vec<PathBuf>),
+    /// `source` was stopped part-way through, after `entries_checked` of its
+    /// directory entries: the games it reached are saved, the rest of it is
+    /// kept exactly as it was (never marked missing). `later` sources were
+    /// not reached at all, nor was the arcade check. No total is known
+    /// without listing the whole source, so none is given.
+    WithinSource {
+        source: PathBuf,
+        entries_checked: u64,
+        later: Vec<PathBuf>,
+    },
     /// Every source was scanned and saved; the arcade check had not finished
     /// (its previous results are kept).
     ArcadeCheck,
+}
+
+impl ScanStoppedAt {
+    /// The sources a resumed scan walks, the part-scanned one first. Walking
+    /// it again lists its folders, but files saved before the stop match
+    /// their saved fingerprints and are not read again.
+    pub fn sources_left(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Sources(left) => left.clone(),
+            Self::WithinSource { source, later, .. } => std::iter::once(source.clone())
+                .chain(later.iter().cloned())
+                .collect(),
+            Self::ArcadeCheck => Vec::new(),
+        }
+    }
 }
 
 impl<'a> ScanControl<'a> {
@@ -4250,14 +4275,16 @@ pub fn resume_scan_controlled(
 ) -> Result<Option<ScanPersistSummary>> {
     let (config_path, database_path) = (default_config_path()?, default_database_path()?);
     match from {
-        ScanStoppedAt::Sources(remaining) => scan_all_enabled_sources_at_controlled(
-            &config_path,
-            &database_path,
-            "cli-scan-all-sources",
-            Some(remaining),
-            control,
-        )
-        .map(Some),
+        ScanStoppedAt::Sources(_) | ScanStoppedAt::WithinSource { .. } => {
+            scan_all_enabled_sources_at_controlled(
+                &config_path,
+                &database_path,
+                "cli-scan-all-sources",
+                Some(&from.sources_left()),
+                control,
+            )
+            .map(Some)
+        }
         ScanStoppedAt::ArcadeCheck => {
             let paths: Vec<PathBuf> = load_source_folder_configs_from(&config_path)?
                 .into_iter()
@@ -6509,6 +6536,8 @@ pub struct ArchiveScanner<'a> {
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
     listed_discs: HashMap<PathBuf, bool>,
+    /// Asked to stop (see [`ArchiveScanner::with_stop`]).
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6737,6 +6766,9 @@ pub struct ArchiveScanDiscovery {
     pub skipped_files: Vec<SkippedFile>,
     pub timings: ScanPhaseTimings,
     pub entries_seen: usize,
+    /// The walk was stopped part-way (see [`ArchiveScanner::with_stop`]):
+    /// what it found is real, what it did not reach is unknown.
+    pub stopped: bool,
     pub scan_errors: Vec<ScanError>,
     pub scan_errors_total: usize,
     /// Compact fingerprints for deterministic skipped files. This is retained
@@ -6795,7 +6827,7 @@ impl ArchiveScanDiscovery {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.scan_errors_total == 0
+        self.scan_errors_total == 0 && !self.stopped
     }
 
     /// Records an error against the nested area it happened in, or against
@@ -6835,13 +6867,51 @@ impl ArchiveScanDiscovery {
     }
 }
 
+/// Lets a test act at an exact point of the walk (after each archive found).
+#[cfg(test)]
+pub(crate) mod scan_test_hook {
+    use std::cell::RefCell;
+    thread_local! {
+        static ARCHIVE_FOUND: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub(crate) fn on_archive_found(action: impl FnMut() + 'static) {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+    }
+    pub(crate) fn clear() {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = None);
+    }
+    pub(super) fn archive_found() {
+        ARCHIVE_FOUND.with(|slot| {
+            if let Some(action) = slot.borrow_mut().as_mut() {
+                action()
+            }
+        });
+    }
+}
+
 impl<'a> ArchiveScanner<'a> {
     pub fn new(config: &'a Config) -> Self {
         Self {
             config,
             trusted_nested_areas: Vec::new(),
             listed_discs: HashMap::new(),
+            stop: None,
         }
+    }
+
+    /// Stop the walk when `stop` is set: checked before each directory and
+    /// each file, so the file being inspected is finished first and nothing
+    /// after it is read. The discovery is then marked
+    /// [`ArchiveScanDiscovery::stopped`] and is never complete, so nothing it
+    /// did not reach can be called missing.
+    pub fn with_stop(mut self, stop: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The disc sheets and ISOs already in the library, each with whether it
@@ -6897,6 +6967,9 @@ impl<'a> ArchiveScanner<'a> {
             .collect();
         let mut discovery = ArchiveScanDiscovery::default();
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
+            if discovery.stopped {
+                break;
+            }
             debug!("scanning source folder {}", source.display());
             let source_id = fingerprints.get(source_index).map(|(id, _)| *id);
             let mut excluded_roots = nested_source_roots(source, &self.config.source_folders);
@@ -7006,6 +7079,10 @@ impl<'a> ArchiveScanner<'a> {
         let mut directories = vec![(source.to_path_buf(), 0_usize, root_mount, None::<usize>)];
         let untrusted_fingerprints = HashMap::new();
         while let Some((directory, depth, parent_mount, mut area)) = directories.pop() {
+            if self.stop_requested() {
+                discovery.stopped = true;
+                return Ok(());
+            }
             discovery.timings.directories_visited += 1;
             let traversal_started = Instant::now();
             let before = match fs::symlink_metadata(&directory) {
@@ -7104,6 +7181,10 @@ impl<'a> ArchiveScanner<'a> {
             let mut child_directories = Vec::new();
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
             for entry in read_dir {
+                if self.stop_requested() {
+                    discovery.stopped = true;
+                    return Ok(());
+                }
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -7192,6 +7273,8 @@ impl<'a> ArchiveScanner<'a> {
                         discovery.nested_areas[index].archives += 1;
                     }
                     discovery.archives.push(archive);
+                    #[cfg(test)]
+                    scan_test_hook::archive_found();
                     discovery.timings.candidate_discovery_ns +=
                         candidate_started.elapsed().as_nanos();
                 } else if file_type.is_file() {

@@ -65,16 +65,15 @@ fn a_scan_stopped_after_the_first_source_keeps_it_and_leaves_the_rest_untouched(
     }
     let folders = db.register_source_folders(&roots).unwrap();
 
-    // Stop is pressed while the first source is being scanned.
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    // Stop is pressed just as the first source's walk finishes.
+    let cancel: &'static std::sync::atomic::AtomicBool =
+        Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+    nested_scan::test_hook::after_discovery(|| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+    });
     let mut seen = Vec::new();
-    let mut sink = |progress: crate::job_progress::JobProgress| {
-        if progress.phase == "Scanning game folders" {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        seen.push(progress);
-    };
-    let mut control = crate::ScanControl::new(&cancel, &mut sink);
+    let mut sink = |progress: crate::job_progress::JobProgress| seen.push(progress);
+    let mut control = crate::ScanControl::new(cancel, &mut sink);
     let scan = scan_and_persist_folders_controlled(
         &mut db,
         &folders,
@@ -125,6 +124,100 @@ fn a_scan_stopped_after_the_first_source_keeps_it_and_leaves_the_rest_untouched(
     {
         assert!(after.contains(archive), "{archive:?}");
     }
+}
+
+#[test]
+fn a_scan_paused_inside_a_source_saves_what_it_reached_and_resume_finishes_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let roots: Vec<_> = ["snes", "ps2"]
+        .into_iter()
+        .map(|n| temp.path().join(n))
+        .collect();
+    let mut db = Database::open_or_create(temp.path().join("library.sqlite3")).unwrap();
+    for root in &roots {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join("game.zip"), b"game").unwrap();
+    }
+    scan_and_persist(&mut db, &config(roots.clone(), temp.path()), "initial").unwrap();
+    let before = db.load_archives().unwrap();
+    // The first source changed: one game went, three arrived. The second
+    // lost its game too, but is never reached.
+    fs::remove_file(roots[0].join("game.zip")).unwrap();
+    for name in ["new1.zip", "new2.zip", "new3.zip"] {
+        fs::write(roots[0].join(name), name.as_bytes()).unwrap();
+    }
+    fs::remove_file(roots[1].join("game.zip")).unwrap();
+    let folders = db.register_source_folders(&roots).unwrap();
+
+    // Pause is pressed as soon as the walk has found its first new game.
+    let cancel: &'static std::sync::atomic::AtomicBool =
+        Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+    crate::scan_test_hook::on_archive_found(|| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+    });
+    let mut sink = |_: crate::job_progress::JobProgress| {};
+    let mut control = crate::ScanControl::new(cancel, &mut sink);
+    let scan = scan_and_persist_folders_controlled(
+        &mut db,
+        &folders,
+        "paused",
+        &[],
+        Path::new(""),
+        &mut control,
+    );
+    crate::scan_test_hook::clear();
+    let scan = scan.unwrap();
+    let stopped_at = control.stopped_at.clone().unwrap();
+    drop(control);
+    let crate::ScanStoppedAt::WithinSource {
+        source,
+        entries_checked,
+        later,
+    } = &stopped_at
+    else {
+        panic!("{stopped_at:?}");
+    };
+    assert_eq!(source, &roots[0]);
+    assert_eq!(later, &roots[1..]);
+    assert!((1..=3).contains(entries_checked), "{entries_checked}");
+    assert_eq!(stopped_at.sources_left(), roots);
+
+    let coverage = db.scan_coverage(scan.scan_run_id).unwrap();
+    let state = |root: &Path| coverage.iter().find(|c| c.root == root).unwrap().state;
+    assert_eq!(state(&roots[0]), ScanCoverageState::Partial);
+    assert_eq!(state(&roots[1]), ScanCoverageState::NotAttempted);
+    // Exactly the game reached is saved; the removed game and the other
+    // source are kept exactly as they were (never marked missing).
+    let after = db.load_archives().unwrap();
+    let new_saved = |archives: &[PersistedArchive]| {
+        archives
+            .iter()
+            .filter(|a| a.relative_path.to_string_lossy().starts_with("new"))
+            .count()
+    };
+    assert_eq!(new_saved(&after), 1);
+    for archive in &before {
+        assert!(after.contains(archive), "{archive:?}");
+    }
+
+    // Resume walks the part-scanned source again from the saved state and
+    // finishes it; now the removed game is known to be gone.
+    let left = stopped_at.sources_left();
+    let resumed: Vec<_> = folders
+        .iter()
+        .filter(|f| left.contains(&f.path))
+        .cloned()
+        .collect();
+    let scan = scan_and_persist_folders(&mut db, &resumed, "resumed").unwrap();
+    let after = db.load_archives().unwrap();
+    assert_eq!(new_saved(&after), 3);
+    let coverage = db.scan_coverage(scan.scan_run_id).unwrap();
+    assert!(
+        coverage
+            .iter()
+            .all(|c| c.state == ScanCoverageState::Complete)
+    );
+    assert!(!after.iter().any(|a| before.contains(a)));
 }
 
 #[test]
