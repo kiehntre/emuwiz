@@ -4346,6 +4346,82 @@ mod tests {
         assert!(crate::launch::launch_choice::is_choosable(&after, native));
     }
 
+    /// #753 review S3(b): native Hatari was the only Play route for a loose
+    /// Atari ST disk before catalogue verification. Once a verified disk also
+    /// lists RetroArch's hatari core, native Hatari stays the automatic Play
+    /// and the core is an explicit choice, not a question.
+    #[test]
+    fn a_verified_atari_st_disk_keeps_native_hatari_play_beside_the_retroarch_core() {
+        let mut retroarch = retroarch_with_snes9x_core();
+        let core = &mut retroarch.profiles[0].cores[0];
+        core.core_stem = "hatari".to_string();
+        if let CoreInfoFinding::Found {
+            system_name,
+            database,
+            core_name,
+            ..
+        } = &mut core.info
+        {
+            *system_name = Some("Atari ST/STE/TT/Falcon".to_string());
+            *database = Some("Atari - ST".to_string());
+            *core_name = Some("Hatari".to_string());
+        }
+        let native = StandaloneProfileInput {
+            adapter_id: "hatari",
+            profile_id: "hatari:0011223344556677".into(),
+            profile_path: Some("/home/u/.config/hatari/hatari.cfg".into()),
+            eligible: true,
+            firmware: FirmwareReadiness::PresentUnverified,
+        };
+        let content = LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from("/library/atarist/Xenon.st")),
+            requires_mount: false,
+            provenance: "loose disk image".to_string(),
+        };
+        let plan = build_launch_plan(
+            &resolved("AtariST", "tosec-st-sha1:fixture"),
+            &content,
+            &[native],
+            &retroarch,
+            &[],
+        );
+        let is_native = |candidate: &&crate::launch::LaunchCandidate| {
+            matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "hatari",
+                    ..
+                }
+            )
+        };
+        let native = plan
+            .candidates
+            .iter()
+            .find(is_native)
+            .expect("native Hatari candidate");
+        assert_eq!(
+            native.preference,
+            CandidatePreference::SoleEligible,
+            "{plan:?}"
+        );
+        assert_ne!(native.readiness, LaunchReadiness::Blocked);
+        for other in plan.candidates.iter().filter(|c| !is_native(c)) {
+            assert_ne!(
+                other.preference,
+                CandidatePreference::SoleEligible,
+                "{other:?}"
+            );
+        }
+        assert!(plan.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+    }
+
     #[test]
     fn native_caprice32_alone_is_automatic_only_when_ready() {
         let ready = cpc_plan(

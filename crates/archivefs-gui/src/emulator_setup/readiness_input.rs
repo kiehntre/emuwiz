@@ -307,7 +307,9 @@ impl ReadinessSources<'_> {
             && (path
                 .extension()
                 .and_then(|x| x.to_str())
-                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx" | "msa"))
+                // `.msa` keeps main's route (the unverified-media lane, where
+                // RetroArch's hatari core may already play it): #753 review.
+                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx"))
                 || selected_game_identity_report.is_some_and(|r| {
                     r.platform == archivefs_core::game_identity::IdentityPlatform::AtariST
                 }))

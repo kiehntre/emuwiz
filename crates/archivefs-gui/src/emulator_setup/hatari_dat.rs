@@ -36,9 +36,36 @@ pub(crate) enum CatalogueVerdict {
     /// No saved catalogue evidence concerns this file: the local,
     /// labelled-unverified route may be offered.
     FallbackAllowed,
-    /// Catalogue evidence exists but does not verify a single game, or the
-    /// catalogue could not be read: neither route is offered.
+    /// The catalogue does not verify this disk (a numbered disk, a stale or
+    /// missing inventory, a changed file, weak or unproven evidence, or the
+    /// catalogue could not be read). Only the verified lane is refused: the
+    /// local, labelled-unverified route stays exactly as before #753 (an
+    /// upgrade never blocks what worked), with this reason shown.
+    Caveat(String),
+    /// A recorded match in ANOTHER system's catalogue: offering the local
+    /// route would let a folder/extension hint override that evidence, so
+    /// neither route is offered.
     Blocked(String),
+}
+
+/// The verdict for one catalogue decision (`Err` = the catalogue could not
+/// be read). Only a positive verification or a foreign-catalogue match takes
+/// the local route away.
+pub(crate) fn verdict_for(
+    decision: Result<archivefs_core::launch::TosecDiskDecision, String>,
+) -> CatalogueVerdict {
+    use archivefs_core::dat::tosec_disk_identity::TosecDiskIdentityRefusal as Refusal;
+    match decision {
+        Ok(Ok(identity)) => CatalogueVerdict::Verified(Box::new(identity)),
+        Ok(Err(refusal)) if refusal.permits_unverified_fallback() => {
+            CatalogueVerdict::FallbackAllowed
+        }
+        Ok(Err(refusal @ Refusal::ForeignCatalogue(_))) => {
+            CatalogueVerdict::Blocked(refusal.reason())
+        }
+        Ok(Err(refusal)) => CatalogueVerdict::Caveat(refusal.reason()),
+        Err(reason) => CatalogueVerdict::Caveat(reason),
+    }
 }
 
 type Stamp = Vec<Option<(u64, SystemTime)>>;
@@ -63,19 +90,12 @@ pub(crate) fn verdict_at(database: &Path, config: &Path, path: &Path) -> Catalog
     if std::fs::symlink_metadata(database).is_err() {
         return CatalogueVerdict::FallbackAllowed;
     }
-    match archivefs_core::launch::tosec_disk_launch_decision_at(
+    verdict_for(archivefs_core::launch::tosec_disk_launch_decision_at(
         database,
         config,
         path,
         TosecDiskPlatform::AtariSt,
-    ) {
-        Ok(Ok(identity)) => CatalogueVerdict::Verified(Box::new(identity)),
-        Ok(Err(refusal)) if refusal.permits_unverified_fallback() => {
-            CatalogueVerdict::FallbackAllowed
-        }
-        Ok(Err(refusal)) => CatalogueVerdict::Blocked(refusal.reason()),
-        Err(reason) => CatalogueVerdict::Blocked(reason),
-    }
+    ))
 }
 
 type CachedVerdict = (PathBuf, Stamp, Instant, CatalogueVerdict);
@@ -85,7 +105,7 @@ static VERDICT: LazyLock<Mutex<Option<CachedVerdict>>> = LazyLock::new(Default::
 /// reused briefly while the disk, database and config are unchanged.
 pub(crate) fn verdict(path: &Path) -> CatalogueVerdict {
     let Some((database, config)) = archivefs_core::launch::default_tosec_identity_paths() else {
-        return CatalogueVerdict::Blocked("The library catalogue location is unknown.".into());
+        return CatalogueVerdict::Caveat("The library catalogue location is unknown.".into());
     };
     let now = stamp(&[path, &database, &config]);
     let mut cache = VERDICT
@@ -244,10 +264,20 @@ pub(crate) fn inputs_for(
     })
 }
 
+/// `.st`/`.stx`: the disks main's local Hatari lane handled.
+pub(crate) fn is_native_lane_disk(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "st" | "stx"))
+}
+
 /// `Some` only for an Atari ST disk the catalogue verifies; the library
 /// platform, when known, must not name another system.
 pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<HatariDatInputs> {
-    if !TosecDiskPlatform::AtariSt.accepts_path(focused)
+    // Only the disks whose sole Play route before #753 was native Hatari (the
+    // local lane): `.msa` keeps main's unverified-media route, so its Play
+    // never changes emulator (and TOSEC publishes no MSA catalogue anyway).
+    if !is_native_lane_disk(focused)
         || platform
             .is_some_and(|p| archivefs_core::canonical_platform_for_alias(p) != Some("AtariST"))
     {

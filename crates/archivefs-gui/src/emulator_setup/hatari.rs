@@ -48,6 +48,9 @@ pub(crate) struct Snapshot {
     profiles: Vec<Profile>,
     error: Option<String>,
     checked: Option<Instant>,
+    /// Why the catalogue does not verify this disk, when it holds evidence
+    /// that is not a verification (shown as a caveat; never blocks).
+    catalogue_caveat: Option<String>,
 }
 impl Snapshot {
     fn pending(selection: Selection) -> Self {
@@ -129,6 +132,12 @@ impl Snapshot {
                     launch::LaunchWarningKind::IdentityUnverified,
                     "Game not identified: EmuWiz confirmed this is a valid Atari ST disk image but could not confirm which game it is. It plays a private copy kept for this game, so saves carry over; your original is never written.",
                 ));
+                if let Some(caveat) = &self.catalogue_caveat {
+                    candidate.warnings.push(launch::LaunchWarning::new(
+                        launch::LaunchWarningKind::IdentityUnverified,
+                        format!("Catalogue check: {caveat} This disk plays as an unverified game."),
+                    ));
+                }
                 if candidate.readiness == launch::LaunchReadiness::Ready {
                     candidate.readiness = launch::LaunchReadiness::ReadyWithWarnings;
                 }
@@ -172,6 +181,11 @@ impl Snapshot {
     }
     pub(crate) fn details(&self) -> Vec<String> {
         let mut details = vec![self.media.clone()];
+        if let Some(caveat) = &self.catalogue_caveat {
+            details.push(format!(
+                "Catalogue check: {caveat} This disk plays as an unverified game."
+            ));
+        }
         for p in &self.profiles {
             details.push(format!("Profile {}: machine {:?}; TOS {:?}. Filename/presence is not verified firmware or game compatibility.", p.profile.config_path.display(), p.inspection.config.machine.model, p.inspection.health.tos.health));
             if let Some(reason) = &p.refusal {
@@ -188,6 +202,11 @@ impl Snapshot {
             ui.strong("Atari ST / Hatari readiness");
             ui.label(self.reason());
             ui.label(&self.media);
+            if let Some(caveat) = &self.catalogue_caveat {
+                ui.label(format!(
+                    "Catalogue check: {caveat} This disk plays as an unverified game."
+                ));
+            }
             ui.label("Structural platform/representation evidence and a local content hash do not verify the game's catalogue identity or prove that it will run. No disk set is inferred or loaded from filenames.");
             if self
                 .checked
@@ -373,6 +392,8 @@ pub(crate) fn gather_checked(
     };
     match catalogue {
         CatalogueVerdict::FallbackAllowed => {}
+        // Exactly the route main offered; the reason is shown as a caveat.
+        CatalogueVerdict::Caveat(reason) => result.catalogue_caveat = Some(reason.clone()),
         CatalogueVerdict::Verified(_) => {
             result.error = Some(format!(
                 "A TOSEC catalogue verifies this disk, so it plays through the verified catalogue route, not the unverified local one. {NOTHING_LAUNCHED}"
@@ -381,7 +402,7 @@ pub(crate) fn gather_checked(
         }
         CatalogueVerdict::Blocked(reason) => {
             result.error = Some(format!(
-                "{reason} The unverified local Hatari route is not offered while the catalogue says this. {NOTHING_LAUNCHED}"
+                "{reason} The unverified local Hatari route is not offered while another system's catalogue lists these exact bytes. {NOTHING_LAUNCHED}"
             ));
             return result;
         }

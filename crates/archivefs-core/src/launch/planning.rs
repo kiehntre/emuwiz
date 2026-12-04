@@ -787,6 +787,15 @@ fn build_retroarch_candidates(
 /// or the sole route.
 const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen", "caprice32"];
 
+/// The reverse case: standalone adapters that were already the only Play
+/// route for their games before a catalogue identity let RetroArch cores
+/// join the plan. Native Hatari was the sole route for a loose `.st`/`.stx`
+/// disk (the local Hatari lane), so when one native Hatari candidate can
+/// start, a RetroArch core for the same game is an explicit choice, never
+/// the automatic one: verification must not turn one-click native Play into
+/// a question or a different emulator (#753 review S3).
+const INCUMBENT_STANDALONE_ADAPTERS: &[&str] = &["hatari"];
+
 /// Applies remembered-profile preference to standalone candidates, and
 /// surfaces [`LaunchWarningKind::MultipleEligibleProfiles`] when more than
 /// one is eligible and nothing is remembered.
@@ -857,6 +866,34 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
             .into_iter()
             .filter(|&index| {
                 if opt_in(&candidates[index]) {
+                    candidates[index].preference = CandidatePreference::Undetermined;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    } else {
+        eligible_indices
+    };
+
+    let incumbent = |candidate: &LaunchCandidate| {
+        matches!(
+            &candidate.target,
+            LaunchTarget::Standalone { adapter_id, .. }
+                if INCUMBENT_STANDALONE_ADAPTERS.contains(adapter_id)
+        )
+    };
+    let eligible_indices: Vec<usize> = if eligible_indices
+        .iter()
+        .filter(|&&index| incumbent(&candidates[index]))
+        .count()
+        == 1
+    {
+        eligible_indices
+            .into_iter()
+            .filter(|&index| {
+                if matches!(candidates[index].target, LaunchTarget::RetroArchCore { .. }) {
                     candidates[index].preference = CandidatePreference::Undetermined;
                     false
                 } else {
