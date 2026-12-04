@@ -738,9 +738,10 @@ fn quest_sum() -> checksum::TemplateChecksum {
         start: 0,
         end: (SIZE - 2) as u64,
         gap: None,
-        algorithm: checksum::Algorithm::Sum16 { start: 0 },
+        algorithm: checksum::Algorithm::Sum16,
         order: ByteOrder::Little,
         finish: checksum::Finish::None,
+        repeat: None,
     }
 }
 
@@ -753,19 +754,16 @@ fn quest_with_sum() -> Template {
 
 #[test]
 fn checksum_algorithms_match_published_check_values() {
-    use checksum::{Algorithm, crc16};
+    use checksum::Algorithm;
     let text = b"123456789";
-    assert_eq!(crc16(0xFFFF, text), 0x29B1, "CRC-16/CCITT-FALSE");
-    assert_eq!(crc16(0, text), 0x31C3, "CRC-16/XMODEM");
+    // The catalogue's published check values.
     assert_eq!(Algorithm::Crc16Ccitt.of(text, ByteOrder::Little), 0x29B1);
+    assert_eq!(Algorithm::Crc16Arc.of(text, ByteOrder::Little), 0xBB3D);
     assert_eq!(Algorithm::Crc16Xmodem.of(text, ByteOrder::Big), 0x31C3);
     assert_eq!(Algorithm::Crc32.of(text, ByteOrder::Little), 0xCBF4_3926);
     let bytes = [0x01, 0x02, 0x03, 0x04, 0xFF, 0xFF];
     assert_eq!(Algorithm::Sum8.of(&bytes, ByteOrder::Little), 0x08);
-    assert_eq!(
-        Algorithm::Sum16 { start: 0 }.of(&bytes, ByteOrder::Little),
-        0x0208
-    );
+    assert_eq!(Algorithm::Sum16.of(&bytes, ByteOrder::Little), 0x0208);
     assert_eq!(
         Algorithm::Words16.of(&bytes, ByteOrder::Little),
         (0x0201 + 0x0403 + 0xFFFF) & 0xFFFF
@@ -779,8 +777,8 @@ fn checksum_algorithms_match_published_check_values() {
         ((0x0102 + 0x0304 + 0xFFFF) & 0xFFFF) << 16 | (0x0102 ^ 0x0304 ^ 0xFFFF)
     );
     assert_eq!(
-        Algorithm::Words32 { start: 1 }.of(&bytes[..4], ByteOrder::Big),
-        0x0102_0305
+        Algorithm::Words32.of(&bytes[..4], ByteOrder::Big),
+        0x0102_0304
     );
 }
 
@@ -860,7 +858,7 @@ fn checksums_are_material_need_version_2_and_cannot_overlap_values() {
     });
     covers.check().unwrap();
     let mut words = with;
-    words.checksums[0].algorithm = checksum::Algorithm::Words32 { start: 0 };
+    words.checksums[0].algorithm = checksum::Algorithm::Words32;
     words.checksums[0].at = (SIZE - 4) as u64;
     words.checksums[0].end = (SIZE - 6) as u64;
     assert!(words.check().is_err(), "not a whole number of words");
@@ -873,20 +871,21 @@ fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
         .map(|(lives, coins)| summed(save(lives, coins, false)))
         .collect();
     let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
-    let found = checksum::find(&views).unwrap();
+    let found = checksum::find(&views).unwrap().found;
     assert!(
         found.iter().any(|f| !f.weak
+            && !f.ambiguous
             && f.checksum.at == (SIZE - 2) as u64
-            && f.checksum.algorithm == checksum::Algorithm::Sum16 { start: 0 }
+            && f.checksum.algorithm == checksum::Algorithm::Sum16
             && f.checksum.start == 0
             && f.checksum.end == (SIZE - 2) as u64),
         "{found:?}"
     );
-    assert!(
-        found
+    assert!(found.iter().all(|f| {
+        views
             .iter()
-            .all(|f| views.iter().all(|copy| f.checksum.ok(copy)))
-    );
+            .all(|copy| f.checksum.in_use(copy).iter().all(|s| s.ok(copy)))
+    }));
 
     // A CRC-32 of everything after it, kept highest byte first at the start.
     let crc = checksum::TemplateChecksum {
@@ -898,6 +897,7 @@ fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
         algorithm: checksum::Algorithm::Crc32,
         order: ByteOrder::Big,
         finish: checksum::Finish::None,
+        repeat: None,
     };
     let crcs: Vec<Vec<u8>> = [1u8, 2]
         .into_iter()
@@ -908,7 +908,7 @@ fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
         })
         .collect();
     let views: Vec<&[u8]> = crcs.iter().map(Vec::as_slice).collect();
-    let found = checksum::find(&views).unwrap();
+    let found = checksum::find(&views).unwrap().found;
     assert!(
         found
             .iter()
@@ -923,7 +923,7 @@ fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
     let blank = [vec![0u8; 64], vec![0u8; 64]];
     let views: Vec<&[u8]> = blank.iter().map(Vec::as_slice).collect();
     assert!(
-        checksum::find(&views).unwrap().is_empty(),
+        checksum::find(&views).unwrap().found.is_empty(),
         "nothing changes, nothing found"
     );
 }
@@ -980,4 +980,154 @@ fn templates_are_shared_as_files_never_overwriting_and_never_accepted_for_the_pe
     assert_eq!(unlinked.key, stored.key);
     assert!(unlinked.template.recognise.games.is_empty());
     assert!(mine.accepted(&unlinked.template));
+}
+
+/// A save of three slots, each with a 16-bit sum of 2-byte words over the
+/// slot after it and a marker the game writes when a slot is used, like the
+/// Oracle games. An unused slot holds leftover bytes (no marker, wrong sum).
+const SLOT_BASE: usize = 0x10;
+const SLOT_STRIDE: usize = 0x550;
+const SLOT_MARK: &[u8] = b"Z21216-0";
+
+fn slot_rule() -> checksum::TemplateChecksum {
+    checksum::TemplateChecksum {
+        name: "Checksum".into(),
+        at: SLOT_BASE as u64,
+        start: (SLOT_BASE + 2) as u64,
+        end: (SLOT_BASE + SLOT_STRIDE) as u64,
+        gap: None,
+        algorithm: checksum::Algorithm::Words16,
+        order: ByteOrder::Little,
+        finish: checksum::Finish::None,
+        repeat: None,
+    }
+}
+
+/// `used[i]` = Some(level) writes slot i in use with that level.
+fn slotted(used: [Option<u8>; 3]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x2000];
+    for (index, level) in used.into_iter().enumerate() {
+        let base = SLOT_BASE + index * SLOT_STRIDE;
+        let fill = noise(100 + index as u32);
+        bytes[base..base + SLOT_STRIDE].copy_from_slice(&fill[..SLOT_STRIDE]);
+        if let Some(level) = level {
+            bytes[base + 2..base + 2 + SLOT_MARK.len()].copy_from_slice(SLOT_MARK);
+            bytes[base + 0x40] = level;
+            let mut rule = slot_rule();
+            rule.at += (index * SLOT_STRIDE) as u64;
+            rule.start += (index * SLOT_STRIDE) as u64;
+            rule.end += (index * SLOT_STRIDE) as u64;
+            rule.put(&mut bytes);
+        }
+    }
+    bytes
+}
+
+#[test]
+fn per_slot_checksums_are_found_as_one_rule_with_the_slots_marker() {
+    let copies = [
+        slotted([Some(1), Some(5), None]),
+        slotted([Some(2), Some(5), None]),
+        slotted([Some(3), Some(6), None]),
+    ];
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let rule = findings
+        .found
+        .iter()
+        .find(|f| f.checksum.repeat.is_some())
+        .unwrap_or_else(|| panic!("{findings:?}"));
+    assert!(
+        !rule.ambiguous && !rule.weak && rule.uncertain.is_none(),
+        "{rule:?}"
+    );
+    let checksum = &rule.checksum;
+    assert_eq!(
+        (checksum.at, checksum.start, checksum.end),
+        (0x10, 0x12, 0x560),
+        "{checksum:?}"
+    );
+    assert_eq!(checksum.algorithm, checksum::Algorithm::Words16);
+    let repeat = checksum.repeat.as_ref().unwrap();
+    assert_eq!((repeat.count, repeat.stride), (3, SLOT_STRIDE as u64));
+    let marker = repeat
+        .marker
+        .as_ref()
+        .expect("the unused slot is told apart");
+    assert_eq!(marker.at, 0x12);
+    assert!(marker.hex.starts_with("5a3231"), "{marker:?}");
+    assert!(checksum.summary().contains("each of 3 save slots"));
+
+    // As a template: an edit in slot 1 fixes slot 1's checksum only; slot 2
+    // and the unused slot 3 stay byte for byte.
+    let mut template = Template::new("Slots", 0x2000);
+    template.version = 2;
+    template.fields = vec![number_field("level", SLOT_BASE + 0x40, 1, 99)];
+    template.checksums = vec![checksum::TemplateChecksum {
+        name: "Slot".into(),
+        ..checksum.clone()
+    }];
+    template.check().unwrap();
+    let original = copies[2].clone();
+    let mut document = SaveDocument::open_with_template(original.clone(), &template, true).unwrap();
+    assert!(document.standing().can_edit, "{}", document.standing().text);
+    assert_eq!(document.checksums().len(), 2, "slots in use only");
+    document.set("level", &Value::Number(42)).unwrap();
+    let edited = document.finished().unwrap().to_vec();
+    assert_eq!(edited, slotted([Some(42), Some(6), None]));
+    let first_slot = SLOT_BASE..SLOT_BASE + SLOT_STRIDE;
+    assert!(
+        (0..edited.len())
+            .filter(|i| !first_slot.contains(i))
+            .all(|i| edited[i] == original[i]),
+        "other slots untouched"
+    );
+    assert!(slot_rule().ok(&edited));
+}
+
+#[test]
+fn a_checksum_whose_range_edge_lies_in_blank_bytes_says_so() {
+    // A 16-bit sum of the bytes before it, after blank padding: where the
+    // range starts cannot be told, and the finder says so.
+    let make = |value: u8| {
+        let mut bytes = vec![0u8; 256];
+        bytes[64..120].copy_from_slice(&noise(9)[..56]);
+        bytes[70] = value;
+        let sum: u16 = bytes[..128].iter().map(|b| u16::from(*b)).sum();
+        bytes[128..130].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    };
+    let copies = [make(1), make(2), make(3)];
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let found = checksum::find(&views).unwrap().found;
+    let sum = found
+        .iter()
+        .find(|f| f.checksum.at == 128 && f.checksum.algorithm == checksum::Algorithm::Sum16)
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert_eq!(sum.checksum.start, 0, "widest range");
+    assert_eq!(sum.uncertain, Some(checksum::Span { start: 0, end: 64 }));
+}
+
+#[test]
+fn a_repeated_checksum_with_an_unused_slot_round_trips_and_its_slots_are_checked() {
+    let mut rule = slot_rule();
+    rule.repeat = Some(checksum::Repeat {
+        count: 3,
+        stride: SLOT_STRIDE as u64,
+        marker: Some(Marker {
+            at: 0x12,
+            hex: "5a3231".into(),
+        }),
+    });
+    rule.check(0x2000).unwrap();
+    let save = slotted([Some(1), None, Some(4)]);
+    let names: Vec<String> = rule.in_use(&save).into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["Checksum, slot 1", "Checksum, slot 3"]);
+    assert!(rule.in_use(&save).iter().all(|slot| slot.ok(&save)));
+    let mut overlapping = rule.clone();
+    overlapping.repeat.as_mut().unwrap().stride = 0x100;
+    assert!(overlapping.check(0x2000).is_err(), "slots may not overlap");
+    let mut past_end = rule;
+    past_end.repeat.as_mut().unwrap().count = 7;
+    assert!(past_end.check(0x2000).is_err());
 }

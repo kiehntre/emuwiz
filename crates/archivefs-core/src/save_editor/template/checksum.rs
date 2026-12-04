@@ -3,32 +3,55 @@
 //!
 //! A checksum is data like the rest of a template: where it is kept, which
 //! bytes it covers (with an optional gap counted as zero), one algorithm from
-//! a fixed catalogue, the byte order it is stored in, and an optional final
-//! complement. Nothing here runs code from a template.
+//! a fixed catalogue, the byte order it is stored in, and what is done to the
+//! result. It may be repeated for several save slots a fixed distance apart,
+//! and a slot may count only while it holds a marker (so an empty or deleted
+//! slot is left alone). Nothing here runs code from a template.
+//!
+//! The CRCs come from the `crc` crate's catalogue (CRC-16) and EmuWiz's own
+//! verified CRC-32; the sums are a few lines each. Finding where a checksum
+//! starts and ends uses running totals, as the MIT-licensed `delsum` tool's
+//! range search does: the sum of any range is the difference of two totals,
+//! so every start or end can be tried at once.
 //!
 //! A template's checksums are trusted for a save only while they match it:
-//! an edit recomputes them only when every one was right in the save as
-//! opened, and a save they do not match cannot be edited with the template
+//! an edit recomputes them only when every one in use was right in the save
+//! as opened, and a save they do not match cannot be edited with the template
 //! (the description, not the save, is then probably wrong).
 
-use super::{ByteOrder, TemplateError, refuse};
+use super::{ByteOrder, Marker, TemplateError, marker_bytes, refuse};
 use crate::identity_source::hashing::Crc32;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Checksums one template may describe.
 pub const MAX_CHECKSUMS: usize = 16;
+/// Save slots one checksum may be repeated for.
+pub const MAX_SLOTS: u32 = 64;
 /// The largest save [`find`] searches.
 pub const MAX_FIND_BYTES: usize = 512 * 1024;
 /// Candidates [`find`] returns at most.
 pub const MAX_FOUND: usize = 50;
+/// Changed places [`find`] tries per algorithm; more means the copies differ
+/// too much to search them all.
+const MAX_PLACES: usize = 4096;
+/// The shortest range a found checksum may cover.
+const MIN_COVERED: usize = 8;
+/// How far before a checksum a range counting it as zero may start.
+const ENCLOSING_WINDOW: usize = 64;
+
+const CRC16_CCITT: crc::Crc<u16> = crc::Crc::<u16>::new(&crc::CRC_16_IBM_3740);
+const CRC16_XMODEM: crc::Crc<u16> = crc::Crc::<u16>::new(&crc::CRC_16_XMODEM);
+const CRC16_ARC: crc::Crc<u16> = crc::Crc::<u16>::new(&crc::CRC_16_ARC);
 
 /// One checksum the game keeps in its save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateChecksum {
     pub name: String,
-    /// Where the checksum is kept, in bytes from the start of the file.
+    /// Where the checksum is kept, in bytes from the start of the file (in
+    /// the first slot, when repeated).
     pub at: u64,
     /// The bytes it covers: `start` up to, not including, `end`.
     pub start: u64,
@@ -43,6 +66,9 @@ pub struct TemplateChecksum {
     pub order: ByteOrder,
     #[serde(default, skip_serializing_if = "Finish::is_none")]
     pub finish: Finish,
+    /// The same checksum for several save slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,62 +78,81 @@ pub struct Span {
     pub end: u64,
 }
 
+/// Save slots a checksum is repeated for: slot `n` is the first moved on by
+/// `n` times `stride` bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repeat {
+    pub count: u32,
+    pub stride: u64,
+    /// Bytes (positioned in the first slot) a slot holds while it is in use;
+    /// a slot without them is neither checked nor written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Marker>,
+}
+
 /// The checksum algorithms games commonly use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Algorithm {
     /// 8-bit sum of the bytes.
     Sum8,
-    /// 16-bit sum of the bytes, starting from `start`.
-    Sum16 {
-        #[serde(default)]
-        start: u16,
-    },
+    /// 16-bit sum of the bytes.
+    Sum16,
     /// 16-bit sum of 16-bit words.
     Words16,
-    /// 32-bit sum of 32-bit words, starting from `start`.
-    Words32 {
-        #[serde(default)]
-        start: u32,
-    },
+    /// 32-bit sum of 32-bit words.
+    Words32,
     /// The 16-bit sum of 16-bit words in the upper half, their exclusive-or
     /// in the lower.
     AddXor32,
-    /// CRC-16/CCITT-FALSE (polynomial 0x1021, starting from 0xFFFF).
+    /// CRC-16/CCITT-FALSE (IBM-3740).
     Crc16Ccitt,
-    /// CRC-16/XMODEM (polynomial 0x1021, starting from 0).
+    /// CRC-16/XMODEM.
     Crc16Xmodem,
+    /// CRC-16/ARC.
+    Crc16Arc,
     /// The usual CRC-32 (zlib, PNG, ZIP).
     Crc32,
 }
 
 /// What is done to the result before it is stored.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Finish {
     #[default]
     None,
     /// Every bit flipped.
     Invert,
-    /// Subtracted from zero, so the bytes and the checksum add up to zero.
-    Negate,
+    /// Subtracted from this total, so the bytes and the checksum add up to
+    /// it (zero, or a value the game chose).
+    Total(u64),
 }
 
 impl Finish {
     fn is_none(&self) -> bool {
         *self == Finish::None
     }
+
+    fn apply(self, value: u64, mask: u64) -> u64 {
+        match self {
+            Self::None => value,
+            Self::Invert => !value & mask,
+            Self::Total(total) => total.wrapping_sub(value) & mask,
+        }
+    }
 }
 
 impl Algorithm {
-    pub const ALL: [Algorithm; 8] = [
+    pub const ALL: [Algorithm; 9] = [
         Algorithm::Sum8,
-        Algorithm::Sum16 { start: 0 },
+        Algorithm::Sum16,
         Algorithm::Words16,
-        Algorithm::Words32 { start: 0 },
+        Algorithm::Words32,
         Algorithm::AddXor32,
         Algorithm::Crc16Ccitt,
         Algorithm::Crc16Xmodem,
+        Algorithm::Crc16Arc,
         Algorithm::Crc32,
     ];
 
@@ -115,16 +160,18 @@ impl Algorithm {
     pub fn width(self) -> usize {
         match self {
             Self::Sum8 => 1,
-            Self::Sum16 { .. } | Self::Words16 | Self::Crc16Ccitt | Self::Crc16Xmodem => 2,
-            Self::Words32 { .. } | Self::AddXor32 | Self::Crc32 => 4,
+            Self::Sum16 | Self::Words16 | Self::Crc16Ccitt | Self::Crc16Xmodem | Self::Crc16Arc => {
+                2
+            }
+            Self::Words32 | Self::AddXor32 | Self::Crc32 => 4,
         }
     }
 
     /// Bytes per word it adds up (1 for byte sums and CRCs).
-    fn word(self) -> usize {
+    pub fn word(self) -> usize {
         match self {
             Self::Words16 | Self::AddXor32 => 2,
-            Self::Words32 { .. } => 4,
+            Self::Words32 => 4,
             _ => 1,
         }
     }
@@ -133,40 +180,32 @@ impl Algorithm {
         (1u64 << (8 * self.width())) - 1
     }
 
+    fn is_crc(self) -> bool {
+        matches!(
+            self,
+            Self::Crc16Ccitt | Self::Crc16Xmodem | Self::Crc16Arc | Self::Crc32
+        )
+    }
+
     /// The checksum of `bytes`, before any finish.
     pub fn of(self, bytes: &[u8], order: ByteOrder) -> u64 {
-        let word = |chunk: &[u8]| -> u64 {
-            let fold = |sum: u64, byte: &u8| sum << 8 | u64::from(*byte);
-            match order {
-                ByteOrder::Big => chunk.iter().fold(0, fold),
-                ByteOrder::Little => chunk.iter().rev().fold(0, fold),
-            }
-        };
         match self {
-            Self::Sum8 => bytes.iter().fold(0u64, |s, b| s + u64::from(*b)) & 0xFF,
-            Self::Sum16 { start } => {
-                bytes
-                    .iter()
-                    .fold(u64::from(start), |s, b| s + u64::from(*b))
-                    & 0xFFFF
-            }
-            Self::Words16 => bytes.chunks_exact(2).map(word).sum::<u64>() & 0xFFFF,
-            Self::Words32 { start } => {
-                bytes
-                    .chunks_exact(4)
-                    .map(word)
-                    .fold(u64::from(start), u64::wrapping_add)
-                    & 0xFFFF_FFFF
+            Self::Sum8 => bytes.iter().map(|b| u64::from(*b)).sum::<u64>() & 0xFF,
+            Self::Sum16 => bytes.iter().map(|b| u64::from(*b)).sum::<u64>() & 0xFFFF,
+            Self::Words16 => bytes.chunks_exact(2).map(|w| word(w, order)).sum::<u64>() & 0xFFFF,
+            Self::Words32 => {
+                bytes.chunks_exact(4).map(|w| word(w, order)).sum::<u64>() & 0xFFFF_FFFF
             }
             Self::AddXor32 => {
                 let (sum, mix) = bytes
                     .chunks_exact(2)
-                    .map(word)
+                    .map(|w| word(w, order))
                     .fold((0u64, 0u64), |(s, x), w| (s + w, x ^ w));
                 (sum & 0xFFFF) << 16 | mix
             }
-            Self::Crc16Ccitt => u64::from(crc16(0xFFFF, bytes)),
-            Self::Crc16Xmodem => u64::from(crc16(0, bytes)),
+            Self::Crc16Ccitt => u64::from(CRC16_CCITT.checksum(bytes)),
+            Self::Crc16Xmodem => u64::from(CRC16_XMODEM.checksum(bytes)),
+            Self::Crc16Arc => u64::from(CRC16_ARC.checksum(bytes)),
             Self::Crc32 => {
                 let mut crc = Crc32::new();
                 crc.update(bytes);
@@ -175,47 +214,27 @@ impl Algorithm {
         }
     }
 
-    fn describe(self) -> String {
+    pub fn describe(self) -> &'static str {
         match self {
-            Self::Sum8 => "8-bit sum of the bytes".into(),
-            Self::Sum16 { start: 0 } => "16-bit sum of the bytes".into(),
-            Self::Sum16 { start } => format!("16-bit sum of the bytes, starting from {start}"),
-            Self::Words16 => "16-bit sum of 2-byte words".into(),
-            Self::Words32 { start: 0 } => "32-bit sum of 4-byte words".into(),
-            Self::Words32 { start } => {
-                format!("32-bit sum of 4-byte words, starting from {start}")
-            }
-            Self::AddXor32 => "sum and exclusive-or of 2-byte words".into(),
-            Self::Crc16Ccitt => "CRC-16 (CCITT)".into(),
-            Self::Crc16Xmodem => "CRC-16 (XMODEM)".into(),
-            Self::Crc32 => "CRC-32".into(),
+            Self::Sum8 => "8-bit sum of the bytes",
+            Self::Sum16 => "16-bit sum of the bytes",
+            Self::Words16 => "16-bit sum of 2-byte words",
+            Self::Words32 => "32-bit sum of 4-byte words",
+            Self::AddXor32 => "sum and exclusive-or of 2-byte words",
+            Self::Crc16Ccitt => "CRC-16 (CCITT)",
+            Self::Crc16Xmodem => "CRC-16 (XMODEM)",
+            Self::Crc16Arc => "CRC-16 (ARC)",
+            Self::Crc32 => "CRC-32",
         }
     }
 }
 
-/// CRC-16 with polynomial 0x1021, most significant bit first, no final
-/// exclusive-or: CCITT-FALSE from 0xFFFF, XMODEM from 0.
-pub fn crc16(start: u16, bytes: &[u8]) -> u16 {
-    bytes.iter().fold(start, |mut crc, byte| {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                crc << 1 ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-        crc
-    })
-}
-
-impl Finish {
-    fn apply(self, value: u64, mask: u64) -> u64 {
-        match self {
-            Self::None => value,
-            Self::Invert => !value & mask,
-            Self::Negate => value.wrapping_neg() & mask,
-        }
+/// One word's value in the given order.
+fn word(chunk: &[u8], order: ByteOrder) -> u64 {
+    let fold = |sum: u64, byte: &u8| sum << 8 | u64::from(*byte);
+    match order {
+        ByteOrder::Big => chunk.iter().fold(0, fold),
+        ByteOrder::Little => chunk.iter().rev().fold(0, fold),
     }
 }
 
@@ -224,7 +243,7 @@ impl TemplateChecksum {
         self.algorithm.width()
     }
 
-    /// Where the stored checksum is.
+    /// Where the stored checksum is (in the first slot).
     pub fn place(&self) -> Range<usize> {
         let at = self.at as usize;
         at..at + self.width()
@@ -234,7 +253,7 @@ impl TemplateChecksum {
         self.start as usize..self.end as usize
     }
 
-    /// The value the game expects, from `save` as it is.
+    /// The value the game expects, from `save` as it is (first slot).
     pub fn expected(&self, save: &[u8]) -> u64 {
         let covered = self.covered();
         let mut bytes = save[covered.clone()].to_vec();
@@ -249,21 +268,16 @@ impl TemplateChecksum {
         self.finish.apply(value, self.algorithm.mask())
     }
 
-    /// The value stored in `save`.
+    /// The value stored in `save` (first slot).
     pub fn stored(&self, save: &[u8]) -> u64 {
-        let bytes = &save[self.place()];
-        let fold = |sum: u64, byte: &u8| sum << 8 | u64::from(*byte);
-        match self.order {
-            ByteOrder::Big => bytes.iter().fold(0, fold),
-            ByteOrder::Little => bytes.iter().rev().fold(0, fold),
-        }
+        word(&save[self.place()], self.order)
     }
 
     pub fn ok(&self, save: &[u8]) -> bool {
         self.stored(save) == self.expected(save)
     }
 
-    /// Stores the expected value in `save`.
+    /// Stores the expected value in `save` (first slot).
     pub fn put(&self, save: &mut [u8]) {
         let value = self.expected(save);
         let width = self.width();
@@ -277,6 +291,67 @@ impl TemplateChecksum {
         }
     }
 
+    /// Slot `index` as a checksum of its own (not repeated).
+    fn slot(&self, index: u32) -> TemplateChecksum {
+        let Some(repeat) = &self.repeat else {
+            return self.clone();
+        };
+        let by = u64::from(index) * repeat.stride;
+        TemplateChecksum {
+            name: format!("{}, slot {}", self.name.trim(), index + 1),
+            at: self.at + by,
+            start: self.start + by,
+            end: self.end + by,
+            gap: self.gap.map(|gap| Span {
+                start: gap.start + by,
+                end: gap.end + by,
+            }),
+            repeat: None,
+            ..self.clone()
+        }
+    }
+
+    /// Every slot, in use or not.
+    pub fn slots(&self) -> Vec<TemplateChecksum> {
+        let count = self.repeat.as_ref().map_or(1, |repeat| repeat.count);
+        (0..count).map(|index| self.slot(index)).collect()
+    }
+
+    /// The slots in use in `save`: all of them, or those holding the marker.
+    pub fn in_use(&self, save: &[u8]) -> Vec<TemplateChecksum> {
+        let marker = self
+            .repeat
+            .as_ref()
+            .and_then(|repeat| repeat.marker.as_ref())
+            .and_then(|marker| Some((marker.at, marker_bytes(marker).ok()?)));
+        let stride = self.repeat.as_ref().map_or(0, |repeat| repeat.stride);
+        (0..self.repeat.as_ref().map_or(1, |repeat| repeat.count))
+            .filter(|index| {
+                marker.as_ref().is_none_or(|(at, bytes)| {
+                    let at = (at + u64::from(*index) * stride) as usize;
+                    save.get(at..at + bytes.len()) == Some(bytes.as_slice())
+                })
+            })
+            .map(|index| self.slot(index))
+            .collect()
+    }
+
+    /// In words, for people who do not read offsets.
+    pub fn summary(&self) -> String {
+        match &self.repeat {
+            Some(repeat) => format!(
+                "A {} for each of {} save slots",
+                self.algorithm.describe(),
+                repeat.count
+            ),
+            None => format!(
+                "A {} over {} bytes",
+                self.algorithm.describe(),
+                self.end.saturating_sub(self.start)
+            ),
+        }
+    }
+
     /// In words, without hexadecimal.
     pub fn describe(&self) -> String {
         let order = match (self.width(), self.order) {
@@ -285,9 +360,10 @@ impl TemplateChecksum {
             (_, ByteOrder::Big) => ", stored highest byte first",
         };
         let finish = match self.finish {
-            Finish::None => "",
-            Finish::Invert => ", inverted",
-            Finish::Negate => ", subtracted from zero",
+            Finish::None => String::new(),
+            Finish::Invert => ", inverted".into(),
+            Finish::Total(0) => ", subtracted from zero".into(),
+            Finish::Total(total) => format!(", subtracted from {total}"),
         };
         let gap = match self.gap {
             Some(gap) if gap.start <= self.at && self.at < gap.end => {
@@ -296,8 +372,21 @@ impl TemplateChecksum {
             Some(gap) => format!(" (counting bytes {} to {} as zero)", gap.start, gap.end - 1),
             None => String::new(),
         };
+        let repeat = match &self.repeat {
+            None => String::new(),
+            Some(repeat) => format!(
+                "; repeated for {} save slots, each {} bytes after the last{}",
+                repeat.count,
+                repeat.stride,
+                if repeat.marker.is_some() {
+                    ", a slot counting only while it holds its marker"
+                } else {
+                    ""
+                }
+            ),
+        };
         format!(
-            "Position {}: {}, covering bytes {} to {}{gap}{order}{finish}",
+            "Position {}: {}, covering bytes {} to {}{gap}{order}{finish}{repeat}",
             self.at,
             self.algorithm.describe(),
             self.start,
@@ -305,12 +394,43 @@ impl TemplateChecksum {
         )
     }
 
-    /// Whether it fits a save of `size` bytes on its own.
+    /// Whether it fits a save of `size` bytes, in every slot.
     pub fn check(&self, size: u64) -> Result<(), TemplateError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > super::MAX_TEXT_CHARS {
             return refuse("a checksum needs a short name");
         }
+        if let Some(repeat) = &self.repeat {
+            if !(2..=MAX_SLOTS).contains(&repeat.count) || repeat.stride == 0 {
+                return refuse(format!(
+                    "checksum “{name}” must repeat for 2 to {MAX_SLOTS} slots, a whole number \
+                     of bytes apart"
+                ));
+            }
+            let span = self.end.max(self.at + self.width() as u64) - self.start.min(self.at);
+            if repeat.stride < span {
+                return refuse(format!(
+                    "the slots of checksum “{name}” would overlap: they must be at least {span} \
+                     bytes apart"
+                ));
+            }
+            if let Some(marker) = &repeat.marker {
+                let bytes = marker_bytes(marker)?;
+                let last = u64::from(repeat.count - 1) * repeat.stride;
+                if (marker.at + last).saturating_add(bytes.len() as u64) > size {
+                    return refuse(format!(
+                        "the slot marker of checksum “{name}” lies past the end of the save"
+                    ));
+                }
+            }
+        }
+        for slot in self.slots() {
+            slot.check_one(name, size)?;
+        }
+        Ok(())
+    }
+
+    fn check_one(&self, name: &str, size: u64) -> Result<(), TemplateError> {
         let width = self.width() as u64;
         if self.at.saturating_add(width) > size {
             return refuse(format!(
@@ -354,119 +474,108 @@ impl TemplateChecksum {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundChecksum {
     pub checksum: TemplateChecksum,
-    /// Matches every copy, but by its size could match by chance: add a copy.
+    /// Matches every copy, but is short enough to match by chance: add a
+    /// copy.
     pub weak: bool,
+    /// Another, different rule fits the same place in every copy too: these
+    /// copies cannot tell which is right, so neither is offered for use.
+    pub ambiguous: bool,
+    /// Where the covered range starts (or ends) cannot be told exactly: the
+    /// bytes between these positions are blank in every copy. The widest
+    /// range is used.
+    pub uncertain: Option<Span>,
+    /// Plain-language remarks (a slot left out, and why).
+    pub notes: Vec<String>,
 }
 
-/// One copy's running totals for one algorithm and byte order, so the value
-/// over any word-aligned range is found without adding it up again.
+/// What [`find`] found, and what it could not settle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Findings {
+    pub found: Vec<FoundChecksum>,
+    /// Limits met while searching, in plain language.
+    pub limits: Vec<String>,
+}
+
+/// Running totals of one copy's words, so the sum (and exclusive-or) of any
+/// word-aligned range is a difference of two entries.
 struct Totals {
-    /// Sums of the words before each word boundary (bytes for byte sums).
+    word: usize,
     sum: Vec<u64>,
-    /// Exclusive-or of the words before each boundary (sum and xor only).
     mix: Vec<u64>,
-    /// CRC of the bytes before each position (CRCs only).
-    crc: Vec<u64>,
 }
 
 impl Totals {
-    fn new(copy: &[u8], algorithm: Algorithm, order: ByteOrder) -> Self {
+    fn new(copy: &[u8], word_size: usize, order: ByteOrder) -> Self {
         let mut totals = Totals {
-            sum: vec![0],
-            mix: vec![0],
-            crc: Vec::new(),
+            word: word_size,
+            sum: Vec::with_capacity(copy.len() / word_size + 1),
+            mix: Vec::with_capacity(copy.len() / word_size + 1),
         };
-        match algorithm {
-            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem => {
-                let mut crc = if algorithm == Algorithm::Crc16Ccitt {
-                    0xFFFF
-                } else {
-                    0
-                };
-                totals.crc.push(u64::from(crc));
-                for byte in copy {
-                    crc = crc16(crc, std::slice::from_ref(byte));
-                    totals.crc.push(u64::from(crc));
-                }
-            }
-            Algorithm::Crc32 => {
-                let mut crc = Crc32::new();
-                totals.crc.push(u64::from(crc.clone().finish()));
-                for byte in copy {
-                    crc.update(std::slice::from_ref(byte));
-                    totals.crc.push(u64::from(crc.clone().finish()));
-                }
-            }
-            _ => {
-                let word = algorithm.word();
-                for chunk in copy.chunks_exact(word) {
-                    let value = Algorithm::Words32 { start: 0 }.of_word(chunk, order);
-                    totals
-                        .sum
-                        .push(totals.sum.last().unwrap().wrapping_add(value));
-                    totals.mix.push(totals.mix.last().unwrap() ^ value);
-                }
-            }
+        totals.sum.push(0);
+        totals.mix.push(0);
+        for chunk in copy.chunks_exact(word_size) {
+            let value = word(chunk, order);
+            totals.sum.push(totals.sum.last().unwrap() + value);
+            totals.mix.push(totals.mix.last().unwrap() ^ value);
         }
         totals
     }
 
-    /// The checksum of `range` before any finish, with `zero` counted as
-    /// zero (word-aligned; sums only), or `None` where it is not cheap.
+    fn sum(&self, range: &Range<usize>) -> u64 {
+        self.sum[range.end / self.word] - self.sum[range.start / self.word]
+    }
+
+    fn mix(&self, range: &Range<usize>) -> u64 {
+        self.mix[range.end / self.word] ^ self.mix[range.start / self.word]
+    }
+
+    /// The algorithm's value over `covered` with `zero` counted as zero.
     fn value(
         &self,
         algorithm: Algorithm,
-        range: Range<usize>,
-        zero: Option<Range<usize>>,
-    ) -> Option<u64> {
-        let word = algorithm.word();
-        let sum = |r: &Range<usize>| self.sum[r.end / word].wrapping_sub(self.sum[r.start / word]);
-        let mix = |r: &Range<usize>| self.mix[r.end / word] ^ self.mix[r.start / word];
-        let mask = algorithm.mask();
+        covered: &Range<usize>,
+        zero: Option<&Range<usize>>,
+    ) -> u64 {
+        let mut sum = self.sum(covered);
+        let mut mix = self.mix(covered);
+        if let Some(zero) = zero {
+            sum -= self.sum(zero);
+            mix ^= self.mix(zero);
+        }
         match algorithm {
-            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem | Algorithm::Crc32 => {
-                (range.start == 0 && zero.is_none()).then(|| self.crc[range.end])
-            }
-            Algorithm::AddXor32 => {
-                let (mut s, mut x) = (sum(&range), mix(&range));
-                if let Some(z) = &zero {
-                    s = s.wrapping_sub(sum(z));
-                    x ^= mix(z);
-                }
-                Some((s & 0xFFFF) << 16 | x)
-            }
-            _ => {
-                let mut s = sum(&range);
-                if let Some(z) = &zero {
-                    s = s.wrapping_sub(sum(z));
-                }
-                let start = match algorithm {
-                    Algorithm::Sum16 { start } => u64::from(start),
-                    Algorithm::Words32 { start } => u64::from(start),
-                    _ => 0,
-                };
-                Some(s.wrapping_add(start) & mask)
-            }
+            Algorithm::AddXor32 => (sum & 0xFFFF) << 16 | mix,
+            _ => sum & algorithm.mask(),
         }
     }
 }
 
-impl Algorithm {
-    /// One word's value in the given order (any width up to 8 bytes).
-    fn of_word(self, chunk: &[u8], order: ByteOrder) -> u64 {
-        let fold = |sum: u64, byte: &u8| sum << 8 | u64::from(*byte);
-        match order {
-            ByteOrder::Big => chunk.iter().fold(0, fold),
-            ByteOrder::Little => chunk.iter().rev().fold(0, fold),
-        }
-    }
+/// One way a checksum at a place may cover the save.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Form {
+    /// The range just before it.
+    Before,
+    /// The range just after it.
+    After,
+    /// A range around it, counting itself as zero.
+    Around,
 }
 
-/// Looks for a checksum in copies of one save (all the same size): a place
-/// whose stored value is the checksum of the rest of the save (counted with
-/// itself as zero), of everything before it, or of everything after it, in
-/// every copy, and whose stored value is not the same in all of them.
-pub fn find(copies: &[&[u8]]) -> Result<Vec<FoundChecksum>, String> {
+/// Looks for checksums in copies of one save (all the same size, made at
+/// different moments).
+///
+/// A checksum is a place whose stored value changes between the copies and
+/// is, in every copy, one catalogue algorithm (with no finish, inverted, or
+/// subtracted from zero) over a range of the save: the range just before or
+/// just after it, or one around it counting itself as zero. Ranges may start
+/// and end anywhere, so a checksum per save slot is found as well as one for
+/// the whole file; checksums found at regular distances become one rule
+/// repeated for every slot, with a marker if some slots are evidently not in
+/// use. CRCs are tried over everything before or after a place only.
+///
+/// Nothing is guessed: two different rules fitting the same place are both
+/// marked ambiguous, a range whose edge lies somewhere in blank bytes says
+/// so, and short checksums are marked weak.
+pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
     let Some(first) = copies.first() else {
         return Err("add copies of the save first".into());
     };
@@ -483,104 +592,719 @@ pub fn find(copies: &[&[u8]]) -> Result<Vec<FoundChecksum>, String> {
             MAX_FIND_BYTES / 1024
         ));
     }
-    // Places whose bytes differ between copies: a stored checksum changes
-    // when the save does, and a blank area would "match" any blank sum.
-    let changes = |place: Range<usize>| {
-        copies
-            .iter()
-            .any(|copy| copy[place.clone()] != first[place.clone()])
-    };
+    let mut findings = Findings::default();
     let mut found = Vec::new();
     for algorithm in Algorithm::ALL {
-        let width = algorithm.width();
-        let word = algorithm.word();
-        if width > size {
-            continue;
-        }
-        let crc = matches!(
-            algorithm,
-            Algorithm::Crc16Ccitt | Algorithm::Crc16Xmodem | Algorithm::Crc32
-        );
         for order in [ByteOrder::Little, ByteOrder::Big] {
-            if width == 1 && order == ByteOrder::Big {
+            if algorithm.width() == 1 && order == ByteOrder::Big {
                 continue;
             }
-            let totals: Vec<Totals> = copies
-                .iter()
-                .map(|copy| Totals::new(copy, algorithm, order))
-                .collect();
-            for at in (0..=size - width).step_by(word) {
-                let place = at..at + width;
-                if !changes(place.clone()) {
-                    continue;
+            let places = changed_places(copies, algorithm.width(), algorithm.word());
+            if places.len() > MAX_PLACES {
+                let limit = "The copies differ in too many places to search every one for a \
+                             checksum: add copies made closer together (one small change apart)."
+                    .to_string();
+                if !findings.limits.contains(&limit) {
+                    findings.limits.push(limit);
                 }
-                let after = at + width;
-                // (covered, counted as zero)
-                let mut layouts: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::new();
-                if !crc && size % word == 0 {
-                    layouts.push((0..size, Some(place.clone())));
-                }
-                if at > 0 {
-                    layouts.push((0..at, None));
-                }
-                if after < size && (size - after) % word == 0 && (!crc || at < 256) {
-                    layouts.push((after..size, None));
-                }
-                for (covered, zero) in layouts {
-                    for finish in [Finish::None, Finish::Invert, Finish::Negate] {
-                        let checksum = TemplateChecksum {
-                            name: "Checksum".into(),
-                            at: at as u64,
-                            start: covered.start as u64,
-                            end: covered.end as u64,
-                            gap: zero.as_ref().map(|z| Span {
-                                start: z.start as u64,
-                                end: z.end as u64,
-                            }),
-                            algorithm,
-                            order,
-                            finish,
-                        };
-                        let agrees = copies.iter().zip(&totals).all(|(copy, totals)| {
-                            let value = match totals.value(algorithm, covered.clone(), zero.clone())
-                            {
-                                Some(value) => value,
-                                // Not cheap (a CRC of what follows): exact.
-                                None => algorithm.of(&copy[covered.clone()], order),
-                            };
-                            finish.apply(value, algorithm.mask()) == checksum.stored(copy)
-                        });
-                        // Confirmed the slow, exact way before it is offered.
-                        if agrees
-                            && checksum.check(size as u64).is_ok()
-                            && copies.iter().all(|copy| checksum.ok(copy))
-                        {
-                            found.push(FoundChecksum {
-                                weak: width == 1 && copies.len() < 3,
-                                checksum,
-                            });
-                            if found.len() >= 4 * MAX_FOUND {
-                                return Ok(rank(found));
-                            }
-                        }
-                    }
-                }
+            }
+            let places = &places[..places.len().min(MAX_PLACES)];
+            if algorithm.is_crc() {
+                found.extend(find_crc(copies, algorithm, order, places));
+            } else {
+                found.extend(find_sum(copies, algorithm, order, places));
             }
         }
     }
-    Ok(rank(found))
-}
-
-/// Widest (least likely by chance) first, then by position.
-fn rank(mut found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
+    let found = mark_ambiguous(copies, found);
+    let mut found = repeated(copies, found);
     found.sort_by_key(|f| {
         (
+            f.ambiguous,
             f.weak,
+            std::cmp::Reverse(f.checksum.repeat.as_ref().map_or(1, |r| r.count)),
             std::cmp::Reverse(f.checksum.width()),
             f.checksum.at,
             f.checksum.start,
         )
     });
     found.truncate(MAX_FOUND);
-    found
+    if found.iter().any(|f| f.ambiguous) {
+        findings.limits.push(
+            "Some places fit more than one checksum rule in every copy. EmuWiz does not pick one: \
+             add another copy, made after a different change, to tell them apart."
+                .into(),
+        );
+    }
+    findings.found = found;
+    Ok(findings)
+}
+
+/// Word-aligned places whose bytes differ between the copies.
+fn changed_places(copies: &[&[u8]], width: usize, step: usize) -> Vec<usize> {
+    let first = copies[0];
+    (0..=first.len().saturating_sub(width))
+        .step_by(step)
+        .filter(|&at| {
+            copies[1..]
+                .iter()
+                .any(|copy| copy[at..at + width] != first[at..at + width])
+        })
+        .collect()
+}
+
+fn found(checksum: TemplateChecksum, weak: bool, uncertain: Option<Span>) -> FoundChecksum {
+    FoundChecksum {
+        checksum,
+        weak,
+        ambiguous: false,
+        uncertain,
+        notes: Vec::new(),
+    }
+}
+
+fn shape(
+    algorithm: Algorithm,
+    order: ByteOrder,
+    finish: Finish,
+    at: usize,
+    covered: Range<usize>,
+    zero: Option<Range<usize>>,
+) -> TemplateChecksum {
+    TemplateChecksum {
+        name: "Checksum".into(),
+        at: at as u64,
+        start: covered.start as u64,
+        end: covered.end as u64,
+        gap: zero.map(|zero| Span {
+            start: zero.start as u64,
+            end: zero.end as u64,
+        }),
+        algorithm,
+        order,
+        finish,
+        repeat: None,
+    }
+}
+
+/// Sums: every start (or end) at once, through running totals.
+fn find_sum(
+    copies: &[&[u8]],
+    algorithm: Algorithm,
+    order: ByteOrder,
+    places: &[usize],
+) -> Vec<FoundChecksum> {
+    let size = copies[0].len();
+    let word_size = algorithm.word();
+    let width = algorithm.width();
+    let mask = algorithm.mask();
+    let totals: Vec<Totals> = copies
+        .iter()
+        .map(|copy| Totals::new(copy, word_size, order))
+        .collect();
+    let end = size - size % word_size;
+    // The sum part the lookups match on.
+    let part_mask = if algorithm == Algorithm::AddXor32 {
+        0xFFFF
+    } else {
+        mask
+    };
+    let mut by_total: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, total) in totals[0].sum.iter().enumerate() {
+        by_total
+            .entry(total & part_mask)
+            .or_default()
+            .push(index * word_size);
+    }
+    let finishes: &[Finish] = if algorithm == Algorithm::AddXor32 {
+        &[Finish::None]
+    } else {
+        &[Finish::None, Finish::Invert, Finish::Total(0)]
+    };
+    // A free start or end needs a check wide enough not to match by chance.
+    let free_ranges = width >= 2;
+    let agrees =
+        |checksum: &TemplateChecksum, covered: &Range<usize>, zero: Option<&Range<usize>>| {
+            copies.iter().zip(&totals).all(|(copy, totals)| {
+                let value = totals.value(algorithm, covered, zero);
+                checksum.finish.apply(value, mask) == checksum.stored(copy)
+            })
+        };
+    let mut out = Vec::new();
+    for &at in places {
+        let place = at..at + width;
+        let stored = word(&copies[0][place.clone()], order);
+        for &finish in finishes {
+            // The raw sum part copy 0 needs.
+            let raw = match finish {
+                Finish::None => stored,
+                Finish::Invert => !stored & mask,
+                Finish::Total(total) => total.wrapping_sub(stored) & mask,
+            };
+            let target = if algorithm == Algorithm::AddXor32 {
+                raw >> 16
+            } else {
+                raw
+            };
+            let lookup = |key: u64| {
+                by_total
+                    .get(&(key & part_mask))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut tried: Vec<(
+                Form,
+                Vec<usize>,
+                Box<dyn Fn(usize) -> (Range<usize>, Option<Range<usize>>)>,
+            )> = Vec::new();
+            // Before: [s, at).
+            if at % word_size == 0 && at >= MIN_COVERED {
+                let starts: Vec<usize> = if free_ranges {
+                    lookup(totals[0].sum[at / word_size].wrapping_sub(target))
+                        .into_iter()
+                        .filter(|&s| s + MIN_COVERED <= at)
+                        .collect()
+                } else {
+                    vec![0]
+                };
+                tried.push((Form::Before, starts, Box::new(move |s| (s..at, None))));
+            }
+            // After: [at + width, e).
+            let after = at + width;
+            if after % word_size == 0 && after + MIN_COVERED <= end {
+                let ends: Vec<usize> = if free_ranges {
+                    lookup(totals[0].sum[after / word_size].wrapping_add(target))
+                        .into_iter()
+                        .filter(|&e| e >= after + MIN_COVERED)
+                        .collect()
+                } else {
+                    vec![end]
+                };
+                tried.push((Form::After, ends, Box::new(move |e| (after..e, None))));
+            }
+            // Around, counting itself as zero: [s, e) with s close before.
+            if at % word_size == 0 && after % word_size == 0 {
+                let own = totals[0].sum(&place);
+                let mut pairs = Vec::new();
+                let starts: Vec<usize> = if free_ranges {
+                    let lowest = at.saturating_sub(ENCLOSING_WINDOW);
+                    (lowest - lowest % word_size..at)
+                        .step_by(word_size)
+                        .collect()
+                } else {
+                    vec![0]
+                };
+                for s in starts {
+                    let base = totals[0].sum[s / word_size].wrapping_add(own);
+                    let ends: Vec<usize> = if free_ranges {
+                        lookup(base.wrapping_add(target))
+                    } else {
+                        vec![end]
+                    };
+                    // Strictly around: starting at or ending just after
+                    // itself is the before or after form again.
+                    for e in ends {
+                        if s < at && e > after && e - s >= MIN_COVERED + width {
+                            pairs.push(s * (end + 1) + e);
+                        }
+                    }
+                }
+                let stride = end + 1;
+                tried.push((
+                    Form::Around,
+                    pairs,
+                    Box::new(move |pair| {
+                        let (s, e) = (pair / stride, pair % stride);
+                        (s..e, Some(at..after))
+                    }),
+                ));
+            }
+            for (form, keys, range_of) in tried {
+                let mut hits: Vec<(Range<usize>, Option<Range<usize>>)> = keys
+                    .into_iter()
+                    .map(|key| range_of(key))
+                    .filter(|(covered, zero)| {
+                        let checksum =
+                            shape(algorithm, order, finish, at, covered.clone(), zero.clone());
+                        checksum.check(size as u64).is_ok()
+                            && agrees(&checksum, covered, zero.as_ref())
+                    })
+                    .collect();
+                hits.sort_by_key(|(covered, _)| (covered.start, covered.end));
+                for group in blank_runs(&totals, form, hits) {
+                    let (covered, zero, uncertain) = group;
+                    // A range holding a single word of data is a copied
+                    // value, not a checksum.
+                    if !holds_data(copies[0], &covered, zero.as_ref(), word_size, &uncertain) {
+                        continue;
+                    }
+                    let checksum = shape(algorithm, order, finish, at, covered, zero);
+                    if copies.iter().all(|copy| checksum.ok(copy)) {
+                        out.push(found(checksum, width == 1 && copies.len() < 3, uncertain));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Hits whose free edge differs only across bytes blank in every copy
+/// describe the same checksum: one candidate each, widest range, with the
+/// span its edge could lie in.
+fn blank_runs(
+    totals: &[Totals],
+    form: Form,
+    hits: Vec<(Range<usize>, Option<Range<usize>>)>,
+) -> Vec<(Range<usize>, Option<Range<usize>>, Option<Span>)> {
+    let edge = |covered: &Range<usize>| match form {
+        Form::Before => covered.start,
+        Form::After | Form::Around => covered.end,
+    };
+    let blank_between = |a: usize, b: usize| {
+        let (a, b) = (a.min(b), a.max(b));
+        totals.iter().all(|t| t.sum(&(a..b)) == 0)
+    };
+    let mut groups: Vec<Vec<(Range<usize>, Option<Range<usize>>)>> = Vec::new();
+    for hit in hits {
+        match groups.last_mut() {
+            Some(group)
+                if {
+                    let last = &group.last().unwrap().0;
+                    // Same fixed edge, free edge across blank bytes only.
+                    let fixed_same = match form {
+                        Form::Before => last.end == hit.0.end,
+                        Form::After => last.start == hit.0.start,
+                        Form::Around => last.start == hit.0.start,
+                    };
+                    fixed_same && blank_between(edge(last), edge(&hit.0))
+                } =>
+            {
+                group.push(hit)
+            }
+            _ => groups.push(vec![hit]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let edges: Vec<usize> = group.iter().map(|(c, _)| edge(c)).collect();
+            let (lo, hi) = (*edges.iter().min().unwrap(), *edges.iter().max().unwrap());
+            let widest = match form {
+                Form::Before => group.iter().min_by_key(|(c, _)| c.start),
+                Form::After | Form::Around => group.iter().max_by_key(|(c, _)| c.end),
+            }
+            .unwrap()
+            .clone();
+            let uncertain = (lo != hi).then_some(Span {
+                start: lo as u64,
+                end: hi as u64,
+            });
+            (widest.0, widest.1, uncertain)
+        })
+        .collect()
+}
+
+/// Whether the narrowest range a candidate could have holds more than one
+/// word of non-blank data in the first copy.
+fn holds_data(
+    copy: &[u8],
+    covered: &Range<usize>,
+    zero: Option<&Range<usize>>,
+    word_size: usize,
+    uncertain: &Option<Span>,
+) -> bool {
+    let mut narrow = covered.clone();
+    if let Some(span) = uncertain {
+        // The widest range was kept; the narrowest ends at the other edge.
+        if narrow.start == span.start as usize {
+            narrow.start = span.end as usize;
+        } else {
+            narrow.end = span.start as usize;
+        }
+    }
+    let data = (narrow.start..narrow.end)
+        .step_by(word_size)
+        .filter(|&i| zero.is_none_or(|z| !z.contains(&i)))
+        .filter(|&i| {
+            copy[i..(i + word_size).min(copy.len())]
+                .iter()
+                .any(|b| *b != 0)
+        })
+        .take(2)
+        .count();
+    data >= 2
+}
+
+/// CRCs over everything before a place (through running CRCs), or
+/// everything after it.
+fn find_crc(
+    copies: &[&[u8]],
+    algorithm: Algorithm,
+    order: ByteOrder,
+    places: &[usize],
+) -> Vec<FoundChecksum> {
+    let size = copies[0].len();
+    let width = algorithm.width();
+    let mut out = Vec::new();
+    // Running CRC of the first copy, before each position.
+    let running: Vec<u64> = match algorithm {
+        Algorithm::Crc32 => {
+            let mut crc = Crc32::new();
+            let mut all = vec![u64::from(crc.clone().finish())];
+            for byte in copies[0] {
+                crc.update(std::slice::from_ref(byte));
+                all.push(u64::from(crc.clone().finish()));
+            }
+            all
+        }
+        _ => {
+            let crc = match algorithm {
+                Algorithm::Crc16Ccitt => &CRC16_CCITT,
+                Algorithm::Crc16Xmodem => &CRC16_XMODEM,
+                _ => &CRC16_ARC,
+            };
+            let mut digest = crc.digest();
+            let mut all = vec![u64::from(digest.clone().finalize())];
+            for byte in copies[0] {
+                digest.update(std::slice::from_ref(byte));
+                all.push(u64::from(digest.clone().finalize()));
+            }
+            all
+        }
+    };
+    // Exact CRCs of what follows are costly: only for the first places.
+    let mut after_tries = 512usize;
+    for &at in places {
+        for finish in [Finish::None, Finish::Invert] {
+            let stored = word(&copies[0][at..at + width], order);
+            let mut layouts = Vec::new();
+            if at >= MIN_COVERED && finish.apply(running[at], algorithm.mask()) == stored {
+                layouts.push(0..at);
+            }
+            if at + width + MIN_COVERED <= size && after_tries > 0 {
+                after_tries -= 1;
+                layouts.push(at + width..size);
+            }
+            for covered in layouts {
+                let checksum = shape(algorithm, order, finish, at, covered, None);
+                if copies.iter().all(|copy| checksum.ok(copy)) {
+                    out.push(found(checksum, false, None));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Keeps one of each set of candidates that differ only by bytes blank in
+/// every copy (they describe the same checksum), and marks places that more
+/// than one truly different rule fits.
+fn mark_ambiguous(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
+    let counts = |c: &TemplateChecksum, i: usize| {
+        (c.start as usize..c.end as usize).contains(&i)
+            && c.gap
+                .is_none_or(|g| !(g.start as usize..g.end as usize).contains(&i))
+    };
+    let same = |a: &TemplateChecksum, b: &TemplateChecksum| {
+        a.algorithm == b.algorithm
+            && a.order == b.order
+            && a.finish == b.finish
+            && !a.algorithm.is_crc()
+            && {
+                let from = a.start.min(b.start) as usize;
+                let to = a.end.max(b.end) as usize;
+                (from..to)
+                    .all(|i| counts(a, i) == counts(b, i) || copies.iter().all(|copy| copy[i] == 0))
+            }
+    };
+    let mut kept: Vec<FoundChecksum> = Vec::new();
+    // Plain ranges before ranges counting themselves as zero.
+    let mut found = found;
+    found.sort_by_key(|f| f.checksum.gap.is_some());
+    for f in found {
+        if let Some(twin) = kept.iter_mut().find(|k| {
+            k.checksum.at == f.checksum.at
+                && k.checksum.width() == f.checksum.width()
+                && (k.checksum == f.checksum || same(&k.checksum, &f.checksum))
+        }) {
+            // The edge is uncertain if either says so.
+            twin.uncertain = twin.uncertain.or(f.uncertain).or_else(|| {
+                (twin.checksum != f.checksum).then_some(Span {
+                    start: twin.checksum.start.min(f.checksum.start),
+                    end: twin.checksum.end.max(f.checksum.end),
+                })
+            });
+            continue;
+        }
+        kept.push(f);
+    }
+    let mut by_place: HashMap<(u64, usize), usize> = HashMap::new();
+    for f in &kept {
+        *by_place
+            .entry((f.checksum.at, f.checksum.width()))
+            .or_default() += 1;
+    }
+    for f in &mut kept {
+        if by_place[&(f.checksum.at, f.checksum.width())] > 1 {
+            f.ambiguous = true;
+        }
+    }
+    kept
+}
+
+/// Checksums of the same kind found at regular distances become one rule
+/// repeated for every slot that has it; slots that do not match in some copy
+/// are covered only when a marker tells used slots from the rest.
+fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
+    let size = copies[0].len() as u64;
+    // Same rule relative to its place.
+    type Key = (Algorithm, ByteOrder, Finish, i64, i64, Option<(i64, i64)>);
+    let key = |c: &TemplateChecksum| -> Key {
+        let rel = |v: u64| v as i64 - c.at as i64;
+        (
+            c.algorithm,
+            c.order,
+            c.finish,
+            rel(c.start),
+            rel(c.end),
+            c.gap.map(|g| (rel(g.start), rel(g.end))),
+        )
+    };
+    let mut groups: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (index, f) in found.iter().enumerate() {
+        if !f.ambiguous && !f.weak && f.uncertain.is_none() {
+            groups.entry(key(&f.checksum)).or_default().push(index);
+        }
+    }
+    let mut used = vec![false; found.len()];
+    let mut out = Vec::new();
+    let mut groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() >= 2).collect();
+    groups.sort();
+    for mut members in groups {
+        members.sort_by_key(|&i| found[i].checksum.at);
+        let ats: Vec<u64> = members.iter().map(|&i| found[i].checksum.at).collect();
+        // The longest run at one distance.
+        let mut best: Option<(u64, u64, u32)> = None;
+        for (a, &first) in ats.iter().enumerate() {
+            for &second in &ats[a + 1..] {
+                let stride = second - first;
+                let mut count = 1u32;
+                while ats.contains(&(first + u64::from(count) * stride)) {
+                    count += 1;
+                }
+                if best.is_none_or(|(_, _, c)| count > c) {
+                    best = Some((first, stride, count));
+                }
+            }
+        }
+        let Some((first, stride, _)) = best else {
+            continue;
+        };
+        let base = found[members[ats.iter().position(|&a| a == first).unwrap()]]
+            .checksum
+            .clone();
+        let span = base.end.max(base.at + base.width() as u64) - base.start.min(base.at);
+        if stride < span {
+            continue;
+        }
+        // Slots back to the first that fits the file, forward to the last.
+        let fits = |offset: i64| {
+            let low = base.start.min(base.at) as i64 + offset;
+            let high = base.end.max(base.at + base.width() as u64) as i64 + offset;
+            low >= 0 && high as u64 <= size
+        };
+        let mut lead = 0i64;
+        while lead < i64::from(MAX_SLOTS) && fits(-(lead + 1) * stride as i64) {
+            lead += 1;
+        }
+        let mut total = 0i64;
+        while lead + total < i64::from(MAX_SLOTS) && fits((total - lead) * stride as i64) {
+            total += 1;
+        }
+        let start = base.at as i64 - lead * stride as i64;
+        let slot_at = |index: i64| (start + index * stride as i64) as u64;
+        let shifted = |index: i64| {
+            let by = slot_at(index) as i64 - base.at as i64;
+            let move_by = |v: u64| (v as i64 + by) as u64;
+            TemplateChecksum {
+                at: move_by(base.at),
+                start: move_by(base.start),
+                end: move_by(base.end),
+                gap: base.gap.map(|g| Span {
+                    start: move_by(g.start),
+                    end: move_by(g.end),
+                }),
+                ..base.clone()
+            }
+        };
+        // Which slots match in which copies.
+        let matches: Vec<Vec<bool>> = (0..total)
+            .map(|index| {
+                let slot = shifted(index);
+                copies.iter().map(|copy| slot.ok(copy)).collect()
+            })
+            .collect();
+        let all = |index: usize| matches[index].iter().all(|m| *m);
+        // A slot whose bytes are all zero in every copy: nothing shows
+        // whether it is a slot at all.
+        let blank = |index: usize| {
+            let slot = shifted(index as i64);
+            let span = slot.start.min(slot.at) as usize
+                ..slot.end.max(slot.at + slot.width() as u64) as usize;
+            copies
+                .iter()
+                .all(|copy| copy[span.clone()].iter().all(|b| *b == 0))
+        };
+        // The run of slots that match everywhere, around the found ones.
+        let found_first = ((first as i64 - start) / stride as i64) as usize;
+        let mut low = found_first;
+        while low > 0 && all(low - 1) && !blank(low - 1) {
+            low -= 1;
+        }
+        let mut high = found_first;
+        while high + 1 < total as usize && all(high + 1) {
+            high += 1;
+        }
+        let mut notes = Vec::new();
+        let mut marker = None;
+        let mut last = high;
+        // Slots right after that run that do not match in some copy: a
+        // marker may show they are simply not in use.
+        let failing = |index: usize| !all(index);
+        if high + 1 < total as usize && failing(high + 1) {
+            let mut through = high + 1;
+            while through + 1 < total as usize && failing(through + 1) {
+                through += 1;
+            }
+            let in_use: Vec<usize> = (low..=high).filter(|&i| !blank(i)).collect();
+            match infer_marker(
+                copies,
+                &shifted(low as i64),
+                stride,
+                low..through + 1,
+                &in_use,
+                &matches,
+            ) {
+                Some(found_marker) => {
+                    marker = Some(found_marker);
+                    last = through;
+                }
+                None => notes.push(format!(
+                    "Slot {} does not match this rule in every copy, and nothing in the save \
+                     shows it is unused, so the rule covers {} slots only.",
+                    high - low + 2,
+                    high - low + 1
+                )),
+            }
+        }
+        // Blank slots at the end are no evidence of more slots.
+        while last > low && blank(last) && marker.is_none() {
+            last -= 1;
+        }
+        let count = (last - low + 1) as u32;
+        if count < 2 {
+            continue;
+        }
+        let mut checksum = shifted(low as i64);
+        checksum.repeat = Some(Repeat {
+            count,
+            stride,
+            marker,
+        });
+        if checksum.check(size).is_err()
+            || !copies
+                .iter()
+                .all(|copy| checksum.in_use(copy).iter().all(|slot| slot.ok(copy)))
+        {
+            continue;
+        }
+        for &member in &members {
+            let at = found[member].checksum.at;
+            if at >= checksum.at
+                && (at - checksum.at) % stride == 0
+                && (at - checksum.at) / stride < u64::from(count)
+            {
+                used[member] = true;
+            }
+        }
+        out.push(FoundChecksum {
+            checksum,
+            weak: false,
+            ambiguous: false,
+            uncertain: None,
+            notes,
+        });
+    }
+    out.extend(
+        found
+            .into_iter()
+            .zip(used)
+            .filter(|(_, used)| !used)
+            .map(|(f, _)| f),
+    );
+    out
+}
+
+/// Bytes, at one position in every slot, that every slot in use holds in
+/// every copy, and that every slot not matching the rule in some copy lacks
+/// there. A slot without them is taken as not in use.
+fn infer_marker(
+    copies: &[&[u8]],
+    first: &TemplateChecksum,
+    stride: u64,
+    slots: Range<usize>,
+    in_use: &[usize],
+    matches: &[Vec<bool>],
+) -> Option<Marker> {
+    let low = first.start.min(first.at) as usize;
+    let high = first.end.max(first.at + first.width() as u64) as usize;
+    let place = first.place();
+    let reference = *in_use.first()?;
+    let slot_base = |i: usize| (i - slots.start) as u64 * stride;
+    let byte = |copy: &[u8], i: usize, at: usize| copy[at + slot_base(i) as usize];
+    let good: Vec<bool> = (low..high)
+        .map(|at| {
+            if place.contains(&at) {
+                return false;
+            }
+            let value = byte(copies[0], reference, at);
+            let held = in_use
+                .iter()
+                .all(|&i| copies.iter().all(|copy| byte(copy, i, at) == value));
+            let lacked = slots.clone().all(|i| {
+                copies
+                    .iter()
+                    .zip(0..)
+                    .all(|(copy, c)| matches[i][c] || byte(copy, i, at) != value)
+            });
+            held && lacked
+        })
+        .collect();
+    // The longest run of such bytes, at least two long and not all blank
+    // (a lone or blank byte agreeing could be chance).
+    let mut best: Option<(usize, usize)> = None;
+    let mut index = 0;
+    while index < good.len() {
+        if !good[index] {
+            index += 1;
+            continue;
+        }
+        let len = good[index..].iter().take_while(|g| **g).count();
+        let run: Vec<u8> = (index..index + len)
+            .map(|i| byte(copies[0], reference, low + i))
+            .collect();
+        let plain = run.iter().all(|b| *b == run[0] && (*b == 0 || *b == 0xFF));
+        if len >= 2 && !plain && best.is_none_or(|(_, l)| len > l) {
+            best = Some((index, len));
+        }
+        index += len;
+    }
+    let (start, len) = best?;
+    let len = len.min(super::MAX_MARKER_BYTES);
+    let at = low + start;
+    let hex: String = (at..at + len)
+        .map(|i| format!("{:02x}", byte(copies[0], reference, i)))
+        .collect();
+    Some(Marker { at: at as u64, hex })
 }

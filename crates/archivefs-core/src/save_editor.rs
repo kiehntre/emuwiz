@@ -812,12 +812,20 @@ impl SaveDocument {
         if outside {
             return Err(EditError::OutsideEditableArea);
         }
-        if let Format::User(compiled) = &self.format
-            && compiled.checksums(next).iter().any(|sum| !sum.ok())
-        {
-            return Err(EditError::InvalidResult(
-                "a checksum the template describes would be wrong".into(),
-            ));
+        if let Format::User(compiled) = &self.format {
+            let after = compiled.checksums(next);
+            if after.iter().any(|sum| !sum.ok()) {
+                return Err(EditError::InvalidResult(
+                    "a checksum the template describes would be wrong".into(),
+                ));
+            }
+            // An edit may not change which save slots are in use.
+            let names = |sums: Vec<Checksum>| sums.into_iter().map(|s| s.name).collect::<Vec<_>>();
+            if names(after) != names(compiled.checksums(&self.original)) {
+                return Err(EditError::InvalidResult(
+                    "the edit would change which save slots are in use".into(),
+                ));
+            }
         }
         match self.format.get().probe(next) {
             Probe::Valid => {

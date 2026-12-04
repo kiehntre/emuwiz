@@ -300,13 +300,17 @@ impl Template {
         }
         for sum in &self.checksums {
             sum.check(size)?;
-            // A checksum's own bytes are not a value, nor another checksum.
-            for at in sum.place() {
-                if used.insert(at as u64, 0xFF).is_some() {
-                    return refuse(format!(
-                        "checksum “{}” overlaps a value or another checksum at position {at}",
-                        sum.name.trim()
-                    ));
+            // A checksum's own bytes (in every slot) are not a value, nor
+            // another checksum.
+            for slot in sum.slots() {
+                for at in slot.place() {
+                    if used.insert(at as u64, 0xFF).is_some() {
+                        return refuse(format!(
+                            "checksum “{}” overlaps a value or another checksum at position \
+                             {at}",
+                            sum.name.trim()
+                        ));
+                    }
                 }
             }
         }
@@ -336,6 +340,7 @@ impl Template {
             checksum::Algorithm,
             ByteOrder,
             checksum::Finish,
+            Option<&'a checksum::Repeat>,
         );
         let mut fields: Vec<_> = self
             .fields
@@ -351,7 +356,18 @@ impl Template {
             checksums: self
                 .checksums
                 .iter()
-                .map(|c| (c.at, c.start, c.end, c.gap, c.algorithm, c.order, c.finish))
+                .map(|c| {
+                    (
+                        c.at,
+                        c.start,
+                        c.end,
+                        c.gap,
+                        c.algorithm,
+                        c.order,
+                        c.finish,
+                        c.repeat.as_ref(),
+                    )
+                })
                 .collect(),
         };
         let bytes = serde_json::to_vec(&material).expect("always serialises");
@@ -610,14 +626,16 @@ impl SaveFormat for Compiled {
         Ok(())
     }
 
+    /// Every checksum slot in use in `save`.
     fn checksums(&self, save: &[u8]) -> Vec<Checksum> {
         self.template
             .checksums
             .iter()
-            .map(|sum| Checksum {
-                name: sum.name.clone(),
-                stored: sum.stored(save),
-                expected: sum.expected(save),
+            .flat_map(|sum| sum.in_use(save))
+            .map(|slot| Checksum {
+                name: slot.name.clone(),
+                stored: slot.stored(save),
+                expected: slot.expected(save),
             })
             .collect()
     }
@@ -627,18 +645,31 @@ impl SaveFormat for Compiled {
     /// shows the description is wrong for this save, and then nothing is
     /// written by it (the edit is refused instead).
     fn repair(&self, original: &[u8], save: &mut [u8]) {
-        if !self.template.checksums.iter().all(|sum| sum.ok(original)) {
+        let in_use: Vec<_> = self
+            .template
+            .checksums
+            .iter()
+            .flat_map(|sum| sum.in_use(original))
+            .collect();
+        if !in_use.iter().all(|slot| slot.ok(original)) {
             return;
         }
-        for sum in &self.template.checksums {
-            sum.put(save);
+        // Slots in use as opened; one whose bytes did not change keeps its
+        // value, so other slots are left exactly as they were.
+        for slot in &in_use {
+            slot.put(save);
         }
     }
 
     /// Only the bytes of the values the template names, and its checksums.
     fn editable(&self, _save: &[u8]) -> Vec<Range<usize>> {
         let fields = self.template.fields.iter().map(TemplateField::range);
-        let sums = self.template.checksums.iter().map(|sum| sum.place());
+        let sums = self
+            .template
+            .checksums
+            .iter()
+            .flat_map(|sum| sum.slots())
+            .map(|slot| slot.place());
         fields.chain(sums).collect()
     }
 

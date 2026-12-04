@@ -18,7 +18,7 @@
 use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, status_badge};
 use crate::ui::theme;
 use archivefs_core::save_editor::template::checksum::{
-    self, Algorithm, Finish, FoundChecksum, Span, TemplateChecksum,
+    self, Algorithm, Findings, Finish, Repeat, Span, TemplateChecksum,
 };
 use archivefs_core::save_editor::template::discovery::{
     self, Candidate, Clue, Found, Sample, Shape,
@@ -50,7 +50,7 @@ pub(super) struct Creator {
     naming: Option<Naming>,
     by_position: ByPosition,
     draft: Draft,
-    found_sums: Option<Result<Vec<FoundChecksum>, String>>,
+    found_sums: Option<Result<Findings, String>>,
     by_hand: SumByHand,
     message: Option<(StatusTone, String)>,
 }
@@ -63,8 +63,19 @@ struct SumByHand {
     algorithm: Algorithm,
     big: bool,
     finish: Finish,
+    /// The total it is subtracted from, for [`Finish::Total`].
+    total: String,
     /// Count the checksum's own bytes as zero.
     gap_itself: bool,
+    /// Repeated for this many save slots (empty: one).
+    slots: String,
+    /// Bytes from one slot to the next.
+    stride: String,
+}
+
+/// Whether every slot of `sum` in use in `bytes` matches.
+fn matches(sum: &TemplateChecksum, bytes: &[u8]) -> bool {
+    sum.in_use(bytes).iter().all(|slot| slot.ok(bytes))
 }
 
 impl Default for SumByHand {
@@ -73,10 +84,13 @@ impl Default for SumByHand {
             at: String::new(),
             start: "0".into(),
             end: String::new(),
-            algorithm: Algorithm::Sum16 { start: 0 },
+            algorithm: Algorithm::Sum16,
             big: false,
             finish: Finish::None,
+            total: "0".into(),
             gap_itself: false,
+            slots: String::new(),
+            stride: String::new(),
         }
     }
 }
@@ -478,7 +492,11 @@ impl Creator {
         if !draft.fields.is_empty() {
             draft.check().map_err(|error| error.0)?;
         }
-        if let Some(index) = self.copies.iter().position(|copy| !sum.ok(&copy.bytes)) {
+        if let Some(index) = self
+            .copies
+            .iter()
+            .position(|copy| !matches(&sum, &copy.bytes))
+        {
             return Err(format!(
                 "that checksum does not match copy {}, so it is not the one this game uses",
                 index + 1
@@ -497,6 +515,20 @@ impl Creator {
         let start = read(&form.start, "first byte it covers")?;
         let end = read(&form.end, "last byte it covers")?;
         let width = form.algorithm.width() as u64;
+        let finish = match form.finish {
+            Finish::Total(_) => Finish::Total(read(&form.total, "total")?),
+            other => other,
+        };
+        let repeat = if form.slots.trim().is_empty() {
+            None
+        } else {
+            Some(Repeat {
+                count: u32::try_from(read(&form.slots, "number of save slots")?)
+                    .map_err(|_| "too many save slots".to_string())?,
+                stride: read(&form.stride, "distance from one slot to the next")?,
+                marker: None,
+            })
+        };
         let sum = TemplateChecksum {
             name: String::new(),
             at,
@@ -512,7 +544,8 @@ impl Creator {
             } else {
                 ByteOrder::Little
             },
-            finish: form.finish,
+            finish,
+            repeat,
         };
         self.add_sum(sum)?;
         self.by_hand = SumByHand::default();
@@ -524,7 +557,11 @@ impl Creator {
         let template = self.draft.template(size);
         // Checked on your saves: every checksum must match every copy.
         for sum in &template.checksums {
-            if let Some(index) = self.copies.iter().position(|copy| !sum.ok(&copy.bytes)) {
+            if let Some(index) = self
+                .copies
+                .iter()
+                .position(|copy| !matches(sum, &copy.bytes))
+            {
                 return Err(format!(
                     "“{}” does not match copy {}: remove it or correct it before saving",
                     sum.name,
@@ -805,9 +842,14 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
     );
     let mut remove = None;
     for (index, sum) in creator.draft.checksums.iter().enumerate() {
-        let matching = creator.copies.iter().filter(|c| sum.ok(&c.bytes)).count();
+        let matching = creator
+            .copies
+            .iter()
+            .filter(|c| matches(sum, &c.bytes))
+            .count();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{}: {}", sum.name, sum.describe()));
+            ui.label(format!("{}: {}", sum.name, sum.summary()))
+                .on_hover_text(sum.describe());
             if matching == creator.copies.len() {
                 status_badge(ui, "Matches every copy", StatusTone::Success);
             } else {
@@ -841,40 +883,75 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
         Some(Err(why)) => {
             ui.colored_label(theme::warning(ui), why);
         }
-        Some(Ok(found)) if found.is_empty() => {
-            ui.label(
-                "No checksum found. The game may not use one, or uses one EmuWiz does not know: \
-                 edits are then not protected by one.",
-            );
-        }
-        Some(Ok(found)) => {
-            ui.label(format!("{} possible checksums:", found.len()));
+        Some(Ok(findings)) => {
+            for limit in &findings.limits {
+                ui.colored_label(theme::warning(ui), limit);
+            }
+            if findings.found.is_empty() {
+                ui.label(
+                    "No checksum found. The game may not use one, or uses one EmuWiz cannot \
+                     find from these copies: edits are then not protected by one. If you know \
+                     where it is, describe it by hand below.",
+                );
+            } else {
+                ui.label(format!("{} possible checksums:", findings.found.len()));
+            }
             egui::ScrollArea::vertical()
                 .id_salt("creator_sums")
-                .max_height(200.0)
+                .max_height(240.0)
                 .show(ui, |ui| {
-                    for (index, one) in found.iter().enumerate() {
+                    for (index, one) in findings.found.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(one.checksum.describe());
-                            if one.weak {
+                            ui.label(one.checksum.summary())
+                                .on_hover_text(one.checksum.describe());
+                            if one.ambiguous {
+                                status_badge(
+                                    ui,
+                                    "Another rule fits too: add a copy",
+                                    StatusTone::Warning,
+                                );
+                            } else if one.weak {
                                 status_badge(
                                     ui,
                                     "Could be chance: add another copy",
                                     StatusTone::Warning,
                                 );
+                            } else {
+                                status_badge(ui, "Matches every copy", StatusTone::Success);
                             }
-                            if ui.small_button("Use this").clicked() {
+                            if ui
+                                .add_enabled(!one.ambiguous, egui::Button::new("Use this").small())
+                                .on_disabled_hover_text(
+                                    "These copies fit more than one rule here, so EmuWiz does \
+                                     not choose: add a copy made after a different change.",
+                                )
+                                .clicked()
+                            {
                                 chosen = Some(index);
                             }
                         });
+                        if let Some(span) = one.uncertain {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Its exact edge is not certain: bytes {} to {} are blank in \
+                                     every copy. EmuWiz uses the widest range; a later save that \
+                                     no longer matches cannot be edited with it.",
+                                    span.start, span.end
+                                ))
+                                .small(),
+                            );
+                        }
+                        for note in &one.notes {
+                            ui.label(egui::RichText::new(note).small());
+                        }
                     }
                 });
         }
     }
     if let Some(index) = chosen
-        && let Some(Ok(found)) = &creator.found_sums
+        && let Some(Ok(findings)) = &creator.found_sums
     {
-        let sum = found[index].checksum.clone();
+        let sum = findings.found[index].checksum.clone();
         match creator.add_sum(sum) {
             Ok(()) => creator.found_sums = None,
             Err(why) => creator.message = Some((StatusTone::Blocked, why)),
@@ -901,14 +978,10 @@ fn sum_by_hand(ui: &mut egui::Ui, creator: &mut Creator) {
             ui.end_row();
             ui.label("Worked out as");
             egui::ComboBox::from_id_salt("creator_sum_algorithm")
-                .selected_text(algorithm_name(form.algorithm))
+                .selected_text(form.algorithm.describe())
                 .show_ui(ui, |ui| {
                     for algorithm in Algorithm::ALL {
-                        ui.selectable_value(
-                            &mut form.algorithm,
-                            algorithm,
-                            algorithm_name(algorithm),
-                        );
+                        ui.selectable_value(&mut form.algorithm, algorithm, algorithm.describe());
                     }
                 });
             ui.end_row();
@@ -922,7 +995,24 @@ fn sum_by_hand(ui: &mut egui::Ui, creator: &mut Creator) {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut form.finish, Finish::None, "as it is");
                 ui.selectable_value(&mut form.finish, Finish::Invert, "inverted");
-                ui.selectable_value(&mut form.finish, Finish::Negate, "subtracted from zero");
+                let total = matches!(form.finish, Finish::Total(_));
+                if ui
+                    .selectable_label(total, "subtracted from a total")
+                    .clicked()
+                {
+                    form.finish = Finish::Total(0);
+                }
+                if total {
+                    ui.add(egui::TextEdit::singleline(&mut form.total).desired_width(70.0));
+                }
+            });
+            ui.end_row();
+            ui.label("Save slots (optional)");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut form.slots).desired_width(40.0));
+                ui.label("slots, each");
+                ui.add(egui::TextEdit::singleline(&mut form.stride).desired_width(70.0));
+                ui.label("bytes after the last");
             });
             ui.end_row();
         });
@@ -930,19 +1020,6 @@ fn sum_by_hand(ui: &mut egui::Ui, creator: &mut Creator) {
         && let Err(why) = creator.add_sum_by_hand()
     {
         creator.message = Some((StatusTone::Blocked, why));
-    }
-}
-
-fn algorithm_name(algorithm: Algorithm) -> &'static str {
-    match algorithm {
-        Algorithm::Sum8 => "8-bit sum of bytes",
-        Algorithm::Sum16 { .. } => "16-bit sum of bytes",
-        Algorithm::Words16 => "16-bit sum of 2-byte words",
-        Algorithm::Words32 { .. } => "32-bit sum of 4-byte words",
-        Algorithm::AddXor32 => "sum and exclusive-or of 2-byte words",
-        Algorithm::Crc16Ccitt => "CRC-16 (CCITT)",
-        Algorithm::Crc16Xmodem => "CRC-16 (XMODEM)",
-        Algorithm::Crc32 => "CRC-32",
     }
 }
 
@@ -1210,7 +1287,7 @@ mod tests {
             copy.bytes[510..].copy_from_slice(&sum.to_le_bytes());
         }
         creator.find_sums();
-        let found = creator.found_sums.clone().unwrap().unwrap();
+        let found = creator.found_sums.clone().unwrap().unwrap().found;
         let wanted = found
             .iter()
             .find(|f| f.checksum.at == 510 && f.checksum.end == 510)
